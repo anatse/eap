@@ -1,5 +1,5 @@
-Warning: truncated output (original token count: 126013)
-Total output lines: 9716
+Warning: truncated output (original token count: 126495)
+Total output lines: 9746
 
 //! Agent Gateway (Phase 7, 7A; `ARCHITECTURE.md` §4.13/§6:
 //! `agentgw/ # MCP server, agent principals & capability tokens`).
@@ -1863,14 +1863,44 @@ impl AgentGateway {
             .execute(&mut *tx)
             .await
             .map_err(|error| McpError::internal_error(format!("failed to serialize Agent Run policy evaluation: {error}"), None))?;
-        let budget_used: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM agent_run_policy_evaluation WHERE agent_run_id = $1",
-        )
-        .bind(agent_run_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run action budget: {error}"), None))?;
-        let budget_exhausted = budget_used >= budget_limit;
+        let task_id: Option<Uuid> = sqlx::query_scalar("SELECT agent_task_id FROM agent_run WHERE id = $1")
+            .bind(agent_run_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to resolve Agent Run task budget: {error}"), None))?;
+        let (budget_used, budget_limit, budget_exhausted) = if let Some(task_id) = task_id {
+            // One atomic reservation ledger spans every run belonging to the
+            // task. A failed/denied policy evaluation remains consumed: it
+            // spent an attempt and must not be made free by a continuation.
+            let reserved: Option<(i64, i64)> = sqlx::query_as(
+                "INSERT INTO agent_task_budget (task_id, action_limit, consumed_actions)
+                 VALUES ($1, $2, 1)
+                 ON CONFLICT (task_id) DO UPDATE
+                   SET consumed_actions = agent_task_budget.consumed_actions + 1,
+                       updated_at = now()
+                   WHERE agent_task_budget.consumed_actions < agent_task_budget.action_limit
+                 RETURNING consumed_actions, action_limit",
+            )
+            .bind(task_id)
+            .bind(budget_limit)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to reserve task action budget: {error}"), None))?;
+            match reserved {
+                Some((used, limit)) => (used - 1, limit, false),
+                None => {
+                    let used: i64 = sqlx::query_scalar("SELECT consumed_actions FROM agent_task_budget WHERE task_id = $1")
+                        .bind(task_id).fetch_one(&mut *tx).await
+                        .map_err(|error| McpError::internal_error(format!("failed to read exhausted task action budget: {error}"), None))?;
+                    (used, budget_limit, true)
+                }
+            }
+        } else {
+            let used: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run_policy_evaluation WHERE agent_run_id = $1")
+                .bind(agent_run_id).fetch_one(&mut *tx).await
+                .map_err(|error| McpError::internal_error(format!("failed to read Agent Run action budget: {error}"), None))?;
+            (used, budget_limit, used >= budget_limit)
+        };
         let approved_by: Option<String> = if matches!(initial_verdict, "human_gate" | "escalate") {
             sqlx::query_scalar(
                 "SELECT approved_by FROM agent_run_policy_approval
@@ -4025,7 +4055,1680 @@ pub struct OpenMergeRequestParams {
     pub repo_id: Uuid,
     #[serde(default)]
     pub agent_run_id: Option<Uuid>,
-    /// Ty…26013 tokens truncated…ry_change.repo_id.as_uuid()).bind(&branch_name).bind(baselines.get(&repository_change.repo_id.as_uuid()))
+    /// Typically the branch `propose_file_change` just created.
+    pub source_branch: String,
+    /// Empty means the repository's own default branch.
+    #[serde(default)]
+    pub target_branch: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// **Defaults to `true`** — deliberately stricter than
+    /// `POST /repos/{id}/merge-requests`'s own REST default (`false`).
+    /// An MR's `is_draft` isn't cosmetic: `MergeRequestRepository::merge`
+    /// requires `is_draft = false` at the database level, so an
+    /// agent-opened MR left as a draft is *structurally* unmergeable
+    /// until a human calls `mark_ready` — the concrete mechanism behind
+    /// `ARCHITECTURE.md` §4.13's "propose-not-merge" default for this,
+    /// this tool's own first step toward "an agent can open an MR."
+    #[serde(default = "default_true")]
+    pub is_draft: bool,
+    /// NF-4: see [`ValidateProposedChangeParams::model_id`]'s own doc.
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
+    /// Optional specification trace. When supplied, both ids must point to
+    /// the same adopted task in this repository.
+    #[serde(default)]
+    pub repository_change_id: Option<Uuid>,
+    #[serde(default)]
+    pub agent_task_id: Option<Uuid>,
+    /// Stacked pull requests: when set, `target_branch` above is ignored
+    /// and computed instead from the referenced merge request's own
+    /// `source_branch` -- it must be `open` and, since this tool only
+    /// ever creates same-repo MRs, must itself be a same-repo MR (i.e.
+    /// its own `target_repo_id == repo_id`, checked via the same
+    /// `owned_mr` helper `get_merge_request` already uses) -- deliberately
+    /// stricter than the REST route's own `source_repo_id`-only check,
+    /// not a bug: a cross-fork parent can't be meaningfully stacked on
+    /// from a tool that only ever produces same-repo children.
+    #[serde(default)]
+    pub stacked_on_mr_id: Option<Uuid>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// The requirement-id rules a first-time spec push most often gets wrong,
+/// per the 2026-09-09 user report: a missing or malformed
+/// `<!-- id: REQ-... -->` still projects (the platform degrades, it never
+/// refuses a push over this -- `crates/spec::parser`'s own "degrade, don't
+/// refuse" doc), but costs a round trip an agent that calls
+/// `allocate_requirement_ids` first never pays. Shared between
+/// `EnsureSystemForRepositoryOutput::authoring_notes` (reaches an agent at
+/// the moment it becomes relevant, without it needing to already know a
+/// second tool exists) and `allocate_requirement_ids`'s own tool doc (for
+/// an agent that lands there directly, e.g. from a link in this text).
+const SPEC_AUTHORING_NOTES: &str = "Before writing a new '### Requirement:' heading in any openspec/specs/<capability>/spec.md or openspec/changes/<slug>/specs/<capability>/spec.md delta, call allocate_requirement_ids(system_id, prefix, count) and use the real ids it returns -- never hand-write one. Format: '<!-- id: REQ-<PREFIX>-<NNN> -->' (PREFIX is your capability's own short upper-case tag, e.g. REL for release-management; NNN is zero-padded to at least 3 digits and always supplied by allocate_requirement_ids, never chosen by hand). Placement matters as much as format: the id comment must be the first line of the requirement's own body, directly under its '### Requirement: <name>' heading and before that requirement's first '#### Scenario:' line -- a comment placed after a Scenario heading attaches to that scenario instead, silently, not to the requirement above it. A missing or malformed id does not fail the push (the platform still projects the requirement, under a temporary key, so you can fix it in a follow-up commit) but wastes a round trip an upfront allocate_requirement_ids call avoids entirely. Separately, for tracking implementation work: push openspec/changes/<slug>/tasks.md as real git content ('- [ ] 1.1 some text', optionally grouped under '## <heading>' lines) via propose_file_change, then call adopt_spec_change for each implementation repository to turn those checklist lines into a claimable, linked agent_task queue -- create_task makes a plain, UNLINKED task that never appears under a tasks.md line in the spec view no matter what you name it; only adopt_spec_change creates the link.";
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EnsureSystemForRepositoryParams {
+    pub repo_id: Uuid,
+    /// `[A-Za-z0-9_]` only (ltree label charset, no `-`). Defaults to the
+    /// repository's own path with every other character replaced by `_`,
+    /// suffixed `_spec` -- override this if that default collides with an
+    /// existing org slug (the tool surfaces that as a normal error, it
+    /// does not silently pick a different one).
+    #[serde(default)]
+    pub system_slug: Option<String>,
+    #[serde(default)]
+    pub system_name: Option<String>,
+    /// Nest the new System's own org node under an existing organization
+    /// you already admin, instead of a disconnected root -- e.g. the same
+    /// org your team's other repositories already live under. Requires
+    /// `Admin` on this org (checked before anything is created). Omit for
+    /// the original behavior (a fresh root org). Has no bearing on where
+    /// `repo_id` itself lives -- see this tool's own doc for why a
+    /// repository's organization/ACL placement and its System membership
+    /// are deliberately independent.
+    #[serde(default)]
+    pub parent_org_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct EnsureSystemForRepositoryOutput {
+    pub system_id: Uuid,
+    pub system_slug: String,
+    /// `false` when `repo_id` already belonged to a System -- that
+    /// System's id is returned instead of creating a second one, the same
+    /// "idempotent by the row that already exists" contract
+    /// `open_change_set` documents for itself.
+    pub created: bool,
+    /// The requirement-id rules most likely to trip up the very next
+    /// call this response is setting an agent up to make (a real spec
+    /// push) -- see [`SPEC_AUTHORING_NOTES`]. Always populated, on both
+    /// the freshly-created and the already-existed path, since an agent
+    /// discovering an existing System needs this exactly as much as one
+    /// that just created it.
+    pub authoring_notes: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AllocateRequirementIdsParams {
+    pub system_id: Uuid,
+    /// Flat, upper-case, no hyphens (e.g. `REL`) -- see this tool's own
+    /// doc for why a multi-segment id's prefix isn't accepted here.
+    pub prefix: String,
+    /// Defaults to 1; at most 50 per call (`spec::MAX_ALLOCATION_COUNT`).
+    #[serde(default)]
+    pub count: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AllocateRequirementIdsOutput {
+    /// Ready to paste as `<!-- id: REQ-<prefix>-<NNN> -->`, in allocation
+    /// order.
+    pub ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OpenChangeSetParams {
+    pub workspace_id: Uuid,
+    /// Stack this whole set on top of another coordinated workspace's own
+    /// merge requests, one repository at a time. Must belong to the same
+    /// System. A repository the base set has no merge request in fails on
+    /// its own, without affecting the rest of the set.
+    #[serde(default)]
+    pub stacked_on_workspace_id: Option<Uuid>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// Defaults to `true` for the same reason `open_merge_request` does --
+    /// see that tool's own note on propose-not-merge.
+    #[serde(default = "default_true")]
+    pub is_draft: bool,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct OpenChangeSetOutput {
+    pub workspace_id: Uuid,
+    pub system_id: Uuid,
+    pub slug: String,
+    /// `READY` when every repository has an open merge request, `FAILED`
+    /// when none does, `PARTIAL` otherwise. Computed on every read from the
+    /// per-repository rows below, never stored.
+    pub status: String,
+    pub repositories: Vec<ChangeSetRepositoryOutput>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ChangeSetRepositoryOutput {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub branch_name: String,
+    pub merge_request_id: Option<Uuid>,
+    pub mr_status: Option<String>,
+    pub mr_error: Option<String>,
+}
+
+/// One repository's merge-request opening, as [`AgentGateway::open_one_merge_request`]
+/// takes it. A struct rather than a long argument list because both callers
+/// build it from quite different sources (a tool's own params, versus one
+/// row of a coordinated workspace).
+struct OpenMergeRequestSpec<'a> {
+    repo_id: RepoId,
+    source_branch: &'a str,
+    /// `None` means the repository's own default branch.
+    target_branch: Option<&'a str>,
+    stacked_on_mr_id: Option<Uuid>,
+    title: &'a str,
+    description: &'a str,
+    is_draft: bool,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct OpenMergeRequestOutput {
+    pub id: Uuid,
+    pub is_draft: bool,
+}
+
+/// `agent-task-orchestration` task 3.2 (design.md, Развилка 9): the
+/// split this tool exists for -- an agent may declare its own work
+/// *presented* (`mark_ready`), never *accepted* (`merge`, which this
+/// gateway does not expose at all; see this module's own top-level doc,
+/// "no way to self-merge"). Same trace-carrying shape `open_merge_request`
+/// already requires, since this is likewise the first MCP tool to change
+/// an *existing* MR's own state, not just read one or create a new one.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MarkReadyParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
+    #[serde(default)]
+    pub repository_change_id: Option<Uuid>,
+    #[serde(default)]
+    pub agent_task_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MarkReadyOutput {
+    pub id: Uuid,
+    pub is_draft: bool,
+}
+
+/// NF-22: mirrors `apps/server::merge_requests::MergeRequestResponse`
+/// field-for-field.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MergeRequestDetail {
+    pub id: Uuid,
+    pub target_repo_id: Uuid,
+    pub target_branch: String,
+    pub source_repo_id: Uuid,
+    pub source_branch: String,
+    pub title: String,
+    pub description: String,
+    pub author_subject: String,
+    pub status: &'static str,
+    pub is_draft: bool,
+    pub merge_commit_oid: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub merged_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub closed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Flat only -- an agent wanting the parent's own detail calls
+    /// `get_merge_request` again; REST's richer nested `stacked_on`/
+    /// `children` shape is the human-UI-facing one.
+    pub stacked_on_mr_id: Option<Uuid>,
+    /// `openspec/changes/mr-mergeability-status`, REQ-CR-001/005. `None`
+    /// on every nested reference (this same type doubles as `stacked_on`/
+    /// `children` in `GetMergeRequestFeedbackOutput`) -- only the merge
+    /// request actually requested pays the real `merge_trees` cost, the
+    /// same N+1 boundary REST draws around its own `mergeability` field.
+    pub mergeability: Option<MergeabilityInfo>,
+}
+
+/// `openspec/changes/mr-mergeability-status`, REQ-CR-001/002/006 --
+/// mirrors `apps/server::merge_requests::MergeabilityDecision`
+/// field-for-field (see [`AgentGateway::evaluate_mergeability`]'s own doc
+/// for why this crate can't call that function directly). `status` is
+/// one of `"MERGEABLE"`, `"CONFLICT"`, `"GATE_BLOCKED"`, `"UNKNOWN"` --
+/// the same strings REST's `MergeabilityStatus` serializes to.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MergeabilityInfo {
+    pub status: &'static str,
+    pub conflicting_paths: Vec<String>,
+    /// Non-empty only when `status == "GATE_BLOCKED"`.
+    pub gate_reasons: Vec<String>,
+    pub blocked_by_base: Option<BlockedByBaseInfo>,
+}
+
+/// Field-for-field mirror of `apps/server::merge_requests::BlockedByBase`
+/// -- caught by `mcp_get_merge_request_feedback_reports_the_same_real_conflict_as_rest`
+/// (`mr-mergeability-status`, REQ-CR-005) diverging on shape (a bare
+/// `blocked_by_base_mr_id` first, before this struct existed) rather than
+/// just content.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct BlockedByBaseInfo {
+    pub merge_request_id: Uuid,
+    pub status: &'static str,
+}
+
+impl From<MergeRequest> for MergeRequestDetail {
+    fn from(mr: MergeRequest) -> Self {
+        Self {
+            id: mr.id,
+            target_repo_id: mr.target_repo_id.as_uuid(),
+            target_branch: mr.target_branch,
+            source_repo_id: mr.source_repo_id.as_uuid(),
+            source_branch: mr.source_branch,
+            title: mr.title,
+            description: mr.description,
+            author_subject: mr.author_subject,
+            status: mr.status.as_str(),
+            is_draft: mr.is_draft,
+            merge_commit_oid: mr.merge_commit_oid.map(|o| o.as_str().to_string()),
+            created_at: mr.created_at,
+            updated_at: mr.updated_at,
+            merged_at: mr.merged_at,
+            closed_at: mr.closed_at,
+            stacked_on_mr_id: mr.stacked_on_mr_id,
+            mergeability: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetMergeRequestParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetMergeRequestFeedbackParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MergeGateFeedback {
+    pub allowed: bool,
+    pub blockers: Vec<String>,
+    pub check_state: String,
+    pub required_approvals: i32,
+    pub approved_approvals: i32,
+    pub required_human_approvals: i32,
+    pub approved_human_approvals: i32,
+    /// `openspec/changes/mr-mergeability-status`, REQ-CR-005: the real,
+    /// live-computed status (`"MERGEABLE"` / `"CONFLICT"` / `"UNKNOWN"`),
+    /// not a placeholder -- the actual merge transaction still re-checks
+    /// live (REQ-CR-004's own race case), so this is "as of this read",
+    /// never a promise the merge itself skips its own verification.
+    pub merge_conflict_check: &'static str,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetMergeRequestFeedbackOutput {
+    pub mr: MergeRequestDetail,
+    pub source_tip: String,
+    pub stacked_on: Option<MergeRequestDetail>,
+    pub children: Vec<MergeRequestDetail>,
+    pub reviews: Vec<MrReviewDetail>,
+    pub comments: Vec<CommitCommentSummary>,
+    pub checks: Vec<CheckRunSummary>,
+    pub merge_gate: MergeGateFeedback,
+}
+
+fn feedback_check_state(checks: &[CheckRun], now: chrono::DateTime<chrono::Utc>) -> (&'static str, Vec<String>) {
+    if checks.is_empty() {
+        return ("no_checks", Vec::new());
+    }
+
+    let mut pending = Vec::new();
+    let mut stale = Vec::new();
+    let mut failing = Vec::new();
+    for check in checks {
+        match check.status {
+            CheckStatus::Completed if check.conclusion != Some(CheckConclusion::Success) => {
+                failing.push(format!("required check {:?} is not successful", check.context));
+            }
+            CheckStatus::Completed => {}
+            CheckStatus::Queued | CheckStatus::InProgress => {
+                if now - check.updated_at > chrono::Duration::minutes(30) {
+                    stale.push(format!("required check {:?} is stale", check.context));
+                } else {
+                    pending.push(format!("required check {:?} is still pending", check.context));
+                }
+            }
+        }
+    }
+
+    if !failing.is_empty() {
+        ("failing", failing)
+    } else if !stale.is_empty() {
+        ("stale", stale)
+    } else if !pending.is_empty() {
+        ("pending", pending)
+    } else {
+        ("passing", Vec::new())
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListMrReviewsParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+}
+
+/// NF-22: mirrors `apps/server::merge_requests::MrReviewResponse`
+/// field-for-field.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MrReviewDetail {
+    pub id: Uuid,
+    pub mr_id: Uuid,
+    pub reviewer_subject: String,
+    pub state: &'static str,
+    /// NF-41: recorded, not yet consulted by anything that decides
+    /// whether an MR can merge.
+    pub author_kind: &'static str,
+    pub submitted_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<MrReview> for MrReviewDetail {
+    fn from(r: MrReview) -> Self {
+        Self { id: r.id, mr_id: r.mr_id, reviewer_subject: r.reviewer_subject, state: r.state.as_str(), author_kind: r.author_kind.as_str(), submitted_at: r.submitted_at }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListMrReviewsOutput {
+    pub reviews: Vec<MrReviewDetail>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SubmitReviewParams {
+    pub repo_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
+    pub mr_id: Uuid,
+    /// `"approved"` or `"changes_requested"` — see `metadata::ReviewState`.
+    pub state: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetDiffParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+}
+
+/// NF-22: mirrors `apps/server::merge_requests::ChangeKindResponse`
+/// field-for-field (same reasoning that one's own doc gives for
+/// `#[serde(tag = "kind", ...)]` over a bare enum: `Renamed`/`Copied`
+/// carry data, the others don't).
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChangeKindSummary {
+    Added,
+    Deleted,
+    Modified,
+    Renamed { from: String, similarity_percent: u8 },
+    Copied { from: String, similarity_percent: u8 },
+}
+
+impl From<git::ChangeKind> for ChangeKindSummary {
+    fn from(kind: git::ChangeKind) -> Self {
+        match kind {
+            git::ChangeKind::Added => Self::Added,
+            git::ChangeKind::Deleted => Self::Deleted,
+            git::ChangeKind::Modified => Self::Modified,
+            git::ChangeKind::Renamed { from, similarity_percent } => Self::Renamed { from, similarity_percent },
+            git::ChangeKind::Copied { from, similarity_percent } => Self::Copied { from, similarity_percent },
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DiffLineSummary {
+    pub kind: &'static str,
+    pub content: String,
+}
+
+impl From<git::DiffLine> for DiffLineSummary {
+    fn from(line: git::DiffLine) -> Self {
+        let kind = match line.kind {
+            git::DiffLineKind::Context => "context",
+            git::DiffLineKind::Added => "added",
+            git::DiffLineKind::Removed => "removed",
+        };
+        Self { kind, content: line.content }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DiffHunkSummary {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub lines: Vec<DiffLineSummary>,
+}
+
+impl From<git::DiffHunk> for DiffHunkSummary {
+    fn from(hunk: git::DiffHunk) -> Self {
+        Self {
+            old_start: hunk.old_start,
+            old_lines: hunk.old_lines,
+            new_start: hunk.new_start,
+            new_lines: hunk.new_lines,
+            lines: hunk.lines.into_iter().map(DiffLineSummary::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct FileChangeSummary {
+    pub path: String,
+    #[serde(flatten)]
+    pub kind: ChangeKindSummary,
+    pub old_oid: Option<String>,
+    pub new_oid: Option<String>,
+    pub is_binary: bool,
+    pub hunks: Vec<DiffHunkSummary>,
+}
+
+impl From<git::FileChange> for FileChangeSummary {
+    fn from(change: git::FileChange) -> Self {
+        Self {
+            path: change.path,
+            kind: change.kind.into(),
+            old_oid: change.old_oid.map(|o| o.to_string()),
+            new_oid: change.new_oid.map(|o| o.to_string()),
+            is_binary: change.is_binary,
+            hunks: change.hunks.into_iter().map(DiffHunkSummary::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetDiffOutput {
+    pub target_oid: String,
+    pub source_oid: String,
+    pub files: Vec<FileChangeSummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListCommentsParams {
+    pub repo_id: Uuid,
+    pub sha: String,
+}
+
+/// NF-22: mirrors `apps/server::commit_comments::CommitCommentResponse`
+/// field-for-field, minus `repo_id`/`sha` (already known from the
+/// request). `agent-task-orchestration` task 4.1 adds `category`/
+/// `severity` — this tool stays scoped to commit-anchored comments
+/// (`sha` in `ListCommentsParams` below). `post_comment` accepts either a
+/// commit anchor or an MR anchor, matching the two REST creation paths.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CommitCommentSummary {
+    pub id: Uuid,
+    pub author_subject: String,
+    pub body: String,
+    pub file_path: Option<String>,
+    pub line: Option<i32>,
+    pub category: Option<String>,
+    pub severity: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<CommitComment> for CommitCommentSummary {
+    fn from(c: CommitComment) -> Self {
+        Self {
+            id: c.id,
+            author_subject: c.author_subject,
+            body: c.body,
+            file_path: c.file_path,
+            line: c.line,
+            category: c.category.map(|cat| cat.as_str().to_string()),
+            severity: c.severity.map(|sev| sev.as_str().to_string()),
+            created_at: c.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListCommentsOutput {
+    pub comments: Vec<CommitCommentSummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PostCommentParams {
+    pub repo_id: Uuid,
+    /// Exactly one of `sha` and `mr_id` must be set.
+    #[serde(default)]
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub mr_id: Option<Uuid>,
+    pub body: String,
+    /// `file_path` and `line` must both be set (an inline comment, the
+    /// same shape a Merge Request diff line comment uses) or both
+    /// omitted (a general comment on the commit) -- the identical rule
+    /// `apps/server::commit_comments::create_comment` enforces over
+    /// REST.
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub line: Option<i32>,
+    /// `comment` / `improvement` / `issue` -- always optional.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// `minor` / `major` / `blocking` -- required exactly when
+    /// `category` is `issue`, forbidden otherwise, the same rule
+    /// `apps/server::commit_comments::parse_classification` enforces
+    /// over REST.
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
+}
+
+/// Mirrors `apps/server::commit_comments::parse_classification` exactly
+/// (the crate-boundary rule -- `crates/agentgw` is a library, `apps/
+/// server` a binary that depends on it, never the reverse -- means REST
+/// and MCP each own their own copy of this validation rather than
+/// sharing one, the same shape `enforce_run_policy`'s own outbox
+/// publication duplication already lives with elsewhere in this crate).
+fn parse_comment_classification(category: Option<&str>, severity: Option<&str>) -> Result<(Option<CommentCategory>, Option<CommentSeverity>), McpError> {
+    let category = category
+        .map(|s| match s {
+            "comment" => Ok(CommentCategory::Comment),
+            "improvement" => Ok(CommentCategory::Improvement),
+            "issue" => Ok(CommentCategory::Issue),
+            other => Err(McpError::invalid_request(format!("unknown category {other:?} (expected comment, improvement, or issue)"), None)),
+        })
+        .transpose()?;
+    let severity = severity
+        .map(|s| match s {
+            "minor" => Ok(CommentSeverity::Minor),
+            "major" => Ok(CommentSeverity::Major),
+            "blocking" => Ok(CommentSeverity::Blocking),
+            other => Err(McpError::invalid_request(format!("unknown severity {other:?} (expected minor, major, or blocking)"), None)),
+        })
+        .transpose()?;
+    if (category == Some(CommentCategory::Issue)) != severity.is_some() {
+        return Err(McpError::invalid_request("severity is required when category is issue, and must be omitted otherwise", None));
+    }
+    Ok((category, severity))
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AnnotationParams {
+    pub file: String,
+    pub line: i32,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PostCheckRunParams {
+    pub repo_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
+    #[serde(default)]
+    pub mr_id: Option<Uuid>,
+    pub sha: String,
+    pub context: String,
+    /// `"queued"`, `"in_progress"`, or `"completed"`.
+    pub status: String,
+    /// Required when `status = "completed"`; see `metadata::CheckConclusion`.
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub details_json: serde_json::Value,
+    #[serde(default)]
+    pub target_url: Option<String>,
+    #[serde(default)]
+    pub annotations: Vec<AnnotationParams>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AnnotationSummary {
+    pub file: String,
+    pub line: i32,
+    pub message: String,
+}
+
+impl From<Annotation> for AnnotationSummary {
+    fn from(a: Annotation) -> Self {
+        Self { file: a.file_path, line: a.line, message: a.message }
+    }
+}
+
+/// NF-22: mirrors `apps/server::check_runs::CheckRunResponse`
+/// field-for-field.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CheckRunSummary {
+    pub id: Uuid,
+    pub sha: String,
+    pub context: String,
+    pub status: &'static str,
+    pub conclusion: Option<&'static str>,
+    pub target_url: Option<String>,
+    pub annotations: Vec<AnnotationSummary>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<CheckRun> for CheckRunSummary {
+    fn from(c: CheckRun) -> Self {
+        Self {
+            id: c.id,
+            sha: c.sha.to_string(),
+            context: c.context,
+            status: c.status.as_str(),
+            conclusion: c.conclusion.map(|conc| conc.as_str()),
+            target_url: c.target_url,
+            annotations: c.annotations.into_iter().map(AnnotationSummary::from).collect(),
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+        }
+    }
+}
+
+const AGENT_ACTIVITY_DEFAULT_LIMIT: i64 = 50;
+const AGENT_ACTIVITY_MAX_LIMIT: i64 = 200;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListAgentActivityParams {
+    pub repo_id: Uuid,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema, sqlx::FromRow)]
+pub struct AgentActivityEntry {
+    pub subject: String,
+    pub token_kind: String,
+    pub action: String,
+    pub resource_ref: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub outcome: Option<String>,
+    /// Human-readable context for actions that create a durable record.
+    /// `record_decision` stores its UUID in `resource_ref`; joining the
+    /// decision row here keeps the activity feed useful to people without
+    /// making them resolve an internal UUID by hand.
+    pub decision_title: Option<String>,
+    pub decision_body: Option<String>,
+    pub decision_commit_sha: Option<String>,
+    pub decision_mr_id: Option<Uuid>,
+    /// Attribution captured from the MCP request, when the caller supplied
+    /// it. This is deliberately optional for old provenance rows. The trace
+    /// fields below are similarly nullable for legacy actions, but populated
+    /// with server-confirmed artifact references for the new linked flow.
+    pub model_id: Option<String>,
+    pub session_id: Option<String>,
+    pub agent_run_id: Option<Uuid>,
+    pub repository_change_id: Option<Uuid>,
+    pub agent_task_id: Option<Uuid>,
+    pub commit_sha: Option<String>,
+    pub merge_request_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListAgentActivityOutput {
+    pub entries: Vec<AgentActivityEntry>,
+}
+
+/// Durable execution state exposed through MCP. The grant secret is returned
+/// only by `create_agent_run`; all subsequent reads deliberately omit it.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AgentRunOutput {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub system_id: Option<Uuid>,
+    pub spec_change_id: Option<Uuid>,
+    pub agent_task_id: Option<Uuid>,
+    pub repository_change_id: Option<Uuid>,
+    pub parent_run_id: Option<Uuid>,
+    pub subject: String,
+    pub token_kind: String,
+    pub harness: String,
+    pub provider: Option<String>,
+    pub model_id: Option<String>,
+    pub status: String,
+    pub context_pack_id: Option<Uuid>,
+    /// Hash of the immutable Context Pack manifest attached to this run.
+    /// It is safe to repeat on reads because it is not a credential and
+    /// lets an agent/auditor pin the exact context used for the run.
+    pub context_pack_manifest_hash: Option<String>,
+    pub grant_id: Option<Uuid>,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub reported_cost_micros: Option<i64>,
+    pub usage_source: Option<String>,
+    pub outcome: Option<String>,
+    pub summary: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// The immutable deterministic policy result created with this run.
+    /// Reads omit the secret grant but keep this decision visible.
+    pub policy_decision_id: Option<Uuid>,
+    pub risk_class: Option<String>,
+    pub grant_token: Option<String>,
+    /// Ordered, server-observed facts attached to this run.
+    pub timeline: Vec<AgentRunTimelineEntry>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AgentRunTimelineEntry {
+    pub event_type: String,
+    pub action: Option<String>,
+    pub resource_ref: Option<String>,
+    pub outcome: Option<String>,
+    pub subject: Option<String>,
+    pub token_kind: Option<String>,
+    pub repository_change_id: Option<Uuid>,
+    pub agent_task_id: Option<Uuid>,
+    pub commit_sha: Option<String>,
+    pub merge_request_id: Option<Uuid>,
+    pub sha: Option<String>,
+    pub context: Option<String>,
+    pub conclusion: Option<String>,
+    pub risk_class: Option<String>,
+    pub verdict: Option<String>,
+    pub reason: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<AgentRun> for AgentRunOutput {
+    fn from(run: AgentRun) -> Self {
+        Self {
+            id: run.id, repo_id: run.repo_id.as_uuid(), system_id: run.system_id,
+            spec_change_id: run.spec_change_id, agent_task_id: run.agent_task_id,
+            repository_change_id: run.repository_change_id, parent_run_id: run.parent_run_id,
+            subject: run.subject, token_kind: run.token_kind, harness: run.harness,
+            provider: run.provider, model_id: run.model_id, status: run.status.as_str().to_string(),
+            context_pack_id: run.context_pack_id,
+            context_pack_manifest_hash: None,
+            grant_id: run.grant_id,
+            started_at: run.started_at, finished_at: run.finished_at,
+            input_tokens: run.input_tokens, output_tokens: run.output_tokens,
+            reported_cost_micros: run.reported_cost_micros, usage_source: run.usage_source,
+            outcome: run.outcome, summary: run.summary, created_at: run.created_at,
+            updated_at: run.updated_at, policy_decision_id: None, risk_class: None,
+            grant_token: None,
+            timeline: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateAgentRunParams {
+    pub repo_id: Uuid,
+    /// User-reported (2026-09-09): required with no stated convention,
+    /// so an agent calling this had to stop and ask what to put here.
+    /// It is free text, not a fixed enum -- the platform is deliberately
+    /// harness-agnostic (`agent_run.harness` carries no `CHECK` constraint,
+    /// unlike `token_kind` beside it) -- but a real convention already
+    /// exists in practice and this documents it rather than leaving it
+    /// implicit: a short, lowercase identifier for the actual coding
+    /// agent/tool driving this run, e.g. `codex`, `claude`, `opencode`,
+    /// `cursor` (the first two are what this platform's own
+    /// `demo/run-external-agent.sh` already uses). It is pure attribution
+    /// -- shown on the run's own record and folded into the derived grant
+    /// name `agent-run-<harness>` -- never branched on server-side, so an
+    /// unlisted tool's own name is exactly as valid as these examples, not
+    /// a fallback.
+    pub harness: String,
+    #[serde(default)] pub provider: Option<String>,
+    #[serde(default)] pub model_id: Option<String>,
+    #[serde(default)] pub system_id: Option<Uuid>,
+    #[serde(default)] pub spec_change_id: Option<Uuid>,
+    #[serde(default)] pub agent_task_id: Option<Uuid>,
+    #[serde(default)] pub repository_change_id: Option<Uuid>,
+    #[serde(default)] pub parent_run_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListAgentRunsParams {
+    pub repo_id: Uuid,
+    #[serde(default)] pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListAgentRunsOutput {
+    pub runs: Vec<AgentRunOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetAgentRunParams {
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TransitionAgentRunParams {
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    pub status: String,
+    #[serde(default)] pub summary: Option<String>,
+    #[serde(default)] pub outcome: Option<String>,
+    /// `agent-run-usage-reporting` (REQ-AOBS-003): a harness's own
+    /// self-report of what this run cost -- the server cannot compute
+    /// this itself. All four optional; `COALESCE`d onto the run rather
+    /// than overwritten, so a later transition that omits them doesn't
+    /// erase an earlier report (see `metadata::AgentRunUsageReport`'s own
+    /// doc).
+    #[serde(default)] pub input_tokens: Option<i64>,
+    #[serde(default)] pub output_tokens: Option<i64>,
+    #[serde(default)] pub reported_cost_micros: Option<i64>,
+    #[serde(default)] pub usage_source: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ApproveAgentRunPolicyParams {
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    pub policy_evaluation_id: Uuid,
+    #[serde(default)] pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AgentRunPolicyApprovalOutput {
+    pub approval_id: Uuid,
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    pub policy_evaluation_id: Uuid,
+    pub action: String,
+    pub risk_class: String,
+    pub approved_by: String,
+    pub approver_kind: String,
+    pub reason: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ContextPackRepositoryStaleness {
+    pub repo_id: Uuid,
+    pub current_source_sha: Option<String>,
+    pub is_stale: Option<bool>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ContextPackOutput {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub repo_id: Uuid,
+    pub source_sha: String,
+    pub manifest: serde_json::Value,
+    pub manifest_hash: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Legacy primary-repository freshness, retained for repository-scoped callers.
+    pub current_source_sha: Option<String>,
+    pub is_stale: Option<bool>,
+    /// Read-time freshness for every repository in a multi-repository pack.
+    pub repository_staleness: Vec<ContextPackRepositoryStaleness>,
+}
+
+impl From<metadata::ContextPack> for ContextPackOutput {
+    fn from(pack: metadata::ContextPack) -> Self {
+        Self { id: pack.id, run_id: pack.run_id, repo_id: pack.repo_id.as_uuid(), source_sha: pack.source_sha, manifest: pack.manifest, manifest_hash: pack.manifest_hash, created_at: pack.created_at, current_source_sha: None, is_stale: None, repository_staleness: Vec::new() }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ContextRetrievalInput {
+    /// The originating tool or retrieval family, e.g.
+    /// `semantic_search_specifications` or `find_code_references`.
+    pub kind: String,
+    /// The natural-language query that produced the result.
+    pub query: String,
+    /// Tool-specific source identity. It is retained as evidence, never
+    /// promoted into the authoritative section.
+    pub source: serde_json::Value,
+    /// The returned hit or compact evidence associated with the source.
+    #[serde(default)]
+    pub evidence: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateContextPackParams {
+    /// Retained anchor for run linkage and repository-scope compatibility.
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    #[serd…6495 tokens truncated… "refuse every call until
+/// an operator opts in" -- an unconfigured allowlist no longer silently
+/// makes the tool a no-op. A *non-empty* allowlist still enforces exactly
+/// what it names, exclusively. A free function, not a method: the decision
+/// depends only on its two inputs, so it's tested directly with no server,
+/// database or Kubernetes needed.
+fn image_is_allowed(image: &str, allowlist: &[String]) -> bool {
+    allowlist.is_empty() || allowlist.iter().any(|allowed| allowed == image)
+}
+
+#[cfg(test)]
+mod image_allowlist_tests {
+    use super::image_is_allowed;
+
+    #[test]
+    fn an_empty_allowlist_permits_any_image() {
+        assert!(image_is_allowed("docker.io/some/arbitrary-image:latest", &[]));
+        assert!(image_is_allowed("docker.io/attacker/whatever:latest", &[]));
+    }
+
+    #[test]
+    fn a_non_empty_allowlist_is_exclusive() {
+        let allowlist = vec!["docker.io/alpine/git:latest".to_string()];
+        assert!(image_is_allowed("docker.io/alpine/git:latest", &allowlist));
+        assert!(!image_is_allowed("docker.io/attacker/whatever:latest", &allowlist));
+    }
+}
+
+/// Builds the ordered, most-specific-first layer stack
+/// `spec::resolve_agreement_layered` walks: the repository's own
+/// `openspec/config.yaml` first, then the platform-side declarations at
+/// repository / each organization ancestor / deployment level. Shared by
+/// the `get_working_agreement` MCP tool and the `GET
+/// /repos/{id}/working-agreement` REST route so the two can never resolve
+/// the same repository's agreement differently (REQ-AGENT-SDD-032).
+pub async fn working_agreement_layers(
+    file_config: spec::WorkingAgreementConfig,
+    working_agreement: &dyn metadata::WorkingAgreementDeclarationRepository,
+    repo_id: RepoId,
+) -> common::Result<Vec<spec::AgreementLayer>> {
+    let mut layers = vec![spec::AgreementLayer {
+        level: spec::AgreementLevel::Repository,
+        channel: spec::AgreementChannel::File,
+        org_path: None,
+        config: file_config,
+    }];
+    for platform in working_agreement.resolve_layers_for(repo_id).await? {
+        let level = match platform.level {
+            "repository" => spec::AgreementLevel::Repository,
+            "organization" => spec::AgreementLevel::Organization,
+            _ => spec::AgreementLevel::Deployment,
+        };
+        layers.push(spec::AgreementLayer {
+            level,
+            channel: spec::AgreementChannel::Platform,
+            org_path: platform.org_path,
+            config: spec::WorkingAgreementConfig { context: platform.context, rules: platform.rules },
+        });
+    }
+    Ok(layers)
+}
+
+// `#[tool_router]` only accepts one annotated `impl` block per type, so
+// every tool method lives in this one block, not one per tool. The
+// `server_handler` flag it used to carry is gone deliberately: that flag
+// emits the `impl ServerHandler` block itself and gives no way to set the
+// protocol's own `instructions` field, which is where an agent is told
+// what to do before its first tool call (see the hand-written
+// `#[tool_handler(instructions = ...)]` impl below).
+#[tool_router]
+impl AgentGateway {
+    /// Lists every repository the calling identity may read — the exact
+    /// ACL-filtered shape `apps/server::repos::list_repos` already
+    /// established (list every id, then `Authorizer::enforce` per one,
+    /// skip what's denied), reused here rather than re-invented so this
+    /// tool inherits that same, already-tested filtering behavior rather
+    /// than a second implementation of it that could silently drift.
+    #[tool(name = "list_repositories", description = "List repositories the authenticated caller may read")]
+    async fn list_repositories(
+        &self,
+        Parameters(ListRepositoriesParams {}): Parameters<ListRepositoriesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListRepositoriesOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "list_repositories")?;
+
+        let ids = self
+            .metadata
+            .list_all_repository_ids()
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list repositories: {e}"), None))?;
+
+        let mut repositories = Vec::new();
+        for id in ids {
+            if self.authorizer.enforce(&claims, Resource::Repository(id), Action::Read).await.is_err() {
+                continue;
+            }
+            match self.metadata.get_repository(id).await {
+                Ok(repo) => repositories.push(RepositorySummary { id: id.as_uuid(), path: repo.path.to_string() }),
+                // Same "listed a moment ago, gone since -- skip it, don't
+                // fail the whole listing" race `list_repos` itself accepts.
+                Err(_) => continue,
+            }
+        }
+
+        Ok(Json(ListRepositoriesOutput { repositories }))
+    }
+
+    /// Phase 9/9c-1: list the current projected capabilities of a
+    /// repository. This is a read of the platform's parsed OpenSpec model,
+    /// not a fresh markdown parse, so the agent also sees source health and
+    /// the last-good SHA when a later push was malformed.
+    #[tool(name = "list_capabilities", description = "List the projected OpenSpec capabilities in a repository, including projection health")]
+    async fn list_capabilities(
+        &self,
+        Parameters(params): Parameters<ListCapabilitiesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListCapabilitiesOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_capabilities", path: None, resource_ref: "" }).await?;
+        // Task 1.6: an implementation repository resolves to its System's own
+        // specification, so an agent never has to know where the specs live.
+        // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
+        let stored = self
+            .spec
+            .resolve_specs_for(repo_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve the spec projection: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("neither this repository nor its System has a projected OpenSpec tree", None))?;
+        let capabilities = stored
+            .capabilities
+            .into_iter()
+            .map(|capability| CapabilitySummary {
+                key: capability.id,
+                title: capability.title,
+                purpose: capability.purpose,
+                requirement_count: capability.requirements.len(),
+            })
+            .collect();
+        Ok(Json(ListCapabilitiesOutput {
+            source_sha: stored.source_sha,
+            last_good_sha: stored.last_good_sha,
+            parse_error: stored.parse_error,
+            system_registration_out_of_date: stored.system_registration_out_of_date,
+            capabilities,
+        }))
+    }
+
+    /// Phase 9/9c-1: resolve one stable requirement id from the projected
+    /// model, returning its scenarios and owning capability so the agent can
+    /// use the requirement as a traceability root without reading markdown.
+    #[tool(name = "get_requirement", description = "Read one projected OpenSpec requirement by stable or provisional id")]
+    async fn get_requirement(
+        &self,
+        Parameters(params): Parameters<GetRequirementParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetRequirementOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_requirement", path: None, resource_ref: "" }).await?;
+        // Task 1.6: an implementation repository resolves to its System's own
+        // specification, so an agent never has to know where the specs live.
+        // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
+        let stored = self
+            .spec
+            .resolve_specs_for(repo_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve the spec projection: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("neither this repository nor its System has a projected OpenSpec tree", None))?;
+        let found = stored.capabilities.iter().find_map(|capability| {
+            capability
+                .requirements
+                .iter()
+                .find(|requirement| requirement.id.as_str() == params.requirement_key)
+                .map(|requirement| (capability.id.as_str(), requirement))
+        });
+        let Some((capability_key, requirement)) = found else {
+            return Err(McpError::invalid_request(format!("no requirement {:?} exists in the current projection", params.requirement_key), None));
+        };
+        Ok(Json(GetRequirementOutput {
+            requirement: RequirementOutput {
+                id: requirement.id.as_str().to_string(),
+                is_stable: requirement.id.is_stable(),
+                name: requirement.name.clone(),
+                text: requirement.text.clone(),
+                scenarios: requirement.scenarios.iter().map(|scenario| ScenarioOutput { name: scenario.name.clone(), text: scenario.text.clone() }).collect(),
+                capability_key: capability_key.to_string(),
+            },
+        }))
+    }
+
+    /// `add-working-agreement-tool`, task 1.2 (REQ-AGENT-SDD-028/030/031).
+    /// The one call an agent needs to learn *this repository's* working
+    /// agreement before doing anything else -- never a platform default,
+    /// never another repository's rules, and never a copy this platform
+    /// keeps of its own: every call reads `openspec/config.yaml` live off
+    /// `repo_id`'s own tree at the resolved ref, the same way
+    /// `get_file_content` reads any other blob -- then layered under the
+    /// platform-side declarations at repository / organization / deployment
+    /// level (`working_agreement_layers`), so a repository that never
+    /// adopted `openspec/` still gets whatever its organization or the
+    /// deployment declared (REQ-AGENT-SDD-033/034). Every effective slot
+    /// carries where it resolved from.
+    #[tool(
+        name = "get_working_agreement",
+        description = "Get this repository's own working agreement (rules, project context, and how to work with the tools) before doing anything else -- optionally scoped to one artifact type"
+    )]
+    async fn get_working_agreement(
+        &self,
+        Parameters(params): Parameters<GetWorkingAgreementParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetWorkingAgreementOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_working_agreement", path: Some("openspec/config.yaml"), resource_ref: "" }).await?;
+
+        let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let blob = self.git_backend.read_blob_at_path(repo_id, oid, "openspec/config.yaml").await.map_err(|e| McpError::internal_error(format!("failed to read openspec/config.yaml: {e}"), None))?;
+        // No file at all is the same "nothing declared" case as a file
+        // present but empty -- both parse to the same
+        // `WorkingAgreementConfig::default()` (spec::config's own doc).
+        let config = match blob {
+            Some(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| McpError::invalid_request("openspec/config.yaml is not valid UTF-8", None))?;
+                spec::parse_config(&text).map_err(|e| McpError::invalid_request(format!("openspec/config.yaml is malformed: {e}"), None))?
+            }
+            None => spec::WorkingAgreementConfig::default(),
+        };
+
+        let working_agreement = metadata::PostgresWorkingAgreementDeclarationRepository::new(self.db_pool.clone());
+        let layers = working_agreement_layers(config, &working_agreement, repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve the platform-side working agreement: {e}"), None))?;
+        // The one place this shape is assembled -- shared verbatim with
+        // `GET /repos/{id}/working-agreement` so the tool and the route
+        // cannot word the same answer two ways (REQ-AGENT-SDD-032).
+        let resolved = spec::resolve_agreement_layered(&layers, params.artifact_type.as_deref());
+
+        Ok(Json(GetWorkingAgreementOutput {
+            repo_id: params.repo_id,
+            context_source: resolved.context_provenance.map(WorkingAgreementProvenance::from),
+            context: resolved.context,
+            rule: resolved.rule.map(|rule| WorkingAgreementRuleOutput { artifact_type: rule.artifact_type, text: rule.text, source: rule.provenance.into() }),
+            available_artifact_types: resolved
+                .available_artifact_types
+                .into_iter()
+                .map(|t| WorkingAgreementArtifactTypeOutput { artifact_type: t.artifact_type, source: t.provenance.into() })
+                .collect(),
+            has_agreement: resolved.has_agreement,
+            incomplete_reason: resolved.incomplete_reason,
+        }))
+    }
+
+    /// Phase 9g-3: return the same factual impact result exposed by REST.
+    /// The shared service applies repository ACLs independently and never
+    /// guesses from names, embeddings, or source imports.
+    #[tool(name = "get_impact", description = "Find architecture and submodule repositories affected by a repository change")]
+    async fn get_impact(
+        &self,
+        Parameters(params): Parameters<GetImpactParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ImpactAnalysisOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "get_impact")?;
+        let result = self
+            .impact_analysis
+            .analyze(&claims, RepoId::new(params.repo_id), &params.path)
+            .await
+            .map_err(|error| match error {
+                common::Error::Forbidden(_) => McpError::invalid_request("impact target is not readable", None),
+                other => McpError::internal_error(format!("impact analysis failed: {other}"), None),
+            })?;
+        Ok(Json(result))
+    }
+
+    /// Phase 9/9c-1: list System-level changes from the SPEC projection.
+    /// Authorization is deliberately on the System, not on every scoped
+    /// implementation repository: scope is the object the agent is reading.
+    #[tool(name = "list_spec_changes", description = "List projected OpenSpec changes for a System")]
+    async fn list_spec_changes(
+        &self,
+        Parameters(params): Parameters<ListSpecChangesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListSpecChangesOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "list_spec_changes").await?;
+        let changes = self
+            .spec
+            .get_changes(params.system_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list spec changes: {e}"), None))?;
+        Ok(Json(ListSpecChangesOutput {
+            changes: changes
+                .into_iter()
+                .map(|change| SpecChangeSummaryOutput {
+                    slug: change.slug,
+                    title: change.title,
+                    created_from_sha: change.created_from_sha,
+                    archived_at: change.archived_at,
+                    delta_count: change.delta_count,
+                    task_count: change.task_count,
+                })
+                .collect(),
+        }))
+    }
+
+    /// Phase 9/9c-1: read a complete System-level change, including its
+    /// declared scope, mutable execution rows and immutable snapshots.
+    #[tool(name = "get_spec_change", description = "Read one projected OpenSpec change with scope, repository lifecycle and immutable snapshots")]
+    async fn get_spec_change(
+        &self,
+        Parameters(params): Parameters<GetSpecChangeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetSpecChangeOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_spec_change").await?;
+        let change = self
+            .spec
+            .get_change(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let mut lifecycle = Vec::with_capacity(repository_changes.len());
+        for row in repository_changes {
+            lifecycle.push(
+                self.spec
+                    .reconcile_repository_change(params.system_id, &params.slug, row.repo_id)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to reconcile repository change: {e}"), None))?,
+            );
+        }
+        let snapshots = self
+            .spec
+            .list_change_snapshots(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read change snapshots: {e}"), None))?;
+        Ok(Json(GetSpecChangeOutput {
+            slug: change.slug,
+            title: change.title,
+            proposal: change.proposal,
+            created_from_sha: change.created_from_sha,
+            archived_at: change.archived_at,
+            deltas: change
+                .deltas
+                .into_iter()
+                .map(|delta| SpecChangeDeltaOutput {
+                    capability_key: delta.capability_key,
+                    requirement_key: delta.requirement_key,
+                    operation: format!("{:?}", delta.operation).to_uppercase(),
+                    name: delta.name,
+                    text: delta.text,
+                })
+                .collect(),
+            tasks: change
+                .tasks
+                .into_iter()
+                .map(|task| SpecChangeTaskOutput { section: task.section, number: task.number, text: task.text, done: task.done })
+                .collect(),
+            scope: lifecycle.iter().map(|progress| progress.repository_change.repo_id.as_uuid()).collect(),
+            repository_changes: lifecycle
+                .into_iter()
+                .map(|progress| {
+                    let blockers = lifecycle_blockers(&progress);
+                    let repository_change = progress.repository_change;
+                    RepositoryChangeOutput {
+                    id: repository_change.id,
+                    spec_change_id: repository_change.spec_change_id,
+                    repo_id: repository_change.repo_id.as_uuid(),
+                    status: repository_change.status.as_str().to_string(),
+                    task_count: progress.task_count,
+                    completed_task_count: progress.completed_task_count,
+                    artifact_count: progress.artifact_count,
+                    verified_artifact_count: progress.verified_artifact_count,
+                    merge_request_count: progress.merge_request_count,
+                    merged_merge_request_count: progress.merged_merge_request_count,
+                    blockers,
+                    }
+                })
+                .collect(),
+            snapshots: snapshots
+                .into_iter()
+                .map(|snapshot| ChangeSnapshotOutput {
+                    spec_change_id: snapshot.spec_change_id,
+                    repo_id: snapshot.repo_id.as_uuid(),
+                    base_sha: snapshot.base_sha,
+                    taken_at: snapshot.taken_at,
+                })
+                .collect(),
+        }))
+    }
+
+    /// Phase 9e: read the complete trace for a System-level change. The
+    /// System permission reveals the requirement deltas, while every
+    /// implementation repository is filtered independently before its tasks
+    /// or agent artifacts are loaded. This makes the trace useful to a
+    /// coordinator without turning a System membership into repository read
+    /// access.
+    #[tool(name = "get_change_trace", description = "Trace a System change from requirement deltas through repository changes and adopted agent tasks to commits and Merge Requests")]
+    async fn get_change_trace(
+        &self,
+        Parameters(params): Parameters<GetChangeTraceParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetChangeTraceOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_change_trace").await?;
+
+        let change = self
+            .spec
+            .get_change(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+
+        let mut repositories = Vec::new();
+        for repository_change in repository_changes {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
+                continue;
+            }
+            let tasks = self
+                .agent_tasks
+                .list_for_repo(repository_change.repo_id, None)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to read agent tasks: {e}"), None))?
+                .into_iter()
+                .filter(|task| task.repository_change_id == Some(repository_change.id))
+                .map(AgentTaskOutput::from)
+                .collect();
+            let artifacts: Vec<ChangeTraceArtifactOutput> = sqlx::query_as(
+                "SELECT action, resource_ref, subject, token_kind, created_at, repository_change_id, agent_task_id, commit_sha, merge_request_id \
+                 FROM agent_provenance WHERE repository_change_id = $1 ORDER BY created_at",
+            )
+            .bind(repository_change.id)
+            .fetch_all(&self.db_pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read agent trace artifacts: {e}"), None))?;
+            repositories.push(ChangeTraceRepositoryOutput {
+                repo_id: repository_change.repo_id.as_uuid(),
+                repository_change_id: repository_change.id,
+                status: repository_change.status.as_str().to_string(),
+                tasks,
+                artifacts,
+            });
+        }
+
+        Ok(Json(GetChangeTraceOutput {
+            system_id: params.system_id,
+            slug: change.slug,
+            requirements: change
+                .deltas
+                .into_iter()
+                .map(|delta| SpecChangeDeltaOutput {
+                    capability_key: delta.capability_key,
+                    requirement_key: delta.requirement_key,
+                    operation: format!("{:?}", delta.operation).to_uppercase(),
+                    name: delta.name,
+                    text: delta.text,
+                })
+                .collect(),
+            repositories,
+        }))
+    }
+
+    /// Phase 9/9c-2: materializes one System change's source tasks into the
+    /// selected implementation repository's queue. Adoption is idempotent,
+    /// keeps the source-task and repository-change foreign keys, and moves
+    /// that repository's lifecycle row into `IN_PROGRESS` in the same user
+    /// action. Claiming and completing remain the queue's existing atomic
+    /// operations.
+    ///
+    /// User-reported (2026-09-10): an agent called `create_task` to add
+    /// tasks, then `create_agent_run` to start work, and the plain-queue
+    /// tasks it created never showed up under the change's own checklist in
+    /// the spec view -- because they never could. **This is the tool that
+    /// populates that checklist's own "adopted" queue; `create_task` is a
+    /// different, deliberately unlinked concept and cannot do it (see that
+    /// tool's own doc for the full contrast).** Reads its source tasks from
+    /// `openspec/changes/<slug>/tasks.md` **as already-pushed git content**
+    /// (`- [ ] 1.1 some text` / `- [x] done text`, optionally grouped under
+    /// `## <heading>` lines, `crates/spec::change::parse_tasks`'s own
+    /// format) -- it does not invent tasks, it turns real checklist lines
+    /// already in the repository into a claimable queue, one `agent_task`
+    /// row per line, each carrying `spec_change_task_id` (what makes it
+    /// show up nested under its own checklist line in the spec UI/
+    /// `get_spec_change`'s own `tasks[].id`). Fails with a clear message
+    /// ("the change has no tasks to adopt") if `tasks.md` has no checklist
+    /// lines yet -- push one via `propose_file_change` first, then call
+    /// this. Idempotent: adopting the same repository/change pair twice
+    /// does not duplicate rows.
+    #[tool(
+        name = "adopt_spec_change",
+        description = "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This is what makes a task show up nested under its own tasks.md line in the spec view -- create_task does NOT do this, it creates an unrelated, unlinked task. Call this after tasks.md exists in git, before claim_task/create_agent_run for that work."
+    )]
+    async fn adopt_spec_change(
+        &self,
+        Parameters(params): Parameters<AdoptSpecChangeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<AdoptSpecChangeOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Write, "adopt_spec_change").await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "adopt_spec_change", path: None, resource_ref: "" }).await?;
+
+        let repository_change = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?
+            .into_iter()
+            .find(|row| row.repo_id == repo_id)
+            .ok_or_else(|| McpError::invalid_request(format!("repository {repo_id} is not in change {:?} scope", params.slug), None))?;
+
+        let tasks = self
+            .agent_tasks
+            .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &params.slug, &claims.subject)
+            .await
+            .map_err(Self::map_task_error)?;
+        if tasks.is_empty() {
+            return Err(McpError::invalid_request("the change has no tasks to adopt", None));
+        }
+        let active = self
+            .spec
+            .mark_repository_change_in_progress(params.system_id, &params.slug, repo_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to start repository change: {e}"), None))?;
+        Ok(Json(AdoptSpecChangeOutput {
+            repo_id: repo_id.as_uuid(),
+            repository_change_id: active.id,
+            repository_change_status: active.status.as_str().to_string(),
+            tasks: tasks.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    /// `agent-writes-carry-their-trace` (REQ-AGENT-SDD-036): establishes
+    /// this repository's standing `operations` change -- the home for
+    /// ad-hoc agent work (test fixes, infra, tooling) that changes no
+    /// behaviour contract and so does not deserve its own
+    /// `openspec/changes/<slug>/` directory. Idempotent: one per
+    /// repository. After this, `create_task(repository_change_id = ...)`
+    /// per work item, then `create_agent_run` and the write tools, so the
+    /// write carries its trace. `Write` on the repository -- an agent can
+    /// establish it itself, no admin.
+    #[tool(
+        name = "ensure_operations_change",
+        description = "Establish (idempotently) this repository's standing 'operations' change -- the home for ad-hoc agent work (tests, infra, tooling) that has no behaviour-contract change and no openspec/changes/<slug>/ directory. Returns its repository_change_id; create a task under it per work item with create_task, then create_agent_run, so an agent write carries its trace."
+    )]
+    async fn ensure_operations_change(
+        &self,
+        Parameters(params): Parameters<EnsureOperationsChangeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<EnsureOperationsChangeOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "ensure_operations_change", path: None, resource_ref: "" }).await?;
+        let operations = self
+            .spec
+            .ensure_operations_change(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to ensure the operations change: {e}"), None))?;
+        Ok(Json(EnsureOperationsChangeOutput { repo_id: params.repo_id, repository_change_id: operations.id }))
+    }
+
+    /// Phase 9/9c-3: gives a coordinator one traceability-aware view of the
+    /// adopted queue for a System change. Repository ACLs are applied to each
+    /// group independently, so System visibility cannot be used to enumerate
+    /// tasks from an implementation repository the caller cannot read.
+    #[tool(name = "list_change_tasks", description = "List adopted agent tasks for a System change, grouped by readable repository")]
+    async fn list_change_tasks(
+        &self,
+        Parameters(params): Parameters<ListChangeTasksParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListChangeTasksOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "list_change_tasks").await?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let mut repositories = Vec::new();
+        for repository_change in repository_changes {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
+                continue;
+            }
+            let tasks = self
+                .agent_tasks
+                .list_for_repo(repository_change.repo_id, None)
+                .await
+                .map_err(Self::map_task_error)?
+                .into_iter()
+                .filter(|task| task.repository_change_id == Some(repository_change.id))
+                .map(Into::into)
+                .collect();
+            repositories.push(ChangeRepositoryTasksOutput {
+                repo_id: repository_change.repo_id.as_uuid(),
+                repository_change_id: repository_change.id,
+                repository_change_status: repository_change.status.as_str().to_string(),
+                tasks,
+            });
+        }
+        Ok(Json(ListChangeTasksOutput { slug: params.slug, repositories }))
+    }
+
+    /// Phase 9/9d-1: reports whether each readable implementation repository
+    /// in a System change still points at its immutable snapshot baseline.
+    /// This deliberately performs live Git reads instead of trusting a
+    /// cached commit-index row: a workspace coordinator needs the current
+    /// branch tip, including changes that arrived after the snapshot.
+    #[tool(name = "get_workspace_status", description = "Compare readable repositories in a System change with their immutable snapshot baselines")]
+    async fn get_workspace_status(
+        &self,
+        Parameters(params): Parameters<GetWorkspaceStatusParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetWorkspaceStatusOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_workspace_status").await?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let snapshots = self
+            .spec
+            .list_change_snapshots(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace snapshot: {e}"), None))?;
+        let baselines: HashMap<Uuid, String> = snapshots.into_iter().map(|snapshot| (snapshot.repo_id.as_uuid(), snapshot.base_sha)).collect();
+        let mut repositories = Vec::new();
+        for repository_change in repository_changes {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
+                continue;
+            }
+            let default_branch = self
+                .git_backend
+                .resolve_head(repository_change.repo_id)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to resolve repository default branch: {e}"), None))?;
+            let current_sha = if let Some(branch) = &default_branch {
+                let ref_name = format!("refs/heads/{branch}");
+                self.git_backend
+                    .list_refs(repository_change.repo_id)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to list repository refs: {e}"), None))?
+                    .into_iter()
+                    .find(|reference| reference.name == ref_name)
+                    .map(|reference| reference.target.to_string())
+            } else {
+                None
+            };
+            let baseline_sha = baselines.get(&repository_change.repo_id.as_uuid()).cloned();
+            let diverged = workspace_diverged(baseline_sha.as_deref(), current_sha.as_deref());
+            repositories.push(WorkspaceRepositoryStatusOutput {
+                repo_id: repository_change.repo_id.as_uuid(),
+                repository_change_id: repository_change.id,
+                repository_change_status: repository_change.status.as_str().to_string(),
+                default_branch,
+                baseline_sha,
+                current_sha,
+                diverged,
+            });
+        }
+        Ok(Json(GetWorkspaceStatusOutput { slug: params.slug, repositories }))
+    }
+
+    #[tool(name = "create_workspace", description = "Create or resume a durable coordinated workspace with one baseline branch per repository in a System change")]
+    async fn create_workspace(
+        &self,
+        Parameters(params): Parameters<CreateWorkspaceParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<CreateWorkspaceOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Write, "create_workspace").await?;
+        validate_workspace_component(&params.workspace_key, "workspace_key")?;
+        let branch_prefix = params.branch_prefix.unwrap_or_else(|| "agent/workspace".to_string());
+        validate_workspace_branch_prefix(&branch_prefix)?;
+        if self.spec.get_change(params.system_id, &params.slug).await.map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?.is_none() {
+            return Err(McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None));
+        }
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+            .bind(params.system_id).bind(&params.slug).fetch_one(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve spec change identity: {e}"), None))?;
+        let repository_changes = self.spec.list_repository_changes(params.system_id, &params.slug).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace scope: {e}"), None))?;
+        if repository_changes.is_empty() {
+            return Err(McpError::invalid_request("this change has no implementation repositories in scope", None));
+        }
+        let snapshots = self.spec.list_change_snapshots(params.system_id, &params.slug).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace snapshots: {e}"), None))?;
+        let baselines: HashMap<Uuid, String> = snapshots.into_iter().map(|snapshot| (snapshot.repo_id.as_uuid(), snapshot.base_sha)).collect();
+        let workspace_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) \
+             VALUES ($1, $2, $3, $4, $5, 'CREATING', $6) \
+             ON CONFLICT (system_id, spec_change_id, workspace_key) DO UPDATE SET updated_at = now() RETURNING id",
+        ).bind(Uuid::new_v4()).bind(params.system_id).bind(spec_change_id).bind(&params.workspace_key).bind(&branch_prefix).bind(&claims.subject)
+            .fetch_one(&self.db_pool).await.map_err(|e| McpError::internal_error(format!("failed to create workspace identity: {e}"), None))?;
+        let stored_prefix: String = sqlx::query_scalar("SELECT branch_prefix FROM agent_workspace WHERE id = $1").bind(workspace_id).fetch_one(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace identity: {e}"), None))?;
+        if stored_prefix != branch_prefix {
+            return Err(McpError::invalid_request(format!("workspace_key {:?} already belongs to a workspace with branch_prefix {:?}", params.workspace_key, stored_prefix), None));
+        }
+        let branch_name = format!("{stored_prefix}/{}/{}", params.slug, params.workspace_key);
+        for repository_change in &repository_changes {
+            sqlx::query(
+                "INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, baseline_sha, status) \
+                 VALUES ($1, $2, $3, $4, $5, 'PENDING') \
+                 ON CONFLICT (workspace_id, repo_id) DO UPDATE SET baseline_sha = COALESCE(agent_workspace_repository.baseline_sha, EXCLUDED.baseline_sha), updated_at = now()",
+            ).bind(workspace_id).bind(repository_change.id).bind(repository_change.repo_id.as_uuid()).bind(&branch_name).bind(baselines.get(&repository_change.repo_id.as_uuid()))
                 .execute(&self.db_pool).await.map_err(|e| McpError::internal_error(format!("failed to record workspace repository: {e}"), None))?;
         }
         for repository_change in &repository_changes {
