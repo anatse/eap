@@ -125,4 +125,5 @@
     <include file="0111-agent-checkpoint-retention.sql" relativeToChangelogFile="true"/>
     <include file="0112-agent-run-fence.sql" relativeToChangelogFile="true"/>
     <include file="0113-agent-task-budget.sql" relativeToChangelogFile="true"/>
+    <include file="0114-external-operation-journal.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

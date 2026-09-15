@@ -2,6 +2,87 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Durable state for an action whose side effect is owned by an external
+/// system. `Unknown` is deliberately not retryable: the response may have
+/// been lost after the provider committed the side effect.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalOperationStatus {
+    IntentRecorded,
+    Submitted,
+    Unknown,
+    Succeeded,
+    Failed,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ExternalOperation {
+    pub operation_id: String,
+    pub dedup_key: String,
+    pub scope: String,
+    pub permission: String,
+    pub params_digest: String,
+    pub status: ExternalOperationStatus,
+    pub external_job_id: Option<String>,
+    pub provenance: Option<String>,
+}
+
+impl ExternalOperation {
+    /// Records the intent before any network request is made.
+    pub fn intent(operation_id: impl Into<String>, dedup_key: impl Into<String>, scope: impl Into<String>, permission: impl Into<String>, params_digest: impl Into<String>) -> Self {
+        Self { operation_id: operation_id.into(), dedup_key: dedup_key.into(), scope: scope.into(), permission: permission.into(), params_digest: params_digest.into(), status: ExternalOperationStatus::IntentRecorded, external_job_id: None, provenance: None }
+    }
+    pub fn submitted(&mut self, external_job_id: impl Into<String>, provenance: impl Into<String>) {
+        self.external_job_id = Some(external_job_id.into());
+        self.provenance = Some(provenance.into());
+        self.status = ExternalOperationStatus::Submitted;
+    }
+    pub fn response_lost(&mut self) { self.status = ExternalOperationStatus::Unknown; }
+    /// A blind retry is never a valid recovery from an unknown outcome.
+    pub fn reconcile(&mut self, result: ReconcileResult) -> ReconcileDecision {
+        match result {
+            ReconcileResult::Confirmed { external_job_id, provenance } => {
+                if provenance != self.operation_id && provenance != self.dedup_key {
+                    self.status = ExternalOperationStatus::Blocked;
+                    ReconcileDecision::Block("external result provenance mismatch".into())
+                } else {
+                    self.external_job_id = Some(external_job_id);
+                    self.provenance = Some(provenance);
+                    self.status = ExternalOperationStatus::Succeeded;
+                    ReconcileDecision::Complete
+                }
+            }
+            ReconcileResult::NotFound if self.status == ExternalOperationStatus::Unknown => ReconcileDecision::RetryWithSameDedupKey,
+            ReconcileResult::NotFound => ReconcileDecision::Block("operation is not in an unknown state".into()),
+            ReconcileResult::Unknown(reason) => {
+                self.status = ExternalOperationStatus::Unknown;
+                ReconcileDecision::Block(reason)
+            }
+        }
+    }
+    /// Repeated callbacks are accepted only for this operation and its recorded deduplication key.
+    pub fn accept_callback(&mut self, dedup_key: &str, provenance: &str) -> CallbackDecision {
+        if dedup_key != self.dedup_key || (provenance != self.operation_id && provenance != self.dedup_key) {
+            self.status = ExternalOperationStatus::Blocked;
+            return CallbackDecision::Reject("callback provenance mismatch".into());
+        }
+        if matches!(self.status, ExternalOperationStatus::Succeeded | ExternalOperationStatus::Failed) {
+            return CallbackDecision::Duplicate;
+        }
+        self.provenance = Some(provenance.to_owned());
+        self.status = ExternalOperationStatus::Succeeded;
+        CallbackDecision::Apply
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReconcileResult { Confirmed { external_job_id: String, provenance: String }, NotFound, Unknown(String) }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReconcileDecision { Complete, RetryWithSameDedupKey, Block(String) }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CallbackDecision { Apply, Duplicate, Reject(String) }
+
+
 /// Minimum isolation that a task may require from a managed worker.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -443,6 +524,26 @@ pub enum ConfigError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn external_unknown_result_requires_same_key_reconcile() {
+        let mut operation = ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
+        operation.response_lost();
+        assert_eq!(operation.reconcile(ReconcileResult::NotFound), ReconcileDecision::RetryWithSameDedupKey);
+    }
+    #[test]
+    fn external_confirmation_and_duplicate_callback_are_idempotent() {
+        let mut operation = ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
+        operation.response_lost();
+        assert_eq!(operation.reconcile(ReconcileResult::Confirmed { external_job_id: "job-7".into(), provenance: "op-1".into() }), ReconcileDecision::Complete);
+        assert_eq!(operation.accept_callback("dedup-1", "op-1"), CallbackDecision::Duplicate);
+    }
+    #[test]
+    fn external_provenance_mismatch_is_blocked() {
+        let mut operation = ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
+        operation.response_lost();
+        assert!(matches!(operation.reconcile(ReconcileResult::Confirmed { external_job_id: "job-7".into(), provenance: "other".into() }), ReconcileDecision::Block(_)));
+    }
+
     use super::*;
 
     #[test]
