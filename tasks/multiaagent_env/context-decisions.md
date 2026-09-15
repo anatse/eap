@@ -263,3 +263,11 @@ Live smoke managed-последовательности также пройде�
 digest, ресурсы, deadline, service account и явный `runtimeClass` для Kata.
 Автоматический вызов adapter из event loop пока не включён до появления
 platform grant и полной reconciliation boundary.
+
+15 сентября продолжение работы по OpenSpec начато с `agent-work-continuity` 2.1:
+checkpoint должен хранить не только JSON-манифест, но и проверяемые внешние
+артефакты через настоящий BlobStore, с ACL на чтение и безопасным восстановлением.
+Предыдущий managed-controller не помечен DONE задним числом: его задачи зависят
+от ещё не реализованного профиля и grant-контракта. Operational-исправление
+ONNX Runtime (`dfb12d43`) и clippy-cleanup (`9096bb09`) доставлены отдельным MR и
+не изменяют статус OpenSpec-задач.
