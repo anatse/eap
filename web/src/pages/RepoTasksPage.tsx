@@ -381,6 +381,10 @@ function BlockingBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
   const [open, setOpen] = useState(false);
   const [blockedTasks, setBlockedTasks] = useState<DependencyTaskInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The reverse endpoint exposes the durable dependency edge, including
+  // dependents that are no longer waiting. Only an actually blocked
+  // dependent means this task is an active blocker.
+  const activeBlockedTasks = blockedTasks?.filter((task) => task.status === "blocked") ?? null;
 
   useEffect(() => {
     if (blockedTasks !== null || error !== null) return;
@@ -398,7 +402,7 @@ function BlockingBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
     };
   }, [blockedTasks, error, repoId, taskId]);
 
-  if (blockedTasks === null || blockedTasks.length === 0 || error !== null) return null;
+  if (activeBlockedTasks === null || activeBlockedTasks.length === 0 || error !== null) return null;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -411,7 +415,7 @@ function BlockingBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
       <PopoverContent className="w-72">
         <p className="mb-2 text-xs font-medium text-muted-foreground">{t("repo_tasks_page.blocking_title")}</p>
         <ul className="flex flex-col gap-1.5">
-          {blockedTasks.map((blocked) => (
+          {activeBlockedTasks.map((blocked) => (
             <li key={blocked.id} className="flex items-center justify-between gap-2 text-xs">
               <span className="min-w-0 truncate">{blocked.title}</span>
               <Badge variant="secondary" className="shrink-0 capitalize">
