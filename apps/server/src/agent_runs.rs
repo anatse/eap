@@ -297,6 +297,16 @@ pub struct AgentRunPolicyApprovalResponse {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
+#[derive(Debug, Serialize)]
+struct AgentRunPolicyApprovalError {
+    code: &'static str,
+    message: String,
+    run_id: Uuid,
+    run_status: &'static str,
+    policy_evaluation_id: Uuid,
+    next_action: &'static str,
+}
+
 fn error_response(error: Error) -> Response {
     match error {
         Error::NotFound(message) => (StatusCode::NOT_FOUND, message).into_response(),
@@ -628,7 +638,10 @@ pub async fn list_pending_agent_run_policy_evaluations(
          FROM agent_run_policy_evaluation e
          JOIN agent_run r ON r.id = e.agent_run_id
          LEFT JOIN agent_run_policy_approval a ON a.agent_run_id = e.agent_run_id AND a.policy_evaluation_id = e.id
-         WHERE r.repo_id = $1 AND e.verdict IN ('human_gate', 'escalate') AND a.id IS NULL
+         WHERE r.repo_id = $1
+           AND r.status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+           AND e.verdict IN ('human_gate', 'escalate')
+           AND a.id IS NULL
          ORDER BY e.created_at ASC",
     )
     .bind(repo_id.as_uuid())
@@ -659,7 +672,17 @@ pub async fn approve_agent_run_policy(
         Err(error) => return error_response(error),
     };
     if run.status.is_terminal() {
-        return (StatusCode::CONFLICT, "cannot approve a terminal Agent Run").into_response();
+        return (
+            StatusCode::CONFLICT,
+            Json(AgentRunPolicyApprovalError {
+                code: "agent_run_terminal",
+                message: format!("Agent Run {run_id} is already terminal ({})", run.status.as_str()),
+                run_id,
+                run_status: run.status.as_str(),
+                policy_evaluation_id: request.policy_evaluation_id,
+                next_action: "create a new Agent Run and retry the operation",
+            }),
+        ).into_response();
     }
     let evaluation: Option<(Uuid, String, String, String, String)> = match sqlx::query_as(
         "SELECT id, action, verdict, risk_class, facts_hash
