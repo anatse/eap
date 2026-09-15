@@ -400,7 +400,7 @@ async fn publish_mr_updated(state: &AppState, mr: &MergeRequest) {
 /// `MERGE_REQUEST_UPDATED_TOPIC` but never carry this one.
 async fn review_requested_context(state: &AppState, mr: &MergeRequest) -> Option<events::ReviewRequestedContext> {
     type ChangeRow = (Uuid, Uuid, Uuid, String, Option<String>);
-    let Some((system_id, spec_change_id, repository_change_id, change_slug, change_title)): Option<ChangeRow> = sqlx::query_as(
+    let (system_id, spec_change_id, repository_change_id, change_slug, change_title): ChangeRow = sqlx::query_as(
         "SELECT sc.system_id, sc.id, rc.id, sc.slug, sc.title          FROM agent_provenance ap          JOIN repository_change rc ON rc.id = ap.repository_change_id          JOIN spec_change sc ON sc.id = rc.spec_change_id          WHERE ap.merge_request_id = $1 AND rc.repo_id = $2          ORDER BY ap.created_at DESC LIMIT 1",
     )
     .bind(mr.id)
@@ -408,9 +408,7 @@ async fn review_requested_context(state: &AppState, mr: &MergeRequest) -> Option
     .fetch_optional(&state.db_pool)
     .await
     .ok()
-    .flatten() else {
-        return None;
-    };
+    .flatten()?;
 
     type RequirementRow = (String, String, String, String, String);
     let requirements: Vec<RequirementRow> = match sqlx::query_as(

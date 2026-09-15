@@ -1562,14 +1562,13 @@ impl AgentGateway {
     /// Deduplication is performed atomically by the metadata repository so
     /// REST and MCP feedback races have the same result.
     async fn create_review_follow_up_task(&self, mr: &MergeRequest) -> Result<(), McpError> {
-        match self
+        if let Some(task) = self
             .agent_tasks
             .create_review_follow_up(mr.target_repo_id, mr.id, &mr.author_subject)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to create review follow-up task: {e}"), None))?
         {
-            Some(task) => self.publish_task_status_changed(&task, "created").await,
-            None => {}
+            self.publish_task_status_changed(&task, "created").await;
         }
         Ok(())
     }
@@ -7728,7 +7727,7 @@ impl AgentGateway {
     /// `null`, never as an invented or partial pack.
     async fn review_requested_context(&self, mr_id: Uuid, repo_id: RepoId) -> Option<serde_json::Value> {
         type ChangeRow = (Uuid, Uuid, Uuid, String, Option<String>);
-        let Some((system_id, spec_change_id, repository_change_id, change_slug, change_title)): Option<ChangeRow> = sqlx::query_as(
+        let (system_id, spec_change_id, repository_change_id, change_slug, change_title): ChangeRow = sqlx::query_as(
             "SELECT sc.system_id, sc.id, rc.id, sc.slug, sc.title              FROM agent_provenance ap              JOIN repository_change rc ON rc.id = ap.repository_change_id              JOIN spec_change sc ON sc.id = rc.spec_change_id              WHERE ap.merge_request_id = $1 AND rc.repo_id = $2              ORDER BY ap.created_at DESC LIMIT 1",
         )
         .bind(mr_id)
@@ -7736,9 +7735,7 @@ impl AgentGateway {
         .fetch_optional(&self.db_pool)
         .await
         .ok()
-        .flatten() else {
-            return None;
-        };
+        .flatten()?;
 
         type RequirementRow = (String, String, String, String, String);
         let requirements: Vec<RequirementRow> = sqlx::query_as(
