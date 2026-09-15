@@ -520,6 +520,8 @@ impl FastEmbedEmbedder {
 /// so a partial mount fails with the missing filename instead of triggering a
 /// hidden network download.
 fn load_local_embedding_model(model_dir: &Path, intra_threads: usize) -> Result<fastembed::TextEmbedding> {
+    configure_onnx_runtime(intra_threads);
+
     fn read_required(model_dir: &Path, candidates: &[&str], label: &str) -> Result<Vec<u8>> {
         for relative in candidates {
             let path = model_dir.join(relative);
@@ -549,6 +551,40 @@ fn load_local_embedding_model(model_dir: &Path, intra_threads: usize) -> Result<
     let options = fastembed::InitOptionsUserDefined::new().with_intra_threads(intra_threads);
     fastembed::TextEmbedding::try_new_from_user_defined(model, options)
         .map_err(|error| Error::Other(format!("failed to load the local embedding model bundle at {}: {error}", model_dir.display())))
+}
+
+/// Configure the process-global ONNX Runtime pool before fastembed creates its
+/// first session. fastembed exposes the intra-op session setting, but not the
+/// global pool's inter-op or spin controls. Without this, idle inference
+/// workers can busy-wait indefinitely in a long-lived server.
+fn configure_onnx_runtime(intra_threads: usize) {
+    static CONFIGURED: std::sync::Once = std::sync::Once::new();
+    CONFIGURED.call_once(|| {
+        let options = match ort::environment::GlobalThreadPoolOptions::default().with_intra_threads(intra_threads.max(1)) {
+            Ok(options) => options,
+            Err(error) => {
+                tracing::warn!(%error, "failed to configure ONNX Runtime intra-op thread pool");
+                return;
+            }
+        };
+        let options = match options.with_inter_threads(1) {
+            Ok(options) => options,
+            Err(error) => {
+                tracing::warn!(%error, "failed to configure ONNX Runtime inter-op thread pool");
+                return;
+            }
+        };
+        let options = match options.with_spin_control(false) {
+            Ok(options) => options,
+            Err(error) => {
+                tracing::warn!(%error, "failed to disable ONNX Runtime thread spinning");
+                return;
+            }
+        };
+        if !ort::init().with_global_thread_pool(options).commit() {
+            tracing::debug!("ONNX Runtime environment was already configured");
+        }
+    });
 }
 
 /// The sequence length `fastembed` truncates every passage to for this

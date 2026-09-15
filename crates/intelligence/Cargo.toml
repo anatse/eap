@@ -38,6 +38,10 @@ async-trait = "0.1"
 # of this crate's own code -- a real 384-dim embedding came back, the
 # same "spike before committing" discipline 7B's own SCIP work used.
 fastembed = "6"
+# Keep ONNX Runtime's process-global pool bounded and non-spinning for the
+# long-lived server; fastembed does not expose these session-wide controls.
+ort = "2.0.0-rc.13"
+tracing = "0.1"
 # The real, official pgvector Rust crate -- `sqlx` feature gives
 # `pgvector::Vector` a real `sqlx::Type`/`Encode`/`Decode` impl for
 # Postgres's own `vector` column type, so embeddings bind/read like any
