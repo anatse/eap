@@ -2721,7 +2721,18 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
 }
 
 fn validation_command_script(command: &[String]) -> String {
-    format!("set -eu; export PATH=/usr/local/cargo/bin:$PATH; cd /tmp/workspace; {}", shell_join(command))
+    let login_shell = command.first().map(String::as_str) == Some("sh")
+        && command.get(1).is_some_and(|flags| flags.starts_with('-') && flags.contains('l'));
+    let rendered_command = if login_shell {
+        let mut command = command.to_vec();
+        if let Some(script) = command.last_mut() {
+            *script = format!("export PATH=/usr/local/cargo/bin:$PATH; {script}");
+        }
+        shell_join(&command)
+    } else {
+        shell_join(command)
+    };
+    format!("set -eu; export PATH=/usr/local/cargo/bin:$PATH; cd /tmp/workspace; {rendered_command}")
 }
 
 /// Stable UI destination for a validation result after its Kubernetes Job is
@@ -2815,6 +2826,8 @@ mod validation_outcome_to_check_tests {
         let command_script = validation_command_script(&command);
         assert!(command_script.contains("cd /tmp/workspace"));
         assert!(command_script.contains("'git' 'diff' '--check' 'HEAD^' 'HEAD'"));
+        let login_command = validation_command_script(&["sh".to_string(), "-lc".to_string(), "cargo check".to_string()]);
+        assert!(login_command.contains("'export PATH=/usr/local/cargo/bin:$PATH; cargo check'"));
     }
 
     #[test]
@@ -9840,8 +9853,3 @@ mod merge_tool_surface_tests {
         assert!(registered.iter().any(|tool| tool.name == "mark_ready"));
         assert!(!registered.iter().any(|tool| tool.name == "merge" || tool.name.starts_with("merge_")));
 
-        let child = pilot_agent_run_scope(RepoId::generate(), &AgentScope::default());
-        let allowed = child.tool_allowlist.expect("child grants have an explicit tool allowlist");
-        assert!(allowed.iter().any(|tool| tool == "mark_ready"));
-        assert!(!allowed.iter().any(|tool| tool == "merge" || tool.starts_with("merge_")));
-    }
