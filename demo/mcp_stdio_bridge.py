@@ -15,6 +15,7 @@ MCP_URL = os.environ.get("EGP_MCP_URL", "")
 BEARER_TOKEN = os.environ.get("EGP_MCP_BEARER_TOKEN", "")
 INSECURE_TLS = os.environ.get("EGP_MCP_INSECURE_TLS", "false").lower() == "true"
 SESSION_ID: str | None = None
+INITIALIZE_MESSAGE: dict | None = None
 
 
 def write_message(message: dict) -> None:
@@ -26,10 +27,8 @@ def error_response(message: dict, code: int, text: str) -> dict:
     return {"jsonrpc": "2.0", "id": message.get("id"), "error": {"code": code, "message": text}}
 
 
-def remote_call(message: dict) -> dict:
+def remote_call_once(message: dict) -> dict:
     global SESSION_ID
-    if not MCP_URL or not BEARER_TOKEN:
-        raise RuntimeError("EGP_MCP_URL and EGP_MCP_BEARER_TOKEN are required")
     headers = {
         "Host": "127.0.0.1",
         "Content-Type": "application/json",
@@ -49,16 +48,51 @@ def remote_call(message: dict) -> dict:
         with urllib.request.urlopen(request, context=tls_context, timeout=120) as response:
             SESSION_ID = response.headers.get("mcp-session-id") or SESSION_ID
             raw = response.read().decode("utf-8")
+    except urllib.error.HTTPError:
+        raise
     except (urllib.error.URLError, TimeoutError) as exc:
         raise RuntimeError(f"remote MCP request failed: {exc}") from exc
     data_events = [line[6:] for line in raw.splitlines() if line.startswith("data: ") and line[6:]]
     payload = data_events[-1] if data_events else raw.strip()
     if not payload:
+        if "id" not in message:
+            return {}
         raise RuntimeError("remote MCP returned an empty response")
     result = json.loads(payload)
     if not isinstance(result, dict):
         raise RuntimeError("remote MCP returned a non-object JSON response")
     return result
+
+
+def remote_call(message: dict) -> dict:
+    global INITIALIZE_MESSAGE, SESSION_ID
+    if not MCP_URL or not BEARER_TOKEN:
+        raise RuntimeError("EGP_MCP_URL and EGP_MCP_BEARER_TOKEN are required")
+    if message.get("method") == "initialize":
+        INITIALIZE_MESSAGE = message.copy()
+    try:
+        return remote_call_once(message)
+    except urllib.error.HTTPError as exc:
+        can_recover = (
+            exc.code == 404
+            and SESSION_ID is not None
+            and INITIALIZE_MESSAGE is not None
+            and message.get("method") != "initialize"
+        )
+        if not can_recover:
+            raise RuntimeError(f"remote MCP request failed: {exc}") from exc
+
+        # Streamable HTTP sessions are server-local. A backend restart or
+        # session eviction invalidates the id retained by this long-lived
+        # stdio bridge. Recreate the upstream session transparently and retry
+        # the interrupted request exactly once.
+        SESSION_ID = None
+        remote_call_once(INITIALIZE_MESSAGE)
+        remote_call_once({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        try:
+            return remote_call_once(message)
+        except urllib.error.HTTPError as retry_exc:
+            raise RuntimeError(f"remote MCP request failed after session recovery: {retry_exc}") from retry_exc
 
 
 def main() -> int:
