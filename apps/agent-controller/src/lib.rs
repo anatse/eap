@@ -1,5 +1,8 @@
 //! Runtime boundary for the optional managed-agent controller process.
 
+mod external_http;
+pub use external_http::{ExternalHttpAdapter, ExternalHttpFault, ExternalHttpResponse, ExternalHttpSubmission};
+
 use agent_controller_core::ControllerConfig;
 use futures_util::StreamExt;
 use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, ListParams, PostParams};
