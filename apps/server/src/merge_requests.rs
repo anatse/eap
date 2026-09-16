@@ -1611,7 +1611,7 @@ pub async fn get_codeowners_for_mr(State(state): State<AppState>, headers: Heade
         Err(e) => return error_response(e),
     };
 
-    let diff = match state.git_backend.diff_tree(target_repo_id, target_tip.clone(), source_tip).await {
+    let diff = match state.git_backend.diff_tree(target_repo_id, target_tip.clone(), source_tip, git::DiffBudget::unlimited()).await {
         Ok(diff) => diff,
         Err(e) => return error_response(e),
     };
@@ -1747,7 +1747,7 @@ pub async fn get_mr_diff(State(state): State<AppState>, headers: HeaderMap, Path
         Err(e) => return error_response(e),
     };
 
-    match state.git_backend.diff_tree(target_repo_id, target_tip.clone(), source_tip.clone()).await {
+    match state.git_backend.diff_tree(target_repo_id, target_tip.clone(), source_tip.clone(), git::DiffBudget::unlimited()).await {
         Ok(diff) => {
             let files: Vec<FileChangeResponse> = diff.files.into_iter().map(FileChangeResponse::from).collect();
             Json(MrDiffResponse { target_oid: target_tip.to_string(), source_oid: source_tip.to_string(), files }).into_response()

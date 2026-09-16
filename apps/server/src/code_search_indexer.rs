@@ -267,7 +267,7 @@ pub(crate) async fn index(git_backend: &dyn GitBackend, file_content_index: &Fil
         }
     };
 
-    let diff = match git_backend.diff_tree(repo_id, old_oid, new_oid.clone()).await {
+    let diff = match git_backend.diff_tree(repo_id, old_oid, new_oid.clone(), git::DiffBudget::unlimited()).await {
         Ok(diff) => diff,
         Err(e) => return HandlerOutcome::Retry(format!("diff_tree failed for repo {repo_id}: {e}")),
     };
@@ -353,7 +353,7 @@ pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, gi
             continue; // raced with a concurrent branch delete -- ordinary, not an error
         };
         let empty_tree = Oid::new(git::EMPTY_TREE_OID.to_string()).expect("EMPTY_TREE_OID is a hardcoded, always-valid constant");
-        let diff = match git_backend.diff_tree(repo_id, empty_tree, tip.clone()).await {
+        let diff = match git_backend.diff_tree(repo_id, empty_tree, tip.clone(), git::DiffBudget::unlimited()).await {
             Ok(diff) => diff,
             Err(e) => {
                 tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: diff_tree failed, skipping this repository");

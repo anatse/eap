@@ -50,6 +50,52 @@ pub struct PackStream(pub Vec<u8>);
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TreeDiff {
     pub files: Vec<FileChange>,
+    /// REQ-OPS-010: at least one file's line content was left out because
+    /// [`DiffBudget`] ran out. The file list itself is always complete, so
+    /// this is the only way a caller can tell "nothing more changed" apart
+    /// from "we stopped paying for content."
+    pub truncated: bool,
+}
+
+/// REQ-OPS-010: how much blob content one tree diff may read in order to
+/// build line hunks. The bound exists because the hunks are the expensive
+/// part: a tree that adds a vendored dependency directory turns into
+/// millions of individually allocated [`DiffLine::content`] strings, and a
+/// single request then costs gigabytes.
+///
+/// The budget is checked against each blob's *header* size before its data
+/// is read, never after the hunks already exist — a limit applied after
+/// materialisation would leave the peak exactly where it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffBudget {
+    /// Total bytes of blob content this diff may read. A file whose old and
+    /// new blobs would not fit in what is left is returned with its path and
+    /// change kind but no hunks, marked [`FileChange::truncated`].
+    pub max_content_bytes: u64,
+}
+
+impl DiffBudget {
+    /// Enough for an ordinary review diff — a few thousand changed lines —
+    /// while a vendored tree or a generated lockfile dump hits the bound.
+    pub const DEFAULT_MAX_CONTENT_BYTES: u64 = 4 * 1024 * 1024;
+
+    pub fn new(max_content_bytes: u64) -> Self {
+        Self { max_content_bytes }
+    }
+
+    /// For the callers that genuinely need every byte (indexing a
+    /// repository's whole content, not showing it to a human). Named, so
+    /// that "this call is unbounded" is a visible decision at the call site
+    /// rather than the silent default it used to be.
+    pub fn unlimited() -> Self {
+        Self { max_content_bytes: u64::MAX }
+    }
+}
+
+impl Default for DiffBudget {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_MAX_CONTENT_BYTES)
+    }
 }
 
 /// What kind of change happened to one path between the two trees.
@@ -82,6 +128,12 @@ pub struct FileChange {
     pub new_oid: Option<Oid>,
     pub is_binary: bool,
     pub hunks: Vec<DiffHunk>,
+    /// REQ-OPS-010: this path changed, but its content was not read because
+    /// the [`DiffBudget`] was already spent. `hunks` is empty for the same
+    /// reason a binary file's is, so a caller must check this before
+    /// rendering "no content changes". `is_binary` is `false` here because
+    /// nothing was read to decide it — not because the file is known text.
+    pub truncated: bool,
 }
 
 /// One unified-diff-style hunk — the same shape `git diff`'s own
@@ -310,7 +362,12 @@ pub trait GitBackend: Send + Sync {
     /// `similar` for line-level hunks on non-binary content. In-process,
     /// no subprocess — this is exactly the read-shaped operation §6 names
     /// gitoxide as the right engine for.
-    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>;
+    ///
+    /// `budget` (REQ-OPS-010) bounds the blob content this call may read to
+    /// build hunks. The changed-path list is unaffected by it: every changed
+    /// path is always returned, with [`FileChange::truncated`] marking the
+    /// ones whose content was skipped.
+    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget) -> Result<TreeDiff>;
     /// Implemented for P2-5 — reads one file's raw bytes out of the tree
     /// `commit_or_tree` resolves to (a commit peels to its tree, matching
     /// `diff_tree`'s own endpoints), via `gix`'s in-process tree lookup —

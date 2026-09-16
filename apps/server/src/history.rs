@@ -306,7 +306,7 @@ pub async fn get_commit_diff(State(state): State<AppState>, headers: HeaderMap, 
         .unwrap_or_else(|| Oid::new(git::EMPTY_TREE_OID.to_string()).expect("canonical empty tree oid is valid"));
     let commit_response = CommitInfoResponse::from(commit);
 
-    match state.git_backend.diff_tree(repo_id, parent_oid.clone(), sha_oid.clone()).await {
+    match state.git_backend.diff_tree(repo_id, parent_oid.clone(), sha_oid.clone(), git::DiffBudget::unlimited()).await {
         Ok(diff) => {
             let files: Vec<FileChangeResponse> = diff.files.into_iter().map(FileChangeResponse::from).collect();
             Json(CommitDiffResponse { oid: sha_oid.to_string(), parent_oid: parent_oid.to_string(), files, commit: commit_response }).into_response()
