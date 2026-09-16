@@ -588,6 +588,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn checked_in_change_scope_files_match_the_platform_schema() {
+        let changes_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../openspec/changes");
+        for entry in std::fs::read_dir(&changes_dir).expect("checked-in changes directory must exist") {
+            let entry = entry.expect("change directory entry must be readable");
+            if !entry.file_type().expect("change entry type must be readable").is_dir() {
+                continue;
+            }
+            let scope_path = entry.path().join("scope.yaml");
+            if !scope_path.is_file() {
+                continue;
+            }
+            let slug = entry.file_name().to_string_lossy().into_owned();
+            let content = std::fs::read_to_string(&scope_path)
+                .unwrap_or_else(|error| panic!("{} must be readable: {error}", scope_path.display()));
+            assert!(
+                parse_scope_file(&slug, &content).is_ok(),
+                "{} must match the platform scope schema",
+                scope_path.display()
+            );
+        }
+    }
+
     async fn run_git(args: &[&str], cwd: &std::path::Path) {
         let status = tokio::process::Command::new("git").args(args).current_dir(cwd).status().await.unwrap();
         assert!(status.success(), "git {args:?} in {} failed", cwd.display());
