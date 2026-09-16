@@ -12,7 +12,7 @@ use auth::IdentityProvider;
 use common::RepoId;
 use git::GitBackend;
 use metadata::{
-    AgentRunFeedbackRepository, AgentRunRepository, AgentTaskRepository, BranchProtectionRepository, CheckRunRepository,
+    AgentRunFeedbackRepository, AgentRunRepository, AgentTaskRepository, BranchProtectionRepository, CheckpointRepository, CheckRunRepository,
     CommitCommentRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository,
     MirrorRepository, MrReviewRepository, OrganizationRepository, ReleaseRepository,
     MrRequestedReviewerRepository, RepoDefaultReviewerRepository, RepoStarRepository, RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository,
@@ -117,6 +117,8 @@ pub struct AppState {
     pub agent_run_feedback: Arc<dyn AgentRunFeedbackRepository>,
     /// Pilot Track PT-3: immutable context manifests linked to runs.
     pub context_packs: Arc<dyn ContextPackRepository>,
+    /// `agent-work-continuity` task 2.1: immutable Agent Run checkpoints.
+    pub checkpoints: Arc<dyn CheckpointRepository>,
     /// `commit_index`/`branch_metadata` rows (P2-6) — written by
     /// `indexer::spawn_consumer`'s `RepositoryUpdated` handler, no REST
     /// route reads them yet (this task's own DoD is the read-model

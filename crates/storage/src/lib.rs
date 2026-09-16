@@ -14,7 +14,7 @@
 
 pub mod blob;
 
-pub use blob::{BlobStore, BlobStoreConfig, ByteStream, ObjectMeta, OpenDalBlobStore, S3Config};
+pub use blob::{read_verified, BlobStore, BlobStoreConfig, ByteStream, ObjectMeta, OpenDalBlobStore, S3Config};
 
 use async_trait::async_trait;
 use bytes::Bytes;

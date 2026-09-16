@@ -60,6 +60,7 @@ pub struct Checkpoint {
     pub manifest: Value,
     pub manifest_hash: String,
     pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
     pub artifacts: Vec<CheckpointArtifact>,
 }
 
@@ -74,6 +75,7 @@ pub struct NewCheckpoint {
     pub state: CheckpointState,
     pub manifest: Value,
     pub manifest_hash: String,
+    pub expires_at: DateTime<Utc>,
     pub artifacts: Vec<CheckpointArtifact>,
 }
 
@@ -81,6 +83,7 @@ pub struct NewCheckpoint {
 pub trait CheckpointRepository: Send + Sync {
     async fn create(&self, checkpoint: NewCheckpoint) -> Result<Checkpoint>;
     async fn get(&self, id: Uuid) -> Result<Checkpoint>;
+    async fn list_for_run(&self, run_id: Uuid) -> Result<Vec<Checkpoint>>;
     async fn latest_published_for_task(&self, task_id: Uuid) -> Result<Option<Checkpoint>>;
 }
 
@@ -104,6 +107,7 @@ type CheckpointRow = (
     String,
     Value,
     String,
+    DateTime<Utc>,
     DateTime<Utc>,
 );
 type ArtifactRow = (String, String, String, i64, i32, bool, bool, Option<String>);
@@ -144,6 +148,7 @@ fn row_to_checkpoint(row: CheckpointRow, artifacts: Vec<CheckpointArtifact>) -> 
         manifest: row.7,
         manifest_hash: row.8,
         created_at: row.9,
+        expires_at: row.10,
         artifacts,
     })
 }
@@ -155,9 +160,9 @@ impl CheckpointRepository for PostgresCheckpointRepository {
             Error::Other(format!("failed to begin checkpoint transaction: {error}"))
         })?;
         let row: CheckpointRow = sqlx::query_as(
-            "INSERT INTO agent_checkpoint (id, run_id, task_id, workspace_id, context_pack_id, schema_version, state, manifest, manifest_hash)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-             RETURNING id, run_id, task_id, workspace_id, context_pack_id, schema_version, state, manifest, manifest_hash, created_at",
+            "INSERT INTO agent_checkpoint (id, run_id, task_id, workspace_id, context_pack_id, schema_version, state, manifest, manifest_hash, expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+             RETURNING id, run_id, task_id, workspace_id, context_pack_id, schema_version, state, manifest, manifest_hash, created_at, expires_at",
         )
         .bind(checkpoint.id)
         .bind(checkpoint.run_id)
@@ -168,6 +173,7 @@ impl CheckpointRepository for PostgresCheckpointRepository {
         .bind(checkpoint.state.as_str())
         .bind(checkpoint.manifest)
         .bind(checkpoint.manifest_hash)
+        .bind(checkpoint.expires_at)
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| Error::Other(format!("failed to create checkpoint: {error}")))?;
@@ -198,7 +204,7 @@ impl CheckpointRepository for PostgresCheckpointRepository {
 
     async fn get(&self, id: Uuid) -> Result<Checkpoint> {
         let row: CheckpointRow = sqlx::query_as(
-            "SELECT id, run_id, task_id, workspace_id, context_pack_id, schema_version, state, manifest, manifest_hash, created_at
+            "SELECT id, run_id, task_id, workspace_id, context_pack_id, schema_version, state, manifest, manifest_hash, created_at, expires_at
              FROM agent_checkpoint WHERE id = $1",
         )
         .bind(id)
@@ -212,7 +218,7 @@ impl CheckpointRepository for PostgresCheckpointRepository {
 
     async fn latest_published_for_task(&self, task_id: Uuid) -> Result<Option<Checkpoint>> {
         let row: Option<CheckpointRow> = sqlx::query_as(
-            "SELECT id, run_id, task_id, workspace_id, context_pack_id, schema_version, state, manifest, manifest_hash, created_at
+             "SELECT id, run_id, task_id, workspace_id, context_pack_id, schema_version, state, manifest, manifest_hash, created_at, expires_at
              FROM agent_checkpoint WHERE task_id = $1 AND state = 'PUBLISHED' ORDER BY created_at DESC LIMIT 1",
         )
         .bind(task_id)
@@ -226,6 +232,22 @@ impl CheckpointRepository for PostgresCheckpointRepository {
             )?)),
             None => Ok(None),
         }
+    }
+
+    async fn list_for_run(&self, run_id: Uuid) -> Result<Vec<Checkpoint>> {
+        let rows: Vec<CheckpointRow> = sqlx::query_as(
+            "SELECT id, run_id, task_id, workspace_id, context_pack_id, schema_version, state, manifest, manifest_hash, created_at, expires_at
+             FROM agent_checkpoint WHERE run_id = $1 ORDER BY created_at DESC, id DESC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to list checkpoints: {error}")))?;
+        let mut checkpoints = Vec::with_capacity(rows.len());
+        for row in rows {
+            checkpoints.push(row_to_checkpoint(row.clone(), load_artifacts(&self.pool, row.0).await?)?);
+        }
+        Ok(checkpoints)
     }
 }
 
@@ -278,6 +300,7 @@ mod tests {
                 state: CheckpointState::Published,
                 manifest: json!({"next_step": "verify", "source_sha": "abc"}),
                 manifest_hash: "a".repeat(64),
+                expires_at: chrono::Utc::now() + chrono::Duration::days(30),
                 artifacts: vec![
                     CheckpointArtifact {
                         path: "new.txt".into(),

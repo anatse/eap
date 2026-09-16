@@ -9844,3 +9844,16 @@ mod merge_tool_surface_tests {
         assert!(registered.iter().any(|tool| tool.name == "mark_ready"));
         assert!(!registered.iter().any(|tool| tool.name == "merge" || tool.name.starts_with("merge_")));
 
+        let child = pilot_agent_run_scope(RepoId::generate(), &AgentScope::default());
+        let allowed = child.tool_allowlist.expect("child grants have an explicit tool allowlist");
+        assert!(allowed.iter().any(|tool| tool == "mark_ready"));
+        assert!(!allowed.iter().any(|tool| tool == "merge" || tool.starts_with("merge_")));
+    }
+
+    #[test]
+    fn exposes_backend_build_info_on_the_mcp_surface() {
+        let registered = AgentGateway::registered_tool_names();
+        assert!(registered.iter().any(|tool| tool.name == "get_backend_build_info"));
+    }
+}
+

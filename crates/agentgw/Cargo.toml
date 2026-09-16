@@ -13,6 +13,7 @@ auth = { workspace = true }
 # change) -- the same version every other crate in this workspace that
 # already needs it pins (`crates/auth`, `apps/server`), not a new one.
 base64 = "0.23"
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 common = { workspace = true }
 # Second slice (2026-08-15): repo tree/blob read tools — the two
@@ -39,6 +40,8 @@ intelligence = { workspace = true }
 kube = { version = "4", default-features = false, features = ["client", "rustls-tls"] }
 k8s-openapi = { version = "0.28", features = ["latest"] }
 metadata = { workspace = true }
+futures = "0.3"
+storage = { workspace = true }
 # Phase 9/9c-1: expose the platform's projected OpenSpec facts through the
 # same MCP gateway that already exposes repository/code intelligence tools.
 spec = { workspace = true }
