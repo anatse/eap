@@ -201,7 +201,7 @@ pub(crate) async fn index(
         Ok(oid) => oid,
         Err(e) => return HandlerOutcome::Poison(format!("RepositoryUpdated.old is not a real oid: {e}")),
     };
-    let diff = match git_backend.diff_tree(repo_id, old_oid, new_oid.clone()).await {
+    let diff = match git_backend.diff_tree(repo_id, old_oid, new_oid.clone(), git::DiffBudget::unlimited()).await {
         Ok(diff) => diff,
         Err(e) => return HandlerOutcome::Retry(format!("diff_tree failed for {repo_id}: {e}")),
     };

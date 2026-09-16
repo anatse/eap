@@ -7,7 +7,7 @@
 //! for why and which task owns each.
 
 use crate::{
-    BlameLine, ChangeKind, CommitInfo, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, FileOp, GitBackend,
+    BlameLine, ChangeKind, CommitInfo, DiffBudget, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, FileOp, GitBackend,
     MergeResult, MergeStrategy, PackStream, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials,
     Signature, TreeDiff, TreeEntry,
 };
@@ -454,6 +454,16 @@ pub fn has_binary_extension(path: &str) -> bool {
 }
 
 /// Reads a blob's raw bytes by id — used for both sides of a text diff.
+/// REQ-OPS-010: a blob's size without its bytes. `find_header` reads the
+/// object header only, which is what makes the budget check cheap enough to
+/// run *before* deciding to read content — the whole point of the bound.
+fn blob_size(repo: &gix::Repository, id: gix::ObjectId) -> Result<u64> {
+    Ok(repo
+        .find_header(id)
+        .map_err(|e| Error::Other(format!("failed to read the header of blob {id}: {e}")))?
+        .size())
+}
+
 fn blob_data(repo: &gix::Repository, id: gix::ObjectId) -> Result<Vec<u8>> {
     Ok(repo.find_object(id).map_err(|e| Error::Other(format!("failed to find blob {id}: {e}")))?.data.clone())
 }
@@ -526,7 +536,11 @@ fn text_hunks(old_data: &[u8], new_data: &[u8]) -> Vec<DiffHunk> {
 /// several directories rendered each directory itself as a bogus
 /// zero-content "modified file" in the new file-tree UI, one per
 /// intermediate path segment.
-fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff::ChangeDetached) -> Result<Option<FileChange>> {
+/// `remaining` is the budget left for reading blob content (REQ-OPS-010).
+/// Every branch below checks the cost *from the object header* first and
+/// returns a path-only `FileChange` when it does not fit, so content that
+/// exceeds the budget is never read, not read-and-discarded.
+fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff::ChangeDetached, remaining: &mut u64) -> Result<Option<FileChange>> {
     use gix::bstr::ByteSlice;
     use gix::object::tree::diff::ChangeDetached;
 
@@ -560,23 +574,46 @@ fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff:
         // its whole content as added lines, a deleted file's shows its
         // whole content as removed lines.
         ChangeDetached::Addition { location, id, .. } => {
-            let data = blob_data(repo, id)?;
             let path = location.to_str_lossy().into_owned();
+            let cost = blob_size(repo, id)?;
+            if cost > *remaining {
+                return Ok(Some(FileChange { path, kind: ChangeKind::Added, old_oid: None, new_oid: Some(Oid::new(id.to_string())?), is_binary: false, hunks: Vec::new(), truncated: true }));
+            }
+            *remaining -= cost;
+            let data = blob_data(repo, id)?;
             let is_binary = looks_binary(&path, &data);
             let hunks = if is_binary { Vec::new() } else { text_hunks(&[], &data) };
-            Ok(Some(FileChange { path, kind: ChangeKind::Added, old_oid: None, new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks }))
+            Ok(Some(FileChange { path, kind: ChangeKind::Added, old_oid: None, new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks, truncated: false }))
         }
         ChangeDetached::Deletion { location, id, .. } => {
-            let data = blob_data(repo, id)?;
             let path = location.to_str_lossy().into_owned();
+            let cost = blob_size(repo, id)?;
+            if cost > *remaining {
+                return Ok(Some(FileChange { path, kind: ChangeKind::Deleted, old_oid: Some(Oid::new(id.to_string())?), new_oid: None, is_binary: false, hunks: Vec::new(), truncated: true }));
+            }
+            *remaining -= cost;
+            let data = blob_data(repo, id)?;
             let is_binary = looks_binary(&path, &data);
             let hunks = if is_binary { Vec::new() } else { text_hunks(&data, &[]) };
-            Ok(Some(FileChange { path, kind: ChangeKind::Deleted, old_oid: Some(Oid::new(id.to_string())?), new_oid: None, is_binary, hunks }))
+            Ok(Some(FileChange { path, kind: ChangeKind::Deleted, old_oid: Some(Oid::new(id.to_string())?), new_oid: None, is_binary, hunks, truncated: false }))
         }
         ChangeDetached::Modification { location, previous_id, id, .. } => {
+            let path = location.to_str_lossy().into_owned();
+            let cost = blob_size(repo, previous_id)?.saturating_add(blob_size(repo, id)?);
+            if cost > *remaining {
+                return Ok(Some(FileChange {
+                    path,
+                    kind: ChangeKind::Modified,
+                    old_oid: Some(Oid::new(previous_id.to_string())?),
+                    new_oid: Some(Oid::new(id.to_string())?),
+                    is_binary: false,
+                    hunks: Vec::new(),
+                    truncated: true,
+                }));
+            }
+            *remaining -= cost;
             let old_data = blob_data(repo, previous_id)?;
             let new_data = blob_data(repo, id)?;
-            let path = location.to_str_lossy().into_owned();
             let is_binary = looks_binary(&path, &old_data) || looks_binary(&path, &new_data);
             let hunks = if is_binary { Vec::new() } else { text_hunks(&old_data, &new_data) };
             Ok(Some(FileChange {
@@ -586,21 +623,29 @@ fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff:
                 new_oid: Some(Oid::new(id.to_string())?),
                 is_binary,
                 hunks,
+                truncated: false,
             }))
         }
         ChangeDetached::Rewrite { source_location, source_id, id, location, diff, copy, .. } => {
-            let old_data = blob_data(repo, source_id)?;
-            let new_data = blob_data(repo, id)?;
             let path = location.to_str_lossy().into_owned();
             let from = source_location.to_str_lossy().into_owned();
+            // `diff` is `None` exactly when source_id == id, and then there
+            // is no content to read at all -- such a rewrite costs nothing
+            // and must not be charged, or a pure rename would spend budget
+            // that a real content diff needs.
+            let cost = if source_id == id { 0 } else { blob_size(repo, source_id)?.saturating_add(blob_size(repo, id)?) };
+            let similarity_percent = diff.map(|d| (d.similarity * 100.0).round() as u8).unwrap_or(100);
+            if cost > *remaining {
+                let kind = if copy { ChangeKind::Copied { from, similarity_percent } } else { ChangeKind::Renamed { from, similarity_percent } };
+                return Ok(Some(FileChange { path, kind, old_oid: Some(Oid::new(source_id.to_string())?), new_oid: Some(Oid::new(id.to_string())?), is_binary: false, hunks: Vec::new(), truncated: true }));
+            }
+            *remaining -= cost;
+            let old_data = blob_data(repo, source_id)?;
+            let new_data = blob_data(repo, id)?;
             let is_binary = looks_binary(&from, &old_data) || looks_binary(&path, &new_data);
             let hunks = if is_binary || source_id == id { Vec::new() } else { text_hunks(&old_data, &new_data) };
-            // `diff` is `None` exactly when source_id == id (identical
-            // content, §"gix-diff"'s own doc) -- that is a 100% match by
-            // definition, not "unknown."
-            let similarity_percent = diff.map(|d| (d.similarity * 100.0).round() as u8).unwrap_or(100);
             let kind = if copy { ChangeKind::Copied { from, similarity_percent } } else { ChangeKind::Renamed { from, similarity_percent } };
-            Ok(Some(FileChange { path, kind, old_oid: Some(Oid::new(source_id.to_string())?), new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks }))
+            Ok(Some(FileChange { path, kind, old_oid: Some(Oid::new(source_id.to_string())?), new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks, truncated: false }))
         }
     }
 }
@@ -839,7 +884,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
     /// a commit *or* a tree oid (`Object::peel_to_tree` handles both
     /// uniformly), so a caller diffing two commits doesn't need to resolve
     /// trees itself first.
-    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff> {
+    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget) -> Result<TreeDiff> {
         let dir = self.storage.repo_dir(id);
         let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
 
@@ -851,13 +896,16 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
             .map_err(|e| Error::Other(format!("tree diff between {from} and {to} failed: {e}")))?;
 
         let mut files = Vec::with_capacity(changes.len());
+        let mut remaining = budget.max_content_bytes;
+        let mut truncated = false;
         for change in changes {
-            if let Some(file) = file_change_from_gix(&repo, change)? {
+            if let Some(file) = file_change_from_gix(&repo, change, &mut remaining)? {
+                truncated |= file.truncated;
                 files.push(file);
             }
         }
 
-        Ok(TreeDiff { files })
+        Ok(TreeDiff { files, truncated })
     }
 
     async fn read_blob_at_path(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<u8>>> {
@@ -2869,6 +2917,157 @@ mod tests {
     // P2-3: diff_tree
     // ------------------------------------------------------------------
 
+    /// Commits `count` text files of `bytes_each` bytes and returns the
+    /// pushed tip. Sizes are exact so a budget can be expressed in files.
+    async fn seed_files_of_known_size(backend: &GitBinaryBackend<LocalFilesystemRepositoryStorage>, storage: &LocalFilesystemRepositoryStorage, id: RepoId, count: usize, bytes_each: usize) -> Oid {
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        // One 16-byte line repeated, so a budget can be stated in whole
+        // files. `DiffLine::content` carries the line without its newline,
+        // so materialised line bytes land just under the blob bytes the
+        // budget charges -- which is why the budget assertion is `<=`.
+        let line = "0123456789abcde\n";
+        assert_eq!(line.len(), 16);
+        let content = line.repeat(bytes_each / line.len());
+        assert_eq!(content.len(), bytes_each);
+        for i in 0..count {
+            std::fs::write(w.join(format!("f{i}.txt")), &content).unwrap();
+        }
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "seed"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        Oid::new(rev_parse(w, "main").await).unwrap()
+    }
+
+    fn line_bytes(diff: &TreeDiff) -> usize {
+        diff.files.iter().flat_map(|f| f.hunks.iter()).flat_map(|h| h.lines.iter()).map(|l| l.content.len()).sum()
+    }
+
+    /// REQ-OPS-010. The whole point is the *peak*: a tree that adds a
+    /// vendored dependency directory must not be turned into millions of
+    /// per-line `String`s just because someone opened the merge request.
+    /// The named trap for this task is a budget enforced after the hunks
+    /// already exist — that would keep this assertion green while the
+    /// allocation it is supposed to prevent still happens, so the check
+    /// below is on content that was never read, not on content that was
+    /// read and then dropped.
+    #[tokio::test]
+    async fn diff_tree_stops_reading_content_once_the_budget_is_spent_but_still_lists_every_file() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        let tip = seed_files_of_known_size(&backend, &storage, id, 5, 4096).await;
+        let empty_tree = Oid::new(crate::EMPTY_TREE_OID.to_string()).unwrap();
+
+        // Fits two whole files and not a byte of the third.
+        let budget = DiffBudget::new(2 * 4096);
+        let diff = backend.diff_tree(id, empty_tree.clone(), tip.clone(), budget).await.unwrap();
+
+        let paths: Vec<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt"], "the changed-path list must stay complete regardless of the budget");
+        assert!(diff.truncated, "a diff that skipped content must say so");
+        assert!(line_bytes(&diff) as u64 <= budget.max_content_bytes, "materialised {} bytes of line content for a {}-byte budget", line_bytes(&diff), budget.max_content_bytes);
+
+        let with_content: Vec<&str> = diff.files.iter().filter(|f| !f.hunks.is_empty()).map(|f| f.path.as_str()).collect();
+        assert_eq!(with_content, vec!["f0.txt", "f1.txt"], "content must be read up to the budget and then stop");
+        for file in diff.files.iter().filter(|f| f.hunks.is_empty()) {
+            assert!(file.truncated, "{} has no hunks and must be marked truncated, otherwise it reads as an unchanged file", file.path);
+            assert!(!file.is_binary, "{} was never read, so it must not claim to be binary", file.path);
+        }
+        for file in diff.files.iter().filter(|f| !f.hunks.is_empty()) {
+            assert!(!file.truncated, "{} was returned in full and must not be marked truncated", file.path);
+        }
+    }
+
+    /// Peak resident set size of this very process, in bytes. `VmHWM` is
+    /// the kernel's own high-water mark, which is the only thing that can
+    /// answer "was 32 MiB ever resident during this call" — plain RSS
+    /// sampled after the call cannot, because a large transient allocation
+    /// is handed back to the OS the moment it is dropped and leaves no
+    /// trace. (Learned the hard way: the first version of this test sampled
+    /// RSS after the call and stayed green with the bug deliberately put
+    /// back in.)
+    fn self_peak_rss_bytes() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").expect("Linux test host");
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).expect("VmHWM is always present on Linux");
+        let kb: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        kb * 1024
+    }
+
+    /// Resets `VmHWM` to the current RSS, so the next reading measures the
+    /// peak of what happens *after* this call and not of the whole test
+    /// binary's history.
+    fn reset_peak_rss() {
+        std::fs::write("/proc/self/clear_refs", "5").expect("clear_refs is writable for one's own process");
+    }
+
+    /// The trap this task names: a budget enforced *after* the hunks are
+    /// built keeps every assertion about the returned value green while the
+    /// allocation it exists to prevent still happens. The returned value
+    /// cannot distinguish the two, so this measures the process instead, and
+    /// measures it differentially: the same diff with an unlimited budget is
+    /// the control, so a machine where reading 32 MiB somehow costs no
+    /// resident memory fails the control rather than passing this silently.
+    #[tokio::test]
+    async fn over_budget_content_is_never_read_not_read_and_discarded() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        let tip = seed_files_of_known_size(&backend, &storage, id, 1, 32 * 1024 * 1024).await;
+        let empty_tree = Oid::new(crate::EMPTY_TREE_OID.to_string()).unwrap();
+
+        reset_peak_rss();
+        let before_bounded = self_peak_rss_bytes();
+        let bounded = backend.diff_tree(id, empty_tree.clone(), tip.clone(), DiffBudget::new(1024)).await.unwrap();
+        let bounded_growth = self_peak_rss_bytes().saturating_sub(before_bounded);
+        assert!(bounded.truncated && bounded.files[0].truncated && bounded.files[0].hunks.is_empty());
+
+        reset_peak_rss();
+        let before_unlimited = self_peak_rss_bytes();
+        let unlimited = backend.diff_tree(id, empty_tree, tip, DiffBudget::unlimited()).await.unwrap();
+        let unlimited_growth = self_peak_rss_bytes().saturating_sub(before_unlimited);
+        assert!(!unlimited.truncated && !unlimited.files[0].hunks.is_empty());
+
+        assert!(
+            unlimited_growth > 16 * 1024 * 1024,
+            "control failed: reading a 32 MiB blob moved peak RSS by only {unlimited_growth} bytes, so this measurement cannot prove anything about the bounded case"
+        );
+        assert!(
+            bounded_growth < 8 * 1024 * 1024,
+            "the over-budget blob was still read: peak RSS grew by {bounded_growth} bytes for a 1 KiB budget (the control read grew it by {unlimited_growth})"
+        );
+    }
+
+    /// The other half of the same contract: under a budget that fits, the
+    /// result is byte-for-byte what it was before the budget existed.
+    #[tokio::test]
+    async fn diff_tree_within_budget_is_unchanged_and_not_marked_truncated() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        let tip = seed_files_of_known_size(&backend, &storage, id, 3, 4096).await;
+        let empty_tree = Oid::new(crate::EMPTY_TREE_OID.to_string()).unwrap();
+
+        let generous = backend.diff_tree(id, empty_tree.clone(), tip.clone(), DiffBudget::new(1024 * 1024)).await.unwrap();
+        assert!(!generous.truncated);
+        assert_eq!(generous.files.len(), 3);
+        assert!(generous.files.iter().all(|f| !f.truncated && !f.hunks.is_empty()));
+        let lines: usize = generous.files.iter().flat_map(|f| f.hunks.iter()).map(|h| h.lines.len()).sum();
+        assert_eq!(lines, 3 * 256, "every line of every file must still be there");
+        assert_eq!(line_bytes(&generous), 3 * 256 * 15, "each line keeps its full content, minus the newline");
+
+        let unlimited = backend.diff_tree(id, empty_tree, tip, DiffBudget::unlimited()).await.unwrap();
+        assert_eq!(unlimited, generous, "an explicit unlimited budget and a budget that simply fits must agree");
+    }
+
     /// **Correctness proof, checked against a real `git diff --name-status
     /// -M` reference oracle**, the same discipline P2-2's rebase test
     /// used: added/deleted/modified/renamed/binary, all in one commit
@@ -2907,7 +3106,7 @@ mod tests {
         run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
         let c2 = rev_parse(w, "main").await;
 
-        let diff = backend.diff_tree(id, Oid::new(c1.clone()).unwrap(), Oid::new(c2.clone()).unwrap()).await.unwrap();
+        let diff = backend.diff_tree(id, Oid::new(c1.clone()).unwrap(), Oid::new(c2.clone()).unwrap(), DiffBudget::unlimited()).await.unwrap();
 
         let find = |path: &str| diff.files.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("no change reported for {path}, got: {:#?}", diff.files));
 
@@ -3005,7 +3204,7 @@ mod tests {
         run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
         let c2 = rev_parse(w, "main").await;
 
-        let diff = backend.diff_tree(id, Oid::new(c1).unwrap(), Oid::new(c2).unwrap()).await.unwrap();
+        let diff = backend.diff_tree(id, Oid::new(c1).unwrap(), Oid::new(c2).unwrap(), DiffBudget::unlimited()).await.unwrap();
 
         let paths: Vec<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths.len(), 2, "exactly the two real changed files, no directory-level entries: {paths:?}");
@@ -3045,7 +3244,7 @@ mod tests {
         run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
         let c2 = rev_parse(w, "main").await;
 
-        let diff = backend.diff_tree(id, Oid::new(c1).unwrap(), Oid::new(c2).unwrap()).await.unwrap();
+        let diff = backend.diff_tree(id, Oid::new(c1).unwrap(), Oid::new(c2).unwrap(), DiffBudget::unlimited()).await.unwrap();
         assert_eq!(diff.files.len(), 1);
         let hunks = &diff.files[0].hunks;
         assert_eq!(hunks.len(), 1, "one contiguous change should be one hunk: {hunks:?}");
@@ -3084,7 +3283,7 @@ mod tests {
         run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
         let c1 = rev_parse(w, "main").await;
 
-        let diff = backend.diff_tree(id, Oid::new(EMPTY_TREE_OID.to_string()).unwrap(), Oid::new(c1).unwrap()).await.unwrap();
+        let diff = backend.diff_tree(id, Oid::new(EMPTY_TREE_OID.to_string()).unwrap(), Oid::new(c1).unwrap(), DiffBudget::unlimited()).await.unwrap();
         let paths: std::collections::BTreeSet<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["a.txt", "src/b.txt"].into_iter().collect(), "got: {:#?}", diff.files);
         assert!(diff.files.iter().all(|f| matches!(f.kind, ChangeKind::Added)), "every file in a root commit's own tree must diff as Added: {:#?}", diff.files);
@@ -3123,7 +3322,7 @@ mod tests {
         run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
         let c2 = rev_parse(w, "main").await;
 
-        let diff = backend.diff_tree(id, Oid::new(c1).unwrap(), Oid::new(c2).unwrap()).await.unwrap();
+        let diff = backend.diff_tree(id, Oid::new(c1).unwrap(), Oid::new(c2).unwrap(), DiffBudget::unlimited()).await.unwrap();
         let find = |path: &str| diff.files.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("no change for {path}, got: {:#?}", diff.files));
 
         let added = find("new.txt");

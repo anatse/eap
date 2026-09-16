@@ -6525,7 +6525,7 @@ impl AgentGateway {
             let files = match (branch.baseline_sha.as_deref(), current_oid.as_ref()) {
                 (Some(baseline), Some(current)) if baseline != current.to_string() => {
                     let baseline_oid = common::Oid::new(baseline.to_string()).map_err(|_| McpError::internal_error(format!("workspace baseline for repository {repo_id} is not a valid oid"), None))?;
-                    self.git_backend.diff_tree(repo_id, baseline_oid, current.clone()).await
+                    self.git_backend.diff_tree(repo_id, baseline_oid, current.clone(), git::DiffBudget::unlimited()).await
                         .map_err(|e| McpError::internal_error(format!("failed to compute workspace diff for repository {repo_id}: {e}"), None))?.files.into_iter().map(FileChangeSummary::from).collect()
                 }
                 _ => Vec::new(),
@@ -8512,7 +8512,7 @@ impl AgentGateway {
         let (target_tip, source_tip) = self.mr_diff_tips(repo_id, &mr, params.mr_id).await?;
         let diff = self
             .git_backend
-            .diff_tree(repo_id, target_tip.clone(), source_tip.clone())
+            .diff_tree(repo_id, target_tip.clone(), source_tip.clone(), git::DiffBudget::unlimited())
             .await
             .map_err(|e| McpError::internal_error(format!("failed to compute diff: {e}"), None))?;
         Ok(Json(GetDiffOutput {
