@@ -21,6 +21,7 @@ use bytes::Bytes;
 use common::{Error, Result};
 use futures::{Stream, StreamExt};
 use opendal::Operator;
+use sha2::Digest;
 use std::pin::Pin;
 use std::time::Duration;
 use url::Url;
@@ -60,6 +61,37 @@ pub trait BlobStore: Send + Sync {
     async fn presign_get(&self, key: &str, ttl: Duration) -> Result<Url>;
     /// The `PUT` counterpart of [`presign_get`](Self::presign_get).
     async fn presign_put(&self, key: &str, ttl: Duration) -> Result<Url>;
+}
+
+/// Reads one bounded object and verifies both its declared size and digest.
+/// This is the common recovery boundary used by REST/MCP callers: an object
+/// that changed after metadata publication is never returned as usable data.
+pub async fn read_verified(
+    store: &dyn BlobStore,
+    key: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+    max_size: u64,
+) -> Result<Bytes> {
+    let metadata = store.stat(key).await?;
+    if metadata.size != expected_size || metadata.size > max_size {
+        return Err(Error::Conflict(format!("blob {key} failed size verification")));
+    }
+    let mut body = store.get_stream(key).await?;
+    let mut bytes = Vec::with_capacity(metadata.size as usize);
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(Error::Io)?;
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() as u64 > max_size {
+            return Err(Error::Conflict(format!("blob {key} exceeded the read limit")));
+        }
+    }
+    let digest = sha2::Sha256::digest(&bytes);
+    let actual_sha256: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    if bytes.len() as u64 != expected_size || actual_sha256 != expected_sha256 {
+        return Err(Error::Conflict(format!("blob {key} failed digest verification")));
+    }
+    Ok(Bytes::from(bytes))
 }
 
 /// Selects the `opendal` backend `OpenDalBlobStore` runs against. Adding a
@@ -216,6 +248,25 @@ mod tests {
     async fn contract_suite_passes_against_a_local_filesystem_backend() {
         let root = tempfile::tempdir().unwrap();
         assert_get_put_stat_delete_round_trips(&fs_config(root.path())).await;
+    }
+
+    #[tokio::test]
+    async fn verifier_rejects_an_object_corrupted_after_metadata_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let store = OpenDalBlobStore::new(&fs_config(root.path())).unwrap();
+        let key = "fault-injection-object";
+        let original = Bytes::from_static(b"published checkpoint bytes");
+        let expected: String = sha2::Sha256::digest(&original).iter().map(|byte| format!("{byte:02x}")).collect();
+        let upload = original.clone();
+        store.put_stream(key, Box::pin(stream::once(async move { Ok(upload) }))).await.unwrap();
+        assert_eq!(read_verified(&store, key, &expected, original.len() as u64, 1024).await.unwrap(), original);
+
+        // Simulate a storage-side mutation after the immutable checkpoint row
+        // was published. Same-size corruption proves a stat-only check is not
+        // enough and must be rejected by the digest boundary.
+        std::fs::write(root.path().join(key), b"corrupted checkpoint bytes").unwrap();
+        let error = read_verified(&store, key, &expected, original.len() as u64, 1024).await.unwrap_err();
+        assert!(error.to_string().contains("digest verification"));
     }
 
     #[tokio::test]

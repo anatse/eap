@@ -139,12 +139,12 @@ async fn owned_run(
     if run.repo_id != repo_id {
         return Err(Error::NotFound(format!("agent run {run_id}")));
     }
-    if let Some(subject) = subject {
-        if run.subject != subject {
-            return Err(Error::Forbidden(
-                "agent run belongs to another subject".to_string(),
-            ));
-        }
+    if let Some(subject) = subject
+        && run.subject != subject
+    {
+        return Err(Error::Forbidden(
+            "agent run belongs to another subject".to_string(),
+        ));
     }
     Ok(run)
 }
@@ -468,10 +468,10 @@ pub async fn resume_checkpoint(
     if checkpoint.expires_at <= chrono::Utc::now() { return error_response(Error::Conflict("checkpoint retention period has expired".to_string())); }
     for artifact in &checkpoint.artifacts {
         if !valid_path_for_resume(&artifact.path) { return error_response(Error::InvalidInput(format!("checkpoint contains an unsafe path: {}", artifact.path))); }
-        if !artifact.is_deleted {
-            if let Err(error) = storage::read_verified(&*state.blob_store, &artifact.blob_key, &artifact.sha256, artifact.size_bytes as u64, MAX_ARTIFACT_BYTES as u64) .await {
-                return error_response(Error::Conflict(format!("checkpoint is not recoverable: {error}")));
-            }
+        if !artifact.is_deleted
+            && let Err(error) = storage::read_verified(&*state.blob_store, &artifact.blob_key, &artifact.sha256, artifact.size_bytes as u64, MAX_ARTIFACT_BYTES as u64).await
+        {
+            return error_response(Error::Conflict(format!("checkpoint is not recoverable: {error}")));
         }
     }
     let base_sha = checkpoint
