@@ -10,6 +10,10 @@ name = "server"
 path = "src/main.rs"
 
 [dependencies]
+# `agent-work-continuity` task 2.6 (REQ-AWC-006): the reconcile-decision
+# state machine (`agent_controller_core::ExternalOperation::reconcile`) is
+# pure logic shared with `apps/agent-controller`, not duplicated here.
+agent-controller-core = { workspace = true }
 # 7A: the Agent Gateway MCP server (`crates/agentgw`), mounted at `/mcp`.
 agentgw = { workspace = true }
 architecture = { workspace = true }

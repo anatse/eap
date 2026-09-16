@@ -45,6 +45,7 @@ mod gitlab_import;
 mod agent_activity;
 mod agent_runs;
 mod agent_checkpoints;
+mod external_operations;
 mod agent_run_feedback;
 mod agent_run_path_policy;
 mod history;
@@ -102,8 +103,8 @@ use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
     AgentRunFeedbackRepository, AgentRunRepository, AgentTaskRepository, BranchProtectionRepository, CheckpointRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, ContextPackRepository, HttpTaskTrackerConnector,
-    MergeRequestRepository, MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository,
-    PostgresAgentRunFeedbackRepository, PostgresAgentRunRepository, PostgresAgentTaskRepository, PostgresBranchProtectionRepository, PostgresCheckpointRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository, PostgresContextPackRepository,
+    ExternalOperationRepository, MergeRequestRepository, MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository,
+    PostgresAgentRunFeedbackRepository, PostgresAgentRunRepository, PostgresAgentTaskRepository, PostgresBranchProtectionRepository, PostgresCheckpointRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository, PostgresContextPackRepository, PostgresExternalOperationRepository,
     PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository,
     MrRequestedReviewerRepository, PostgresMrRequestedReviewerRepository, PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresReleaseRepository, PostgresRepoDefaultReviewerRepository, PostgresRepoStarRepository,
     PostgresRoleBindingRepository, PostgresSystemRepositoryRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoDefaultReviewerRepository, RepoStarRepository,
@@ -249,6 +250,7 @@ async fn build_state(
     let agent_run_feedback: Arc<dyn AgentRunFeedbackRepository> = Arc::new(PostgresAgentRunFeedbackRepository::new(db_pool.clone()));
     let context_packs: Arc<dyn ContextPackRepository> = Arc::new(PostgresContextPackRepository::new(db_pool.clone()));
     let checkpoints: Arc<dyn CheckpointRepository> = Arc::new(PostgresCheckpointRepository::new(db_pool.clone()));
+    let external_operations: Arc<dyn ExternalOperationRepository> = Arc::new(PostgresExternalOperationRepository::new(db_pool.clone()));
     let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(PostgresCommitIndexRepository::new(db_pool.clone()));
     let check_runs: Arc<dyn CheckRunRepository> = Arc::new(PostgresCheckRunRepository::new(db_pool.clone()));
     let commit_comments: Arc<dyn CommitCommentRepository> = Arc::new(PostgresCommitCommentRepository::new(db_pool.clone()));
@@ -435,6 +437,7 @@ async fn build_state(
         agent_run_feedback,
         context_packs,
         checkpoints,
+        external_operations,
         commit_index,
         check_runs,
         commit_comments,
@@ -1348,6 +1351,16 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-runs/{run_id}/checkpoints", get(agent_checkpoints::list_checkpoints).post(agent_checkpoints::create_checkpoint))
         .route("/repos/{id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}", get(agent_checkpoints::get_checkpoint))
         .route("/repos/{id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/resume", post(agent_checkpoints::resume_checkpoint))
+        .route("/repos/{id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/request-recovery", post(agent_checkpoints::request_recovery))
+        // agent-work-continuity tasks 2.5/2.6 (REQ-AWC-005/006): external-operation journal + bounded reconciliation.
+        .route("/repos/{id}/external-operations", post(external_operations::record_intent))
+        .route("/repos/{id}/external-operations/{operation_id}", get(external_operations::get_operation))
+        .route("/repos/{id}/external-operations/{operation_id}/submitted", post(external_operations::mark_submitted))
+        .route("/repos/{id}/external-operations/{operation_id}/wait", post(external_operations::wait))
+        .route("/repos/{id}/external-operations/{operation_id}/reconcile-result", post(external_operations::reconcile_result))
+        .route("/repos/{id}/external-operations/{operation_id}/cancel", post(external_operations::cancel))
+        // Deliberately not repo-scoped -- see this module's own doc for why (same shape /cluster/nodes already uses).
+        .route("/external-operations/due", get(external_operations::list_due))
         .route("/repos/{id}/agent-runs/{run_id}/feedback", get(agent_runs::get_agent_run_feedback))
         .route("/repos/{id}/agent-runs/{run_id}/policy-evaluations", get(agent_runs::get_agent_run_policy_evaluations))
         .route("/repos/{id}/agent-runs/{run_id}/policy-approvals", post(agent_runs::approve_agent_run_policy))
@@ -2119,6 +2132,31 @@ mod tests {
         RouteSpec { method: "GET", path: "/cluster/backfills", body: None },
         RouteSpec { method: "GET", path: "/search/commits", body: None },
         RouteSpec { method: "GET", path: "/search/code", body: None },
+        // agent-work-continuity tasks 2.5/2.6 (REQ-AWC-005/006).
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/external-operations",
+            body: Some(r#"{"operation_id":"x","dedup_key":"x","scope":"x","permission":"x","params_digest":"x"}"#),
+        },
+        RouteSpec { method: "GET", path: "/repos/{id}/external-operations/{operation_id}", body: None },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/external-operations/{operation_id}/submitted",
+            body: Some(r#"{"external_job_id":"x","provenance":"x"}"#),
+        },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/external-operations/{operation_id}/wait",
+            body: Some(r#"{"run_id":"00000000-0000-0000-0000-000000000000","checkpoint_id":"00000000-0000-0000-0000-000000000000"}"#),
+        },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/external-operations/{operation_id}/reconcile-result",
+            body: Some(r#"{"result":"not_found"}"#),
+        },
+        RouteSpec { method: "POST", path: "/repos/{id}/external-operations/{operation_id}/cancel", body: Some("{}") },
+        // Deliberately not repo-scoped -- see `external_operations.rs`'s own doc for why.
+        RouteSpec { method: "GET", path: "/external-operations/due", body: None },
     ];
 
     /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
@@ -2139,6 +2177,11 @@ mod tests {
             .replace("{blocking_task_id}", &id.to_string())
             .replace("{run_id}", &id.to_string())
             .replace("{workspace_id}", &id.to_string())
+            // `external_operations`'s own id is caller-chosen text, not a
+            // Uuid path segment -- same reasoning as `{sha}`/`{name}`
+            // below, a placeholder value is fine since this sweep never
+            // reaches the handler body.
+            .replace("{operation_id}", &id.simple().to_string())
             // Not a real Oid shape (a Uuid has dashes, a sha doesn't) --
             // fine for this sweep, which only ever checks the 401 an
             // unauthenticated request gets, well before any handler

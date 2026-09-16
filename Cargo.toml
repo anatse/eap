@@ -41,6 +41,7 @@ rust-version = "1.97"
 # `foo = { workspace = true }` and versions stay consistent across the workspace.
 [workspace.dependencies]
 adapter-contracts = { path = "crates/adapter-contracts" }
+agent-controller-core = { path = "crates/agent-controller" }
 agentgw = { path = "crates/agentgw" }
 architecture = { path = "crates/architecture" }
 auth = { path = "crates/auth" }

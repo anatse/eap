@@ -1,6 +1,10 @@
 //! Dispatch policy for the optional managed-agent controller.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const KUBERNETES_LABEL_MAX_LENGTH: usize = 63;
+const KUBERNETES_HASH_LENGTH: usize = 16;
 
 /// Durable state for an action whose side effect is owned by an external
 /// system. `Unknown` is deliberately not retryable: the response may have
@@ -82,6 +86,152 @@ pub enum ReconcileDecision { Complete, RetryWithSameDedupKey, Block(String) }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CallbackDecision { Apply, Duplicate, Reject(String) }
 
+/// `agent-work-continuity` task 2.6 (REQ-AWC-006): the bounded-reconciliation
+/// schedule for a run that released its own environment while waiting on
+/// an external operation. Three independent bounds -- backoff, a hard
+/// deadline, and an attempt limit -- and any one of them stopping the
+/// loop is what makes "no infinite active waiting" true, not merely
+/// intended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReconcilePolicy {
+    pub initial_backoff_secs: i64,
+    pub max_backoff_secs: i64,
+    pub max_attempts: u32,
+}
+
+impl Default for ReconcilePolicy {
+    fn default() -> Self {
+        Self { initial_backoff_secs: 30, max_backoff_secs: 3600, max_attempts: 20 }
+    }
+}
+
+/// What the caller should do right now, given the operation's own
+/// reconciliation bookkeeping. `attempts`/`deadline` are checked before
+/// `next_reconcile_at`'s own timing -- a deadline or attempt-limit
+/// breach ends the wait even if, by coincidence, a check happens to land
+/// exactly on schedule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReconcileSchedule {
+    /// The deadline has passed. REQ-AWC-006's own second scenario: "нет
+    /// завершающего события" -- fixed as a real timeout, not silence.
+    DeadlineExceeded,
+    /// `max_attempts` reconciliation attempts have already run with no
+    /// resolution -- distinct from a deadline breach so a caller can
+    /// tell "we tried enough times" apart from "we ran out of time,"
+    /// even though both end the wait the same way.
+    AttemptsExhausted,
+    /// `next_reconcile_at` is still in the future.
+    NotYetDue,
+    /// Due now -- call the adapter's own `reconcile`.
+    Due,
+}
+
+/// Pure decision: never touches a clock or a database itself, so a test
+/// can assert every boundary (exactly-at-deadline, exactly-at-the-limit)
+/// without racing a real timer.
+pub fn reconcile_schedule(
+    policy: &ReconcilePolicy,
+    attempts: u32,
+    next_reconcile_at: Option<chrono::DateTime<chrono::Utc>>,
+    deadline_at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> ReconcileSchedule {
+    if let Some(deadline_at) = deadline_at
+        && now >= deadline_at
+    {
+        return ReconcileSchedule::DeadlineExceeded;
+    }
+    if attempts >= policy.max_attempts {
+        return ReconcileSchedule::AttemptsExhausted;
+    }
+    match next_reconcile_at {
+        Some(next_reconcile_at) if now >= next_reconcile_at => ReconcileSchedule::Due,
+        Some(_) => ReconcileSchedule::NotYetDue,
+        // No schedule recorded at all reads as due -- there is nothing
+        // to wait on, and the caller (not this pure function) is the one
+        // that decided this row needed reconciling in the first place.
+        None => ReconcileSchedule::Due,
+    }
+}
+
+/// Exponential backoff, doubling per attempt, capped at `max_backoff_secs`.
+/// `attempts` is the count *before* this one (so the first call, at
+/// `attempts = 0`, returns the initial backoff unchanged).
+pub fn backoff_after_attempt(policy: &ReconcilePolicy, attempts: u32) -> chrono::Duration {
+    let scale = 1u64.checked_shl(attempts).unwrap_or(u64::MAX);
+    let backoff_secs = (policy.initial_backoff_secs as u64).saturating_mul(scale);
+    let capped_secs = backoff_secs.min(policy.max_backoff_secs.max(0) as u64);
+    chrono::Duration::seconds(capped_secs.min(i64::MAX as u64) as i64)
+}
+
+#[cfg(test)]
+mod reconcile_schedule_tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-09-16T00:00:00Z").unwrap().to_utc()
+    }
+
+    #[test]
+    fn a_deadline_in_the_past_wins_even_with_attempts_and_schedule_left() {
+        let policy = ReconcilePolicy::default();
+        let now = now();
+        let schedule = reconcile_schedule(&policy, 0, Some(now - Duration::seconds(1)), Some(now - Duration::seconds(1)), now);
+        assert_eq!(schedule, ReconcileSchedule::DeadlineExceeded);
+    }
+
+    #[test]
+    fn exactly_at_the_deadline_counts_as_exceeded_not_one_more_chance() {
+        let policy = ReconcilePolicy::default();
+        let now = now();
+        let schedule = reconcile_schedule(&policy, 0, Some(now), Some(now), now);
+        assert_eq!(schedule, ReconcileSchedule::DeadlineExceeded);
+    }
+
+    #[test]
+    fn exhausting_the_attempt_limit_stops_the_wait_even_with_time_left() {
+        let policy = ReconcilePolicy { max_attempts: 3, ..ReconcilePolicy::default() };
+        let now = now();
+        let schedule = reconcile_schedule(&policy, 3, Some(now - Duration::seconds(1)), Some(now + Duration::hours(1)), now);
+        assert_eq!(schedule, ReconcileSchedule::AttemptsExhausted);
+    }
+
+    #[test]
+    fn not_yet_due_when_the_schedule_is_still_in_the_future() {
+        let policy = ReconcilePolicy::default();
+        let now = now();
+        let schedule = reconcile_schedule(&policy, 0, Some(now + Duration::seconds(1)), Some(now + Duration::hours(1)), now);
+        assert_eq!(schedule, ReconcileSchedule::NotYetDue);
+    }
+
+    #[test]
+    fn due_once_the_schedule_arrives_with_time_and_attempts_left() {
+        let policy = ReconcilePolicy::default();
+        let now = now();
+        let schedule = reconcile_schedule(&policy, 1, Some(now), Some(now + Duration::hours(1)), now);
+        assert_eq!(schedule, ReconcileSchedule::Due);
+    }
+
+    #[test]
+    fn backoff_doubles_per_attempt_and_the_first_attempt_is_unchanged() {
+        let policy = ReconcilePolicy { initial_backoff_secs: 30, max_backoff_secs: 3600, max_attempts: 20 };
+        assert_eq!(backoff_after_attempt(&policy, 0), Duration::seconds(30));
+        assert_eq!(backoff_after_attempt(&policy, 1), Duration::seconds(60));
+        assert_eq!(backoff_after_attempt(&policy, 2), Duration::seconds(120));
+        assert_eq!(backoff_after_attempt(&policy, 3), Duration::seconds(240));
+    }
+
+    #[test]
+    fn backoff_caps_at_the_policys_own_maximum_rather_than_overflowing() {
+        let policy = ReconcilePolicy { initial_backoff_secs: 30, max_backoff_secs: 3600, max_attempts: 20 };
+        assert_eq!(backoff_after_attempt(&policy, 10), Duration::seconds(3600));
+        // Large enough to overflow a naive `1 << attempts` in i64/u64 --
+        // must still cap cleanly rather than panicking or wrapping.
+        assert_eq!(backoff_after_attempt(&policy, 63), Duration::seconds(3600));
+        assert_eq!(backoff_after_attempt(&policy, 1000), Duration::seconds(3600));
+    }
+}
 
 /// Minimum isolation that a task may require from a managed worker.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -340,7 +490,7 @@ pub fn build_job_spec(
         return Err(ProfileError::InvalidDeadline);
     }
     Ok(ManagedJobSpec {
-        name: format!("agent-{}", operation_key.replace([':', '/'], "-")),
+        name: kubernetes_label_value(&format!("agent-{operation_key}")),
         operation_key: operation_key.to_owned(),
         image_digest: profile.image_digest.clone(),
         service_account: profile.service_account.clone(),
@@ -349,6 +499,40 @@ pub fn build_job_spec(
         memory_limit: profile.memory_limit.clone(),
         deadline_seconds: profile.deadline_seconds,
     })
+}
+
+/// Converts a durable operation identity into a DNS-1123-compatible value.
+/// Long values retain a readable prefix and a stable digest suffix so both
+/// Kubernetes object names and labels stay within their 63-byte boundary.
+pub fn kubernetes_label_value(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    let mut previous_was_separator = false;
+    for character in value.chars() {
+        if character.is_ascii_alphanumeric() {
+            normalized.push(character.to_ascii_lowercase());
+            previous_was_separator = false;
+        } else if !previous_was_separator && !normalized.is_empty() {
+            normalized.push('-');
+            previous_was_separator = true;
+        }
+    }
+    while normalized.ends_with('-') {
+        normalized.pop();
+    }
+    if normalized.is_empty() {
+        normalized.push_str("value");
+    }
+    if normalized.len() <= KUBERNETES_LABEL_MAX_LENGTH {
+        return normalized;
+    }
+    let digest = Sha256::digest(value.as_bytes());
+    let suffix = digest[..KUBERNETES_HASH_LENGTH / 2]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let prefix_length = KUBERNETES_LABEL_MAX_LENGTH - 1 - suffix.len();
+    let prefix = normalized[..prefix_length].trim_end_matches('-');
+    format!("{prefix}-{suffix}")
 }
 
 /// Reconciles one durable intent against the observed Job set. Matching is by
@@ -418,6 +602,23 @@ pub struct TaskStatusEvent {
     pub new_status: String,
     #[serde(default)]
     pub skill_tags: Vec<String>,
+}
+
+/// Minimal durable signal for a cold recovery. It intentionally carries no
+/// token, profile or file content; the controller resolves those only through
+/// the platform resume boundary after validating the checkpoint.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointRecoveryEvent {
+    pub repo_id: String,
+    pub run_id: String,
+    pub checkpoint_id: String,
+}
+
+impl CheckpointRecoveryEvent {
+    pub fn from_json(payload: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(payload)
+    }
 }
 
 impl TaskStatusEvent {

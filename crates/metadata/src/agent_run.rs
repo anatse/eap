@@ -19,6 +19,14 @@ pub enum AgentRunStatus {
     Running,
     WaitingFeedback,
     WaitingHuman,
+    /// agent-work-continuity task 2.6 (REQ-AWC-006): waiting on an
+    /// external operation's own outcome, not a human decision -- the
+    /// run's environment may already be released. A successful
+    /// resolution continues through a *new* Agent Run (`resume_checkpoint`),
+    /// matching how cold recovery already leaves the old run's own
+    /// status untouched rather than moving it back to `Running`; this
+    /// status only ever moves on to a terminal one directly.
+    WaitingExternal,
     Completed,
     Failed,
     Cancelled,
@@ -32,6 +40,7 @@ impl AgentRunStatus {
             Self::Running => "running",
             Self::WaitingFeedback => "waiting_feedback",
             Self::WaitingHuman => "waiting_human",
+            Self::WaitingExternal => "waiting_external",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -45,6 +54,7 @@ impl AgentRunStatus {
             "running" => Ok(Self::Running),
             "waiting_feedback" => Ok(Self::WaitingFeedback),
             "waiting_human" => Ok(Self::WaitingHuman),
+            "waiting_external" => Ok(Self::WaitingExternal),
             "completed" => Ok(Self::Completed),
             "failed" => Ok(Self::Failed),
             "cancelled" => Ok(Self::Cancelled),
@@ -69,6 +79,7 @@ impl AgentRunStatus {
                 next,
                 Self::WaitingFeedback
                     | Self::WaitingHuman
+                    | Self::WaitingExternal
                     | Self::Completed
                     | Self::Failed
                     | Self::Cancelled
@@ -81,6 +92,14 @@ impl AgentRunStatus {
             Self::WaitingHuman => matches!(
                 next,
                 Self::Running | Self::Completed | Self::Failed | Self::Cancelled | Self::TimedOut
+            ),
+            // No path back to `Running`: a resolved wait continues
+            // through a brand-new Agent Run (`resume_checkpoint`), the
+            // same shape cold recovery already uses -- this run's own
+            // story only ever ends, it never resumes itself.
+            Self::WaitingExternal => matches!(
+                next,
+                Self::Failed | Self::Cancelled | Self::TimedOut
             ),
             Self::Completed | Self::Failed | Self::Cancelled | Self::TimedOut => false,
         }
