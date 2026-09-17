@@ -39,6 +39,7 @@ spec:
       containers:
         - name: minio
           image: docker.io/minio/minio:latest
+          imagePullPolicy: IfNotPresent
           args: ["server", "/data", "--address", ":9100", "--console-address", ":9101"]
           env:
             - name: MINIO_ROOT_USER
