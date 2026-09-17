@@ -102,6 +102,14 @@ pub trait ExternalOperationRepository: Send + Sync {
 
     async fn get(&self, repo_id: RepoId, operation_id: &str) -> Result<ExternalOperation>;
 
+    /// `agent-work-continuity` task 2.7 (REQ-AWC-009): the concrete
+    /// object a `waiting_external` Agent Run is actually parked on, so a
+    /// caller can show *which* external operation is blocking it rather
+    /// than a bare "blocked" badge. `None` for a run that was never
+    /// parked, or whose wait has already ended (`wait`/`cancel` link and
+    /// unlink this on the operation's own side, not the run's).
+    async fn find_by_waiting_run(&self, run_id: Uuid) -> Result<Option<ExternalOperation>>;
+
     /// Links the operation to the run/checkpoint waiting on it and
     /// starts the bounded reconciliation schedule.
     async fn mark_waiting(
@@ -239,6 +247,16 @@ impl ExternalOperationRepository for PostgresExternalOperationRepository {
             .map_err(|e| Error::Other(e.to_string()))?
             .ok_or_else(|| Error::NotFound(format!("no external operation {operation_id:?} on this repository")))?;
         row_to_operation(row)
+    }
+
+    async fn find_by_waiting_run(&self, run_id: Uuid) -> Result<Option<ExternalOperation>> {
+        let query = format!("SELECT {COLUMNS} FROM external_operation WHERE waiting_run_id = $1");
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .bind(run_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        row.map(row_to_operation).transpose()
     }
 
     async fn mark_waiting(
@@ -410,6 +428,26 @@ mod tests {
         assert_eq!(waiting.waiting_run_id, Some(run_id));
         assert_eq!(waiting.waiting_checkpoint_id, Some(checkpoint_id));
         assert_eq!(waiting.status, ExternalOperationStatus::Submitted);
+    }
+
+    #[tokio::test]
+    async fn find_by_waiting_run_returns_the_operation_a_run_is_parked_on_and_none_otherwise() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let repo = PostgresExternalOperationRepository::new(pool.clone());
+        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-1", "dedup-1", "dev", "deploy", "sha256:abc").await.unwrap();
+        let (run_id, checkpoint_id) = make_waiting_run_and_checkpoint(&pool, repo_id).await;
+
+        assert_eq!(repo.find_by_waiting_run(run_id).await.unwrap(), None, "a run not yet parked on anything must not be matched by an unrelated row");
+
+        let now = Utc::now();
+        repo.mark_waiting(repo_id, "op-1", run_id, checkpoint_id, now + Duration::seconds(30), now + Duration::hours(1)).await.unwrap();
+        let found = repo.find_by_waiting_run(run_id).await.unwrap().expect("the run is now parked on op-1");
+        assert_eq!(found.operation_id, "op-1");
+        assert_eq!(found.waiting_run_id, Some(run_id));
+
+        let other_run_id = Uuid::new_v4();
+        assert_eq!(repo.find_by_waiting_run(other_run_id).await.unwrap(), None, "an unrelated run id must never match another run's own operation");
     }
 
     #[tokio::test]

@@ -59,6 +59,39 @@ pub struct AgentRunResponse {
     pub risk_class: Option<String>,
     /// Returned only from create; credentials are never repeated by reads.
     pub grant_token: Option<String>,
+    /// `agent-work-continuity` task 2.7 (REQ-AWC-009): the concrete
+    /// external operation this run is parked on, when `status` is
+    /// `waiting_external` -- a real, linked object, not a bare "blocked"
+    /// badge that leaves the actual cause and its own direction
+    /// (something this run is waiting *on*, not something waiting on
+    /// this run) for the reader to guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_external_operation: Option<WaitingExternalOperationResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WaitingExternalOperationResponse {
+    pub operation_id: String,
+    pub scope: String,
+    pub permission: String,
+    pub status: String,
+    pub reconcile_attempts: i32,
+    pub next_reconcile_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub reconcile_deadline_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl From<metadata::ExternalOperation> for WaitingExternalOperationResponse {
+    fn from(op: metadata::ExternalOperation) -> Self {
+        Self {
+            operation_id: op.operation_id,
+            scope: op.scope,
+            permission: op.permission,
+            status: op.status.as_str().to_string(),
+            reconcile_attempts: op.reconcile_attempts,
+            next_reconcile_at: op.next_reconcile_at,
+            reconcile_deadline_at: op.reconcile_deadline_at,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -126,6 +159,7 @@ impl From<AgentRun> for AgentRunResponse {
             policy_decision_id: None,
             risk_class: None,
             grant_token: None,
+            waiting_external_operation: None,
         }
     }
 }
@@ -145,12 +179,21 @@ async fn agent_run_response(state: &AppState, run: AgentRun) -> Result<AgentRunR
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| Error::Other(format!("failed to read Agent Run Context Pack hash: {error}")))?;
+    // Only a `waiting_external` run can plausibly be parked on an
+    // operation -- other statuses skip the lookup entirely rather than
+    // running a query whose answer can only ever be "no" for them.
+    let waiting_external_operation = if run.status == AgentRunStatus::WaitingExternal {
+        state.external_operations.find_by_waiting_run(run.id).await?
+    } else {
+        None
+    };
     let mut response = AgentRunResponse::from(run);
     if let Some((id, risk_class)) = policy {
         response.policy_decision_id = Some(id);
         response.risk_class = Some(risk_class);
     }
     response.context_pack_manifest_hash = context_pack_manifest_hash;
+    response.waiting_external_operation = waiting_external_operation.map(WaitingExternalOperationResponse::from);
     Ok(response)
 }
 

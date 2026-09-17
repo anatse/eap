@@ -14,7 +14,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
-const RUN_STATUSES = ["created", "running", "waiting_feedback", "waiting_human", "completed", "failed", "cancelled", "timed_out"] as const;
+const RUN_STATUSES = ["created", "running", "waiting_feedback", "waiting_human", "waiting_external", "completed", "failed", "cancelled", "timed_out"] as const;
 
 /// Phase 7, 7E -- the web UI's own view over `GET /repos/{id}/agent-activity`
 /// (`agent_activity.rs`), the same `agent_provenance` rows the MCP tool
@@ -308,7 +308,17 @@ export function AgentActivityPage() {
                 pane above (a long run timeline must not carry the run
                 list away with it). */}
             <div className="min-w-0 flex-1 lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:self-start lg:overflow-y-auto">
-              {selectedRun && <RunDetail run={selectedRun} entries={entries} t={t} repoId={repoId} onRunsChanged={loadRuns} />}
+              {selectedRun && (
+                <RunDetail
+                  run={selectedRun}
+                  entries={entries}
+                  t={t}
+                  repoId={repoId}
+                  onRunsChanged={loadRuns}
+                  hasRun={(id) => (runs ?? []).some((candidate) => candidate.id === id)}
+                  onSelectRun={(id) => setSelection({ kind: "run", id })}
+                />
+              )}
               {selectedEntry && <ActivityEntryDetail entry={selectedEntry} currentUser={currentUser} t={t} i18n={i18n} repoId={repoId} />}
               {!selectedRun && !selectedEntry && hasAnyToSearch && (
                 <Card className="p-6 text-center text-sm text-muted-foreground">{t("agent_activity_page.select_hint")}</Card>
@@ -442,12 +452,20 @@ function RunDetail({
   t,
   repoId,
   onRunsChanged,
+  hasRun,
+  onSelectRun,
 }: {
   run: AgentRunInfo;
   entries: AgentActivityEntry[];
   t: (key: string, options?: Record<string, unknown>) => string;
   repoId: string;
   onRunsChanged: () => Promise<void>;
+  /// The parent-run reference below is only ever a clickable jump within
+  /// this same loaded list -- `listAgentRuns` has no per-id lookup, so a
+  /// parent trimmed by pagination/filtering is shown as plain text
+  /// instead of a link that would silently do nothing.
+  hasRun: (id: string) => boolean;
+  onSelectRun: (id: string) => void;
 }) {
   const [feedback, setFeedback] = useState<AgentRunFeedbackEvent[] | null>(null);
   const [policyEvaluations, setPolicyEvaluations] = useState<AgentRunPolicyEvaluation[] | null>(null);
@@ -497,6 +515,18 @@ function RunDetail({
       </div>
       <p className="mt-1 text-sm text-muted-foreground">{synthesizeRunSummary(run, entries, t)}</p>
       <p className="mt-2 text-xs text-muted-foreground">{t("agent_activity_page.run_started", { date: new Date(run.created_at).toLocaleString() })}</p>
+      {run.parent_run_id && (
+        <p className="mt-1 text-xs text-muted-foreground">
+          {t("agent_activity_page.continues_run")}{" "}
+          {hasRun(run.parent_run_id) ? (
+            <button type="button" className="font-mono underline hover:text-foreground" onClick={() => onSelectRun(run.parent_run_id!)}>
+              {run.parent_run_id}
+            </button>
+          ) : (
+            <span className="font-mono">{run.parent_run_id}</span>
+          )}
+        </p>
+      )}
       {(run.input_tokens !== undefined || run.output_tokens !== undefined || run.reported_cost_micros !== undefined || run.usage_source) && (
         <div className="mt-3 rounded-md border bg-muted/20 p-2 text-xs">
           <div className="font-medium">{t("agent_activity_page.usage_title")}</div>
@@ -518,6 +548,29 @@ function RunDetail({
             </div>
           )}
           <div className="mt-1 text-muted-foreground">{t("agent_activity_page.context_pack_hint")}</div>
+        </div>
+      )}
+      {run.waiting_external_operation && (
+        <div className="mt-3 rounded-md border border-amber-500/30 bg-amber-500/5 p-2 text-xs" data-testid="waiting-external-operation">
+          <div className="font-medium">{t("agent_activity_page.waiting_external_operation")}</div>
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <span className="font-mono">{run.waiting_external_operation.operation_id}</span>
+            <Badge variant="outline">{t(`agent_activity_page.external_operation_statuses.${run.waiting_external_operation.status}`)}</Badge>
+          </div>
+          <div className="mt-1 text-muted-foreground">
+            {t("agent_activity_page.external_operation_scope", { scope: run.waiting_external_operation.scope, permission: run.waiting_external_operation.permission })}
+          </div>
+          <div className="mt-1 text-muted-foreground">
+            {t("agent_activity_page.external_operation_attempts", { count: run.waiting_external_operation.reconcile_attempts })}
+            {run.waiting_external_operation.next_reconcile_at && (
+              <> · {t("agent_activity_page.external_operation_next_reconcile", { date: new Date(run.waiting_external_operation.next_reconcile_at).toLocaleString() })}</>
+            )}
+          </div>
+          {run.waiting_external_operation.reconcile_deadline_at && (
+            <div className="mt-1 text-muted-foreground">
+              {t("agent_activity_page.external_operation_deadline", { date: new Date(run.waiting_external_operation.reconcile_deadline_at).toLocaleString() })}
+            </div>
+          )}
         </div>
       )}
       <p className="mt-3 font-mono text-xs text-muted-foreground">{run.id}</p>
