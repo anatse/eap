@@ -532,6 +532,19 @@ pub async fn resume_checkpoint(
         Err(error) => return error_response(Error::Other(format!("failed to create restored workspace commit: {error}"))),
     };
     let task_id = checkpoint.task_id;
+    // Found live proving REQ-AWC-010 end to end: a task a crashed run was
+    // actively holding stays `in_progress` under that dead run's own
+    // subject -- nothing reverts it to `open` on its own (no liveness
+    // detector exists for that yet). Requiring `status = 'open'` below
+    // meant resume_checkpoint could recover the checkpoint's *files* but
+    // could never reclaim the *task* itself without a human first calling
+    // `release_task` -- defeating REQ-AWC-002's "atomic ownership
+    // transfer, not a pair of release/claim calls" for exactly the crash
+    // case this endpoint exists for. Reclaiming from `in_progress` too is
+    // safe here specifically because `task_id` is always the checkpoint's
+    // own `task_id`, already checked against the *old* run's
+    // `agent_task_id` at `create_checkpoint` time -- this can only ever
+    // be the run being recovered's own task, never another run's.
     let new_run_id = Uuid::new_v4();
     let restore_branch = format!("agent/continuation/{new_run_id}");
     let restore_ref = format!("refs/heads/{restore_branch}");
@@ -546,19 +559,37 @@ pub async fn resume_checkpoint(
         Err(error) => return error_response(error),
     };
     let mut tx = match state.db_pool.begin().await { Ok(tx) => tx, Err(error) => { let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); } };
-    let task_updated = sqlx::query("UPDATE agent_task SET status = 'in_progress', claimed_by = $2, claimed_at = now(), updated_at = now() WHERE id = $1 AND repo_id = $3 AND status = 'open' AND NOT EXISTS (SELECT 1 FROM agent_task_dependency d JOIN agent_task blocker ON blocker.id = d.blocking_task_id WHERE d.blocked_task_id = agent_task.id AND blocker.status NOT IN ('done'))")
+    // Ordered before the task claim below, and its own row count is the
+    // exclusivity gate for *this* checkpoint/old-run pair -- not the task
+    // claim. `status IN ('open', 'in_progress')` alone can't tell two
+    // concurrent resumes of the *same* checkpoint apart from a legitimate
+    // crash-reclaim: once the first resume flips the task to
+    // `in_progress`, it still matches that same `IN (...)` for a second,
+    // racing resume (found live: this file's own
+    // `checkpoint_http_route_enforces_real_acl_and_rejects_traversal`
+    // test, "a second continuation must not create a second owner",
+    // caught it -- 201/201 instead of 201/409). `ON CONFLICT (run_id) DO
+    // NOTHING` makes this insert itself the atomic single-winner check:
+    // the first resume to reach it is the only one whose row is ever
+    // inserted, and every later one for the same `old_run_id` gets 0 rows
+    // affected, regardless of the task's own status.
+    let fence_inserted = sqlx::query("INSERT INTO agent_run_fence (run_id, task_id, epoch, active) VALUES ($1, $2, COALESCE((SELECT max(epoch) + 1 FROM agent_run_fence WHERE task_id = $2), 1), false) ON CONFLICT (run_id) DO NOTHING")
+        .bind(old_run_id)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await;
+    match fence_inserted {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Conflict("this checkpoint has already been resumed by another continuation".to_string())); }
+        Err(error) => { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
+    }
+    let task_updated = sqlx::query("UPDATE agent_task SET status = 'in_progress', claimed_by = $2, claimed_at = now(), updated_at = now() WHERE id = $1 AND repo_id = $3 AND status IN ('open', 'in_progress') AND NOT EXISTS (SELECT 1 FROM agent_task_dependency d JOIN agent_task blocker ON blocker.id = d.blocking_task_id WHERE d.blocked_task_id = agent_task.id AND blocker.status NOT IN ('done'))")
         .bind(task_id).bind(&claims.subject).bind(repo_id.as_uuid()).execute(&mut *tx).await;
     match task_updated {
         Ok(result) if result.rows_affected() == 1 => {},
         Ok(_) => { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Conflict("task is no longer available for continuation".to_string())); }
         Err(error) => { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
     }
-    let fence_inserted = sqlx::query("INSERT INTO agent_run_fence (run_id, task_id, epoch, active) VALUES ($1, $2, COALESCE((SELECT max(epoch) + 1 FROM agent_run_fence WHERE task_id = $2), 1), false) ON CONFLICT (run_id) DO NOTHING")
-        .bind(old_run_id)
-        .bind(task_id)
-        .execute(&mut *tx)
-        .await;
-    if let Err(error) = fence_inserted { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
     let next_epoch: i64 = match sqlx::query_scalar("SELECT COALESCE(max(epoch), 0) + 1 FROM agent_run_fence WHERE task_id = $1")
         .bind(task_id)
         .fetch_one(&mut *tx)
