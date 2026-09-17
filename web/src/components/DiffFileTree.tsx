@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { File, Folder } from "lucide-react";
+import { AlertTriangle, File, Folder } from "lucide-react";
 import type { FileChange } from "@/api";
 
 const KIND_DOT: Record<FileChange["kind"], string> = {
@@ -86,6 +86,11 @@ function TreeNodeRow({ node, depth, selected, onSelect }: { node: TreeNode; dept
             >
               <File className="size-3.5 shrink-0" />
               <span className="min-w-0 flex-1 truncate">{child.name}</span>
+              {child.file.truncated && (
+                <span title="Content too large to show in full">
+                  <AlertTriangle className="size-3 shrink-0 text-amber-600" />
+                </span>
+              )}
               <span className={`shrink-0 font-sans text-[0.65rem] font-bold ${KIND_DOT[child.file.kind]}`}>{KIND_LETTER[child.file.kind]}</span>
             </button>
           );

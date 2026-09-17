@@ -339,12 +339,24 @@ export interface FileChange {
   new_oid?: string;
   is_binary: boolean;
   hunks: DiffHunk[];
+  /// REQ-OPS-010: this file's own content was left out because the
+  /// backend's diff budget was already spent -- `hunks` is empty for the
+  /// same reason a binary file's is, so this must be checked before
+  /// rendering "no content changes" (task 2.6's own named trap). Always
+  /// `false` for `CommitDiff`'s files today (that endpoint has no budget
+  /// yet), but the field is always present since both responses reuse
+  /// the same backend `FileChangeResponse`.
+  truncated: boolean;
 }
 
 export interface MrDiff {
   target_oid: string;
   source_oid: string;
   files: FileChange[];
+  /// REQ-OPS-010: at least one file above was truncated. The file list
+  /// itself is always complete, so this is the only way to tell "nothing
+  /// more changed" apart from "the backend stopped paying for content."
+  truncated: boolean;
 }
 
 /// `GET /repos/{id}/commits/{sha}/diff` (UI-2d) -- a single commit's own

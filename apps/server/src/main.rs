@@ -2670,6 +2670,77 @@ mod tests {
         state.authorizer.invalidate(&org_path).await.unwrap();
     }
 
+    /// Found live 2026-09-17 (unrelated to the change that surfaced it):
+    /// `repos::create_repo`'s own authorization `if let Some(org_id) =
+    /// req.org_id && let Err(e) = enforce(...) {...} else if
+    /// is_strict_org_scoping() {...}` chain had no branch at all for "an
+    /// org_id was supplied and the caller *was* authorized for it" -- that
+    /// case fell into the `else if`, which unconditionally rejected with
+    /// "org_id is required," discarding a valid, authorized org_id as if
+    /// it had never been sent. Invisible to every other test in this
+    /// suite because none of them run under strict org scoping (the
+    /// authorizer defaults to non-strict, matching `CasbinAuthorizer::new`;
+    /// only `AppConfig`'s own production default is strict -- see NF-12).
+    /// No prior test exercised `POST /repos` under strict scoping at all.
+    #[tokio::test]
+    async fn create_repo_with_a_valid_authorized_org_id_succeeds_under_strict_org_scoping() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        state.authorizer.set_strict_org_scoping(true);
+        let pool = state.db_pool.clone();
+        let app = build_app(state.clone());
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Acme", common::OrgSlug::new(format!("acme_{suffix}")).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let auth = authenticated_as(&pool, "alice").await;
+
+        let (status, body) = post_json_as(
+            &app,
+            Some(&auth),
+            "/repos",
+            serde_json::json!({ "path": format!("repo-{suffix}"), "org_id": org_id.as_uuid() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "a valid, authorized org_id must not be treated as absent: {body:?}");
+        assert_eq!(body["org_id"], serde_json::json!(org_id.as_uuid()));
+    }
+
+    /// [`create_repo_with_a_valid_authorized_org_id_succeeds_under_strict_org_scoping`]'s
+    /// own negative complement: an *unauthorized* org_id must still be
+    /// refused (not silently treated as "absent" either).
+    #[tokio::test]
+    async fn create_repo_with_an_unauthorized_org_id_is_forbidden_under_strict_org_scoping() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        state.authorizer.set_strict_org_scoping(true);
+        let pool = state.db_pool.clone();
+        let app = build_app(state.clone());
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Acme", common::OrgSlug::new(format!("acme_{suffix}")).unwrap())
+            .await
+            .unwrap();
+        let auth = authenticated_as(&pool, "mallory").await;
+
+        let (status, _body) = post_json_as(
+            &app,
+            Some(&auth),
+            "/repos",
+            serde_json::json!({ "path": format!("repo-{suffix}"), "org_id": org_id.as_uuid() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
     /// 8a-7's own three real scenarios in one push: `1a-R1`/`S-27`
     /// (a readable binding renders with its real repo name and a working
     /// link), `1a-R2`/`S-27` (an unreadable binding's own repo name and

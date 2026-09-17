@@ -201,11 +201,23 @@ pub async fn create_repo(
     };
     // Authorize *before* creating anything on disk: a denied request must
     // leave no trace, and `create_repo` below is not transactional.
-    if let Some(org_id) = req.org_id
-        && let Err(e) =
+    //
+    // Deliberately NOT collapsed into a single `if let ... && let ...`
+    // chain (found live): the inner check has no `else` of
+    // its own -- "org_id present and authorized" must fall straight
+    // through to repo creation below, not into the `else if`/`else`
+    // arms, which apply only to "org_id absent". A `&&`-chain merges
+    // both conditions into one, so that fall-through case would wrongly
+    // re-enter the `else if is_strict_org_scoping()` arm and reject a
+    // valid, authorized request. This exact collapse shipped once
+    // already (41790bb7d, a mechanical clippy `collapsible_if` fix) and
+    // broke every org-scoped `POST /repos` under strict mode.
+    if let Some(org_id) = req.org_id {
+        if let Err(e) =
             state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Admin).await
-    {
-        return authn::forbidden(e);
+        {
+            return authn::forbidden(e);
+        }
     } else if state.authorizer.is_strict_org_scoping() {
         // NF-12 follow-up (found live, not assumed): under strict mode,
         // `CasbinAuthorizer::enforce` denies *every* caller, including

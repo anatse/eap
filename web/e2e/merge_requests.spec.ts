@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, reportFailingCheckRun, resolveCheckRun, seedMrFixture } from "./fixtures";
+import { API_BASE, createMrViaApi, reportFailingCheckRun, resolveCheckRun, seedMrFixture, seedTruncatedMrFixture } from "./fixtures";
 
 // UI-4c DoD: a formal, committed Playwright spec covering the full MR
 // review flow end to end -- create, real diff (modified + added files,
@@ -184,4 +184,44 @@ test("commits tab shows the real range of commits this MR would add", async ({ p
   // "feature work" is `seedMrFixture`'s own real commit message for the
   // one commit `sourceBranch` has that `targetBranch` doesn't.
   await expect(page.getByText("feature work", { exact: true })).toBeVisible();
+});
+
+// bounded-diff-budget task 2.6 (REQ-OPS-010): a real MR whose diff
+// genuinely exceeds the backend's content budget must tell the user so,
+// for the whole diff and for the specific file(s) affected -- and must
+// never render an over-budget file as "No content changes.", this
+// task's own named trap (the backend leaves `hunks` empty for a
+// truncated file for the same reason it does for a genuinely unchanged
+// one; only `truncated` tells them apart).
+test("a diff over the content budget shows real truncation, not a false 'no changes'", async ({ page }) => {
+  const suffix = Date.now();
+  const { accessToken, orgId } = await loginAndCreateOrg(page, `Acme Diff Budget ${suffix}`, `acme_diff_budget_${suffix}`);
+  const fixture = await seedTruncatedMrFixture(accessToken, orgId);
+  const mr = await createMrViaApi(accessToken, fixture.repoId, fixture.sourceBranch, fixture.targetBranch, "A diff past the content budget");
+
+  await page.goto(`/repos/${fixture.repoId}/merge-requests/${mr.id}`);
+  await page.getByRole("tab", { name: /^Diff/ }).click();
+
+  // The top-level banner: the diff as a whole was not shown in full.
+  await expect(page.getByText(/too large to show in full/)).toBeVisible();
+
+  // Both real changed paths are still listed -- the file *list* is
+  // never truncated, only content is (REQ-OPS-010's own contract).
+  await expect(page.getByTitle(fixture.bigFile)).toBeVisible();
+  await expect(page.getByTitle(fixture.smallFile)).toBeVisible();
+
+  // The over-budget file: selecting it must show the real per-file
+  // truncation message, never the generic "No content changes." a
+  // naive `hunks.length === 0` check would render for it.
+  await page.getByTitle(fixture.bigFile).click();
+  await expect(page.getByText("No content changes.")).not.toBeVisible();
+  await expect(page.getByText(/exceeds the diff size limit/)).toBeVisible();
+
+  // The file that fit the budget: real content, no per-file truncation
+  // message (the top-level banner stays visible regardless of which
+  // file is selected -- it describes the whole diff, not this one file
+  // -- so only the file-specific message is asserted absent here).
+  await page.getByTitle(fixture.smallFile).click();
+  await expect(page.getByText("TWO CHANGED")).toBeVisible();
+  await expect(page.getByText(/exceeds the diff size limit/)).not.toBeVisible();
 });

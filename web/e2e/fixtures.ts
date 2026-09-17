@@ -577,6 +577,94 @@ export async function seedMrFixture(accessToken: string, orgId: string): Promise
   return { repoId: repo.id, repoPath, sourceBranch, targetBranch, modifiedFile, removedLine, addedLine, addedFile, addedFileContent, sourceOid };
 }
 
+export interface TruncatedMrFixture {
+  repoId: string;
+  sourceBranch: string;
+  targetBranch: string;
+  /// A real file past the backend's `DiffBudget::DEFAULT_MAX_CONTENT_BYTES`
+  /// (4 MiB) -- must come back `truncated: true` with no hunks.
+  bigFile: string;
+  /// A real file small enough to fit the budget, changed in the same
+  /// commit -- proves truncation is per-file, not "the whole MR gave up."
+  smallFile: string;
+}
+
+/// bounded-diff-budget task 2.6 (REQ-OPS-010): a real MR whose diff
+/// genuinely exceeds the backend's content budget, for the UI's own
+/// truncation indicator -- same real git-push shape as `seedMrFixture`,
+/// deliberately a distinct fixture rather than a variant of it, since a
+/// 6 MiB tracked file has no business inside the small, fast, already-
+/// widely-reused base fixture every other MR spec depends on.
+export async function seedTruncatedMrFixture(accessToken: string, orgId: string): Promise<TruncatedMrFixture> {
+  const repoPath = `e2e-mr-truncated-${Date.now()}`;
+  const targetBranch = "main";
+  const sourceBranch = "feature";
+  const bigFile = "big.txt";
+  const smallFile = "small.txt";
+
+  const createRes = await fetch(`${API_BASE}/repos`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: repoPath, org_id: orgId }),
+  });
+  if (!createRes.ok) {
+    throw new Error(`failed to create the e2e truncated-MR fixture repo: HTTP ${createRes.status}`);
+  }
+  const repo = (await createRes.json()) as { id: string; disk_path: string };
+
+  const work = mkdtempSync(join(tmpdir(), "diff-budget-e2e-"));
+  try {
+    git(["init", "-q", `--initial-branch=${targetBranch}`], work);
+    git(["config", "user.email", "e2e@example.com"], work);
+    git(["config", "user.name", "E2E"], work);
+
+    writeFileSync(join(work, smallFile), "one\ntwo\nthree\n");
+    git(["add", "-A"], work);
+    git(["commit", "-q", "-m", "base"], work);
+    git(["push", "-q", repo.disk_path, targetBranch], work);
+
+    git(["checkout", "-q", "-b", sourceBranch], work);
+    const line = "0123456789abcde\n";
+    writeFileSync(join(work, bigFile), line.repeat((6 * 1024 * 1024) / line.length));
+    writeFileSync(join(work, smallFile), "one\nTWO CHANGED\nthree\n");
+    git(["add", "-A"], work);
+    git(["commit", "-q", "-m", "add a file past the diff budget"], work);
+    git(["push", "-q", repo.disk_path, sourceBranch], work);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+
+  return { repoId: repo.id, sourceBranch, targetBranch, bigFile, smallFile };
+}
+
+/// Opens a real MR through `POST /repos/{id}/merge-requests` directly,
+/// bypassing the "New merge request" dialog's own source/target branch
+/// pickers -- found live (2026-09-17, unrelated to this task) to be
+/// broken independent of this fixture: both dropdowns list every branch
+/// in the repo, and the source picker's own option list never
+/// disappears once the target one opens, so Playwright sees two "main"
+/// options and refuses to pick one (filed separately, not fixed here --
+/// out of bounded-diff-budget's scope). Task 2.6 is about the Diff tab's
+/// own truncation rendering, not MR creation, so this reaches the same
+/// real MR the UI flow would without depending on the broken dialog.
+export async function createMrViaApi(
+  accessToken: string,
+  repoId: string,
+  sourceBranch: string,
+  targetBranch: string,
+  title: string,
+): Promise<{ id: string }> {
+  const res = await fetch(`${API_BASE}/repos/${repoId}/merge-requests`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ source_repo_id: repoId, source_branch: sourceBranch, target_branch: targetBranch, title }),
+  });
+  if (!res.ok) {
+    throw new Error(`failed to create the e2e MR via API: HTTP ${res.status}`);
+  }
+  return (await res.json()) as { id: string };
+}
+
 /// UI-5: reports a real, failed check run (with a real file/line
 /// annotation) against `sha` through the real `POST
 /// .../check-runs` route -- `check_runs.rs`'s own doc: authorization is
