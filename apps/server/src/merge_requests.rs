@@ -1705,6 +1705,11 @@ pub struct FileChangeResponse {
     pub new_oid: Option<String>,
     pub is_binary: bool,
     pub hunks: Vec<DiffHunkResponse>,
+    /// REQ-OPS-010: this file's own content was left out because
+    /// `DiffBudget` was already spent -- `hunks` is empty for the same
+    /// reason a binary file's is, so a caller must check this before
+    /// rendering "no content changes".
+    pub truncated: bool,
 }
 
 impl From<git::FileChange> for FileChangeResponse {
@@ -1716,6 +1721,7 @@ impl From<git::FileChange> for FileChangeResponse {
             new_oid: change.new_oid.map(|o| o.to_string()),
             is_binary: change.is_binary,
             hunks: change.hunks.into_iter().map(DiffHunkResponse::from).collect(),
+            truncated: change.truncated,
         }
     }
 }
@@ -1725,6 +1731,11 @@ pub struct MrDiffResponse {
     pub target_oid: String,
     pub source_oid: String,
     pub files: Vec<FileChangeResponse>,
+    /// REQ-OPS-010: at least one file's line content was left out because
+    /// `DiffBudget` was already spent. The file list itself is always
+    /// complete, so this is the only way a caller can tell "nothing more
+    /// changed" apart from "we stopped paying for content."
+    pub truncated: bool,
 }
 
 /// `GET /repos/{id}/merge-requests/{mr_id}/diff` (UI-4a) — the one real
@@ -1749,10 +1760,18 @@ pub async fn get_mr_diff(State(state): State<AppState>, headers: HeaderMap, Path
         Err(e) => return error_response(e),
     };
 
-    match state.git_backend.diff_tree(target_repo_id, target_tip.clone(), source_tip.clone(), git::DiffBudget::unlimited()).await {
+    // REQ-OPS-010: the real, live-measured OOM source this whole change
+    // exists to close (`design.md`'s own smaps_rollup trace) -- a diff
+    // touching a large vendored tree used to materialize every line of
+    // every file for this one request. `DiffBudget::default()`, not
+    // `unlimited()`: the file list stays complete regardless (`diff_tree`'s
+    // own contract), only content beyond the budget is left out and
+    // surfaced via `truncated`.
+    match state.git_backend.diff_tree(target_repo_id, target_tip.clone(), source_tip.clone(), git::DiffBudget::default()).await {
         Ok(diff) => {
+            let truncated = diff.truncated;
             let files: Vec<FileChangeResponse> = diff.files.into_iter().map(FileChangeResponse::from).collect();
-            Json(MrDiffResponse { target_oid: target_tip.to_string(), source_oid: source_tip.to_string(), files }).into_response()
+            Json(MrDiffResponse { target_oid: target_tip.to_string(), source_oid: source_tip.to_string(), files, truncated }).into_response()
         }
         Err(e) => error_response(e),
     }

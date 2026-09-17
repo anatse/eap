@@ -4651,6 +4651,11 @@ pub struct FileChangeSummary {
     pub new_oid: Option<String>,
     pub is_binary: bool,
     pub hunks: Vec<DiffHunkSummary>,
+    /// REQ-OPS-010: this file's own content was left out because
+    /// `DiffBudget` was already spent -- `hunks` is empty for the same
+    /// reason a binary file's is, so a caller must check this before
+    /// treating an empty `hunks` as "no content changes".
+    pub truncated: bool,
 }
 
 impl From<git::FileChange> for FileChangeSummary {
@@ -4662,6 +4667,7 @@ impl From<git::FileChange> for FileChangeSummary {
             new_oid: change.new_oid.map(|o| o.to_string()),
             is_binary: change.is_binary,
             hunks: change.hunks.into_iter().map(DiffHunkSummary::from).collect(),
+            truncated: change.truncated,
         }
     }
 }
@@ -4671,6 +4677,13 @@ pub struct GetDiffOutput {
     pub target_oid: String,
     pub source_oid: String,
     pub files: Vec<FileChangeSummary>,
+    /// REQ-OPS-010: at least one file's line content was left out because
+    /// `DiffBudget` was already spent -- the file list itself is always
+    /// complete. Matches `apps/server`'s own `MrDiffResponse::truncated`,
+    /// so REST and MCP callers see the same signal for the same diff --
+    /// this task's own named trap was an MCP tool that kept returning a
+    /// full diff after REST started truncating.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -8510,14 +8523,19 @@ impl AgentGateway {
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_diff", path: None, resource_ref: "" }).await?;
         let mr = self.owned_mr(repo_id, params.mr_id).await?;
         let (target_tip, source_tip) = self.mr_diff_tips(repo_id, &mr, params.mr_id).await?;
+        // REQ-OPS-010: same bound as REST's `GET .../diff` -- this task's
+        // own named trap is exactly an MCP tool left calling `unlimited()`
+        // after REST started truncating, so the two silently disagree
+        // about the same diff.
         let diff = self
             .git_backend
-            .diff_tree(repo_id, target_tip.clone(), source_tip.clone(), git::DiffBudget::unlimited())
+            .diff_tree(repo_id, target_tip.clone(), source_tip.clone(), git::DiffBudget::default())
             .await
             .map_err(|e| McpError::internal_error(format!("failed to compute diff: {e}"), None))?;
         Ok(Json(GetDiffOutput {
             target_oid: target_tip.to_string(),
             source_oid: source_tip.to_string(),
+            truncated: diff.truncated,
             files: diff.files.into_iter().map(FileChangeSummary::from).collect(),
         }))
     }
