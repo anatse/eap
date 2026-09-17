@@ -2913,6 +2913,8 @@ pub struct CapabilitySummary {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ListCapabilitiesOutput {
+    /// System that owns the projected specification, when the repository is registered into one.
+    pub system_id: Option<Uuid>,
     pub source_sha: String,
     pub last_good_sha: Option<String>,
     pub parse_error: Option<String>,
@@ -5921,6 +5923,7 @@ impl AgentGateway {
             })
             .collect();
         Ok(Json(ListCapabilitiesOutput {
+            system_id: stored.system_id,
             source_sha: stored.source_sha,
             last_good_sha: stored.last_good_sha,
             parse_error: stored.parse_error,
