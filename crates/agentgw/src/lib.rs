@@ -3329,6 +3329,12 @@ pub struct WorkspaceRepositoryContextOutput {
     pub current_sha: Option<String>,
     pub status: String,
     pub files: Vec<FileChangeSummary>,
+    /// REQ-OPS-010: at least one file in `files` had its line content left
+    /// out because `DiffBudget` was already spent -- same top-level signal
+    /// `GetDiffOutput::truncated` already carries for a single-repository
+    /// diff, so a coordinated workspace's own diff doesn't quietly regress
+    /// to unbounded just because it's computed per-repository in a loop.
+    pub truncated: bool,
     pub tasks: Vec<AgentTaskOutput>,
 }
 
@@ -6535,17 +6541,18 @@ impl AgentGateway {
             let repo_id = RepoId::new(branch.repo_id);
             let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to inspect workspace repository {repo_id}: {e}"), None))?;
             let current_oid = refs.iter().find(|reference| reference.name == format!("refs/heads/{}", branch.branch_name)).map(|reference| reference.target.clone());
-            let files = match (branch.baseline_sha.as_deref(), current_oid.as_ref()) {
+            let (files, truncated) = match (branch.baseline_sha.as_deref(), current_oid.as_ref()) {
                 (Some(baseline), Some(current)) if baseline != current.to_string() => {
                     let baseline_oid = common::Oid::new(baseline.to_string()).map_err(|_| McpError::internal_error(format!("workspace baseline for repository {repo_id} is not a valid oid"), None))?;
-                    self.git_backend.diff_tree(repo_id, baseline_oid, current.clone(), git::DiffBudget::unlimited()).await
-                        .map_err(|e| McpError::internal_error(format!("failed to compute workspace diff for repository {repo_id}: {e}"), None))?.files.into_iter().map(FileChangeSummary::from).collect()
+                    let diff = self.git_backend.diff_tree(repo_id, baseline_oid, current.clone(), git::DiffBudget::default()).await
+                        .map_err(|e| McpError::internal_error(format!("failed to compute workspace diff for repository {repo_id}: {e}"), None))?;
+                    (diff.files.into_iter().map(FileChangeSummary::from).collect(), diff.truncated)
                 }
-                _ => Vec::new(),
+                _ => (Vec::new(), false),
             };
             let tasks = self.agent_tasks.list_for_repo(repo_id, None).await.map_err(Self::map_task_error)?.into_iter()
                 .filter(|task| task.repository_change_id == Some(branch.repository_change_id)).map(AgentTaskOutput::from).collect();
-            repositories.push(WorkspaceRepositoryContextOutput { repo_id: branch.repo_id, repository_change_id: branch.repository_change_id, branch_name: branch.branch_name, baseline_sha: branch.baseline_sha, current_sha: current_oid.map(|oid| oid.to_string()), status: branch.status, files, tasks });
+            repositories.push(WorkspaceRepositoryContextOutput { repo_id: branch.repo_id, repository_change_id: branch.repository_change_id, branch_name: branch.branch_name, baseline_sha: branch.baseline_sha, current_sha: current_oid.map(|oid| oid.to_string()), status: branch.status, files, truncated, tasks });
         }
         Ok(Json(GetWorkspaceContextOutput { workspace_id: workspace.workspace_id, system_id: workspace.system_id, slug: workspace.slug, status: workspace.status, repositories }))
     }

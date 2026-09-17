@@ -6059,6 +6059,94 @@ rules:
         assert_eq!(mcp_big["hunks"].as_array().unwrap().len(), 0, "MCP must not materialize over-budget content either: {mcp_diff}");
     }
 
+    /// Follow-up to bounded-diff-budget task 2.3 (found live, filed as
+    /// `e47a90a0`): `get_workspace_context`'s own per-repository diff was
+    /// left calling `DiffBudget::unlimited()` when 2.3 bounded
+    /// `get_mr_diff`/MCP `get_diff` -- the same materialize-every-hunk risk,
+    /// just reached through a coordinated workspace instead of a single MR.
+    /// No prior test exercised this tool at all (a real, pre-existing gap:
+    /// building the full System/spec-change/workspace provisioning chain
+    /// through its own MCP tools needs `system_id`, which task `848d42e0`
+    /// already found agents can't self-serve), so this builds the minimal
+    /// real FK chain directly via SQL -- the same technique
+    /// `crates/agentgw`'s own `agent_workspace_merge_request_tests::fixture`
+    /// already uses for the identical reason -- rather than skipping proof
+    /// altogether.
+    #[tokio::test]
+    async fn get_workspace_context_over_budget_is_truncated_at_top_level_and_per_file() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("workspace-budget-test-{}", Uuid::new_v4().simple())).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(work.path().join("small.txt"), "one\ntwo\nthree\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "root"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+        let baseline_sha = rev_parse(w, "HEAD").await;
+
+        run_git(&["checkout", "-b", "agent/workspace/demo-change/demo-workspace"], w).await;
+        let line = "0123456789abcde\n";
+        let big_content = line.repeat(6 * 1024 * 1024 / line.len());
+        std::fs::write(work.path().join("big.txt"), &big_content).unwrap();
+        std::fs::write(work.path().join("small.txt"), "one\nTWO CHANGED\nthree\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "add a large file"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "agent/workspace/demo-change/demo-workspace"], w).await;
+
+        // Minimal real FK chain: a System, its SPEC repository (so
+        // `authorize_system_tool`'s Read fallback resolves), a spec_change,
+        // a repository_change scoping the test repo into it, and a
+        // workspace with one real branch pointing at the commit above.
+        let system_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id).bind(format!("system-{system_id}")).bind(system_id.simple().to_string()).execute(&pool).await.unwrap();
+        let spec_repo_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(spec_repo_id).bind(format!("spec-{spec_repo_id}")).bind(format!("/tmp/{spec_repo_id}")).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO system_repository (system_id, repo_id, role) VALUES ($1, $2, 'SPEC')")
+            .bind(system_id).bind(spec_repo_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')")
+            .bind(spec_repo_id).bind(system_id).execute(&pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'demo-change', 'deadbeef')")
+            .bind(spec_change_id).bind(system_id).bind(spec_repo_id).execute(&pool).await.unwrap();
+        let repository_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'READY')")
+            .bind(repository_change_id).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let workspace_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) VALUES ($1, $2, $3, 'demo-workspace', 'agent/workspace', 'READY', 'test')")
+            .bind(workspace_id).bind(system_id).bind(spec_change_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, baseline_sha, status) VALUES ($1, $2, $3, 'agent/workspace/demo-change/demo-workspace', $4, 'CREATED')")
+            .bind(workspace_id).bind(repository_change_id).bind(repo_id.as_uuid()).bind(&baseline_sha).execute(&pool).await.unwrap();
+
+        let app = build_app(state);
+        let alice_mcp = format!("Bearer {}", auth::pat::create(&pool, "alice", "workspace-context-budget-test", None).await.unwrap().token);
+        let session_id = mcp_initialize(&app).await;
+        let context = mcp_call_tool(&app, &session_id, Some(&alice_mcp), "get_workspace_context", serde_json::json!({ "workspace_id": workspace_id })).await;
+        let result = &context["result"]["structuredContent"];
+        let repositories = result["repositories"].as_array().unwrap_or_else(|| panic!("expected a readable repository in the workspace: {context}"));
+        assert_eq!(repositories.len(), 1, "{context}");
+        let repo = &repositories[0];
+        assert_eq!(repo["truncated"], true, "a workspace repository whose diff exceeds the budget must say so at the top level: {repo}");
+        let files = repo["files"].as_array().unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(paths.len(), 2, "the changed-path list must stay complete regardless of the budget: {paths:?}");
+        let big = files.iter().find(|f| f["path"] == "big.txt").unwrap();
+        assert_eq!(big["truncated"], true, "{big}");
+        assert_eq!(big["hunks"].as_array().unwrap().len(), 0, "an over-budget file's content must not be materialized over MCP either: {big}");
+        let small = files.iter().find(|f| f["path"] == "small.txt").unwrap();
+        assert_eq!(small["truncated"], false, "{small}");
+        assert!(!small["hunks"].as_array().unwrap().is_empty(), "a file that fit the budget must still carry its real hunks: {small}");
+    }
+
     /// bounded-diff-budget task 2.4 (REQ-OPS-011). `get_codeowners_for_mr`
     /// switched from `diff_tree` to `diff_tree_paths` in task 2.2; this is
     /// the real, MR-shaped proof that routing didn't change as a result --
