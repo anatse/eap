@@ -366,7 +366,26 @@ pub trait GitBackend: Send + Sync {
     // detection included) for the structural half, `similar` for line-level hunks on non-binary
     // content. In-process, no subprocess — the read-shaped operation §6 names gitoxide as the
     // right engine for; verified against a real `git diff --name-status -M` reference oracle.
-    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>;
+    //
+    // `budget` added by `bounded-diff-budget` (REQ-OPS-010, found live 2026-09-16: an
+    // unbounded diff between branches with a large differing tree -- 52k+ vendored files --
+    // drove one dogfood request's RSS from 1.1 GB to 13.3 GB). Charged from each blob's
+    // object header (`gix`'s `find_header`, no content read) before any line hunk is built,
+    // not after -- the bound is on what gets materialized, not a truncation of what already
+    // was. The returned `TreeDiff::truncated` (and per-file `FileChange::truncated`) is a
+    // real, distinct signal from "no hunks because nothing changed": callers MUST NOT treat
+    // empty `hunks` alone as "no content changes." `DiffBudget::unlimited()` opts a caller
+    // out explicitly and visibly, rather than leaving "no bound" the silent default it used
+    // to be.
+    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget) -> Result<TreeDiff>;
+    // implemented, `bounded-diff-budget` task 2.2 (REQ-OPS-011) — the paths-and-kind-only
+    // sibling `diff_tree` above has no way to express without still charging a per-file
+    // object-header read for the budget check: a caller that only needs *which paths
+    // changed and how* (CODEOWNERS routing, an MR's conflicting-paths flag, cold-start
+    // backfill) pays nothing at all for content, not even a header. Returns `PathChange`
+    // (no `is_binary`/`hunks` fields at all, by design -- a reused `FileChange` with those
+    // left at their zero values would read as "known false/empty" rather than "never asked").
+    async fn diff_tree_paths(&self, id: RepoId, from: Oid, to: Oid) -> Result<Vec<PathChange>>;
     // implemented, P2-5 — added to the sketch here: reads one file's raw bytes out of the tree
     // `commit_or_tree` resolves to, via gix's in-process tree lookup (same read-shaped,
     // gitoxide-appropriate operation diff_tree is). Ok(None) when the path doesn't exist — its
@@ -816,7 +835,7 @@ erDiagram
 
 **`MERGE_REQUEST` implemented 2026-08-12 (P2-4)** — `crates/metadata::merge_request` (rows + the CAS-guarded state-machine transitions: `open` → exactly one of `{merged, closed}`, both terminal, no reopen; `is_draft` an independent flag meaningful only while `open`) and `apps/server::merge_requests` (authorization + the real merge itself: `import_ref` (when the source is a different repo — the cross-fork case this section already names), `merge_base`, `merge_trees`, `create_commit`, `update_ref`, fed through `outbox::record_push` + `refs::mirror_transaction` directly so a merge made through this API is indistinguishable, downstream, from one made by `git push`). Merging here is authorized at `write` on the target repository, deliberately **not** gated by `branch_protection` or any approval/check requirement yet — P2-9's Merge Gate is where that's meant to land. **Not yet built:** `MR_COMMENT`, and `MERGE_EVENT` as a dedicated provenance table — `merge_request.merge_commit_oid` is P2-4's own narrower record of a merge's outcome for MRs merged through this exact path; detecting a raw-pushed merge commit (no MR involved) and recording it in a real `MERGE_EVENT` table is a separate, not-yet-scoped feature.
 
-**`MR_REVIEW` + CODEOWNERS routing implemented 2026-08-12 (P2-5).** `crates/metadata::mr_review` owns the rows — one per `(mr, reviewer)`, upserted (a reviewer's later review supersedes their own earlier one) — plus a pure `required_approvals_satisfied` counting function. `branch_protection` gained a `required_approvals` column (the "configured minimum"). `apps/server::codeowners` is a real `CODEOWNERS` parser/matcher built on `gix_glob::Pattern` (the same gitignore-pattern engine `gix`'s own `.gitignore` handling uses — CODEOWNERS' real syntax *is* gitignore syntax), with a `GET .../merge-requests/{id}/codeowners` route that computes required reviewers live: reads `CODEOWNERS` off the target branch's tip via the new `GitBackend::read_blob_at_path`, diffs the two branch tips via P2-3's `diff_tree` (its first real caller), and routes the changed paths through the parsed rules. **Counting is real; enforcement is not** — nothing here, and nothing in P2-4's merge handler, refuses a merge for having too few approvals or unrouted CODEOWNERS reviewers. That comparison is P2-9's Merge Gate's job, which reads `required_approvals` and `mr_review` together with Check Run state. **Not built:** team-name resolution (`@org/team` → member list — this platform's role-binding model has no team concept to resolve into yet, §4.4a's grants are to individual subjects).
+**`MR_REVIEW` + CODEOWNERS routing implemented 2026-08-12 (P2-5).** `crates/metadata::mr_review` owns the rows — one per `(mr, reviewer)`, upserted (a reviewer's later review supersedes their own earlier one) — plus a pure `required_approvals_satisfied` counting function. `branch_protection` gained a `required_approvals` column (the "configured minimum"). `apps/server::codeowners` is a real `CODEOWNERS` parser/matcher built on `gix_glob::Pattern` (the same gitignore-pattern engine `gix`'s own `.gitignore` handling uses — CODEOWNERS' real syntax *is* gitignore syntax), with a `GET .../merge-requests/{id}/codeowners` route that computes required reviewers live: reads `CODEOWNERS` off the target branch's tip via the new `GitBackend::read_blob_at_path`, diffs the two branch tips via P2-3's `diff_tree` (its first real caller; switched to `diff_tree_paths` by `bounded-diff-budget` task 2.2/2.4 -- routing only ever needed paths and kinds, never line hunks, and a real MR proof confirms the switch changed nothing about which reviewers get routed), and routes the changed paths through the parsed rules. **Counting is real; enforcement is not** — nothing here, and nothing in P2-4's merge handler, refuses a merge for having too few approvals or unrouted CODEOWNERS reviewers. That comparison is P2-9's Merge Gate's job, which reads `required_approvals` and `mr_review` together with Check Run state. **Not built:** team-name resolution (`@org/team` → member list — this platform's role-binding model has no team concept to resolve into yet, §4.4a's grants are to individual subjects).
 
 #### 4.4a Hierarchical Organizations
 
