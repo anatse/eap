@@ -1,7 +1,8 @@
 import { Fragment, useEffect, useState } from "react";
-import { FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
+import { AlertTriangle, FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
 import { createComment, getMrComments, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -62,7 +63,7 @@ export function DiffView({
   sha,
   checkRuns,
 }: {
-  diff: { files: FileChange[] };
+  diff: { files: FileChange[]; truncated?: boolean };
   repoId: string;
   mrId?: string;
   mrOpen?: boolean;
@@ -130,23 +131,35 @@ export function DiffView({
   }
 
   const selectedFile = diff.files.find((f) => f.path === selectedPath) ?? diff.files[0];
+  const truncatedFileCount = diff.files.filter((f) => f.truncated).length;
 
   return (
-    <div className="flex gap-4">
-      <div className="w-56 shrink-0 overflow-y-auto border-r pr-2">
-        <DiffFileTree files={diff.files} selected={selectedFile.path} onSelect={setSelectedPath} />
-      </div>
-      <div className="min-w-0 flex-1">
-        <FileDiffCard
-          key={`${selectedFile.path}:${selectedFile.from ?? ""}`}
-          file={selectedFile}
-          commentsFor={commentsFor}
-          annotationsFor={annotationsFor}
-          allowComments={allowComments}
-          activeComposeLine={activeCompose?.filePath === selectedFile.path ? activeCompose.line : null}
-          onToggleCompose={(line) => toggleCompose(selectedFile.path, line)}
-          onSubmitComment={(line, body) => submitComment(selectedFile.path, line, body)}
-        />
+    <div className="flex flex-col gap-4">
+      {diff.truncated && (
+        <Alert>
+          <AlertTriangle />
+          <AlertDescription>
+            This diff is too large to show in full. {truncatedFileCount} of {diff.files.length} changed file
+            {truncatedFileCount === 1 ? "" : "s"} {truncatedFileCount === 1 ? "is" : "are"} not shown below.
+          </AlertDescription>
+        </Alert>
+      )}
+      <div className="flex gap-4">
+        <div className="w-56 shrink-0 overflow-y-auto border-r pr-2">
+          <DiffFileTree files={diff.files} selected={selectedFile.path} onSelect={setSelectedPath} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <FileDiffCard
+            key={`${selectedFile.path}:${selectedFile.from ?? ""}`}
+            file={selectedFile}
+            commentsFor={commentsFor}
+            annotationsFor={annotationsFor}
+            allowComments={allowComments}
+            activeComposeLine={activeCompose?.filePath === selectedFile.path ? activeCompose.line : null}
+            onToggleCompose={(line) => toggleCompose(selectedFile.path, line)}
+            onSubmitComment={(line, body) => submitComment(selectedFile.path, line, body)}
+          />
+        </div>
       </div>
     </div>
   );
@@ -177,9 +190,24 @@ function FileDiffCard({ file, commentsFor, annotationsFor, allowComments, active
         ) : (
           <Badge variant="outline">{KIND_LABEL[file.kind]}</Badge>
         )}
+        {file.truncated && (
+          <Badge variant="outline" className="gap-1 border-amber-300 text-amber-700">
+            <AlertTriangle className="size-3" />
+            truncated
+          </Badge>
+        )}
       </div>
       {file.is_binary ? (
         <div className="px-4 py-6 text-center text-sm text-muted-foreground">Binary file not shown.</div>
+      ) : file.truncated ? (
+        // REQ-OPS-010's own named trap: `hunks` is empty here for the same
+        // reason a genuinely unchanged file's is -- this branch must come
+        // before the `hunks.length === 0` check below, or a truncated file
+        // (real changes, content just not sent) renders as "No content
+        // changes," indistinguishable from a file that truly has none.
+        <div className="px-4 py-6 text-center text-sm text-muted-foreground">
+          This file's content exceeds the diff size limit and was not included in this view.
+        </div>
       ) : file.hunks.length === 0 ? (
         <div className="px-4 py-6 text-center text-sm text-muted-foreground">No content changes.</div>
       ) : (
