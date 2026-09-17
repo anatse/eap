@@ -548,7 +548,7 @@ export interface AgentRunInfo {
   harness: string;
   provider?: string;
   model_id?: string;
-  status: "created" | "running" | "waiting_feedback" | "waiting_human" | "completed" | "failed" | "cancelled" | "timed_out";
+  status: "created" | "running" | "waiting_feedback" | "waiting_human" | "waiting_external" | "completed" | "failed" | "cancelled" | "timed_out";
   context_pack_id?: string;
   /// Hash of the immutable Context Pack manifest attached to this run.
   /// It lets the UI and auditors pin the exact context used by the agent.
@@ -564,6 +564,20 @@ export interface AgentRunInfo {
   summary?: string;
   created_at: string;
   updated_at: string;
+  /// `agent-work-continuity` task 2.7 (REQ-AWC-009): the concrete external
+  /// operation this run is parked on, present only while `status` is
+  /// `waiting_external`.
+  waiting_external_operation?: WaitingExternalOperationInfo;
+}
+
+export interface WaitingExternalOperationInfo {
+  operation_id: string;
+  scope: string;
+  permission: string;
+  status: "intent_recorded" | "submitted" | "unknown" | "succeeded" | "failed" | "blocked";
+  reconcile_attempts: number;
+  next_reconcile_at?: string;
+  reconcile_deadline_at?: string;
 }
 
 /// The two auxiliary event streams are intentionally kept separate from the
