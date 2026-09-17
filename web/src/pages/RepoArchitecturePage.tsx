@@ -391,6 +391,11 @@ function EnvironmentsSection({ environments, onEdit }: { environments: Architect
             <Badge variant="outline" className="text-xs">
               {t("repo_architecture_page.sources", { count: env.sources.length })}
             </Badge>
+            {env.deployment && (
+              <Badge variant="secondary" className="text-xs">
+                {env.deployment.adapter}{env.deployment.job ? ` · ${env.deployment.job}` : ""}
+              </Badge>
+            )}
           </div>
           {env.sources.length === 0 ? (
             <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">

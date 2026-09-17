@@ -21,7 +21,7 @@
 //! entry in the same file for a fact the system is *supposed* to
 //! eventually surface, not reject.
 
-use crate::{ArchitectureStore, InventoryEntry};
+use crate::{ArchitectureStore, DeploymentBinding, InventoryEntry};
 use common::{Error, RepoId, Result};
 use uuid::Uuid;
 
@@ -68,7 +68,61 @@ pub struct StoredDeploymentUnit {
     pub config_digest: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDeploymentBinding {
+    pub source_ref: String,
+    pub binding: DeploymentBinding,
+}
+
 impl ArchitectureStore {
+    pub async fn replace_deployment_binding(
+        &self,
+        environment_id: Uuid,
+        declaring_repo_id: RepoId,
+        binding: Option<&DeploymentBinding>,
+        source_ref: &str,
+    ) -> Result<()> {
+        sqlx::query("DELETE FROM environment_deployment_binding WHERE environment_id = $1 AND declaring_repo_id = $2")
+            .bind(environment_id)
+            .bind(declaring_repo_id.as_uuid())
+            .execute(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to clear deployment binding: {e}")))?;
+        if let Some(binding) = binding {
+            let json = serde_json::to_value(binding).map_err(|e| Error::Other(format!("failed to encode deployment binding: {e}")))?;
+            sqlx::query("INSERT INTO environment_deployment_binding (environment_id, declaring_repo_id, source_ref, binding) VALUES ($1, $2, $3, $4)")
+                .bind(environment_id)
+                .bind(declaring_repo_id.as_uuid())
+                .bind(source_ref)
+                .bind(json)
+                .execute(&self.db_pool)
+                .await
+                .map_err(|e| Error::Other(format!("failed to store deployment binding: {e}")))?;
+        }
+        Ok(())
+    }
+
+    pub async fn get_deployment_bindings_for_repo(&self, repo_id: RepoId) -> Result<Vec<(String, StoredDeploymentBinding)>> {
+        let rows: Vec<(String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT env.name, b.source_ref, b.binding
+             FROM environment_deployment_binding b
+             JOIN environment env ON env.id = b.environment_id
+             WHERE b.declaring_repo_id = $1
+             ORDER BY env.name",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read deployment bindings: {e}")))?;
+        rows.into_iter()
+            .map(|(name, source_ref, binding)| {
+                serde_json::from_value(binding)
+                    .map(|binding| (name, StoredDeploymentBinding { source_ref, binding }))
+                    .map_err(|e| Error::Other(format!("stored deployment binding is invalid: {e}")))
+            })
+            .collect()
+    }
+
     /// Upserts the `environment` row for `(org_id, name)`, idempotently
     /// — called once per declared environment on every import (`8c-5`),
     /// the same "the fact is what's true now" posture `replace_model`

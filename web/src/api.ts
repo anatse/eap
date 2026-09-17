@@ -2241,6 +2241,25 @@ export interface ArchitectureSourceInfo {
 export interface ArchitectureEnvironmentInfo {
   name: string;
   sources: ArchitectureSourceInfo[];
+  deployment: ArchitectureDeploymentBindingInfo | null;
+}
+
+export interface ArchitectureDeploymentParameterInfo {
+  name: string;
+  type: string;
+  required: boolean;
+}
+
+export interface ArchitectureDeploymentBindingInfo {
+  source_ref: string;
+  adapter: string;
+  integration_ref: string | null;
+  job: string | null;
+  secret_refs: string[];
+  parameters: ArchitectureDeploymentParameterInfo[];
+  status_endpoint: string | null;
+  logs_endpoint: string | null;
+  result_policy: { required_checks: string[] } | null;
 }
 
 /// Matches `ArchitectureDiagramNode` (`components/ArchitectureDiagram.tsx`)

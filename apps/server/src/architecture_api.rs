@@ -126,6 +126,14 @@ pub struct SourceResponse {
 pub struct EnvironmentResponse {
     pub name: String,
     pub sources: Vec<SourceResponse>,
+    pub deployment: Option<DeploymentBindingResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeploymentBindingResponse {
+    pub source_ref: String,
+    #[serde(flatten)]
+    pub binding: architecture::DeploymentBinding,
 }
 
 #[derive(Debug, Serialize)]
@@ -256,6 +264,9 @@ pub async fn get_architecture(State(state): State<AppState>, headers: HeaderMap,
 /// not a value this table already stores as a resolved foreign key.
 async fn environment_responses(state: &AppState, claims: &Claims, repo_id: RepoId) -> Result<Vec<EnvironmentResponse>, common::Error> {
     let rows = state.architecture.get_environment_sources_for_repo(repo_id).await?;
+    let bindings = state.architecture.get_deployment_bindings_for_repo(repo_id).await?
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
 
     let mut by_env: std::collections::BTreeMap<String, Vec<SourceResponse>> = std::collections::BTreeMap::new();
     for (env_name, source) in rows {
@@ -277,5 +288,8 @@ async fn environment_responses(state: &AppState, claims: &Claims, repo_id: RepoI
         by_env.entry(env_name).or_default().push(response);
     }
 
-    Ok(by_env.into_iter().map(|(name, sources)| EnvironmentResponse { name, sources }).collect())
+    Ok(by_env.into_iter().map(|(name, sources)| {
+        let deployment = bindings.get(&name).map(|stored| DeploymentBindingResponse { source_ref: stored.source_ref.clone(), binding: stored.binding.clone() });
+        EnvironmentResponse { name, sources, deployment }
+    }).collect())
 }
