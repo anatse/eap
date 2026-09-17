@@ -5988,6 +5988,95 @@ rules:
         assert_eq!(mcp_big["hunks"].as_array().unwrap().len(), 0, "MCP must not materialize over-budget content either: {mcp_diff}");
     }
 
+    /// bounded-diff-budget task 2.4 (REQ-OPS-011). `get_codeowners_for_mr`
+    /// switched from `diff_tree` to `diff_tree_paths` in task 2.2; this is
+    /// the real, MR-shaped proof that routing didn't change as a result --
+    /// an independent reference computed here calls the *old* code path
+    /// (`diff_tree(unlimited)` reduced to paths) and must agree exactly
+    /// with the real endpoint's response. The task's own named trap is a
+    /// coincidental match on a tiny MR that would mask a real divergence,
+    /// so this MR spans every rule in the fixture `CODEOWNERS` (including
+    /// one matching a file past `DiffBudget::DEFAULT_MAX_CONTENT_BYTES`,
+    /// to also confirm routing is genuinely budget-independent, not just
+    /// coincidentally unaffected on small content) plus one unmatched
+    /// path.
+    #[tokio::test]
+    async fn get_codeowners_for_mr_matches_the_old_full_diff_tree_computation_on_a_real_mr() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("codeownersbudgettest-{}", Uuid::new_v4().simple())).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(
+            work.path().join("CODEOWNERS"),
+            "*.rs @rust-owner\ndocs/* @docs-owner\nbig.txt @big-owner\n",
+        )
+        .unwrap();
+        std::fs::write(work.path().join("lib.rs"), "fn base() {}\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "root"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+
+        run_git(&["checkout", "-b", "feature"], w).await;
+        std::fs::write(work.path().join("lib.rs"), "fn base() { /* changed */ }\n").unwrap();
+        std::fs::create_dir_all(work.path().join("docs")).unwrap();
+        std::fs::write(work.path().join("docs/guide.md"), "# Guide\n").unwrap();
+        let line = "0123456789abcde\n";
+        std::fs::write(work.path().join("big.txt"), line.repeat(6 * 1024 * 1024 / line.len())).unwrap();
+        std::fs::write(work.path().join("unowned.txt"), "no rule covers this\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "touch every owner plus an unowned file"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "feature"], w).await;
+
+        let app = build_app(state.clone());
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let (status, mr) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/merge-requests"),
+            serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "touch every owner" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{mr}");
+        let mr_id = mr["id"].as_str().unwrap();
+        let target_tip = common::Oid::new(rev_parse(w, "main").await).unwrap();
+        run_git(&["checkout", "feature"], w).await;
+        let source_tip = common::Oid::new(rev_parse(w, "feature").await).unwrap();
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/codeowners")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Independent reference: the *old* path -- full diff_tree, reduced
+        // to paths -- through the exact same codeowners::route/required_reviewers
+        // this endpoint calls.
+        let old_diff = state.git_backend.diff_tree(repo_id, target_tip.clone(), source_tip, git::DiffBudget::unlimited()).await.unwrap();
+        let reference_paths: Vec<String> = old_diff.files.into_iter().map(|f| f.path).collect();
+        let codeowners_content = state.git_backend.read_blob_at_path(repo_id, target_tip, "CODEOWNERS").await.unwrap().unwrap();
+        let rules = codeowners::parse(&String::from_utf8(codeowners_content).unwrap());
+        let reference_routed = codeowners::route(&rules, &reference_paths);
+        let reference_required: std::collections::BTreeSet<String> = codeowners::required_reviewers(&rules, &reference_paths).into_iter().collect();
+
+        let actual_required: std::collections::BTreeSet<String> = body["required_reviewers"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        assert_eq!(actual_required, reference_required, "required_reviewers must match the old full-diff_tree computation exactly: {body}");
+        assert_eq!(actual_required, std::collections::BTreeSet::from(["@rust-owner".to_string(), "@docs-owner".to_string(), "@big-owner".to_string()]), "sanity: every rule in the fixture must actually be exercised, got {body}");
+
+        let actual_routed = body["routed"].as_object().unwrap();
+        assert_eq!(actual_routed.len(), reference_routed.len(), "routed must cover the same set of paths as the old computation: {body}");
+        for (path, reference_owners) in &reference_routed {
+            let actual_owners: Vec<&str> = actual_routed.get(path).unwrap_or_else(|| panic!("routed must cover {path}, got {body}")).as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            assert_eq!(actual_owners, reference_owners.as_slice(), "owners for {path} must match the old computation: {body}");
+        }
+        assert!(!actual_routed.contains_key("unowned.txt"), "a path no rule covers must stay absent, same as before: {body}");
+    }
+
     #[tokio::test]
     async fn get_refs_lists_real_branches_and_tags() {
         let repo_root = tempfile::tempdir().unwrap();
