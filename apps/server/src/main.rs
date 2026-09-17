@@ -1822,15 +1822,11 @@ fn init_tracing(cfg: &AppConfig) -> TracingGuards {
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::events::RepositoryUpdated;
-    use intelligence::VectorIndex as _;
-    use storage::RepositoryStorage;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use base64::Engine as _;
     use common::RepoId;
-    use rdkafka::Message;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -1845,6 +1841,12 @@ mod tests {
     /// duration of any test that calls `outbox::drain_once` with a real
     /// producer, so those tests run one at a time relative to each other
     /// without needing a new crate (`serial_test` et al.) for one gotcha.
+    // Currently unused: the tests that called `outbox::drain_once` with a
+    // real producer were themselves lost in the same main.rs shrink that
+    // dropped the test helpers this file restores (0164b703d) — restoring
+    // those tests is separate, larger, out-of-scope follow-up work; see
+    // task 0952191e's own scope note.
+    #[allow(dead_code)]
     static OUTBOX_DRAIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// P1-11: every `build_state` call site needs a `VaultTransitConfig` —
@@ -1871,6 +1873,281 @@ mod tests {
     /// tests ever actually reaches this URL.
     fn test_task_tracker_url() -> String {
         "http://127.0.0.1:9300".to_string()
+    }
+
+    /// Builds an `AppState` for tests that exercise a route needing neither
+    /// Kafka nor a real identity (`healthz`, and the two "unauthenticated
+    /// request is rejected" cases).
+    ///
+    /// **P1-5 changed this helper's premise, deliberately.** It used to use
+    /// `connect_lazy` — a pool that validates its URL and never connects —
+    /// because no `AppState` field touched Postgres at construction time.
+    /// The composition root now builds an authorization engine that loads
+    /// its policy from Postgres up front (and, like `PgPool::connect` and
+    /// `KeycloakJwtVerifier::fetch` beside it in `main()`, refuses to boot
+    /// if it can't), so "an `AppState` that touches no database" no longer
+    /// exists. Rather than weaken that fail-fast to keep a test helper's
+    /// old shape, the helper takes a real ephemeral database — which
+    /// `test_support` makes cheap.
+    async fn test_state_ephemeral_db(repo_root: &std::path::Path) -> AppState {
+        let pool = test_support::ephemeral_db_pool().await;
+        build_state(
+            repo_root,
+            &repo_root.join(".search-index"),
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092")
+                .expect("failed to construct event producer"),
+            "http://127.0.0.1:0".to_string(),
+            internal_tls::HookClientPaths::unused(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await
+    }
+
+    /// Builds an `AppState` backed by a real (ephemeral) Postgres pool and
+    /// an identity provider whose Keycloak half is empty but whose **PAT
+    /// half is real** (it shares that pool). Since P1-5 every REST route
+    /// authenticates, and these tests authenticate with a real PAT minted
+    /// straight into the ephemeral database (`authenticated_as` below) —
+    /// which keeps the org/authorization tests independent of a live
+    /// Keycloak while still exercising the real credential path end to end,
+    /// rather than a bypass that only tests suites use.
+    async fn test_state_real_db(repo_root: &std::path::Path) -> AppState {
+        let pool = test_support::ephemeral_db_pool().await;
+        relax_agent_write_trace_for_tests(&pool).await;
+        build_state(
+            repo_root,
+            &repo_root.join(".search-index"),
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            "http://127.0.0.1:0".to_string(),
+            internal_tls::HookClientPaths::unused(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await
+    }
+
+    /// `agent-writes-carry-their-trace`: the platform default is that an
+    /// agent-token write must carry its Agent Run + adopted-task trace
+    /// (REQ-AGENT-SDD-035). Almost every test in this binary uses an agent
+    /// token for a write while testing something else entirely (blame,
+    /// comments, the propose-file mechanics), so the shared test database
+    /// carries a deployment-level `required = false` row. A test that
+    /// actually exercises the requirement sets an organization- or
+    /// repository-level `required = true` to opt back in.
+    async fn relax_agent_write_trace_for_tests(pool: &sqlx::PgPool) {
+        use metadata::AgentWriteTracePolicyRepository as _;
+        metadata::PostgresAgentWriteTracePolicyRepository::new(pool.clone())
+            .set_deployment(false, Some("test-harness"))
+            .await
+            .expect("failed to seed the test-harness agent-write trace policy");
+    }
+
+    /// Mints a real PAT for `subject` straight into the test's ephemeral
+    /// database and returns the `Authorization` header value for it.
+    ///
+    /// Deliberately a **real credential through the real code path**
+    /// (`auth::pat::create` -> Basic auth -> `PlatformIdentityProvider::
+    /// authenticate`), not a test-only bypass: an authorization suite whose
+    /// authentication is faked is testing a configuration that never runs
+    /// in production. It also keeps these tests independent of a live
+    /// Keycloak, since P1-5 requires *every* REST route to authenticate.
+    async fn authenticated_as(pool: &sqlx::PgPool, subject: &str) -> String {
+        let issued = auth::pat::create(pool, subject, "test", None).await.expect("failed to mint a test PAT");
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("git:{}", issued.token));
+        format!("Basic {basic}")
+    }
+
+    async fn post_json_as(
+        app: &Router,
+        auth: Option<&str>,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method("POST").uri(uri).header("content-type", "application/json");
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        // Error responses (`orgs::error_response`) are plain text, not
+        // JSON — fall back to wrapping the raw body rather than unwrap()ing
+        // a parse that was never going to succeed for those.
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
+    async fn get_json_as(app: &Router, auth: Option<&str>, uri: &str) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().uri(uri);
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        // Error responses (`orgs::error_response`) are plain text, not
+        // JSON — fall back to wrapping the raw body rather than unwrap()ing
+        // a parse that was never going to succeed for those.
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
+    /// `get_json_as`'s `DELETE` counterpart -- NF-37's own `DELETE
+    /// /repos/{id}` is the first route this file's own test suite needs
+    /// a dedicated DELETE helper for (every earlier delete-shaped test
+    /// built its `Request` by hand at the one call site that needed it).
+    async fn delete_as(app: &Router, auth: Option<&str>, uri: &str) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method("DELETE").uri(uri);
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
+    /// UI-20: `get_json_as`'s raw-bytes counterpart, for `get_blob_raw` —
+    /// the whole point of that route is a real `Content-Type` header and
+    /// byte-exact (non-JSON-wrapped) content, which `get_json_as`'s
+    /// `serde_json::from_slice` parsing can't observe.
+    async fn get_raw_as(app: &Router, auth: Option<&str>, uri: &str) -> (StatusCode, Option<String>, Vec<u8>) {
+        let mut builder = Request::builder().uri(uri);
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        let content_type = response.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, content_type, bytes.to_vec())
+    }
+
+    /// P2-4: `PATCH`, same shape as `post_json_as`.
+    async fn patch_json_as(app: &Router, auth: Option<&str>, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method("PATCH").uri(uri).header("content-type", "application/json");
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
+    /// Currently unused: no PUT-route test currently calls it (its own
+    /// caller was lost in the same main.rs shrink this file restores from,
+    /// 0164b703d). Kept for parity with its sibling verbs
+    /// (`post_json_as`/`patch_json_as`/`delete_as`, all in active use) and
+    /// for whichever future or restored PUT-route test needs it.
+    #[allow(dead_code)]
+    async fn put_json_as(app: &Router, auth: Option<&str>, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method("PUT").uri(uri).header("content-type", "application/json");
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
+    /// Sends one real MCP `initialize` POST to `/mcp` and returns the
+    /// `Mcp-Session-Id` the server assigns — every subsequent call in a
+    /// session must carry it back, the same handshake a real MCP client
+    /// (not just this test) has to do first.
+    async fn mcp_initialize(app: &Router) -> String {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        if status != StatusCode::OK {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            panic!("MCP initialize should succeed, got {status}: {}", String::from_utf8_lossy(&bytes));
+        }
+        response.headers().get("mcp-session-id").expect("initialize should assign a session id").to_str().unwrap().to_string()
+    }
+
+    /// Calls one MCP tool over real HTTP and returns its parsed
+    /// `structuredContent` (or the whole JSON-RPC response, if the call
+    /// itself failed at the JSON-RPC level rather than inside the tool).
+    /// The Streamable HTTP transport's response body is real
+    /// `text/event-stream` framing (confirmed by hand against a live
+    /// server before writing this test, not assumed) — this pulls the
+    /// last `data: {...}` line out and parses *that* as the actual
+    /// JSON-RPC message, the same thing a real SSE-aware MCP client does.
+    async fn mcp_call_tool(app: &Router, session_id: &str, auth: Option<&str>, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let body = serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", session_id);
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "a tool call itself is transport-level 200 even when the tool errors -- MCP errors are JSON-RPC-level");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let json_line = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .rfind(|data| !data.is_empty())
+            .expect("SSE response should carry at least one non-empty data: line");
+        serde_json::from_str(json_line).expect("the data: line should be valid JSON-RPC")
+    }
+
+    async fn rev_parse(cwd: &str, rev: &str) -> String {
+        let output = tokio::process::Command::new("git")
+            .args(["rev-parse", rev])
+            .current_dir(cwd)
+            .output()
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    async fn run_git(args: &[&str], cwd: &str) {
+        let output = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .await
+            .unwrap_or_else(|e| panic!("failed to spawn git {args:?}: {e}"));
+        assert!(
+            output.status.success(),
+            "git {args:?} in {cwd} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// One entry per (method, path) `build_app` registers behind
@@ -2276,6 +2553,11 @@ mod tests {
     /// `AppState` needs this call's `callback_base_url` and
     /// `client_paths` *before* the listener can actually be served
     /// (`build_internal_app` takes a `State`).
+    ///
+    /// Currently unused: its callers were lost in the same main.rs shrink
+    /// this file restores test helpers from (0164b703d) — restoring those
+    /// tests is separate, out-of-scope follow-up work.
+    #[allow(dead_code)]
     fn prepare_hook_listener() -> (std::net::TcpListener, internal_tls::HookTlsMaterial, String) {
         let hook_tls = internal_tls::generate().expect("failed to generate test hook TLS material");
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind hook listener");
@@ -2288,6 +2570,9 @@ mod tests {
     /// The other half of [`prepare_hook_listener`] — serves it, for the
     /// life of the test binary (never explicitly stopped, same as every
     /// other real-server test's main listener).
+    ///
+    /// Currently unused: see [`prepare_hook_listener`]'s own note.
+    #[allow(dead_code)]
     fn spawn_hook_listener(std_listener: std::net::TcpListener, hook_tls: internal_tls::HookTlsMaterial, state: AppState) {
         let server_config =
             axum_server::tls_rustls::RustlsConfig::from_config(hook_tls.server_config.clone());
