@@ -41,7 +41,7 @@ mod yaml_errors;
 
 pub use address::normalize_address;
 pub use config_projection::{NewConfigKey, NewDeploymentEndpoint, NewEnvironmentSource, StoredDeploymentEndpoint, StoredEnvironmentSource};
-pub use deployment_store::{StoredDeploymentUnit, VersionSource};
+pub use deployment_store::{StoredDeploymentBinding, StoredDeploymentUnit, VersionSource};
 pub use dialect::{decode as decode_dialect, decode_wasm_adapter_output, ConfigDocument, DecodeNote, DocumentFormat};
 pub use diagram::{node_href, render as render_diagram, Diagram, DiagramNode};
 pub use identity::{compare_layers, IdentityFinding, IdentityFindingKind, LayerKeys};
@@ -55,5 +55,5 @@ pub use inventory::{parse_inventory, InventoryEntry, InventoryError};
 pub use l2::{evaluate as evaluate_l2, ConfigReference, L2Finding, L2FindingKind, L2Report, Target as L2Target};
 pub use l3::{evaluate as evaluate_l3, Finding, FindingKind, L3Report, SymbolOccurrence};
 pub use overlap::owning_element;
-pub use parser::{Binding, Element, ElementKind, Environment, EnvironmentSource, Model, ParseError, Relation, parse};
+pub use parser::{Binding, DeploymentBinding, DeploymentParameter, DeploymentResultPolicy, Element, ElementKind, Environment, EnvironmentSource, Model, ParseError, Relation, parse};
 pub use store::{ArchitectureStore, StoredModel};

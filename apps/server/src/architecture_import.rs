@@ -211,6 +211,12 @@ async fn import_environments(deps: &ArchitectureImportDeps, repo_id: RepoId, org
             .await
             .map_err(|e| format!("failed to ensure environment {:?} for repo {repo_id}: {e}", env.name))?;
 
+        let binding_ref = format!("{repo_id}:{commit_oid}:architecture.yaml");
+        deps.store
+            .replace_deployment_binding(environment_id, repo_id, env.deployment.as_ref(), &binding_ref)
+            .await
+            .map_err(|e| format!("failed to store deployment binding for environment {:?}, repo {repo_id}: {e}", env.name))?;
+
         let source = match single_builtin_source(env) {
             Ok(s) => s,
             Err(_) => {

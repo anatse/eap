@@ -124,6 +124,8 @@ struct RawEnvironment {
     /// unvalidated here; reading and interpreting it is `8e-5`'s job.
     #[serde(default)]
     rules: Option<String>,
+    #[serde(default)]
+    deployment: Option<DeploymentBinding>,
 }
 
 /// One layer of a stand's config stack (plan correction §3: `{repo?,
@@ -232,6 +234,47 @@ pub struct Environment {
     pub name: String,
     pub sources: Vec<EnvironmentSource>,
     pub rules: Option<String>,
+    pub deployment: Option<DeploymentBinding>,
+}
+
+/// Versioned permission boundary for an external Dev deployment action.
+/// Secret values never enter this model; `secret_refs` contains only names
+/// resolved by the selected adapter at execution time.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeploymentBinding {
+    pub adapter: String,
+    #[serde(default)]
+    pub integration_ref: Option<String>,
+    #[serde(default)]
+    pub job: Option<String>,
+    #[serde(default)]
+    pub secret_refs: Vec<String>,
+    #[serde(default)]
+    pub parameters: Vec<DeploymentParameter>,
+    #[serde(default)]
+    pub status_endpoint: Option<String>,
+    #[serde(default)]
+    pub logs_endpoint: Option<String>,
+    #[serde(default)]
+    pub result_policy: Option<DeploymentResultPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeploymentParameter {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub parameter_type: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeploymentResultPolicy {
+    #[serde(default)]
+    pub required_checks: Vec<String>,
 }
 
 /// One layer of a stand's config stack — see [`RawSource`] for what
@@ -450,7 +493,7 @@ fn validate(raw: RawFile) -> Result<Model, ParseError> {
                 return Err(ParseError::EmptySourceDialect { name: e.name });
             }
         }
-        environments.push(Environment { name: e.name, sources, rules: e.rules });
+        environments.push(Environment { name: e.name, sources, rules: e.rules, deployment: e.deployment });
     }
 
     Ok(Model { elements, relations, environments })
@@ -608,6 +651,7 @@ relations:
                         dialect: "builtin".to_string()
                     }],
                     rules: None,
+                    deployment: None,
                 },
                 Environment {
                     name: "stage".to_string(),
@@ -619,9 +663,21 @@ relations:
                         dialect: "builtin".to_string()
                     }],
                     rules: None,
+                    deployment: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn an_environment_carries_the_declared_deployment_binding_without_secret_values() {
+        let yaml = "environments:\n  - name: dev\n    sources:\n      - path: deploy/dev.yaml\n        dialect: builtin\n    deployment:\n      adapter: jenkins\n      integration_ref: dev-jenkins\n      job: platform-dev-deploy\n      secret_refs: [jenkins/platform-dev]\n      parameters:\n        - name: image_tag\n          type: string\n          required: true\n      status_endpoint: /job/platform-dev-deploy\n      logs_endpoint: /job/platform-dev-deploy/console\n      result_policy:\n        required_checks: [ci/build]\n";
+        let binding = parse(yaml).unwrap().environments[0].deployment.clone().unwrap();
+        assert_eq!(binding.adapter, "jenkins");
+        assert_eq!(binding.integration_ref.as_deref(), Some("dev-jenkins"));
+        assert_eq!(binding.secret_refs, vec!["jenkins/platform-dev"]);
+        assert_eq!(binding.parameters[0].parameter_type, "string");
+        assert_eq!(binding.result_policy.unwrap().required_checks, vec!["ci/build"]);
     }
 
     // ------------------------------------------------------------------
