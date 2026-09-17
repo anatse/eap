@@ -7,4 +7,4 @@ DEFAULT_ALLOWLIST="docker.io/alpine/git:latest,docker.io/library/rust:1.98.1-sli
 
 export APP_VALIDATION_IMAGE_ALLOWLIST="${APP_VALIDATION_IMAGE_ALLOWLIST:-$DEFAULT_ALLOWLIST}"
 
-exec "$ROOT_DIR/demo/run-demo.sh" "$@"
+exec sh "$ROOT_DIR/demo/run-demo.sh" "$@"
