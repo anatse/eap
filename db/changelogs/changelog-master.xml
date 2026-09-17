@@ -126,4 +126,5 @@
     <include file="0112-agent-run-fence.sql" relativeToChangelogFile="true"/>
     <include file="0113-agent-task-budget.sql" relativeToChangelogFile="true"/>
     <include file="0114-external-operation-journal.sql" relativeToChangelogFile="true"/>
+    <include file="0115-external-operation-waiting.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

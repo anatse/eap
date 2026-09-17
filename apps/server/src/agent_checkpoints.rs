@@ -5,7 +5,7 @@
 //! Object keys are generated from the checkpoint UUID and digest; user paths
 //! never become storage paths.
 
-use crate::{authn, state::AppState};
+use crate::{authn, events, outbox, state::AppState};
 use auth::authz::{Action, Resource};
 use axum::{
     Json,
@@ -627,6 +627,72 @@ pub async fn resume_checkpoint(
     }
     if let Some(old_grant_id) = old_run.grant_id { let _ = auth::pat::revoke(&state.db_pool, old_grant_id, &old_run.subject).await; }
     (StatusCode::CREATED, Json(serde_json::json!({ "run_id": new_run_id, "parent_run_id": old_run_id, "task_id": task_id, "fencing_epoch": next_epoch, "checkpoint_id": checkpoint_id, "context_pack_id": continuation_pack_id, "grant_id": grant.id, "grant_token": grant.token, "workspace": { "branch": restore_branch, "ref": restore_ref, "base_sha": base_sha, "commit_sha": restored_commit.to_string() } }))).into_response()
+}
+
+/// Publishes a durable recovery request. The controller consumes this signal
+/// and calls the atomic resume boundary; this endpoint deliberately does not
+/// resume inline, so the external worker remains the owner of that lifecycle.
+pub async fn request_recovery(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo, run_id, checkpoint_id)): Path<(Uuid, Uuid, Uuid)>,
+) -> Response {
+    let repo_id = RepoId::new(repo);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Write).await {
+        return response;
+    }
+    if let Err(error) = owned_run(&state, repo_id, run_id, None).await {
+        return error_response(error);
+    }
+    let checkpoint = match state.checkpoints.get(checkpoint_id).await {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => return error_response(error),
+    };
+    if checkpoint.run_id != run_id {
+        return error_response(Error::InvalidInput(
+            "checkpoint does not belong to the requested Agent Run".to_string(),
+        ));
+    }
+    if checkpoint.state != CheckpointState::Published {
+        return error_response(Error::Conflict(
+            "checkpoint is not published and cannot be recovered".to_string(),
+        ));
+    }
+    if checkpoint.expires_at <= chrono::Utc::now() {
+        return error_response(Error::Conflict(
+            "checkpoint retention period has expired".to_string(),
+        ));
+    }
+    let event = events::AgentCheckpointRecovery {
+        repo_id: repo_id.to_string(),
+        run_id: run_id.to_string(),
+        checkpoint_id: checkpoint_id.to_string(),
+    };
+    let payload = match serde_json::to_value(event) {
+        Ok(payload) => payload,
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    if let Err(error) = outbox::record_event(
+        &state.db_pool,
+        repo_id.as_uuid(),
+        events::AGENT_CHECKPOINT_RECOVERY_TOPIC,
+        &format!("{run_id}:{checkpoint_id}"),
+        &payload,
+    )
+    .await
+    {
+        return error_response(Error::Other(error.to_string()));
+    }
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "status": "recovery_requested",
+            "repo_id": repo_id.as_uuid(),
+            "run_id": run_id,
+            "checkpoint_id": checkpoint_id,
+        })),
+    )
+        .into_response()
 }
 
 fn valid_path_for_resume(path: &str) -> bool {

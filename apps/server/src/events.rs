@@ -95,6 +95,12 @@ pub const MCP_TOOL_CALL_TOPIC: &str = "mcp-tool-call";
 /// own transition history, not cross-task ordering.
 pub const TASK_STATUS_CHANGED_TOPIC: &str = "task-status-changed";
 
+/// `agent-work-continuity` 2.2. Published transactionally with a successful
+/// checkpoint resume. The controller uses the three identifiers to resolve
+/// fresh credentials and the selected worker profile through the platform;
+/// no grant token or workspace contents are carried over Kafka.
+pub const AGENT_CHECKPOINT_RECOVERY_TOPIC: &str = "agent-checkpoint-recovery";
+
 /// `NF-37`. Published once a repository's `repository` row (and every
 /// row that cascades from it via `ON DELETE CASCADE`) is gone from
 /// Postgres — the signal `search_indexer`/`code_search_indexer` need to
@@ -142,6 +148,7 @@ pub const ALL_DOMAIN_EVENT_TOPICS: &[&str] = &[
     TASK_STATUS_CHANGED_TOPIC,
     REPOSITORY_DELETED_TOPIC,
     COMMENT_POSTED_TOPIC,
+    AGENT_CHECKPOINT_RECOVERY_TOPIC,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -394,6 +401,16 @@ pub struct TaskOpenSpecLinkage {
     pub text: String,
 }
 
+/// Minimal durable signal for the external recovery controller. The event is
+/// intentionally narrower than the REST response: credentials and recovered
+/// artifacts stay behind the platform API boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentCheckpointRecovery {
+    pub repo_id: String,
+    pub run_id: String,
+    pub checkpoint_id: String,
+}
+
 #[derive(Clone)]
 pub struct EventProducer {
     producer: FutureProducer,
@@ -550,5 +567,26 @@ impl EventProducer {
             .create()
             .map_err(|e| format!("failed to construct Kafka producer: {e}"))?;
         Ok(Self { producer })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_recovery_event_is_minimal_and_serializable() {
+        let event = AgentCheckpointRecovery {
+            repo_id: "repo-1".into(),
+            run_id: "run-1".into(),
+            checkpoint_id: "checkpoint-1".into(),
+        };
+        let payload = serde_json::to_value(&event).unwrap();
+        assert_eq!(payload["repo_id"], "repo-1");
+        assert_eq!(payload["run_id"], "run-1");
+        assert_eq!(payload["checkpoint_id"], "checkpoint-1");
+        assert_eq!(payload.as_object().unwrap().len(), 3);
+        assert!(ALL_DOMAIN_EVENT_TOPICS.contains(&AGENT_CHECKPOINT_RECOVERY_TOPIC));
     }
 }

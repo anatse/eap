@@ -34,6 +34,7 @@ pub mod checkpoint;
 pub mod commit_comment;
 pub mod commit_index;
 pub mod external_issue;
+pub mod external_operation;
 pub mod lfs;
 pub mod mcp_audit;
 pub mod merge_gate;
@@ -80,6 +81,7 @@ pub use checkpoint::{Checkpoint, CheckpointArtifact, CheckpointRepository, Check
 pub use commit_comment::{CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, PostgresCommitCommentRepository};
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};
+pub use external_operation::{ExternalOperation, ExternalOperationRepository, ExternalOperationStatus, PostgresExternalOperationRepository};
 pub use lfs::{LfsObjectMeta, LfsObjectMetaRepository, PostgresLfsObjectMetaRepository};
 pub use mcp_audit::McpAuditPublisher;
 pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository};

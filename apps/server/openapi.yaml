@@ -2486,6 +2486,162 @@ paths:
         "200": { description: Pending evaluations, oldest first, each carrying its parent run's harness/subject/started_at for display context. }
         "401": { description: Missing or invalid credentials. }
         "403": { description: Authenticated, but lacks read access. }
+  /repos/{id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/request-recovery:
+    post:
+      operationId: requestCheckpointRecovery
+      summary: Request autonomous recovery of a published checkpoint.
+      description: >
+        Records a durable agent-checkpoint-recovery event for the external
+        controller. The request does not resume inline and carries no
+        credential or workspace contents.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: run_id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: checkpoint_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "202": { description: Recovery request durably queued. }
+        "400": { description: Checkpoint does not belong to the requested run. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks write access. }
+        "404": { description: Agent Run or checkpoint not found. }
+        "409": { description: Checkpoint is not published or retention has expired. }
+  /repos/{id}/external-operations:
+    post:
+      operationId: recordExternalOperationIntent
+      summary: Record durable intent for an externally-owned side effect, before any network request is made (agent-work-continuity task 2.5, REQ-AWC-005).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { type: object, required: [operation_id, dedup_key, scope, permission, params_digest] } }
+      responses:
+        "201": { description: Intent recorded. }
+        "400": { description: Empty operation_id or dedup_key. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks write access. }
+  /repos/{id}/external-operations/{operation_id}:
+    get:
+      operationId: getExternalOperation
+      summary: Read one external operation's current journal state.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: operation_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: The operation's own journal row. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks read access. }
+        "404": { description: No such external operation on this repository. }
+  /repos/{id}/external-operations/{operation_id}/submitted:
+    post:
+      operationId: markExternalOperationSubmitted
+      summary: Record that an already-intent-recorded operation's side-effect request actually went out.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: operation_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { type: object, required: [external_job_id, provenance] } }
+      responses:
+        "200": { description: Marked submitted. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks write access. }
+        "404": { description: No such external operation on this repository. }
+  /repos/{id}/external-operations/{operation_id}/wait:
+    post:
+      operationId: waitForExternalOperation
+      summary: Park an Agent Run on this operation's own resolution and release its environment (agent-work-continuity task 2.6, REQ-AWC-006).
+      description: >
+        Transitions the run to waiting_external and starts the bounded
+        reconciliation schedule. The run must still be running, and the
+        checkpoint must belong to it -- resuming from a checkpoint that
+        is not this run's own is refused, not silently substituted.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: operation_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { type: object, required: [run_id, checkpoint_id] } }
+      responses:
+        "200": { description: Parked; the operation's own updated journal row. }
+        "400": { description: Checkpoint does not belong to the requested run. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks write access. }
+        "404": { description: No such run, checkpoint, or external operation. }
+        "409": { description: A run is already waiting on this operation, or the run cannot legally transition to waiting_external. }
+  /repos/{id}/external-operations/{operation_id}/reconcile-result:
+    post:
+      operationId: reportExternalOperationReconcileResult
+      summary: Apply one real reconcile result from the external adapter and act on the resulting decision (agent-work-continuity task 2.6, REQ-AWC-006).
+      description: >
+        On completion, dispatches the same checkpoint-recovery continuation
+        event cold recovery already uses. On an unresolved retry that has
+        now exhausted its deadline or attempt limit, or on a blocked
+        result, ends the wait as a recorded failure -- never silent,
+        unbounded waiting, and never inferring success from silence.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: operation_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { type: object, required: [result] } }
+      responses:
+        "200": { description: The decision applied (complete/retry/timed_out/block) and the operation's own updated journal row. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks write access. }
+        "404": { description: No such external operation on this repository. }
+        "409": { description: No Agent Run is currently waiting on this operation. }
+  /repos/{id}/external-operations/{operation_id}/cancel:
+    post:
+      operationId: cancelExternalOperationWait
+      summary: Stop future bounded-reconciliation attempts without ever declaring the external side effect itself cancelled (D3's own rule).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: operation_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Cancelled; the operation's own status is untouched. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks write access. }
+        "404": { description: No such external operation on this repository. }
+  /external-operations/due:
+    get:
+      operationId: listDueExternalOperations
+      summary: Every external operation across every repository still due for bounded reconciliation.
+      description: >
+        Deliberately not repository-scoped -- an operational, cross-repo
+        controller-polling query, the same shape /cluster/nodes already
+        uses for the identical reason. Bare authentication, no repo-scoped
+        access check.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200": { description: Due operations, oldest-scheduled first. }
+        "401": { description: Missing or invalid credentials. }
   /systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge:
     post:
       operationId: mergeChangeSet

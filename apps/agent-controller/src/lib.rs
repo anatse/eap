@@ -197,12 +197,132 @@ pub struct CreatedAgentRun {
     pub grant_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ResumedAgentRun {
+    #[serde(default)]
+    pub repo_id: String,
+    pub run_id: String,
+    pub parent_run_id: String,
+    pub task_id: String,
+    pub checkpoint_id: String,
+    pub fencing_epoch: i64,
+    pub grant_token: String,
+    pub workspace: ResumedWorkspace,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResumedWorkspace {
+    pub branch: String,
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    pub base_sha: String,
+    pub commit_sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentRunStatusResponse {
+    status: String,
+}
+
+/// `agent-work-continuity` task 2.6. Only the fields the adapter's own
+/// `reconcile` call needs -- the platform's own journal row carries
+/// more, but the controller has no use for the rest.
+#[derive(Debug, Deserialize)]
+pub struct DueExternalOperation {
+    pub repo_id: String,
+    pub operation_id: String,
+    pub dedup_key: String,
+    #[allow(dead_code)]
+    pub scope: String,
+    #[allow(dead_code)]
+    pub permission: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReconcileOutcome {
+    pub decision: String,
+}
+
+/// One bounded-reconciliation sweep: every operation the platform
+/// reports as due gets exactly one real `reconcile` call through the
+/// adapter, and its real result (never a fabricated one) is reported
+/// back. A `reconcile` call that itself errors (the external system is
+/// unreachable, say) is reported as `Unknown` -- the same "an
+/// unanswered check is not the same as a negative answer" rule D3
+/// already establishes, not silently dropped.
+pub async fn reconcile_external_operations(
+    client: &PlatformTaskClient,
+    adapter: &ExternalHttpAdapter,
+) -> anyhow::Result<()> {
+    for op in client.list_due_external_operations().await? {
+        let result = match adapter.reconcile(&op.operation_id, &op.dedup_key).await {
+            Ok(result) => result,
+            Err(error) => agent_controller_core::ReconcileResult::Unknown(error.to_string()),
+        };
+        if let Err(error) = client.report_reconcile_result(&op.repo_id, &op.operation_id, &result).await {
+            tracing::warn!(%error, operation_id = %op.operation_id, "failed to report an external-operation reconcile result to the platform");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryJobAction {
+    None,
+    Transition {
+        status: &'static str,
+        summary: &'static str,
+        outcome: &'static str,
+    },
+    DeleteSecret,
+}
+
+fn recovery_job_action(
+    run_status: &str,
+    phase: agent_controller_core::JobPhase,
+) -> RecoveryJobAction {
+    if is_terminal_agent_run(run_status) {
+        return match phase {
+            agent_controller_core::JobPhase::Succeeded
+            | agent_controller_core::JobPhase::Failed => RecoveryJobAction::DeleteSecret,
+            agent_controller_core::JobPhase::Pending
+            | agent_controller_core::JobPhase::Running
+            | agent_controller_core::JobPhase::Unknown => RecoveryJobAction::None,
+        };
+    }
+    match phase {
+        agent_controller_core::JobPhase::Pending | agent_controller_core::JobPhase::Running
+            if run_status == "created" =>
+        {
+            RecoveryJobAction::Transition {
+                status: "running",
+                summary: "managed recovery Job is running",
+                outcome: "job_running",
+            }
+        }
+        agent_controller_core::JobPhase::Failed => RecoveryJobAction::Transition {
+            status: "failed",
+            summary: "managed recovery Job failed",
+            outcome: "job_failed",
+        },
+        agent_controller_core::JobPhase::Succeeded => RecoveryJobAction::Transition {
+            status: "failed",
+            summary: "managed recovery Job exited without reporting a terminal Agent Run outcome",
+            outcome: "worker_outcome_missing",
+        },
+        agent_controller_core::JobPhase::Pending
+        | agent_controller_core::JobPhase::Running
+        | agent_controller_core::JobPhase::Unknown => RecoveryJobAction::None,
+    }
+}
+
 /// Kubernetes transport for the already-built, policy-derived Job spec.
 /// Profile selection and reconciliation remain in `agent-controller-core`;
 /// this adapter only talks to the cluster and never invents a fallback.
 #[derive(Clone, Debug)]
 pub struct KubernetesJobClient {
     jobs: Api<DynamicObject>,
+    secrets: Api<DynamicObject>,
     namespace: String,
 }
 
@@ -212,8 +332,15 @@ impl KubernetesJobClient {
         let client = Client::try_default().await?;
         let resource =
             ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk("batch", "v1", "Job"));
-        let jobs = Api::namespaced_with(client, &namespace, &resource);
-        Ok(Self { jobs, namespace })
+        let jobs = Api::namespaced_with(client.clone(), &namespace, &resource);
+        let secret_resource =
+            ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk("", "v1", "Secret"));
+        let secrets = Api::namespaced_with(client, &namespace, &secret_resource);
+        Ok(Self {
+            jobs,
+            secrets,
+            namespace,
+        })
     }
 
     pub async fn list_by_operation_key(
@@ -234,12 +361,131 @@ impl KubernetesJobClient {
             .collect::<anyhow::Result<Vec<_>>>()
     }
 
+    async fn list_recovery_jobs(
+        &self,
+    ) -> anyhow::Result<Vec<(String, String, agent_controller_core::JobPhase)>> {
+        let jobs = self
+            .jobs
+            .list(&ListParams::default().labels("platform.example/recovery-run"))
+            .await?;
+        jobs.items
+            .into_iter()
+            .map(|job| {
+                let run_id = job
+                    .labels()
+                    .get("platform.example/recovery-run")
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("recovery Job has no run-id label"))?;
+                let repo_id = job
+                    .labels()
+                    .get("platform.example/recovery-repo")
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("recovery Job has no repo-id label"))?;
+                Ok((repo_id, run_id, observed_job(job)?.phase))
+            })
+            .collect()
+    }
+
+    /// Reconciles terminal Kubernetes outcomes with the platform-owned Agent
+    /// Run. Secret deletion happens only after the platform confirms the run
+    /// is terminal, so a failed transition cannot strand an unaudited result.
+    pub async fn recovery_jobs(&self, client: &PlatformTaskClient) -> anyhow::Result<()> {
+        for (repo_id, run_id, phase) in self.list_recovery_jobs().await? {
+            let status = client.agent_run_status(&repo_id, &run_id).await?;
+            match recovery_job_action(&status.status, phase) {
+                RecoveryJobAction::Transition {
+                    status,
+                    summary,
+                    outcome,
+                } => {
+                    client
+                        .transition_agent_run(&repo_id, &run_id, status, summary, outcome)
+                        .await?;
+                }
+                RecoveryJobAction::DeleteSecret => {
+                    self.delete_recovery_secret_for_run(&run_id).await?;
+                }
+                RecoveryJobAction::None => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Creates only after the caller has reconciled the observed set. The
     /// operation-key label is also the server-side lookup boundary on restart.
     pub async fn create(&self, spec: &agent_controller_core::ManagedJobSpec) -> anyhow::Result<()> {
         let body = job_manifest(spec);
         self.jobs.create(&PostParams::default(), &body).await?;
         tracing::info!(namespace = %self.namespace, job = %spec.name, operation_key = %spec.operation_key, "managed Kubernetes Job created");
+        Ok(())
+    }
+
+    /// Delivers a newly-issued continuation token through a namespaced,
+    /// immutable Kubernetes Secret and references it from the Job pod. The
+    /// token is never placed in Kafka, labels, the intent ledger or logs.
+    /// Secret creation is intentionally coupled to Job creation: a failed Job
+    /// create removes the just-created Secret so an unusable credential does
+    /// not remain in the namespace.
+    pub async fn create_recovery(
+        &self,
+        spec: &agent_controller_core::ManagedJobSpec,
+        recovery: &ResumedAgentRun,
+        worker_platform_base_url: &str,
+    ) -> anyhow::Result<()> {
+        if worker_platform_base_url.trim().is_empty() {
+            anyhow::bail!("worker-visible platform base URL is empty");
+        }
+        let secret_name = format!("agent-recovery-{}", recovery.run_id);
+        let secret = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": secret_name, "labels": {
+                "app.kubernetes.io/name": "managed-agent",
+                "platform.example/recovery-run": label_value(&recovery.run_id),
+                "platform.example/checkpoint": label_value(&recovery.checkpoint_id),
+            }},
+            "type": "Opaque",
+            "immutable": true,
+            "stringData": {"token": recovery.grant_token},
+        });
+        self.secrets
+            .create(&PostParams::default(), &serde_json::from_value(secret)?)
+            .await?;
+        let body = job_manifest_with_recovery(
+            spec,
+            &secret_name,
+            recovery,
+            worker_platform_base_url,
+        );
+        if let Err(error) = self.jobs.create(&PostParams::default(), &body).await {
+            let _ = self
+                .secrets
+                .delete(&secret_name, &DeleteParams::default())
+                .await;
+            return Err(error.into());
+        }
+        tracing::info!(namespace = %self.namespace, job = %spec.name, run_id = %recovery.run_id, checkpoint_id = %recovery.checkpoint_id, fencing_epoch = recovery.fencing_epoch, "managed recovery Job created with namespaced Secret delivery");
+        Ok(())
+    }
+
+    /// Removes the one recovery Secret associated with a terminal run. The
+    /// lookup is label-scoped and fails closed on duplicates; callers should
+    /// invoke it only after the platform has confirmed the Job outcome and
+    /// Agent Run transition.
+    pub async fn delete_recovery_secret_for_run(&self, run_id: &str) -> anyhow::Result<()> {
+        let selector = format!("platform.example/recovery-run={}", label_value(run_id));
+        let secrets = self
+            .secrets
+            .list(&ListParams::default().labels(&selector))
+            .await?;
+        if secrets.items.len() > 1 {
+            anyhow::bail!("refusing to delete multiple recovery Secrets for run {run_id}");
+        }
+        if let Some(secret) = secrets.items.into_iter().next() {
+            let name = secret.name_any();
+            self.secrets.delete(&name, &DeleteParams::default()).await?;
+            tracing::info!(namespace = %self.namespace, run_id, secret = %name, "recovery Secret deleted after terminal run");
+        }
         Ok(())
     }
 
@@ -280,10 +526,38 @@ impl KubernetesJobClient {
 }
 
 fn label_value(operation_key: &str) -> String {
-    operation_key.replace([':', '/'], "-")
+    agent_controller_core::kubernetes_label_value(operation_key)
 }
 
 fn job_manifest(spec: &agent_controller_core::ManagedJobSpec) -> DynamicObject {
+    job_manifest_with_secret(spec, "")
+}
+
+fn job_manifest_with_secret(
+    spec: &agent_controller_core::ManagedJobSpec,
+    secret_name: &str,
+) -> DynamicObject {
+    job_manifest_with_recovery_context(spec, secret_name, None)
+}
+
+fn job_manifest_with_recovery(
+    spec: &agent_controller_core::ManagedJobSpec,
+    secret_name: &str,
+    recovery: &ResumedAgentRun,
+    worker_platform_base_url: &str,
+) -> DynamicObject {
+    job_manifest_with_recovery_context(
+        spec,
+        secret_name,
+        Some((recovery, worker_platform_base_url)),
+    )
+}
+
+fn job_manifest_with_recovery_context(
+    spec: &agent_controller_core::ManagedJobSpec,
+    secret_name: &str,
+    recovery: Option<(&ResumedAgentRun, &str)>,
+) -> DynamicObject {
     let mut pod_spec = serde_json::json!({
         "restartPolicy": "Never",
         "serviceAccountName": spec.service_account,
@@ -304,13 +578,41 @@ fn job_manifest(spec: &agent_controller_core::ManagedJobSpec) -> DynamicObject {
     if let Some(runtime_class) = &spec.runtime_class {
         pod_spec["runtimeClassName"] = serde_json::json!(runtime_class);
     }
+    if !secret_name.is_empty() {
+        let mut env = vec![serde_json::json!({
+            "name": "PLATFORM_AGENT_TOKEN",
+            "valueFrom": {"secretKeyRef": {"name": secret_name, "key": "token"}}
+        })];
+        if let Some((recovery, worker_platform_base_url)) = recovery {
+            env.extend([
+                serde_json::json!({"name": "PLATFORM_BASE_URL", "value": worker_platform_base_url}),
+                serde_json::json!({"name": "PLATFORM_REPOSITORY_ID", "value": recovery.repo_id}),
+                serde_json::json!({"name": "PLATFORM_AGENT_RUN_ID", "value": recovery.run_id}),
+                serde_json::json!({"name": "PLATFORM_CHECKPOINT_ID", "value": recovery.checkpoint_id}),
+                serde_json::json!({"name": "PLATFORM_WORKSPACE_REF", "value": recovery.workspace.ref_name}),
+            ]);
+        }
+        pod_spec["containers"][0]["env"] = serde_json::Value::Array(env);
+    }
+    let mut labels = serde_json::json!({
+        "app.kubernetes.io/name": "managed-agent",
+        "platform.example/operation-key": label_value(&spec.operation_key),
+    });
+    if let Some((recovery, _)) = recovery {
+        labels["platform.example/recovery-run"] = serde_json::json!(label_value(&recovery.run_id));
+        labels["platform.example/checkpoint"] =
+            serde_json::json!(label_value(&recovery.checkpoint_id));
+        labels["platform.example/recovery-repo"] =
+            serde_json::json!(label_value(&recovery.repo_id));
+    }
     serde_json::from_value(serde_json::json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"name": spec.name, "labels": {
-            "app.kubernetes.io/name": "managed-agent",
-            "platform.example/operation-key": label_value(&spec.operation_key),
-        }},
+        "metadata": {
+            "name": spec.name,
+            "labels": labels,
+            "annotations": {"platform.example/operation-key": spec.operation_key}
+        },
         "spec": {
             "parallelism": 1,
             "completions": 1,
@@ -321,10 +623,15 @@ fn job_manifest(spec: &agent_controller_core::ManagedJobSpec) -> DynamicObject {
     })).expect("job manifest is constructed from a valid typed spec")
 }
 
+fn is_terminal_agent_run(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled" | "timed_out")
+}
+
 fn observed_job(job: DynamicObject) -> anyhow::Result<agent_controller_core::ObservedJob> {
     let operation_key = job
-        .labels()
+        .annotations()
         .get("platform.example/operation-key")
+        .or_else(|| job.labels().get("platform.example/operation-key"))
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Job has no operation-key label"))?;
     let phase = job
@@ -413,6 +720,138 @@ impl PlatformTaskClient {
             anyhow::bail!("platform task read returned HTTP {status}");
         }
         Ok(response.json::<ClaimedTask>().await?.status)
+    }
+
+    /// Requests a cold continuation through the platform-owned atomic resume
+    /// boundary. The controller never claims the task itself and never mints
+    /// a replacement grant; both ownership and fencing are decided by REST.
+    /// HTTP 409 is returned as an error so the caller can record a normal
+    /// duplicate/race outcome rather than retrying in a tight loop.
+    pub async fn resume_checkpoint(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        checkpoint_id: &str,
+    ) -> anyhow::Result<ResumedAgentRun> {
+        let url = format!(
+            "{}/repos/{repo_id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/resume",
+            self.base_url
+        );
+        let response = self
+            .http
+            .post(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform checkpoint resume returned HTTP {status}");
+        }
+        Ok(response.json().await?)
+    }
+
+    /// `agent-work-continuity` task 2.6 (REQ-AWC-006). Deliberately not
+    /// repository-scoped -- see `apps/server::external_operations`'s own
+    /// doc for why (the same shape `/cluster/nodes` already uses).
+    pub async fn list_due_external_operations(&self) -> anyhow::Result<Vec<DueExternalOperation>> {
+        let url = format!("{}/external-operations/due", self.base_url);
+        let response = self
+            .http
+            .get(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform due-external-operations list returned HTTP {status}");
+        }
+        Ok(response.json().await?)
+    }
+
+    /// Reports one real result obtained from the external adapter's own
+    /// `reconcile` call -- never fabricated here. The platform applies
+    /// the pure state machine and decides what happens next (complete,
+    /// retry, or a recorded failure); this call is a courier, not a
+    /// decision-maker.
+    pub async fn report_reconcile_result(
+        &self,
+        repo_id: &str,
+        operation_id: &str,
+        result: &agent_controller_core::ReconcileResult,
+    ) -> anyhow::Result<ReconcileOutcome> {
+        let url = format!(
+            "{}/repos/{repo_id}/external-operations/{operation_id}/reconcile-result",
+            self.base_url
+        );
+        let body = match result {
+            agent_controller_core::ReconcileResult::Confirmed { external_job_id, provenance } => {
+                serde_json::json!({"result": "confirmed", "external_job_id": external_job_id, "provenance": provenance})
+            }
+            agent_controller_core::ReconcileResult::NotFound => serde_json::json!({"result": "not_found"}),
+            agent_controller_core::ReconcileResult::Unknown(reason) => serde_json::json!({"result": "unknown", "reason": reason}),
+        };
+        let response = self
+            .http
+            .post(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform reconcile-result report returned HTTP {status}");
+        }
+        Ok(response.json().await?)
+    }
+
+    async fn agent_run_status(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<AgentRunStatusResponse> {
+        let url = format!("{}/repos/{repo_id}/agent-runs/{run_id}", self.base_url);
+        let response = self
+            .http
+            .get(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "platform Agent Run read returned HTTP {}",
+                response.status()
+            );
+        }
+        Ok(response.json().await?)
+    }
+
+    async fn transition_agent_run(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        status: &str,
+        summary: &str,
+        outcome: &str,
+    ) -> anyhow::Result<()> {
+        let url = format!(
+            "{}/repos/{repo_id}/agent-runs/{run_id}/transition",
+            self.base_url
+        );
+        let response = self
+            .http
+            .post(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({"status": status, "summary": summary, "outcome": outcome}))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "platform Agent Run transition returned HTTP {}",
+                response.status()
+            );
+        }
+        Ok(())
     }
 
     /// Uses the existing platform Agent Run endpoint. The platform, not the
@@ -577,7 +1016,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
         .set("group.id", "agent-controller")
         .set("enable.auto.commit", "true")
         .create()?;
-    consumer.subscribe(&["task-status-changed"])?;
+    consumer.subscribe(&["task-status-changed", "agent-checkpoint-recovery"])?;
     let mut messages = consumer.stream();
     let task_client = PlatformTaskClient::from_env();
     let intent_store = IntentStore::new(config.intent_dir);
@@ -594,6 +1033,23 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
         tokio::select! {
             _ = reconcile_tick.tick() => {
                 metrics.set_state(ControllerState::Idle);
+                if let Some(client) = &task_client {
+                    let namespace = std::env::var("APP_AGENT_CONTROLLER_NAMESPACE").unwrap_or_else(|_| "default".into());
+                    match KubernetesJobClient::in_cluster(namespace).await {
+                        Ok(kubernetes) => {
+                            if let Err(error) = kubernetes.recovery_jobs(client).await {
+                                metrics.set_state(ControllerState::Waiting);
+                                metrics.blocked();
+                                tracing::warn!(%error, "recovery Job reconciliation is blocked");
+                            }
+                        }
+                        Err(error) => {
+                            metrics.set_state(ControllerState::Waiting);
+                            metrics.blocked();
+                            tracing::warn!(%error, "recovery Job reconciliation cannot connect to Kubernetes");
+                        }
+                    }
+                }
                 tracing::debug!(snapshot = ?metrics.snapshot(), "bounded controller reconciliation tick");
             }
             result = tokio::signal::ctrl_c() => {
@@ -607,6 +1063,108 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                 metrics.set_state(ControllerState::Running);
                 metrics.event();
                 let Some(payload) = message.payload() else { continue };
+                if message.topic() == "agent-checkpoint-recovery" {
+                    let recovery = match agent_controller_core::CheckpointRecoveryEvent::from_json(payload) {
+                        Ok(event) => event,
+                        Err(error) => {
+                            tracing::warn!(%error, "ignoring malformed checkpoint recovery payload");
+                            continue;
+                        }
+                    };
+                    let Some(client) = &task_client else {
+                        metrics.set_state(ControllerState::Waiting);
+                        metrics.blocked();
+                        tracing::warn!(repo_id = %recovery.repo_id, run_id = %recovery.run_id, checkpoint_id = %recovery.checkpoint_id, "checkpoint recovery blocked: platform client is not configured");
+                        continue;
+                    };
+                    match client.resume_checkpoint(&recovery.repo_id, &recovery.run_id, &recovery.checkpoint_id).await {
+                        Ok(mut resumed) => {
+                            // The REST response intentionally carries only
+                            // platform recovery data; the event supplies the
+                            // repository scope needed by later reconciliation.
+                            resumed.repo_id = recovery.repo_id.clone();
+                            let Some(catalog) = &config.profile_catalog else {
+                                metrics.set_state(ControllerState::Waiting);
+                                metrics.blocked();
+                                tracing::warn!(run_id = %resumed.run_id, "checkpoint recovery blocked: profile catalog is not configured");
+                                continue;
+                            };
+                            let requirements = agent_controller_core::TaskRequirements {
+                                required_capabilities: Vec::new(),
+                                optional_capabilities: Vec::new(),
+                                minimum_isolation: agent_controller_core::IsolationClass::Standard,
+                            };
+                            let selection = match catalog.select(&requirements) {
+                                Ok(selection) => selection,
+                                Err(error) => {
+                                    metrics.set_state(ControllerState::Waiting);
+                                    metrics.blocked();
+                                    tracing::warn!(run_id = %resumed.run_id, ?error, "checkpoint recovery blocked: no eligible worker profile");
+                                    continue;
+                                }
+                            };
+                            let operation_key = format!("recovery:{}:{}", recovery.repo_id, recovery.checkpoint_id);
+                            let spec = match agent_controller_core::build_job_spec(&operation_key, &selection) {
+                                Ok(spec) => spec,
+                                Err(error) => {
+                                    metrics.set_state(ControllerState::Waiting);
+                                    metrics.blocked();
+                                    tracing::warn!(run_id = %resumed.run_id, ?error, "checkpoint recovery blocked: worker Job spec is invalid");
+                                    continue;
+                                }
+                            };
+                            let namespace = std::env::var("APP_AGENT_CONTROLLER_NAMESPACE").unwrap_or_else(|_| "default".into());
+                            let worker_platform_base_url = std::env::var(
+                                "APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL",
+                            )
+                            .or_else(|_| std::env::var("APP_PLATFORM_BASE_URL"));
+                            let job_result = match (
+                                KubernetesJobClient::in_cluster(namespace).await,
+                                worker_platform_base_url,
+                            ) {
+                                (Ok(kubernetes), Ok(worker_platform_base_url)) => kubernetes
+                                    .create_recovery(
+                                        &spec,
+                                        &resumed,
+                                        &worker_platform_base_url,
+                                    )
+                                    .await,
+                                (_, Err(_)) => Err(anyhow::anyhow!(
+                                    "worker-visible platform base URL is not configured"
+                                )),
+                                (Err(error), _) => Err(error),
+                            };
+                            match job_result {
+                                Ok(()) => {
+                                    if let Err(error) = client.transition_agent_run(
+                                        &recovery.repo_id,
+                                        &resumed.run_id,
+                                        "running",
+                                        "managed recovery Job created",
+                                        "job_created",
+                                    ).await {
+                                        metrics.set_state(ControllerState::Waiting);
+                                        metrics.blocked();
+                                        tracing::warn!(%error, run_id = %resumed.run_id, "worker Job exists but Agent Run could not be marked running; reconciliation will retry");
+                                    } else {
+                                        tracing::info!(run_id = %resumed.run_id, parent_run_id = %resumed.parent_run_id, fencing_epoch = resumed.fencing_epoch, branch = %resumed.workspace.branch, "checkpoint recovery claimed, workspace restored and worker Job created");
+                                    }
+                                }
+                                Err(error) => {
+                                    metrics.set_state(ControllerState::Waiting);
+                                    metrics.blocked();
+                                    tracing::warn!(%error, run_id = %resumed.run_id, "checkpoint recovery restored but worker Job was not created");
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            metrics.set_state(ControllerState::Waiting);
+                            metrics.blocked();
+                            tracing::warn!(%error, repo_id = %recovery.repo_id, run_id = %recovery.run_id, checkpoint_id = %recovery.checkpoint_id, "checkpoint recovery was not claimed");
+                        }
+                    }
+                    continue;
+                }
                 let event = match agent_controller_core::TaskStatusEvent::from_json(payload) {
                     Ok(event) => event,
                     Err(error) => {
@@ -754,6 +1312,179 @@ mod tests {
     }
 
     #[test]
+    fn recovery_job_references_secret_without_embedding_token() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "recovery-job".into(),
+            operation_key: "recovery:checkpoint".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: Some("kata-qemu".into()),
+            cpu_limit: "1".into(),
+            memory_limit: "512Mi".into(),
+            deadline_seconds: 60,
+        };
+        let manifest =
+            serde_json::to_value(job_manifest_with_secret(&spec, "agent-recovery-run")).unwrap();
+        let container = &manifest["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(container["env"][0]["name"], "PLATFORM_AGENT_TOKEN");
+        assert_eq!(
+            container["env"][0]["valueFrom"]["secretKeyRef"]["name"],
+            "agent-recovery-run"
+        );
+        assert!(
+            serde_json::to_string(&manifest)
+                .unwrap()
+                .find("one-time-secret")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recovery_job_carries_reconciliation_identity_but_not_the_token() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "recovery-job".into(),
+            operation_key: "recovery:checkpoint".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: None,
+            cpu_limit: "1".into(),
+            memory_limit: "512Mi".into(),
+            deadline_seconds: 60,
+        };
+        let recovery: ResumedAgentRun = serde_json::from_value(serde_json::json!({
+            "repo_id": "repo-1",
+            "run_id": "run-1",
+            "parent_run_id": "old-run",
+            "task_id": "task",
+            "checkpoint_id": "checkpoint-1",
+            "fencing_epoch": 2,
+            "grant_token": "secret-value",
+            "workspace": {"branch": "agent/continuation/run-1", "ref": "refs/heads/agent/continuation/run-1", "base_sha": "a", "commit_sha": "b"}
+        })).unwrap();
+        let manifest = serde_json::to_value(job_manifest_with_recovery(
+            &spec,
+            "secret-run-1",
+            &recovery,
+            "https://platform.internal:8080",
+        ))
+        .unwrap();
+        let labels = &manifest["metadata"]["labels"];
+        assert_eq!(labels["platform.example/recovery-run"], "run-1");
+        assert_eq!(labels["platform.example/recovery-repo"], "repo-1");
+        assert_eq!(labels["platform.example/checkpoint"], "checkpoint-1");
+        let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap();
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "PLATFORM_BASE_URL"
+                && entry["value"] == "https://platform.internal:8080"
+        }));
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "PLATFORM_REPOSITORY_ID" && entry["value"] == "repo-1"
+        }));
+        assert!(
+            serde_json::to_string(&manifest)
+                .unwrap()
+                .find("secret-value")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recovery_secret_selector_is_stable_and_label_safe() {
+        assert_eq!(label_value("run:with/slashes"), "run-with-slashes");
+        assert_eq!(label_value("run-123"), "run-123");
+    }
+
+    #[test]
+    fn recovery_manifest_bounds_live_operation_identity_for_kubernetes() {
+        let operation_key = "recovery:b55623ed-10b1-414b-8985-3f8da06df039:813d04e5-f924-40df-9691-f1150e3594f7";
+        let selection = agent_controller_core::ProfileSelection {
+            profile: agent_controller_core::AgentProfile {
+                id: "continuity-live".into(),
+                version: 1,
+                ready: true,
+                capabilities: Vec::new(),
+                allowed_tools: Vec::new(),
+                isolation: agent_controller_core::IsolationClass::Standard,
+                image_digest: "registry.example/agent@sha256:abc".into(),
+                service_account: "agent-runner".into(),
+                cpu_limit: "100m".into(),
+                memory_limit: "256Mi".into(),
+                deadline_seconds: 60,
+            },
+            excluded: Vec::new(),
+            unmatched_optional_capabilities: Vec::new(),
+        };
+        let spec = agent_controller_core::build_job_spec(operation_key, &selection).unwrap();
+        let recovery: ResumedAgentRun = serde_json::from_value(serde_json::json!({
+            "repo_id": "b55623ed-10b1-414b-8985-3f8da06df039",
+            "run_id": "f86e33d3-3f36-41cd-8d63-e0dcda49a7e4",
+            "parent_run_id": "3f388cdc-e646-4379-9406-57f911ce829f",
+            "task_id": "53c382d6-a049-434d-9257-678a68a31e68",
+            "checkpoint_id": "813d04e5-f924-40df-9691-f1150e3594f7",
+            "fencing_epoch": 2,
+            "grant_token": "secret-value",
+            "workspace": {"branch": "agent/continuation/live", "ref": "refs/heads/agent/continuation/live", "base_sha": "a", "commit_sha": "b"}
+        }))
+        .unwrap();
+
+        let manifest = serde_json::to_value(job_manifest_with_recovery(
+            &spec,
+            "agent-recovery-f86e33d3-3f36-41cd-8d63-e0dcda49a7e4",
+            &recovery,
+            "https://platform.internal:8080",
+        ))
+        .unwrap();
+
+        assert!(manifest["metadata"]["name"].as_str().unwrap().len() <= 63);
+        assert!(
+            manifest["metadata"]["labels"]["platform.example/operation-key"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= 63
+        );
+        assert_eq!(
+            manifest["metadata"]["annotations"]["platform.example/operation-key"],
+            operation_key
+        );
+    }
+
+    #[test]
+    fn recovery_job_requires_worker_outcome_before_success() {
+        assert_eq!(
+            recovery_job_action("created", agent_controller_core::JobPhase::Running),
+            RecoveryJobAction::Transition {
+                status: "running",
+                summary: "managed recovery Job is running",
+                outcome: "job_running",
+            }
+        );
+        assert_eq!(
+            recovery_job_action("running", agent_controller_core::JobPhase::Succeeded),
+            RecoveryJobAction::Transition {
+                status: "failed",
+                summary:
+                    "managed recovery Job exited without reporting a terminal Agent Run outcome",
+                outcome: "worker_outcome_missing",
+            }
+        );
+        assert_eq!(
+            recovery_job_action("completed", agent_controller_core::JobPhase::Succeeded),
+            RecoveryJobAction::DeleteSecret
+        );
+        assert_eq!(
+            recovery_job_action("running", agent_controller_core::JobPhase::Failed),
+            RecoveryJobAction::Transition {
+                status: "failed",
+                summary: "managed recovery Job failed",
+                outcome: "job_failed",
+            }
+        );
+    }
+
+    #[test]
     fn intent_ledger_allows_a_new_attempt_after_release() {
         let dir =
             std::env::temp_dir().join(format!("agent-controller-ledger-{}", std::process::id()));
@@ -788,5 +1519,43 @@ mod tests {
         assert_eq!(snapshot.state, ControllerState::Waiting);
         assert_eq!(snapshot.events, 1);
         assert_eq!(snapshot.blocked, 1);
+    }
+
+    #[test]
+    fn cold_resume_response_keeps_new_fence_and_workspace_identity() {
+        let response: ResumedAgentRun = serde_json::from_value(serde_json::json!({
+            "run_id": "new-run",
+            "parent_run_id": "old-run",
+            "task_id": "task",
+            "checkpoint_id": "checkpoint",
+            "fencing_epoch": 7,
+            "grant_token": "one-time-secret",
+            "workspace": {
+                "branch": "agent/continuation/new-run",
+                "ref": "refs/heads/agent/continuation/new-run",
+                "base_sha": "a".repeat(40),
+                "commit_sha": "b".repeat(40)
+            }
+        }))
+        .unwrap();
+        assert_eq!(response.fencing_epoch, 7);
+        assert_eq!(
+            response.workspace.ref_name,
+            "refs/heads/agent/continuation/new-run"
+        );
+        assert_eq!(response.workspace.commit_sha.len(), 40);
+    }
+
+    #[test]
+    fn recovery_event_contains_only_platform_lookup_identity() {
+        let event = agent_controller_core::CheckpointRecoveryEvent::from_json(
+            br#"{"repo_id":"repo","run_id":"run","checkpoint_id":"checkpoint"}"#,
+        )
+        .unwrap();
+        assert_eq!(event.repo_id, "repo");
+        assert!(agent_controller_core::CheckpointRecoveryEvent::from_json(
+            br#"{"repo_id":"repo","run_id":"run","checkpoint_id":"checkpoint","grant_token":"secret"}"#,
+        )
+        .is_err());
     }
 }
