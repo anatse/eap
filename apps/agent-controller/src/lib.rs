@@ -1019,6 +1019,21 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
     consumer.subscribe(&["task-status-changed", "agent-checkpoint-recovery"])?;
     let mut messages = consumer.stream();
     let task_client = PlatformTaskClient::from_env();
+    // `agent-work-continuity` task 2.6 built `reconcile_external_operations`
+    // and the REST surface it drives, but never wired either into this
+    // process's own loop -- found live while proving task 3.1 end to end:
+    // an operation left `WaitingExternal` stayed there forever, because
+    // nothing ever polled `/external-operations/due`. Same env-gated shape
+    // as `task_client`/`profile_catalog` above: absent config means this
+    // half of reconciliation is simply not run, not a startup failure.
+    let external_adapter = std::env::var("APP_AGENT_CONTROLLER_EXTERNAL_ENDPOINT")
+        .ok()
+        .map(|endpoint| ExternalHttpAdapter::new(endpoint, ExternalHttpFault::None))
+        .transpose()
+        .unwrap_or_else(|error: anyhow::Error| {
+            tracing::warn!(%error, "invalid APP_AGENT_CONTROLLER_EXTERNAL_ENDPOINT; external-operation reconciliation stays disabled");
+            None
+        });
     let intent_store = IntentStore::new(config.intent_dir);
     let metrics = ControllerMetrics::default();
     metrics.set_state(ControllerState::Idle);
@@ -1049,6 +1064,13 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             tracing::warn!(%error, "recovery Job reconciliation cannot connect to Kubernetes");
                         }
                     }
+                }
+                if let (Some(client), Some(adapter)) = (&task_client, &external_adapter)
+                    && let Err(error) = reconcile_external_operations(client, adapter).await
+                {
+                    metrics.set_state(ControllerState::Waiting);
+                    metrics.blocked();
+                    tracing::warn!(%error, "external-operation reconciliation sweep failed");
                 }
                 tracing::debug!(snapshot = ?metrics.snapshot(), "bounded controller reconciliation tick");
             }
