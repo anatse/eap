@@ -1,0 +1,18 @@
+ARG VALIDATION_BASE_IMAGE=docker.io/library/rust:1.98.1-slim-trixie
+FROM ${VALIDATION_BASE_IMAGE}
+
+USER root
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        git \
+        libsasl2-dev \
+        libssl-dev \
+        pkg-config \
+        zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
