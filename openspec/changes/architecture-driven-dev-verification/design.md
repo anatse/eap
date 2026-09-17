@@ -70,3 +70,34 @@ forged callback; secret redaction; лог другого environment; lease expi
 job. Reference adapter покрывает fault injection, но не называется Jenkins evidence.
 
 V1-B, V2-A, V3-B и V4-B ратифицированы пользователем 2026-09-14.
+
+
+## Принятая схема deployment binding
+
+По решению пользователя от 2026-09-17 первый срез использует следующую YAML/API-модель
+внутри элемента `environments[]`:
+
+```yaml
+deployment:
+  adapter: jenkins
+  integration_ref: dev-jenkins
+  job: platform-dev-deploy
+  secret_refs:
+    - jenkins/platform-dev
+  parameters:
+    - name: image_tag
+      type: string
+      required: true
+  status_endpoint: /job/platform-dev-deploy
+  logs_endpoint: /job/platform-dev-deploy/console
+  result_policy:
+    required_checks:
+      - ci/build
+```
+
+Все поля binding импортируются вместе с commit SHA исходного `architecture.yaml`.
+Окружение без `deployment` остаётся читаемым, но не deployable. Секреты
+хранятся только как ссылки; значения и произвольные URL из задачи агента не
+становятся частью разрешённого действия. Параметры запуска ограничиваются
+перечнем binding и типами, а фактические deployed versions будут добавлены
+следующим срезом reconciliation.
