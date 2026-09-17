@@ -144,6 +144,34 @@ pub(crate) fn delete(file_content_index: &FileContentIndex, payload: &[u8]) -> H
     }
 }
 
+/// Task 2.5 (REQ-OPS-011). Lists every real file (directories and
+/// submodules excluded) at `tip`, as a synthetic all-`Added` `PathChange`
+/// list `index_files_in_batches` can consume identically to a real diff's
+/// composition -- the traversal itself never calls `read_blob_at_path` or
+/// any other content-reading primitive, only `GitBackend::list_tree`
+/// (directory/tree metadata). Iterative, not recursive, matching
+/// `semantic_file_indexer::backfill_repository`'s identical reasoning for
+/// a deeply nested repository.
+async fn walk_tree_paths(git_backend: &dyn GitBackend, repo_id: RepoId, tip: Oid) -> common::Result<Vec<git::PathChange>> {
+    let mut directories = vec![String::new()];
+    let mut paths = Vec::new();
+    while let Some(directory) = directories.pop() {
+        let Some(entries) = git_backend.list_tree(repo_id, tip.clone(), &directory).await? else { continue };
+        for entry in entries {
+            let path = if directory.is_empty() { entry.name.clone() } else { format!("{directory}/{}", entry.name) };
+            if entry.is_dir {
+                directories.push(path);
+                continue;
+            }
+            if entry.is_submodule {
+                continue;
+            }
+            paths.push(git::PathChange { path, kind: ChangeKind::Added, old_oid: None, new_oid: Some(entry.oid) });
+        }
+    }
+    Ok(paths)
+}
+
 /// Reads and filters one push's (or, from a cold-start backfill, one
 /// repository's whole current tree's) net changed file set into indexable
 /// documents, flushing to the real tantivy writer every time the running
@@ -356,20 +384,27 @@ pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, gi
         let Some(tip) = refs.iter().find(|r| r.name == format!("refs/heads/{branch}")).map(|r| r.target.clone()) else {
             continue; // raced with a concurrent branch delete -- ordinary, not an error
         };
-        let empty_tree = Oid::new(git::EMPTY_TREE_OID.to_string()).expect("EMPTY_TREE_OID is a hardcoded, always-valid constant");
-        let diff = match git_backend.diff_tree(repo_id, empty_tree, tip.clone(), git::DiffBudget::unlimited()).await {
-            Ok(diff) => diff,
+        // Task 2.5 (REQ-OPS-011): a cold-start backfill needs the tip's
+        // whole current file set, not a diff -- `diff_tree(EMPTY_TREE_OID,
+        // tip)` used to stand in for "everything," but that API
+        // intentionally computes line hunks for the diff UI, which turns a
+        // large repository into a very large temporary allocation for a
+        // caller that only ever used `.path`/`.kind`/`.new_oid` (see
+        // `index_files_in_batches` below, unchanged). `walk_tree_paths`
+        // reads only tree/directory metadata -- no blob is touched until
+        // `index_files_in_batches`'s own per-path `read_blob_at_path`, the
+        // same "list first, read second" order `semantic_file_indexer::
+        // backfill_repository` already established for the identical
+        // problem. Per-repository coverage (`has_repo`, checked above) is
+        // unaffected either way: a repository not yet covered always had
+        // its entire tree read once, before and after this change.
+        let changes = match walk_tree_paths(git_backend.as_ref(), repo_id, tip.clone()).await {
+            Ok(changes) => changes,
             Err(e) => {
-                tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: diff_tree failed, skipping this repository");
+                tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: tree walk failed, skipping this repository");
                 continue;
             }
         };
-        // `index_files_in_batches` only ever wants paths (task 2.2); this
-        // call site's own `diff_tree(EMPTY_TREE_OID, tip)` is task 2.5's
-        // own named target to replace with a direct tree walk, not touched
-        // here -- converting its already-built `.files` costs nothing
-        // itself, since no blob content was read to produce them.
-        let changes: Vec<git::PathChange> = diff.files.into_iter().map(|f| git::PathChange { path: f.path, kind: f.kind, old_oid: f.old_oid, new_oid: f.new_oid }).collect();
         match index_files_in_batches(git_backend.as_ref(), repo_id, changes, tip, file_content_index.as_ref(), batch_bytes).await {
             Ok(indexed) => total += indexed,
             Err(e) => tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: failed to index this repository's files"),
@@ -382,6 +417,7 @@ pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, gi
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
+    use storage::RepositoryStorage;
 
     #[test]
     fn is_deletion_recognizes_the_all_zero_oid_and_nothing_else() {
@@ -422,5 +458,95 @@ mod tests {
         // "vendorized-assets" is not the vendored-dependency convention
         // this policy exists for).
         assert!(!excluded_from_code_search("vendorized-assets/notes.txt", 10));
+    }
+
+    async fn run_git(args: &[&str], cwd: &std::path::Path) {
+        let output = tokio::process::Command::new("git").args(args).current_dir(cwd).output().await.unwrap();
+        assert!(output.status.success(), "git {args:?} in {cwd:?} failed: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    /// Task 2.5's own real proof: `walk_tree_paths` (a direct tree listing)
+    /// must report the same real file set, with the same kind/oid, as the
+    /// old `diff_tree(EMPTY_TREE_OID, tip)` computation it replaces --
+    /// checked against a real, nested repository with a vendored subtree
+    /// (which a directory-level bug in the walk could plausibly still
+    /// surface into, even though `excluded_from_code_search` itself is
+    /// unit-tested separately above).
+    #[tokio::test]
+    async fn walk_tree_paths_matches_the_old_empty_tree_diff_computation() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = storage::LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = git::GitBinaryBackend::new(storage::LocalFilesystemRepositoryStorage::new(root.path()));
+        let repo_id = RepoId::generate();
+        backend.create_repo(repo_id).await.unwrap();
+        let bare_path = storage.repo_dir(repo_id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("lib.rs"), "fn main() {}\n").unwrap();
+        std::fs::create_dir_all(w.join("nested/dir")).unwrap();
+        std::fs::write(w.join("nested/dir/deep.rs"), "// deep\n").unwrap();
+        std::fs::create_dir_all(w.join("vendor")).unwrap();
+        std::fs::write(w.join("vendor/lib.js"), "// vendored\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "seed"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let output = tokio::process::Command::new("git").args(["rev-parse", "main"]).current_dir(w).output().await.unwrap();
+        let tip = Oid::new(String::from_utf8(output.stdout).unwrap().trim().to_string()).unwrap();
+
+        let empty_tree = Oid::new(git::EMPTY_TREE_OID.to_string()).unwrap();
+        let reference = backend.diff_tree(repo_id, empty_tree, tip.clone(), git::DiffBudget::unlimited()).await.unwrap();
+        let mut reference_paths: Vec<(String, Option<String>)> = reference.files.iter().map(|f| (f.path.clone(), f.new_oid.as_ref().map(|o| o.to_string()))).collect();
+        reference_paths.sort();
+
+        let mut walked: Vec<(String, Option<String>)> = walk_tree_paths(&backend, repo_id, tip).await.unwrap().into_iter().map(|p| (p.path, p.new_oid.map(|o| o.to_string()))).collect();
+        walked.sort();
+
+        assert_eq!(walked, reference_paths, "a direct tree walk must list the same real files, with the same oids, as the diff it replaces");
+        assert_eq!(walked.len(), 3, "sanity: lib.rs, nested/dir/deep.rs, vendor/lib.js -- the walk itself does not apply excluded_from_code_search, that happens in index_files_in_batches");
+    }
+
+    /// The other half of this task's own DoD ("покрытие репозитория
+    /// сохраняется") and its named trap ("обход переписан, но повторно
+    /// читает содержимое уже покрытых файлов, и стоимость рестарта растёт
+    /// вместо падения"): a second, real `backfill_all_repositories` call
+    /// over an already-covered repository must index nothing -- proving
+    /// the per-repository `has_repo` coverage gate is unaffected by
+    /// switching the traversal, end to end, not just at the `has_repo`
+    /// call site in isolation.
+    #[tokio::test]
+    async fn a_second_backfill_of_an_already_covered_repository_indexes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let storage_backend = storage::LocalFilesystemRepositoryStorage::new(root.path());
+        let backend: Arc<dyn GitBackend> = Arc::new(git::GitBinaryBackend::new(storage::LocalFilesystemRepositoryStorage::new(root.path())));
+        let repo_id = RepoId::generate();
+        backend.create_repo(repo_id).await.unwrap();
+        let bare_path = storage_backend.repo_dir(repo_id);
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let metadata: Arc<dyn MetadataRepository> = Arc::new(metadata::PostgresMetadataRepository::new(pool));
+        metadata.create_repository(repo_id, common::RepoPath::new(format!("codesearchbackfilltest-{}", uuid::Uuid::new_v4().simple())).unwrap(), None, &bare_path.to_string_lossy()).await.unwrap();
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("lib.rs"), "fn main() {}\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "seed"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+
+        let file_content_index = Arc::new(FileContentIndex::create_in_ram());
+        let progress = SweepProgress::detached("code-search-test", crate::backfill_status::CostClass::PerFile);
+        let first = backfill_all_repositories(metadata.clone(), backend.clone(), file_content_index.clone(), 1024 * 1024, progress.clone()).await;
+        assert_eq!(first, 1, "the first backfill must index the one real file");
+        assert!(file_content_index.has_repo(repo_id).unwrap(), "a repository with indexed content must report coverage");
+
+        let second = backfill_all_repositories(metadata, backend, file_content_index, 1024 * 1024, progress).await;
+        assert_eq!(second, 0, "a second backfill of an already-covered repository must index nothing -- restart cost must fall to zero, not grow");
     }
 }
