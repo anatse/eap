@@ -1611,11 +1611,13 @@ pub async fn get_codeowners_for_mr(State(state): State<AppState>, headers: Heade
         Err(e) => return error_response(e),
     };
 
-    let diff = match state.git_backend.diff_tree(target_repo_id, target_tip.clone(), source_tip, git::DiffBudget::unlimited()).await {
-        Ok(diff) => diff,
+    // REQ-OPS-011: routing only ever needs the changed paths, never their
+    // content -- `diff_tree_paths` reads no blob at all, unlike `diff_tree`
+    // (whose hunks were built here and immediately discarded below).
+    let changed_paths: Vec<String> = match state.git_backend.diff_tree_paths(target_repo_id, target_tip.clone(), source_tip).await {
+        Ok(paths) => paths.into_iter().map(|p| p.path).collect(),
         Err(e) => return error_response(e),
     };
-    let changed_paths: Vec<String> = diff.files.into_iter().map(|f| f.path).collect();
 
     let codeowners_content = match read_codeowners(&state, target_repo_id, target_tip).await {
         Ok(content) => content,

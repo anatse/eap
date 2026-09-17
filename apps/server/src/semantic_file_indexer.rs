@@ -201,13 +201,17 @@ pub(crate) async fn index(
         Ok(oid) => oid,
         Err(e) => return HandlerOutcome::Poison(format!("RepositoryUpdated.old is not a real oid: {e}")),
     };
-    let diff = match git_backend.diff_tree(repo_id, old_oid, new_oid.clone(), git::DiffBudget::unlimited()).await {
-        Ok(diff) => diff,
-        Err(e) => return HandlerOutcome::Retry(format!("diff_tree failed for {repo_id}: {e}")),
+    // REQ-OPS-011: this handler re-reads each changed path's content itself
+    // (below, via read_blob_at_path) -- it never needed diff_tree's line
+    // hunks, only the path/kind/oid composition diff_tree_paths gives
+    // without reading any blob content to build them.
+    let changes = match git_backend.diff_tree_paths(repo_id, old_oid, new_oid.clone()).await {
+        Ok(changes) => changes,
+        Err(e) => return HandlerOutcome::Retry(format!("diff_tree_paths failed for {repo_id}: {e}")),
     };
     let mut batch = Vec::new();
     let mut batch_bytes = 0usize;
-    for change in diff.files {
+    for change in changes {
         if let ChangeKind::Renamed { from, .. } = &change.kind
             && let Err(e) = vector_index.delete_file_embedding(repo_id, from).await
         {

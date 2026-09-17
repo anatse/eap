@@ -173,11 +173,11 @@ pub(crate) fn delete(file_content_index: &FileContentIndex, payload: &[u8]) -> H
 /// already have been written before an error on a later one; the same
 /// at-least-once, no-dedupe acceptance this module's own doc already
 /// names for the unbatched case, unchanged by batching.
-async fn index_files_in_batches(git_backend: &dyn GitBackend, repo_id: RepoId, diff: git::TreeDiff, at: Oid, file_content_index: &FileContentIndex, batch_bytes: usize) -> common::Result<usize> {
+async fn index_files_in_batches(git_backend: &dyn GitBackend, repo_id: RepoId, changes: Vec<git::PathChange>, at: Oid, file_content_index: &FileContentIndex, batch_bytes: usize) -> common::Result<usize> {
     let mut batch: Vec<IndexedFile> = Vec::new();
     let mut batch_size = 0usize;
     let mut total = 0usize;
-    for change in diff.files {
+    for change in changes {
         // Nothing to (re-)index for a deletion. The resulting stale
         // index entry for the file's old content is a real, named,
         // deferred gap -- `crates/search` has no delete-by-path method
@@ -267,15 +267,19 @@ pub(crate) async fn index(git_backend: &dyn GitBackend, file_content_index: &Fil
         }
     };
 
-    let diff = match git_backend.diff_tree(repo_id, old_oid, new_oid.clone(), git::DiffBudget::unlimited()).await {
-        Ok(diff) => diff,
-        Err(e) => return HandlerOutcome::Retry(format!("diff_tree failed for repo {repo_id}: {e}")),
+    // REQ-OPS-011: this handler re-reads each changed path's content itself
+    // (inside index_files_in_batches, via read_blob_at_path) -- it never
+    // needed diff_tree's line hunks, only the path/kind/oid composition
+    // diff_tree_paths gives without reading any blob content to build them.
+    let changes = match git_backend.diff_tree_paths(repo_id, old_oid, new_oid.clone()).await {
+        Ok(changes) => changes,
+        Err(e) => return HandlerOutcome::Retry(format!("diff_tree_paths failed for repo {repo_id}: {e}")),
     };
-    if diff.files.is_empty() {
+    if changes.is_empty() {
         return HandlerOutcome::Handled;
     }
 
-    match index_files_in_batches(git_backend, repo_id, diff, new_oid, file_content_index, batch_bytes).await {
+    match index_files_in_batches(git_backend, repo_id, changes, new_oid, file_content_index, batch_bytes).await {
         Ok(_) => HandlerOutcome::Handled,
         Err(e) => HandlerOutcome::Retry(format!("failed to index changed file(s) for repo {repo_id}: {e}")),
     }
@@ -360,7 +364,13 @@ pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, gi
                 continue;
             }
         };
-        match index_files_in_batches(git_backend.as_ref(), repo_id, diff, tip, file_content_index.as_ref(), batch_bytes).await {
+        // `index_files_in_batches` only ever wants paths (task 2.2); this
+        // call site's own `diff_tree(EMPTY_TREE_OID, tip)` is task 2.5's
+        // own named target to replace with a direct tree walk, not touched
+        // here -- converting its already-built `.files` costs nothing
+        // itself, since no blob content was read to produce them.
+        let changes: Vec<git::PathChange> = diff.files.into_iter().map(|f| git::PathChange { path: f.path, kind: f.kind, old_oid: f.old_oid, new_oid: f.new_oid }).collect();
+        match index_files_in_batches(git_backend.as_ref(), repo_id, changes, tip, file_content_index.as_ref(), batch_bytes).await {
             Ok(indexed) => total += indexed,
             Err(e) => tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: failed to index this repository's files"),
         }
