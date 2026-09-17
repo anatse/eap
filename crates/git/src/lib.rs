@@ -136,6 +136,26 @@ pub struct FileChange {
     pub truncated: bool,
 }
 
+/// REQ-OPS-011: one changed path's identity and change kind, with no blob
+/// content read at all — not even the cheap header-only `blob_size` check
+/// [`GitBackend::diff_tree`]'s own [`DiffBudget`] performs per file before
+/// deciding whether to skip it. A rename/copy still carries its
+/// `similarity_percent` (`gix` computes that from tree metadata during the
+/// same walk, not from blob content), but there is no `is_binary` or
+/// `hunks` field here — determining either requires reading content, which
+/// this type exists specifically to avoid needing. Produced by
+/// [`GitBackend::diff_tree_paths`]; see that method's own doc for why this
+/// is a distinct type and call, not [`FileChange`] with its content fields
+/// left at some default value that could be misread as "known empty"
+/// rather than "never read."
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathChange {
+    pub path: String,
+    pub kind: ChangeKind,
+    pub old_oid: Option<Oid>,
+    pub new_oid: Option<Oid>,
+}
+
 /// One unified-diff-style hunk — the same shape `git diff`'s own
 /// `@@ -old_start,old_lines +new_start,new_lines @@` header describes,
 /// so a UI rendering this needs no translation layer.
@@ -368,6 +388,20 @@ pub trait GitBackend: Send + Sync {
     /// path is always returned, with [`FileChange::truncated`] marking the
     /// ones whose content was skipped.
     async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget) -> Result<TreeDiff>;
+    /// REQ-OPS-011: the composition of a diff — changed paths, their kind,
+    /// and old/new oids, including rename/copy detection — without building
+    /// line hunks or reading any blob content. Not the same as calling
+    /// `diff_tree` with `DiffBudget::new(0)`: a zero budget still reads
+    /// every changed blob's header to compute its size before deciding it
+    /// doesn't fit, so its cost still grows with the number of changed
+    /// paths *and* one header read each, where this method's cost is
+    /// bounded purely by path count. `design.md`'s own deferred option C
+    /// ("split API: path-list endpoint + content-on-demand endpoint") is
+    /// this method, not a separate REST/MCP surface — the two write
+    /// callers that only ever wanted paths (`CODEOWNERS` routing, an
+    /// incremental indexer re-reading content through
+    /// [`GitBackend::read_blob_at_path`] itself) call this directly.
+    async fn diff_tree_paths(&self, id: RepoId, from: Oid, to: Oid) -> Result<Vec<PathChange>>;
     /// Implemented for P2-5 — reads one file's raw bytes out of the tree
     /// `commit_or_tree` resolves to (a commit peels to its tree, matching
     /// `diff_tree`'s own endpoints), via `gix`'s in-process tree lookup —

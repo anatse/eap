@@ -8,7 +8,7 @@
 
 use crate::{
     BlameLine, ChangeKind, CommitInfo, DiffBudget, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, FileOp, GitBackend,
-    MergeResult, MergeStrategy, PackStream, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials,
+    MergeResult, MergeStrategy, PackStream, PathChange, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials,
     Signature, TreeDiff, TreeEntry,
 };
 use crate::Ref;
@@ -650,6 +650,49 @@ fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff:
     }
 }
 
+/// REQ-OPS-011's own structural half of `file_change_from_gix`: the same
+/// directory-entry filter (a tree-diff walk reports a change for every
+/// intermediate directory whose oid differs too, not just the file itself
+/// -- see `file_change_from_gix`'s own doc) and the same rename/copy
+/// similarity extraction, but no `blob_size`/`blob_data` call anywhere --
+/// nothing here ever touches blob content, so there is no budget
+/// parameter to thread through.
+fn path_change_from_gix(change: gix::object::tree::diff::ChangeDetached) -> Result<Option<PathChange>> {
+    use gix::bstr::ByteSlice;
+    use gix::object::tree::diff::ChangeDetached;
+
+    match &change {
+        ChangeDetached::Addition { entry_mode, .. } | ChangeDetached::Deletion { entry_mode, .. } | ChangeDetached::Modification { entry_mode, .. } => {
+            if entry_mode.is_tree() {
+                return Ok(None);
+            }
+        }
+        ChangeDetached::Rewrite { .. } => {}
+    }
+
+    match change {
+        ChangeDetached::Addition { location, id, .. } => {
+            Ok(Some(PathChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Added, old_oid: None, new_oid: Some(Oid::new(id.to_string())?) }))
+        }
+        ChangeDetached::Deletion { location, id, .. } => {
+            Ok(Some(PathChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Deleted, old_oid: Some(Oid::new(id.to_string())?), new_oid: None }))
+        }
+        ChangeDetached::Modification { location, previous_id, id, .. } => Ok(Some(PathChange {
+            path: location.to_str_lossy().into_owned(),
+            kind: ChangeKind::Modified,
+            old_oid: Some(Oid::new(previous_id.to_string())?),
+            new_oid: Some(Oid::new(id.to_string())?),
+        })),
+        ChangeDetached::Rewrite { source_location, source_id, id, location, diff, copy, .. } => {
+            let path = location.to_str_lossy().into_owned();
+            let from = source_location.to_str_lossy().into_owned();
+            let similarity_percent = diff.map(|d| (d.similarity * 100.0).round() as u8).unwrap_or(100);
+            let kind = if copy { ChangeKind::Copied { from, similarity_percent } } else { ChangeKind::Renamed { from, similarity_percent } };
+            Ok(Some(PathChange { path, kind, old_oid: Some(Oid::new(source_id.to_string())?), new_oid: Some(Oid::new(id.to_string())?) }))
+        }
+    }
+}
+
 /// Shared body of `commit_log_page` (one tip) and `commit_graph_page`
 /// (many tips) -- `gix::Repository::rev_walk` already takes a slice of
 /// starting oids and merges them into one newest-first-by-commit-time
@@ -906,6 +949,31 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         }
 
         Ok(TreeDiff { files, truncated })
+    }
+
+    /// REQ-OPS-011. Same tree-diff walk `diff_tree` uses, but
+    /// `path_change_from_gix` below never calls `blob_size`/`blob_data` —
+    /// there is no budget parameter here because there is nothing to
+    /// spend one on.
+    async fn diff_tree_paths(&self, id: RepoId, from: Oid, to: Oid) -> Result<Vec<PathChange>> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+
+        let from_tree = resolve_to_tree(&repo, &from)?;
+        let to_tree = resolve_to_tree(&repo, &to)?;
+
+        let changes = repo
+            .diff_tree_to_tree(Some(&from_tree), Some(&to_tree), None)
+            .map_err(|e| Error::Other(format!("tree diff between {from} and {to} failed: {e}")))?;
+
+        let mut paths = Vec::with_capacity(changes.len());
+        for change in changes {
+            if let Some(path_change) = path_change_from_gix(change)? {
+                paths.push(path_change);
+            }
+        }
+
+        Ok(paths)
     }
 
     async fn read_blob_at_path(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<u8>>> {
@@ -3066,6 +3134,101 @@ mod tests {
 
         let unlimited = backend.diff_tree(id, empty_tree, tip, DiffBudget::unlimited()).await.unwrap();
         assert_eq!(unlimited, generous, "an explicit unlimited budget and a budget that simply fits must agree");
+    }
+
+    // ------------------------------------------------------------------
+    // REQ-OPS-011: diff_tree_paths
+    // ------------------------------------------------------------------
+
+    /// Structural correctness: `diff_tree_paths` must agree with
+    /// `diff_tree`'s own path/kind/oid composition (including rename
+    /// detection), for a real commit pair exercising every change kind --
+    /// it is a cheaper way to compute the same composition, not a
+    /// different one.
+    #[tokio::test]
+    async fn diff_tree_paths_agrees_with_diff_tree_on_composition_across_every_change_kind() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+
+        std::fs::write(w.join("modified.txt"), b"line one\nline two\n").unwrap();
+        std::fs::write(w.join("deleted.txt"), b"will be deleted\n").unwrap();
+        std::fs::write(w.join("old_name.txt"), b"renamed content, unchanged\nsecond line\nthird line\nfourth line\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = Oid::new(rev_parse(w, "main").await).unwrap();
+
+        std::fs::write(w.join("modified.txt"), b"line one\nline TWO CHANGED\n").unwrap();
+        std::fs::remove_file(w.join("deleted.txt")).unwrap();
+        run_git(&["mv", "old_name.txt", "new_name.txt"], w).await;
+        std::fs::write(w.join("added.txt"), b"brand new file\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c2"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c2 = Oid::new(rev_parse(w, "main").await).unwrap();
+
+        let full = backend.diff_tree(id, c1.clone(), c2.clone(), DiffBudget::unlimited()).await.unwrap();
+        assert_eq!(full.files.len(), 4, "sanity: this commit pair must exercise all four kinds, got {:?}", full.files.iter().map(|f| &f.path).collect::<Vec<_>>());
+
+        let paths_only = backend.diff_tree_paths(id, c1, c2).await.unwrap();
+
+        assert_eq!(paths_only.len(), full.files.len());
+        for (path_change, file_change) in paths_only.iter().zip(full.files.iter()) {
+            assert_eq!(path_change.path, file_change.path);
+            assert_eq!(path_change.kind, file_change.kind, "path {}", path_change.path);
+            assert_eq!(path_change.old_oid, file_change.old_oid, "path {}", path_change.path);
+            assert_eq!(path_change.new_oid, file_change.new_oid, "path {}", path_change.path);
+        }
+    }
+
+    /// The whole point (REQ-OPS-011's own cost language): unlike a
+    /// [`DiffBudget::new(0)`] call to `diff_tree`, which still reads every
+    /// changed blob's *header* to price it against the budget,
+    /// `diff_tree_paths` must never touch blob content or headers at all.
+    /// Same differential-RSS discipline as `over_budget_content_is_never_
+    /// read_not_read_and_discarded`: a large blob addition is the control
+    /// (must genuinely move peak RSS), and `diff_tree_paths` over the same
+    /// commit pair must not.
+    #[tokio::test]
+    async fn diff_tree_paths_never_reads_any_blob_content() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        let tip = seed_files_of_known_size(&backend, &storage, id, 1, 32 * 1024 * 1024).await;
+        let empty_tree = Oid::new(crate::EMPTY_TREE_OID.to_string()).unwrap();
+
+        reset_peak_rss();
+        let before_paths = self_peak_rss_bytes();
+        let paths = backend.diff_tree_paths(id, empty_tree.clone(), tip.clone()).await.unwrap();
+        let paths_growth = self_peak_rss_bytes().saturating_sub(before_paths);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].path, "f0.txt");
+
+        reset_peak_rss();
+        let before_unlimited = self_peak_rss_bytes();
+        let unlimited = backend.diff_tree(id, empty_tree, tip, DiffBudget::unlimited()).await.unwrap();
+        let unlimited_growth = self_peak_rss_bytes().saturating_sub(before_unlimited);
+        assert!(!unlimited.files[0].hunks.is_empty());
+
+        assert!(
+            unlimited_growth > 16 * 1024 * 1024,
+            "control failed: reading a 32 MiB blob moved peak RSS by only {unlimited_growth} bytes, so this measurement cannot prove anything about diff_tree_paths"
+        );
+        assert!(
+            paths_growth < 8 * 1024 * 1024,
+            "diff_tree_paths still read blob content: peak RSS grew by {paths_growth} bytes (the control read grew it by {unlimited_growth})"
+        );
     }
 
     /// **Correctness proof, checked against a real `git diff --name-status
