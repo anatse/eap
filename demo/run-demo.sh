@@ -107,13 +107,22 @@ ports_already_up() {
 # the two stacks apart.  Detect the Kubernetes workloads first; otherwise
 # this script can accidentally try to initialise a Kubernetes-owned service
 # through Podman's container API (and fail even though the service is healthy).
-k8s_infra_ready() {
+k8s_infra_present() {
   command -v kubectl >/dev/null 2>&1 || return 1
   kubectl get namespace platform-dev >/dev/null 2>&1 || return 1
 
   for app in postgres redpanda keycloak minio vault; do
+    kubectl -n platform-dev get pods -l "app=$app" --no-headers 2>/dev/null | grep -q . || return 1
+  done
+}
+
+k8s_infra_ready() {
+  k8s_infra_present || return 1
+
+  for app in postgres redpanda keycloak minio vault; do
     kubectl -n platform-dev get pods -l "app=$app" \
-      --field-selector=status.phase=Running --no-headers 2>/dev/null | grep -q . || return 1
+      -o jsonpath='{range .items[*].status.conditions[?(@.type=="Ready")]}{.status}{"\\n"}{end}' \
+      2>/dev/null | grep -qx 'True' || return 1
   done
   ports_already_up
 }
@@ -126,7 +135,8 @@ init_k8s_dependencies() {
       vault secrets list -format=json 2>/dev/null | grep -q '"transit/"'; then
     echo "vault transit engine already enabled (Kubernetes)"
   else
-    kubectl -n platform-dev exec "$vault_pod" -- vault secrets enable transit
+    kubectl -n platform-dev exec "$vault_pod" -- \
+      env VAULT_TOKEN=platform-dev-root-token vault secrets enable transit
   fi
   kubectl -n platform-dev exec "$vault_pod" -- env VAULT_TOKEN=platform-dev-root-token \
     vault write -f transit/keys/platform-secrets-kek >/dev/null
@@ -145,6 +155,10 @@ cmd_up() {
     infra_owner="kubernetes"
     echo "== Kubernetes/Minikube infrastructure is already up; reusing it (no Podman compose) =="
     init_k8s_dependencies
+  elif k8s_infra_present; then
+    echo "Kubernetes infrastructure is present but not Ready; refusing Podman compose fallback." >&2
+    echo "Fix the platform-dev workloads and rerun this command." >&2
+    return 1
   elif ports_already_up; then
     infra_owner="external"
     echo "== an equivalent stack is already up on the expected ports (5432/9092/8081/9000/8200) -- reusing it, not starting demo/docker-compose.yml =="
