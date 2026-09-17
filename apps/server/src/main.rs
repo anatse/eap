@@ -5908,6 +5908,86 @@ rules:
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
+    /// REQ-OPS-010, bounded-diff-budget task 2.3: the real request shape
+    /// the change's own `design.md` investigation traced a 13.3 GB dogfood
+    /// RSS growth to -- an MR whose diff adds a large file used to
+    /// materialize every line of it for one `GET .../diff` call. Proves
+    /// the bound applies end to end (REST) with a real over-budget file,
+    /// not just at the `crates/git` unit level task 2.1 already covers,
+    /// and that REST and MCP agree on `truncated` for the same diff --
+    /// this task's own named trap.
+    #[tokio::test]
+    async fn get_mr_diff_over_budget_is_truncated_and_mcp_get_diff_agrees() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("mrdiffbudgettest-{}", Uuid::new_v4().simple())).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(work.path().join("small.txt"), "one\ntwo\nthree\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "root"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+
+        run_git(&["checkout", "-b", "feature"], w).await;
+        // One 16-byte line repeated past DiffBudget::DEFAULT_MAX_CONTENT_BYTES
+        // (4 MiB) -- big enough that this file alone must be truncated.
+        let line = "0123456789abcde\n";
+        let big_content = line.repeat(6 * 1024 * 1024 / line.len());
+        std::fs::write(work.path().join("big.txt"), &big_content).unwrap();
+        std::fs::write(work.path().join("small.txt"), "one\nTWO CHANGED\nthree\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "add a large file"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "feature"], w).await;
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let (status, mr) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/merge-requests"),
+            serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "add a large file" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{mr}");
+        let mr_id = mr["id"].as_str().unwrap();
+
+        let (status, diff) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff")).await;
+        assert_eq!(status, StatusCode::OK, "{diff}");
+        assert_eq!(diff["truncated"], true, "an MR diff over budget must say so at the top level: {diff}");
+        let files = diff["files"].as_array().unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(paths.len(), 2, "the changed-path list must stay complete regardless of the budget: {paths:?}");
+        assert!(paths.contains(&"big.txt") && paths.contains(&"small.txt"));
+        let big = files.iter().find(|f| f["path"] == "big.txt").unwrap();
+        assert_eq!(big["truncated"], true, "the over-budget file must be marked truncated: {big}");
+        assert_eq!(big["hunks"].as_array().unwrap().len(), 0, "an over-budget file's content must not be materialized: {big}");
+        let small = files.iter().find(|f| f["path"] == "small.txt").unwrap();
+        assert_eq!(small["truncated"], false, "a file that fit the budget must not be marked truncated: {small}");
+        assert!(!small["hunks"].as_array().unwrap().is_empty(), "a file that fit the budget must carry its real hunks: {small}");
+
+        // Same diff, over MCP -- this task's own named trap is REST
+        // truncating while the MCP tool keeps returning everything.
+        // (MCP wants a Bearer JWT/PAT, not the Basic-auth git credential
+        // `authenticated_as` mints for the REST calls above.)
+        let alice_mcp = format!("Bearer {}", auth::pat::create(&pool, "alice", "mr-diff-mcp", None).await.unwrap().token);
+        let session_id = mcp_initialize(&app).await;
+        let mcp_diff = mcp_call_tool(&app, &session_id, Some(&alice_mcp), "get_diff", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id })).await;
+        let mcp_result = &mcp_diff["result"]["structuredContent"];
+        assert_eq!(mcp_result["truncated"], true, "MCP get_diff must agree with REST that this diff was truncated: {mcp_diff}");
+        let mcp_files = mcp_result["files"].as_array().unwrap();
+        let mcp_big = mcp_files.iter().find(|f| f["path"] == "big.txt").unwrap();
+        assert_eq!(mcp_big["truncated"], true, "{mcp_diff}");
+        assert_eq!(mcp_big["hunks"].as_array().unwrap().len(), 0, "MCP must not materialize over-budget content either: {mcp_diff}");
+    }
+
     #[tokio::test]
     async fn get_refs_lists_real_branches_and_tags() {
         let repo_root = tempfile::tempdir().unwrap();
