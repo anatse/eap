@@ -81,6 +81,7 @@ mod semantic_spec_indexer;
 mod semantic_architecture_indexer;
 mod semantic_decision_indexer;
 mod verify_trigger;
+mod verification_lease;
 mod secrets_audit;
 mod server_tls;
 mod ssh_keys;
@@ -1361,6 +1362,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/external-operations/{operation_id}/cancel", post(external_operations::cancel))
         // Deliberately not repo-scoped -- see this module's own doc for why (same shape /cluster/nodes already uses).
         .route("/external-operations/due", get(external_operations::list_due))
+        .route("/repos/{id}/verification-leases", get(verification_lease::list_leases).post(verification_lease::request_lease))
+        .route("/repos/{id}/verification-leases/{lease_id}/release", post(verification_lease::release_lease))
         .route("/repos/{id}/agent-runs/{run_id}/feedback", get(agent_runs::get_agent_run_feedback))
         .route("/repos/{id}/agent-runs/{run_id}/policy-evaluations", get(agent_runs::get_agent_run_policy_evaluations))
         .route("/repos/{id}/agent-runs/{run_id}/policy-approvals", post(agent_runs::approve_agent_run_policy))

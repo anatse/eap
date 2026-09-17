@@ -128,4 +128,5 @@
     <include file="0114-external-operation-journal.sql" relativeToChangelogFile="true"/>
     <include file="0115-external-operation-waiting.sql" relativeToChangelogFile="true"/>
     <include file="0116-architecture-deployment-binding.sql" relativeToChangelogFile="true"/>
+    <include file="0117-environment-verification-lease.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
