@@ -41,7 +41,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
-use metadata::{CommentCategory, CommentSeverity, CommentTarget, CommitComment};
+use metadata::{CommentCategory, CommentSeverity, CommentTarget, CommitComment, DiffSide};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -61,6 +61,41 @@ fn parse_severity(s: &str) -> Result<CommentSeverity, Error> {
         "blocking" => Ok(CommentSeverity::Blocking),
         other => Err(Error::InvalidInput(format!("unknown severity {other:?} (expected minor, major, or blocking)"))),
     }
+}
+
+fn parse_side(s: &str) -> Result<DiffSide, Error> {
+    DiffSide::parse(s).map_err(|_| Error::InvalidInput(format!("unknown side {s:?} (expected old or new)")))
+}
+
+/// `review-work-items` task 2.1: a request's four diff-anchor fields
+/// must be set together or not at all — the same all-or-none shape
+/// `commit_comment_diff_anchor_chk` (`0119`) enforces in the database,
+/// checked here first for a named 400 instead of an opaque constraint
+/// violation, matching `parse_classification`'s own reasoning.
+pub(crate) struct ParsedAnchorFields {
+    pub base_sha: Option<Oid>,
+    pub head_sha: Option<Oid>,
+    pub side: Option<DiffSide>,
+}
+
+pub(crate) fn parse_anchor_fields(req: &CreateCommentRequest) -> Result<ParsedAnchorFields, Error> {
+    let any_set = req.diff_base_sha.is_some() || req.diff_head_sha.is_some() || req.side.is_some();
+    let all_set = req.diff_base_sha.is_some() && req.diff_head_sha.is_some() && req.side.is_some();
+    if any_set && !all_set {
+        return Err(Error::InvalidInput(
+            "diff_base_sha, diff_head_sha, and side must all be set together, or all omitted".to_string(),
+        ));
+    }
+    if req.line_end.is_some() && !all_set {
+        return Err(Error::InvalidInput("line_end requires diff_base_sha, diff_head_sha, and side to also be set".to_string()));
+    }
+    if !all_set {
+        return Ok(ParsedAnchorFields { base_sha: None, head_sha: None, side: None });
+    }
+    let base_sha = Oid::new(req.diff_base_sha.clone().expect("all_set checked diff_base_sha is Some"))?;
+    let head_sha = Oid::new(req.diff_head_sha.clone().expect("all_set checked diff_head_sha is Some"))?;
+    let side = parse_side(req.side.as_deref().expect("all_set checked side is Some"))?;
+    Ok(ParsedAnchorFields { base_sha: Some(base_sha), head_sha: Some(head_sha), side: Some(side) })
 }
 
 /// Parses and cross-validates `category`/`severity` from a request body:
@@ -122,6 +157,23 @@ pub struct CreateCommentRequest {
     /// is `issue`, forbidden otherwise (`parse_classification`).
     #[serde(default)]
     pub severity: Option<String>,
+    /// `review-work-items` task 2.1: the diff version this comment was
+    /// composed against. Only meaningful on the MR-anchored creation
+    /// path (`merge_requests::create_mr_comment`) — the commit-anchored
+    /// path below rejects these being set, since a lone commit has no
+    /// second side to diff it against. All four (these three plus
+    /// `line_end`) or none — `parse_anchor_fields`.
+    #[serde(default)]
+    pub diff_base_sha: Option<String>,
+    #[serde(default)]
+    pub diff_head_sha: Option<String>,
+    /// `"old"` / `"new"`.
+    #[serde(default)]
+    pub side: Option<String>,
+    /// Present makes `line` the range start of a multi-line anchor
+    /// instead of duplicating it; requires the three fields above.
+    #[serde(default)]
+    pub line_end: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -138,6 +190,10 @@ pub struct CommitCommentResponse {
     pub line: Option<i32>,
     pub category: Option<String>,
     pub severity: Option<String>,
+    pub diff_base_sha: Option<String>,
+    pub diff_head_sha: Option<String>,
+    pub side: Option<String>,
+    pub line_end: Option<i32>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -154,6 +210,10 @@ impl From<CommitComment> for CommitCommentResponse {
             line: c.line,
             category: c.category.map(|cat| cat.as_str().to_string()),
             severity: c.severity.map(|sev| sev.as_str().to_string()),
+            diff_base_sha: c.diff_base_sha.map(|s| s.as_str().to_string()),
+            diff_head_sha: c.diff_head_sha.map(|s| s.as_str().to_string()),
+            side: c.side.map(|s| s.as_str().to_string()),
+            line_end: c.line_end,
             created_at: c.created_at,
         }
     }
@@ -209,6 +269,11 @@ pub async fn create_comment(
             "file_path and line must both be set (an inline comment) or both omitted (a general comment)".to_string(),
         ));
     }
+    if req.diff_base_sha.is_some() || req.diff_head_sha.is_some() || req.side.is_some() || req.line_end.is_some() {
+        return error_response(Error::InvalidInput(
+            "diff_base_sha/diff_head_sha/side/line_end are not meaningful on a commit comment -- a lone commit has no second side to diff it against; post to the merge request instead".to_string(),
+        ));
+    }
     let (category, severity) = match parse_classification(req.category.as_deref(), req.severity.as_deref()) {
         Ok(parsed) => parsed,
         Err(e) => return error_response(e),
@@ -226,6 +291,7 @@ pub async fn create_comment(
             req.line,
             category,
             severity,
+            None,
         )
         .await
     {
