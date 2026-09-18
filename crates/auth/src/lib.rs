@@ -73,6 +73,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
+use uuid::Uuid;
 
 /// The token's claims, mapped onto our own shape (P1-2 — the doc comment on
 /// `IdentityProvider::verify_token` in `ARCHITECTURE.md` §3.4 has always
@@ -123,6 +124,25 @@ pub struct Claims {
     /// `pat::AgentScope`'s own doc for why `enforce` never touches those
     /// two itself.
     pub agent_scope: crate::pat::AgentScope,
+    /// `review-work-items` task 2.6 (design.md "Атрибуция"): the real,
+    /// verified kind of principal this identity was resolved from —
+    /// `Human` for a Keycloak-JWT-authenticated caller or an SSH-key
+    /// caller (neither has a grant at all), the PAT's own real
+    /// [`crate::pat::TokenKind`] for a PAT-authenticated one. Read
+    /// directly, not inferred from whether `grant_id` happens to be
+    /// set, so a future human-kind PAT (todo: `NF-4`'s own documented
+    /// gap, no REST caller mints one today) is represented correctly too.
+    pub token_kind: crate::pat::TokenKind,
+    /// The grant (`personal_access_token.id`) this identity was resolved
+    /// from — `None` for a Keycloak-JWT or SSH-key caller, which has no
+    /// grant row at all. `Some` names the exact row, but never carries
+    /// its secret or anything that could reconstruct it.
+    pub grant_id: Option<Uuid>,
+    /// The grant's own `name`, read at the moment this `Claims` was
+    /// built — a snapshot, not a live value: a caller that needs "the
+    /// name as it is right now" must look the grant up again, not treat
+    /// this field as staying current.
+    pub grant_name: Option<String>,
 }
 
 impl Claims {
@@ -169,7 +189,20 @@ impl Claims {
             })
             .unwrap_or_default();
 
-        Ok(Claims { subject, preferred_username, client_id, realm_roles, client_roles, raw, agent_scope: crate::pat::AgentScope::default() })
+        Ok(Claims {
+            subject,
+            preferred_username,
+            client_id,
+            realm_roles,
+            client_roles,
+            raw,
+            agent_scope: crate::pat::AgentScope::default(),
+            // A Keycloak-JWT-authenticated caller has no grant row at
+            // all -- always a real, verified human here, never a guess.
+            token_kind: crate::pat::TokenKind::Human,
+            grant_id: None,
+            grant_name: None,
+        })
     }
 
     /// A display-safe name that's always present: `preferred_username` when
@@ -214,6 +247,32 @@ impl Claims {
             raw: serde_json::json!({ "sub": subject, "auth_method": "pat" }),
             subject,
             agent_scope,
+            token_kind: crate::pat::TokenKind::Human,
+            grant_id: None,
+            grant_name: None,
+        }
+    }
+
+    /// `review-work-items` task 2.6: the real constructor for a
+    /// PAT-authenticated identity — `PlatformIdentityProvider::authenticate`
+    /// and `crates/agentgw::AgentGateway::authenticate_with_kind` both use
+    /// this instead of [`Self::from_subject_scoped`], now that a verified
+    /// PAT carries its own real `kind`/`grant_id`/`grant_name`, not just a
+    /// subject and a scope. `from_subject_scoped` keeps its own exact
+    /// prior behavior (`Human`, no grant) for every caller that only ever
+    /// had a bare subject+scope to give it — this is strictly additive.
+    pub fn from_verified_pat(verified: crate::pat::VerifiedPat) -> Self {
+        Claims {
+            preferred_username: None,
+            client_id: None,
+            realm_roles: Vec::new(),
+            client_roles: HashMap::new(),
+            raw: serde_json::json!({ "sub": verified.subject, "auth_method": "pat" }),
+            subject: verified.subject,
+            agent_scope: verified.scope,
+            token_kind: verified.kind,
+            grant_id: Some(verified.grant_id),
+            grant_name: Some(verified.grant_name),
         }
     }
 }
@@ -633,14 +692,17 @@ pub struct PlatformIdentityProvider {
     /// (`get_stale_within` never consults it, only `cached_at` against
     /// `pat_cache_max_staleness`) — a zero `Duration` is passed at
     /// construction purely because the constructor requires one.
-    /// NF-20: the cached value is `(subject, AgentScope)`, not just
-    /// `subject` — a scoped PAT's git-HTTP fallback answer must keep
-    /// carrying its own scope, or a Postgres outage would silently widen
-    /// it back to unscoped for the duration of the fallback (the exact
-    /// "attenuation, never a widening" property this task's DoD asks
-    /// `enforce` to hold would then have a real, if narrow, outage-shaped
-    /// hole).
-    pat_verify_cache: common::StaleWhileErrorCache<String, (String, crate::pat::AgentScope)>,
+    /// NF-20: the cached value is the whole [`crate::pat::VerifiedPat`],
+    /// not just `subject` — a scoped PAT's git-HTTP fallback answer must
+    /// keep carrying its own scope, or a Postgres outage would silently
+    /// widen it back to unscoped for the duration of the fallback (the
+    /// exact "attenuation, never a widening" property this task's DoD
+    /// asks `enforce` to hold would then have a real, if narrow,
+    /// outage-shaped hole). Task 2.6: also keeps the grant's own
+    /// `kind`/`id`/`name` available during that same fallback, so an
+    /// attribution built from a stale-cache answer is exactly as real as
+    /// one built from a fresh lookup, not silently downgraded to "unknown".
+    pat_verify_cache: common::StaleWhileErrorCache<String, crate::pat::VerifiedPat>,
     /// How long a cached PAT verification may be served without a fresh
     /// Postgres answer before the fallback stops trusting it — see
     /// [`DEFAULT_PAT_CACHE_MAX_STALENESS`]. Without this, a PAT that
@@ -734,18 +796,20 @@ impl IdentityProvider for PlatformIdentityProvider {
         // `crates/agentgw`'s own ephemeral, repo-scoped sandbox
         // credential) carries, so `Authorizer::enforce`'s attenuation
         // actually takes effect for git-HTTP clone/push, not only for
-        // MCP tool calls. `kind` itself is discarded here — nothing on
-        // this path currently distinguishes human from agent.
+        // MCP tool calls. Task 2.6: `kind`/`grant_id`/`grant_name` are no
+        // longer discarded either — every REST route now gets the same
+        // real attribution MCP's own `authenticate_with_kind` already
+        // resolved, through the one shared `Claims` this builds.
         match pat::verify_with_kind(&self.db_pool, &creds.secret).await {
-            Ok((subject, _kind, scope)) => {
-                self.pat_verify_cache.insert(cache_key, (subject.clone(), scope.clone()));
-                Ok(Claims::from_subject_scoped(subject, scope))
+            Ok(verified) => {
+                self.pat_verify_cache.insert(cache_key, verified.clone());
+                Ok(Claims::from_verified_pat(verified))
             }
             Err(e @ Error::Unavailable(_)) => {
                 match self.pat_verify_cache.get_stale_within(&cache_key, self.pat_cache_max_staleness) {
-                    Some((subject, scope)) => {
+                    Some(verified) => {
                         tracing::warn!("PAT verification failed to reach Postgres; serving the last known-good answer");
-                        Ok(Claims::from_subject_scoped(subject, scope))
+                        Ok(Claims::from_verified_pat(verified))
                     }
                     None => Err(e),
                 }
@@ -1198,6 +1262,12 @@ mod tests {
         assert_eq!(claims.display_name(), "abc-123");
         assert_eq!(claims.realm_roles, vec!["offline_access", "uma_authorization"]);
         assert_eq!(claims.client_roles.get("account"), Some(&vec!["manage-account".to_string()]));
+        // `review-work-items` task 2.6: a Keycloak-JWT-authenticated
+        // caller has no PAT/grant row at all -- always real `Human`,
+        // never a guess, and no grant identity to report.
+        assert_eq!(claims.token_kind, crate::pat::TokenKind::Human);
+        assert_eq!(claims.grant_id, None);
+        assert_eq!(claims.grant_name, None);
     }
 
     #[test]

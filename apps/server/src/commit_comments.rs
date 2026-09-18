@@ -41,7 +41,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
-use metadata::{CommentCategory, CommentSeverity, CommentTarget, CommitComment, DiffSide};
+use metadata::{CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, DiffSide, ReviewAuthorKind};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -112,6 +112,27 @@ pub(crate) fn parse_classification(category: Option<&str>, severity: Option<&str
         ));
     }
     Ok((category, severity))
+}
+
+/// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):
+/// shared by this module's own `create_comment` (commit-anchored) and
+/// `merge_requests::create_mr_comment` (MR-anchored), since both post
+/// through the identical `CommitComment` row shape (`publish_comment_posted`'s
+/// own doc has the same "shared, not duplicated" reasoning). Built only
+/// from the caller's own already-verified `claims` — never from anything
+/// in a request body, which has no attribution field to read in the
+/// first place (this task's own named trap: a client-supplied name is
+/// never treated as an identity).
+pub(crate) fn attribution_from_claims(claims: &auth::Claims) -> CommentAttribution<'_> {
+    CommentAttribution {
+        author_kind: match claims.token_kind {
+            auth::pat::TokenKind::Human => ReviewAuthorKind::Human,
+            auth::pat::TokenKind::Agent => ReviewAuthorKind::Agent,
+        },
+        grant_id: claims.grant_id,
+        grant_name: claims.grant_name.as_deref(),
+        agent_run_id: claims.agent_scope.agent_run_id,
+    }
 }
 
 fn error_response(e: Error) -> axum::response::Response {
@@ -194,6 +215,17 @@ pub struct CommitCommentResponse {
     pub diff_head_sha: Option<String>,
     pub side: Option<String>,
     pub line_end: Option<i32>,
+    /// `review-work-items` task 2.6: the attribution fields — see
+    /// `metadata::CommentAttribution`'s own doc. All three `None`
+    /// together means no attribution was recorded for this comment
+    /// (every comment before `0120`, or a system-generated one like a
+    /// failure summary) — shown as an honest absence, never guessed.
+    /// `grant_id` itself is deliberately not exposed here: an internal
+    /// row id has no meaning to a caller that `grant_name_snapshot`
+    /// doesn't already give them.
+    pub author_kind: Option<String>,
+    pub grant_name_snapshot: Option<String>,
+    pub agent_run_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -213,6 +245,9 @@ impl From<CommitComment> for CommitCommentResponse {
             diff_base_sha: c.diff_base_sha.map(|s| s.as_str().to_string()),
             diff_head_sha: c.diff_head_sha.map(|s| s.as_str().to_string()),
             side: c.side.map(|s| s.as_str().to_string()),
+            author_kind: c.author_kind.map(|k| k.as_str().to_string()),
+            grant_name_snapshot: c.grant_name_snapshot,
+            agent_run_id: c.agent_run_id,
             line_end: c.line_end,
             created_at: c.created_at,
         }
@@ -292,6 +327,7 @@ pub async fn create_comment(
             category,
             severity,
             None,
+            Some(attribution_from_claims(&claims)),
         )
         .await
     {

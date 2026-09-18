@@ -14,6 +14,7 @@
 //! (now-inaccurate) name on purpose — renaming it is separate work with
 //! its own real cost, out of this task's own scope.
 
+use crate::mr_review::ReviewAuthorKind;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId, Result};
@@ -136,6 +137,29 @@ impl CommentSeverity {
     }
 }
 
+/// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012): a
+/// verified, snapshot-in-time record of which principal actually posted
+/// this comment. Built by the caller (`apps/server::commit_comments`,
+/// `crates/agentgw::post_comment`) from its own already-verified
+/// `Claims` — **never** from anything in the request body, since a
+/// client-supplied name is not an identity and the whole point of this
+/// type is closing exactly that trap. `grant_name` is copied onto the
+/// comment row as `grant_name_snapshot` at write time (`0120`'s own
+/// doc): a grant renamed afterward must not rewrite this comment's own
+/// history.
+#[derive(Debug, Clone, Copy)]
+pub struct CommentAttribution<'a> {
+    pub author_kind: ReviewAuthorKind,
+    /// `Some` only for a PAT-authenticated write — `None` for a
+    /// Keycloak-JWT-authenticated human, who has no grant row at all.
+    pub grant_id: Option<Uuid>,
+    pub grant_name: Option<&'a str>,
+    /// The durable Agent Run this grant was minted for, when the grant
+    /// is run-bound at all (`auth::pat::AgentScope::agent_run_id`) —
+    /// `None` for an unscoped agent grant or a human caller.
+    pub agent_run_id: Option<Uuid>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitComment {
     pub id: Uuid,
@@ -158,6 +182,14 @@ pub struct CommitComment {
     pub diff_head_sha: Option<Oid>,
     pub side: Option<DiffSide>,
     pub line_end: Option<i32>,
+    /// The attribution fields — see [`CommentAttribution`]. All four
+    /// `None` together for a comment with no recorded attribution
+    /// (every comment before `0120`, and every comment posted through a
+    /// path that hasn't been wired to build one yet).
+    pub author_kind: Option<ReviewAuthorKind>,
+    pub grant_id: Option<Uuid>,
+    pub grant_name_snapshot: Option<String>,
+    pub agent_run_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -184,6 +216,7 @@ pub trait CommitCommentRepository: Send + Sync {
         category: Option<CommentCategory>,
         severity: Option<CommentSeverity>,
         anchor: Option<DiffAnchor<'_>>,
+        attribution: Option<CommentAttribution<'_>>,
     ) -> Result<CommitComment>;
 
     /// Oldest first — a comment thread's natural reading order.
@@ -204,46 +237,60 @@ impl PostgresCommitCommentRepository {
     }
 }
 
-type Row = (
-    Uuid,
-    Uuid,
-    Option<String>,
-    Option<Uuid>,
-    String,
-    String,
-    Option<String>,
-    Option<i32>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<i32>,
-    DateTime<Utc>,
-);
+/// A real struct, not a tuple — `sqlx::FromRow`'s own blanket tuple impl
+/// stops at a fixed arity well short of this table's 19 columns (found
+/// live: `commit_comment_attribution_round_trips`'s own row would not
+/// even compile against a 19-element tuple `Row`, `E0277` on
+/// `FromRow`), while `#[derive(sqlx::FromRow)]` has no such limit.
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    repo_id: Uuid,
+    sha: Option<String>,
+    mr_id: Option<Uuid>,
+    author_subject: String,
+    body: String,
+    file_path: Option<String>,
+    line: Option<i32>,
+    category: Option<String>,
+    severity: Option<String>,
+    diff_base_sha: Option<String>,
+    diff_head_sha: Option<String>,
+    side: Option<String>,
+    line_end: Option<i32>,
+    author_kind: Option<String>,
+    grant_id: Option<Uuid>,
+    grant_name_snapshot: Option<String>,
+    agent_run_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+}
 
 fn row_to_comment(row: Row) -> Result<CommitComment> {
     Ok(CommitComment {
-        id: row.0,
-        repo_id: RepoId::new(row.1),
-        sha: row.2.map(Oid::new).transpose()?,
-        mr_id: row.3,
-        author_subject: row.4,
-        body: row.5,
-        file_path: row.6,
-        line: row.7,
-        category: row.8.as_deref().map(CommentCategory::parse).transpose()?,
-        severity: row.9.as_deref().map(CommentSeverity::parse).transpose()?,
-        diff_base_sha: row.10.map(Oid::new).transpose()?,
-        diff_head_sha: row.11.map(Oid::new).transpose()?,
-        side: row.12.as_deref().map(DiffSide::parse).transpose()?,
-        line_end: row.13,
-        created_at: row.14,
+        id: row.id,
+        repo_id: RepoId::new(row.repo_id),
+        sha: row.sha.map(Oid::new).transpose()?,
+        mr_id: row.mr_id,
+        author_subject: row.author_subject,
+        body: row.body,
+        file_path: row.file_path,
+        line: row.line,
+        category: row.category.as_deref().map(CommentCategory::parse).transpose()?,
+        severity: row.severity.as_deref().map(CommentSeverity::parse).transpose()?,
+        diff_base_sha: row.diff_base_sha.map(Oid::new).transpose()?,
+        diff_head_sha: row.diff_head_sha.map(Oid::new).transpose()?,
+        side: row.side.as_deref().map(DiffSide::parse).transpose()?,
+        line_end: row.line_end,
+        author_kind: row.author_kind.as_deref().map(ReviewAuthorKind::parse).transpose()?,
+        grant_id: row.grant_id,
+        grant_name_snapshot: row.grant_name_snapshot,
+        agent_run_id: row.agent_run_id,
+        created_at: row.created_at,
     })
 }
 
-const COMMENT_COLUMNS: &str =
-    "id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end, created_at";
+const COMMENT_COLUMNS: &str = "id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end, \
+     author_kind, grant_id, grant_name_snapshot, agent_run_id, created_at";
 
 #[async_trait]
 impl CommitCommentRepository for PostgresCommitCommentRepository {
@@ -259,6 +306,7 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
         category: Option<CommentCategory>,
         severity: Option<CommentSeverity>,
         anchor: Option<DiffAnchor<'_>>,
+        attribution: Option<CommentAttribution<'_>>,
     ) -> Result<CommitComment> {
         let (sha, mr_id): (Option<&str>, Option<Uuid>) = match target {
             CommentTarget::Commit(sha) => (Some(sha.as_str()), None),
@@ -268,9 +316,14 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             Some(a) => (Some(a.base_sha.as_str()), Some(a.head_sha.as_str()), Some(a.side.as_str()), a.line_end),
             None => (None, None, None, None),
         };
+        let (author_kind, grant_id, grant_name, agent_run_id): (Option<&str>, Option<Uuid>, Option<&str>, Option<Uuid>) = match attribution {
+            Some(a) => (Some(a.author_kind.as_str()), a.grant_id, a.grant_name, a.agent_run_id),
+            None => (None, None, None, None),
+        };
         let query = format!(
-            "INSERT INTO commit_comment (id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+            "INSERT INTO commit_comment (id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end, \
+             author_kind, grant_id, grant_name_snapshot, agent_run_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
              RETURNING {COMMENT_COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
@@ -288,6 +341,10 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             .bind(diff_head_sha)
             .bind(side)
             .bind(line_end)
+            .bind(author_kind)
+            .bind(grant_id)
+            .bind(grant_name)
+            .bind(agent_run_id)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -345,6 +402,36 @@ mod tests {
         id
     }
 
+    /// A real `personal_access_token` row — `grant_id`'s own FK requires
+    /// one to exist, matching `make_repo`/`make_mr`'s identical "insert
+    /// a real row, not a bare id" convention for every other foreign key
+    /// this test module exercises.
+    async fn make_pat(pool: &PgPool, subject: &str, name: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO personal_access_token (id, subject, name, token_hash, kind) VALUES ($1, $2, $3, 'unused-in-this-test', 'agent')")
+            .bind(id)
+            .bind(subject)
+            .bind(name)
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// A real `agent_run` row — `agent_run_id`'s own FK requires one to
+    /// exist, same reasoning as [`make_pat`].
+    async fn make_agent_run(pool: &PgPool, repo_id: RepoId, subject: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness) VALUES ($1, $2, $3, 'agent', 'claude')")
+            .bind(id)
+            .bind(repo_id.as_uuid())
+            .bind(subject)
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
     fn a_sha() -> Oid {
         Oid::new("a".repeat(40)).unwrap()
     }
@@ -356,7 +443,7 @@ mod tests {
         let repo = PostgresCommitCommentRepository::new(pool);
         let sha = a_sha();
 
-        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "looks good", None, None, None, None, None).await.unwrap();
+        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "looks good", None, None, None, None, None, None).await.unwrap();
         assert_eq!(created.body, "looks good");
         assert!(created.file_path.is_none());
         assert!(created.line.is_none());
@@ -375,7 +462,7 @@ mod tests {
         let sha = a_sha();
 
         let created =
-            repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "typo here", Some("src/main.rs"), Some(42), None, None, None).await.unwrap();
+            repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "typo here", Some("src/main.rs"), Some(42), None, None, None, None).await.unwrap();
         assert_eq!(created.file_path.as_deref(), Some("src/main.rs"));
         assert_eq!(created.line, Some(42));
     }
@@ -387,8 +474,8 @@ mod tests {
         let repo = PostgresCommitCommentRepository::new(pool);
         let sha = a_sha();
 
-        let first = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "first", None, None, None, None, None).await.unwrap();
-        let second = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "bob", "second", None, None, None, None, None).await.unwrap();
+        let first = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "first", None, None, None, None, None, None).await.unwrap();
+        let second = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "bob", "second", None, None, None, None, None, None).await.unwrap();
 
         let listed = repo.list_comments(repo_id, &sha).await.unwrap();
         assert_eq!(listed, vec![first, second]);
@@ -403,9 +490,9 @@ mod tests {
         let sha1 = a_sha();
         let sha2 = Oid::new("b".repeat(40)).unwrap();
 
-        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha1), "alice", "on repo_a/sha1", None, None, None, None, None).await.unwrap();
-        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha2), "alice", "on repo_a/sha2", None, None, None, None, None).await.unwrap();
-        repo.create_comment(Uuid::new_v4(), repo_b, CommentTarget::Commit(&sha1), "alice", "on repo_b/sha1", None, None, None, None, None).await.unwrap();
+        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha1), "alice", "on repo_a/sha1", None, None, None, None, None, None).await.unwrap();
+        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha2), "alice", "on repo_a/sha2", None, None, None, None, None, None).await.unwrap();
+        repo.create_comment(Uuid::new_v4(), repo_b, CommentTarget::Commit(&sha1), "alice", "on repo_b/sha1", None, None, None, None, None, None).await.unwrap();
 
         let listed = repo.list_comments(repo_a, &sha1).await.unwrap();
         assert_eq!(listed.len(), 1);
@@ -419,7 +506,7 @@ mod tests {
         let mr_id = make_mr(&pool, repo_id).await;
         let repo = PostgresCommitCommentRepository::new(pool);
 
-        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "please split this up", None, None, None, None, None).await.unwrap();
+        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "please split this up", None, None, None, None, None, None).await.unwrap();
         assert!(created.sha.is_none());
         assert_eq!(created.mr_id, Some(mr_id));
 
@@ -449,6 +536,7 @@ mod tests {
                 None,
                 None,
                 Some(anchor),
+                None,
             )
             .await
             .unwrap();
@@ -525,7 +613,7 @@ mod tests {
         let mr_id = make_mr(&pool, repo_id).await;
         let repo = PostgresCommitCommentRepository::new(pool);
 
-        let plain = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "nice", None, None, Some(CommentCategory::Comment), None, None).await.unwrap();
+        let plain = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "nice", None, None, Some(CommentCategory::Comment), None, None, None).await.unwrap();
         assert_eq!(plain.category, Some(CommentCategory::Comment));
         assert!(plain.severity.is_none());
 
@@ -540,6 +628,7 @@ mod tests {
                 None,
                 Some(CommentCategory::Issue),
                 Some(CommentSeverity::Blocking),
+                None,
                 None,
             )
             .await
@@ -580,5 +669,127 @@ mod tests {
             .execute(&pool)
             .await;
         assert!(neither.is_err(), "neither sha nor mr_id should violate commit_comment_target_pair_chk");
+    }
+
+    #[tokio::test]
+    async fn a_comment_with_no_attribution_round_trips_as_none() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let repo = PostgresCommitCommentRepository::new(pool);
+
+        let created = repo
+            .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "no attribution recorded here", None, None, None, None, None, None)
+            .await
+            .unwrap();
+        assert!(created.author_kind.is_none());
+        assert!(created.grant_id.is_none());
+        assert!(created.grant_name_snapshot.is_none());
+        assert!(created.agent_run_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_agent_comment_carries_its_grant_and_run_attribution_and_round_trips() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let grant_id = make_pat(&pool, "agent-owner", "review-bot").await;
+        let agent_run_id = make_agent_run(&pool, repo_id, "agent-owner").await;
+        let repo = PostgresCommitCommentRepository::new(pool);
+
+        let attribution = CommentAttribution { author_kind: ReviewAuthorKind::Agent, grant_id: Some(grant_id), grant_name: Some("review-bot"), agent_run_id: Some(agent_run_id) };
+        let created = repo
+            .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "agent-owner", "found a real issue here", None, None, None, None, None, Some(attribution))
+            .await
+            .unwrap();
+        assert_eq!(created.author_kind, Some(ReviewAuthorKind::Agent));
+        assert_eq!(created.grant_id, Some(grant_id));
+        assert_eq!(created.grant_name_snapshot.as_deref(), Some("review-bot"));
+        assert_eq!(created.agent_run_id, Some(agent_run_id));
+
+        let listed = repo.list_comments_for_mr(mr_id).await.unwrap();
+        assert_eq!(listed, vec![created]);
+    }
+
+    /// design.md "Проверки": "два агента одного владельца" -- two agent
+    /// grants owned by the same human (`author_subject` identical, the
+    /// literal reason `author_subject` alone can never distinguish them)
+    /// must still be told apart by their own recorded grant identity.
+    #[tokio::test]
+    async fn two_grants_of_the_same_owner_are_distinguishable_by_their_own_attribution() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let owner = "alice";
+        let grant_one = make_pat(&pool, owner, "lint-agent").await;
+        let grant_two = make_pat(&pool, owner, "security-review-agent").await;
+        let repo = PostgresCommitCommentRepository::new(pool);
+
+        let from_first = repo
+            .create_comment(
+                Uuid::new_v4(),
+                repo_id,
+                CommentTarget::MergeRequest(mr_id),
+                owner,
+                "from the linting grant",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(CommentAttribution { author_kind: ReviewAuthorKind::Agent, grant_id: Some(grant_one), grant_name: Some("lint-agent"), agent_run_id: None }),
+            )
+            .await
+            .unwrap();
+        let from_second = repo
+            .create_comment(
+                Uuid::new_v4(),
+                repo_id,
+                CommentTarget::MergeRequest(mr_id),
+                owner,
+                "from the security-review grant",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(CommentAttribution { author_kind: ReviewAuthorKind::Agent, grant_id: Some(grant_two), grant_name: Some("security-review-agent"), agent_run_id: None }),
+            )
+            .await
+            .unwrap();
+
+        // Same owner, same author_subject -- the entire point of this
+        // scenario -- but a real, distinct grant identity each.
+        assert_eq!(from_first.author_subject, from_second.author_subject);
+        assert_ne!(from_first.grant_id, from_second.grant_id);
+        assert_ne!(from_first.grant_name_snapshot, from_second.grant_name_snapshot);
+    }
+
+    #[tokio::test]
+    async fn the_database_itself_refuses_a_grant_name_snapshot_without_a_grant_id_and_vice_versa() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+
+        let name_without_grant = sqlx::query(
+            "INSERT INTO commit_comment (id, repo_id, mr_id, author_subject, body, author_kind, grant_name_snapshot) VALUES ($1, $2, $3, 'alice', 'x', 'agent', 'orphan-name')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .execute(&pool)
+        .await;
+        assert!(name_without_grant.is_err(), "a grant_name_snapshot with no grant_id should violate commit_comment_grant_snapshot_chk");
+
+        let grant_without_name = sqlx::query(
+            "INSERT INTO commit_comment (id, repo_id, mr_id, author_subject, body, author_kind, grant_id) VALUES ($1, $2, $3, 'alice', 'x', 'agent', $4)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await;
+        assert!(grant_without_name.is_err(), "a grant_id with no grant_name_snapshot should violate commit_comment_grant_snapshot_chk");
     }
 }

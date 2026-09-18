@@ -2039,6 +2039,7 @@ pub async fn create_mr_comment(
             category,
             severity,
             anchor,
+            Some(crate::commit_comments::attribution_from_claims(&claims)),
         )
         .await
     {

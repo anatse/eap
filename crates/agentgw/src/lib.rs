@@ -1471,14 +1471,14 @@ impl AgentGateway {
         let token = header
             .strip_prefix("Bearer ")
             .ok_or_else(|| McpError::invalid_request("Authorization header must be a Bearer token", None))?;
-        let (subject, kind, scope) = auth::pat::verify_with_kind(&self.db_pool, token)
+        let verified = auth::pat::verify_with_kind(&self.db_pool, token)
             .await
             .map_err(|_| McpError::invalid_request("invalid or expired token", None))?;
 
         // NF-21: per-subject rate limit, checked (and consumed) only
         // once identity is real -- rate-limiting an unauthenticated
         // caller by IP/token isn't this task's DoD ("per-subject").
-        if let Err(retry_after_seconds) = self.check_rate_limit(&subject) {
+        if let Err(retry_after_seconds) = self.check_rate_limit(&verified.subject) {
             return Err(McpError::invalid_request(
                 format!("rate limit exceeded for this subject; retry after approximately {retry_after_seconds} seconds"),
                 Some(serde_json::json!({
@@ -1488,7 +1488,8 @@ impl AgentGateway {
             ));
         }
 
-        Ok((Claims::from_subject_scoped(subject, scope), kind))
+        let kind = verified.kind;
+        Ok((Claims::from_verified_pat(verified), kind))
     }
 
     /// NF-21: `true` if `subject` has a token left in its bucket (and
@@ -4747,6 +4748,12 @@ pub struct CommitCommentSummary {
     pub diff_head_sha: Option<String>,
     pub side: Option<String>,
     pub line_end: Option<i32>,
+    /// `review-work-items` task 2.6 — see `metadata::CommentAttribution`'s
+    /// own doc. All three `None` together means no attribution was
+    /// recorded (every comment before `0120`, or a system-generated one).
+    pub author_kind: Option<String>,
+    pub grant_name_snapshot: Option<String>,
+    pub agent_run_id: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -4763,6 +4770,9 @@ impl From<CommitComment> for CommitCommentSummary {
             diff_base_sha: c.diff_base_sha.map(|s| s.as_str().to_string()),
             diff_head_sha: c.diff_head_sha.map(|s| s.as_str().to_string()),
             side: c.side.map(|s| s.as_str().to_string()),
+            author_kind: c.author_kind.map(|k| k.as_str().to_string()),
+            grant_name_snapshot: c.grant_name_snapshot,
+            agent_run_id: c.agent_run_id,
             line_end: c.line_end,
             created_at: c.created_at,
         }
@@ -8719,17 +8729,55 @@ impl AgentGateway {
             _ => None,
         };
 
+        // `review-work-items` task 2.6 (design.md "Атрибуция"): built
+        // only from the caller's own already-verified `claims` -- never
+        // from anything in `params` -- and never re-derived from
+        // `claims.subject` alone (see this same trap's own doc on
+        // `metadata::CommentAttribution`).
+        let attribution = metadata::CommentAttribution {
+            author_kind: match kind {
+                auth::pat::TokenKind::Human => metadata::ReviewAuthorKind::Human,
+                auth::pat::TokenKind::Agent => metadata::ReviewAuthorKind::Agent,
+            },
+            grant_id: claims.grant_id,
+            grant_name: claims.grant_name.as_deref(),
+            agent_run_id: claims.agent_scope.agent_run_id,
+        };
         let comment = match (params.sha.as_deref(), params.mr_id) {
             (Some(raw_sha), None) => {
                 let sha = common::Oid::new(raw_sha.to_string()).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
                 self.commit_comments
-                    .create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line, category, severity, None)
+                    .create_comment(
+                        Uuid::new_v4(),
+                        repo_id,
+                        CommentTarget::Commit(&sha),
+                        &claims.subject,
+                        params.body.trim(),
+                        params.file_path.as_deref(),
+                        params.line,
+                        category,
+                        severity,
+                        None,
+                        Some(attribution),
+                    )
                     .await
                     .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?
             }
             (None, Some(mr_id)) => self
                 .commit_comments
-                .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line, category, severity, anchor)
+                .create_comment(
+                    Uuid::new_v4(),
+                    repo_id,
+                    CommentTarget::MergeRequest(mr_id),
+                    &claims.subject,
+                    params.body.trim(),
+                    params.file_path.as_deref(),
+                    params.line,
+                    category,
+                    severity,
+                    anchor,
+                    Some(attribution),
+                )
                 .await
                 .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?,
             _ => unreachable!("sha/mr_id one-of-two was validated above"),

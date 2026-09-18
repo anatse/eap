@@ -5192,6 +5192,97 @@ rules:
         assert!(bad_pairing_is_error, "category=issue without severity must be rejected over MCP too, got {bad_pairing}");
     }
 
+    /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):
+    /// the "два агента одного владельца" scenario, exercised for real
+    /// over both REST and MCP -- two different agent grants owned by the
+    /// exact same human `subject` must show up as two distinct, real
+    /// identities (their own real `grant_name_snapshot`), never
+    /// collapsed into "the same author twice" just because
+    /// `author_subject` is identical. Also proves REST is no longer
+    /// kind-blind: before this task, `PlatformIdentityProvider::
+    /// authenticate` discarded the PAT's own real kind entirely (its own
+    /// doc comment said so), so a REST-posted agent comment could only
+    /// ever have shown up as attribution-less at best.
+    #[tokio::test]
+    async fn two_agent_grants_of_the_same_owner_are_distinguishable_over_both_rest_and_mcp() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Attribution Org", common::OrgSlug::new(format!("attribution_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let owner = "attribution-owner";
+        bind_and_invalidate(&state, org_id, owner, metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("attribution-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let head_branch = state.git_backend.resolve_head(repo_id).await.unwrap().unwrap();
+        let commit_sha = state.git_backend.list_refs(repo_id).await.unwrap().into_iter().find(|r| r.name == format!("refs/heads/{head_branch}")).unwrap().target;
+
+        // The REST-posting grant, authenticated exactly like a real
+        // agent-token REST caller would be -- Basic auth, same as
+        // `authenticated_as`, but agent-kind (that helper only ever
+        // mints human-kind tokens).
+        let rest_grant = auth::pat::create_agent(&pool, owner, "rest-lint-agent", None).await.unwrap();
+        let rest_basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", rest_grant.token)));
+        let app = build_app(state);
+        let (status, rest_comment) = post_json_as(
+            &app,
+            Some(&rest_basic),
+            &format!("/repos/{repo_id}/commits/{commit_sha}/comments"),
+            serde_json::json!({ "body": "found this over REST" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "got {rest_comment}");
+        assert_eq!(rest_comment["author_subject"], serde_json::json!(owner));
+        assert_eq!(rest_comment["author_kind"], serde_json::json!("agent"), "got {rest_comment}");
+        assert_eq!(rest_comment["grant_name_snapshot"], serde_json::json!("rest-lint-agent"));
+
+        // A second, different agent grant of the exact same owner,
+        // posting over MCP this time.
+        let mcp_grant = auth::pat::create_agent(&pool, owner, "mcp-security-review-agent", None).await.unwrap();
+        let mcp_bearer = format!("Bearer {}", mcp_grant.token);
+        let session_id = mcp_initialize(&app).await;
+        let mcp_comment =
+            mcp_call_tool(&app, &session_id, Some(&mcp_bearer), "post_comment", serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": commit_sha.to_string(), "body": "found this over MCP" }))
+                .await;
+        let mcp_comment = &mcp_comment["result"]["structuredContent"];
+        assert_eq!(mcp_comment["author_subject"], serde_json::json!(owner), "got {mcp_comment}");
+        assert_eq!(mcp_comment["author_kind"], serde_json::json!("agent"));
+        assert_eq!(mcp_comment["grant_name_snapshot"], serde_json::json!("mcp-security-review-agent"));
+
+        // The whole point: same owner, two really different grants.
+        assert_eq!(rest_comment["author_subject"], mcp_comment["author_subject"]);
+        assert_ne!(rest_comment["grant_name_snapshot"], mcp_comment["grant_name_snapshot"]);
+
+        // A plain human PAT caller gets real, honest `human` attribution
+        // too -- `authenticated_as` mints an ordinary human-kind PAT
+        // (`auth::pat::create`, named "test"), and a PAT is a real grant
+        // regardless of which kind it is, so its own name is recorded
+        // here exactly the same way an agent grant's is. The genuinely
+        // grant-less case is a Keycloak-JWT-authenticated caller, which
+        // has no PAT row at all -- covered at the unit level instead
+        // (`crates/auth::tests`' own `Claims::from_raw` coverage), since
+        // this suite deliberately stays independent of a live Keycloak.
+        let human_basic = authenticated_as(&pool, owner).await;
+        let (status, human_comment) =
+            post_json_as(&app, Some(&human_basic), &format!("/repos/{repo_id}/commits/{commit_sha}/comments"), serde_json::json!({ "body": "a plain human review note" })).await;
+        assert_eq!(status, StatusCode::CREATED, "got {human_comment}");
+        assert_eq!(human_comment["author_kind"], serde_json::json!("human"), "got {human_comment}");
+        assert_eq!(human_comment["grant_name_snapshot"], serde_json::json!("test"));
+    }
+
     /// `agent-task-orchestration` task 3.3's own DoD, in exactly these
     /// words: a comment posted through REST and one posted through MCP
     /// must give an indistinguishable delivery form. Checked directly

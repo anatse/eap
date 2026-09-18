@@ -127,7 +127,7 @@ async fn resolve_token_kind(state: &AppState, headers: &HeaderMap) -> TokenKind 
     let Some((_, secret)) = authn::decode_basic_auth(basic) else {
         return TokenKind::Human;
     };
-    auth::pat::verify_with_kind(&state.db_pool, &secret).await.map(|(_, kind, _)| kind).unwrap_or(TokenKind::Human)
+    auth::pat::verify_with_kind(&state.db_pool, &secret).await.map(|verified| verified.kind).unwrap_or(TokenKind::Human)
 }
 
 async fn record_index_provenance(state: &AppState, repo_id: RepoId, subject: &str, kind: TokenKind, sha: &str, outcome: &str) {
