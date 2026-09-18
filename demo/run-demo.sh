@@ -124,7 +124,11 @@ k8s_infra_ready() {
       -o jsonpath='{range .items[*].status.conditions[?(@.type=="Ready")]}{.status}{"\\n"}{end}' \
       2>/dev/null | grep -qx 'True' || return 1
   done
-  ports_already_up
+  # Kubernetes readiness is established by the workload probes above. The
+  # service ports are checked by the migration/server startup steps that use
+  # them; repeating a host TCP probe here can reject a healthy cluster when
+  # the API and service networking use different host interfaces.
+  return 0
 }
 
 init_k8s_dependencies() {
