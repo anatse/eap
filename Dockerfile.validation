@@ -30,7 +30,7 @@ RUN wget -q https://musl.cc/x86_64-linux-musl-cross.tgz && \
 FROM dependencies AS builder
 
 ENV PREFIX=/musl \
-    SSL_VER=3.6.0 \
+    SSL_VER=4.0.2 \
     BZIP2_VER=1.0.8 \
     PQ_LIB_STATIC_X86_64_UNKNOWN_LINUX_MUSL=true \
     BZIP2_STATIC=1 \
@@ -55,7 +55,7 @@ RUN echo "$PREFIX/lib" >> /etc/ld-musl-x86_64.path && \
 
 RUN mkdir -p /tmp/builds "$PREFIX/lib" "$PREFIX/include" && \
     cd /tmp/builds && \
-    wget -q https://www.openssl.org/source/openssl-$SSL_VER.tar.gz && \
+    wget -q https://github.com/openssl/openssl/releases/download/openssl-$SSL_VER/openssl-$SSL_VER.tar.gz && \
     tar xzf openssl-$SSL_VER.tar.gz && \
     wget -q https://sourceware.org/pub/bzip2/bzip2-$BZIP2_VER.tar.gz && \
     tar xzf bzip2-$BZIP2_VER.tar.gz && \
