@@ -53,7 +53,6 @@ import {
   type MrReviewInfo,
 } from "@/api";
 import { CheckRunsPanel } from "@/components/CheckRunsPanel";
-import { CommentAttributionBadge } from "@/components/CommentAttributionBadge";
 import { CommentClassificationBadge } from "@/components/CommentClassificationBadge";
 import { DiffView } from "@/components/DiffView";
 import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
@@ -769,7 +768,6 @@ function ActivityRow({ repoId, event, onConvertToTask }: { repoId: string; event
         <div className="min-w-0 flex-1">
           <p className="mb-0.5 flex flex-wrap items-center gap-1.5">
             <span className="text-xs font-medium">{resolveDisplayName(usersBySub, event.comment.author_subject)}</span>
-            <CommentAttributionBadge authorKind={event.comment.author_kind} grantName={event.comment.grant_name_snapshot} />
             {event.comment.file_path && (
               <span className="text-xs text-muted-foreground">
                 {t("mr_detail_page.commented_on")} <span className="font-mono">{event.comment.file_path}:{event.comment.line}</span>
