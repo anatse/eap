@@ -462,7 +462,7 @@ mod impact_analysis_tests {
 /// are caller-provided foreign keys to the adopted specification work; the
 /// produced commit/MR fields are written by the server after the artifact is
 /// actually created, never inferred from a branch name.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ProvenanceMeta {
     model_id: Option<String>,
     session_id: Option<String>,
@@ -2466,7 +2466,8 @@ impl AgentGateway {
     /// Runs `command` against `sha`, checked out fresh inside a real,
     /// ephemeral Kubernetes `Job` in [`Self::VALIDATION_NAMESPACE`].
     /// Always attempts cleanup (the Job and its Pods) before returning,
-    /// success or failure alike.
+    /// success or failure alike. The caller is responsible for running this
+    /// in a detached task when the request itself must not wait for the Job.
     ///
     /// NF-2 (`tasks/new_features_plan.md`): this used to create
     /// [`Self::VALIDATION_NAMESPACE`] itself if absent — a real,
@@ -7632,43 +7633,67 @@ impl AgentGateway {
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
 
-        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), image, command, &sandbox_profile).await;
-
-        if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id, subject).await {
-            tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
-        }
-
-        // Unlike the other three write-shaped tools, this one already
-        // knows its own real outcome by the time it returns — recorded
-        // directly, not left for a deferred update like theirs (see
-        // `record_provenance`'s own doc for why that split is correct,
-        // not an inconsistency).
-        let outcome = match &result {
-            Ok(output) => output.outcome.clone(),
-            Err(e) => format!("error: {e}"),
-        };
-        self.record_provenance(repo_id, subject, kind, action, sha.as_str(), Some(&outcome), meta).await;
-
-        // NF-6 (`tasks/new_features_plan.md`): the same `mr_status_check`
-        // row `apps/server::check_runs::report_check_run`'s own inbound
-        // REST route writes -- so branch protection and the Merge Gate
-        // (`apps/server::merge_gate::aggregate_check_state`, a pure
-        // function over whatever rows already exist) see this sandbox
-        // result with zero changes to either. Best-effort, same
-        // "the real action already happened" reasoning `record_provenance`
-        // itself follows -- a write failure here doesn't undo a real
-        // validation Job that already ran.
-        let (check_status, check_conclusion) = validation_outcome_to_check(&outcome);
-        let details = match &result {
-            Ok(output) => serde_json::json!({ "outcome": outcome, "sandbox_profile": output.sandbox_profile, "logs": output.logs }),
-            Err(_) => serde_json::json!({ "outcome": outcome }),
-        };
+        let job_token = job_pat.token.clone();
+        let job_id = job_pat.id;
+        let subject = subject.to_string();
+        let action = action.to_string();
+        let image = image.to_string();
+        let command = command.to_vec();
+        let sha_string = sha.to_string();
+        let sandbox_profile = sandbox_profile.clone();
+        let output_sandbox_profile = sandbox_profile.clone();
+        let clone_url = clone_url.clone();
+        let gateway = self.clone();
         let target_url = validation_target_url(repo_id, &sha);
-        if let Err(e) = self.check_runs.upsert_check_run(repo_id, &sha, "agent/validate", check_status, Some(check_conclusion), details, Some(&target_url), &[]).await {
-            tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "failed to record the agent/validate check run");
+        let validation_slot = _validation_slot;
+        let meta = meta.clone();
+
+        // The Kubernetes Job owns the long-running work. Returning a
+        // queued Check Run before awaiting it is load-bearing: cancelling an
+        // MCP request (for example at a client-side 300-second timeout) must
+        // not cancel the Job or leave the merge gate without a status.
+        if let Err(e) = self
+            .check_runs
+            .upsert_check_run(repo_id, &sha, "agent/validate", CheckStatus::InProgress, None, serde_json::json!({ "outcome": "in_progress", "sandbox_profile": sandbox_profile.clone() }), Some(&target_url), &[])
+            .await
+        {
+            tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "failed to record the in-progress agent/validate check run");
         }
 
-        result
+        tokio::spawn(async move {
+            let _validation_slot = validation_slot;
+            let result = gateway.run_validation_job(&clone_url, &job_token, &sha_string, &image, &command, &sandbox_profile).await;
+
+            if let Err(e) = auth::pat::revoke(&gateway.db_pool, job_id, &subject).await {
+                tracing::warn!(error = %e, pat_id = %job_id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
+            }
+
+            let outcome = match &result {
+                Ok(output) => output.outcome.clone(),
+                Err(e) => format!("error: {e}"),
+            };
+            gateway.record_provenance(repo_id, &subject, kind, &action, &sha_string, Some(&outcome), &meta).await;
+
+            let (check_status, check_conclusion) = validation_outcome_to_check(&outcome);
+            let details = match &result {
+                Ok(output) => serde_json::json!({ "outcome": outcome, "sandbox_profile": output.sandbox_profile, "logs": output.logs }),
+                Err(_) => serde_json::json!({ "outcome": outcome }),
+            };
+            if let Err(e) = gateway
+                .check_runs
+                .upsert_check_run(repo_id, &sha, "agent/validate", check_status, Some(check_conclusion), details, Some(&target_url), &[])
+                .await
+            {
+                tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "failed to record the final agent/validate check run");
+            }
+        });
+
+        Ok(ValidateProposedChangeOutput {
+            succeeded: false,
+            outcome: "in_progress".to_string(),
+            logs: "Validation Job is running asynchronously; poll the agent/validate Check Run for the terminal result.".to_string(),
+            sandbox_profile: output_sandbox_profile,
+        })
     }
 
     /// The Agent Gateway's first write-capable tool — "propose a change"
@@ -9911,4 +9936,3 @@ mod merge_tool_surface_tests {
         assert!(registered.iter().any(|tool| tool.name == "get_backend_build_info"));
     }
 }
-
