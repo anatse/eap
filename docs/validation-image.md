@@ -3,9 +3,14 @@
 Изолированная проверка Rust workspace использует образ
 `localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache`.
 Он собирается на базе `clux/muslrust:1.98.1-stable` и содержит Rust 1.98.1,
-native build-зависимости, LLVM 20, musl toolchain, статические OpenSSL и bzip2,
-а также заранее установленные Rust-инструменты. Команда `rustup update` в образе
-не выполняется, поэтому версия Rust остаётся зафиксированной базовым образом.
+native build-зависимости, LLVM/Clang из Ubuntu базового образа, musl toolchain,
+статические OpenSSL и bzip2, а также заранее установленные Rust-инструменты.
+Команда `rustup update` в образе не выполняется, поэтому версия Rust остаётся
+зафиксированной базовым образом.
+
+Важно: `clux/muslrust:1.98.1-stable` использует Ubuntu 26.04 (resolute).
+Репозиторий `apt.llvm.org` пока не публикует для него LLVM 20, поэтому образ
+использует штатные пакеты LLVM/Clang Ubuntu.
 
 ## Сборка и загрузка в Minikube
 
