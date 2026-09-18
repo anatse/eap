@@ -462,7 +462,7 @@ mod impact_analysis_tests {
 /// are caller-provided foreign keys to the adopted specification work; the
 /// produced commit/MR fields are written by the server after the artifact is
 /// actually created, never inferred from a branch name.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct ProvenanceMeta {
     model_id: Option<String>,
     session_id: Option<String>,
@@ -2466,8 +2466,7 @@ impl AgentGateway {
     /// Runs `command` against `sha`, checked out fresh inside a real,
     /// ephemeral Kubernetes `Job` in [`Self::VALIDATION_NAMESPACE`].
     /// Always attempts cleanup (the Job and its Pods) before returning,
-    /// success or failure alike. The caller is responsible for running this
-    /// in a detached task when the request itself must not wait for the Job.
+    /// success or failure alike.
     ///
     /// NF-2 (`tasks/new_features_plan.md`): this used to create
     /// [`Self::VALIDATION_NAMESPACE`] itself if absent — a real,
@@ -4743,6 +4742,11 @@ pub struct CommitCommentSummary {
     pub line: Option<i32>,
     pub category: Option<String>,
     pub severity: Option<String>,
+    /// `review-work-items` task 2.1.
+    pub diff_base_sha: Option<String>,
+    pub diff_head_sha: Option<String>,
+    pub side: Option<String>,
+    pub line_end: Option<i32>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -4756,6 +4760,10 @@ impl From<CommitComment> for CommitCommentSummary {
             line: c.line,
             category: c.category.map(|cat| cat.as_str().to_string()),
             severity: c.severity.map(|sev| sev.as_str().to_string()),
+            diff_base_sha: c.diff_base_sha.map(|s| s.as_str().to_string()),
+            diff_head_sha: c.diff_head_sha.map(|s| s.as_str().to_string()),
+            side: c.side.map(|s| s.as_str().to_string()),
+            line_end: c.line_end,
             created_at: c.created_at,
         }
     }
@@ -4793,6 +4801,22 @@ pub struct PostCommentParams {
     /// over REST.
     #[serde(default)]
     pub severity: Option<String>,
+    /// `review-work-items` task 2.1: the diff version this comment was
+    /// composed against. Only meaningful with `mr_id` set — a lone
+    /// commit has no second side to diff it against. All four (these
+    /// three plus `line_end`) or none, the same rule REST's
+    /// `parse_anchor_fields` enforces.
+    #[serde(default)]
+    pub diff_base_sha: Option<String>,
+    #[serde(default)]
+    pub diff_head_sha: Option<String>,
+    /// `"old"` / `"new"`.
+    #[serde(default)]
+    pub side: Option<String>,
+    /// Present makes `line` the range start of a multi-line anchor
+    /// instead of duplicating it; requires the three fields above.
+    #[serde(default)]
+    pub line_end: Option<i32>,
     #[serde(default)]
     pub model_id: Option<String>,
     #[serde(default)]
@@ -4826,6 +4850,31 @@ fn parse_comment_classification(category: Option<&str>, severity: Option<&str>) 
         return Err(McpError::invalid_request("severity is required when category is issue, and must be omitted otherwise", None));
     }
     Ok((category, severity))
+}
+
+fn parse_comment_side(s: &str) -> Result<metadata::DiffSide, McpError> {
+    metadata::DiffSide::parse(s).map_err(|_| McpError::invalid_request(format!("unknown side {s:?} (expected old or new)"), None))
+}
+
+/// Mirrors `apps/server::merge_requests::anchor_range_in_diff` exactly —
+/// see that function's own doc for why containment within one hunk's
+/// range is sufficient. Duplicated for the same crate-boundary reason
+/// `parse_comment_classification` already gives.
+fn anchor_range_in_diff(files: &[git::FileChange], path: &str, side: metadata::DiffSide, line: i32, line_end: i32) -> bool {
+    files.iter().filter(|f| f.path == path).any(|f| {
+        f.hunks.iter().any(|h| {
+            let (start, len) = match side {
+                metadata::DiffSide::Old => (h.old_start, h.old_lines),
+                metadata::DiffSide::New => (h.new_start, h.new_lines),
+            };
+            if len == 0 {
+                return false;
+            }
+            let start = start as i32;
+            let end = start + len as i32 - 1;
+            line >= start && line_end <= end
+        })
+    })
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -7633,67 +7682,43 @@ impl AgentGateway {
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
 
-        let job_token = job_pat.token.clone();
-        let job_id = job_pat.id;
-        let subject = subject.to_string();
-        let action = action.to_string();
-        let image = image.to_string();
-        let command = command.to_vec();
-        let sha_string = sha.to_string();
-        let sandbox_profile = sandbox_profile.clone();
-        let output_sandbox_profile = sandbox_profile.clone();
-        let clone_url = clone_url.clone();
-        let gateway = self.clone();
-        let target_url = validation_target_url(repo_id, &sha);
-        let validation_slot = _validation_slot;
-        let meta = meta.clone();
+        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), image, command, &sandbox_profile).await;
 
-        // The Kubernetes Job owns the long-running work. Returning a
-        // queued Check Run before awaiting it is load-bearing: cancelling an
-        // MCP request (for example at a client-side 300-second timeout) must
-        // not cancel the Job or leave the merge gate without a status.
-        if let Err(e) = self
-            .check_runs
-            .upsert_check_run(repo_id, &sha, "agent/validate", CheckStatus::InProgress, None, serde_json::json!({ "outcome": "in_progress", "sandbox_profile": sandbox_profile.clone() }), Some(&target_url), &[])
-            .await
-        {
-            tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "failed to record the in-progress agent/validate check run");
+        if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id, subject).await {
+            tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
         }
 
-        tokio::spawn(async move {
-            let _validation_slot = validation_slot;
-            let result = gateway.run_validation_job(&clone_url, &job_token, &sha_string, &image, &command, &sandbox_profile).await;
+        // Unlike the other three write-shaped tools, this one already
+        // knows its own real outcome by the time it returns — recorded
+        // directly, not left for a deferred update like theirs (see
+        // `record_provenance`'s own doc for why that split is correct,
+        // not an inconsistency).
+        let outcome = match &result {
+            Ok(output) => output.outcome.clone(),
+            Err(e) => format!("error: {e}"),
+        };
+        self.record_provenance(repo_id, subject, kind, action, sha.as_str(), Some(&outcome), meta).await;
 
-            if let Err(e) = auth::pat::revoke(&gateway.db_pool, job_id, &subject).await {
-                tracing::warn!(error = %e, pat_id = %job_id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
-            }
+        // NF-6 (`tasks/new_features_plan.md`): the same `mr_status_check`
+        // row `apps/server::check_runs::report_check_run`'s own inbound
+        // REST route writes -- so branch protection and the Merge Gate
+        // (`apps/server::merge_gate::aggregate_check_state`, a pure
+        // function over whatever rows already exist) see this sandbox
+        // result with zero changes to either. Best-effort, same
+        // "the real action already happened" reasoning `record_provenance`
+        // itself follows -- a write failure here doesn't undo a real
+        // validation Job that already ran.
+        let (check_status, check_conclusion) = validation_outcome_to_check(&outcome);
+        let details = match &result {
+            Ok(output) => serde_json::json!({ "outcome": outcome, "sandbox_profile": output.sandbox_profile, "logs": output.logs }),
+            Err(_) => serde_json::json!({ "outcome": outcome }),
+        };
+        let target_url = validation_target_url(repo_id, &sha);
+        if let Err(e) = self.check_runs.upsert_check_run(repo_id, &sha, "agent/validate", check_status, Some(check_conclusion), details, Some(&target_url), &[]).await {
+            tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "failed to record the agent/validate check run");
+        }
 
-            let outcome = match &result {
-                Ok(output) => output.outcome.clone(),
-                Err(e) => format!("error: {e}"),
-            };
-            gateway.record_provenance(repo_id, &subject, kind, &action, &sha_string, Some(&outcome), &meta).await;
-
-            let (check_status, check_conclusion) = validation_outcome_to_check(&outcome);
-            let details = match &result {
-                Ok(output) => serde_json::json!({ "outcome": outcome, "sandbox_profile": output.sandbox_profile, "logs": output.logs }),
-                Err(_) => serde_json::json!({ "outcome": outcome }),
-            };
-            if let Err(e) = gateway
-                .check_runs
-                .upsert_check_run(repo_id, &sha, "agent/validate", check_status, Some(check_conclusion), details, Some(&target_url), &[])
-                .await
-            {
-                tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "failed to record the final agent/validate check run");
-            }
-        });
-
-        Ok(ValidateProposedChangeOutput {
-            succeeded: false,
-            outcome: "in_progress".to_string(),
-            logs: "Validation Job is running asynchronously; poll the agent/validate Check Run for the terminal result.".to_string(),
-            sandbox_profile: output_sandbox_profile,
-        })
+        result
     }
 
     /// The Agent Gateway's first write-capable tool — "propose a change"
@@ -8636,30 +8661,75 @@ impl AgentGateway {
             return Err(McpError::invalid_request("body must not be empty", None));
         }
         if params.file_path.is_some() != params.line.is_some() {
-            return Err(McpError::invalid_request("file_path and line must both be set (an inline comment) or both omitted (a general comment)", None));
+            return Err(McpError::invalid_request(
+                "file_path and line must both be set (an anchored/inline comment) or both omitted (a general comment)",
+                None,
+            ));
         }
         if params.sha.is_some() == params.mr_id.is_some() {
             return Err(McpError::invalid_request("exactly one of sha and mr_id must be set", None));
         }
-        if params.mr_id.is_some() && (params.file_path.is_some() || params.line.is_some()) {
-            return Err(McpError::invalid_request("file_path and line are not meaningful on a merge-request-level comment", None));
+        if params.sha.is_some() && (params.diff_base_sha.is_some() || params.diff_head_sha.is_some() || params.side.is_some() || params.line_end.is_some()) {
+            return Err(McpError::invalid_request(
+                "diff_base_sha/diff_head_sha/side/line_end are not meaningful on a commit comment -- a lone commit has no second side to diff it against; post to the merge request instead",
+                None,
+            ));
+        }
+        let any_anchor_field = params.diff_base_sha.is_some() || params.diff_head_sha.is_some() || params.side.is_some();
+        let all_anchor_fields = params.diff_base_sha.is_some() && params.diff_head_sha.is_some() && params.side.is_some();
+        if any_anchor_field && !all_anchor_fields {
+            return Err(McpError::invalid_request("diff_base_sha, diff_head_sha, and side must all be set together, or all omitted", None));
+        }
+        if params.line_end.is_some() && !all_anchor_fields {
+            return Err(McpError::invalid_request("line_end requires diff_base_sha, diff_head_sha, and side to also be set", None));
+        }
+        // Only on the MR-anchored path: a commit comment's file_path/line
+        // never needed a diff anchor and still doesn't (checked just
+        // above, this path never reaches here with any anchor field set).
+        if params.mr_id.is_some() && all_anchor_fields != params.file_path.is_some() {
+            return Err(McpError::invalid_request("an anchor (diff_base_sha/diff_head_sha/side) requires file_path and line, and vice versa", None));
         }
         let mr = match params.mr_id {
             Some(mr_id) => Some(self.owned_mr(repo_id, mr_id).await?),
             None => None,
         };
         let (category, severity) = parse_comment_classification(params.category.as_deref(), params.severity.as_deref())?;
+
+        let base_sha = params.diff_base_sha.as_deref().map(|s| common::Oid::new(s.to_string())).transpose().map_err(|e| McpError::invalid_request(format!("invalid diff_base_sha: {e}"), None))?;
+        let head_sha = params.diff_head_sha.as_deref().map(|s| common::Oid::new(s.to_string())).transpose().map_err(|e| McpError::invalid_request(format!("invalid diff_head_sha: {e}"), None))?;
+        let side = params.side.as_deref().map(parse_comment_side).transpose()?;
+        let anchor = match (&base_sha, &head_sha, side) {
+            (Some(base_sha), Some(head_sha), Some(side)) => {
+                let line = params.line.expect("checked above: file_path.is_some() == line.is_some(), and anchor requires file_path");
+                let line_end = params.line_end.unwrap_or(line);
+                let diff = self
+                    .git_backend
+                    .diff_tree(repo_id, base_sha.clone(), head_sha.clone(), git::DiffBudget::default())
+                    .await
+                    .map_err(|e| McpError::invalid_request(format!("diff anchor could not be resolved (diff_base_sha {base_sha}, diff_head_sha {head_sha}): {e}"), None))?;
+                let path = params.file_path.as_deref().expect("checked above: anchor requires file_path");
+                if !anchor_range_in_diff(&diff.files, path, side, line, line_end) {
+                    return Err(McpError::invalid_request(
+                        format!("diff_base_sha/diff_head_sha's diff has no {} line {line}..={line_end} at {path:?}", side.as_str()),
+                        None,
+                    ));
+                }
+                Some(metadata::DiffAnchor { base_sha, head_sha, side, line_end: params.line_end })
+            }
+            _ => None,
+        };
+
         let comment = match (params.sha.as_deref(), params.mr_id) {
             (Some(raw_sha), None) => {
                 let sha = common::Oid::new(raw_sha.to_string()).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
                 self.commit_comments
-                    .create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line, category, severity)
+                    .create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line, category, severity, None)
                     .await
                     .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?
             }
             (None, Some(mr_id)) => self
                 .commit_comments
-                .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), &claims.subject, params.body.trim(), None, None, category, severity)
+                .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line, category, severity, anchor)
                 .await
                 .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?,
             _ => unreachable!("sha/mr_id one-of-two was validated above"),
@@ -9936,3 +10006,4 @@ mod merge_tool_surface_tests {
         assert!(registered.iter().any(|tool| tool.name == "get_backend_build_info"));
     }
 }
+
