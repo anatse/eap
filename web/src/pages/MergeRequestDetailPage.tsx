@@ -938,3 +938,145 @@ function TasksTab({ repoId, tasks, onReload, onNewTask }: { repoId: string; task
                 {task.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p>}
               </div>
               <div className="flex shrink-0 items-center gap-1">
+                {task.status === "open" && (
+                  <Button variant="ghost" size="sm" title={t("mr_detail_page.claim")} disabled={pending === task.id} onClick={() => void run(task.id, claimTask)}>
+                    <Play className="size-3.5" />
+                  </Button>
+                )}
+                {task.status === "in_progress" && (
+                  <>
+                    <Button variant="ghost" size="sm" title={t("mr_detail_page.complete")} disabled={pending === task.id} onClick={() => void run(task.id, completeTask)}>
+                      <CircleCheck className="size-3.5" />
+                    </Button>
+                    <Button variant="ghost" size="sm" title={t("mr_detail_page.release")} disabled={pending === task.id} onClick={() => void run(task.id, releaseTask)}>
+                      <Undo2 className="size-3.5" />
+                    </Button>
+                  </>
+                )}
+                {(task.status === "open" || task.status === "in_progress") && (
+                  <Button variant="ghost" size="sm" title={t("mr_detail_page.cancel")} disabled={pending === task.id} onClick={() => void run(task.id, cancelTask)}>
+                    <CircleX className="size-3.5" />
+                  </Button>
+                )}
+              </div>
+            </li>
+          ))}
+          {tasks.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("mr_detail_page.no_tasks")}</li>}
+        </ul>
+      </Card>
+    </div>
+  );
+}
+
+function TaskStatusIcon({ status }: { status: AgentTaskInfo["status"] }) {
+  switch (status) {
+    case "open":
+      return <CircleDashed className="mt-0.5 size-4 shrink-0 text-muted-foreground" />;
+    case "in_progress":
+      return <Loader2 className="mt-0.5 size-4 shrink-0 text-blue-600" />;
+    case "blocked":
+      // agent-task-orchestration task 1.1 (REQ-AEP-004), same rendering
+      // as `RepoTasksPage.tsx`'s own `StatusIcon` -- this switch is the
+      // second, easy-to-miss place task 1.4's own named trap warns
+      // about (only `RepoTasksPage.tsx` is named there, but the same
+      // exhaustive switch exists here, over an MR's own linked tasks).
+      return <Lock className="mt-0.5 size-4 shrink-0 text-amber-600" />;
+    case "done":
+      return <CircleCheck className="mt-0.5 size-4 shrink-0 text-green-600" />;
+    case "cancelled":
+      return <CircleX className="mt-0.5 size-4 shrink-0 text-muted-foreground" />;
+  }
+}
+
+/// Shared by the Tasks tab's own "New task" button (empty `initial`) and
+/// each comment's "Convert to task" action (`initial` prefilled from that
+/// comment's own body) -- see `MergeRequestDetailPage`'s own state comment
+/// for why this is one dialog, not two.
+function CreateMrTaskDialog({
+  repoId,
+  mrId,
+  open,
+  initial,
+  onOpenChange,
+  onCreated,
+}: {
+  repoId: string;
+  mrId: string;
+  open: boolean;
+  initial: { title: string; description: string };
+  onOpenChange: (open: boolean) => void;
+  onCreated: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [title, setTitle] = useState(initial.title);
+  const [description, setDescription] = useState(initial.description);
+  const [priority, setPriority] = useState<AgentTaskInfo["priority"]>("normal");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setTitle(initial.title);
+      setDescription(initial.description);
+      setPriority("normal");
+      setError(null);
+    }
+    // `initial` is a fresh object per open -- comparing its own fields, not
+    // its identity, is what actually matters here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initial.title, initial.description]);
+
+  async function submit() {
+    setSubmitting(true);
+    setError(null);
+    try {
+      await createTask(repoId, title.trim(), description, priority, mrId);
+      onOpenChange(false);
+      await onCreated();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t("mr_detail_page.create_task_dialog.title")}</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          <Input placeholder={t("mr_detail_page.create_task_dialog.title_placeholder")} value={title} onChange={(e) => setTitle(e.target.value)} />
+          <Textarea
+            placeholder={t("mr_detail_page.create_task_dialog.description_placeholder")}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            className="min-h-20"
+          />
+          <Select value={priority} onValueChange={(v) => setPriority(v as AgentTaskInfo["priority"])}>
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="low">{t("repo_tasks_page.priority_low")}</SelectItem>
+              <SelectItem value="normal">{t("repo_tasks_page.priority_normal")}</SelectItem>
+              <SelectItem value="high">{t("repo_tasks_page.priority_high")}</SelectItem>
+              <SelectItem value="urgent">{t("repo_tasks_page.priority_urgent")}</SelectItem>
+            </SelectContent>
+          </Select>
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+        <DialogFooter>
+          <Button onClick={() => void submit()} disabled={submitting || !title.trim()}>
+            {submitting ? t("mr_detail_page.create_task_dialog.creating") : t("mr_detail_page.create_task_dialog.create")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
