@@ -59,6 +59,53 @@ pub trait DeploymentAdapter: Send + Sync {
     async fn cancel(&self, operation: &DeploymentOperationRef) -> Result<DeploymentOperation>;
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeploymentVerification {
+    Matched,
+    Contaminated { differences: BTreeMap<String, VersionDifference> },
+    Unknown { reason: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VersionDifference {
+    MissingActual { desired: String },
+    UnexpectedActual { actual: String },
+    Mismatch { desired: String, actual: String },
+}
+
+/// Compares the immutable deployment input with the provider's observed
+/// versions. A successful check is possible only for an exact key/value match;
+/// missing, unexpected, or changed versions contaminate the deployment session.
+pub fn verify_deployed_versions(desired: &BTreeMap<String, String>, actual: Option<&BTreeMap<String, String>>) -> DeploymentVerification {
+    let Some(actual) = actual else {
+        return DeploymentVerification::Unknown { reason: "provider did not return actual deployed versions".to_owned() };
+    };
+
+    let mut differences = BTreeMap::new();
+    for (name, expected) in desired {
+        match actual.get(name) {
+            Some(observed) if observed == expected => {}
+            Some(observed) => {
+                differences.insert(name.clone(), VersionDifference::Mismatch { desired: expected.clone(), actual: observed.clone() });
+            }
+            None => {
+                differences.insert(name.clone(), VersionDifference::MissingActual { desired: expected.clone() });
+            }
+        }
+    }
+    for (name, observed) in actual {
+        if !desired.contains_key(name) {
+            differences.insert(name.clone(), VersionDifference::UnexpectedActual { actual: observed.clone() });
+        }
+    }
+
+    if differences.is_empty() {
+        DeploymentVerification::Matched
+    } else {
+        DeploymentVerification::Contaminated { differences }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +144,25 @@ mod tests {
     fn request(key: &str) -> DeploymentRequest {
         DeploymentRequest { operation_id: "operation-1".to_owned(), idempotency_key: key.to_owned(), scope: "dev".to_owned(), fencing_epoch: 1, parameters: BTreeMap::from([("code_sha".to_owned(), "abc123".to_owned())]), callback_url: None }
     }
+    #[test]
+    fn exact_actual_versions_match_the_deployment_input() {
+        let desired = BTreeMap::from([("service".to_owned(), "sha256:abc".to_owned())]);
+        assert_eq!(verify_deployed_versions(&desired, Some(&desired)), DeploymentVerification::Matched);
+    }
+
+    #[test]
+    fn drift_contaminates_when_a_version_changes_or_is_missing() {
+        let desired = BTreeMap::from([("api".to_owned(), "sha256:abc".to_owned()), ("worker".to_owned(), "sha256:def".to_owned())]);
+        let actual = BTreeMap::from([("api".to_owned(), "sha256:changed".to_owned())]);
+        assert!(matches!(verify_deployed_versions(&desired, Some(&actual)), DeploymentVerification::Contaminated { differences } if differences.len() == 2));
+    }
+
+    #[test]
+    fn absent_actual_versions_are_unknown_not_success() {
+        let desired = BTreeMap::from([("service".to_owned(), "sha256:abc".to_owned())]);
+        assert!(matches!(verify_deployed_versions(&desired, None), DeploymentVerification::Unknown { .. }));
+    }
+
     #[tokio::test]
     async fn repeated_trigger_returns_one_external_operation() {
         let adapter = FaultInjectionAdapter::new(false, false);
