@@ -6243,6 +6243,74 @@ rules:
         assert_eq!(kept_after["line"], 5, "the stored anchor must not move: {kept_after}");
     }
 
+    /// `review-work-items` task 2.2 follow-up (design.md R1, bounded tree
+    /// loading): the MR comments listing inlines at most 20 replies per
+    /// root and tells the client the true total; the rest is reachable
+    /// through the paginated replies endpoint, with nothing lost or repeated.
+    #[tokio::test]
+    async fn mr_comments_cap_inlined_replies_per_root_and_the_replies_endpoint_pages_the_rest() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("mrrepliescap-{}", Uuid::new_v4().simple())).await;
+        let bare = bare_repo_path.to_str().unwrap();
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(work.path().join("f.txt"), "one\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "root"], w).await;
+        run_git(&["push", bare, "main"], w).await;
+        run_git(&["checkout", "-b", "feature"], w).await;
+        std::fs::write(work.path().join("f.txt"), "two\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "edit"], w).await;
+        run_git(&["push", bare, "feature"], w).await;
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+        let (status, mr) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/merge-requests"),
+            serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "edit" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{mr}");
+        let mr_id = mr["id"].as_str().unwrap();
+        let comments_uri = format!("/repos/{repo_id}/merge-requests/{mr_id}/comments");
+
+        let (status, root) = post_json_as(&app, Some(&alice), &comments_uri, serde_json::json!({ "body": "root" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{root}");
+        let root_id = root["id"].as_str().unwrap().to_string();
+        for n in 0..22 {
+            let (status, reply) = post_json_as(&app, Some(&alice), &comments_uri, serde_json::json!({ "body": format!("reply {n}"), "parent_id": root_id })).await;
+            assert_eq!(status, StatusCode::CREATED, "{reply}");
+        }
+
+        let (status, listed) = get_json_as(&app, Some(&alice), &comments_uri).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 21, "the root plus at most 20 inlined replies");
+        let listed_root = listed.iter().find(|c| c["id"] == root_id.as_str()).unwrap();
+        assert_eq!(listed_root["reply_count"], 22, "the root must report the true total: {listed_root}");
+        let inlined: Vec<&serde_json::Value> = listed.iter().filter(|c| c["root_id"] == root_id.as_str()).collect();
+        assert_eq!(inlined.len(), 20);
+        assert_eq!(inlined[0]["body"], "reply 0", "the oldest replies are the ones inlined");
+
+        let last_inlined_at = inlined[19]["created_at"].as_str().unwrap();
+        let (status, page) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/comments/{root_id}/replies?after={}", last_inlined_at.replace('+', "%2B"))).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let rest: Vec<&str> = page["replies"].as_array().unwrap().iter().map(|r| r["body"].as_str().unwrap()).collect();
+        assert_eq!(rest, vec!["reply 20", "reply 21"], "the remaining replies, nothing repeated: {page}");
+        assert_eq!(page["total"], 22);
+    }
+
     /// Follow-up to bounded-diff-budget task 2.3 (found live, filed as
     /// `e47a90a0`): `get_workspace_context`'s own per-repository diff was
     /// left calling `DiffBudget::unlimited()` when 2.3 bounded

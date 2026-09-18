@@ -1911,6 +1911,27 @@ pub async fn get_mr_comments(State(state): State<AppState>, headers: HeaderMap, 
     }
     comments.sort_by_key(|c| c.created_at);
 
+    // Bounded tree loading (design.md R1): inline at most
+    // `MAX_INLINE_REPLIES_PER_ROOT` (oldest) replies per root; the root
+    // carries `reply_count` so a client can page the rest through
+    // `GET /repos/{id}/comments/{comment_id}/replies`.
+    const MAX_INLINE_REPLIES_PER_ROOT: usize = 20;
+    let mut reply_totals: std::collections::HashMap<Uuid, i64> = std::collections::HashMap::new();
+    for c in &comments {
+        if let Some(root_id) = c.root_id {
+            *reply_totals.entry(root_id).or_default() += 1;
+        }
+    }
+    let mut inlined: std::collections::HashMap<Uuid, usize> = std::collections::HashMap::new();
+    comments.retain(|c| match c.root_id {
+        Some(root_id) => {
+            let n = inlined.entry(root_id).or_default();
+            *n += 1;
+            *n <= MAX_INLINE_REPLIES_PER_ROOT
+        }
+        None => true,
+    });
+
     // `review-work-items` task 2.2: place each diff-anchored comment in the
     // current diff. One diff per distinct (recorded, current) pair.
     let mut diffs: std::collections::HashMap<(String, String), Option<Vec<git::FileChange>>> = std::collections::HashMap::new();
@@ -1943,8 +1964,10 @@ pub async fn get_mr_comments(State(state): State<AppState>, headers: HeaderMap, 
             }
             _ => None,
         };
+        let comment_id = comment.id;
         let mut response = crate::commit_comments::CommitCommentResponse::from(comment);
         response.position = position;
+        response.reply_count = reply_totals.get(&comment_id).copied();
         out.push(response);
     }
     Json(out).into_response()

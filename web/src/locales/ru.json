@@ -303,6 +303,7 @@
     }
   },
   "mr_detail_page": {
+    "load_more_replies": "Показать ещё ответы",
     "reply": "Ответить",
     "reply_send": "Отправить",
     "reply_cancel": "Отмена",

@@ -12,6 +12,7 @@ import { CommentAttributionBadge } from "@/components/CommentAttributionBadge";
 import { CommentClassificationBadge } from "@/components/CommentClassificationBadge";
 import { DiffFileTree } from "@/components/DiffFileTree";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
+import { hasMoreReplies, loadMoreReplies } from "@/lib/replies";
 
 const KIND_LABEL: Record<FileChange["kind"], string> = {
   added: "added",
@@ -203,6 +204,8 @@ export function DiffView({
 
   const threadContext = {
     repliesFor: (rootId: string) => (comments ?? []).filter((c) => c.root_id === rootId),
+    hasMore: (root: CommitComment) => hasMoreReplies(root, comments ?? []),
+    loadMore: async (rootId: string) => setComments(await loadMoreReplies(repoId, rootId, comments ?? [])),
     reply:
       allowComments && mrId
         ? async (parentId: string, body: string) => {
@@ -379,8 +382,15 @@ interface HunkRowsProps {
 /// list) so the three components between it and `HunkRows` need no new props.
 /// `reply` is `undefined` when replying is not possible (commit view, or a
 /// closed MR).
-const ThreadContext = createContext<{ repliesFor: (rootId: string) => CommitComment[]; reply?: (parentId: string, body: string) => Promise<void> }>({
+const ThreadContext = createContext<{
+  repliesFor: (rootId: string) => CommitComment[];
+  reply?: (parentId: string, body: string) => Promise<void>;
+  hasMore: (root: CommitComment) => boolean;
+  loadMore: (rootId: string) => Promise<void>;
+}>({
   repliesFor: () => [],
+  hasMore: () => false,
+  loadMore: async () => {},
 });
 
 function ReplyBox({ parentId }: { parentId: string }) {
@@ -432,7 +442,7 @@ function ReplyBox({ parentId }: { parentId: string }) {
 
 function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: HunkRowsProps) {
   const { t } = useTranslation();
-  const { repliesFor } = useContext(ThreadContext);
+  const { repliesFor, hasMore, loadMore } = useContext(ThreadContext);
   const usersBySub = useUserDirectory();
   let oldNum = hunk.old_start;
   let newNum = hunk.new_start;
@@ -545,6 +555,11 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
                           <p className="whitespace-pre-wrap">{r.body}</p>
                         </div>
                       ))}
+                      {hasMore(c) && (
+                        <Button variant="link" size="sm" className="mt-1 h-auto p-0 text-xs" onClick={() => void loadMore(c.id)}>
+                          {t("mr_detail_page.load_more_replies")}
+                        </Button>
+                      )}
                       {c.mr_id && <ReplyBox parentId={c.id} />}
                     </div>
                   ))}
