@@ -303,6 +303,7 @@
     }
   },
   "mr_detail_page": {
+    "load_more_replies": "Load more replies",
     "reply": "Reply",
     "reply_send": "Send",
     "reply_cancel": "Cancel",

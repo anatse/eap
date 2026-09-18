@@ -489,6 +489,9 @@ export interface CommitComment {
   /// Where this diff-anchored MR comment sits in the current diff
   /// (`GET .../merge-requests/{id}/comments` only). `outdated` is display
   /// only -- a vanished line never means the remark was resolved.
+  /// Set by the MR comments listing on a root that has replies: the true
+  /// total, since only the first 20 are inlined (`listReplies` pages the rest).
+  reply_count?: number;
   position?: { state: "same" | "moved"; line: number } | { state: "outdated"; line?: undefined } | null;
   created_at: string;
 }

@@ -240,6 +240,9 @@ pub struct CommitCommentResponse {
     /// (`anchor_remap`); `None` when not computed or not anchored. Display
     /// only: `outdated` never implies the remark was resolved.
     pub position: Option<crate::anchor_remap::Remap>,
+    /// Total replies under this root, set only by the MR comments listing
+    /// (which caps the replies it inlines per root); `None` elsewhere.
+    pub reply_count: Option<i64>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -266,6 +269,7 @@ impl From<CommitComment> for CommitCommentResponse {
             parent_id: c.parent_id,
             root_id: c.root_id,
             position: None,
+            reply_count: None,
             created_at: c.created_at,
         }
     }

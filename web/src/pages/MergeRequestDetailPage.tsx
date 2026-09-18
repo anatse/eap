@@ -56,6 +56,7 @@ import {
 } from "@/api";
 import { CheckRunsPanel } from "@/components/CheckRunsPanel";
 import { CommentAttributionBadge } from "@/components/CommentAttributionBadge";
+import { hasMoreReplies, loadMoreReplies } from "@/lib/replies";
 import { CommentClassificationBadge } from "@/components/CommentClassificationBadge";
 import { DiffView } from "@/components/DiffView";
 import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
@@ -587,6 +588,7 @@ export function MergeRequestDetailPage() {
                 reviewPending={reviewPending}
                 onReview={(state) => void submit(state)}
                 onReplied={() => void load()}
+                onLoadMoreReplies={async (rootId) => setComments(await loadMoreReplies(repoId, rootId, comments ?? []))}
                 onConvertToTask={(comment) =>
                   openCreateTaskDialog({
                     title: firstLine(comment.body).slice(0, 120),
@@ -678,6 +680,7 @@ function OverviewTab({
   onReview,
   onConvertToTask,
   onReplied,
+  onLoadMoreReplies,
 }: {
   repoId: string;
   mrId: string;
@@ -690,6 +693,7 @@ function OverviewTab({
   onReview: (state: "approved" | "changes_requested") => void;
   onConvertToTask: (comment: CommitComment) => void;
   onReplied: () => void;
+  onLoadMoreReplies: (rootId: string) => Promise<void>;
 }) {
   const { t } = useTranslation();
   const activity = buildActivity(commits, comments, checkRuns, reviews);
@@ -724,7 +728,7 @@ function OverviewTab({
         {activity && activity.length > 0 && (
           <ul className="flex flex-col gap-3">
             {activity.map((event) => (
-              <ActivityRow key={`${event.kind}-${activityKey(event)}`} repoId={repoId} mrId={mrId} event={event} onConvertToTask={onConvertToTask} onReplied={onReplied} />
+              <ActivityRow key={`${event.kind}-${activityKey(event)}`} repoId={repoId} mrId={mrId} event={event} onConvertToTask={onConvertToTask} onReplied={onReplied} moreReplies={event.kind === "comment" && hasMoreReplies(event.comment, comments ?? [])} onLoadMoreReplies={onLoadMoreReplies} />
             ))}
           </ul>
         )}
@@ -752,12 +756,16 @@ function ActivityRow({
   event,
   onConvertToTask,
   onReplied,
+  moreReplies,
+  onLoadMoreReplies,
 }: {
   repoId: string;
   mrId: string;
   event: ActivityEvent;
   onConvertToTask: (comment: CommitComment) => void;
   onReplied: () => void;
+  moreReplies: boolean;
+  onLoadMoreReplies: (rootId: string) => Promise<void>;
 }) {
   const { t, i18n } = useTranslation();
   const [replying, setReplying] = useState(false);
@@ -809,6 +817,11 @@ function ActivityRow({
             <CommentClassificationBadge category={event.comment.category} severity={event.comment.severity} />
           </p>
           <Markdown className="text-xs text-muted-foreground">{event.comment.body}</Markdown>
+          {moreReplies && (
+            <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => void onLoadMoreReplies(event.comment.id)}>
+              {t("mr_detail_page.load_more_replies")}
+            </Button>
+          )}
           {!event.comment.mr_id ? null : !replying ? (
             <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => setReplying(true)}>
               {t("mr_detail_page.reply")}
