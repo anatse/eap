@@ -469,6 +469,16 @@ export interface CommitComment {
   diff_head_sha?: string;
   side?: string;
   line_end?: number;
+  /// `review-work-items` task 2.6: real, verified attribution -- `"human"
+  /// | "agent"`, the grant's own real name as it was at the moment of
+  /// this comment (a later rename never rewrites it), and the durable
+  /// Agent Run this grant was minted for, when the grant is run-bound.
+  /// All three absent means no attribution was recorded (every comment
+  /// from before this task, or a system-generated one) -- shown as an
+  /// honest absence, never guessed from `author_subject`.
+  author_kind?: "human" | "agent";
+  grant_name_snapshot?: string;
+  agent_run_id?: string;
   created_at: string;
 }
 
