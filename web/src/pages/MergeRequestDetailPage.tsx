@@ -776,6 +776,11 @@ function ActivityRow({ repoId, event, onConvertToTask }: { repoId: string; event
           <p className="mb-0.5 flex flex-wrap items-center gap-1.5">
             <span className="text-xs font-medium">{resolveDisplayName(usersBySub, event.comment.author_subject)}</span>
             <CommentAttributionBadge authorKind={event.comment.author_kind} grantName={event.comment.grant_name_snapshot} />
+            {event.comment.position?.state === "outdated" && (
+              <span className="rounded-sm bg-muted px-1.5 py-0.5 text-xs text-muted-foreground" title={t("mr_detail_page.outdated_position_hint")}>
+                {t("mr_detail_page.outdated_position")}
+              </span>
+            )}
             {event.comment.file_path && (
               <span className="text-xs text-muted-foreground">
                 {t("mr_detail_page.commented_on")} <span className="font-mono">{event.comment.file_path}:{event.comment.line}</span>

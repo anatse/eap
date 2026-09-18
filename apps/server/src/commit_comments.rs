@@ -236,6 +236,10 @@ pub struct CommitCommentResponse {
     /// and `metadata::ReplyTo`. Both `None` together for a root comment.
     pub parent_id: Option<Uuid>,
     pub root_id: Option<Uuid>,
+    /// Where a diff-anchored MR comment sits in the *current* diff
+    /// (`anchor_remap`); `None` when not computed or not anchored. Display
+    /// only: `outdated` never implies the remark was resolved.
+    pub position: Option<crate::anchor_remap::Remap>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -261,6 +265,7 @@ impl From<CommitComment> for CommitCommentResponse {
             line_end: c.line_end,
             parent_id: c.parent_id,
             root_id: c.root_id,
+            position: None,
             created_at: c.created_at,
         }
     }

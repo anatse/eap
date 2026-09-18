@@ -1893,7 +1893,7 @@ pub async fn get_mr_comments(State(state): State<AppState>, headers: HeaderMap, 
         Err(e) => return error_response(e),
     };
 
-    let commits = match state.git_backend.commit_log(target_repo_id, Some(target_tip), source_tip).await {
+    let commits = match state.git_backend.commit_log(target_repo_id, Some(target_tip.clone()), source_tip.clone()).await {
         Ok(commits) => commits,
         Err(e) => return error_response(e),
     };
@@ -1911,8 +1911,43 @@ pub async fn get_mr_comments(State(state): State<AppState>, headers: HeaderMap, 
     }
     comments.sort_by_key(|c| c.created_at);
 
-    let comments: Vec<crate::commit_comments::CommitCommentResponse> = comments.into_iter().map(crate::commit_comments::CommitCommentResponse::from).collect();
-    Json(comments).into_response()
+    // `review-work-items` task 2.2: place each diff-anchored comment in the
+    // current diff. One diff per distinct (recorded, current) pair.
+    let mut diffs: std::collections::HashMap<(String, String), Option<Vec<git::FileChange>>> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(comments.len());
+    for comment in comments {
+        let position = match (&comment.diff_base_sha, &comment.diff_head_sha, comment.side, &comment.file_path, comment.line) {
+            (Some(base), Some(head), Some(side), Some(path), Some(line)) if comment.mr_id.is_some() => {
+                let (recorded, current) = match side {
+                    metadata::DiffSide::New => (head.clone(), source_tip.clone()),
+                    metadata::DiffSide::Old => (base.clone(), target_tip.clone()),
+                };
+                let key = (recorded.as_str().to_string(), current.as_str().to_string());
+                if !diffs.contains_key(&key) {
+                    let files = if recorded == current {
+                        Some(Vec::new())
+                    } else {
+                        state.git_backend.diff_tree(target_repo_id, recorded.clone(), current.clone(), git::DiffBudget::default()).await.ok().map(|d| d.files)
+                    };
+                    diffs.insert(key.clone(), files);
+                }
+                match diffs.get(&key).and_then(|f| f.as_ref()) {
+                    Some(files) => {
+                        let change = crate::anchor_remap::find_change(files, path);
+                        let start = u32::try_from(line).unwrap_or(0);
+                        let end = comment.line_end.and_then(|e| u32::try_from(e).ok());
+                        Some(crate::anchor_remap::remap_range(change, start, end))
+                    }
+                    None => Some(crate::anchor_remap::Remap::Outdated),
+                }
+            }
+            _ => None,
+        };
+        let mut response = crate::commit_comments::CommitCommentResponse::from(comment);
+        response.position = position;
+        out.push(response);
+    }
+    Json(out).into_response()
 }
 
 /// True when `line..=line_end` is a real position range on `side` of

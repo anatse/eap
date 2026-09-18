@@ -486,6 +486,10 @@ export interface CommitComment {
   /// the one flat root, never a recursive parent chain.
   parent_id?: string;
   root_id?: string;
+  /// Where this diff-anchored MR comment sits in the current diff
+  /// (`GET .../merge-requests/{id}/comments` only). `outdated` is display
+  /// only -- a vanished line never means the remark was resolved.
+  position?: { state: "same" | "moved"; line: number } | { state: "outdated"; line?: undefined } | null;
   created_at: string;
 }
 
