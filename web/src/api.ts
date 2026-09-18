@@ -461,6 +461,14 @@ export interface CommitComment {
   category?: string;
   /// `"minor" | "major" | "blocking"` -- set exactly when `category` is `"issue"`.
   severity?: string;
+  /// `review-work-items` task 2.1: the diff version this comment was
+  /// composed against -- only ever set together, and only on an
+  /// `mr_id`-anchored row (a bare commit comment has no second side to
+  /// diff against). `side` is `"old" | "new"`.
+  diff_base_sha?: string;
+  diff_head_sha?: string;
+  side?: string;
+  line_end?: number;
   created_at: string;
 }
 
@@ -1860,6 +1868,49 @@ export async function getMrComments(repoId: string, mrId: string): Promise<Commi
 export async function createComment(repoId: string, sha: string, body: string, filePath?: string, line?: number): Promise<CommitComment> {
   const res = await apiMutate(`/repos/${repoId}/commits/${sha}/comments`, "POST", { body, file_path: filePath, line });
   await expectOk(res, "POST comment");
+  return (await res.json()) as CommitComment;
+}
+
+/// A real diff anchor for [`createMrComment`] -- the exact `(base, head)`
+/// diff this comment was composed against, which side of it, and an
+/// optional range end. Verified server-side against the real computed
+/// diff between `diffBaseSha`/`diffHeadSha` (`anchor_range_in_diff`),
+/// not merely stored as given.
+export interface MrCommentAnchor {
+  diffBaseSha: string;
+  diffHeadSha: string;
+  side: "old" | "new";
+  /// Omitted for a single-line comment -- `line` alone is the whole range.
+  lineEnd?: number;
+}
+
+/// `POST /repos/{id}/merge-requests/{mr_id}/comments` (`review-work-items`
+/// task 2.1) -- a real MR-anchored comment, distinct from
+/// [`createComment`]'s bare commit anchor: `mr_id` is set, `sha` is not,
+/// and (when `anchor` is given) the comment carries a verified diff
+/// position instead of just a file/line pair. This is the fix for a real
+/// trap -- a comment created from an MR's diff view used to go through
+/// `createComment` keyed only by the source tip's sha, which is not
+/// actually scoped to *this* merge request at all (any other MR whose own
+/// commit range happens to include that same sha would show it too).
+export async function createMrComment(
+  repoId: string,
+  mrId: string,
+  body: string,
+  filePath?: string,
+  line?: number,
+  anchor?: MrCommentAnchor,
+): Promise<CommitComment> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/comments`, "POST", {
+    body,
+    file_path: filePath,
+    line,
+    line_end: anchor?.lineEnd,
+    diff_base_sha: anchor?.diffBaseSha,
+    diff_head_sha: anchor?.diffHeadSha,
+    side: anchor?.side,
+  });
+  await expectOk(res, "POST MR comment");
   return (await res.json()) as CommitComment;
 }
 

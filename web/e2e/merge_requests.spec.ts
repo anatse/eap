@@ -15,7 +15,7 @@ async function loginAndCreateOrg(page: import("@playwright/test").Page, orgName:
   ]);
   await page.fill("#username", "demo");
   await page.fill("#password", "Demo-Password-1!");
-  await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
+  await Promise.all([page.waitForURL(/127\.0\.0\.1:517[34]/), page.click("#kc-login")]);
   await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
 
   // NF-12 follow-up: strict mode refuses an org-less `POST /repos`
@@ -86,12 +86,17 @@ test("full merge request review flow: create, diff, review, inline comment, merg
   // that file is the one selected in the tree ---
   await expect(page.getByText("unused parameter `a`")).toBeVisible();
 
-  // --- Inline comment on the added line, anchored correctly (not the
-  // removed line, which has no comment affordance -- UI-4c's own
-  // anchor-collision fix). `addedLine`/`removedLine` are both real lines
-  // inside `modifiedFile` (`main.rs`), not `addedFile` -- switch the
-  // selected file in the tree before looking for either row, now that
-  // only one file's hunks render at a time (UI-4e). ---
+  // --- Inline comment on the added line. Since `review-work-items` task
+  // 2.1, a comment made from an MR's diff view is a real MR-anchored
+  // comment (`POST .../merge-requests/{mr_id}/comments`, a real
+  // `diff_base_sha`/`diff_head_sha`/`side`), not a plain commit comment
+  // keyed only by `sha` -- see `diff comments carry a real MR anchor`
+  // below for the full coverage of that (old-side lines, ranges, and the
+  // MR-vs-commit-anchor scoping this closes). `addedLine`/`removedLine`
+  // are both real lines inside `modifiedFile` (`main.rs`), not
+  // `addedFile` -- switch the selected file in the tree before looking
+  // for either row, now that only one file's hunks render at a time
+  // (UI-4e). ---
   await page.getByTitle(fixture.modifiedFile).click();
   const addedRow = page.locator("tr", { hasText: fixture.addedLine });
   await addedRow.hover();
@@ -102,9 +107,14 @@ test("full merge request review flow: create, diff, review, inline comment, merg
   await page.getByRole("button", { name: "Comment", exact: true }).click();
   await expect(page.getByText("Nice change.")).toBeVisible();
 
-  // The modified file has no comment affordance on a removed line.
+  // task 2.1's own named result: "old-side" -- a removed line used to
+  // have no comment affordance at all (UI-4c's own anchor-collision fix
+  // disabled it outright, since the pre-2.1 anchor had no side concept
+  // and a removed line has no line number that means anything on the
+  // new side). It's a real, distinct side now, not a dead row.
   const removedRow = page.locator("tr", { hasText: fixture.removedLine }).first();
-  await expect(removedRow.getByTitle("Add comment")).toHaveCount(0);
+  await removedRow.hover();
+  await expect(removedRow.getByTitle("Add comment")).toHaveCount(1);
 
   // Reload -- the comment is a real, persisted row, not local state.
   await page.reload();
@@ -224,4 +234,95 @@ test("a diff over the content budget shows real truncation, not a false 'no chan
   await page.getByTitle(fixture.smallFile).click();
   await expect(page.getByText("TWO CHANGED")).toBeVisible();
   await expect(page.getByText(/exceeds the diff size limit/)).not.toBeVisible();
+});
+
+// `review-work-items` task 2.1's own named DoD results: "fork/old-side/
+// range" and compatibility with commit-comments. Creates the MR via the
+// API (`createMrViaApi`, the same bypass `seedTruncatedMrFixture`'s own
+// sibling test above already uses) to isolate this from the
+// branch-picker dialog -- the flow above already covers that dialog.
+test("diff comments carry a real MR anchor: old-side lines, ranges, and MR (not sha) scoping", async ({ page }) => {
+  const suffix = Date.now();
+  const { accessToken, orgId } = await loginAndCreateOrg(page, `Acme Diff Anchor ${suffix}`, `acme_diff_anchor_${suffix}`);
+  const fixture = await seedMrFixture(accessToken, orgId);
+  const mr = await createMrViaApi(accessToken, fixture.repoId, fixture.sourceBranch, fixture.targetBranch, "Diff anchor coverage");
+
+  await page.goto(`/repos/${fixture.repoId}/merge-requests/${mr.id}`);
+  await page.getByRole("tab", { name: /^Diff/ }).click();
+  await page.getByTitle(fixture.modifiedFile).click();
+
+  const addedRow = page.locator("tr", { hasText: fixture.addedLine });
+  await addedRow.hover();
+  await addedRow.getByTitle("Add comment").click();
+  const composer = page.getByPlaceholder("Leave a comment");
+  await composer.fill("Nice change.");
+  await page.getByRole("button", { name: "Comment", exact: true }).click();
+  await expect(page.getByText("Nice change.")).toBeVisible();
+
+  // "old-side": a removed line used to have no comment affordance at
+  // all (UI-4c's own anchor-collision fix disabled it outright, since
+  // the pre-2.1 anchor had no side concept and a removed line has no
+  // line number that means anything on the new side). It's a real,
+  // distinct side now.
+  const removedRow = page.locator("tr", { hasText: fixture.removedLine }).first();
+  await removedRow.hover();
+  await expect(removedRow.getByTitle("Add comment")).toHaveCount(1);
+  await removedRow.getByTitle("Add comment").click();
+  await composer.fill("This line is going away -- was it load-bearing anywhere else?");
+  await page.getByRole("button", { name: "Comment", exact: true }).click();
+  await expect(page.getByText("was it load-bearing", { exact: false })).toBeVisible();
+
+  // "range": lines 1-2 of the added file (a pure addition, no old side
+  // at all) selected via a click then a shift-click, and the comment
+  // lands once, not once per line in the range.
+  await page.getByTitle(fixture.addedFile).click();
+  const rangeStartRow = page.locator("tr", { hasText: "pub fn add(a: i32, b: i32) -> i32 {" });
+  const rangeEndRow = page.locator("tr", { hasText: "a + b" });
+  await rangeStartRow.hover();
+  await rangeStartRow.getByTitle("Add comment").click();
+  await rangeEndRow.hover();
+  await rangeEndRow.getByTitle("Add comment").click({ modifiers: ["Shift"] });
+  await expect(page.getByText("Lines 1-2")).toBeVisible();
+  await composer.fill("Please add a doc comment for this whole function.");
+  await page.getByRole("button", { name: "Comment", exact: true }).click();
+  await expect(page.getByText("Please add a doc comment for this whole function.")).toHaveCount(1);
+
+  // The trap this task exists to close, verified at the API level:
+  // every comment above is a real MR-anchored row (`mr_id` set, `sha`
+  // unset) carrying a real diff anchor -- not a bare commit comment
+  // that would also show up on any other MR sharing this same commit
+  // (`getMrComments` walks every commit in the MR's own range).
+  const commentsRes = await fetch(`${API_BASE}/repos/${fixture.repoId}/merge-requests/${mr.id}/comments`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  const mrComments = (await commentsRes.json()) as {
+    body: string;
+    mr_id?: string;
+    sha?: string;
+    side?: string;
+    line?: number;
+    line_end?: number;
+  }[];
+  const nice = mrComments.find((c) => c.body === "Nice change.");
+  const removed = mrComments.find((c) => c.body.startsWith("This line is going away"));
+  const range = mrComments.find((c) => c.body.startsWith("Please add a doc comment"));
+  expect(nice?.mr_id, "the new-side comment must be MR-anchored, not sha-anchored").toBe(mr.id);
+  expect(nice?.sha ?? null).toBeNull();
+  expect(nice?.side).toBe("new");
+  expect(removed?.mr_id, "the old-side comment must be MR-anchored too").toBe(mr.id);
+  expect(removed?.side).toBe("old");
+  expect(range?.mr_id).toBe(mr.id);
+  expect(range?.side).toBe("new");
+  expect(range?.line).toBe(1);
+  expect(range?.line_end).toBe(2);
+
+  // Reload -- every comment above is a real, persisted row, not local
+  // state.
+  await page.reload();
+  await page.getByRole("tab", { name: /^Diff/ }).click();
+  await page.getByTitle(fixture.modifiedFile).click();
+  await expect(page.getByText("Nice change.")).toBeVisible();
+  await expect(page.getByText("was it load-bearing", { exact: false })).toBeVisible();
+  await page.getByTitle(fixture.addedFile).click();
+  await expect(page.getByText("Please add a doc comment for this whole function.")).toBeVisible();
 });

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
 import { AlertTriangle, FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
-import { createComment, getMrComments, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
+import { createComment, createMrComment, getMrComments, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,9 +18,18 @@ const KIND_LABEL: Record<FileChange["kind"], string> = {
   copied: "copied",
 };
 
+/// A diff side, matching the backend's own `DiffSide` 1:1.
+type Side = "old" | "new";
+
+/// `review-work-items` task 2.1: a comment being composed now names its
+/// own side and a real (possibly single-line) range, not just one line
+/// on an implicit new side -- see `HunkRows`'s own doc for why a removed
+/// line needs `"old"` to mean anything at all.
 interface ActiveCompose {
   filePath: string;
-  line: number;
+  side: Side;
+  startLine: number;
+  endLine: number;
 }
 
 interface DiffAnnotation {
@@ -55,6 +64,22 @@ interface DiffAnnotation {
 /// other. `mrOpen` (default `true`, so `CommitDiffPage`'s own call site,
 /// which never passes `mrId` in the first place, is unaffected either
 /// way) closes that off without touching the read side.
+///
+/// **`review-work-items` task 2.1: a comment composed here, when `mrId`
+/// is set, is now a real MR-anchored comment with a verified diff
+/// anchor** (`createMrComment`, `POST .../merge-requests/{mr_id}/comments`)
+/// -- not `createComment`'s bare commit anchor. This closes a real named
+/// trap: a comment posted from an MR's diff view used to be keyed only by
+/// the source tip's sha, which isn't actually scoped to *this* MR --
+/// `getMrComments` walks every commit in `target..source`, so any other
+/// merge request whose own range happened to include that same sha would
+/// show the comment too, wrongly attributed. The anchor's `diffBaseSha`/
+/// `diffHeadSha` are `diff.target_oid`/`diff.source_oid` exactly as this
+/// specific `diff` prop resolved them -- including a cross-fork MR's own
+/// already-imported source tip (`resolve_mr_diff_tips` on the backend),
+/// so no special-casing is needed here for that case. A standalone commit
+/// view (`CommitDiffPage`, no `mrId`) is entirely unaffected: it still
+/// goes through `createComment`, unchanged.
 export function DiffView({
   diff,
   repoId,
@@ -63,7 +88,7 @@ export function DiffView({
   sha,
   checkRuns,
 }: {
-  diff: { files: FileChange[]; truncated?: boolean };
+  diff: { files: FileChange[]; truncated?: boolean; target_oid?: string; source_oid?: string };
   repoId: string;
   mrId?: string;
   mrOpen?: boolean;
@@ -98,8 +123,22 @@ export function DiffView({
     setSelectedPath(diff.files[0]?.path ?? null);
   }, [diff]);
 
-  function commentsFor(filePath: string, line: number): CommitComment[] {
-    return (comments ?? []).filter((c) => c.file_path === filePath && c.line === line);
+  // A comment's own `side` is only ever set on a real MR-anchored row
+  // (`review-work-items` task 2.1) -- a bare commit comment (this
+  // component's own `CommitDiffPage` mode, or one created before this
+  // task) has none, and was always anchored against the new-side line
+  // number (`commit_comments.rs`'s own pre-2.1 contract, no old/new
+  // concept at all). Treating an absent side as `"new"` keeps every
+  // comment made before this task rendering exactly where it always did.
+  // A range comment (`line_end` set) is shown once, at its own last row
+  // -- GitHub's own convention for where a multi-line comment thread
+  // lives, and the only choice that can't render the same comment twice.
+  function commentsFor(filePath: string, side: Side, line: number): CommitComment[] {
+    return (comments ?? []).filter((c) => {
+      if (c.file_path !== filePath || c.line === undefined) return false;
+      if ((c.side ?? "new") !== side) return false;
+      return (c.line_end ?? c.line) === line;
+    });
   }
 
   // UI-5: only a *failed* check's own findings are worth flagging inline
@@ -116,14 +155,42 @@ export function DiffView({
       );
   }
 
-  async function submitComment(filePath: string, line: number, body: string) {
-    const created = await createComment(repoId, sha, body, filePath, line);
+  async function submitComment(filePath: string, side: Side, startLine: number, endLine: number, body: string) {
+    const created =
+      mrId && diff.target_oid && diff.source_oid
+        ? await createMrComment(repoId, mrId, body, filePath, startLine, {
+            diffBaseSha: diff.target_oid,
+            diffHeadSha: diff.source_oid,
+            side,
+            lineEnd: endLine !== startLine ? endLine : undefined,
+          })
+        : await createComment(repoId, sha, body, filePath, startLine);
     setComments((prev) => [...(prev ?? []), created]);
     setActiveCompose(null);
   }
 
-  function toggleCompose(filePath: string, line: number) {
-    setActiveCompose((prev) => (prev?.filePath === filePath && prev.line === line ? null : { filePath, line }));
+  // A plain click on an unselected line starts a fresh single-line
+  // range. A plain click on the line the composer is already open on
+  // closes it again (the original toggle behavior). A shift-click on
+  // another line of the *same* file and side extends the existing range
+  // to cover both -- real range selection, not a second, separate
+  // comment per line. Shift-clicking a different file or side is
+  // deliberately treated as starting over, not extending: a range only
+  // ever means something within one contiguous side of one file's diff.
+  function toggleCompose(filePath: string, side: Side, line: number, extend: boolean) {
+    setActiveCompose((prev) => {
+      if (extend && prev && prev.filePath === filePath && prev.side === side) {
+        return { filePath, side, startLine: Math.min(prev.startLine, line), endLine: Math.max(prev.endLine, line) };
+      }
+      if (prev && prev.filePath === filePath && prev.side === side && prev.startLine === line && prev.endLine === line) {
+        return null;
+      }
+      return { filePath, side, startLine: line, endLine: line };
+    });
+  }
+
+  function closeCompose() {
+    setActiveCompose(null);
   }
 
   if (diff.files.length === 0) {
@@ -155,9 +222,10 @@ export function DiffView({
             commentsFor={commentsFor}
             annotationsFor={annotationsFor}
             allowComments={allowComments}
-            activeComposeLine={activeCompose?.filePath === selectedFile.path ? activeCompose.line : null}
-            onToggleCompose={(line) => toggleCompose(selectedFile.path, line)}
-            onSubmitComment={(line, body) => submitComment(selectedFile.path, line, body)}
+            activeCompose={activeCompose?.filePath === selectedFile.path ? activeCompose : null}
+            onToggleCompose={(side, line, extend) => toggleCompose(selectedFile.path, side, line, extend)}
+            onCancelCompose={closeCompose}
+            onSubmitComment={(side, startLine, endLine, body) => submitComment(selectedFile.path, side, startLine, endLine, body)}
           />
         </div>
       </div>
@@ -167,15 +235,16 @@ export function DiffView({
 
 interface FileDiffCardProps {
   file: FileChange;
-  commentsFor: (filePath: string, line: number) => CommitComment[];
+  commentsFor: (filePath: string, side: Side, line: number) => CommitComment[];
   annotationsFor: (filePath: string, line: number) => DiffAnnotation[];
   allowComments: boolean;
-  activeComposeLine: number | null;
-  onToggleCompose: (line: number) => void;
-  onSubmitComment: (line: number, body: string) => Promise<void>;
+  activeCompose: ActiveCompose | null;
+  onToggleCompose: (side: Side, line: number, extend: boolean) => void;
+  onCancelCompose: () => void;
+  onSubmitComment: (side: Side, startLine: number, endLine: number, body: string) => Promise<void>;
 }
 
-function FileDiffCard({ file, commentsFor, annotationsFor, allowComments, activeComposeLine, onToggleCompose, onSubmitComment }: FileDiffCardProps) {
+function FileDiffCard({ file, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: FileDiffCardProps) {
   const title = file.kind === "renamed" || file.kind === "copied" ? `${file.from} → ${file.path}` : file.path;
 
   return (
@@ -217,8 +286,9 @@ function FileDiffCard({ file, commentsFor, annotationsFor, allowComments, active
             commentsFor={commentsFor}
             annotationsFor={annotationsFor}
             allowComments={allowComments}
-            activeComposeLine={activeComposeLine}
+            activeCompose={activeCompose}
             onToggleCompose={onToggleCompose}
+            onCancelCompose={onCancelCompose}
             onSubmitComment={onSubmitComment}
           />
         </div>
@@ -232,7 +302,7 @@ interface HighlightedHunk {
   newLines: string[];
 }
 
-function HunkTable({ file, commentsFor, annotationsFor, allowComments, activeComposeLine, onToggleCompose, onSubmitComment }: Omit<FileDiffCardProps, "file"> & { file: FileChange }) {
+function HunkTable({ file, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: Omit<FileDiffCardProps, "file"> & { file: FileChange }) {
   const [highlighted, setHighlighted] = useState<HighlightedHunk[] | null>(null);
 
   useEffect(() => {
@@ -264,8 +334,9 @@ function HunkTable({ file, commentsFor, annotationsFor, allowComments, activeCom
             commentsFor={commentsFor}
             annotationsFor={annotationsFor}
             allowComments={allowComments}
-            activeComposeLine={activeComposeLine}
+            activeCompose={activeCompose}
             onToggleCompose={onToggleCompose}
+            onCancelCompose={onCancelCompose}
             onSubmitComment={onSubmitComment}
           />
         ))}
@@ -278,15 +349,16 @@ interface HunkRowsProps {
   hunk: DiffHunk;
   highlighted?: HighlightedHunk;
   filePath: string;
-  commentsFor: (filePath: string, line: number) => CommitComment[];
+  commentsFor: (filePath: string, side: Side, line: number) => CommitComment[];
   annotationsFor: (filePath: string, line: number) => DiffAnnotation[];
   allowComments: boolean;
-  activeComposeLine: number | null;
-  onToggleCompose: (line: number) => void;
-  onSubmitComment: (line: number, body: string) => Promise<void>;
+  activeCompose: ActiveCompose | null;
+  onToggleCompose: (side: Side, line: number, extend: boolean) => void;
+  onCancelCompose: () => void;
+  onSubmitComment: (side: Side, startLine: number, endLine: number, body: string) => Promise<void>;
 }
 
-function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, allowComments, activeComposeLine, onToggleCompose, onSubmitComment }: HunkRowsProps) {
+function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: HunkRowsProps) {
   const usersBySub = useUserDirectory();
   let oldNum = hunk.old_start;
   let newNum = hunk.new_start;
@@ -303,17 +375,17 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
       {hunk.lines.map((line, lineIndex) => {
         const rowOldNum = line.kind !== "added" ? oldNum : null;
         const rowNewNum = line.kind !== "removed" ? newNum : null;
-        // Inline comments anchor on the *new*-side line number only --
-        // the backend's own `line` field (`commit_comments.rs`) has no
-        // old/new "side" concept, just "the line in the file as it
-        // exists at this sha," so a removed line (which doesn't exist
-        // in the file at this commit at all) has no line number that
-        // could mean anything there. A real bug found via browser
-        // verification, not assumed: using `rowNewNum ?? rowOldNum` let
-        // a removed line's old-number collide with an unrelated added
-        // line's new-number (e.g. both "2"), opening two compose boxes
-        // at once for what the UI treated as "the same line."
-        const anchorLine = rowNewNum;
+        // `review-work-items` task 2.1: a removed line now gets a real
+        // "old"-side anchor instead of no anchor at all -- a bare
+        // `line` number with no side concept (the pre-2.1 contract) had
+        // no way to mean "the line as it existed before this diff," so
+        // a removed line, which doesn't exist on the new side at all,
+        // was simply never commentable. An added or context line still
+        // anchors on the new side, unchanged: a context line's content
+        // is identical either side, and an added line has no old side
+        // to anchor to at all (`old_lines` covers 0 positions for it).
+        const commentSide: Side | null = line.kind === "removed" ? "old" : rowNewNum !== null ? "new" : null;
+        const commentLine = commentSide === "old" ? rowOldNum : rowNewNum;
         const html = line.kind === "removed" ? highlighted?.oldLines[oldIdx] : highlighted?.newLines[newIdx];
         if (line.kind !== "added") {
           oldNum++;
@@ -325,18 +397,32 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
         }
         const rowClass = line.kind === "added" ? "bg-green-50" : line.kind === "removed" ? "bg-red-50" : "";
         const marker = line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ";
-        const threadComments = anchorLine !== null ? commentsFor(filePath, anchorLine) : [];
-        const lineAnnotations = anchorLine !== null ? annotationsFor(filePath, anchorLine) : [];
-        const composing = anchorLine !== null && activeComposeLine === anchorLine;
+        const threadComments = commentSide !== null && commentLine !== null ? commentsFor(filePath, commentSide, commentLine) : [];
+        // Annotations (failed-check findings) are keyed the same way
+        // inline comments always were before this task -- new-side
+        // only, no old-side concept -- so they stay anchored to
+        // `rowNewNum`, unaffected by the comment side split above.
+        const lineAnnotations = rowNewNum !== null ? annotationsFor(filePath, rowNewNum) : [];
+        const inActiveRange =
+          commentSide !== null &&
+          commentLine !== null &&
+          activeCompose?.filePath === filePath &&
+          activeCompose.side === commentSide &&
+          commentLine >= activeCompose.startLine &&
+          commentLine <= activeCompose.endLine;
+        // The composer itself renders once, at the range's own last row
+        // -- matching `commentsFor`'s identical convention for where an
+        // already-saved range comment displays.
+        const composingHere = commentSide !== null && commentLine !== null && activeCompose?.side === commentSide && activeCompose.endLine === commentLine && activeCompose.filePath === filePath;
 
         return (
           <Fragment key={lineIndex}>
-            <tr className={`${rowClass} group`}>
+            <tr className={`${rowClass} group ${inActiveRange ? "ring-1 ring-inset ring-primary/40" : ""}`}>
               <td className="w-6 shrink-0 select-none px-1 text-center align-top">
-                {allowComments && anchorLine !== null && (
+                {allowComments && commentSide !== null && commentLine !== null && (
                   <button
                     type="button"
-                    onClick={() => onToggleCompose(anchorLine)}
+                    onClick={(e) => onToggleCompose(commentSide, commentLine, e.shiftKey)}
                     className="invisible text-muted-foreground hover:text-foreground group-hover:visible"
                     title="Add comment"
                   >
@@ -351,7 +437,7 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
                 {html !== undefined ? <span dangerouslySetInnerHTML={{ __html: html }} /> : <span>{line.content}</span>}
               </td>
             </tr>
-            {(threadComments.length > 0 || composing || lineAnnotations.length > 0) && (
+            {(threadComments.length > 0 || composingHere || lineAnnotations.length > 0) && (
               <tr>
                 <td colSpan={4} className="border-t bg-background px-4 py-2">
                   {lineAnnotations.map((a, i) => (
@@ -372,10 +458,11 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
                       <p className="whitespace-pre-wrap">{c.body}</p>
                     </div>
                   ))}
-                  {composing && anchorLine !== null && (
+                  {composingHere && activeCompose && (
                     <CommentComposer
-                      onCancel={() => onToggleCompose(anchorLine)}
-                      onSubmit={(body) => onSubmitComment(anchorLine, body)}
+                      rangeLabel={activeCompose.startLine !== activeCompose.endLine ? `Lines ${activeCompose.startLine}-${activeCompose.endLine}` : undefined}
+                      onCancel={onCancelCompose}
+                      onSubmit={(body) => onSubmitComment(activeCompose.side, activeCompose.startLine, activeCompose.endLine, body)}
                     />
                   )}
                 </td>
@@ -388,7 +475,18 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
   );
 }
 
-function CommentComposer({ onCancel, onSubmit }: { onCancel: () => void; onSubmit: (body: string) => Promise<void> }) {
+function CommentComposer({
+  rangeLabel,
+  onCancel,
+  onSubmit,
+}: {
+  /// Set only for a genuine multi-line range (`review-work-items` task
+  /// 2.1) -- a single-line comment needs no extra label, its own row is
+  /// already unambiguous.
+  rangeLabel?: string;
+  onCancel: () => void;
+  onSubmit: (body: string) => Promise<void>;
+}) {
   const [body, setBody] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -408,6 +506,7 @@ function CommentComposer({ onCancel, onSubmit }: { onCancel: () => void; onSubmi
 
   return (
     <div className="flex flex-col gap-1.5">
+      {rangeLabel && <p className="text-xs font-medium text-muted-foreground">{rangeLabel}</p>}
       <textarea
         autoFocus
         value={body}
