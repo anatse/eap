@@ -46,6 +46,7 @@ mod agent_activity;
 mod agent_runs;
 mod agent_checkpoints;
 mod external_operations;
+mod jenkins_adapter;
 mod deployment_secrets;
 mod agent_run_feedback;
 mod agent_run_path_policy;
