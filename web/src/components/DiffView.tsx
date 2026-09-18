@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react";
+import { createContext, Fragment, useContext, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
@@ -7,6 +7,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Textarea } from "@/components/ui/textarea";
 import { CommentAttributionBadge } from "@/components/CommentAttributionBadge";
 import { CommentClassificationBadge } from "@/components/CommentClassificationBadge";
 import { DiffFileTree } from "@/components/DiffFileTree";
@@ -100,6 +101,7 @@ export function DiffView({
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(diff.files[0]?.path ?? null);
+  const [reloadTick, setReloadTick] = useState(0);
   const allowComments = Boolean(mrId) && mrOpen;
 
   useEffect(() => {
@@ -114,7 +116,7 @@ export function DiffView({
     return () => {
       cancelled = true;
     };
-  }, [repoId, mrId, sha]);
+  }, [repoId, mrId, sha, reloadTick]);
 
   // A different MR/diff was loaded (navigating between MRs re-mounts
   // this component with a new `diff` prop, but React only resets state
@@ -199,10 +201,21 @@ export function DiffView({
     return <p className="py-6 text-center text-sm text-muted-foreground">No changes.</p>;
   }
 
+  const threadContext = {
+    repliesFor: (rootId: string) => (comments ?? []).filter((c) => c.root_id === rootId),
+    reply:
+      allowComments && mrId
+        ? async (parentId: string, body: string) => {
+            await createMrComment(repoId, mrId, body, undefined, undefined, undefined, parentId);
+            setReloadTick((n) => n + 1);
+          }
+        : undefined,
+  };
   const selectedFile = diff.files.find((f) => f.path === selectedPath) ?? diff.files[0];
   const truncatedFileCount = diff.files.filter((f) => f.truncated).length;
 
   return (
+    <ThreadContext.Provider value={threadContext}>
     <div className="flex flex-col gap-4">
       {diff.truncated && (
         <Alert>
@@ -232,6 +245,7 @@ export function DiffView({
         </div>
       </div>
     </div>
+    </ThreadContext.Provider>
   );
 }
 
@@ -360,8 +374,65 @@ interface HunkRowsProps {
   onSubmitComment: (side: Side, startLine: number, endLine: number, body: string) => Promise<void>;
 }
 
+/// `review-work-items` task 2.2: replies live in code threads too, not only
+/// in the MR activity feed. Provided by `DiffView` (which owns the comment
+/// list) so the three components between it and `HunkRows` need no new props.
+/// `reply` is `undefined` when replying is not possible (commit view, or a
+/// closed MR).
+const ThreadContext = createContext<{ repliesFor: (rootId: string) => CommitComment[]; reply?: (parentId: string, body: string) => Promise<void> }>({
+  repliesFor: () => [],
+});
+
+function ReplyBox({ parentId }: { parentId: string }) {
+  const { t } = useTranslation();
+  const { reply } = useContext(ThreadContext);
+  const [open, setOpen] = useState(false);
+  const [body, setBody] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!reply) return null;
+  if (!open) {
+    return (
+      <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => setOpen(true)}>
+        {t("mr_detail_page.reply")}
+      </Button>
+    );
+  }
+  return (
+    <div className="mt-1 flex flex-col gap-1">
+      <Textarea value={body} onChange={(e) => setBody(e.target.value)} rows={2} className="text-xs" />
+      {error && <p className="text-destructive">{error}</p>}
+      <div className="flex gap-2">
+        <Button
+          size="sm"
+          disabled={busy || body.trim() === ""}
+          onClick={async () => {
+            setBusy(true);
+            setError(null);
+            try {
+              await reply(parentId, body.trim());
+              setBody("");
+              setOpen(false);
+            } catch (e) {
+              setError(String(e));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          {t("mr_detail_page.reply_send")}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={() => setOpen(false)}>
+          {t("mr_detail_page.reply_cancel")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: HunkRowsProps) {
   const { t } = useTranslation();
+  const { repliesFor } = useContext(ThreadContext);
   const usersBySub = useUserDirectory();
   let oldNum = hunk.old_start;
   let newNum = hunk.new_start;
@@ -465,6 +536,16 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
                         )}
                       </p>
                       <p className="whitespace-pre-wrap">{c.body}</p>
+                      {repliesFor(c.id).map((r) => (
+                        <div key={r.id} className="mt-2 ml-4 border-l-2 border-muted pl-2">
+                          <p className="mb-0.5 flex flex-wrap items-center gap-1.5 font-medium">
+                            {resolveDisplayName(usersBySub, r.author_subject)}
+                            <CommentAttributionBadge authorKind={r.author_kind} grantName={r.grant_name_snapshot} />
+                          </p>
+                          <p className="whitespace-pre-wrap">{r.body}</p>
+                        </div>
+                      ))}
+                      {c.mr_id && <ReplyBox parentId={c.id} />}
                     </div>
                   ))}
                   {composingHere && activeCompose && (
