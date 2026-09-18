@@ -468,3 +468,69 @@ mod migration_registration_tests {
             .unwrap_or_else(|e| panic!("test-support: failed to connect to freshly created {db_name}: {e}"))
     }
 }
+
+/// Liquibase's formatted-SQL parser rejects a changelog whose header (the
+/// lines before the first `--changeset`) contains a comment that *looks like*
+/// one of its own directives -- e.g. a line starting `-- comment too ...` is
+/// read as a `--comment:` directive outside a changeset ("Formatted SQL
+/// changelogs do not allow comment lines outside of changesets"), and the
+/// server then cannot start. [`apply_changelogs`] runs the files as plain SQL,
+/// where such a line is just a comment, so no DB-backed test can see this;
+/// this check reads the same files the way Liquibase's parser does, without
+/// needing Docker or a database.
+#[cfg(test)]
+mod formatted_sql_lint_tests {
+    use super::*;
+
+    const DIRECTIVES: &[&str] = &["comment", "rollback", "precondition", "validchecksum", "property", "include", "changeset"];
+
+    /// `(1-based line, text)` of every header comment line that Liquibase
+    /// would parse as a directive.
+    fn header_directive_violations(text: &str) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("--changeset") {
+                break;
+            }
+            if i == 0 && t.starts_with("--liquibase formatted sql") {
+                continue;
+            }
+            let Some(rest) = t.strip_prefix("--") else { continue };
+            let rest = rest.trim_start().to_ascii_lowercase();
+            for d in DIRECTIVES {
+                if let Some(after) = rest.strip_prefix(d)
+                    && (after.is_empty() || after.starts_with(' ') || after.starts_with(':'))
+                {
+                    out.push((i + 1, line.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_detector_flags_the_line_that_stopped_the_server_from_starting() {
+        let bad = "--liquibase formatted sql\n\n-- `root_id` is `NULL` for a root\n-- comment too (its own id)\n\n--changeset a:1\nSELECT 1;\n";
+        assert_eq!(header_directive_violations(bad), vec![(4, "-- comment too (its own id)".to_string())]);
+    }
+
+    #[test]
+    fn the_detector_does_not_flag_ordinary_prose_or_directives_inside_a_changeset() {
+        let ok = "--liquibase formatted sql\n\n-- comment's apostrophe is fine, and so is a comments plural\n-- the rollback below is inside the changeset\n\n--changeset a:1\n-- comment inside a changeset is fine\nSELECT 1;\n--rollback SELECT 2;\n";
+        assert!(header_directive_violations(ok).is_empty());
+    }
+
+    #[test]
+    fn no_changelog_has_a_header_line_liquibase_would_parse_as_a_directive() {
+        let mut problems = Vec::new();
+        for name in on_disk_changelog_filenames() {
+            let path = changelog_dir().join(&name);
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            for (line, content) in header_directive_violations(&text) {
+                problems.push(format!("{name}:{line}: {content}"));
+            }
+        }
+        assert!(problems.is_empty(), "changelog header lines Liquibase would parse as directives:\n{}", problems.join("\n"));
+    }
+}
