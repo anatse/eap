@@ -5,6 +5,8 @@ pub use common::{Error, Result};
 
 mod deployment;
 pub use deployment::{DeploymentAdapter, DeploymentCapabilities, DeploymentOperation, DeploymentOperationRef, DeploymentRequest, DeploymentState};
+mod observability;
+pub use observability::{redact_sensitive, ObservabilityAdapter, ObservabilityEvidence, ObservabilityEvent, ObservabilityQuery, ObservabilitySnapshot};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ExternalId(String);
