@@ -130,4 +130,5 @@
     <include file="0116-architecture-deployment-binding.sql" relativeToChangelogFile="true"/>
     <include file="0117-environment-verification-lease.sql" relativeToChangelogFile="true"/>
     <include file="0118-deployment-secret-ref.sql" relativeToChangelogFile="true"/>
+    <include file="0119-commit-comment-diff-anchor.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

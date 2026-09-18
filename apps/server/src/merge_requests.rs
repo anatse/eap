@@ -118,7 +118,7 @@ use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
 use git::{GitBackend, MergeStrategy, Signature};
 use metadata::merge_gate;
-use metadata::{AgentRunStatus, MergeRequest, MergeRequestStatus, MrReview, ReviewState};
+use metadata::{AgentRunStatus, DiffSide, MergeRequest, MergeRequestStatus, MrReview, ReviewState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -610,8 +610,7 @@ async fn mark_source_branch_dirty_for_conformance(state: &AppState, source_repo_
     }
 }
 
-/// Backlog item 4 (tasks/impove_05_09.md), the consumption half of
-/// backlog item 3's own `repo_default_reviewers` setting: a newly-opened
+/// Backlog item 4 (tasks/impove_05_09.md): a newly-opened
 /// merge request starts with every one of its *target* repo's default
 /// reviewers already on its own requested-reviewer list -- scoped to
 /// `target_repo_id`, not `source_repo_id` (the same repo `branch_protection`'s
@@ -1832,7 +1831,11 @@ pub async fn get_mr_commits(State(state): State<AppState>, headers: HeaderMap, P
 /// file changed in between (a real limitation, same class every code
 /// review tool solves with diff-position remapping) — but for the
 /// common case of a file untouched by later commits, the old line
-/// number is still the right one.
+/// number is still the right one. `review-work-items` task 2.1 adds a
+/// real diff anchor an agent/UI can compose against explicitly
+/// (`create_mr_comment` below); this walk's own remapping limitation is
+/// unchanged and unaffected -- a new anchored comment is never inferred
+/// from a bare sha the way this listing's own union already is.
 pub async fn get_mr_comments(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let target_repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, target_repo_id, Action::Read).await {
@@ -1870,14 +1873,56 @@ pub async fn get_mr_comments(State(state): State<AppState>, headers: HeaderMap, 
     Json(comments).into_response()
 }
 
+/// True when `line..=line_end` is a real position range on `side` of
+/// some hunk of `path` in `files` — i.e. the anchor names an actual row
+/// of the diff, not just a number inside its file. Unified-diff hunk
+/// headers already give a side's positions as one contiguous run
+/// (`old_start..old_start+old_lines`, `new_start..new_start+new_lines`:
+/// `old_lines`/`new_lines` count exactly the context+removed / context
+/// +added lines respectively), so containment within one hunk's own
+/// range is sufficient — no need to walk individual lines. Deliberately
+/// requires both ends inside the *same* hunk: a range that only looks
+/// contiguous by jumping hunks would anchor to a stretch of the file the
+/// diff never actually showed as one piece.
+fn anchor_range_in_diff(files: &[git::FileChange], path: &str, side: DiffSide, line: i32, line_end: i32) -> bool {
+    files.iter().filter(|f| f.path == path).any(|f| {
+        f.hunks.iter().any(|h| {
+            let (start, len) = match side {
+                DiffSide::Old => (h.old_start, h.old_lines),
+                DiffSide::New => (h.new_start, h.new_lines),
+            };
+            if len == 0 {
+                return false;
+            }
+            let start = start as i32;
+            let end = start + len as i32 - 1;
+            line >= start && line_end <= end
+        })
+    })
+}
+
 /// `POST /repos/{id}/merge-requests/{mr_id}/comments` — a comment on the
-/// merge request as a whole, not anchored to any particular commit
-/// (`agent-task-orchestration` task 4.1). Sibling of `commit_comments::
-/// create_comment`, sharing its request/response shapes exactly; only
-/// the target differs (`CommentTarget::MergeRequest` here, `Commit`
-/// there). `file_path`/`line` make no sense without a commit to anchor
-/// them to, so this endpoint refuses both rather than silently ignoring
-/// them.
+/// merge request as a whole (`agent-task-orchestration` task 4.1), or,
+/// since `review-work-items` task 2.1, one anchored to a specific line
+/// of a specific diff: `file_path`/`line`(`line_end`) plus `diff_base_sha`
+/// /`diff_head_sha`/`side` together (`commit_comments::parse_anchor_fields`).
+/// Sibling of `commit_comments::create_comment`, sharing its request/
+/// response shapes; only the target differs (`CommentTarget::MergeRequest`
+/// here, `Commit` there).
+///
+/// The anchor is verified against the real diff between the given base
+/// and head, computed fresh here (not assumed to be the MR's *current*
+/// tips — a reviewer may still be looking at an earlier push): the path
+/// must appear in it, and the line (range) must be a real position on
+/// the given side of one of its hunks (`anchor_range_in_diff`). An
+/// unresolvable base/head pair (never imported, or since garbage
+/// collected) is refused the same as any other invalid anchor, not
+/// silently accepted — this is a known limit, not yet the full
+/// diff-position remapping across a later push that task 2.2 owns.
+///
+/// `file_path`/`line` without a full anchor, or an anchor without
+/// `file_path`/`line`, are both refused — see `parse_anchor_fields` and
+/// the checks below for exactly which combinations are accepted.
 pub async fn create_mr_comment(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1896,17 +1941,63 @@ pub async fn create_mr_comment(
     if req.body.is_empty() {
         return error_response(Error::InvalidInput("body must not be empty".to_string()));
     }
-    if req.file_path.is_some() || req.line.is_some() {
-        return error_response(Error::InvalidInput("file_path and line are not meaningful on a merge-request-level comment".to_string()));
+    if req.file_path.is_some() != req.line.is_some() {
+        return error_response(Error::InvalidInput(
+            "file_path and line must both be set (an anchored comment) or both omitted (a merge-request-level comment)".to_string(),
+        ));
+    }
+    let anchor_fields = match crate::commit_comments::parse_anchor_fields(&req) {
+        Ok(parsed) => parsed,
+        Err(e) => return error_response(e),
+    };
+    if anchor_fields.base_sha.is_some() != req.file_path.is_some() {
+        return error_response(Error::InvalidInput(
+            "an anchor (diff_base_sha/diff_head_sha/side) requires file_path and line, and vice versa".to_string(),
+        ));
     }
     let (category, severity) = match crate::commit_comments::parse_classification(req.category.as_deref(), req.severity.as_deref()) {
         Ok(parsed) => parsed,
         Err(e) => return error_response(e),
     };
 
+    let anchor = match (&anchor_fields.base_sha, &anchor_fields.head_sha, anchor_fields.side) {
+        (Some(base_sha), Some(head_sha), Some(side)) => {
+            let line = req.line.expect("checked above: file_path.is_some() == line.is_some(), and anchor requires file_path");
+            let line_end = req.line_end.unwrap_or(line);
+            let diff = match state.git_backend.diff_tree(target_repo_id, base_sha.clone(), head_sha.clone(), git::DiffBudget::default()).await {
+                Ok(diff) => diff,
+                Err(e) => {
+                    return error_response(Error::InvalidInput(format!(
+                        "diff anchor could not be resolved (diff_base_sha {base_sha}, diff_head_sha {head_sha}): {e}"
+                    )))
+                }
+            };
+            let path = req.file_path.as_deref().expect("checked above: anchor requires file_path");
+            if !anchor_range_in_diff(&diff.files, path, side, line, line_end) {
+                return error_response(Error::InvalidInput(format!(
+                    "diff_base_sha/diff_head_sha's diff has no {side_str} line {line}..={line_end} at {path:?}",
+                    side_str = side.as_str()
+                )));
+            }
+            Some(metadata::DiffAnchor { base_sha, head_sha, side, line_end: req.line_end })
+        }
+        _ => None,
+    };
+
     match state
         .commit_comments
-        .create_comment(Uuid::new_v4(), target_repo_id, metadata::CommentTarget::MergeRequest(mr_id), &claims.subject, &req.body, None, None, category, severity)
+        .create_comment(
+            Uuid::new_v4(),
+            target_repo_id,
+            metadata::CommentTarget::MergeRequest(mr_id),
+            &claims.subject,
+            &req.body,
+            req.file_path.as_deref(),
+            req.line,
+            category,
+            severity,
+            anchor,
+        )
         .await
     {
         Ok(comment) => {
@@ -1918,5 +2009,76 @@ pub async fn create_mr_comment(
             (StatusCode::CREATED, Json(crate::commit_comments::CommitCommentResponse::from(comment))).into_response()
         }
         Err(e) => error_response(e),
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    fn hunk(old_start: u32, old_lines: u32, new_start: u32, new_lines: u32) -> git::DiffHunk {
+        git::DiffHunk { old_start, old_lines, new_start, new_lines, lines: Vec::new() }
+    }
+
+    fn file(path: &str, hunks: Vec<git::DiffHunk>) -> git::FileChange {
+        git::FileChange {
+            path: path.to_string(),
+            kind: git::ChangeKind::Modified,
+            old_oid: None,
+            new_oid: None,
+            is_binary: false,
+            hunks,
+            truncated: false,
+        }
+    }
+
+    /// `f.txt` changed at old line 2 / new line 2, one line of context on
+    /// either side (`@@ -1,3 +1,3 @@`, matching the real `f.txt` change
+    /// `get_mr_diff_over_budget_...`'s own fixture already uses).
+    fn single_hunk_files() -> Vec<git::FileChange> {
+        vec![file("f.txt", vec![hunk(1, 3, 1, 3)])]
+    }
+
+    #[test]
+    fn a_line_inside_the_hunk_on_the_requested_side_is_a_real_position() {
+        let files = single_hunk_files();
+        assert!(anchor_range_in_diff(&files, "f.txt", DiffSide::New, 2, 2));
+        assert!(anchor_range_in_diff(&files, "f.txt", DiffSide::Old, 2, 2));
+        // The full 3-line hunk range, both ends inclusive.
+        assert!(anchor_range_in_diff(&files, "f.txt", DiffSide::New, 1, 3));
+    }
+
+    #[test]
+    fn a_line_number_outside_every_hunk_is_not_a_real_position() {
+        let files = single_hunk_files();
+        assert!(!anchor_range_in_diff(&files, "f.txt", DiffSide::New, 4, 4), "line 4 is past this hunk's own new_start+new_lines-1");
+        assert!(!anchor_range_in_diff(&files, "f.txt", DiffSide::Old, 0, 0), "line 0 is before this hunk's own old_start");
+    }
+
+    #[test]
+    fn a_range_spanning_past_one_hunk_into_the_next_is_rejected_even_though_each_end_is_individually_valid() {
+        // Two separate hunks in the same file: lines 1-2 and lines 10-11
+        // (new side). Line 2 and line 10 are each individually real
+        // positions, but 2..=10 never appeared as one contiguous piece of
+        // the diff -- the whole point of requiring both ends in the same
+        // hunk.
+        let files = vec![file("f.txt", vec![hunk(1, 2, 1, 2), hunk(9, 2, 9, 2)])];
+        assert!(anchor_range_in_diff(&files, "f.txt", DiffSide::New, 1, 2));
+        assert!(anchor_range_in_diff(&files, "f.txt", DiffSide::New, 9, 10));
+        assert!(!anchor_range_in_diff(&files, "f.txt", DiffSide::New, 2, 10));
+    }
+
+    #[test]
+    fn a_pure_addition_has_no_old_side_position_at_all() {
+        // A newly added file: `git diff` hunk header `@@ -0,0 +1,3 @@`.
+        let files = vec![file("new.txt", vec![hunk(0, 0, 1, 3)])];
+        assert!(anchor_range_in_diff(&files, "new.txt", DiffSide::New, 1, 3));
+        assert!(!anchor_range_in_diff(&files, "new.txt", DiffSide::Old, 1, 1), "an added file's diff has no old-side line at all (old_lines = 0)");
+    }
+
+    #[test]
+    fn the_wrong_path_never_matches_another_files_hunks() {
+        let files = single_hunk_files();
+        assert!(!anchor_range_in_diff(&files, "other.txt", DiffSide::New, 2, 2));
     }
 }
