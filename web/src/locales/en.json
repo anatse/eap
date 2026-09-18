@@ -303,6 +303,9 @@
     }
   },
   "mr_detail_page": {
+    "reply": "Reply",
+    "reply_send": "Send",
+    "reply_cancel": "Cancel",
     "outdated_position": "Outdated",
     "outdated_position_hint": "The diff changed; this line no longer exists at this position. Not a sign the remark is resolved.",
     "draft": "(draft)",

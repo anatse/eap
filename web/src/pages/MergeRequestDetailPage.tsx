@@ -32,6 +32,7 @@ import {
   getCurrentUser,
   getMergeRequest,
   getMrComments,
+  createMrComment,
   getMrCommits,
   getMrDiff,
   listCheckRuns,
@@ -585,6 +586,7 @@ export function MergeRequestDetailPage() {
                 checkRuns={checkRuns}
                 reviewPending={reviewPending}
                 onReview={(state) => void submit(state)}
+                onReplied={() => void load()}
                 onConvertToTask={(comment) =>
                   openCreateTaskDialog({
                     title: firstLine(comment.body).slice(0, 120),
@@ -675,6 +677,7 @@ function OverviewTab({
   reviewPending,
   onReview,
   onConvertToTask,
+  onReplied,
 }: {
   repoId: string;
   mrId: string;
@@ -686,6 +689,7 @@ function OverviewTab({
   reviewPending: boolean;
   onReview: (state: "approved" | "changes_requested") => void;
   onConvertToTask: (comment: CommitComment) => void;
+  onReplied: () => void;
 }) {
   const { t } = useTranslation();
   const activity = buildActivity(commits, comments, checkRuns, reviews);
@@ -720,7 +724,7 @@ function OverviewTab({
         {activity && activity.length > 0 && (
           <ul className="flex flex-col gap-3">
             {activity.map((event) => (
-              <ActivityRow key={`${event.kind}-${activityKey(event)}`} repoId={repoId} event={event} onConvertToTask={onConvertToTask} />
+              <ActivityRow key={`${event.kind}-${activityKey(event)}`} repoId={repoId} mrId={mrId} event={event} onConvertToTask={onConvertToTask} onReplied={onReplied} />
             ))}
           </ul>
         )}
@@ -742,8 +746,24 @@ function activityKey(event: ActivityEvent): string {
   }
 }
 
-function ActivityRow({ repoId, event, onConvertToTask }: { repoId: string; event: ActivityEvent; onConvertToTask: (comment: CommitComment) => void }) {
+function ActivityRow({
+  repoId,
+  mrId,
+  event,
+  onConvertToTask,
+  onReplied,
+}: {
+  repoId: string;
+  mrId: string;
+  event: ActivityEvent;
+  onConvertToTask: (comment: CommitComment) => void;
+  onReplied: () => void;
+}) {
   const { t, i18n } = useTranslation();
+  const [replying, setReplying] = useState(false);
+  const [replyBody, setReplyBody] = useState("");
+  const [replyBusy, setReplyBusy] = useState(false);
+  const [replyError, setReplyError] = useState<string | null>(null);
   const usersBySub = useUserDirectory();
   const at = new Date(event.at);
 
@@ -770,7 +790,7 @@ function ActivityRow({ repoId, event, onConvertToTask }: { repoId: string; event
 
   if (event.kind === "comment") {
     return (
-      <li className={`flex items-start gap-2 rounded-md p-1.5 text-sm ${event.comment.severity === "blocking" ? "border border-destructive/40 bg-destructive/5" : ""}`}>
+      <li className={`flex items-start gap-2 rounded-md p-1.5 text-sm ${event.comment.parent_id ? "ml-6 border-l-2 border-muted pl-3" : ""} ${event.comment.severity === "blocking" ? "border border-destructive/40 bg-destructive/5" : ""}`}>
         <MessageSquare className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
           <p className="mb-0.5 flex flex-wrap items-center gap-1.5">
@@ -789,6 +809,41 @@ function ActivityRow({ repoId, event, onConvertToTask }: { repoId: string; event
             <CommentClassificationBadge category={event.comment.category} severity={event.comment.severity} />
           </p>
           <Markdown className="text-xs text-muted-foreground">{event.comment.body}</Markdown>
+          {!event.comment.mr_id ? null : !replying ? (
+            <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => setReplying(true)}>
+              {t("mr_detail_page.reply")}
+            </Button>
+          ) : (
+            <div className="mt-1 flex flex-col gap-1">
+              <Textarea value={replyBody} onChange={(e) => setReplyBody(e.target.value)} rows={2} className="text-xs" />
+              {replyError && <p className="text-xs text-destructive">{replyError}</p>}
+              <div className="flex gap-2">
+                <Button
+                  size="sm"
+                  disabled={replyBusy || replyBody.trim() === ""}
+                  onClick={async () => {
+                    setReplyBusy(true);
+                    setReplyError(null);
+                    try {
+                      await createMrComment(repoId, mrId, replyBody.trim(), undefined, undefined, undefined, event.comment.id);
+                      setReplyBody("");
+                      setReplying(false);
+                      onReplied();
+                    } catch (e) {
+                      setReplyError(String(e));
+                    } finally {
+                      setReplyBusy(false);
+                    }
+                  }}
+                >
+                  {t("mr_detail_page.reply_send")}
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setReplying(false)}>
+                  {t("mr_detail_page.reply_cancel")}
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
         <Button variant="ghost" size="sm" title={t("mr_detail_page.convert_to_task")} onClick={() => onConvertToTask(event.comment)}>
           <ListTodo className="size-3.5" />
