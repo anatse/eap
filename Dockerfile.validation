@@ -76,7 +76,7 @@ RUN rustup target add x86_64-unknown-linux-musl && \
     env CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= cargo install wasm-pack && \
     rustup component add clippy rustfmt && \
     rustup toolchain install nightly && \
-    rustup +nightly component add miri ls-lint && \
+    rustup +nightly component add miri && \
     env CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= cargo install cargo-audit cargo-auditable cargo-fuzz cargo-geiger && \
     rm -rf "$RUSTUP_HOME/toolchains/"*/share/doc \
            "$RUSTUP_HOME/toolchains/"*/share/man \
