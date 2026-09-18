@@ -554,8 +554,10 @@ impl KubernetesJobClient {
     }
 }
 
-fn is_already_exists(error: &kube::Error) -> bool {
-    matches!(error, kube::Error::Api(response) if response.code == 409)
+fn is_already_exists(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<kube::Error>()
+        .is_some_and(|error| matches!(error, kube::Error::Api(response) if response.code == 409))
 }
 
 fn label_value(operation_key: &str) -> String {
