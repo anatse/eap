@@ -6166,6 +6166,83 @@ rules:
         assert_eq!(mcp_big["hunks"].as_array().unwrap().len(), 0, "MCP must not materialize over-budget content either: {mcp_diff}");
     }
 
+    /// `review-work-items` task 2.2 (REQ-CR-007/008): after the source
+    /// branch moves on, `GET .../merge-requests/{id}/comments` places each
+    /// diff-anchored comment in the *current* diff. A line that survived
+    /// (as context) is `moved` to its new number; a line the later push
+    /// rewrote is `outdated` -- never silently treated as resolved -- and
+    /// the stored anchor is untouched.
+    #[tokio::test]
+    async fn mr_comments_report_a_moved_and_an_outdated_position_after_the_source_branch_moves_on() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("mrremaptest-{}", Uuid::new_v4().simple())).await;
+        let bare = bare_repo_path.to_str().unwrap();
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(work.path().join("f.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "root"], w).await;
+        run_git(&["push", bare, "main"], w).await;
+        let base_sha = rev_parse(w, "main").await;
+
+        run_git(&["checkout", "-b", "feature"], w).await;
+        std::fs::write(work.path().join("f.txt"), "l1\nL2\nl3\nl4\nl5\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "edit line 2"], w).await;
+        run_git(&["push", bare, "feature"], w).await;
+        let head_sha = rev_parse(w, "feature").await;
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+        let (status, mr) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/merge-requests"),
+            serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "edit" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{mr}");
+        let mr_id = mr["id"].as_str().unwrap();
+
+        let anchored = |line: i32, body: &str| {
+            serde_json::json!({ "body": body, "file_path": "f.txt", "line": line, "diff_base_sha": base_sha, "diff_head_sha": head_sha, "side": "new" })
+        };
+        let (status, rewritten) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments"), anchored(2, "on the edited line")).await;
+        assert_eq!(status, StatusCode::CREATED, "{rewritten}");
+        let (status, kept) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments"), anchored(5, "on an untouched line")).await;
+        assert_eq!(status, StatusCode::CREATED, "{kept}");
+
+        // Same tip: nothing has moved yet.
+        let (status, before) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments")).await;
+        assert_eq!(status, StatusCode::OK, "{before}");
+        assert!(before.as_array().unwrap().iter().all(|c| c["position"]["state"] == "same"), "{before}");
+
+        // A later push: a new first line shifts everything down, and line 2 is rewritten again.
+        std::fs::write(work.path().join("f.txt"), "l0\nl1\nLL2\nl3\nl4\nl5\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "shift and rewrite"], w).await;
+        run_git(&["push", bare, "feature"], w).await;
+
+        let (status, after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments")).await;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        let find = |id: &serde_json::Value| after.as_array().unwrap().iter().find(|c| c["id"] == *id).unwrap().clone();
+        let rewritten_after = find(&rewritten["id"]);
+        let kept_after = find(&kept["id"]);
+        assert_eq!(rewritten_after["position"]["state"], "outdated", "a rewritten line must be outdated, not resolved: {rewritten_after}");
+        assert_eq!(rewritten_after["line"], 2, "the stored anchor must not move: {rewritten_after}");
+        assert_eq!(kept_after["position"]["state"], "moved", "{kept_after}");
+        assert_eq!(kept_after["position"]["line"], 6, "{kept_after}");
+        assert_eq!(kept_after["line"], 5, "the stored anchor must not move: {kept_after}");
+    }
+
     /// Follow-up to bounded-diff-budget task 2.3 (found live, filed as
     /// `e47a90a0`): `get_workspace_context`'s own per-repository diff was
     /// left calling `DiffBudget::unlimited()` when 2.3 bounded
