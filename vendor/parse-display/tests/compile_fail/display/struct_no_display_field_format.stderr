@@ -1,0 +1,16 @@
+error[E0277]: `NoDisplay` doesn't implement `std::fmt::Display`
+ --> tests/compile_fail/display/struct_no_display_field_format.rs:6:11
+  |
+5 | #[derive(Display)]
+  |          ------- in this derive macro expansion
+6 | #[display("{x}")]
+  |           ^^^^^ `NoDisplay` cannot be formatted with the default formatter
+  |
+help: the trait `std::fmt::Display` is not implemented for `NoDisplay`
+ --> tests/compile_fail/display/struct_no_display_field_format.rs:3:1
+  |
+3 | struct NoDisplay;
+  | ^^^^^^^^^^^^^^^^
+  = note: in format strings you may be able to use `{:?}` (or {:#?} for pretty-print) instead
+  = note: required for `&NoDisplay` to implement `std::fmt::Display`
+  = note: this error originates in the macro `$crate::format_args` which comes from the expansion of the derive macro `Display` (in Nightly builds, run with -Z macro-backtrace for more info)

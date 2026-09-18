@@ -1,0 +1,5 @@
+error: invalid display format.
+ --> tests/compile_fail/display/invalid_format.rs:3:11
+  |
+3 | #[display("{x")]
+  |           ^^^^
