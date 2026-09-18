@@ -78,7 +78,7 @@ pub use working_agreement::{
 pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation, PostgresCheckRunRepository};
 pub use context_pack::{ContextPack, ContextPackRepository, NewContextPack, PostgresContextPackRepository};
 pub use checkpoint::{Checkpoint, CheckpointArtifact, CheckpointRepository, CheckpointState, NewCheckpoint, PostgresCheckpointRepository};
-pub use commit_comment::{CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, PostgresCommitCommentRepository};
+pub use commit_comment::{CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository};
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};
 pub use external_operation::{ExternalOperation, ExternalOperationRepository, ExternalOperationStatus, PostgresExternalOperationRepository};
@@ -748,7 +748,7 @@ mod tests {
     /// (`IMPLEMENTATION_PRINCIPLES.md` §4b).
     const MIGRATION_0034: &str = include_str!("../../../db/changelogs/0034-unclaimed-org-repo-backfill.sql");
 
-    /// NF-11 (`tasks/new_features_plan.md` §3.1): the DoD's own test, "no
+    /// NF-11 (`tasks/new_features_plan.md`): the DoD's own test, "no
     /// repository row has a null org_id after the backfill," proven by
     /// running `0034`'s own two changesets -- read from the file itself
     /// (`MIGRATION_0034`, via `test_support::extract_changeset`), not a
