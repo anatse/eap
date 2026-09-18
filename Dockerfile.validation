@@ -8,7 +8,10 @@ RUN apt-get update && \
         ca-certificates \
         clang \
         git \
+        libclang-dev \
         libssl-dev \
+        llvm \
+        llvm-dev \
         lsb-release \
         make \
         musl-tools \
@@ -17,13 +20,6 @@ RUN apt-get update && \
         wget \
         build-essential \
     && rm -rf /var/lib/apt/lists/*
-
-RUN wget -O /tmp/llvm.sh https://apt.llvm.org/llvm.sh && \
-    chmod +x /tmp/llvm.sh && \
-    /tmp/llvm.sh 20 && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends libclang-20-dev && \
-    rm -rf /var/lib/apt/lists/* /tmp/llvm.sh
 
 RUN wget -q https://musl.cc/x86_64-linux-musl-cross.tgz && \
     tar -xzf x86_64-linux-musl-cross.tgz -C /opt && \
@@ -42,6 +38,7 @@ ENV PREFIX=/musl \
     BZIP2_INCLUDE_DIR=/musl/include \
     OPENSSL_STATIC=1 \
     OPENSSL_DIR=/musl \
+    LIBCLANG_PATH=/usr/lib/llvm-21/lib \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     SSL_CERT_DIR=/etc/ssl/certs \
     RUSTFLAGS=-C\ target-feature=+crt-static \
