@@ -50,7 +50,7 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use common::{Error, RepoId};
 use metadata::{AgentRunStatus, AgentRunUsageReport, ExternalOperation, ExternalOperationStatus};
@@ -157,10 +157,10 @@ pub async fn record_intent(State(state): State<AppState>, headers: HeaderMap, Pa
     }
     let token = {
         let mut bytes = [0u8; 32];
-        rand::rng().fill_bytes(&mut bytes);
+        rand::rng().fill(&mut bytes);
         URL_SAFE_NO_PAD.encode(bytes)
     };
-    let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+    let token_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()));
     let expires_at = Utc::now() + Duration::hours(24);
     match state
         .external_operations
@@ -192,7 +192,7 @@ pub async fn callback(
     Json(req): Json<CallbackRequest>,
 ) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
-    let token_hash = format!("{:x}", Sha256::digest(req.token.as_bytes()));
+    let token_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(req.token.as_bytes()));
     let operation = match state.external_operations.consume_callback_token(repo_id, &operation_id, &token_hash, Utc::now()).await {
         Ok(operation) => operation,
         Err(e) => return error_response(e),
