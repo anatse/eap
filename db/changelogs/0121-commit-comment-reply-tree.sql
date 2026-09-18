@@ -7,7 +7,7 @@
 -- `parent_id` is the comment this one directly replies to -- `NULL` for
 -- a root comment (a comment that starts its own discussion, exactly as
 -- every comment was before this task). `root_id` is `NULL` for a root
--- comment too (its own id already *is* the root -- no self-referencing
+-- as well (its own id already *is* the root -- no self-referencing
 -- default needed) and the real root's id for every reply, however deep
 -- the reply chain, so a reader can always find "which discussion does
 -- this belong to" and "what does the root itself say" with a single
