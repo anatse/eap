@@ -66,6 +66,9 @@ pub struct ExternalOperation {
     pub status: ExternalOperationStatus,
     pub external_job_id: Option<String>,
     pub provenance: Option<String>,
+    pub callback_token_hash: Option<String>,
+    pub callback_token_expires_at: Option<DateTime<Utc>>,
+    pub callback_token_used_at: Option<DateTime<Utc>>,
     /// task 2.6: the one Agent Run (and the checkpoint it should resume
     /// from) waiting on this operation's own resolution. `None` for an
     /// operation nobody is parked on -- 2.5's own original scope.
@@ -98,9 +101,13 @@ pub trait ExternalOperationRepository: Send + Sync {
         scope: &str,
         permission: &str,
         params_digest: &str,
+        callback_token_hash: Option<&str>,
+        callback_token_expires_at: Option<DateTime<Utc>>,
     ) -> Result<ExternalOperation>;
 
     async fn get(&self, repo_id: RepoId, operation_id: &str) -> Result<ExternalOperation>;
+
+    async fn consume_callback_token(&self, repo_id: RepoId, operation_id: &str, token_hash: &str, now: DateTime<Utc>) -> Result<ExternalOperation>;
 
     /// `agent-work-continuity` task 2.7 (REQ-AWC-009): the concrete
     /// object a `waiting_external` Agent Run is actually parked on, so a
@@ -168,6 +175,9 @@ struct Row {
     status: String,
     external_job_id: Option<String>,
     provenance: Option<String>,
+    callback_token_hash: Option<String>,
+    callback_token_expires_at: Option<DateTime<Utc>>,
+    callback_token_used_at: Option<DateTime<Utc>>,
     waiting_run_id: Option<Uuid>,
     waiting_checkpoint_id: Option<Uuid>,
     reconcile_attempts: i32,
@@ -191,6 +201,9 @@ fn row_to_operation(row: Row) -> Result<ExternalOperation> {
         status: ExternalOperationStatus::parse(&row.status)?,
         external_job_id: row.external_job_id,
         provenance: row.provenance,
+        callback_token_hash: row.callback_token_hash,
+        callback_token_expires_at: row.callback_token_expires_at,
+        callback_token_used_at: row.callback_token_used_at,
         waiting_run_id: row.waiting_run_id,
         waiting_checkpoint_id: row.waiting_checkpoint_id,
         reconcile_attempts: row.reconcile_attempts,
@@ -203,7 +216,7 @@ fn row_to_operation(row: Row) -> Result<ExternalOperation> {
 }
 
 const COLUMNS: &str = "id, repo_id, task_id, operation_id, dedup_key, scope, permission, params_digest, status, external_job_id, provenance, \
-                       waiting_run_id, waiting_checkpoint_id, reconcile_attempts, next_reconcile_at, reconcile_deadline_at, cancelled_at, created_at, updated_at";
+                       callback_token_hash, callback_token_expires_at, callback_token_used_at, waiting_run_id, waiting_checkpoint_id, reconcile_attempts, next_reconcile_at, reconcile_deadline_at, cancelled_at, created_at, updated_at";
 
 #[async_trait]
 impl ExternalOperationRepository for PostgresExternalOperationRepository {
@@ -217,6 +230,8 @@ impl ExternalOperationRepository for PostgresExternalOperationRepository {
         scope: &str,
         permission: &str,
         params_digest: &str,
+        callback_token_hash: Option<&str>,
+        callback_token_expires_at: Option<DateTime<Utc>>,
     ) -> Result<ExternalOperation> {
         let query = format!(
             "INSERT INTO external_operation (id, repo_id, task_id, operation_id, dedup_key, scope, permission, params_digest, status) \
@@ -231,9 +246,28 @@ impl ExternalOperationRepository for PostgresExternalOperationRepository {
             .bind(scope)
             .bind(permission)
             .bind(params_digest)
+            .bind(callback_token_hash)
+            .bind(callback_token_expires_at)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
+        row_to_operation(row)
+    }
+
+    async fn consume_callback_token(&self, repo_id: RepoId, operation_id: &str, token_hash: &str, now: DateTime<Utc>) -> Result<ExternalOperation> {
+        let query = format!(
+            "UPDATE external_operation SET callback_token_used_at = $4, updated_at = now()              WHERE repo_id = $1 AND operation_id = $2 AND callback_token_hash = $3                AND callback_token_used_at IS NULL AND callback_token_expires_at > $4
+             RETURNING {COLUMNS}"
+        );
+        let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .bind(repo_id.as_uuid())
+            .bind(operation_id)
+            .bind(token_hash)
+            .bind(now)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?
+            .ok_or_else(|| Error::Forbidden("invalid, expired, or already-used callback token".to_string()))?;
         row_to_operation(row)
     }
 
@@ -406,7 +440,7 @@ mod tests {
         let repo_id = make_repo(&pool).await;
         let repo = PostgresExternalOperationRepository::new(pool);
 
-        let op = repo.record_intent(Uuid::new_v4(), repo_id, None, "op-1", "dedup-1", "dev", "deploy", "sha256:abc").await.unwrap();
+        let op = repo.record_intent(Uuid::new_v4(), repo_id, None, "op-1", "dedup-1", "dev", "deploy", "sha256:abc", None, None).await.unwrap();
         assert_eq!(op.status, ExternalOperationStatus::IntentRecorded);
         assert!(op.waiting_run_id.is_none());
 
@@ -419,7 +453,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let repo = PostgresExternalOperationRepository::new(pool.clone());
-        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-1", "dedup-1", "dev", "deploy", "sha256:abc").await.unwrap();
+        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-1", "dedup-1", "dev", "deploy", "sha256:abc", None, None).await.unwrap();
         repo.set_status(repo_id, "op-1", ExternalOperationStatus::Submitted, Some("job-9"), Some("op-1")).await.unwrap();
 
         let (run_id, checkpoint_id) = make_waiting_run_and_checkpoint(&pool, repo_id).await;
@@ -435,7 +469,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let repo = PostgresExternalOperationRepository::new(pool.clone());
-        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-1", "dedup-1", "dev", "deploy", "sha256:abc").await.unwrap();
+        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-1", "dedup-1", "dev", "deploy", "sha256:abc", None, None).await.unwrap();
         let (run_id, checkpoint_id) = make_waiting_run_and_checkpoint(&pool, repo_id).await;
 
         assert_eq!(repo.find_by_waiting_run(run_id).await.unwrap(), None, "a run not yet parked on anything must not be matched by an unrelated row");
@@ -459,22 +493,22 @@ mod tests {
 
         // Due: waiting, submitted, past its own next_reconcile_at.
         let (due_run, due_checkpoint) = make_waiting_run_and_checkpoint(&pool, repo_id).await;
-        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-due", "dedup-due", "dev", "deploy", "sha256:a").await.unwrap();
+        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-due", "dedup-due", "dev", "deploy", "sha256:a", None, None).await.unwrap();
         repo.set_status(repo_id, "op-due", ExternalOperationStatus::Submitted, None, None).await.unwrap();
         repo.mark_waiting(repo_id, "op-due", due_run, due_checkpoint, now - Duration::seconds(1), now + Duration::hours(1)).await.unwrap();
 
         // Not due yet.
         let (future_run, future_checkpoint) = make_waiting_run_and_checkpoint(&pool, repo_id).await;
-        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-future", "dedup-future", "dev", "deploy", "sha256:b").await.unwrap();
+        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-future", "dedup-future", "dev", "deploy", "sha256:b", None, None).await.unwrap();
         repo.set_status(repo_id, "op-future", ExternalOperationStatus::Submitted, None, None).await.unwrap();
         repo.mark_waiting(repo_id, "op-future", future_run, future_checkpoint, now + Duration::hours(1), now + Duration::hours(2)).await.unwrap();
 
         // No one is waiting on it -- 2.5's own original, un-parked shape.
-        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-unwaited", "dedup-unwaited", "dev", "deploy", "sha256:c").await.unwrap();
+        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-unwaited", "dedup-unwaited", "dev", "deploy", "sha256:c", None, None).await.unwrap();
 
         // Due by schedule but cancelled.
         let (cancelled_run, cancelled_checkpoint) = make_waiting_run_and_checkpoint(&pool, repo_id).await;
-        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-cancelled", "dedup-cancelled", "dev", "deploy", "sha256:d").await.unwrap();
+        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-cancelled", "dedup-cancelled", "dev", "deploy", "sha256:d", None, None).await.unwrap();
         repo.set_status(repo_id, "op-cancelled", ExternalOperationStatus::Submitted, None, None).await.unwrap();
         repo.mark_waiting(repo_id, "op-cancelled", cancelled_run, cancelled_checkpoint, now - Duration::seconds(1), now + Duration::hours(1)).await.unwrap();
         repo.cancel(repo_id, "op-cancelled").await.unwrap();
@@ -495,7 +529,7 @@ mod tests {
         let repo = PostgresExternalOperationRepository::new(pool.clone());
         let now = Utc::now();
         let (run_id, checkpoint_id) = make_waiting_run_and_checkpoint(&pool, repo_id).await;
-        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-1", "dedup-1", "dev", "deploy", "sha256:a").await.unwrap();
+        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-1", "dedup-1", "dev", "deploy", "sha256:a", None, None).await.unwrap();
         repo.set_status(repo_id, "op-1", ExternalOperationStatus::Submitted, None, None).await.unwrap();
         repo.mark_waiting(repo_id, "op-1", run_id, checkpoint_id, now, now + Duration::hours(1)).await.unwrap();
 
@@ -518,7 +552,7 @@ mod tests {
         let repo = PostgresExternalOperationRepository::new(pool.clone());
         let now = Utc::now();
         let (run_id, checkpoint_id) = make_waiting_run_and_checkpoint(&pool, repo_id).await;
-        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-1", "dedup-1", "dev", "deploy", "sha256:a").await.unwrap();
+        repo.record_intent(Uuid::new_v4(), repo_id, None, "op-1", "dedup-1", "dev", "deploy", "sha256:a", None, None).await.unwrap();
         repo.set_status(repo_id, "op-1", ExternalOperationStatus::Submitted, None, None).await.unwrap();
         repo.mark_waiting(repo_id, "op-1", run_id, checkpoint_id, now, now + Duration::hours(1)).await.unwrap();
 
