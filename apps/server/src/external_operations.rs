@@ -50,7 +50,7 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rand::Rng;
+use rand::RngExt;
 use sha2::{Digest, Sha256};
 use common::{Error, RepoId};
 use metadata::{AgentRunStatus, AgentRunUsageReport, ExternalOperation, ExternalOperationStatus};
@@ -193,7 +193,7 @@ pub async fn callback(
 ) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     let token_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(req.token.as_bytes()));
-    let operation = match state.external_operations.consume_callback_token(repo_id, &operation_id, &token_hash, Utc::now()).await {
+    let _operation = match state.external_operations.consume_callback_token(repo_id, &operation_id, &token_hash, Utc::now()).await {
         Ok(operation) => operation,
         Err(e) => return error_response(e),
     };
