@@ -232,10 +232,6 @@ pub struct DueExternalOperation {
     pub repo_id: String,
     pub operation_id: String,
     pub dedup_key: String,
-    #[allow(dead_code)]
-    pub scope: String,
-    #[allow(dead_code)]
-    pub permission: String,
 }
 
 #[derive(Debug, Deserialize)]

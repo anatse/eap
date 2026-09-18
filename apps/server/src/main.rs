@@ -1843,26 +1843,6 @@ mod tests {
     use std::time::Duration;
     use tower::ServiceExt;
     use uuid::Uuid;
-
-    /// Every test that drains the outbox against the *real* Kafka broker
-    /// shares one process-wide `outbox` table (the ephemeral database is
-    /// memoized per test *binary*, not per test — `test_support`'s own
-    /// module doc). `drain_once` is intentionally global (the real relay
-    /// drains every repo's rows), so two such tests running concurrently
-    /// (the normal `cargo test` default) can race: one test's drain can
-    /// scoop up and send another test's row before that second test gets
-    /// to exercise its own "not yet sent" assertion. Held for the
-    /// duration of any test that calls `outbox::drain_once` with a real
-    /// producer, so those tests run one at a time relative to each other
-    /// without needing a new crate (`serial_test` et al.) for one gotcha.
-    // Currently unused: the tests that called `outbox::drain_once` with a
-    // real producer were themselves lost in the same main.rs shrink that
-    // dropped the test helpers this file restores (0164b703d) — restoring
-    // those tests is separate, larger, out-of-scope follow-up work; see
-    // task 0952191e's own scope note.
-    #[allow(dead_code)]
-    static OUTBOX_DRAIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     /// P1-11: every `build_state` call site needs a `VaultTransitConfig` —
     /// none of these tests exercise `SecretStore` directly (that's
     /// `crates/secrets`'s own test suite, against the same real dev-mode
@@ -2062,26 +2042,6 @@ mod tests {
             .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         (status, json)
     }
-
-    /// Currently unused: no PUT-route test currently calls it (its own
-    /// caller was lost in the same main.rs shrink this file restores from,
-    /// 0164b703d). Kept for parity with its sibling verbs
-    /// (`post_json_as`/`patch_json_as`/`delete_as`, all in active use) and
-    /// for whichever future or restored PUT-route test needs it.
-    #[allow(dead_code)]
-    async fn put_json_as(app: &Router, auth: Option<&str>, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
-        let mut builder = Request::builder().method("PUT").uri(uri).header("content-type", "application/json");
-        if let Some(auth) = auth {
-            builder = builder.header("authorization", auth);
-        }
-        let response = app.clone().oneshot(builder.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await.unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let json = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-        (status, json)
-    }
-
     /// Sends one real MCP `initialize` POST to `/mcp` and returns the
     /// `Mcp-Session-Id` the server assigns — every subsequent call in a
     /// session must carry it back, the same handshake a real MCP client
@@ -2559,49 +2519,7 @@ mod tests {
         test_task_tracker_url(),
     )
         .await
-    }
-
-    /// Prepares (but does not yet serve) the internal mTLS hooks listener a
-    /// test needs when it drives a real push whose hook side effects (REF
-    /// mirroring, `RepositoryUpdated` publication) the test asserts on —
-    /// the exact thing `main()` does, factored out here so tests don't
-    /// hand-roll it. Split from [`spawn_hook_listener`] because building
-    /// `AppState` needs this call's `callback_base_url` and
-    /// `client_paths` *before* the listener can actually be served
-    /// (`build_internal_app` takes a `State`).
-    ///
-    /// Currently unused: its callers were lost in the same main.rs shrink
-    /// this file restores test helpers from (0164b703d) — restoring those
-    /// tests is separate, out-of-scope follow-up work.
-    #[allow(dead_code)]
-    fn prepare_hook_listener() -> (std::net::TcpListener, internal_tls::HookTlsMaterial, String) {
-        let hook_tls = internal_tls::generate().expect("failed to generate test hook TLS material");
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind hook listener");
-        std_listener.set_nonblocking(true).expect("failed to set hook listener non-blocking");
-        let addr = std_listener.local_addr().unwrap();
-        let callback_base_url = format!("https://{addr}");
-        (std_listener, hook_tls, callback_base_url)
-    }
-
-    /// The other half of [`prepare_hook_listener`] — serves it, for the
-    /// life of the test binary (never explicitly stopped, same as every
-    /// other real-server test's main listener).
-    ///
-    /// Currently unused: see [`prepare_hook_listener`]'s own note.
-    #[allow(dead_code)]
-    fn spawn_hook_listener(std_listener: std::net::TcpListener, hook_tls: internal_tls::HookTlsMaterial, state: AppState) {
-        let server_config =
-            axum_server::tls_rustls::RustlsConfig::from_config(hook_tls.server_config.clone());
-        let server = axum_server::tls_rustls::from_tcp_rustls(std_listener, server_config)
-            .expect("failed to build test hook TLS server");
-        let app = build_internal_app(state);
-        tokio::spawn(async move {
-            let _keep_tls_material_alive = hook_tls;
-            server.serve(app.into_make_service()).await.expect("internal hooks test server error");
-        });
-    }
-
-    /// A root org plus a repository inside it, returning the org id, the
+    }    /// A root org plus a repository inside it, returning the org id, the
     /// bare repo's on-disk path, and the **org-qualified address** a git
     /// remote URL uses for it (`<org.ltree.path with slashes>/<repo path>`).
     async fn create_test_repo_in_new_org(state: &AppState) -> (common::OrgId, std::path::PathBuf, String) {
