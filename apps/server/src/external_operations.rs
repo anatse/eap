@@ -48,7 +48,10 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use rand::RngCore;
+use sha2::{Digest, Sha256};
 use common::{Error, RepoId};
 use metadata::{AgentRunStatus, AgentRunUsageReport, ExternalOperation, ExternalOperationStatus};
 use serde::{Deserialize, Serialize};
@@ -102,6 +105,8 @@ pub struct ExternalOperationResponse {
     pub cancelled_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_token: Option<String>,
 }
 
 impl From<ExternalOperation> for ExternalOperationResponse {
@@ -126,6 +131,7 @@ impl From<ExternalOperation> for ExternalOperationResponse {
             cancelled_at: op.cancelled_at,
             created_at: op.created_at,
             updated_at: op.updated_at,
+            callback_token: None,
         }
     }
 }
@@ -149,13 +155,54 @@ pub async fn record_intent(State(state): State<AppState>, headers: HeaderMap, Pa
     if req.operation_id.trim().is_empty() || req.dedup_key.trim().is_empty() {
         return error_response(Error::InvalidInput("operation_id and dedup_key must not be empty".to_string()));
     }
+    let token = {
+        let mut bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut bytes);
+        URL_SAFE_NO_PAD.encode(bytes)
+    };
+    let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+    let expires_at = Utc::now() + Duration::hours(24);
     match state
         .external_operations
-        .record_intent(Uuid::new_v4(), repo_id, req.task_id, &req.operation_id, &req.dedup_key, &req.scope, &req.permission, &req.params_digest)
+        .record_intent(Uuid::new_v4(), repo_id, req.task_id, &req.operation_id, &req.dedup_key, &req.scope, &req.permission, &req.params_digest, Some(&token_hash), Some(expires_at))
         .await
     {
-        Ok(op) => (StatusCode::CREATED, Json(ExternalOperationResponse::from(op))).into_response(),
+        Ok(op) => {
+            let mut response = ExternalOperationResponse::from(op);
+            response.callback_token = Some(token);
+            (StatusCode::CREATED, Json(response)).into_response()
+        },
         Err(e) => error_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CallbackRequest {
+    pub token: String,
+    pub external_job_id: String,
+    pub provenance: String,
+}
+
+/// Consumes the operation-scoped callback bearer exactly once. The callback
+/// only records that Jenkins reached the operation; the regular reconciler
+/// remains responsible for reading Jenkins' authoritative status.
+pub async fn callback(
+    State(state): State<AppState>,
+    Path((id, operation_id)): Path<(Uuid, String)>,
+    Json(req): Json<CallbackRequest>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let token_hash = format!("{:x}", Sha256::digest(req.token.as_bytes()));
+    let operation = match state.external_operations.consume_callback_token(repo_id, &operation_id, &token_hash, Utc::now()).await {
+        Ok(operation) => operation,
+        Err(e) => return error_response(e),
+    };
+    match state.external_operations.set_status(repo_id, &operation_id, ExternalOperationStatus::Submitted, Some(&req.external_job_id), Some(&req.provenance)).await {
+        Ok(updated) => Json(ExternalOperationResponse::from(updated)).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, operation_id, "callback token was consumed but operation status could not be recorded");
+            error_response(e)
+        }
     }
 }
 

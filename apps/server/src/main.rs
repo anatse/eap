@@ -1360,6 +1360,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/external-operations", post(external_operations::record_intent))
         .route("/repos/{id}/external-operations/{operation_id}", get(external_operations::get_operation))
         .route("/repos/{id}/external-operations/{operation_id}/submitted", post(external_operations::mark_submitted))
+        .route("/repos/{id}/external-operations/{operation_id}/callback", post(external_operations::callback))
         .route("/repos/{id}/external-operations/{operation_id}/wait", post(external_operations::wait))
         .route("/repos/{id}/external-operations/{operation_id}/reconcile-result", post(external_operations::reconcile_result))
         .route("/repos/{id}/external-operations/{operation_id}/cancel", post(external_operations::cancel))
