@@ -29,6 +29,50 @@ pub enum CommentTarget<'a> {
     MergeRequest(Uuid),
 }
 
+/// Which side of a diff hunk an anchored line belongs to — `old` for a
+/// removed/context line as shown on the base side, `new` for an
+/// added/context line as shown on the head side. `commit_comment.side`
+/// (`0119`) stores this as `TEXT CHECK (side IN ('old', 'new'))`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffSide {
+    Old,
+    New,
+}
+
+impl DiffSide {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DiffSide::Old => "old",
+            DiffSide::New => "new",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "old" => Ok(DiffSide::Old),
+            "new" => Ok(DiffSide::New),
+            other => Err(Error::Other(format!("unknown commit_comment.side {other:?} in a stored row"))),
+        }
+    }
+}
+
+/// `review-work-items` task 2.1 (design.md R1): the diff version a
+/// merge-request-anchored comment was composed against — base/head
+/// commit pair and which side of the diff the anchored line belongs to.
+/// `file_path`/`line` (existing parameters, not part of this struct)
+/// remain the anchor's path and range start; `line_end`, when set here,
+/// makes `line` the range start of a multi-line anchor instead of
+/// duplicating it. Only meaningful for [`CommentTarget::MergeRequest`] —
+/// `commit_comment_diff_anchor_chk` (`0119`) enforces that pairing at
+/// the database level, the same way severity-iff-issue already is.
+#[derive(Debug, Clone, Copy)]
+pub struct DiffAnchor<'a> {
+    pub base_sha: &'a Oid,
+    pub head_sha: &'a Oid,
+    pub side: DiffSide,
+    pub line_end: Option<i32>,
+}
+
 /// `agent-task-orchestration` task 4.1 (design.md): "просто комментарий,
 /// задача/улучшение, ошибка/риск," verbatim from the interview. Always
 /// optional — an ordinary human comment on a commit is not required to
@@ -107,6 +151,13 @@ pub struct CommitComment {
     pub line: Option<i32>,
     pub category: Option<CommentCategory>,
     pub severity: Option<CommentSeverity>,
+    /// The diff anchor's own fields — see [`DiffAnchor`]. All `None`
+    /// together for a comment with no diff anchor (every comment before
+    /// `0119`, and every commit-only comment since).
+    pub diff_base_sha: Option<Oid>,
+    pub diff_head_sha: Option<Oid>,
+    pub side: Option<DiffSide>,
+    pub line_end: Option<i32>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -132,6 +183,7 @@ pub trait CommitCommentRepository: Send + Sync {
         line: Option<i32>,
         category: Option<CommentCategory>,
         severity: Option<CommentSeverity>,
+        anchor: Option<DiffAnchor<'_>>,
     ) -> Result<CommitComment>;
 
     /// Oldest first — a comment thread's natural reading order.
@@ -163,6 +215,10 @@ type Row = (
     Option<i32>,
     Option<String>,
     Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i32>,
     DateTime<Utc>,
 );
 
@@ -178,11 +234,16 @@ fn row_to_comment(row: Row) -> Result<CommitComment> {
         line: row.7,
         category: row.8.as_deref().map(CommentCategory::parse).transpose()?,
         severity: row.9.as_deref().map(CommentSeverity::parse).transpose()?,
-        created_at: row.10,
+        diff_base_sha: row.10.map(Oid::new).transpose()?,
+        diff_head_sha: row.11.map(Oid::new).transpose()?,
+        side: row.12.as_deref().map(DiffSide::parse).transpose()?,
+        line_end: row.13,
+        created_at: row.14,
     })
 }
 
-const COMMENT_COLUMNS: &str = "id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, created_at";
+const COMMENT_COLUMNS: &str =
+    "id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end, created_at";
 
 #[async_trait]
 impl CommitCommentRepository for PostgresCommitCommentRepository {
@@ -197,14 +258,19 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
         line: Option<i32>,
         category: Option<CommentCategory>,
         severity: Option<CommentSeverity>,
+        anchor: Option<DiffAnchor<'_>>,
     ) -> Result<CommitComment> {
         let (sha, mr_id): (Option<&str>, Option<Uuid>) = match target {
             CommentTarget::Commit(sha) => (Some(sha.as_str()), None),
             CommentTarget::MergeRequest(mr_id) => (None, Some(mr_id)),
         };
+        let (diff_base_sha, diff_head_sha, side, line_end): (Option<&str>, Option<&str>, Option<&str>, Option<i32>) = match anchor {
+            Some(a) => (Some(a.base_sha.as_str()), Some(a.head_sha.as_str()), Some(a.side.as_str()), a.line_end),
+            None => (None, None, None, None),
+        };
         let query = format!(
-            "INSERT INTO commit_comment (id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+            "INSERT INTO commit_comment (id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
              RETURNING {COMMENT_COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
@@ -218,6 +284,10 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             .bind(line)
             .bind(category.map(|c| c.as_str()))
             .bind(severity.map(|s| s.as_str()))
+            .bind(diff_base_sha)
+            .bind(diff_head_sha)
+            .bind(side)
+            .bind(line_end)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -286,7 +356,7 @@ mod tests {
         let repo = PostgresCommitCommentRepository::new(pool);
         let sha = a_sha();
 
-        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "looks good", None, None, None, None).await.unwrap();
+        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "looks good", None, None, None, None, None).await.unwrap();
         assert_eq!(created.body, "looks good");
         assert!(created.file_path.is_none());
         assert!(created.line.is_none());
@@ -305,7 +375,7 @@ mod tests {
         let sha = a_sha();
 
         let created =
-            repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "typo here", Some("src/main.rs"), Some(42), None, None).await.unwrap();
+            repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "typo here", Some("src/main.rs"), Some(42), None, None, None).await.unwrap();
         assert_eq!(created.file_path.as_deref(), Some("src/main.rs"));
         assert_eq!(created.line, Some(42));
     }
@@ -317,8 +387,8 @@ mod tests {
         let repo = PostgresCommitCommentRepository::new(pool);
         let sha = a_sha();
 
-        let first = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "first", None, None, None, None).await.unwrap();
-        let second = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "bob", "second", None, None, None, None).await.unwrap();
+        let first = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "first", None, None, None, None, None).await.unwrap();
+        let second = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "bob", "second", None, None, None, None, None).await.unwrap();
 
         let listed = repo.list_comments(repo_id, &sha).await.unwrap();
         assert_eq!(listed, vec![first, second]);
@@ -333,9 +403,9 @@ mod tests {
         let sha1 = a_sha();
         let sha2 = Oid::new("b".repeat(40)).unwrap();
 
-        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha1), "alice", "on repo_a/sha1", None, None, None, None).await.unwrap();
-        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha2), "alice", "on repo_a/sha2", None, None, None, None).await.unwrap();
-        repo.create_comment(Uuid::new_v4(), repo_b, CommentTarget::Commit(&sha1), "alice", "on repo_b/sha1", None, None, None, None).await.unwrap();
+        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha1), "alice", "on repo_a/sha1", None, None, None, None, None).await.unwrap();
+        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha2), "alice", "on repo_a/sha2", None, None, None, None, None).await.unwrap();
+        repo.create_comment(Uuid::new_v4(), repo_b, CommentTarget::Commit(&sha1), "alice", "on repo_b/sha1", None, None, None, None, None).await.unwrap();
 
         let listed = repo.list_comments(repo_a, &sha1).await.unwrap();
         assert_eq!(listed.len(), 1);
@@ -349,12 +419,103 @@ mod tests {
         let mr_id = make_mr(&pool, repo_id).await;
         let repo = PostgresCommitCommentRepository::new(pool);
 
-        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "please split this up", None, None, None, None).await.unwrap();
+        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "please split this up", None, None, None, None, None).await.unwrap();
         assert!(created.sha.is_none());
         assert_eq!(created.mr_id, Some(mr_id));
 
         let listed = repo.list_comments_for_mr(mr_id).await.unwrap();
         assert_eq!(listed, vec![created]);
+    }
+
+    #[tokio::test]
+    async fn a_comment_can_carry_a_diff_anchor_and_round_trips() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let repo = PostgresCommitCommentRepository::new(pool);
+        let base_sha = a_sha();
+        let head_sha = Oid::new("b".repeat(40)).unwrap();
+
+        let anchor = DiffAnchor { base_sha: &base_sha, head_sha: &head_sha, side: DiffSide::New, line_end: Some(44) };
+        let created = repo
+            .create_comment(
+                Uuid::new_v4(),
+                repo_id,
+                CommentTarget::MergeRequest(mr_id),
+                "alice",
+                "this whole block needs a null check",
+                Some("src/main.rs"),
+                Some(42),
+                None,
+                None,
+                Some(anchor),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.diff_base_sha, Some(base_sha));
+        assert_eq!(created.diff_head_sha, Some(head_sha));
+        assert_eq!(created.side, Some(DiffSide::New));
+        assert_eq!(created.line, Some(42));
+        assert_eq!(created.line_end, Some(44));
+
+        let listed = repo.list_comments_for_mr(mr_id).await.unwrap();
+        assert_eq!(listed, vec![created]);
+    }
+
+    #[tokio::test]
+    async fn the_database_itself_refuses_a_diff_anchor_paired_with_a_commit_target_instead_of_mr_id() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+
+        // A commit-only comment (sha set, mr_id NULL) trying to also carry
+        // a diff anchor -- a lone commit has no second side to diff it
+        // against, and `commit_comment_diff_anchor_chk` requires mr_id
+        // whenever the anchor fields are set.
+        let result = sqlx::query(
+            "INSERT INTO commit_comment (id, repo_id, sha, author_subject, body, file_path, line, diff_base_sha, diff_head_sha, side) \
+             VALUES ($1, $2, $3, 'alice', 'x', 'f.txt', 1, $4, $5, 'new')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(repo_id.as_uuid())
+        .bind("a".repeat(40))
+        .bind("a".repeat(40))
+        .bind("b".repeat(40))
+        .execute(&pool)
+        .await;
+        assert!(result.is_err(), "a diff anchor on a commit-only (mr_id NULL) comment should violate commit_comment_diff_anchor_chk");
+    }
+
+    #[tokio::test]
+    async fn the_database_itself_refuses_an_unknown_side_and_a_line_end_before_line() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+
+        let bad_side = sqlx::query(
+            "INSERT INTO commit_comment (id, repo_id, mr_id, author_subject, body, file_path, line, diff_base_sha, diff_head_sha, side) \
+             VALUES ($1, $2, $3, 'alice', 'x', 'f.txt', 1, $4, $5, 'sideways')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind("a".repeat(40))
+        .bind("b".repeat(40))
+        .execute(&pool)
+        .await;
+        assert!(bad_side.is_err(), "side must be old or new");
+
+        let bad_range = sqlx::query(
+            "INSERT INTO commit_comment (id, repo_id, mr_id, author_subject, body, file_path, line, line_end, diff_base_sha, diff_head_sha, side) \
+             VALUES ($1, $2, $3, 'alice', 'x', 'f.txt', 10, 5, $4, $5, 'new')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind("a".repeat(40))
+        .bind("b".repeat(40))
+        .execute(&pool)
+        .await;
+        assert!(bad_range.is_err(), "line_end below line should violate commit_comment_line_end_chk");
     }
 
     #[tokio::test]
@@ -364,7 +525,7 @@ mod tests {
         let mr_id = make_mr(&pool, repo_id).await;
         let repo = PostgresCommitCommentRepository::new(pool);
 
-        let plain = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "nice", None, None, Some(CommentCategory::Comment), None).await.unwrap();
+        let plain = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "nice", None, None, Some(CommentCategory::Comment), None, None).await.unwrap();
         assert_eq!(plain.category, Some(CommentCategory::Comment));
         assert!(plain.severity.is_none());
 
@@ -379,6 +540,7 @@ mod tests {
                 None,
                 Some(CommentCategory::Issue),
                 Some(CommentSeverity::Blocking),
+                None,
             )
             .await
             .unwrap();
