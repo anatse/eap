@@ -24,11 +24,17 @@ impl ExternalHttpAdapter {
     /// Reconcile after a lost response; callers retain the original dedup key.
     pub async fn reconcile(&self, operation_id: &str, dedup_key: &str) -> anyhow::Result<ReconcileResult> {
         let url = format!("{}?operation_id={operation_id}&dedup_key={dedup_key}", self.endpoint);
-        let response = self.http.get(url).send().await?;
+        let response = match self.http.get(url).send().await {
+            Ok(response) => response,
+            Err(error) => return Ok(ReconcileResult::Unavailable(error.to_string())),
+        };
         if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(ReconcileResult::NotFound); }
         let status = response.status();
         if !status.is_success() { return Ok(ReconcileResult::Unknown(format!("reconcile returned HTTP {status}"))); }
-        let result: ExternalHttpResponse = response.json().await?;
+        let result: ExternalHttpResponse = match response.json().await {
+            Ok(result) => result,
+            Err(error) => return Ok(ReconcileResult::Unavailable(error.to_string())),
+        };
         Ok(ReconcileResult::Confirmed { external_job_id: result.external_job_id, provenance: result.provenance })
     }
 }

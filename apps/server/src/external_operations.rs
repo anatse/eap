@@ -328,6 +328,7 @@ pub async fn list_due(State(state): State<AppState>, headers: HeaderMap) -> impl
 pub enum ReconcileResultRequest {
     Confirmed { external_job_id: String, provenance: String },
     NotFound,
+    Unavailable { reason: String },
     Unknown { reason: String },
 }
 
@@ -381,6 +382,7 @@ pub async fn reconcile_result(
     let result = match req {
         ReconcileResultRequest::Confirmed { external_job_id, provenance } => ReconcileResult::Confirmed { external_job_id, provenance },
         ReconcileResultRequest::NotFound => ReconcileResult::NotFound,
+        ReconcileResultRequest::Unavailable { reason } => ReconcileResult::Unavailable(reason),
         ReconcileResultRequest::Unknown { reason } => ReconcileResult::Unknown(reason),
     };
     let decision = core_op.reconcile(result);

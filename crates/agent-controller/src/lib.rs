@@ -8,7 +8,9 @@ const KUBERNETES_HASH_LENGTH: usize = 16;
 
 /// Durable state for an action whose side effect is owned by an external
 /// system. `Unknown` is deliberately not retryable: the response may have
-/// been lost after the provider committed the side effect.
+/// been lost after the provider committed the side effect. `Unavailable` is
+/// different: it means the read-only reconciliation request itself could not
+/// reach the provider, so the bounded scheduler may try it again.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalOperationStatus {
@@ -59,6 +61,10 @@ impl ExternalOperation {
             }
             ReconcileResult::NotFound if self.status == ExternalOperationStatus::Unknown => ReconcileDecision::RetryWithSameDedupKey,
             ReconcileResult::NotFound => ReconcileDecision::Block("operation is not in an unknown state".into()),
+            ReconcileResult::Unavailable(_reason) => {
+                self.status = ExternalOperationStatus::Unknown;
+                ReconcileDecision::RetryWithSameDedupKey
+            }
             ReconcileResult::Unknown(reason) => {
                 self.status = ExternalOperationStatus::Unknown;
                 ReconcileDecision::Block(reason)
@@ -80,7 +86,7 @@ impl ExternalOperation {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ReconcileResult { Confirmed { external_job_id: String, provenance: String }, NotFound, Unknown(String) }
+pub enum ReconcileResult { Confirmed { external_job_id: String, provenance: String }, NotFound, Unavailable(String), Unknown(String) }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReconcileDecision { Complete, RetryWithSameDedupKey, Block(String) }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -730,6 +736,17 @@ mod tests {
         let mut operation = ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
         operation.response_lost();
         assert_eq!(operation.reconcile(ReconcileResult::NotFound), ReconcileDecision::RetryWithSameDedupKey);
+    }
+
+    #[test]
+    fn unavailable_reconcile_is_bounded_retryable_but_unknown_is_blocking() {
+        let mut operation = ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
+        operation.submitted("job-1", "op-1");
+        assert_eq!(operation.reconcile(ReconcileResult::Unavailable("connection refused".into())), ReconcileDecision::RetryWithSameDedupKey);
+        assert_eq!(operation.status, ExternalOperationStatus::Unknown);
+
+        assert!(matches!(operation.reconcile(ReconcileResult::Unknown("provider committed but response was lost".into())), ReconcileDecision::Block(_)));
+        assert_eq!(operation.status, ExternalOperationStatus::Unknown);
     }
     #[test]
     fn external_confirmation_and_duplicate_callback_are_idempotent() {
