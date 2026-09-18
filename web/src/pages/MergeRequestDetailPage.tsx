@@ -42,6 +42,7 @@ import {
   MergeFailureError,
   releaseTask,
   reopenMergeRequest,
+  rerunMergeRequestVerification,
   submitReview,
   type AgentTaskInfo,
   type CheckRunInfo,
@@ -283,6 +284,11 @@ export function MergeRequestDetailPage() {
     } finally {
       setReviewPending(false);
     }
+  }
+
+  async function rerunVerification() {
+    await rerunMergeRequestVerification(repoId, mrId);
+    if (diff) setCheckRuns(await listCheckRuns(repoId, diff.source_oid));
   }
 
   function selectTab(tab: Tab) {
@@ -604,7 +610,7 @@ export function MergeRequestDetailPage() {
             </TabsContent>
 
             <TabsContent value="builds">
-              <CheckRunsPanel checkRuns={checkRuns} />
+              <CheckRunsPanel checkRuns={checkRuns} onRerun={() => rerunVerification()} />
             </TabsContent>
 
             <TabsContent value="tasks">

@@ -1041,7 +1041,9 @@
   },
   "check_runs_panel": {
     "view_in_jenkins": "View in Jenkins",
-    "view_result": "View check result"
+    "view_result": "View check result",
+    "rerun": "Rerun",
+    "rerunning": "Rerunning..."
   },
   "manual_page": {
     "sections": "Sections",

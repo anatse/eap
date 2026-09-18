@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { CheckCircle2, CircleDot, ExternalLink, Loader2, XCircle } from "lucide-react";
+import { CheckCircle2, CircleDot, ExternalLink, Loader2, RotateCcw, XCircle } from "lucide-react";
 import type { CheckRunInfo } from "@/api";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -58,9 +58,10 @@ function getSummary(v: unknown): string | undefined {
 /// discipline UI-9 follow-up 3 already used for `CopyButton`.
 /// `expandedCheck` is owned internally now rather than lifted to each
 /// caller, since neither real call site needs to observe it.
-export function CheckRunsPanel({ checkRuns }: { checkRuns: CheckRunInfo[] | null }) {
+export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo[] | null; onRerun?: () => Promise<void> }) {
   const { t } = useTranslation();
   const [expandedCheck, setExpandedCheck] = useState<string | null>(null);
+  const [rerunning, setRerunning] = useState(false);
 
   if (checkRuns === null) {
     return <Skeleton className="h-6 w-full" />;
@@ -112,6 +113,24 @@ export function CheckRunsPanel({ checkRuns }: { checkRuns: CheckRunInfo[] | null
                       onClick={() => setExpandedCheck((prev) => (prev === run.id ? null : run.id))}
                     >
                       {expanded ? "Hide raw details" : "Raw details"}
+                    </button>
+                  )}
+                  {onRerun && run.context === "agent/validate" && (
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-xs text-muted-foreground underline hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                      disabled={rerunning || run.status !== "completed"}
+                      onClick={async () => {
+                        setRerunning(true);
+                        try {
+                          await onRerun();
+                        } finally {
+                          setRerunning(false);
+                        }
+                      }}
+                    >
+                      <RotateCcw className="size-3" />
+                      {rerunning ? t("check_runs_panel.rerunning") : t("check_runs_panel.rerun")}
                     </button>
                   )}
                 </div>
