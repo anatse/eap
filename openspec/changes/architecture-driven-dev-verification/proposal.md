@@ -17,8 +17,11 @@
 Новая capability `architecture-driven-dev-verification`: привязка Dev к
 разрешённым внешним deployment adapters/jobs, точные версии кода и конфигураций,
 lease общего стенда, status reconciliation, проверки/логи и evidence в MR.
-REQ-ADV-001…008 выделены MCP 2026-09-14. V1-B, V2-A, V3-B и V4-B
-ратифицированы пользователем 2026-09-14.
+REQ-ADV-001…008 выделены MCP 2026-09-14. V1-B, V2-A, V3-B и V4-B ратифицированы пользователем 2026-09-14.
+
+Статус: **принята и реализована**. Реальная проверка выполнена через Jenkins
+на общем Dev; evidence и ограничения reference adapter зафиксированы в
+`tasks/architecture-driven-dev-verification-task-3.1-evidence.md`.
 
 ## Impact
 
