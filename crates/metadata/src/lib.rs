@@ -78,7 +78,7 @@ pub use working_agreement::{
 pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation, PostgresCheckRunRepository};
 pub use context_pack::{ContextPack, ContextPackRepository, NewContextPack, PostgresContextPackRepository};
 pub use checkpoint::{Checkpoint, CheckpointArtifact, CheckpointRepository, CheckpointState, NewCheckpoint, PostgresCheckpointRepository};
-pub use commit_comment::{CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository};
+pub use commit_comment::{CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository};
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};
 pub use external_operation::{ExternalOperation, ExternalOperationRepository, ExternalOperationStatus, PostgresExternalOperationRepository};

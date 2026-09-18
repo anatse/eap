@@ -312,28 +312,46 @@ fn lookup_error(e: sqlx::Error) -> Error {
 /// Returns the owning `subject` on success — the caller maps that onto
 /// `Claims`, matching every other identity path's shape.
 pub async fn verify(pool: &PgPool, presented: &str) -> Result<String> {
-    verify_row(pool, presented).await.map(|(subject, _kind, _scope)| subject)
+    verify_row(pool, presented).await.map(|v| v.subject)
 }
 
-/// Same as [`verify`], but also returns the token's [`TokenKind`] and
-/// (NF-20) its real [`AgentScope`] — the Agent Gateway's own auth path
-/// (`crates/agentgw`) needs both: `kind` to know whether a caller is
-/// agent-kind, `scope` to build a `Claims` that `Authorizer::enforce`
-/// (the `repo_ids` half) and `AgentGateway::authorize_tool` (the
-/// `path_globs`/`tool_allowlist` half) can attenuate against. Every
-/// pre-existing caller keeps using [`verify`] and is unaffected.
-pub async fn verify_with_kind(pool: &PgPool, presented: &str) -> Result<(String, TokenKind, AgentScope)> {
+/// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012): the
+/// grant's own real identity, once verified — never trusted from
+/// anything a caller sends, always looked up fresh from the row the
+/// presented secret actually matched. `id`/`name` are the same
+/// `personal_access_token.id`/`.name` [`PatSummary`] already exposes for
+/// "list my tokens"; here they let a caller build a real, snapshot-in-
+/// time attribution (`metadata::CommentAttribution`) instead of only
+/// ever knowing "some PAT of this subject verified."
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPat {
+    pub subject: String,
+    pub kind: TokenKind,
+    pub scope: AgentScope,
+    pub grant_id: Uuid,
+    pub grant_name: String,
+}
+
+/// Same as [`verify`], but also returns the token's real, verified
+/// [`VerifiedPat`] — the Agent Gateway's own auth path (`crates/agentgw`)
+/// needs the whole thing: `kind` to know whether a caller is agent-kind,
+/// `scope` (NF-20) so `Authorizer::enforce`/`AgentGateway::authorize_tool`
+/// can attenuate against it, and (task 2.6) `grant_id`/`grant_name` so a
+/// write that records attribution has a real grant identity to record,
+/// not just a bare subject. Every pre-existing caller keeps using
+/// [`verify`] and is unaffected.
+pub async fn verify_with_kind(pool: &PgPool, presented: &str) -> Result<VerifiedPat> {
     verify_row(pool, presented).await
 }
 
-/// `(subject, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist)`.
-type PatRow = (String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>, Option<Uuid>);
+/// `(id, subject, name, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id)`.
+type PatRow = (Uuid, String, String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>, Option<Uuid>);
 
-async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind, AgentScope)> {
+async fn verify_row(pool: &PgPool, presented: &str) -> Result<VerifiedPat> {
     let (id, secret) = parse(presented).ok_or_else(|| Error::InvalidInput("malformed PAT".to_string()))?;
 
     let row: Option<PatRow> = sqlx::query_as(
-        "SELECT subject, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id \
+        "SELECT id, subject, name, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id \
          FROM personal_access_token WHERE id = $1",
     )
     .bind(id)
@@ -341,7 +359,7 @@ async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind
     .await
     .map_err(lookup_error)?;
 
-    let (subject, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id) =
+    let (id, subject, name, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id) =
         row.ok_or_else(|| Error::InvalidInput("PAT rejected".to_string()))?;
 
     if revoked_at.is_some() {
@@ -364,7 +382,7 @@ async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind
         tool_allowlist: scope_tool_allowlist,
         agent_run_id,
     };
-    Ok((subject, TokenKind::from_db_str(&kind), scope))
+    Ok(VerifiedPat { subject, kind: TokenKind::from_db_str(&kind), scope, grant_id: id, grant_name: name })
 }
 
 /// Revokes a PAT immediately — `verify` above rejects it on the very next
@@ -436,14 +454,38 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
 
         let human = create(&pool, &unique_subject(), "human token", None).await.unwrap();
-        let (_, human_kind, _) = verify_with_kind(&pool, &human.token).await.unwrap();
-        assert_eq!(human_kind, TokenKind::Human);
+        let verified_human = verify_with_kind(&pool, &human.token).await.unwrap();
+        assert_eq!(verified_human.kind, TokenKind::Human);
 
         let agent_subject = unique_subject();
         let agent = create_agent(&pool, &agent_subject, "agent token", None).await.unwrap();
-        let (verified_subject, agent_kind, _) = verify_with_kind(&pool, &agent.token).await.unwrap();
-        assert_eq!(verified_subject, agent_subject);
-        assert_eq!(agent_kind, TokenKind::Agent);
+        let verified_agent = verify_with_kind(&pool, &agent.token).await.unwrap();
+        assert_eq!(verified_agent.subject, agent_subject);
+        assert_eq!(verified_agent.kind, TokenKind::Agent);
+    }
+
+    /// `review-work-items` task 2.6 (design.md "Атрибуция"): the real
+    /// point of `VerifiedPat.grant_id`/`.grant_name` -- two different
+    /// agent grants of the *same* owner must resolve to two different,
+    /// real identities, not just the same shared `subject` twice.
+    #[tokio::test]
+    async fn verify_with_kind_resolves_each_grants_own_real_id_and_name() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let owner = unique_subject();
+
+        let lint_grant = create_agent(&pool, &owner, "lint-agent", None).await.unwrap();
+        let review_grant = create_agent(&pool, &owner, "security-review-agent", None).await.unwrap();
+
+        let verified_lint = verify_with_kind(&pool, &lint_grant.token).await.unwrap();
+        let verified_review = verify_with_kind(&pool, &review_grant.token).await.unwrap();
+
+        assert_eq!(verified_lint.subject, owner);
+        assert_eq!(verified_review.subject, owner);
+        assert_eq!(verified_lint.grant_id, lint_grant.id);
+        assert_eq!(verified_review.grant_id, review_grant.id);
+        assert_eq!(verified_lint.grant_name, "lint-agent");
+        assert_eq!(verified_review.grant_name, "security-review-agent");
+        assert_ne!(verified_lint.grant_id, verified_review.grant_id);
     }
 
     #[tokio::test]

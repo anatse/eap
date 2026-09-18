@@ -433,7 +433,7 @@ async fn token_kind(state: &AppState, headers: &HeaderMap) -> &'static str {
         });
     match presented {
         Some(secret) => match auth::pat::verify_with_kind(&state.db_pool, &secret).await {
-            Ok((_, auth::pat::TokenKind::Agent, _)) => "agent",
+            Ok(auth::pat::VerifiedPat { kind: auth::pat::TokenKind::Agent, .. }) => "agent",
             _ => "human",
         },
         None => "human",
