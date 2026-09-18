@@ -101,3 +101,19 @@ deployment:
 становятся частью разрешённого действия. Параметры запуска ограничиваются
 перечнем binding и типами, а фактические deployed versions будут добавлены
 следующим срезом reconciliation.
+
+## V5 — durable registry integration secrets (решение пользователя 2026-09-18: вариант 1)
+
+Логические secret_refs из deployment binding не являются идентификаторами таблицы
+секретов и не разрешаются по совпадению имени. Для каждого репозитория платформа
+хранит durable registry `name → SecretId`: имя scoped к репозиторию, а значение
+помещается и читается только через SecretStore.
+
+Операция create/rotate принимает plaintext только от аутентифицированного caller
+с write на репозиторий, сохраняет новый secret через SecretStore::put_secret, а
+затем атомарно обновляет registry. При успешной ротации старый SecretId удаляется
+из SecretStore; если запись registry не удалась, новый secret удаляется best effort.
+API списка возвращает только имя, версию и временные метки — ни plaintext, ни
+SecretId наружу не выдаются. Это выбранная ACL-граница: read нужен для перечня refs,
+write — для create/rotate; разрешение значения доступно только внутреннему
+deployment adapter после проверки `(repo_id, name)`.

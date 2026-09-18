@@ -2511,6 +2511,47 @@ paths:
         "403": { description: Authenticated, but lacks write access. }
         "404": { description: Agent Run or checkpoint not found. }
         "409": { description: Checkpoint is not published or retention has expired. }
+  /repos/{id}/deployment-secret-refs:
+    get:
+      operationId: listDeploymentSecretRefs
+      summary: List logical deployment secret refs without values or SecretIds.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Repository-scoped logical refs.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/DeploymentSecretRef" }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks read access. }
+    post:
+      operationId: upsertDeploymentSecretRef
+      summary: Create or rotate a deployment integration secret through SecretStore.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DeploymentSecretRefUpsert" }
+      responses:
+        "200":
+          description: Ref metadata only; the value and SecretId are never returned.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeploymentSecretRef" }
+        "400": { description: Invalid logical ref name. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks write access. }
   /repos/{id}/external-operations:
     post:
       operationId: recordExternalOperationIntent
@@ -2833,6 +2874,21 @@ paths:
         "404":
           description: No repository is registered at this path (authenticated caller only).
 components:
+  schemas:
+    DeploymentSecretRef:
+      type: object
+      required: [name, version, created_at, updated_at]
+      properties:
+        name: { type: string }
+        version: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    DeploymentSecretRefUpsert:
+      type: object
+      required: [name, value]
+      properties:
+        name: { type: string }
+        value: { type: string, writeOnly: true }
   securitySchemes:
     bearerAuth:
       type: http
