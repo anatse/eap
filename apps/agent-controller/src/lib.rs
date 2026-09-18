@@ -1405,7 +1405,7 @@ mod tests {
             reason: "AlreadyExists".into(),
             code: 409,
         });
-        assert!(is_already_exists(&error));
+        assert!(is_already_exists(&anyhow::Error::new(error)));
 
         let other = kube::Error::Api(kube::error::ErrorResponse {
             status: "Failure".into(),
@@ -1413,7 +1413,7 @@ mod tests {
             reason: "Forbidden".into(),
             code: 403,
         });
-        assert!(!is_already_exists(&other));
+        assert!(!is_already_exists(&anyhow::Error::new(other)));
     }
 
     #[test]
