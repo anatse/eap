@@ -1,5 +1,5 @@
 ARG VALIDATION_BASE_IMAGE=clux/muslrust:1.98.1-stable
-FROM ${VALIDATION_BASE_IMAGE} AS dependencies
+FROM \${VALIDATION_BASE_IMAGE} AS dependencies
 
 USER root
 
@@ -41,31 +41,31 @@ ENV PREFIX=/musl \
     LIBCLANG_PATH=/usr/lib/llvm-21/lib \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     SSL_CERT_DIR=/etc/ssl/certs \
-    RUSTFLAGS=-C\ target-feature=+crt-static \
-    PATH=/opt/x86_64-linux-musl-cross/bin:\$PATH
+    RUSTFLAGS="-C target-feature=+crt-static" \
+    PATH=/opt/x86_64-linux-musl-cross/bin:$PATH
 
-RUN echo "\$PREFIX/lib" >> /etc/ld-musl-x86_64.path && \
+RUN echo "$PREFIX/lib" >> /etc/ld-musl-x86_64.path && \
     mkdir -p /usr/include/x86_64-linux-musl && \
     ln -s /usr/include/x86_64-linux-gnu/asm /usr/include/x86_64-linux-musl/asm && \
     ln -s /usr/include/asm-generic /usr/include/x86_64-linux-musl/asm-generic && \
     ln -s /usr/include/linux /usr/include/x86_64-linux-musl/linux
 
-RUN mkdir -p /tmp/builds "\$PREFIX/lib" "\$PREFIX/include" && \
+RUN mkdir -p /tmp/builds "$PREFIX/lib" "$PREFIX/include" && \
     cd /tmp/builds && \
-    wget -q https://www.openssl.org/source/openssl-\$SSL_VER.tar.gz && \
-    tar xzf openssl-\$SSL_VER.tar.gz && \
-    wget -q https://sourceware.org/pub/bzip2/bzip2-\$BZIP2_VER.tar.gz && \
-    tar xzf bzip2-\$BZIP2_VER.tar.gz && \
-    cd openssl-\$SSL_VER && \
-    ./Configure no-zlib no-shared -fPIC --prefix=\$PREFIX --openssldir=\$PREFIX/ssl linux-x86_64 && \
-    env C_INCLUDE_PATH=\$PREFIX/include make depend 2>/dev/null && \
-    make -j\$(nproc) && \
+    wget -q https://www.openssl.org/source/openssl-$SSL_VER.tar.gz && \
+    tar xzf openssl-$SSL_VER.tar.gz && \
+    wget -q https://sourceware.org/pub/bzip2/bzip2-$BZIP2_VER.tar.gz && \
+    tar xzf bzip2-$BZIP2_VER.tar.gz && \
+    cd openssl-$SSL_VER && \
+    ./Configure no-zlib no-shared -fPIC --prefix=$PREFIX --openssldir=$PREFIX/ssl linux-x86_64 && \
+    env C_INCLUDE_PATH=$PREFIX/include make depend 2>/dev/null && \
+    make -j$(nproc) && \
     make install_sw && \
-    cd ../bzip2-\$BZIP2_VER && \
+    cd ../bzip2-$BZIP2_VER && \
     make clean && \
-    CC=musl-gcc CFLAGS="-static -fPIC" make -j\$(nproc) && \
-    cp libbz2.a "\$PREFIX/lib/" && \
-    cp bzlib.h "\$PREFIX/include/" && \
+    CC=musl-gcc CFLAGS="-static -fPIC" make -j$(nproc) && \
+    cp libbz2.a "$PREFIX/lib/" && \
+    cp bzlib.h "$PREFIX/include/" && \
     cd / && rm -rf /tmp/builds
 
 RUN rustup target add x86_64-unknown-linux-musl && \
@@ -75,10 +75,10 @@ RUN rustup target add x86_64-unknown-linux-musl && \
     rustup toolchain install nightly && \
     rustup +nightly component add miri ls-lint && \
     cargo install cargo-audit cargo-auditable cargo-fuzz cargo-geiger && \
-    rm -rf "\$RUSTUP_HOME/toolchains/"*/share/doc \
-           "\$RUSTUP_HOME/toolchains/"*/share/man \
-           "\$CARGO_HOME/registry/cache"
+    rm -rf "$RUSTUP_HOME/toolchains/"*/share/doc \
+           "$RUSTUP_HOME/toolchains/"*/share/man \
+           "$CARGO_HOME/registry/cache"
 
 WORKDIR /workspace
 
-CMD ["sh", "-c", "echo 'Ready to build! Use: cargo build --target x86_64-unknown-linux-musl --release' && rustc --version && echo 'Available libraries:' && ls -la \$PREFIX/lib/ && echo 'OpenSSL version:' && \$PREFIX/bin/openssl version"]
+CMD ["sh", "-c", "echo 'Ready to build! Use: cargo build --target x86_64-unknown-linux-musl --release' && rustc --version && echo 'Available libraries:' && ls -la $PREFIX/lib/ && echo 'OpenSSL version:' && $PREFIX/bin/openssl version"]
