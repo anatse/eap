@@ -2635,6 +2635,9 @@ paths:
       operationId: reportExternalOperationReconcileResult
       summary: Apply one real reconcile result from the external adapter and act on the resulting decision (agent-work-continuity task 2.6, REQ-AWC-006).
       description: >
+        `unavailable` means the read-only reconciliation request could not reach
+        the provider and is retried under the operation's bounded policy;
+        `unknown` remains a terminal uncertainty after a provider-side effect.
         On completion, dispatches the same checkpoint-recovery continuation
         event cold recovery already uses. On an unresolved retry that has
         now exhausted its deadline or attempt limit, or on a blocked

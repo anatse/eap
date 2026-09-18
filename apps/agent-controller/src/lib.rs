@@ -257,7 +257,7 @@ pub async fn reconcile_external_operations(
     for op in client.list_due_external_operations().await? {
         let result = match adapter.reconcile(&op.operation_id, &op.dedup_key).await {
             Ok(result) => result,
-            Err(error) => agent_controller_core::ReconcileResult::Unknown(error.to_string()),
+            Err(error) => agent_controller_core::ReconcileResult::Unavailable(error.to_string()),
         };
         if let Err(error) = client.report_reconcile_result(&op.repo_id, &op.operation_id, &result).await {
             tracing::warn!(%error, operation_id = %op.operation_id, "failed to report an external-operation reconcile result to the platform");
@@ -789,6 +789,7 @@ impl PlatformTaskClient {
                 serde_json::json!({"result": "confirmed", "external_job_id": external_job_id, "provenance": provenance})
             }
             agent_controller_core::ReconcileResult::NotFound => serde_json::json!({"result": "not_found"}),
+            agent_controller_core::ReconcileResult::Unavailable(reason) => serde_json::json!({"result": "unavailable", "reason": reason}),
             agent_controller_core::ReconcileResult::Unknown(reason) => serde_json::json!({"result": "unknown", "reason": reason}),
         };
         let response = self
