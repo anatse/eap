@@ -275,12 +275,22 @@ enum RecoveryJobAction {
         outcome: &'static str,
     },
     DeleteSecret,
+    DeleteJob,
 }
 
 fn recovery_job_action(
     run_status: &str,
     phase: agent_controller_core::JobPhase,
 ) -> RecoveryJobAction {
+    if matches!(run_status, "waiting_feedback" | "waiting_human" | "waiting_external") {
+        return match phase {
+            agent_controller_core::JobPhase::Pending
+            | agent_controller_core::JobPhase::Running
+            | agent_controller_core::JobPhase::Succeeded
+            | agent_controller_core::JobPhase::Failed => RecoveryJobAction::DeleteJob,
+            agent_controller_core::JobPhase::Unknown => RecoveryJobAction::None,
+        };
+    }
     if is_terminal_agent_run(run_status) {
         return match phase {
             agent_controller_core::JobPhase::Succeeded
@@ -363,7 +373,7 @@ impl KubernetesJobClient {
 
     async fn list_recovery_jobs(
         &self,
-    ) -> anyhow::Result<Vec<(String, String, agent_controller_core::JobPhase)>> {
+    ) -> anyhow::Result<Vec<(String, String, String, agent_controller_core::JobPhase)>> {
         let jobs = self
             .jobs
             .list(&ListParams::default().labels("platform.example/recovery-run"))
@@ -381,7 +391,8 @@ impl KubernetesJobClient {
                     .get("platform.example/recovery-repo")
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("recovery Job has no repo-id label"))?;
-                Ok((repo_id, run_id, observed_job(job)?.phase))
+                let name = job.name_any();
+                Ok((name, repo_id, run_id, observed_job(job)?.phase))
             })
             .collect()
     }
@@ -390,7 +401,7 @@ impl KubernetesJobClient {
     /// Run. Secret deletion happens only after the platform confirms the run
     /// is terminal, so a failed transition cannot strand an unaudited result.
     pub async fn recovery_jobs(&self, client: &PlatformTaskClient) -> anyhow::Result<()> {
-        for (repo_id, run_id, phase) in self.list_recovery_jobs().await? {
+        for (job_name, repo_id, run_id, phase) in self.list_recovery_jobs().await? {
             let status = client.agent_run_status(&repo_id, &run_id).await?;
             match recovery_job_action(&status.status, phase) {
                 RecoveryJobAction::Transition {
@@ -404,6 +415,11 @@ impl KubernetesJobClient {
                 }
                 RecoveryJobAction::DeleteSecret => {
                     self.delete_recovery_secret_for_run(&run_id).await?;
+                }
+                RecoveryJobAction::DeleteJob => {
+                    self.jobs.delete(&job_name, &DeleteParams::default()).await?;
+                    self.delete_recovery_secret_for_run(&run_id).await?;
+                    tracing::info!(namespace = %self.namespace, job = %job_name, run_id = %run_id, "waiting managed recovery Job released");
                 }
                 RecoveryJobAction::None => {}
             }
@@ -1504,6 +1520,22 @@ mod tests {
                 summary: "managed recovery Job failed",
                 outcome: "job_failed",
             }
+        );
+    }
+
+    #[test]
+    fn waiting_recovery_job_is_released_without_promoting_waiting_to_terminal() {
+        assert_eq!(
+            recovery_job_action("waiting_external", agent_controller_core::JobPhase::Running),
+            RecoveryJobAction::DeleteJob
+        );
+        assert_eq!(
+            recovery_job_action("waiting_human", agent_controller_core::JobPhase::Succeeded),
+            RecoveryJobAction::DeleteJob
+        );
+        assert_eq!(
+            recovery_job_action("waiting_feedback", agent_controller_core::JobPhase::Unknown),
+            RecoveryJobAction::None
         );
     }
 
