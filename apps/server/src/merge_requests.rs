@@ -2026,6 +2026,11 @@ pub async fn create_mr_comment(
         _ => None,
     };
 
+    let reply_to = match crate::commit_comments::resolve_reply_to(&state, req.parent_id, metadata::CommentTarget::MergeRequest(mr_id)).await {
+        Ok(reply_to) => reply_to,
+        Err(e) => return error_response(e),
+    };
+
     match state
         .commit_comments
         .create_comment(
@@ -2040,6 +2045,7 @@ pub async fn create_mr_comment(
             severity,
             anchor,
             Some(crate::commit_comments::attribution_from_claims(&claims)),
+            reply_to,
         )
         .await
     {

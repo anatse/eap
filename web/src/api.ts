@@ -479,7 +479,23 @@ export interface CommitComment {
   author_kind?: "human" | "agent";
   grant_name_snapshot?: string;
   agent_run_id?: string;
+  /// `review-work-items` task 2.2: the comment this one replies to, and
+  /// that discussion's own root id. Both absent for a root comment
+  /// (every comment before this task, and every new top-level comment
+  /// since); both set for a reply, however deep the reply chain -- always
+  /// the one flat root, never a recursive parent chain.
+  parent_id?: string;
+  root_id?: string;
   created_at: string;
+}
+
+/// `review-work-items` task 2.2: `GET /repos/{id}/comments/{comment_id}/replies`'s
+/// own response shape -- one discussion's own next page of replies.
+export interface CommentReplyPage {
+  replies: CommitComment[];
+  /// The true total number of replies under this root, regardless of how
+  /// many are in this page.
+  total: number;
 }
 
 /// UI-6: a `search::CommitHit`, re-checked against casbin per-hit by
@@ -1883,8 +1899,8 @@ export async function getMrComments(repoId: string, mrId: string): Promise<Commi
 /// `POST /repos/{id}/commits/{sha}/comments` -- `filePath`/`line` must
 /// both be set (an inline comment) or both omitted (a general one),
 /// enforced server-side.
-export async function createComment(repoId: string, sha: string, body: string, filePath?: string, line?: number): Promise<CommitComment> {
-  const res = await apiMutate(`/repos/${repoId}/commits/${sha}/comments`, "POST", { body, file_path: filePath, line });
+export async function createComment(repoId: string, sha: string, body: string, filePath?: string, line?: number, parentId?: string): Promise<CommitComment> {
+  const res = await apiMutate(`/repos/${repoId}/commits/${sha}/comments`, "POST", { body, file_path: filePath, line, parent_id: parentId });
   await expectOk(res, "POST comment");
   return (await res.json()) as CommitComment;
 }
@@ -1918,6 +1934,7 @@ export async function createMrComment(
   filePath?: string,
   line?: number,
   anchor?: MrCommentAnchor,
+  parentId?: string,
 ): Promise<CommitComment> {
   const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/comments`, "POST", {
     body,
@@ -1927,9 +1944,23 @@ export async function createMrComment(
     diff_base_sha: anchor?.diffBaseSha,
     diff_head_sha: anchor?.diffHeadSha,
     side: anchor?.side,
+    parent_id: parentId,
   });
   await expectOk(res, "POST MR comment");
   return (await res.json()) as CommitComment;
+}
+
+/// `GET /repos/{id}/comments/{comment_id}/replies?after=&limit=`
+/// (`review-work-items` task 2.2) -- one discussion's own next page of
+/// replies, oldest first. `after` is the last reply's own `created_at`
+/// from the previous page; omitted for the first page.
+export async function listReplies(repoId: string, commentId: string, opts?: { after?: string; limit?: number }): Promise<CommentReplyPage> {
+  const qs = new URLSearchParams();
+  if (opts?.after) qs.set("after", opts.after);
+  if (opts?.limit) qs.set("limit", String(opts.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/comments/${commentId}/replies${suffix}`), "GET comment replies");
+  return (await res.json()) as CommentReplyPage;
 }
 
 /// One page of search results plus whether a real next page exists --

@@ -132,4 +132,5 @@
     <include file="0118-deployment-secret-ref.sql" relativeToChangelogFile="true"/>
     <include file="0119-commit-comment-diff-anchor.sql" relativeToChangelogFile="true"/>
     <include file="0120-commit-comment-attribution.sql" relativeToChangelogFile="true"/>
+    <include file="0121-commit-comment-reply-tree.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

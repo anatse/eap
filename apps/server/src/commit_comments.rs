@@ -195,6 +195,12 @@ pub struct CreateCommentRequest {
     /// instead of duplicating it; requires the three fields above.
     #[serde(default)]
     pub line_end: Option<i32>,
+    /// `review-work-items` task 2.2 (design.md R1): the comment this one
+    /// replies to, in the same discussion. `None` (the default, and every
+    /// comment before this task) makes this a new, top-level discussion.
+    /// Resolved and validated by `resolve_reply_to`.
+    #[serde(default)]
+    pub parent_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -226,6 +232,10 @@ pub struct CommitCommentResponse {
     pub author_kind: Option<String>,
     pub grant_name_snapshot: Option<String>,
     pub agent_run_id: Option<Uuid>,
+    /// `review-work-items` task 2.2 — see [`CreateCommentRequest::parent_id`]
+    /// and `metadata::ReplyTo`. Both `None` together for a root comment.
+    pub parent_id: Option<Uuid>,
+    pub root_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -249,9 +259,39 @@ impl From<CommitComment> for CommitCommentResponse {
             grant_name_snapshot: c.grant_name_snapshot,
             agent_run_id: c.agent_run_id,
             line_end: c.line_end,
+            parent_id: c.parent_id,
+            root_id: c.root_id,
             created_at: c.created_at,
         }
     }
+}
+
+/// `review-work-items` task 2.2 (design.md R1: "Ответ указывает root и
+/// parent в том же обсуждении; цикл или чужой MR запрещены"): resolves and
+/// validates a request's `parent_id` into the reply-tree fields a new
+/// comment is created with. `target` is this new comment's own,
+/// already-parsed target — checked against the parent's real target so
+/// "чужой MR запрещён" (and the commit-comment equivalent: a different
+/// sha) is refused with a named 400, not silently accepted or left to a
+/// database constraint. The root is always the parent's own `root_id`
+/// when the parent is itself a reply, or the parent's own id when the
+/// parent is a root comment — so a reply chain of any depth still
+/// resolves to one flat root, matching `commit_comment::ReplyTo`'s own
+/// doc.
+pub(crate) async fn resolve_reply_to(state: &AppState, parent_id: Option<Uuid>, target: CommentTarget<'_>) -> Result<Option<metadata::ReplyTo>, Error> {
+    let Some(parent_id) = parent_id else {
+        return Ok(None);
+    };
+    let parent = state.commit_comments.get_comment(parent_id).await?;
+    let same_target = match target {
+        CommentTarget::Commit(sha) => parent.mr_id.is_none() && parent.sha.as_ref() == Some(sha),
+        CommentTarget::MergeRequest(mr_id) => parent.mr_id == Some(mr_id),
+    };
+    if !same_target {
+        return Err(Error::InvalidInput("a reply must target the same commit or merge request as the comment it replies to".to_string()));
+    }
+    let root_id = parent.root_id.unwrap_or(parent.id);
+    Ok(Some(metadata::ReplyTo { parent_id, root_id }))
 }
 
 /// `agent-task-orchestration` task 3.3. Shared by both REST creation
@@ -313,6 +353,10 @@ pub async fn create_comment(
         Ok(parsed) => parsed,
         Err(e) => return error_response(e),
     };
+    let reply_to = match resolve_reply_to(&state, req.parent_id, CommentTarget::Commit(&sha)).await {
+        Ok(reply_to) => reply_to,
+        Err(e) => return error_response(e),
+    };
 
     match state
         .commit_comments
@@ -328,6 +372,7 @@ pub async fn create_comment(
             severity,
             None,
             Some(attribution_from_claims(&claims)),
+            reply_to,
         )
         .await
     {
@@ -367,4 +412,53 @@ pub async fn list_comments(
         .into_response(),
         Err(e) => error_response(e),
     }
+}
+
+/// `review-work-items` task 2.2 (design.md R1: "Загрузка дерева
+/// ограничена/постранично"): one discussion's own next page of replies --
+/// additive, alongside `list_comments`/`merge_requests::get_mr_comments`,
+/// which keep returning everything unpaginated exactly as before (see
+/// `CommitCommentRepository::list_replies`'s own doc for why this is a new
+/// endpoint rather than a retrofit).
+#[derive(Debug, Deserialize)]
+pub struct ListRepliesQuery {
+    /// The last reply's own `created_at` from the previous page, RFC 3339 —
+    /// omitted for the first page.
+    #[serde(default)]
+    pub after: Option<DateTime<Utc>>,
+    /// Defaults to 20; capped at 100 so a caller can't force an unbounded
+    /// scan.
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListRepliesResponse {
+    pub replies: Vec<CommitCommentResponse>,
+    pub total: i64,
+}
+
+pub async fn list_replies(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, root_id)): Path<(Uuid, Uuid)>,
+    axum::extract::Query(query): axum::extract::Query<ListRepliesQuery>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    let root = match state.commit_comments.get_comment(root_id).await {
+        Ok(root) => root,
+        Err(e) => return error_response(e),
+    };
+    if root.repo_id != repo_id {
+        return error_response(Error::NotFound(format!("comment {root_id}")));
+    }
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let (replies, total) = match tokio::try_join!(state.commit_comments.list_replies(root_id, query.after, limit), state.commit_comments.count_replies(root_id)) {
+        Ok(result) => result,
+        Err(e) => return error_response(e),
+    };
+    Json(ListRepliesResponse { replies: replies.into_iter().map(CommitCommentResponse::from).collect(), total }).into_response()
 }

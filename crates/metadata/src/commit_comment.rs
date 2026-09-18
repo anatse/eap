@@ -160,6 +160,22 @@ pub struct CommentAttribution<'a> {
     pub agent_run_id: Option<Uuid>,
 }
 
+/// `review-work-items` task 2.2 (design.md R1: "Ответ указывает root и
+/// parent в том же обсуждении; цикл или чужой MR запрещены"): a reply's
+/// own place in its discussion. `parent_id` is the comment it directly
+/// replies to; `root_id` is that discussion's real root — resolved by
+/// the caller (`apps/server::commit_comments::resolve_reply_to`) from
+/// the parent's own `root_id` (or the parent's own id, when the parent
+/// is itself a root), never computed inside the repository layer, so
+/// the "same target as the parent" check (the concrete meaning of "чужой
+/// MR запрещён") happens exactly once, in the one place that already
+/// has both rows to compare.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplyTo {
+    pub parent_id: Uuid,
+    pub root_id: Uuid,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitComment {
     pub id: Uuid,
@@ -190,6 +206,11 @@ pub struct CommitComment {
     pub grant_id: Option<Uuid>,
     pub grant_name_snapshot: Option<String>,
     pub agent_run_id: Option<Uuid>,
+    /// The reply-tree fields — see [`ReplyTo`]. Both `None` together for
+    /// a root comment (every comment before `0121`, and every new
+    /// top-level comment since); both `Some` together for a reply.
+    pub parent_id: Option<Uuid>,
+    pub root_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -217,6 +238,7 @@ pub trait CommitCommentRepository: Send + Sync {
         severity: Option<CommentSeverity>,
         anchor: Option<DiffAnchor<'_>>,
         attribution: Option<CommentAttribution<'_>>,
+        reply_to: Option<ReplyTo>,
     ) -> Result<CommitComment>;
 
     /// Oldest first — a comment thread's natural reading order.
@@ -225,6 +247,31 @@ pub trait CommitCommentRepository: Send + Sync {
     /// The merge-request-anchored counterpart to [`Self::list_comments`],
     /// task 4.1's own addition -- oldest first, same reasoning.
     async fn list_comments_for_mr(&self, mr_id: Uuid) -> Result<Vec<CommitComment>>;
+
+    /// One comment by id — `apps/server::commit_comments::resolve_reply_to`'s
+    /// own lookup of a would-be parent, so it can check that parent's real
+    /// target (`sha`/`mr_id`) before a reply is ever created against it.
+    /// `Err(NotFound)` for an unknown id, the same convention every other
+    /// single-row lookup in this codebase already uses.
+    async fn get_comment(&self, id: Uuid) -> Result<CommitComment>;
+
+    /// `review-work-items` task 2.2 (design.md R1: "Загрузка дерева
+    /// ограничена/постранично"): one discussion's own replies, oldest
+    /// first, `limit` at a time. `after` is the last reply's own
+    /// `created_at` from the previous page — a caller with none yet
+    /// passes `None` for the first page. Returns up to `limit` rows;
+    /// fewer than `limit` (including zero) means there is no next page.
+    /// The root itself is never included here — a caller already has it
+    /// from whichever call surfaced this `root_id` in the first place
+    /// (`list_comments`/`list_comments_for_mr`), matching design.md's own
+    /// "the root's state is visible independent of loaded replies."
+    async fn list_replies(&self, root_id: Uuid, after: Option<DateTime<Utc>>, limit: i64) -> Result<Vec<CommitComment>>;
+
+    /// The total number of replies under `root_id`, regardless of how many
+    /// have actually been paginated in — so a caller can show "3 of 41
+    /// replies loaded" honestly instead of only ever knowing what it has
+    /// fetched so far.
+    async fn count_replies(&self, root_id: Uuid) -> Result<i64>;
 }
 
 pub struct PostgresCommitCommentRepository {
@@ -262,6 +309,8 @@ struct Row {
     grant_id: Option<Uuid>,
     grant_name_snapshot: Option<String>,
     agent_run_id: Option<Uuid>,
+    parent_id: Option<Uuid>,
+    root_id: Option<Uuid>,
     created_at: DateTime<Utc>,
 }
 
@@ -285,12 +334,14 @@ fn row_to_comment(row: Row) -> Result<CommitComment> {
         grant_id: row.grant_id,
         grant_name_snapshot: row.grant_name_snapshot,
         agent_run_id: row.agent_run_id,
+        parent_id: row.parent_id,
+        root_id: row.root_id,
         created_at: row.created_at,
     })
 }
 
 const COMMENT_COLUMNS: &str = "id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end, \
-     author_kind, grant_id, grant_name_snapshot, agent_run_id, created_at";
+     author_kind, grant_id, grant_name_snapshot, agent_run_id, parent_id, root_id, created_at";
 
 #[async_trait]
 impl CommitCommentRepository for PostgresCommitCommentRepository {
@@ -307,6 +358,7 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
         severity: Option<CommentSeverity>,
         anchor: Option<DiffAnchor<'_>>,
         attribution: Option<CommentAttribution<'_>>,
+        reply_to: Option<ReplyTo>,
     ) -> Result<CommitComment> {
         let (sha, mr_id): (Option<&str>, Option<Uuid>) = match target {
             CommentTarget::Commit(sha) => (Some(sha.as_str()), None),
@@ -320,10 +372,14 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             Some(a) => (Some(a.author_kind.as_str()), a.grant_id, a.grant_name, a.agent_run_id),
             None => (None, None, None, None),
         };
+        let (parent_id, root_id): (Option<Uuid>, Option<Uuid>) = match reply_to {
+            Some(r) => (Some(r.parent_id), Some(r.root_id)),
+            None => (None, None),
+        };
         let query = format!(
             "INSERT INTO commit_comment (id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end, \
-             author_kind, grant_id, grant_name_snapshot, agent_run_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
+             author_kind, grant_id, grant_name_snapshot, agent_run_id, parent_id, root_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
              RETURNING {COMMENT_COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
@@ -345,6 +401,8 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             .bind(grant_id)
             .bind(grant_name)
             .bind(agent_run_id)
+            .bind(parent_id)
+            .bind(root_id)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -362,6 +420,31 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             .map_err(|e| Error::Other(e.to_string()))?;
 
         rows.into_iter().map(row_to_comment).collect()
+    }
+
+    async fn get_comment(&self, id: Uuid) -> Result<CommitComment> {
+        let query = format!("SELECT {COMMENT_COLUMNS} FROM commit_comment WHERE id = $1");
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        let row = row.ok_or_else(|| Error::NotFound(format!("comment {id}")))?;
+        row_to_comment(row)
+    }
+
+    async fn list_replies(&self, root_id: Uuid, after: Option<DateTime<Utc>>, limit: i64) -> Result<Vec<CommitComment>> {
+        let query = format!("SELECT {COMMENT_COLUMNS} FROM commit_comment WHERE root_id = $1 AND ($2::timestamptz IS NULL OR created_at > $2) ORDER BY created_at LIMIT $3");
+        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .bind(root_id)
+            .bind(after)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+
+        rows.into_iter().map(row_to_comment).collect()
+    }
+
+    async fn count_replies(&self, root_id: Uuid) -> Result<i64> {
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM commit_comment WHERE root_id = $1").bind(root_id).fetch_one(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(count)
     }
 
     async fn list_comments_for_mr(&self, mr_id: Uuid) -> Result<Vec<CommitComment>> {
@@ -443,7 +526,7 @@ mod tests {
         let repo = PostgresCommitCommentRepository::new(pool);
         let sha = a_sha();
 
-        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "looks good", None, None, None, None, None, None).await.unwrap();
+        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "looks good", None, None, None, None, None, None, None).await.unwrap();
         assert_eq!(created.body, "looks good");
         assert!(created.file_path.is_none());
         assert!(created.line.is_none());
@@ -462,7 +545,7 @@ mod tests {
         let sha = a_sha();
 
         let created =
-            repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "typo here", Some("src/main.rs"), Some(42), None, None, None, None).await.unwrap();
+            repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "typo here", Some("src/main.rs"), Some(42), None, None, None, None, None).await.unwrap();
         assert_eq!(created.file_path.as_deref(), Some("src/main.rs"));
         assert_eq!(created.line, Some(42));
     }
@@ -474,8 +557,8 @@ mod tests {
         let repo = PostgresCommitCommentRepository::new(pool);
         let sha = a_sha();
 
-        let first = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "first", None, None, None, None, None, None).await.unwrap();
-        let second = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "bob", "second", None, None, None, None, None, None).await.unwrap();
+        let first = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "alice", "first", None, None, None, None, None, None, None).await.unwrap();
+        let second = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), "bob", "second", None, None, None, None, None, None, None).await.unwrap();
 
         let listed = repo.list_comments(repo_id, &sha).await.unwrap();
         assert_eq!(listed, vec![first, second]);
@@ -490,9 +573,9 @@ mod tests {
         let sha1 = a_sha();
         let sha2 = Oid::new("b".repeat(40)).unwrap();
 
-        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha1), "alice", "on repo_a/sha1", None, None, None, None, None, None).await.unwrap();
-        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha2), "alice", "on repo_a/sha2", None, None, None, None, None, None).await.unwrap();
-        repo.create_comment(Uuid::new_v4(), repo_b, CommentTarget::Commit(&sha1), "alice", "on repo_b/sha1", None, None, None, None, None, None).await.unwrap();
+        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha1), "alice", "on repo_a/sha1", None, None, None, None, None, None, None).await.unwrap();
+        repo.create_comment(Uuid::new_v4(), repo_a, CommentTarget::Commit(&sha2), "alice", "on repo_a/sha2", None, None, None, None, None, None, None).await.unwrap();
+        repo.create_comment(Uuid::new_v4(), repo_b, CommentTarget::Commit(&sha1), "alice", "on repo_b/sha1", None, None, None, None, None, None, None).await.unwrap();
 
         let listed = repo.list_comments(repo_a, &sha1).await.unwrap();
         assert_eq!(listed.len(), 1);
@@ -506,7 +589,7 @@ mod tests {
         let mr_id = make_mr(&pool, repo_id).await;
         let repo = PostgresCommitCommentRepository::new(pool);
 
-        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "please split this up", None, None, None, None, None, None).await.unwrap();
+        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "please split this up", None, None, None, None, None, None, None).await.unwrap();
         assert!(created.sha.is_none());
         assert_eq!(created.mr_id, Some(mr_id));
 
@@ -536,6 +619,7 @@ mod tests {
                 None,
                 None,
                 Some(anchor),
+                None,
                 None,
             )
             .await
@@ -613,7 +697,7 @@ mod tests {
         let mr_id = make_mr(&pool, repo_id).await;
         let repo = PostgresCommitCommentRepository::new(pool);
 
-        let plain = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "nice", None, None, Some(CommentCategory::Comment), None, None, None).await.unwrap();
+        let plain = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "nice", None, None, Some(CommentCategory::Comment), None, None, None, None).await.unwrap();
         assert_eq!(plain.category, Some(CommentCategory::Comment));
         assert!(plain.severity.is_none());
 
@@ -628,6 +712,7 @@ mod tests {
                 None,
                 Some(CommentCategory::Issue),
                 Some(CommentSeverity::Blocking),
+                None,
                 None,
                 None,
             )
@@ -679,7 +764,7 @@ mod tests {
         let repo = PostgresCommitCommentRepository::new(pool);
 
         let created = repo
-            .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "no attribution recorded here", None, None, None, None, None, None)
+            .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "no attribution recorded here", None, None, None, None, None, None, None)
             .await
             .unwrap();
         assert!(created.author_kind.is_none());
@@ -699,7 +784,7 @@ mod tests {
 
         let attribution = CommentAttribution { author_kind: ReviewAuthorKind::Agent, grant_id: Some(grant_id), grant_name: Some("review-bot"), agent_run_id: Some(agent_run_id) };
         let created = repo
-            .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "agent-owner", "found a real issue here", None, None, None, None, None, Some(attribution))
+            .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "agent-owner", "found a real issue here", None, None, None, None, None, Some(attribution), None)
             .await
             .unwrap();
         assert_eq!(created.author_kind, Some(ReviewAuthorKind::Agent));
@@ -738,6 +823,7 @@ mod tests {
                 None,
                 None,
                 Some(CommentAttribution { author_kind: ReviewAuthorKind::Agent, grant_id: Some(grant_one), grant_name: Some("lint-agent"), agent_run_id: None }),
+                None,
             )
             .await
             .unwrap();
@@ -754,6 +840,7 @@ mod tests {
                 None,
                 None,
                 Some(CommentAttribution { author_kind: ReviewAuthorKind::Agent, grant_id: Some(grant_two), grant_name: Some("security-review-agent"), agent_run_id: None }),
+                None,
             )
             .await
             .unwrap();
@@ -791,5 +878,198 @@ mod tests {
         .execute(&pool)
         .await;
         assert!(grant_without_name.is_err(), "a grant_id with no grant_name_snapshot should violate commit_comment_grant_snapshot_chk");
+    }
+
+    /// `review-work-items` task 2.2 (design.md R1): a root comment's own
+    /// `parent_id`/`root_id` stay `None`, and a reply to it records that
+    /// root's own id as its `root_id` -- the base case every deeper reply
+    /// chain (below) builds on.
+    #[tokio::test]
+    async fn a_reply_records_its_parent_and_resolves_the_roots_own_id_as_root_id() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let repo = PostgresCommitCommentRepository::new(pool);
+
+        let root = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "root comment", None, None, None, None, None, None, None).await.unwrap();
+        assert!(root.parent_id.is_none());
+        assert!(root.root_id.is_none());
+
+        let reply = repo
+            .create_comment(
+                Uuid::new_v4(),
+                repo_id,
+                CommentTarget::MergeRequest(mr_id),
+                "bob",
+                "a reply",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(ReplyTo { parent_id: root.id, root_id: root.id }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.parent_id, Some(root.id));
+        assert_eq!(reply.root_id, Some(root.id));
+    }
+
+    /// A reply to a reply still resolves to the same, single, flat root --
+    /// exactly `commit_comment::ReplyTo`'s own doc: "a reader can always
+    /// find 'which discussion does this belong to' ... with a single
+    /// indexed lookup, never a recursive walk up parent_id." Building the
+    /// second reply's `ReplyTo` here uses the first reply's own `root_id`
+    /// (not its `id`), mirroring exactly how a real caller
+    /// (`apps/server::commit_comments::resolve_reply_to`) would resolve it.
+    #[tokio::test]
+    async fn a_reply_to_a_reply_resolves_to_the_same_flat_root() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let repo = PostgresCommitCommentRepository::new(pool);
+
+        let root = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "root", None, None, None, None, None, None, None).await.unwrap();
+        let reply_one = repo
+            .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "bob", "first reply", None, None, None, None, None, None, Some(ReplyTo { parent_id: root.id, root_id: root.id }))
+            .await
+            .unwrap();
+        let reply_two = repo
+            .create_comment(
+                Uuid::new_v4(),
+                repo_id,
+                CommentTarget::MergeRequest(mr_id),
+                "carol",
+                "reply to the reply",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(ReplyTo { parent_id: reply_one.id, root_id: reply_one.root_id.unwrap() }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply_two.parent_id, Some(reply_one.id));
+        assert_eq!(reply_two.root_id, Some(root.id));
+    }
+
+    /// The database itself refuses the one degenerate cycle case
+    /// construction alone doesn't rule out: a caller naming its own
+    /// freshly-generated id as its own parent in the same INSERT --
+    /// `commit_comment_parent_not_self_chk`.
+    #[tokio::test]
+    async fn the_database_itself_refuses_a_comment_naming_itself_as_its_own_parent() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let id = Uuid::new_v4();
+
+        let result = sqlx::query("INSERT INTO commit_comment (id, repo_id, mr_id, author_subject, body, parent_id, root_id) VALUES ($1, $2, $3, 'alice', 'x', $1, $1)")
+            .bind(id)
+            .bind(repo_id.as_uuid())
+            .bind(mr_id)
+            .execute(&pool)
+            .await;
+        assert!(result.is_err(), "a comment naming itself as its own parent should violate commit_comment_parent_not_self_chk");
+    }
+
+    /// `commit_comment_reply_pair_chk`: `parent_id` and `root_id` are set
+    /// together or not at all -- never one without the other.
+    #[tokio::test]
+    async fn the_database_itself_refuses_parent_id_and_root_id_set_independently() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let root_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO commit_comment (id, repo_id, mr_id, author_subject, body) VALUES ($1, $2, $3, 'alice', 'root')")
+            .bind(root_id)
+            .bind(repo_id.as_uuid())
+            .bind(mr_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let parent_without_root = sqlx::query("INSERT INTO commit_comment (id, repo_id, mr_id, author_subject, body, parent_id) VALUES ($1, $2, $3, 'alice', 'x', $4)")
+            .bind(Uuid::new_v4())
+            .bind(repo_id.as_uuid())
+            .bind(mr_id)
+            .bind(root_id)
+            .execute(&pool)
+            .await;
+        assert!(parent_without_root.is_err(), "parent_id without root_id should violate commit_comment_reply_pair_chk");
+
+        let root_without_parent = sqlx::query("INSERT INTO commit_comment (id, repo_id, mr_id, author_subject, body, root_id) VALUES ($1, $2, $3, 'alice', 'x', $4)")
+            .bind(Uuid::new_v4())
+            .bind(repo_id.as_uuid())
+            .bind(mr_id)
+            .bind(root_id)
+            .execute(&pool)
+            .await;
+        assert!(root_without_parent.is_err(), "root_id without parent_id should violate commit_comment_reply_pair_chk");
+    }
+
+    /// `list_replies`/`count_replies` (design.md R1's own pagination
+    /// requirement): the root itself is never included, replies come back
+    /// oldest first, `limit` bounds the page, and `count_replies` reports
+    /// the true total regardless of how much has been paginated in.
+    #[tokio::test]
+    async fn list_replies_paginates_oldest_first_and_excludes_the_root() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let repo = PostgresCommitCommentRepository::new(pool);
+
+        let root = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "root", None, None, None, None, None, None, None).await.unwrap();
+        let mut replies = Vec::new();
+        for n in 0..3 {
+            let reply = repo
+                .create_comment(
+                    Uuid::new_v4(),
+                    repo_id,
+                    CommentTarget::MergeRequest(mr_id),
+                    "bob",
+                    &format!("reply {n}"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(ReplyTo { parent_id: root.id, root_id: root.id }),
+                )
+                .await
+                .unwrap();
+            replies.push(reply);
+        }
+
+        assert_eq!(repo.count_replies(root.id).await.unwrap(), 3);
+
+        let first_page = repo.list_replies(root.id, None, 2).await.unwrap();
+        assert_eq!(first_page, vec![replies[0].clone(), replies[1].clone()]);
+        assert!(first_page.iter().all(|r| r.id != root.id));
+
+        let second_page = repo.list_replies(root.id, Some(first_page[1].created_at), 2).await.unwrap();
+        assert_eq!(second_page, vec![replies[2].clone()]);
+    }
+
+    /// `get_comment` -- the lookup `apps/server::commit_comments::resolve_reply_to`
+    /// uses to check a would-be parent's own target before a reply is ever
+    /// created against it.
+    #[tokio::test]
+    async fn get_comment_round_trips_by_id_and_errors_on_an_unknown_id() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let repo = PostgresCommitCommentRepository::new(pool);
+
+        let created = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "hello", None, None, None, None, None, None, None).await.unwrap();
+        let fetched = repo.get_comment(created.id).await.unwrap();
+        assert_eq!(fetched, created);
+
+        let err = repo.get_comment(Uuid::new_v4()).await;
+        assert!(err.is_err(), "an unknown id should error, not silently return a default");
     }
 }
