@@ -1,18 +1,87 @@
-ARG VALIDATION_BASE_IMAGE=docker.io/library/rust:1.98.1-slim-trixie
-FROM ${VALIDATION_BASE_IMAGE}
+ARG VALIDATION_BASE_IMAGE=clux/muslrust:1.98.1-stable
+FROM ${VALIDATION_BASE_IMAGE} AS dependencies
 
 USER root
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential \
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
         ca-certificates \
-        cmake \
+        clang \
         git \
-        libsasl2-dev \
         libssl-dev \
+        lsb-release \
+        make \
+        musl-tools \
         pkg-config \
-        zlib1g-dev \
+        software-properties-common \
+        wget \
+        build-essential \
     && rm -rf /var/lib/apt/lists/*
 
+RUN wget -O /tmp/llvm.sh https://apt.llvm.org/llvm.sh && \
+    chmod +x /tmp/llvm.sh && \
+    /tmp/llvm.sh 20 && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends libclang-20-dev && \
+    rm -rf /var/lib/apt/lists/* /tmp/llvm.sh
+
+RUN wget -q https://musl.cc/x86_64-linux-musl-cross.tgz && \
+    tar -xzf x86_64-linux-musl-cross.tgz -C /opt && \
+    ln -sf /opt/x86_64-linux-musl-cross/bin/x86_64-linux-musl-g++ /usr/bin/x86_64-linux-musl-g++ && \
+    ln -sf /opt/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc /usr/bin/x86_64-linux-musl-gcc && \
+    rm -f x86_64-linux-musl-cross.tgz
+
+FROM dependencies AS builder
+
+ENV PREFIX=/musl \
+    SSL_VER=3.6.0 \
+    BZIP2_VER=1.0.8 \
+    PQ_LIB_STATIC_X86_64_UNKNOWN_LINUX_MUSL=true \
+    BZIP2_STATIC=1 \
+    BZIP2_LIB_DIR=/musl/lib \
+    BZIP2_INCLUDE_DIR=/musl/include \
+    OPENSSL_STATIC=1 \
+    OPENSSL_DIR=/musl \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    SSL_CERT_DIR=/etc/ssl/certs \
+    RUSTFLAGS=-C\ target-feature=+crt-static \
+    PATH=/opt/x86_64-linux-musl-cross/bin:\$PATH
+
+RUN echo "\$PREFIX/lib" >> /etc/ld-musl-x86_64.path && \
+    mkdir -p /usr/include/x86_64-linux-musl && \
+    ln -s /usr/include/x86_64-linux-gnu/asm /usr/include/x86_64-linux-musl/asm && \
+    ln -s /usr/include/asm-generic /usr/include/x86_64-linux-musl/asm-generic && \
+    ln -s /usr/include/linux /usr/include/x86_64-linux-musl/linux
+
+RUN mkdir -p /tmp/builds "\$PREFIX/lib" "\$PREFIX/include" && \
+    cd /tmp/builds && \
+    wget -q https://www.openssl.org/source/openssl-\$SSL_VER.tar.gz && \
+    tar xzf openssl-\$SSL_VER.tar.gz && \
+    wget -q https://sourceware.org/pub/bzip2/bzip2-\$BZIP2_VER.tar.gz && \
+    tar xzf bzip2-\$BZIP2_VER.tar.gz && \
+    cd openssl-\$SSL_VER && \
+    ./Configure no-zlib no-shared -fPIC --prefix=\$PREFIX --openssldir=\$PREFIX/ssl linux-x86_64 && \
+    env C_INCLUDE_PATH=\$PREFIX/include make depend 2>/dev/null && \
+    make -j\$(nproc) && \
+    make install_sw && \
+    cd ../bzip2-\$BZIP2_VER && \
+    make clean && \
+    CC=musl-gcc CFLAGS="-static -fPIC" make -j\$(nproc) && \
+    cp libbz2.a "\$PREFIX/lib/" && \
+    cp bzlib.h "\$PREFIX/include/" && \
+    cd / && rm -rf /tmp/builds
+
+RUN rustup target add x86_64-unknown-linux-musl && \
+    cargo install --locked cargo-deny && \
+    cargo install wasm-pack && \
+    rustup component add clippy rustfmt && \
+    rustup toolchain install nightly && \
+    rustup +nightly component add miri ls-lint && \
+    cargo install cargo-audit cargo-auditable cargo-fuzz cargo-geiger && \
+    rm -rf "\$RUSTUP_HOME/toolchains/"*/share/doc \
+           "\$RUSTUP_HOME/toolchains/"*/share/man \
+           "\$CARGO_HOME/registry/cache"
+
 WORKDIR /workspace
+
+CMD ["sh", "-c", "echo 'Ready to build! Use: cargo build --target x86_64-unknown-linux-musl --release' && rustc --version && echo 'Available libraries:' && ls -la \$PREFIX/lib/ && echo 'OpenSSL version:' && \$PREFIX/bin/openssl version"]
