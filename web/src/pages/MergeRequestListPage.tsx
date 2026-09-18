@@ -231,7 +231,8 @@ function BranchCombobox({
           <ChevronsUpDown className="size-3.5 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-72 p-0">
+      {/* data-closed:hidden: Radix Presence unmounts a display:none content at once instead of waiting for the exit animation, so two pickers never sit in the a11y tree together. */}
+      <PopoverContent className="w-72 p-0 data-closed:hidden">
         <Command>
           <CommandInput placeholder={t("mr_list_page.create_dialog.search_branch_placeholder")} />
           <CommandList>
