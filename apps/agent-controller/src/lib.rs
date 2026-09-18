@@ -518,7 +518,20 @@ impl KubernetesJobClient {
         let action =
             agent_controller_core::reconcile_job(&operation_key, intent_exists, spec, &observed);
         if let agent_controller_core::ReconcileAction::Create(job) = &action {
-            self.create(job).await?;
+            if let Err(error) = self.create(job).await {
+                // Two replicas can both observe an empty set between list and
+                // create. Kubernetes' deterministic Job name is the shared
+                // compare-and-set boundary: one create wins, the other gets
+                // AlreadyExists and must converge on the winner on its next
+                // bounded tick instead of reporting a false dispatch failure.
+                if !is_already_exists(&error) {
+                    return Err(error);
+                }
+                tracing::info!(
+                    operation_key = %job.operation_key,
+                    "managed Job already created by another controller replica; adopting on next reconciliation"
+                );
+            }
         }
         Ok(action)
     }
@@ -539,6 +552,10 @@ impl KubernetesJobClient {
         }
         Ok(())
     }
+}
+
+fn is_already_exists(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(response) if response.code == 409)
 }
 
 fn label_value(operation_key: &str) -> String {
@@ -1376,6 +1393,25 @@ mod tests {
                 .find("one-time-secret")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn kubernetes_already_exists_is_a_convergent_replica_race() {
+        let error = kube::Error::Api(kube::error::ErrorResponse {
+            status: "Failure".into(),
+            message: "jobs.batch already exists".into(),
+            reason: "AlreadyExists".into(),
+            code: 409,
+        });
+        assert!(is_already_exists(&error));
+
+        let other = kube::Error::Api(kube::error::ErrorResponse {
+            status: "Failure".into(),
+            message: "forbidden".into(),
+            reason: "Forbidden".into(),
+            code: 403,
+        });
+        assert!(!is_already_exists(&other));
     }
 
     #[test]
