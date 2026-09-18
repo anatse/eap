@@ -121,7 +121,7 @@ k8s_infra_ready() {
 
   for app in postgres redpanda keycloak minio vault; do
     kubectl -n platform-dev get pods -l "app=$app" \
-      -o jsonpath='{range .items[*].status.conditions[?(@.type=="Ready")]}{.status}{"\\n"}{end}' \
+      -o jsonpath='{range .items[*].status.conditions[?(@.type=="Ready")]}{.status}{"\n"}{end}' \
       2>/dev/null | grep -qx 'True' || return 1
   done
   # Kubernetes readiness is established by the workload probes above. The
