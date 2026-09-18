@@ -1,5 +1,5 @@
 ARG VALIDATION_BASE_IMAGE=clux/muslrust:1.98.1-stable
-FROM \${VALIDATION_BASE_IMAGE} AS dependencies
+FROM ${VALIDATION_BASE_IMAGE} AS dependencies
 
 USER root
 
