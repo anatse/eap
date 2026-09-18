@@ -42,6 +42,9 @@ ENV PREFIX=/musl \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     SSL_CERT_DIR=/etc/ssl/certs \
     RUSTFLAGS="-C target-feature=+crt-static" \
+    CC_x86_64_unknown_linux_musl=musl-gcc \
+    CXX_x86_64_unknown_linux_musl=musl-g++ \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
     PATH=/opt/x86_64-linux-musl-cross/bin:$PATH
 
 RUN echo "$PREFIX/lib" >> /etc/ld-musl-x86_64.path && \
@@ -69,12 +72,12 @@ RUN mkdir -p /tmp/builds "$PREFIX/lib" "$PREFIX/include" && \
     cd / && rm -rf /tmp/builds
 
 RUN rustup target add x86_64-unknown-linux-musl && \
-    cargo install --locked cargo-deny && \
-    cargo install wasm-pack && \
+    env CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= cargo install --locked cargo-deny && \
+    env CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= cargo install wasm-pack && \
     rustup component add clippy rustfmt && \
     rustup toolchain install nightly && \
     rustup +nightly component add miri ls-lint && \
-    cargo install cargo-audit cargo-auditable cargo-fuzz cargo-geiger && \
+    env CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= cargo install cargo-audit cargo-auditable cargo-fuzz cargo-geiger && \
     rm -rf "$RUSTUP_HOME/toolchains/"*/share/doc \
            "$RUSTUP_HOME/toolchains/"*/share/man \
            "$CARGO_HOME/registry/cache"
