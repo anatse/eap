@@ -46,6 +46,7 @@ mod agent_activity;
 mod agent_runs;
 mod agent_checkpoints;
 mod external_operations;
+mod deployment_secrets;
 mod agent_run_feedback;
 mod agent_run_path_policy;
 mod history;
@@ -1354,6 +1355,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/resume", post(agent_checkpoints::resume_checkpoint))
         .route("/repos/{id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/request-recovery", post(agent_checkpoints::request_recovery))
         // agent-work-continuity tasks 2.5/2.6 (REQ-AWC-005/006): external-operation journal + bounded reconciliation.
+        .route("/repos/{id}/deployment-secret-refs", get(deployment_secrets::list).post(deployment_secrets::upsert))
         .route("/repos/{id}/external-operations", post(external_operations::record_intent))
         .route("/repos/{id}/external-operations/{operation_id}", get(external_operations::get_operation))
         .route("/repos/{id}/external-operations/{operation_id}/submitted", post(external_operations::mark_submitted))
