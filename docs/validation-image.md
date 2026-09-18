@@ -2,36 +2,36 @@
 
 Изолированная проверка Rust workspace использует образ
 `localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache`.
-В образе должны быть системные зависимости для native crates: `pkg-config`,
-`libssl-dev`, `libsasl2-dev`, `zlib1g-dev`, `cmake` и компилятор.
+Он собирается на базе `clux/muslrust:1.98.1-stable` и содержит Rust 1.98.1,
+native build-зависимости, LLVM 20, musl toolchain, статические OpenSSL и bzip2,
+а также заранее установленные Rust-инструменты. Команда `rustup update` в образе
+не выполняется, поэтому версия Rust остаётся зафиксированной базовым образом.
 
-## Сборка
+## Сборка и загрузка в Minikube
 
 На control-plane выполните:
 
 ```bash
 VALIDATION_IMAGE=localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache
 
-podman build --pull=never \
-  --build-arg VALIDATION_BASE_IMAGE=docker.io/library/rust:1.98.1-slim-trixie \
+podman build --pull=missing \
+  --build-arg VALIDATION_BASE_IMAGE=clux/muslrust:1.98.1-stable \
   -f Dockerfile.validation \
   -t "$VALIDATION_IMAGE" .
 
 minikube image load "$VALIDATION_IMAGE"
 ```
 
-Если используется другой локальный базовый образ с уже загруженным Cargo
-кэшем, передайте его через `VALIDATION_BASE_IMAGE`:
+Проверить, что образ виден в containerd Minikube:
 
 ```bash
-podman build --pull=never \
-  --build-arg VALIDATION_BASE_IMAGE=localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache \
-  -f Dockerfile.validation \
-  -t "$VALIDATION_IMAGE" .
-minikube image load "$VALIDATION_IMAGE"
+minikube image ls | rg 'rust-validation'
 ```
 
 После загрузки образа повторно запустите validation job у Merge Request.
 `imagePullPolicy: IfNotPresent` позволит Job использовать локальный образ.
-`cargo check -p server --tests` должен пройти этап `openssl-sys`, потому что
-`pkg-config` и OpenSSL development headers уже установлены в образе.
+Образ содержит C++ toolchain и зависимости для native crates, включая
+`rdkafka-sys`, `openssl-sys` и `zstd-sys`.
+
+Если базовый образ уже загружен локально и сборка должна быть полностью
+офлайн, замените `--pull=missing` на `--pull=never`.
