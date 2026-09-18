@@ -11,6 +11,7 @@
 //! concrete type directly.
 
 mod agent_tasks;
+mod anchor_remap;
 mod agent_tools;
 mod architecture_api;
 mod architecture_conformance;
