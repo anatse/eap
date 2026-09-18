@@ -1552,6 +1552,11 @@ fn build_app(state: AppState) -> Router {
             "/repos/{id}/commits/{sha}/comments",
             get(commit_comments::list_comments).post(commit_comments::create_comment),
         )
+        // `review-work-items` task 2.2: one discussion's own next page of
+        // replies, by its root comment's id -- shared by both the
+        // commit-anchored and MR-anchored comment shapes, since a reply
+        // tree looks up its root by comment id, not by sha or mr_id.
+        .route("/repos/{id}/comments/{comment_id}/replies", get(commit_comments::list_replies))
         .route("/repos/{id}/commits/{sha}/task-references", get(task_references::list_references))
         .route("/repos/{id}/task-references", get(task_references::search_by_reference_text))
         .route("/repos/{id}/commits/{sha}/rationale", get(rationale::get_rationale))
@@ -2396,6 +2401,7 @@ mod tests {
         },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/comments", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/commits/{sha}/comments", body: Some(r#"{"body":"x"}"#) },
+        RouteSpec { method: "GET", path: "/repos/{id}/comments/{comment_id}/replies", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/task-references", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/task-references", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/rationale", body: None },
@@ -2462,6 +2468,7 @@ mod tests {
             .replace("{blocking_task_id}", &id.to_string())
             .replace("{run_id}", &id.to_string())
             .replace("{workspace_id}", &id.to_string())
+            .replace("{comment_id}", &id.to_string())
             // `external_operations`'s own id is caller-chosen text, not a
             // Uuid path segment -- same reasoning as `{sha}`/`{name}`
             // below, a placeholder value is fine since this sweep never

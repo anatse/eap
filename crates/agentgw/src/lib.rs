@@ -4754,6 +4754,10 @@ pub struct CommitCommentSummary {
     pub author_kind: Option<String>,
     pub grant_name_snapshot: Option<String>,
     pub agent_run_id: Option<Uuid>,
+    /// `review-work-items` task 2.2 — see `PostCommentParams::parent_id`
+    /// and `metadata::ReplyTo`. Both `None` together for a root comment.
+    pub parent_id: Option<Uuid>,
+    pub root_id: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -4774,6 +4778,8 @@ impl From<CommitComment> for CommitCommentSummary {
             grant_name_snapshot: c.grant_name_snapshot,
             agent_run_id: c.agent_run_id,
             line_end: c.line_end,
+            parent_id: c.parent_id,
+            root_id: c.root_id,
             created_at: c.created_at,
         }
     }
@@ -4782,6 +4788,32 @@ impl From<CommitComment> for CommitCommentSummary {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ListCommentsOutput {
     pub comments: Vec<CommitCommentSummary>,
+}
+
+/// `review-work-items` task 2.2 (design.md R1: "Загрузка дерева
+/// ограничена/постранично"): mirrors
+/// `apps/server::commit_comments::ListRepliesQuery` field-for-field.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListRepliesParams {
+    pub repo_id: Uuid,
+    /// The root comment's own id -- the discussion to load replies for.
+    pub comment_id: Uuid,
+    /// The last reply's own `created_at` from the previous page, RFC
+    /// 3339 -- omitted for the first page.
+    #[serde(default)]
+    pub after: Option<chrono::DateTime<chrono::Utc>>,
+    /// Defaults to 20; capped at 100 so a caller can't force an
+    /// unbounded scan.
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListRepliesOutput {
+    pub replies: Vec<CommitCommentSummary>,
+    /// The true total number of replies under this root, regardless of
+    /// how many are in this page.
+    pub total: i64,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -4831,6 +4863,12 @@ pub struct PostCommentParams {
     pub model_id: Option<String>,
     #[serde(default)]
     pub prompt_hash: Option<String>,
+    /// `review-work-items` task 2.2: the comment this one replies to, in
+    /// the same discussion. `None` (the default) makes this a new,
+    /// top-level discussion. Must target the same `sha`/`mr_id` as this
+    /// comment itself, the same rule REST's `resolve_reply_to` enforces.
+    #[serde(default)]
+    pub parent_id: Option<Uuid>,
 }
 
 /// Mirrors `apps/server::commit_comments::parse_classification` exactly
@@ -8649,6 +8687,25 @@ impl AgentGateway {
         Ok(Json(ListCommentsOutput { comments: comments.into_iter().map(CommitCommentSummary::from).collect() }))
     }
 
+    /// `review-work-items` task 2.2: one discussion's own next page of
+    /// replies -- the MCP counterpart of
+    /// `apps/server::commit_comments::list_replies`. `Action::Read`, the
+    /// same standing that REST route requires.
+    #[tool(name = "list_replies", description = "List one discussion's own replies (paginated), by its root comment's id")]
+    async fn list_replies(&self, Parameters(params): Parameters<ListRepliesParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListRepliesOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_replies", path: None, resource_ref: "" }).await?;
+        let root = self.commit_comments.get_comment(params.comment_id).await.map_err(|e| McpError::invalid_request(format!("invalid comment_id: {e}"), None))?;
+        if root.repo_id != repo_id {
+            return Err(McpError::invalid_request("invalid comment_id", None));
+        }
+        let limit = params.limit.unwrap_or(20).clamp(1, 100);
+        let (replies, total) = tokio::try_join!(self.commit_comments.list_replies(params.comment_id, params.after, limit), self.commit_comments.count_replies(params.comment_id))
+            .map_err(|e| McpError::internal_error(format!("failed to list replies: {e}"), None))?;
+        Ok(Json(ListRepliesOutput { replies: replies.into_iter().map(CommitCommentSummary::from).collect(), total }))
+    }
+
     /// The write half of `list_comments` (manual §11.7's own former
     /// "missing" listing: `list_comments` only ever read; posting one
     /// required REST). `Action::Write` — the same standing
@@ -8746,6 +8803,20 @@ impl AgentGateway {
         let comment = match (params.sha.as_deref(), params.mr_id) {
             (Some(raw_sha), None) => {
                 let sha = common::Oid::new(raw_sha.to_string()).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
+                // `review-work-items` task 2.2 (design.md R1): mirrors
+                // `apps/server::commit_comments::resolve_reply_to` exactly,
+                // since this crate cannot depend on `apps/server` to reuse
+                // it directly.
+                let reply_to = match params.parent_id {
+                    Some(parent_id) => {
+                        let parent = self.commit_comments.get_comment(parent_id).await.map_err(|e| McpError::invalid_request(format!("invalid parent_id: {e}"), None))?;
+                        if parent.mr_id.is_some() || parent.sha.as_ref() != Some(&sha) {
+                            return Err(McpError::invalid_request("a reply must target the same commit or merge request as the comment it replies to", None));
+                        }
+                        Some(metadata::ReplyTo { parent_id, root_id: parent.root_id.unwrap_or(parent.id) })
+                    }
+                    None => None,
+                };
                 self.commit_comments
                     .create_comment(
                         Uuid::new_v4(),
@@ -8759,27 +8830,40 @@ impl AgentGateway {
                         severity,
                         None,
                         Some(attribution),
+                        reply_to,
                     )
                     .await
                     .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?
             }
-            (None, Some(mr_id)) => self
-                .commit_comments
-                .create_comment(
-                    Uuid::new_v4(),
-                    repo_id,
-                    CommentTarget::MergeRequest(mr_id),
-                    &claims.subject,
-                    params.body.trim(),
-                    params.file_path.as_deref(),
-                    params.line,
-                    category,
-                    severity,
-                    anchor,
-                    Some(attribution),
-                )
-                .await
-                .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?,
+            (None, Some(mr_id)) => {
+                let reply_to = match params.parent_id {
+                    Some(parent_id) => {
+                        let parent = self.commit_comments.get_comment(parent_id).await.map_err(|e| McpError::invalid_request(format!("invalid parent_id: {e}"), None))?;
+                        if parent.mr_id != Some(mr_id) {
+                            return Err(McpError::invalid_request("a reply must target the same commit or merge request as the comment it replies to", None));
+                        }
+                        Some(metadata::ReplyTo { parent_id, root_id: parent.root_id.unwrap_or(parent.id) })
+                    }
+                    None => None,
+                };
+                self.commit_comments
+                    .create_comment(
+                        Uuid::new_v4(),
+                        repo_id,
+                        CommentTarget::MergeRequest(mr_id),
+                        &claims.subject,
+                        params.body.trim(),
+                        params.file_path.as_deref(),
+                        params.line,
+                        category,
+                        severity,
+                        anchor,
+                        Some(attribution),
+                        reply_to,
+                    )
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?
+            }
             _ => unreachable!("sha/mr_id one-of-two was validated above"),
         };
 
