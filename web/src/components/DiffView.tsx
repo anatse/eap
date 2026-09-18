@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { AlertTriangle, FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
 import { createComment, createMrComment, getMrComments, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
@@ -360,6 +361,7 @@ interface HunkRowsProps {
 }
 
 function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: HunkRowsProps) {
+  const { t } = useTranslation();
   const usersBySub = useUserDirectory();
   let oldNum = hunk.old_start;
   let newNum = hunk.new_start;
@@ -456,6 +458,11 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
                         {resolveDisplayName(usersBySub, c.author_subject)}
                         <CommentAttributionBadge authorKind={c.author_kind} grantName={c.grant_name_snapshot} />
                         <CommentClassificationBadge category={c.category} severity={c.severity} />
+                        {c.position?.state === "outdated" && (
+                          <span className="rounded-sm bg-muted px-1.5 py-0.5 font-normal text-muted-foreground" title={t("mr_detail_page.outdated_position_hint")}>
+                            {t("mr_detail_page.outdated_position")}
+                          </span>
+                        )}
                       </p>
                       <p className="whitespace-pre-wrap">{c.body}</p>
                     </div>
