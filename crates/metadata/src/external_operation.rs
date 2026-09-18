@@ -101,6 +101,8 @@ pub trait ExternalOperationRepository: Send + Sync {
         scope: &str,
         permission: &str,
         params_digest: &str,
+        callback_token_hash: Option<&str>,
+        callback_token_expires_at: Option<DateTime<Utc>>,
     ) -> Result<ExternalOperation>;
 
     async fn get(&self, repo_id: RepoId, operation_id: &str) -> Result<ExternalOperation>;
