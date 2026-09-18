@@ -1730,6 +1730,14 @@ export async function markMergeRequestReady(repoId: string, mrId: string): Promi
   return (await res.json()) as MergeRequestInfo;
 }
 
+/// `POST /repos/{id}/merge-requests/{mrId}/rerun-verification` -- requests
+/// the same repository-controlled `agent/validate` pipeline used on MR open.
+export async function rerunMergeRequestVerification(repoId: string, mrId: string): Promise<{ sha: string; context: string; status: string }> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/rerun-verification`, "POST");
+  await expectOk(res, "POST rerun verification");
+  return (await res.json()) as { sha: string; context: string; status: string };
+}
+
 /// `POST /repos/{id}/merge-requests/{mrId}/merge`. A 409 with a
 /// `conflicting_paths`/`blocked_by_base_mr_id` body (REQ-CR-004/006)
 /// throws `MergeFailureError` instead of the generic HTTP-status message

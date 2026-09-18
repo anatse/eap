@@ -118,7 +118,7 @@ use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
 use git::{GitBackend, MergeStrategy, Signature};
 use metadata::merge_gate;
-use metadata::{AgentRunStatus, DiffSide, MergeRequest, MergeRequestStatus, MrReview, ReviewState};
+use metadata::{AgentRunStatus, CheckRunRepository, CheckStatus, DiffSide, MergeRequest, MergeRequestStatus, MrReview, ReviewState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -1131,6 +1131,48 @@ pub async fn mark_ready(State(state): State<AppState>, headers: HeaderMap, Path(
         }
         Err(e) => error_response(e),
     }
+}
+
+
+/// Re-run the repository's opted-in automatic verification for an open MR.
+/// The event is deliberately the same `merge-request-updated` signal used by
+/// the normal MR lifecycle, so the verify consumer remains the single owner
+/// of `.platform/verify.yaml`, image policy, sandbox creation, and result
+/// reporting. This endpoint only requests a new attempt; it never accepts a
+/// caller-supplied image or command.
+pub async fn rerun_verification(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let mr = match get_owned(&state, repo_id, mr_id).await {
+        Ok(mr) => mr,
+        Err(e) => return error_response(e),
+    };
+    if mr.status != MergeRequestStatus::Open {
+        return error_response(Error::Conflict("only an open merge request can be verified".to_string()));
+    }
+    if mr.is_draft {
+        return error_response(Error::Conflict("draft merge requests are not automatically verified; mark it ready first".to_string()));
+    }
+    if mr.source_repo_id != mr.target_repo_id {
+        return error_response(Error::Conflict("automatic verification does not support cross-fork merge requests".to_string()));
+    }
+    let source_sha = match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
+        Ok(sha) => sha,
+        Err(e) => return error_response(e),
+    };
+    if let Err(e) = state
+        .check_runs
+        .upsert_check_run(repo_id, &source_sha, "agent/validate", CheckStatus::Queued, None, serde_json::json!({ "reason": "manual rerun", "actor": claims.subject }), Some(&format!("/repos/{repo_id}/commits/{source_sha}")), &[])
+        .await
+    {
+        return error_response(e);
+    }
+    publish_mr_updated(&state, &mr).await;
+    tracing::info!(actor = %claims.subject, mr_id = %mr_id, sha = %source_sha, "manual agent/validate rerun requested");
+    (StatusCode::ACCEPTED, Json(serde_json::json!({ "mr_id": mr_id, "sha": source_sha.as_str(), "context": "agent/validate", "status": "queued" }))).into_response()
 }
 
 pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {

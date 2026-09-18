@@ -1503,6 +1503,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/merge-requests/{mr_id}/close", post(merge_requests::close_merge_request))
         .route("/repos/{id}/merge-requests/{mr_id}/reopen", post(merge_requests::reopen_merge_request))
         .route("/repos/{id}/merge-requests/{mr_id}/mark-ready", post(merge_requests::mark_ready))
+        .route("/repos/{id}/merge-requests/{mr_id}/rerun-verification", post(merge_requests::rerun_verification))
         .route("/repos/{id}/merge-requests/{mr_id}/merge", post(merge_requests::merge_merge_request))
         // P2-5: reviews + CODEOWNERS routing (`merge_requests.rs`).
         .route(

@@ -1063,7 +1063,9 @@
   },
   "check_runs_panel": {
     "view_in_jenkins": "Открыть в Jenkins",
-    "view_result": "Открыть результат проверки"
+    "view_result": "Открыть результат проверки",
+    "rerun": "Перезапустить",
+    "rerunning": "Перезапуск..."
   },
   "manual_page": {
     "sections": "Разделы",
