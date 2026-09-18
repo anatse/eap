@@ -559,6 +559,13 @@ pub async fn resume_checkpoint(
         Err(error) => return error_response(error),
     };
     let mut tx = match state.db_pool.begin().await { Ok(tx) => tx, Err(error) => { let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); } };
+    // Serializes concurrent resumes of one task: without it, two racers both
+    // compute the same `max(epoch) + 1` below and the loser hit
+    // `agent_run_fence_task_id_epoch_key` (a 500) instead of losing the
+    // `ON CONFLICT (run_id)` check with a 409.
+    if let Err(error) = sqlx::query("SELECT id FROM agent_task WHERE id = $1 FOR UPDATE").bind(task_id).fetch_optional(&mut *tx).await {
+        let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string()));
+    }
     // Ordered before the task claim below, and its own row count is the
     // exclusivity gate for *this* checkpoint/old-run pair -- not the task
     // claim. `status IN ('open', 'in_progress')` alone can't tell two
