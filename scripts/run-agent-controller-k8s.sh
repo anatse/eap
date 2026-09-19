@@ -30,7 +30,7 @@ up() {
     require_command jq
 
     cargo build --release -p agent-controller
-    podman build --pull=never -f apps/agent-controller/Containerfile -t "$controller_image" .
+    podman build --pull=never -f apps/agent-controller/Containerfile -t "$controller_image" target/release
     podman build --pull=never -f demo/continuity-worker/Containerfile -t "$worker_image" demo/continuity-worker
 
     load_image "$controller_image" /tmp/agent-controller.oci
