@@ -32,7 +32,7 @@ authorization=$(printf 'git:%s' "${PLATFORM_AGENT_TOKEN}" | base64 | tr -d '\n')
 attempt=1
 while [ "${attempt}" -le 10 ]; do
     set +e
-    response$(
+    response=$(
         if [ "${scheme}" = "https" ]; then
             {
                 printf 'POST %s HTTP/1.1\r\n' "${path}"
