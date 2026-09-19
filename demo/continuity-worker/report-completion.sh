@@ -9,14 +9,13 @@ set -eu
 : "${PLATFORM_WORKSPACE_REF:?PLATFORM_WORKSPACE_REF is required}"
 
 case "${PLATFORM_BASE_URL}" in
-    https://*) ;;
+    https://*) scheme=https; authority=${PLATFORM_BASE_URL#https://} ;;
+    http://*) scheme=http; authority=${PLATFORM_BASE_URL#http://} ;;
     *)
-        echo "continuity worker requires an https PLATFORM_BASE_URL" >&2
+        echo "PLATFORM_BASE_URL must use http:// or https://" >&2
         exit 2
         ;;
 esac
-
-authority=${PLATFORM_BASE_URL#https://}
 authority=${authority%%/*}
 host=${authority%%:*}
 if [ "${host}" = "${authority}" ]; then
@@ -33,16 +32,37 @@ authorization=$(printf 'git:%s' "${PLATFORM_AGENT_TOKEN}" | base64 | tr -d '\n')
 attempt=1
 while [ "${attempt}" -le 10 ]; do
     set +e
-    response=$(
-        {
-            printf 'POST %s HTTP/1.1\r\n' "${path}"
-            printf 'Host: %s\r\n' "${authority}"
-            printf 'Authorization: Basic %s\r\n' "${authorization}"
-            printf 'Content-Type: application/json\r\n'
-            printf 'Content-Length: %s\r\n' "${body_length}"
-            printf 'Connection: close\r\n\r\n'
-            printf '%s' "${body}"
-        } | timeout 15 openssl s_client -quiet -connect "${host}:${port}" -servername "${host}" 2>/dev/null
+    response$(
+        if [ "${scheme}" = "https" ]; then
+            {
+                printf 'POST %s HTTP/1.1\r\n' "${path}"
+                printf 'Host: %s\r\n' "${authority}"
+                printf 'Authorization: Basic %s\r\n' "${authorization}"
+                printf 'Content-Type: application/json\r\n'
+                printf 'Content-Length: %s\r\n' "${body_length}"
+                printf 'Connection: close\r\n\r\n'
+                printf '%s' "${body}"
+            } | timeout 15 openssl s_client -quiet -connect "${host}:${port}" -servername "${host}" 2>/dev/null
+        else
+            bash -c '
+                host=$1
+                port=$2
+                path=$3
+                authority=$4
+                authorization=$5
+                body=$6
+                body_length=${#body}
+                exec 3<>"/dev/tcp/${host}/${port}"
+                printf "POST %s HTTP/1.1\r\n" "${path}" >&3
+                printf "Host: %s\r\n" "${authority}" >&3
+                printf "Authorization: Basic %s\r\n" "${authorization}" >&3
+                printf "Content-Type: application/json\r\n" >&3
+                printf "Content-Length: %s\r\n" "${body_length}" >&3
+                printf "Connection: close\r\n\r\n" >&3
+                printf "%s" "${body}" >&3
+                cat <&3
+            ' bash "${host}" "${port}" "${path}" "${authority}" "${authorization}" "${body}"
+        fi
     )
     set -e
     status_line=$(printf '%s\n' "${response}" | sed -n '1{s/\r$//;p;}')

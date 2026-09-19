@@ -1,20 +1,27 @@
 # Live continuity worker
 
-Минимальный проверочный образ для сквозного теста `agent-work-continuity` 2.2.
-Он не имитирует модель и не подменяет production harness: единственное действие
-контейнера — самостоятельно сообщить платформе terminal outcome через выданный
-одноразовый Agent Run token. Тем самым успешный exit Job нельзя перепутать с
-успешным результатом агента.
+Минимальный проверочный образ для сквозного теста managed-agent-execution.
+Контейнер не имитирует модель: его единственное действие — сообщить платформе
+terminal outcome через одноразовый Agent Run token из immutable Secret.
 
-Образ собирается без сети из уже закреплённого Rust base image:
+Worker поддерживает demo-сервер по `http://` и `https://`: plain HTTP идёт
+через bash `/dev/tcp`, TLS — через `openssl s_client`.
+
+Для запуска controller и двух его реплик в Kubernetes/containerd-кластере:
 
 ```console
-podman build --pull=never -t localhost/egp-continuity-worker:live demo/continuity-worker
-podman save --format oci-archive -o /tmp/egp-continuity-worker.oci localhost/egp-continuity-worker:live
-sudo ctr -n k8s.io images import /tmp/egp-continuity-worker.oci
+export APP_AGENT_CONTROLLER_TOKEN='<PAT с правом create/claim/transition>'
+sh ./scripts/run-agent-controller-k8s.sh up
 ```
 
-В controller задаются два разных адреса платформы: `APP_PLATFORM_BASE_URL` для
-самого controller и `APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL` — адрес,
-доступный из Kubernetes Pod. Второй адрес попадает в Job как
-`PLATFORM_BASE_URL`; credential остаётся только в namespaced immutable Secret.
+Скрипт собирает controller и worker без pull, импортирует образы в `k8s.io`,
+вычисляет фактический digest worker-образа, создаёт profile ConfigMap и token
+Secret, применяет RBAC/Deployment и ждёт двух реплик. Worker получает token
+только через immutable namespaced Secret; Docker socket и общий checkout не
+монтируются.
+
+Остановить только controller workload:
+
+```console
+sh ./scripts/run-agent-controller-k8s.sh down
+```
