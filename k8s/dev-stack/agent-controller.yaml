@@ -94,7 +94,9 @@ spec:
             - name: APP_KAFKA_BROKERS
               value: 127.0.0.1:9092
             - name: APP_PLATFORM_BASE_URL
-              value: http://127.0.0.1:8080
+              value: https://127.0.0.1:8080
+            - name: APP_PLATFORM_INSECURE_TLS
+              value: "true"
             - name: APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL
               valueFrom:
                 configMapKeyRef:

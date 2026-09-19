@@ -37,7 +37,7 @@ up() {
     load_image "$worker_image" /tmp/managed-agent-worker.oci
 
     node_ip=$(kubectl get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-    worker_base_url=${APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL:-http://${node_ip}:8080}
+    worker_base_url=${APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL:-https://${node_ip}:8080}
     worker_digest=$(sudo ctr -n k8s.io images ls | awk -v image="$worker_image" '$1 == image {print $3; exit}')
     case "$worker_digest" in
         sha256:*) ;;
