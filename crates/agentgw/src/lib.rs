@@ -184,7 +184,7 @@ use metadata::{
     ContextPackRepository, CheckpointArtifact, CheckpointState, McpAuditPublisher, MergeRequest, MergeRequestRepository,
     MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation,
     Effect, OrgKind, OrganizationRepository, Role, RoleBindingRepository, RiskDecision, RiskFacts,
-    ReviewState, SystemRepositoryRepository, SystemRepositoryRole, TaskReferenceRepository,
+    ReviewState, ReviewTaskHistory, ReviewTaskState, SystemRepositoryRepository, SystemRepositoryRole, TaskReferenceRepository,
     TaskTrackerConnector,
 };
 use rmcp::handler::server::tool::Extension;
@@ -4756,6 +4756,7 @@ pub struct CommitCommentSummary {
     pub line: Option<i32>,
     pub category: Option<String>,
     pub severity: Option<String>,
+    pub review_state: Option<String>,
     /// `review-work-items` task 2.1.
     pub diff_base_sha: Option<String>,
     pub diff_head_sha: Option<String>,
@@ -4784,6 +4785,7 @@ impl From<CommitComment> for CommitCommentSummary {
             line: c.line,
             category: c.category.map(|cat| cat.as_str().to_string()),
             severity: c.severity.map(|sev| sev.as_str().to_string()),
+            review_state: c.review_state.map(|state| state.as_str().to_string()),
             diff_base_sha: c.diff_base_sha.map(|s| s.as_str().to_string()),
             diff_head_sha: c.diff_head_sha.map(|s| s.as_str().to_string()),
             side: c.side.map(|s| s.as_str().to_string()),
@@ -4828,6 +4830,35 @@ pub struct ListRepliesOutput {
     /// how many are in this page.
     pub total: i64,
 }
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TransitionReviewTaskParams {
+    pub repo_id: Uuid, pub comment_id: Uuid, pub state: String,
+    #[serde(default)] pub reason: Option<String>,
+    #[serde(default)] pub category: Option<String>,
+    #[serde(default)] pub severity: Option<String>,
+    #[serde(default)] pub model_id: Option<String>,
+    #[serde(default)] pub prompt_hash: Option<String>,
+}
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListReviewTaskHistoryParams { pub repo_id: Uuid, pub comment_id: Uuid }
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ReviewTaskHistorySummary {
+    pub id: Uuid, pub comment_id: Uuid, pub from_state: Option<String>, pub to_state: String,
+    pub actor_subject: String, pub actor_kind: Option<String>, pub agent_run_id: Option<Uuid>, pub reason: Option<String>,
+    pub category_before: Option<String>, pub category_after: Option<String>, pub severity_before: Option<String>, pub severity_after: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+impl From<ReviewTaskHistory> for ReviewTaskHistorySummary {
+    fn from(h: ReviewTaskHistory) -> Self { Self {
+        id: h.id, comment_id: h.comment_id, from_state: h.from_state.map(|v| v.as_str().to_string()), to_state: h.to_state.as_str().to_string(),
+        actor_subject: h.actor_subject, actor_kind: h.actor_kind.map(|v| v.as_str().to_string()), agent_run_id: h.agent_run_id, reason: h.reason,
+        category_before: h.category_before.map(|v| v.as_str().to_string()), category_after: h.category_after.map(|v| v.as_str().to_string()),
+        severity_before: h.severity_before.map(|v| v.as_str().to_string()), severity_after: h.severity_after.map(|v| v.as_str().to_string()), created_at: h.created_at,
+    }}
+}
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListReviewTaskHistoryOutput { pub history: Vec<ReviewTaskHistorySummary> }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PostCommentParams {
@@ -5397,7 +5428,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "index_repository", "find_code_references", "explain_commit", "record_decision",
     "semantic_search_commits", "validate_proposed_change", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
-    "submit_review", "get_diff", "list_comments", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
+    "submit_review", "get_diff", "list_comments", "list_review_task_history", "transition_review_task", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
     "list_agent_runs", "get_agent_run", "transition_agent_run", "create_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "list_checkpoints",
 ];
@@ -8717,6 +8748,37 @@ impl AgentGateway {
         let (replies, total) = tokio::try_join!(self.commit_comments.list_replies(params.comment_id, params.after, limit), self.commit_comments.count_replies(params.comment_id))
             .map_err(|e| McpError::internal_error(format!("failed to list replies: {e}"), None))?;
         Ok(Json(ListRepliesOutput { replies: replies.into_iter().map(CommitCommentSummary::from).collect(), total }))
+    }
+
+    #[tool(name = "transition_review_task", description = "Transition an issue review task through its audited lifecycle")]
+    async fn transition_review_task(&self, Parameters(params): Parameters<TransitionReviewTaskParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<CommitCommentSummary>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "transition_review_task", None).await?;
+        let target = ReviewTaskState::parse(&params.state).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let (category, severity) = parse_comment_classification(params.category.as_deref(), params.severity.as_deref())?;
+        let comment = self.commit_comments.get_comment(params.comment_id).await.map_err(|e| McpError::invalid_request(format!("invalid comment_id: {e}"), None))?;
+        if comment.repo_id != repo_id { return Err(McpError::invalid_request("invalid comment_id", None)); }
+        let actor_kind = match kind { auth::pat::TokenKind::Human => metadata::ReviewAuthorKind::Human, auth::pat::TokenKind::Agent => metadata::ReviewAuthorKind::Agent };
+        let category_after = category.or(comment.category);
+        let severity_after = severity.or(comment.severity);
+        metadata::validate_review_task_transition(&comment, &claims.subject, actor_kind, target, category_after, severity_after).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let updated = self.commit_comments.transition_review_task(repo_id, params.comment_id, target, &claims.subject, actor_kind, claims.agent_scope.agent_run_id, category, severity, params.reason.as_deref()).await.map_err(|e| McpError::internal_error(format!("failed to transition review task: {e}"), None))?;
+        let meta = ProvenanceMeta { model_id: params.model_id, session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash, ..Default::default() };
+        self.record_provenance(repo_id, &claims.subject, kind, "transition_review_task", &params.comment_id.to_string(), None, &meta).await;
+        Ok(Json(CommitCommentSummary::from(updated)))
+    }
+
+    #[tool(name = "list_review_task_history", description = "List the immutable audit history of a review task")]
+    async fn list_review_task_history(&self, Parameters(params): Parameters<ListReviewTaskHistoryParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListReviewTaskHistoryOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        let resource_ref = params.comment_id.to_string();
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_review_task_history", path: None, resource_ref: &resource_ref }).await?;
+        let comment = self.commit_comments.get_comment(params.comment_id).await.map_err(|e| McpError::invalid_request(format!("invalid comment_id: {e}"), None))?;
+        if comment.repo_id != repo_id { return Err(McpError::invalid_request("invalid comment_id", None)); }
+        let history = self.commit_comments.list_review_task_history(repo_id, params.comment_id).await.map_err(|e| McpError::internal_error(format!("failed to list review task history: {e}"), None))?;
+        Ok(Json(ListReviewTaskHistoryOutput { history: history.into_iter().map(ReviewTaskHistorySummary::from).collect() }))
     }
 
     /// The write half of `list_comments` (manual §11.7's own former
