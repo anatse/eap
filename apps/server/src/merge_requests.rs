@@ -118,7 +118,7 @@ use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
 use git::{GitBackend, MergeStrategy, Signature};
 use metadata::merge_gate;
-use metadata::{AgentRunStatus, CheckRunRepository, CheckStatus, DiffSide, MergeRequest, MergeRequestStatus, MrReview, ReviewState};
+use metadata::{AgentRunStatus, CheckStatus, DiffSide, MergeRequest, MergeRequestStatus, MrReview, ReviewState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
