@@ -1558,6 +1558,8 @@ fn build_app(state: AppState) -> Router {
         // commit-anchored and MR-anchored comment shapes, since a reply
         // tree looks up its root by comment id, not by sha or mr_id.
         .route("/repos/{id}/comments/{comment_id}/replies", get(commit_comments::list_replies))
+        .route("/repos/{id}/comments/{comment_id}/review-task/transition", post(commit_comments::transition_review_task))
+        .route("/repos/{id}/comments/{comment_id}/review-task/history", get(commit_comments::list_review_task_history))
         .route("/repos/{id}/commits/{sha}/task-references", get(task_references::list_references))
         .route("/repos/{id}/task-references", get(task_references::search_by_reference_text))
         .route("/repos/{id}/commits/{sha}/rationale", get(rationale::get_rationale))
@@ -2363,6 +2365,8 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/comments", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/commits/{sha}/comments", body: Some(r#"{"body":"x"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/comments/{comment_id}/replies", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/comments/{comment_id}/review-task/transition", body: Some(r#"{"state":"addressed"}"#) },
+        RouteSpec { method: "GET", path: "/repos/{id}/comments/{comment_id}/review-task/history", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/task-references", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/task-references", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/rationale", body: None },

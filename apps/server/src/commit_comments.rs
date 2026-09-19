@@ -41,7 +41,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
-use metadata::{CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, DiffSide, ReviewAuthorKind};
+use metadata::{CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, DiffSide, ReviewAuthorKind, ReviewTaskHistory, ReviewTaskState};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -217,6 +217,7 @@ pub struct CommitCommentResponse {
     pub line: Option<i32>,
     pub category: Option<String>,
     pub severity: Option<String>,
+    pub review_state: Option<String>,
     pub diff_base_sha: Option<String>,
     pub diff_head_sha: Option<String>,
     pub side: Option<String>,
@@ -259,6 +260,7 @@ impl From<CommitComment> for CommitCommentResponse {
             line: c.line,
             category: c.category.map(|cat| cat.as_str().to_string()),
             severity: c.severity.map(|sev| sev.as_str().to_string()),
+            review_state: c.review_state.map(|state| state.as_str().to_string()),
             diff_base_sha: c.diff_base_sha.map(|s| s.as_str().to_string()),
             diff_head_sha: c.diff_head_sha.map(|s| s.as_str().to_string()),
             side: c.side.map(|s| s.as_str().to_string()),
@@ -470,4 +472,79 @@ pub async fn list_replies(
         Err(e) => return error_response(e),
     };
     Json(ListRepliesResponse { replies: replies.into_iter().map(CommitCommentResponse::from).collect(), total }).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReviewTaskTransitionRequest {
+    pub state: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub severity: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReviewTaskHistoryResponse {
+    pub id: Uuid,
+    pub comment_id: Uuid,
+    pub from_state: Option<String>,
+    pub to_state: String,
+    pub actor_subject: String,
+    pub actor_kind: Option<String>,
+    pub agent_run_id: Option<Uuid>,
+    pub reason: Option<String>,
+    pub category_before: Option<String>,
+    pub category_after: Option<String>,
+    pub severity_before: Option<String>,
+    pub severity_after: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<ReviewTaskHistory> for ReviewTaskHistoryResponse {
+    fn from(h: ReviewTaskHistory) -> Self {
+        Self {
+            id: h.id, comment_id: h.comment_id,
+            from_state: h.from_state.map(|v| v.as_str().to_string()),
+            to_state: h.to_state.as_str().to_string(),
+            actor_subject: h.actor_subject,
+            actor_kind: h.actor_kind.map(|v| v.as_str().to_string()),
+            agent_run_id: h.agent_run_id, reason: h.reason,
+            category_before: h.category_before.map(|v| v.as_str().to_string()),
+            category_after: h.category_after.map(|v| v.as_str().to_string()),
+            severity_before: h.severity_before.map(|v| v.as_str().to_string()),
+            severity_after: h.severity_after.map(|v| v.as_str().to_string()),
+            created_at: h.created_at,
+        }
+    }
+}
+
+pub async fn transition_review_task(State(state): State<AppState>, headers: HeaderMap, Path((id, comment_id)): Path<(Uuid, Uuid)>, Json(req): Json<ReviewTaskTransitionRequest>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await { Ok(claims) => claims, Err(response) => return response };
+    let target = match ReviewTaskState::parse(&req.state) { Ok(value) => value, Err(e) => return error_response(Error::InvalidInput(e.to_string())) };
+    let (category, severity) = match parse_classification(req.category.as_deref(), req.severity.as_deref()) { Ok(value) => value, Err(e) => return error_response(e) };
+    let comment = match state.commit_comments.get_comment(comment_id).await {
+        Ok(value) if value.repo_id == repo_id => value,
+        Ok(_) => return error_response(Error::NotFound(format!("comment {comment_id}"))),
+        Err(e) => return error_response(e),
+    };
+    let actor_kind = match claims.token_kind { auth::pat::TokenKind::Human => ReviewAuthorKind::Human, auth::pat::TokenKind::Agent => ReviewAuthorKind::Agent };
+    let category_after = category.or(comment.category);
+    let severity_after = severity.or(comment.severity);
+    if let Err(e) = metadata::validate_review_task_transition(&comment, &claims.subject, actor_kind, target, category_after, severity_after) { return error_response(e); }
+    match state.commit_comments.transition_review_task(repo_id, comment_id, target, &claims.subject, actor_kind, claims.agent_scope.agent_run_id, category, severity, req.reason.as_deref()).await {
+        Ok(updated) => Json(CommitCommentResponse::from(updated)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn list_review_task_history(State(state): State<AppState>, headers: HeaderMap, Path((id, comment_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await { return response; }
+    match state.commit_comments.list_review_task_history(repo_id, comment_id).await {
+        Ok(history) => Json(history.into_iter().map(ReviewTaskHistoryResponse::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => error_response(e),
+    }
 }

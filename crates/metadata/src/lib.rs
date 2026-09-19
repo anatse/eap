@@ -79,7 +79,7 @@ pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, C
 pub use context_pack::{ContextPack, ContextPackRepository, NewContextPack, PostgresContextPackRepository};
 pub use checkpoint::{Checkpoint, CheckpointArtifact, CheckpointRepository, CheckpointState, NewCheckpoint, PostgresCheckpointRepository};
 pub use commit_comment::{
-    CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository, ReplyTo,
+    CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository, ReplyTo, ReviewTaskHistory, ReviewTaskState, validate_review_task_transition,
 };
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};
