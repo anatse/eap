@@ -499,8 +499,12 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
         let query = format!("SELECT {COMMENT_COLUMNS} FROM commit_comment WHERE id = $1 AND repo_id = $2 FOR UPDATE");
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(comment_id).bind(repo_id.as_uuid()).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?.ok_or_else(|| Error::NotFound(format!("comment {comment_id}")))?;
         let comment = row_to_comment(row)?;
-        let category = category_after.unwrap_or(comment.category);
-        let severity = severity_after.unwrap_or(comment.severity);
+        let category = category_after.or(comment.category);
+        let severity = if category_after.is_some() && category != Some(CommentCategory::Issue) {
+            None
+        } else {
+            severity_after.or(comment.severity)
+        };
         validate_review_task_transition(&comment, actor_subject, actor_kind, target, category, severity)?;
         let state = if category == Some(CommentCategory::Issue) { Some(target.as_str()) } else { None };
         let update = format!("UPDATE commit_comment SET category = $1, severity = $2, review_state = $3 WHERE id = $4 AND repo_id = $5 RETURNING {COMMENT_COLUMNS}");
