@@ -685,16 +685,11 @@ fn job_manifest_for_run(
 ) -> DynamicObject {
     let mut body = job_manifest_with_secret(spec, secret_name);
     let run_label = label_value(run_id);
-    let labels = body.data["metadata"]["labels"]
-        .as_object_mut()
-        .expect("managed Job metadata labels are an object");
-    labels.insert(
-        "platform.example/managed-run".into(),
-        serde_json::json!(run_label.clone()),
-    );
+    let labels = body.metadata.labels.get_or_insert_with(Default::default);
+    labels.insert("platform.example/managed-run".into(), run_label.clone());
     labels.insert(
         "platform.example/managed-repo".into(),
-        serde_json::json!(label_value(repo_id)),
+        label_value(repo_id),
     );
     body.data["spec"]["template"]["metadata"]["labels"]
         .as_object_mut()
@@ -1601,6 +1596,43 @@ mod tests {
                 .find("one-time-secret")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn managed_job_manifest_adds_run_identity_to_dynamic_object_metadata() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "managed-job".into(),
+            operation_key: "managed:repo:task".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: None,
+            cpu_limit: "100m".into(),
+            memory_limit: "256Mi".into(),
+            deadline_seconds: 60,
+        };
+        let manifest = serde_json::to_value(job_manifest_for_run(
+            &spec,
+            "agent-managed-run-1",
+            "repo-1",
+            "run-1",
+            "https://platform.internal:8080",
+        ))
+        .unwrap();
+
+        assert_eq!(
+            manifest["metadata"]["labels"]["platform.example/managed-run"],
+            "run-1"
+        );
+        assert_eq!(
+            manifest["spec"]["template"]["metadata"]["labels"]["platform.example/managed-run"],
+            "run-1"
+        );
+        let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap();
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "PLATFORM_AGENT_RUN_ID" && entry["value"] == "run-1"
+        }));
     }
 
     #[test]
