@@ -19,7 +19,11 @@ load_image() {
     sudo ctr -n k8s.io images import "$archive"
     digest=$(sudo ctr -n k8s.io images ls | awk -v image="$image" '$1 == image {print $3; exit}')
     case "$digest" in
-        sha256:*) sudo ctr -n k8s.io images tag --force "$image" "${image%@*}@${digest}" >/dev/null ;;
+        sha256:*)
+            base_image=${image%@*}
+            sudo ctr -n k8s.io images tag --force "$image" "${image%@*}@${digest}" >/dev/null
+            sudo ctr -n k8s.io images tag --force "$image" "$base_image@$digest" >/dev/null
+            ;;
         *) echo "could not resolve imported image digest for $image" >&2; exit 1 ;;
     esac
     rm -f "$archive"
