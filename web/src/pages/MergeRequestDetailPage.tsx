@@ -101,6 +101,9 @@ const CHECK_ICON: Record<string, React.ReactNode> = {
 const TABS = ["overview", "diff", "commits", "builds", "tasks"] as const;
 type Tab = (typeof TABS)[number];
 
+const TASK_STATUS_FILTERS = ["all", "open", "in_progress", "blocked", "done", "cancelled"] as const;
+type TaskStatusFilter = (typeof TASK_STATUS_FILTERS)[number];
+
 function firstLine(message: string): string {
   return message.split("\n")[0];
 }
@@ -148,6 +151,8 @@ export function MergeRequestDetailPage() {
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [checkRuns, setCheckRuns] = useState<CheckRunInfo[] | null>(null);
   const [tasks, setTasks] = useState<AgentTaskInfo[] | null>(null);
+  const [allTasks, setAllTasks] = useState<AgentTaskInfo[] | null>(null);
+  const [taskStatusFilter, setTaskStatusFilter] = useState<TaskStatusFilter>("all");
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionPending, setActionPending] = useState(false);
@@ -193,7 +198,7 @@ export function MergeRequestDetailPage() {
       listReviews(repoId, mrId),
       getMrCommits(repoId, mrId),
       getMrComments(repoId, mrId),
-      listTasksForMergeRequest(repoId, mrId),
+      listTasksForMergeRequest(repoId, mrId, taskStatusFilter === "all" ? undefined : taskStatusFilter),
     ]);
 
     // The MR itself and its actions must remain usable even when historical
@@ -208,7 +213,9 @@ export function MergeRequestDetailPage() {
     setReviews(reviewsResult.status === "fulfilled" ? reviewsResult.value : []);
     setCommits(commitsResult.status === "fulfilled" ? commitsResult.value : []);
     setComments(commentsResult.status === "fulfilled" ? commentsResult.value : []);
-    setTasks(tasksResult.status === "fulfilled" ? tasksResult.value : []);
+    const loadedTasks = tasksResult.status === "fulfilled" ? tasksResult.value : [];
+    setTasks(loadedTasks);
+    setAllTasks(loadedTasks);
 
     try {
       const diffData = await getMrDiff(repoId, mrId);
@@ -223,11 +230,22 @@ export function MergeRequestDetailPage() {
   }
 
   async function reloadTasks() {
-    setTasks(await listTasksForMergeRequest(repoId, mrId));
+    const all = await listTasksForMergeRequest(repoId, mrId);
+    const filtered = taskStatusFilter === "all" ? all : await listTasksForMergeRequest(repoId, mrId, taskStatusFilter);
+    setAllTasks(all);
+    setTasks(filtered);
     // A task closing/opening changes whether the gate blocks the merge --
     // re-fetch the MR detail too so the mergeability badge/alert stay
     // truthful without a manual page refresh.
     setMr(await getMergeRequest(repoId, mrId));
+  }
+
+  async function changeTaskStatusFilter(next: TaskStatusFilter) {
+    setTaskStatusFilter(next);
+    const all = await listTasksForMergeRequest(repoId, mrId);
+    const filtered = next === "all" ? all : await listTasksForMergeRequest(repoId, mrId, next);
+    setAllTasks(all);
+    setTasks(filtered);
   }
 
   function openCreateTaskDialog(prefill: { title: string; description: string } = { title: "", description: "" }) {
@@ -585,6 +603,7 @@ export function MergeRequestDetailPage() {
                 commits={commits}
                 comments={comments}
                 checkRuns={checkRuns}
+                tasks={allTasks}
                 reviewPending={reviewPending}
                 onReview={(state) => void submit(state)}
                 onReplied={() => void load()}
@@ -618,7 +637,14 @@ export function MergeRequestDetailPage() {
             </TabsContent>
 
             <TabsContent value="tasks">
-              <TasksTab repoId={repoId} tasks={tasks} onReload={reloadTasks} onNewTask={() => openCreateTaskDialog()} />
+              <TasksTab
+                repoId={repoId}
+                tasks={tasks}
+                statusFilter={taskStatusFilter}
+                onStatusFilterChange={(next) => void changeTaskStatusFilter(next)}
+                onReload={reloadTasks}
+                onNewTask={() => openCreateTaskDialog()}
+              />
             </TabsContent>
           </Tabs>
 
@@ -676,6 +702,7 @@ function OverviewTab({
   commits,
   comments,
   checkRuns,
+  tasks,
   reviewPending,
   onReview,
   onConvertToTask,
@@ -689,6 +716,7 @@ function OverviewTab({
   commits: CommitInfo[] | null;
   comments: CommitComment[] | null;
   checkRuns: CheckRunInfo[] | null;
+  tasks: AgentTaskInfo[] | null;
   reviewPending: boolean;
   onReview: (state: "approved" | "changes_requested") => void;
   onConvertToTask: (comment: CommitComment) => void;
@@ -706,6 +734,26 @@ function OverviewTab({
       </Card>
 
       <MrReviewersPanel repoId={repoId} mrId={mrId} reviews={reviews ?? []} />
+
+      {tasks && tasks.length > 0 && (
+        <Card className="p-4">
+          <h2 className="mb-2 text-sm font-medium">{t("mr_detail_page.linked_tasks")}</h2>
+          <ul className="flex flex-col gap-2">
+            {tasks.map((task) => (
+              <li key={task.id} id={`task-${task.id}`} className="flex items-center gap-2 text-sm">
+                <TaskStatusIcon status={task.status} />
+                <Link to={`/repos/${repoId}/merge-requests/${mrId}?tab=tasks#task-${task.id}`} className="min-w-0 flex-1 truncate hover:underline">
+                  {task.title}
+                </Link>
+                <Badge variant="outline" className="shrink-0 text-[10px]">
+                  {t(`mr_detail_page.task_status_${task.status}`)}
+                </Badge>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
 
       <Card className="p-4">
         <div className="mb-3 flex items-center justify-between">
@@ -798,7 +846,7 @@ function ActivityRow({
 
   if (event.kind === "comment") {
     return (
-      <li className={`flex items-start gap-2 rounded-md p-1.5 text-sm ${event.comment.parent_id ? "ml-6 border-l-2 border-muted pl-3" : ""} ${event.comment.severity === "blocking" ? "border border-destructive/40 bg-destructive/5" : ""}`}>
+      <li id={`comment-${event.comment.id}`} className={`flex items-start gap-2 rounded-md p-1.5 text-sm ${event.comment.parent_id ? "ml-6 border-l-2 border-muted pl-3" : ""} ${event.comment.severity === "blocking" ? "border border-destructive/40 bg-destructive/5" : ""}`}>
         <MessageSquare className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
           <p className="mb-0.5 flex flex-wrap items-center gap-1.5">
@@ -815,6 +863,11 @@ function ActivityRow({
               </span>
             )}
             <CommentClassificationBadge category={event.comment.category} severity={event.comment.severity} />
+            {event.comment.category === "issue" && event.comment.review_state && (
+              <Badge variant="outline" className="text-[10px]">
+                {t(`mr_detail_page.review_state_${event.comment.review_state}`)}
+              </Badge>
+            )}
           </p>
           <Markdown className="text-xs text-muted-foreground">{event.comment.body}</Markdown>
           {moreReplies && (
@@ -958,7 +1011,21 @@ function CommitsTab({ repoId, commits }: { repoId: string; commits: CommitInfo[]
 /// delete here -- those stay a `RepoTasksPage`-only capability, this tab
 /// is about tracking a linked follow-up through to closed, not managing
 /// the task queue in general.
-function TasksTab({ repoId, tasks, onReload, onNewTask }: { repoId: string; tasks: AgentTaskInfo[] | null; onReload: () => Promise<void>; onNewTask: () => void }) {
+function TasksTab({
+  repoId,
+  tasks,
+  statusFilter,
+  onStatusFilterChange,
+  onReload,
+  onNewTask,
+}: {
+  repoId: string;
+  tasks: AgentTaskInfo[] | null;
+  statusFilter: TaskStatusFilter;
+  onStatusFilterChange: (next: TaskStatusFilter) => void;
+  onReload: () => Promise<void>;
+  onNewTask: () => void;
+}) {
   const { t } = useTranslation();
   const usersBySub = useUserDirectory();
   const [pending, setPending] = useState<string | null>(null);
@@ -989,7 +1056,19 @@ function TasksTab({ repoId, tasks, onReload, onNewTask }: { repoId: string; task
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex justify-end">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Select value={statusFilter} onValueChange={(value) => onStatusFilterChange(value as TaskStatusFilter)}>
+          <SelectTrigger className="w-52">
+            <SelectValue placeholder={t("mr_detail_page.task_status_filter")} />
+          </SelectTrigger>
+          <SelectContent>
+            {TASK_STATUS_FILTERS.map((status) => (
+              <SelectItem key={status} value={status}>
+                {t(status === "all" ? "mr_detail_page.task_status_all" : `mr_detail_page.task_status_${status}`)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         <Button size="sm" variant="outline" onClick={onNewTask}>
           <Plus className="size-3.5" />
           {t("mr_detail_page.new_task")}

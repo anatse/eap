@@ -5910,6 +5910,15 @@ pub struct ListOpenTasksParams {
     pub repo_id: Uuid,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+pub struct ListTasksParams {
+    pub repo_id: Uuid,
+    /// Optional task state: open, in_progress, blocked, done, or cancelled.
+    pub status: Option<String>,
+    /// Optional merge request whose linked tasks should be selected.
+    pub merge_request_id: Option<Uuid>,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ListTasksOutput {
     pub tasks: Vec<AgentTaskOutput>,
@@ -9914,6 +9923,33 @@ impl AgentGateway {
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_open_tasks", path: None, resource_ref: "" }).await?;
 
         let tasks = self.agent_tasks.list_for_repo(repo_id, Some(AgentTaskStatus::Open)).await.map_err(Self::map_task_error)?;
+        Ok(Json(ListTasksOutput { tasks: tasks.into_iter().map(Into::into).collect() }))
+    }
+
+    /// List tasks using the same repository, merge-request, and status selectors as REST.
+    #[tool(name = "list_tasks", description = "List agent tasks with optional merge-request and status filters")]
+    async fn list_tasks(&self, Parameters(params): Parameters<ListTasksParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListTasksOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_tasks", path: None, resource_ref: "" }).await?;
+
+        let status = match params.status.as_deref().map(AgentTaskStatus::parse) {
+            Some(Ok(value)) => Some(value),
+            Some(Err(_)) => return Err(McpError::invalid_request("status must be one of open/in_progress/blocked/done/cancelled", None)),
+            None => None,
+        };
+
+        let tasks = if let Some(mr_id) = params.merge_request_id {
+            self.owned_mr(repo_id, mr_id).await?;
+            let tasks = self.agent_tasks.list_for_merge_request(mr_id).await.map_err(Self::map_task_error)?;
+            tasks
+                .into_iter()
+                .filter(|task| task.repo_id == repo_id && status.as_ref().is_none_or(|expected| &task.status == expected))
+                .collect()
+        } else {
+            self.agent_tasks.list_for_repo(repo_id, status).await.map_err(Self::map_task_error)?
+        };
+
         Ok(Json(ListTasksOutput { tasks: tasks.into_iter().map(Into::into).collect() }))
     }
 
