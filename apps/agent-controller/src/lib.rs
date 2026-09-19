@@ -1461,7 +1461,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                     (_, None, _, _) => Err(anyhow::anyhow!(
                                         "managed Agent Run creation returned no grant token"
                                     )),
-                                    (Err(error), _, _, _) => Err(error),
+                                    (Err(error), _, _, _) => Err(anyhow::anyhow!(error.to_string())),
                                     (_, _, Err(_), _) => Err(anyhow::anyhow!(
                                         "worker-visible platform base URL is not configured"
                                     )),
