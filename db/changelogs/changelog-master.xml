@@ -133,4 +133,5 @@
     <include file="0119-commit-comment-diff-anchor.sql" relativeToChangelogFile="true"/>
     <include file="0120-commit-comment-attribution.sql" relativeToChangelogFile="true"/>
     <include file="0121-commit-comment-reply-tree.sql" relativeToChangelogFile="true"/>
+    <include file="0122-commit-comment-review-task.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

@@ -105,6 +105,40 @@ impl CommentCategory {
     }
 }
 
+/// Lifecycle state of an issue-backed review task. Ordinary comments and
+/// improvements keep this field absent; a legacy or newly-created issue
+/// always starts at ReviewTaskState::Open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewTaskState {
+    Open,
+    Addressed,
+    Resolved,
+    Dismissed,
+}
+impl ReviewTaskState {
+    pub fn as_str(&self) -> &'static str { match self { Self::Open => "open", Self::Addressed => "addressed", Self::Resolved => "resolved", Self::Dismissed => "dismissed" } }
+    pub fn parse(s: &str) -> Result<Self> { match s { "open" => Ok(Self::Open), "addressed" => Ok(Self::Addressed), "resolved" => Ok(Self::Resolved), "dismissed" => Ok(Self::Dismissed), other => Err(Error::Other(format!("unknown review task state {other:?}"))) } }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewTaskHistory {
+    pub id: Uuid, pub comment_id: Uuid, pub from_state: Option<ReviewTaskState>, pub to_state: ReviewTaskState,
+    pub actor_subject: String, pub actor_kind: Option<ReviewAuthorKind>, pub agent_run_id: Option<Uuid>, pub reason: Option<String>,
+    pub category_before: Option<CommentCategory>, pub category_after: Option<CommentCategory>,
+    pub severity_before: Option<CommentSeverity>, pub severity_after: Option<CommentSeverity>, pub created_at: DateTime<Utc>,
+}
+pub fn validate_review_task_transition(comment: &CommitComment, actor_subject: &str, _actor_kind: ReviewAuthorKind, target: ReviewTaskState, category_after: Option<CommentCategory>, severity_after: Option<CommentSeverity>) -> Result<()> {
+    let current = comment.review_state.ok_or_else(|| Error::InvalidInput("comment is not a review task".to_string()))?;
+    if comment.category != Some(CommentCategory::Issue) { return Err(Error::InvalidInput("review tasks require category=issue".to_string())); }
+    let allowed = matches!((current, target),
+        (ReviewTaskState::Open, ReviewTaskState::Addressed) | (ReviewTaskState::Addressed, ReviewTaskState::Resolved) |
+        (ReviewTaskState::Open, ReviewTaskState::Dismissed) | (ReviewTaskState::Addressed, ReviewTaskState::Dismissed) |
+        (ReviewTaskState::Resolved, ReviewTaskState::Open) | (ReviewTaskState::Dismissed, ReviewTaskState::Open));
+    if !allowed { return Err(Error::InvalidInput(format!("invalid review task transition {} -> {}", current.as_str(), target.as_str()))); }
+    if target != ReviewTaskState::Addressed && actor_subject == comment.author_subject { return Err(Error::Forbidden("the issue author cannot independently accept, dismiss, or reopen their own review task".to_string())); }
+    if category_after != Some(CommentCategory::Issue) && target != ReviewTaskState::Dismissed { return Err(Error::InvalidInput("reclassifying a review task away from issue is only allowed while dismissing it".to_string())); }
+    if category_after == Some(CommentCategory::Issue) && severity_after.is_none() { return Err(Error::InvalidInput("issue review tasks require severity".to_string())); }
+    Ok(())
+}
 /// A scale deliberately independent of Agent Run's own `risk_class`
 /// (`LOW`/`MEDIUM`/`HIGH`) — a found problem's severity is not the same
 /// measurement as trust in an agent's action (design.md, Развилка 7).
@@ -191,6 +225,7 @@ pub struct CommitComment {
     pub line: Option<i32>,
     pub category: Option<CommentCategory>,
     pub severity: Option<CommentSeverity>,
+    pub review_state: Option<ReviewTaskState>,
     /// The diff anchor's own fields — see [`DiffAnchor`]. All `None`
     /// together for a comment with no diff anchor (every comment before
     /// `0119`, and every commit-only comment since).
@@ -272,6 +307,9 @@ pub trait CommitCommentRepository: Send + Sync {
     /// replies loaded" honestly instead of only ever knowing what it has
     /// fetched so far.
     async fn count_replies(&self, root_id: Uuid) -> Result<i64>;
+
+    async fn transition_review_task(&self, repo_id: RepoId, comment_id: Uuid, target: ReviewTaskState, actor_subject: &str, actor_kind: ReviewAuthorKind, agent_run_id: Option<Uuid>, category_after: Option<CommentCategory>, severity_after: Option<CommentSeverity>, reason: Option<&str>) -> Result<CommitComment>;
+    async fn list_review_task_history(&self, repo_id: RepoId, comment_id: Uuid) -> Result<Vec<ReviewTaskHistory>>;
 }
 
 pub struct PostgresCommitCommentRepository {
@@ -301,6 +339,7 @@ struct Row {
     line: Option<i32>,
     category: Option<String>,
     severity: Option<String>,
+    review_state: Option<String>,
     diff_base_sha: Option<String>,
     diff_head_sha: Option<String>,
     side: Option<String>,
@@ -326,6 +365,7 @@ fn row_to_comment(row: Row) -> Result<CommitComment> {
         line: row.line,
         category: row.category.as_deref().map(CommentCategory::parse).transpose()?,
         severity: row.severity.as_deref().map(CommentSeverity::parse).transpose()?,
+        review_state: row.review_state.as_deref().map(ReviewTaskState::parse).transpose()?,
         diff_base_sha: row.diff_base_sha.map(Oid::new).transpose()?,
         diff_head_sha: row.diff_head_sha.map(Oid::new).transpose()?,
         side: row.side.as_deref().map(DiffSide::parse).transpose()?,
@@ -340,7 +380,7 @@ fn row_to_comment(row: Row) -> Result<CommitComment> {
     })
 }
 
-const COMMENT_COLUMNS: &str = "id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end, \
+const COMMENT_COLUMNS: &str = "id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, review_state, diff_base_sha, diff_head_sha, side, line_end, \
      author_kind, grant_id, grant_name_snapshot, agent_run_id, parent_id, root_id, created_at";
 
 #[async_trait]
@@ -378,8 +418,8 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
         };
         let query = format!(
             "INSERT INTO commit_comment (id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end, \
-             author_kind, grant_id, grant_name_snapshot, agent_run_id, parent_id, root_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
+             author_kind, grant_id, grant_name_snapshot, agent_run_id, parent_id, root_id, review_state) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, CASE WHEN $9 = 'issue' THEN 'open' ELSE NULL END) \
              RETURNING {COMMENT_COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
@@ -452,6 +492,33 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
         let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(mr_id).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
 
         rows.into_iter().map(row_to_comment).collect()
+    }
+
+    async fn transition_review_task(&self, repo_id: RepoId, comment_id: Uuid, target: ReviewTaskState, actor_subject: &str, actor_kind: ReviewAuthorKind, agent_run_id: Option<Uuid>, category_after: Option<CommentCategory>, severity_after: Option<CommentSeverity>, reason: Option<&str>) -> Result<CommitComment> {
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        let query = format!("SELECT {COMMENT_COLUMNS} FROM commit_comment WHERE id = $1 AND repo_id = $2 FOR UPDATE");
+        let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(comment_id).bind(repo_id.as_uuid()).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?.ok_or_else(|| Error::NotFound(format!("comment {comment_id}")))?;
+        let comment = row_to_comment(row)?;
+        let category = category_after.unwrap_or(comment.category);
+        let severity = severity_after.unwrap_or(comment.severity);
+        validate_review_task_transition(&comment, actor_subject, actor_kind, target, category, severity)?;
+        let state = if category == Some(CommentCategory::Issue) { Some(target.as_str()) } else { None };
+        let update = format!("UPDATE commit_comment SET category = $1, severity = $2, review_state = $3 WHERE id = $4 AND repo_id = $5 RETURNING {COMMENT_COLUMNS}");
+        let updated: Row = sqlx::query_as(sqlx::AssertSqlSafe(update)).bind(category.map(|v| v.as_str())).bind(severity.map(|v| v.as_str())).bind(state).bind(comment_id).bind(repo_id.as_uuid()).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        sqlx::query("INSERT INTO commit_comment_review_history (id, comment_id, from_state, to_state, actor_subject, actor_kind, agent_run_id, reason, category_before, category_after, severity_before, severity_after) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
+            .bind(Uuid::new_v4()).bind(comment_id).bind(comment.review_state.map(|v| v.as_str())).bind(target.as_str()).bind(actor_subject).bind(Some(actor_kind.as_str())).bind(agent_run_id).bind(reason)
+            .bind(comment.category.map(|v| v.as_str())).bind(category.map(|v| v.as_str())).bind(comment.severity.map(|v| v.as_str())).bind(severity.map(|v| v.as_str()))
+            .execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        row_to_comment(updated)
+    }
+
+    async fn list_review_task_history(&self, repo_id: RepoId, comment_id: Uuid) -> Result<Vec<ReviewTaskHistory>> {
+        #[derive(sqlx::FromRow)] struct HistoryRow { id: Uuid, comment_id: Uuid, from_state: Option<String>, to_state: String, actor_subject: String, actor_kind: Option<String>, agent_run_id: Option<Uuid>, reason: Option<String>, category_before: Option<String>, category_after: Option<String>, severity_before: Option<String>, severity_after: Option<String>, created_at: DateTime<Utc> }
+        let rows: Vec<HistoryRow> = sqlx::query_as("SELECT h.id, h.comment_id, h.from_state, h.to_state, h.actor_subject, h.actor_kind, h.agent_run_id, h.reason, h.category_before, h.category_after, h.severity_before, h.severity_after, h.created_at FROM commit_comment_review_history h JOIN commit_comment c ON c.id = h.comment_id WHERE c.repo_id = $1 AND h.comment_id = $2 ORDER BY h.created_at, h.id").bind(repo_id.as_uuid()).bind(comment_id).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        rows.into_iter().map(|row| Ok(ReviewTaskHistory {
+            id: row.id, comment_id: row.comment_id, from_state: row.from_state.as_deref().map(ReviewTaskState::parse).transpose()?, to_state: ReviewTaskState::parse(&row.to_state)?, actor_subject: row.actor_subject, actor_kind: row.actor_kind.as_deref().map(ReviewAuthorKind::parse).transpose()?, agent_run_id: row.agent_run_id, reason: row.reason, category_before: row.category_before.as_deref().map(CommentCategory::parse).transpose()?, category_after: row.category_after.as_deref().map(CommentCategory::parse).transpose()?, severity_before: row.severity_before.as_deref().map(CommentSeverity::parse).transpose()?, severity_after: row.severity_after.as_deref().map(CommentSeverity::parse).transpose()?, created_at: row.created_at,
+        })).collect()
     }
 }
 
