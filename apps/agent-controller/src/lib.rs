@@ -195,6 +195,8 @@ pub struct CreatedAgentRun {
     pub id: String,
     pub status: String,
     pub grant_id: Option<String>,
+    /// Returned once by create; delivered to the worker through a Secret.
+    pub grant_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -432,6 +434,116 @@ impl KubernetesJobClient {
         Ok(())
     }
 
+    /// Creates the managed task Job after the platform has atomically created
+    /// the Agent Run and claimed the task. The token is delivered only through
+    /// an immutable namespaced Secret; it is never placed in a Job label or log.
+    pub async fn create_managed(
+        &self,
+        spec: &agent_controller_core::ManagedJobSpec,
+        repo_id: &str,
+        run_id: &str,
+        grant_token: &str,
+        worker_platform_base_url: &str,
+    ) -> anyhow::Result<()> {
+        if grant_token.trim().is_empty() {
+            anyhow::bail!("managed Agent Run did not return a grant token");
+        }
+        if worker_platform_base_url.trim().is_empty() {
+            anyhow::bail!("worker-visible platform base URL is empty");
+        }
+        let secret_name = format!("agent-managed-run-{}", label_value(run_id));
+        let secret = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": secret_name, "labels": {
+                "app.kubernetes.io/name": "managed-agent",
+                "platform.example/managed-run": label_value(run_id),
+            }},
+            "type": "Opaque",
+            "immutable": true,
+            "stringData": {"token": grant_token},
+        });
+        self.secrets
+            .create(&PostParams::default(), &serde_json::from_value(secret)?)
+            .await?;
+        let body = job_manifest_for_run(
+            spec,
+            &secret_name,
+            repo_id,
+            run_id,
+            worker_platform_base_url,
+        );
+        if let Err(error) = self.jobs.create(&PostParams::default(), &body).await {
+            let _ = self.secrets.delete(&secret_name, &DeleteParams::default()).await;
+            return Err(error.into());
+        }
+        tracing::info!(
+            namespace = %self.namespace,
+            job = %spec.name,
+            run_id,
+            operation_key = %spec.operation_key,
+            "managed task Job created with namespaced Secret delivery"
+        );
+        Ok(())
+    }
+
+    /// Reconciles managed task Jobs from observed Kubernetes phases. A
+    /// successful container is not accepted as an Agent Run success until the
+    /// worker has reported its terminal outcome; the worker's transition is
+    /// therefore the primary path and this sweep only handles failed Jobs and
+    /// the created/running visibility transition.
+    pub async fn managed_jobs(&self, client: &PlatformTaskClient) -> anyhow::Result<()> {
+        let jobs = self
+            .jobs
+            .list(&ListParams::default().labels("platform.example/managed-run"))
+            .await?;
+        for job in jobs.items {
+            let run_id = job
+                .labels()
+                .get("platform.example/managed-run")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("managed Job has no run-id label"))?;
+            let repo_id = job
+                .labels()
+                .get("platform.example/managed-repo")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("managed Job has no repo-id label"))?;
+            let phase = observed_job(job)?.phase;
+            let status = client.agent_run_status(&repo_id, &run_id).await?.status;
+            match (phase, status.as_str()) {
+                (agent_controller_core::JobPhase::Pending | agent_controller_core::JobPhase::Running, "created") => {
+                    client.transition_agent_run(&repo_id, &run_id, "running", "managed Kubernetes Job is running", "job_running").await?;
+                }
+                (agent_controller_core::JobPhase::Failed, status)
+                    if !is_terminal_agent_run(status) =>
+                {
+                    client.transition_agent_run(&repo_id, &run_id, "failed", "managed Kubernetes Job failed", "job_failed").await?;
+                    self.delete_managed_secret_for_run(&run_id).await?;
+                }
+                (_, status) if is_terminal_agent_run(status) => {
+                    self.delete_managed_secret_for_run(&run_id).await?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_managed_secret_for_run(&self, run_id: &str) -> anyhow::Result<()> {
+        let selector = format!("platform.example/managed-run={}", label_value(run_id));
+        let secrets = self
+            .secrets
+            .list(&ListParams::default().labels(&selector))
+            .await?;
+        if secrets.items.len() > 1 {
+            anyhow::bail!("refusing to delete multiple managed Secrets for run {run_id}");
+        }
+        if let Some(secret) = secrets.items.into_iter().next() {
+            self.secrets.delete(&secret.name_any(), &DeleteParams::default()).await?;
+        }
+        Ok(())
+    }
+
     /// Delivers a newly-issued continuation token through a namespaced,
     /// immutable Kubernetes Secret and references it from the Job pod. The
     /// token is never placed in Kafka, labels, the intent ledger or logs.
@@ -562,6 +674,48 @@ fn label_value(operation_key: &str) -> String {
 
 fn job_manifest(spec: &agent_controller_core::ManagedJobSpec) -> DynamicObject {
     job_manifest_with_secret(spec, "")
+}
+
+fn job_manifest_for_run(
+    spec: &agent_controller_core::ManagedJobSpec,
+    secret_name: &str,
+    repo_id: &str,
+    run_id: &str,
+    worker_platform_base_url: &str,
+) -> DynamicObject {
+    let mut body = job_manifest_with_secret(spec, secret_name);
+    let run_label = label_value(run_id);
+    let labels = body.data["metadata"]["labels"]
+        .as_object_mut()
+        .expect("managed Job metadata labels are an object");
+    labels.insert(
+        "platform.example/managed-run".into(),
+        serde_json::json!(run_label.clone()),
+    );
+    labels.insert(
+        "platform.example/managed-repo".into(),
+        serde_json::json!(label_value(repo_id)),
+    );
+    body.data["spec"]["template"]["metadata"]["labels"]
+        .as_object_mut()
+        .expect("managed Job pod labels are an object")
+        .insert(
+            "platform.example/managed-run".into(),
+            serde_json::json!(run_label),
+        );
+    body.data["spec"]["template"]["spec"]["containers"][0]["env"] =
+        serde_json::json!([
+            {
+                "name": "PLATFORM_AGENT_TOKEN",
+                "valueFrom": {"secretKeyRef": {"name": secret_name, "key": "token"}}
+            },
+            {"name": "PLATFORM_BASE_URL", "value": worker_platform_base_url},
+            {"name": "PLATFORM_REPOSITORY_ID", "value": repo_id},
+            {"name": "PLATFORM_AGENT_RUN_ID", "value": run_id},
+            {"name": "PLATFORM_CHECKPOINT_ID", "value": spec.operation_key},
+            {"name": "PLATFORM_WORKSPACE_REF", "value": "managed-task"}
+        ]);
+    body
 }
 
 fn job_manifest_with_secret(
@@ -1089,6 +1243,11 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                 metrics.blocked();
                                 tracing::warn!(%error, "recovery Job reconciliation is blocked");
                             }
+                            if let Err(error) = kubernetes.managed_jobs(client).await {
+                                metrics.set_state(ControllerState::Waiting);
+                                metrics.blocked();
+                                tracing::warn!(%error, "managed Job reconciliation is blocked");
+                            }
                         }
                         Err(error) => {
                             metrics.set_state(ControllerState::Waiting);
@@ -1275,11 +1434,62 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             )
                             .await
                         {
-                            Ok(task) => {
+                            Ok((run, task)) => {
                                 metrics.claim();
-                                intent_store.mark_claimed(&plan.operation_key)?;
-                                let (run, task) = task;
-                                tracing::info!(task_id = %task.id, run_id = %run.id, operation_key = %plan.operation_key, status = %task.status, claimed_by = ?task.claimed_by, "managed controller created run and claimed task");
+                                let namespace = std::env::var("APP_AGENT_CONTROLLER_NAMESPACE")
+                                    .unwrap_or_else(|_| "default".into());
+                                let worker_platform_base_url = std::env::var(
+                                    "APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL",
+                                )
+                                .or_else(|_| std::env::var("APP_PLATFORM_BASE_URL"));
+                                let job_result = match (
+                                    agent_controller_core::build_job_spec(&plan.operation_key, &selection),
+                                    run.grant_token.as_deref(),
+                                    worker_platform_base_url,
+                                    KubernetesJobClient::in_cluster(namespace).await,
+                                ) {
+                                    (Ok(spec), Some(grant_token), Ok(worker_url), Ok(kubernetes)) =>
+                                        kubernetes
+                                            .create_managed(
+                                                &spec,
+                                                &plan.repo_id,
+                                                &run.id,
+                                                grant_token,
+                                                &worker_url,
+                                            )
+                                            .await,
+                                    (_, None, _, _) => Err(anyhow::anyhow!(
+                                        "managed Agent Run creation returned no grant token"
+                                    )),
+                                    (Err(error), _, _, _) => Err(error),
+                                    (_, _, Err(_), _) => Err(anyhow::anyhow!(
+                                        "worker-visible platform base URL is not configured"
+                                    )),
+                                    (_, _, _, Err(error)) => Err(error),
+                                };
+                                match job_result {
+                                    Ok(()) => {
+                                        intent_store.mark_claimed(&plan.operation_key)?;
+                                        tracing::info!(
+                                            task_id = %task.id,
+                                            run_id = %run.id,
+                                            operation_key = %plan.operation_key,
+                                            status = %task.status,
+                                            claimed_by = ?task.claimed_by,
+                                            "managed controller created run, claimed task and created Kubernetes Job"
+                                        );
+                                    }
+                                    Err(error) => {
+                                        metrics.set_state(ControllerState::Waiting);
+                                        metrics.blocked();
+                                        tracing::warn!(
+                                            task_id = %task.id,
+                                            run_id = %run.id,
+                                            %error,
+                                            "managed task was claimed but Kubernetes Job was not created; reconciliation requires operator attention"
+                                        );
+                                    }
+                                }
                             }
                             Err(error) => tracing::warn!(task_id = %plan.task_id, %error, "managed controller could not claim task"),
                         }
