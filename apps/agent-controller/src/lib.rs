@@ -507,10 +507,11 @@ impl KubernetesJobClient {
             worker_platform_base_url,
         );
         if let Err(error) = self.jobs.create(&PostParams::default(), &body).await {
-            if created_secret && !is_already_exists(&anyhow::Error::new(error.clone())) {
+            let already_exists = matches!(&error, kube::Error::Api(response) if response.code == 409);
+            if created_secret && !already_exists {
                 let _ = self.secrets.delete(&secret_name, &DeleteParams::default()).await;
             }
-            if is_already_exists(&anyhow::Error::new(error.clone())) {
+            if already_exists {
                 return Ok(());
             }
             return Err(error.into());
@@ -700,8 +701,8 @@ impl KubernetesJobClient {
     }
 }
 
-fn is_not_found(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<kube::Error>().is_some_and(|error| matches!(error, kube::Error::Api(response) if response.code == 404))
+fn is_not_found(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(response) if response.code == 404)
 }
 
 fn is_already_exists(error: &anyhow::Error) -> bool {
