@@ -74,6 +74,7 @@ impl AvailabilityMetrics {
         }
     }
 
+    #[cfg(test)]
     pub fn availability(&self, class: OperationClass) -> f64 {
         let counts = self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = counts[class.index()];
