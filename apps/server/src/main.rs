@@ -10,6 +10,7 @@
 //! handler depends on the trait objects in [`state::AppState`], never a
 //! concrete type directly.
 
+mod availability;
 mod agent_tasks;
 mod anchor_remap;
 mod agent_tools;
@@ -465,6 +466,7 @@ async fn build_state(
         db_pool,
         node_id: uuid::Uuid::new_v4().to_string(),
         backfills: Arc::new(backfill_status::BackfillRegistry::new()),
+        availability: Arc::new(availability::AvailabilityMetrics::default()),
         callback_base_url,
         hook_client_paths,
         repo_address_cache: Arc::new(common::StaleWhileErrorCache::new(REPO_ADDRESS_CACHE_TTL)),
@@ -1236,10 +1238,12 @@ fn build_app(state: AppState) -> Router {
     // can be added as a plain `middleware::from_fn` closure regardless
     // of where `.with_state` lands in the layer chain.
     let region_role = state.region_role;
+    let availability_metrics = state.availability.clone();
     let primary_base_url = state.primary_base_url.clone();
     let region_forwarding_client = reqwest::Client::new();
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(availability::metrics))
         // UI-1a: repo listing + content browse (`repos::list_repos`, `browse.rs`).
         .route("/repos", get(repos::list_repos).post(repos::create_repo))
         // NF-33: import via mirror-then-detach (`repos::import_repo`) --
@@ -1658,6 +1662,7 @@ fn build_app(state: AppState) -> Router {
                 .route_layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(availability_metrics, availability::observe_request))
         // Discovered for real (P0-6): an unhandled panic inside a handler
         // (jsonwebtoken's missing-CryptoProvider panic) silently killed
         // the connection ("Empty reply from server") instead of degrading

@@ -199,6 +199,8 @@ pub struct AppState {
     /// registry is simply empty, which is the truthful report for a process
     /// that spawned no backfills).
     pub backfills: Arc<BackfillRegistry>,
+    /// Per-operation availability counters; liveness is intentionally not a sample.
+    pub availability: Arc<crate::availability::AvailabilityMetrics>,
     /// Our own real bound loopback address, e.g. "https://127.0.0.1:54321"
     /// — used as the target for the `post-receive`/`reference-transaction`
     /// hook callbacks (P0-5). Deliberately *not* derived from the
