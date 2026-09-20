@@ -226,6 +226,21 @@ struct AgentRunStatusResponse {
     status: String,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+pub struct ManagedJobIntent {
+    pub id: String,
+    pub repo_id: String,
+    pub task_id: String,
+    pub dedup_key: String,
+    pub operation_key: String,
+    pub profile_id: String,
+    pub profile_version: u32,
+    pub attempt: i32,
+    pub run_id: Option<String>,
+    pub state: String,
+    pub last_error: Option<String>,
+}
+
 /// `agent-work-continuity` task 2.6. Only the fields the adapter's own
 /// `reconcile` call needs -- the platform's own journal row carries
 /// more, but the controller has no use for the rest.
@@ -442,30 +457,48 @@ impl KubernetesJobClient {
         spec: &agent_controller_core::ManagedJobSpec,
         repo_id: &str,
         run_id: &str,
-        grant_token: &str,
+        grant_token: Option<&str>,
         worker_platform_base_url: &str,
     ) -> anyhow::Result<()> {
-        if grant_token.trim().is_empty() {
-            anyhow::bail!("managed Agent Run did not return a grant token");
-        }
         if worker_platform_base_url.trim().is_empty() {
             anyhow::bail!("worker-visible platform base URL is empty");
         }
+        let observed = self.list_by_operation_key(&spec.operation_key).await?;
+        if observed.len() > 1 {
+            anyhow::bail!("refusing to reconcile multiple Jobs for operation key {}", spec.operation_key);
+        }
+        if observed.len() == 1 {
+            return Ok(());
+        }
         let secret_name = format!("agent-managed-run-{}", label_value(run_id));
-        let secret = serde_json::json!({
-            "apiVersion": "v1",
-            "kind": "Secret",
-            "metadata": {"name": secret_name, "labels": {
-                "app.kubernetes.io/name": "managed-agent",
-                "platform.example/managed-run": label_value(run_id),
-            }},
-            "type": "Opaque",
-            "immutable": true,
-            "stringData": {"token": grant_token},
-        });
-        self.secrets
-            .create(&PostParams::default(), &serde_json::from_value(secret)?)
-            .await?;
+        let mut created_secret = false;
+        match self.secrets.get(&secret_name).await {
+            Ok(_) => {}
+            Err(error) if is_not_found(&error) => {
+                let grant_token = grant_token.ok_or_else(|| anyhow::anyhow!(
+                    "managed Agent Run grant Secret is missing after controller restart"
+                ))?;
+                if grant_token.trim().is_empty() {
+                    anyhow::bail!("managed Agent Run did not return a grant token");
+                }
+                let secret = serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "metadata": {"name": secret_name, "labels": {
+                        "app.kubernetes.io/name": "managed-agent",
+                        "platform.example/managed-run": label_value(run_id),
+                    }},
+                    "type": "Opaque",
+                    "immutable": true,
+                    "stringData": {"token": grant_token},
+                });
+                self.secrets
+                    .create(&PostParams::default(), &serde_json::from_value(secret)?)
+                    .await?;
+                created_secret = true;
+            }
+            Err(error) => return Err(error.into()),
+        }
         let body = job_manifest_for_run(
             spec,
             &secret_name,
@@ -474,7 +507,12 @@ impl KubernetesJobClient {
             worker_platform_base_url,
         );
         if let Err(error) = self.jobs.create(&PostParams::default(), &body).await {
-            let _ = self.secrets.delete(&secret_name, &DeleteParams::default()).await;
+            if created_secret && !is_already_exists(&anyhow::Error::new(error.clone())) {
+                let _ = self.secrets.delete(&secret_name, &DeleteParams::default()).await;
+            }
+            if is_already_exists(&anyhow::Error::new(error.clone())) {
+                return Ok(());
+            }
             return Err(error.into());
         }
         tracing::info!(
@@ -660,6 +698,10 @@ impl KubernetesJobClient {
         }
         Ok(())
     }
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<kube::Error>().is_some_and(|error| matches!(error, kube::Error::Api(response) if response.code == 404))
 }
 
 fn is_already_exists(error: &anyhow::Error) -> bool {
@@ -900,6 +942,45 @@ impl PlatformTaskClient {
             anyhow::bail!("platform task read returned HTTP {status}");
         }
         Ok(response.json::<ClaimedTask>().await?.status)
+    }
+
+
+    pub async fn reserve_managed_intent(
+        &self,
+        plan: &agent_controller_core::DispatchPlan,
+        profile: &agent_controller_core::AgentProfile,
+    ) -> anyhow::Result<ManagedJobIntent> {
+        let url = format!("{}/repos/{}/managed-job-intents", self.base_url, plan.repo_id);
+        let response = self.http.post(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({
+                "dedup_key": plan.operation_key,
+                "task_id": plan.task_id,
+                "profile_id": profile.id,
+                "profile_version": profile.version,
+            }))
+            .send().await?;
+        let status = response.status();
+        if !status.is_success() { anyhow::bail!("platform managed Job intent reserve returned HTTP {status}"); }
+        Ok(response.json().await?)
+    }
+
+    pub async fn update_managed_intent(
+        &self,
+        repo_id: &str,
+        intent_id: &str,
+        state: &str,
+        run_id: Option<&str>,
+        last_error: Option<&str>,
+    ) -> anyhow::Result<ManagedJobIntent> {
+        let url = format!("{}/repos/{repo_id}/managed-job-intents/{intent_id}", self.base_url);
+        let response = self.http.post(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({"state": state, "run_id": run_id, "last_error": last_error}))
+            .send().await?;
+        let status = response.status();
+        if !status.is_success() { anyhow::bail!("platform managed Job intent update returned HTTP {status}"); }
+        Ok(response.json().await?)
     }
 
     /// Requests a cold continuation through the platform-owned atomic resume
@@ -1215,7 +1296,6 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
             tracing::warn!(%error, "invalid APP_AGENT_CONTROLLER_EXTERNAL_ENDPOINT; external-operation reconciliation stays disabled");
             None
         });
-    let intent_store = IntentStore::new(config.intent_dir);
     let metrics = ControllerMetrics::default();
     metrics.set_state(ControllerState::Idle);
     let mut reconcile_tick = tokio::time::interval(config.reconcile_interval);
@@ -1404,92 +1484,139 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                 continue;
                             }
                         };
-                        tracing::info!(task_id = %plan.task_id, profile = %selection.profile.id, profile_version = selection.profile.version, excluded = ?selection.excluded, "managed profile selected");
-                        let task_is_open = match client.task_status(&plan.repo_id, &plan.task_id).await {
-                            Ok(status) => status == "open",
+                        let intent = match client.reserve_managed_intent(&plan, &selection.profile).await {
+                            Ok(intent) => intent,
                             Err(error) => {
                                 metrics.set_state(ControllerState::Waiting);
                                 metrics.blocked();
-                                tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: task status unavailable");
+                                tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: durable intent could not be reserved");
                                 continue;
                             }
                         };
-                        let Some(_) = intent_store.reserve(&plan, task_is_open)? else {
-                            metrics.set_state(ControllerState::Waiting);
+                        if intent.state == "blocked" || intent.state == "job_created" {
                             metrics.redelivery();
-                            tracing::debug!(operation_key = %plan.operation_key, "managed intent already claimed; ignoring redelivery");
+                            tracing::debug!(task_id = %plan.task_id, operation_key = %intent.operation_key, state = %intent.state, "managed intent already reconciled");
                             continue;
-                        };
-                        match client
-                            .prepare_managed_run(
-                                &plan.repo_id,
-                                &plan.task_id,
-                                &selection.profile.id,
-                                selection.profile.version,
-                            )
-                            .await
-                        {
-                            Ok((run, task)) => {
-                                metrics.claim();
-                                let namespace = std::env::var("APP_AGENT_CONTROLLER_NAMESPACE")
-                                    .unwrap_or_else(|_| "default".into());
-                                let worker_platform_base_url = std::env::var(
-                                    "APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL",
+                        }
+                        if intent.profile_id != selection.profile.id || intent.profile_version != selection.profile.version {
+                            metrics.set_state(ControllerState::Waiting);
+                            metrics.blocked();
+                            tracing::warn!(
+                                task_id = %plan.task_id,
+                                operation_key = %intent.operation_key,
+                                expected_profile = %selection.profile.id,
+                                expected_version = selection.profile.version,
+                                actual_profile = %intent.profile_id,
+                                actual_version = intent.profile_version,
+                                "managed dispatch blocked: durable intent profile changed"
+                            );
+                            continue;
+                        }
+                        let (run_id, grant_token, task_status, claimed_by) = if let Some(run_id) = intent.run_id.clone() {
+                            (run_id, None, "in_progress".to_string(), None)
+                        } else {
+                            let (run, task) = match client
+                                .prepare_managed_run(
+                                    &plan.repo_id,
+                                    &plan.task_id,
+                                    &selection.profile.id,
+                                    selection.profile.version,
                                 )
-                                .or_else(|_| std::env::var("APP_PLATFORM_BASE_URL"));
-                                let job_result = match (
-                                    agent_controller_core::build_job_spec(&plan.operation_key, &selection),
-                                    run.grant_token.as_deref(),
-                                    worker_platform_base_url,
-                                    KubernetesJobClient::in_cluster(namespace).await,
-                                ) {
-                                    (Ok(spec), Some(grant_token), Ok(worker_url), Ok(kubernetes)) =>
-                                        kubernetes
-                                            .create_managed(
-                                                &spec,
-                                                &plan.repo_id,
-                                                &run.id,
-                                                grant_token,
-                                                &worker_url,
-                                            )
-                                            .await,
-                                    (_, None, _, _) => Err(anyhow::anyhow!(
-                                        "managed Agent Run creation returned no grant token"
-                                    )),
-                                    (Err(error), _, _, _) => Err(anyhow::anyhow!(format!("{error:?}"))),
-                                    (_, _, Err(_), _) => Err(anyhow::anyhow!(
-                                        "worker-visible platform base URL is not configured"
-                                    )),
-                                    (_, _, _, Err(error)) => Err(error),
-                                };
-                                match job_result {
-                                    Ok(()) => {
-                                        intent_store.mark_claimed(&plan.operation_key)?;
-                                        tracing::info!(
-                                            task_id = %task.id,
-                                            run_id = %run.id,
-                                            operation_key = %plan.operation_key,
-                                            status = %task.status,
-                                            claimed_by = ?task.claimed_by,
-                                            "managed controller created run, claimed task and created Kubernetes Job"
-                                        );
-                                    }
-                                    Err(error) => {
-                                        metrics.set_state(ControllerState::Waiting);
-                                        metrics.blocked();
-                                        tracing::warn!(
-                                            task_id = %task.id,
-                                            run_id = %run.id,
-                                            %error,
-                                            "managed task was claimed but Kubernetes Job was not created; reconciliation requires operator attention"
-                                        );
-                                    }
+                                .await
+                            {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    tracing::warn!(task_id = %plan.task_id, %error, "managed controller could not create and claim task");
+                                    continue;
                                 }
+                            };
+                            if let Err(error) = client
+                                .update_managed_intent(
+                                    &plan.repo_id,
+                                    &intent.id,
+                                    "run_created",
+                                    Some(&run.id),
+                                    None,
+                                )
+                                .await
+                            {
+                                metrics.set_state(ControllerState::Waiting);
+                                metrics.blocked();
+                                tracing::warn!(task_id = %plan.task_id, run_id = %run.id, %error, "managed dispatch blocked: Agent Run identity was not durably recorded");
+                                continue;
                             }
-                            Err(error) => tracing::warn!(task_id = %plan.task_id, %error, "managed controller could not claim task"),
+                            (run.id, run.grant_token, task.status, task.claimed_by)
+                        };
+                        let namespace = std::env::var("APP_AGENT_CONTROLLER_NAMESPACE")
+                            .unwrap_or_else(|_| "default".into());
+                        let worker_platform_base_url = std::env::var(
+                            "APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL",
+                        )
+                        .or_else(|_| std::env::var("APP_PLATFORM_BASE_URL"));
+                        let job_result = match (
+                            agent_controller_core::build_job_spec(&intent.operation_key, &selection),
+                            worker_platform_base_url,
+                            KubernetesJobClient::in_cluster(namespace).await,
+                        ) {
+                            (Ok(spec), Ok(worker_url), Ok(kubernetes)) => kubernetes
+                                .create_managed(
+                                    &spec,
+                                    &plan.repo_id,
+                                    &run_id,
+                                    grant_token.as_deref(),
+                                    &worker_url,
+                                )
+                                .await,
+                            (Err(error), _, _) => Err(anyhow::anyhow!(format!("{error:?}"))),
+                            (_, Err(_), _) => Err(anyhow::anyhow!(
+                                "worker-visible platform base URL is not configured"
+                            )),
+                            (_, _, Err(error)) => Err(error),
+                        };
+                        match job_result {
+                            Ok(()) => {
+                                client
+                                    .update_managed_intent(
+                                        &plan.repo_id,
+                                        &intent.id,
+                                        "job_created",
+                                        Some(&run_id),
+                                        None,
+                                    )
+                                    .await?;
+                                metrics.claim();
+                                tracing::info!(
+                                    task_id = %plan.task_id,
+                                    run_id = %run_id,
+                                    operation_key = %intent.operation_key,
+                                    task_status = %task_status,
+                                    claimed_by = ?claimed_by,
+                                    "managed controller reconciled durable intent and Kubernetes Job"
+                                );
+                            }
+                            Err(error) => {
+                                metrics.set_state(ControllerState::Waiting);
+                                metrics.blocked();
+                                let error_text = error.to_string();
+                                let _ = client
+                                    .update_managed_intent(
+                                        &plan.repo_id,
+                                        &intent.id,
+                                        "run_created",
+                                        Some(&run_id),
+                                        Some(&error_text),
+                                    )
+                                    .await;
+                                tracing::warn!(
+                                    task_id = %plan.task_id,
+                                    run_id = %run_id,
+                                    operation_key = %intent.operation_key,
+                                    %error,
+                                    "managed task remains durable and will be reconciled again"
+                                );
+                            }
                         }
                     }
-                }
             }
         }
     }
