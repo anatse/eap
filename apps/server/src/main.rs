@@ -632,7 +632,7 @@ async fn async_main(cfg: AppConfig) {
     // P1-3: the composite facade — verify_token (Keycloak) + authenticate
     // (Postgres-backed PAT) behind one IdentityProvider, see
     // PlatformIdentityProvider's doc.
-    let identity_provider = Arc::new(PlatformIdentityProvider::new(keycloak, db_pool.clone()));
+    let identity_provider = Arc::new(PlatformIdentityProvider::new(keycloak.clone(), db_pool.clone()));
 
     tracing::info!(
         bind_addr = %cfg.bind_addr,

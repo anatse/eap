@@ -107,7 +107,7 @@ impl AvailabilityMetrics {
             ));
         }
         output.push_str(
-            "# HELP platform_identity_state_stale Whether startup used persisted identity state because the provider was unavailable.\n# TYPE platform_identity_state_stale gauge\nplatform_identity_state_stale{source="jwks"} ",
+            "# HELP platform_identity_state_stale Whether startup used persisted identity state because the provider was unavailable.\n# TYPE platform_identity_state_stale gauge\nplatform_identity_state_stale{source=\\\"jwks\\\"} ",
         );
         output.push_str(if self.identity_state_stale.load(Ordering::Relaxed) { "1\n" } else { "0\n" });
         output.push_str(
