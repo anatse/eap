@@ -16,16 +16,22 @@ SELECT current_setting('synchronous_commit'),
            WHERE state = 'streaming' AND sync_state IN ('sync', 'quorum')
        ),
        count(*) FILTER (WHERE state = 'streaming'),
-       CASE WHEN pg_is_in_recovery() THEN 't' ELSE 'f' END
+       CASE WHEN pg_is_in_recovery() THEN 't' ELSE 'f' END,
+       CASE WHEN pg_has_role(current_user, 'pg_monitor', 'member') THEN 't' ELSE 'f' END
 FROM pg_stat_replication;
 ") || {
     printf '%s\n' "POSTGRES_AVAILABILITY=unknown" "reason=unable to inspect PostgreSQL" >&2
     exit 2
 }
 
-IFS='|' read -r synchronous_commit synchronous_standby_names synchronous_count streaming_count in_recovery <<EOF
+IFS='|' read -r synchronous_commit synchronous_standby_names synchronous_count streaming_count in_recovery monitor_role <<EOF
 $row
 EOF
+
+if [ "$monitor_role" != "t" ]; then
+    printf '%s\n'         "POSTGRES_AVAILABILITY=unknown"         "reason=database role lacks pg_monitor and cannot inspect replication state" >&2
+    exit 2
+fi
 
 reasons=
 case "$synchronous_commit" in
