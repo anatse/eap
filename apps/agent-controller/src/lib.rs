@@ -11,7 +11,6 @@ use rdbroker::ClientConfig;
 use rdbroker::consumer::{Consumer, StreamConsumer};
 use rdbroker::message::Message;
 use serde::Deserialize;
-use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
