@@ -1367,6 +1367,19 @@ impl AgentGateway {
             decision.reasons.push(format!("linked task not yet closed: {}", task.title));
         }
 
+        let blocking_comments = self
+            .commit_comments
+            .list_comments_for_mr(mr.id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to evaluate the merge gate: {e}"), None))?;
+        for comment in blocking_comments.into_iter().filter(metadata::is_unresolved_blocking_review_task) {
+            decision.allowed = false;
+            decision.reasons.push(format!(
+                "unresolved blocking review task {}: {}",
+                comment.id, comment.body
+            ));
+        }
+
         Ok(decision)
     }
 
@@ -8266,7 +8279,7 @@ impl AgentGateway {
     async fn mark_ready(&self, Parameters(params): Parameters<MarkReadyParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<MarkReadyOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "mark_ready", None).await?;
+        self.authorize_tool(&claims, repo_id, Action::Write, "mark_ready", None).await?;
 
         self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
         if let Some(agent_run_id) = params.agent_run_id {
