@@ -20,3 +20,29 @@ kubectl -n platform-dev get pods -w   # wait for all Running
 ```
 
 Then the same three steps `docker-compose.yml`'s own header already documents — `./scripts/migrate.sh`, `./scripts/init-minio-bucket.sh`, `./scripts/init-vault-transit.sh` — except the latter two exec into the running *podman* container by name, which doesn't exist here; run their real, equivalent commands via `kubectl exec` instead (`mc alias set`/`mc mb` against the `minio` pod, `vault secrets enable transit`/`vault write -f transit/keys/...` against the `vault` pod). `kubectl exec`/`logs` need one more real, one-time fix this specific kubeadm-via-minikube cluster doesn't set up on its own — see `tasks/phase-4-context.md`'s "P4-4 revisited" entry for the missing `kubeadm-kubelet-api-admin` `ClusterRoleBinding` and why. Then `cargo test --workspace`.
+
+
+## Гейт кворумной доступности метаданных
+
+Текущий dev-stack намеренно остаётся однократным: postgres.yaml содержит
+один экземпляр и ReadWriteOnce. Это удобный стенд, но он не удовлетворяет
+целевой доступности 1.3. Отдельный postgres-region-b — асинхронная
+межрегиональная репликация и не является синхронной локальной копией.
+
+Перед учением или заявлением целевой доступности запускается:
+
+```bash
+./scripts/check-postgres-quorum.sh
+```
+
+Гейт проверяет живую базу, а не только YAML: настроенный
+synchronous_standby_names, режим synchronous_commit, потоковую репликацию и
+наличие хотя бы одной синхронной standby-копии. При текущей конфигурации он
+завершается ошибкой и пишет, что единственный экземпляр не удовлетворяет
+целевой доступности. Это намеренно не пытается выдать асинхронную копию или
+строку настройки за доказательство кворума.
+
+Автоматическое переключение ведущего остаётся обязанностью выбранного
+развёртывания (управляемый Postgres, Patroni, Stolon и т.п.). После его выбора
+этот же гейт должен проходить до аварии, а учение 2.1 должно подтвердить
+переключение под нагрузкой и отсутствие потери подтверждённых записей.
