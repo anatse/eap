@@ -461,6 +461,8 @@ export interface CommitComment {
   category?: string;
   /// `"minor" | "major" | "blocking"` -- set exactly when `category` is `"issue"`.
   severity?: string;
+  /// Current state of the review remark, independent from the linked task's state.
+  review_state?: "open" | "addressed" | "resolved" | "dismissed";
   /// `review-work-items` task 2.1: the diff version this comment was
   /// composed against -- only ever set together, and only on an
   /// `mr_id`-anchored row (a bare commit comment has no second side to
@@ -1232,7 +1234,8 @@ export async function listTasks(repoId: string, status?: AgentTaskInfo["status"]
 
 /// Backlog item 10: every task linked to one merge request, any status --
 /// backs the MR detail page's own Tasks tab.
-export const listTasksForMergeRequest = (repoId: string, mergeRequestId: string) => listTasks(repoId, undefined, mergeRequestId);
+export const listTasksForMergeRequest = (repoId: string, mergeRequestId: string, status?: AgentTaskInfo["status"]) =>
+  listTasks(repoId, status, mergeRequestId);
 
 export async function createTask(
   repoId: string,
