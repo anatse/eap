@@ -87,31 +87,31 @@ impl AvailabilityMetrics {
     fn render_prometheus(&self) -> String {
         let counts = self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut output = String::from(
-            "# HELP platform_operation_requests_total User-visible operation outcomes.\\n# TYPE platform_operation_requests_total counter\\n",
+            "# HELP platform_operation_requests_total User-visible operation outcomes.\n# TYPE platform_operation_requests_total counter\n",
         );
         for class in OperationClass::ALL {
             let current = counts[class.index()];
             output.push_str(&format!(
-                "platform_operation_requests_total{{class=\\\"{}\\\",outcome=\\\"success\\\"}} {}\\n",
+                "platform_operation_requests_total{{class=\\"{}\\",outcome=\\"success\\"}} {}\n",
                 class.label(), current.successful
             ));
             output.push_str(&format!(
-                "platform_operation_requests_total{{class=\\\"{}\\\",outcome=\\\"failure\\\"}} {}\\n",
+                "platform_operation_requests_total{{class=\\"{}\\",outcome=\\"failure\\"}} {}\n",
                 class.label(), current.total.saturating_sub(current.successful)
             ));
         }
         output.push_str(
-            "# HELP platform_operation_availability_ratio Successful user-visible operations divided by all observed operations.\\n# TYPE platform_operation_availability_ratio gauge\\n",
+            "# HELP platform_operation_availability_ratio Successful user-visible operations divided by all observed operations.\n# TYPE platform_operation_availability_ratio gauge\n",
         );
         for class in OperationClass::ALL {
             let current = counts[class.index()];
             let ratio = if current.total == 0 { 1.0 } else { current.successful as f64 / current.total as f64 };
             output.push_str(&format!(
-                "platform_operation_availability_ratio{{class=\\\"{}\\\",window=\\\"process\\\"}} {:.6}\\n",
+                "platform_operation_availability_ratio{{class=\\"{}\\",window=\\"process\\"}} {:.6}\n",
                 class.label(), ratio
             ));
             output.push_str(&format!(
-                "platform_operation_slo_target{{class=\\\"{}\\\",window=\\\"30d\\\"}} {:.6}\\n",
+                "platform_operation_slo_target{{class=\\"{}\\",window=\\"30d\\"}} {:.6}\n",
                 class.label(), class.slo_target()
             ));
         }
