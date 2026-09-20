@@ -11,7 +11,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
 use crate::state::AppState;
 
@@ -62,9 +62,14 @@ struct Counts {
 #[derive(Debug, Default)]
 pub struct AvailabilityMetrics {
     counts: Mutex<[Counts; 4]>,
+    identity_state_stale: AtomicBool,
 }
 
 impl AvailabilityMetrics {
+    pub fn mark_identity_state_stale(&self, stale: bool) {
+        self.identity_state_stale.store(stale, Ordering::Relaxed);
+    }
+
     pub fn observe(&self, class: OperationClass, successful: bool) {
         let mut counts = self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = &mut counts[class.index()];
@@ -101,6 +106,10 @@ impl AvailabilityMetrics {
                 class.label(), current.total.saturating_sub(current.successful)
             ));
         }
+        output.push_str(
+            "# HELP platform_identity_state_stale Whether startup used persisted identity state because the provider was unavailable.\n# TYPE platform_identity_state_stale gauge\nplatform_identity_state_stale{source="jwks"} ",
+        );
+        output.push_str(if self.identity_state_stale.load(Ordering::Relaxed) { "1\n" } else { "0\n" });
         output.push_str(
             "# HELP platform_operation_availability_ratio Successful user-visible operations divided by all observed operations.\n# TYPE platform_operation_availability_ratio gauge\n",
         );

@@ -68,10 +68,13 @@ fn pat_cache_key(secret: &str) -> String {
 use async_trait::async_trait;
 use common::{Error, Result};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
-use serde::Deserialize;
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2_11::Sha256 as Sha256_11;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
@@ -313,7 +316,7 @@ pub trait IdentityProvider: Send + Sync {
     async fn user(&self, claims: &Claims) -> Result<UserProfile>;
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Jwk {
     kid: String,
     kty: String,
@@ -334,36 +337,104 @@ struct TokenExp {
     exp: usize,
 }
 
-/// Fetches and parses a realm's JWKS into kid-indexed decoding keys. Shared
-/// by the initial fetch and every subsequent refresh.
-async fn fetch_jwks(jwks_url: &str) -> std::result::Result<HashMap<String, DecodingKey>, String> {
+/// The in-memory and persisted forms intentionally share only the
+/// verification material needed for RSA signature validation.
+struct FetchedJwks {
+    keys_by_kid: HashMap<String, DecodingKey>,
+    persisted_keys: Vec<Jwk>,
+}
+struct LoadedJwks {
+    keys_by_kid: HashMap<String, DecodingKey>,
+    fetched_at: SystemTime,
+}
+#[derive(Debug, Serialize)]
+struct UnsignedPersistedJwks<'a> {
+    version: u8,
+    issuer: &'a str,
+    audience: &'a str,
+    fetched_at_unix_secs: i64,
+    keys: &'a [Jwk],
+}
+#[derive(Debug, Deserialize)]
+struct PersistedJwks {
+    version: u8,
+    issuer: String,
+    audience: String,
+    fetched_at_unix_secs: i64,
+    keys: Vec<Jwk>,
+    mac: String,
+}
+const PERSISTED_JWKS_VERSION: u8 = 1;
+
+fn decode_jwks(keys: &[Jwk], source: &str) -> std::result::Result<HashMap<String, DecodingKey>, String> {
+    let mut decoded = HashMap::new();
+    for jwk in keys {
+        if jwk.kty != "RSA" { continue; }
+        let key = DecodingKey::from_rsa_components(&jwk.n, &jwk.e)
+            .map_err(|e| format!("invalid RSA JWK (kid={}): {e}", jwk.kid))?;
+        decoded.insert(jwk.kid.clone(), key);
+    }
+    if decoded.is_empty() {
+        return Err(format!("no usable RSA keys found in JWKS at {source}"));
+    }
+    Ok(decoded)
+}
+
+async fn fetch_jwks(jwks_url: &str) -> std::result::Result<FetchedJwks, String> {
     let jwks: Jwks = reqwest::get(jwks_url)
         .await
         .map_err(|e| format!("failed to fetch JWKS from {jwks_url}: {e}"))?
         .json()
         .await
         .map_err(|e| format!("failed to parse JWKS response: {e}"))?;
+    let keys_by_kid = decode_jwks(&jwks.keys, jwks_url)?;
+    Ok(FetchedJwks { keys_by_kid, persisted_keys: jwks.keys })
+}
 
-    let mut keys = HashMap::new();
-    for jwk in jwks.keys {
-        // The realm's JWKS also contains an RSA-OAEP *encryption* key
-        // alongside the RS256 *signing* key (confirmed by inspecting the
-        // real response, not assumed) — harmless to index both by kid,
-        // since verification always looks up the exact kid the JWT header
-        // names, never guesses which key to try.
-        if jwk.kty != "RSA" {
-            continue;
-        }
-        let key = DecodingKey::from_rsa_components(&jwk.n, &jwk.e)
-            .map_err(|e| format!("invalid RSA JWK (kid={}): {e}", jwk.kid))?;
-        keys.insert(jwk.kid, key);
+fn unix_timestamp(time: SystemTime) -> std::result::Result<i64, String> {
+    time.duration_since(UNIX_EPOCH)
+        .map_err(|e| format!("JWKS timestamp is before UNIX epoch: {e}"))
+        .and_then(|duration| i64::try_from(duration.as_secs()).map_err(|_| "JWKS timestamp exceeds i64 range".to_string()))
+}
+fn integrity_tag(payload: &UnsignedPersistedJwks<'_>, integrity_key: &[u8]) -> String {
+    let bytes = serde_json::to_vec(payload).expect("persisted JWKS payload is serializable");
+    let mut mac = Hmac::<Sha256_11>::new_from_slice(integrity_key).expect("HMAC accepts keys of every length");
+    mac.update(&bytes);
+    hex::encode(mac.finalize().into_bytes())
+}
+fn load_persisted_jwks(path: &Path, expected_iss: &str, expected_aud: &str, integrity_key: &[u8]) -> std::result::Result<LoadedJwks, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("persisted JWKS state unavailable at {}: {e}", path.display()))?;
+    let snapshot: PersistedJwks = serde_json::from_slice(&bytes).map_err(|e| format!("persisted JWKS state is malformed: {e}"))?;
+    if snapshot.version != PERSISTED_JWKS_VERSION { return Err(format!("persisted JWKS state has unsupported version {}", snapshot.version)); }
+    if snapshot.issuer != expected_iss || snapshot.audience != expected_aud {
+        return Err("persisted JWKS state integrity/source mismatch".to_string());
     }
-
-    if keys.is_empty() {
-        return Err(format!("no usable RSA keys found in JWKS at {jwks_url}"));
+    let unsigned = UnsignedPersistedJwks { version:snapshot.version, issuer:&snapshot.issuer, audience:&snapshot.audience, fetched_at_unix_secs:snapshot.fetched_at_unix_secs, keys:&snapshot.keys };
+    let supplied_mac = hex::decode(&snapshot.mac).map_err(|_| "persisted JWKS state integrity check failed: invalid MAC encoding".to_string())?;
+    let mut verifier = Hmac::<Sha256_11>::new_from_slice(integrity_key).expect("HMAC accepts keys of every length");
+    verifier.update(&serde_json::to_vec(&unsigned).expect("persisted JWKS payload is serializable"));
+    verifier.verify_slice(&supplied_mac).map_err(|_| "persisted JWKS state integrity check failed".to_string())?;
+    let fetched_at = UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(snapshot.fetched_at_unix_secs).map_err(|_| "persisted JWKS state has an invalid timestamp".to_string())?))
+        .ok_or_else(|| "persisted JWKS state has an invalid timestamp".to_string())?;
+    let keys_by_kid = decode_jwks(&snapshot.keys, path.to_string_lossy().as_ref())?;
+    Ok(LoadedJwks { keys_by_kid, fetched_at })
+}
+fn persist_jwks(path: &Path, issuer: &str, audience: &str, fetched_at: SystemTime, keys: &[Jwk], integrity_key: &[u8]) -> std::result::Result<(), String> {
+    let fetched_at_unix_secs = unix_timestamp(fetched_at)?;
+    let unsigned = UnsignedPersistedJwks { version:PERSISTED_JWKS_VERSION, issuer, audience, fetched_at_unix_secs, keys };
+    let snapshot = PersistedJwks { version:unsigned.version, issuer:issuer.to_string(), audience:audience.to_string(), fetched_at_unix_secs, keys:keys.to_vec(), mac:integrity_tag(&unsigned, integrity_key) };
+    if let Some(parent)=path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("failed to create JWKS state directory {}: {e}",parent.display()))?;
     }
-
-    Ok(keys)
+    let temporary=path.with_extension("tmp");
+    std::fs::write(&temporary,serde_json::to_vec_pretty(&snapshot).expect("persisted JWKS snapshot is serializable"))
+        .map_err(|e| format!("failed to write temporary JWKS state {}: {e}",temporary.display()))?;
+    std::fs::rename(&temporary,path).map_err(|e| format!("failed to install JWKS state {}: {e}",path.display()))?;
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o444)).map_err(|e| format!("failed to make JWKS state read-only: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Validates `aud`/`iss` against expected values, on the raw claims. A
@@ -402,10 +473,8 @@ fn check_aud_iss(raw: &serde_json::Value, expected_iss: &str, expected_aud: &str
 
 struct JwksCache {
     keys_by_kid: HashMap<String, DecodingKey>,
-    /// When this key set was last **successfully** refreshed — the basis
-    /// for the staleness ceiling below, distinct from when a refresh was
-    /// last *attempted* (`KeycloakJwtVerifier::refresh_gate`).
-    fetched_at: Instant,
+    /// Wall-clock time of the last successful refresh; survives restarts.
+    fetched_at: SystemTime,
 }
 
 /// Verifies Keycloak-issued JWTs (P0-6 baseline + P1-2 hardening,
@@ -426,16 +495,11 @@ pub struct KeycloakJwtVerifier {
     /// attacker sending tokens with random `kid`s cannot make us hit
     /// Keycloak more often than this, no matter the request volume.
     refresh_cooldown: Duration,
-    /// How long a key set may go without a *successful* refresh before
-    /// `verify_token` stops trusting it at all — see the module doc and
-    /// `tasks/phase-1-context.md`'s P1-2 entry for why this differs from
-    /// the PFIX-7 write-lease's fail-fast: a cached key is still
-    /// cryptographically valid regardless of whether the next refresh
-    /// succeeded, so a short Keycloak outage shouldn't take down auth: only
-    /// once nothing has refreshed for this long do we stop trusting the
-    /// whole cache (an admin may have rotated out a compromised key while
-    /// unable to reach us to say so).
+    /// How long a key set may go without a successful refresh.
     max_staleness: Duration,
+    persisted_state_path: Option<PathBuf>,
+    integrity_key: Arc<Vec<u8>>,
+    started_on_persisted_state: bool,
 }
 
 /// Default minimum gap between JWKS fetches, whether triggered by an
@@ -461,60 +525,87 @@ pub const DEFAULT_MAX_STALENESS: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_PAT_CACHE_MAX_STALENESS: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl KeycloakJwtVerifier {
-    /// Fetches the realm's JWKS and derives `expected_iss` from `jwks_url`
-    /// (Keycloak's certs endpoint is always `<issuer>/protocol/openid-connect/certs`,
-    /// so the issuer is recoverable without a second config value).
-    /// `expected_aud` must match a real audience claim tokens actually carry
-    /// — see `keycloak/realm-export.json`'s `platform-api-audience` client
-    /// scope, which is what makes tokens carry `"platform-api"` instead of
-    /// Keycloak's default `"account"`.
-    pub async fn fetch(jwks_url: &str, expected_aud: &str) -> std::result::Result<Self, String> {
-        Self::fetch_with_tuning(jwks_url, expected_aud, DEFAULT_REFRESH_COOLDOWN, DEFAULT_MAX_STALENESS).await
-    }
-
-    /// Same as [`Self::fetch`], with explicit cooldown/staleness — for
-    /// tests that need a short cooldown to observe rotation adoption
-    /// without waiting out the production default.
-    pub async fn fetch_with_tuning(
-        jwks_url: &str,
-        expected_aud: &str,
-        refresh_cooldown: Duration,
-        max_staleness: Duration,
-    ) -> std::result::Result<Self, String> {
-        let expected_iss = jwks_url
-            .strip_suffix("/protocol/openid-connect/certs")
-            .ok_or_else(|| format!("JWKS URL {jwks_url:?} doesn't end in the expected Keycloak certs path"))?
-            .to_string();
-
-        let keys = fetch_jwks(jwks_url).await?;
-        let now = Instant::now();
-
-        Ok(Self {
-            jwks_url: jwks_url.to_string(),
-            expected_iss,
-            expected_aud: expected_aud.to_string(),
-            cache: Arc::new(RwLock::new(JwksCache { keys_by_kid: keys, fetched_at: now })),
-            refresh_gate: Arc::new(Mutex::new(now)),
-            refresh_cooldown,
-            max_staleness,
-        })
-    }
-
-    /// A verifier with no keys — for callers that need an `IdentityProvider`
-    /// but never exercise it. Any real `.verify_token()` call against this
-    /// fails closed (unknown kid), never silently "passes."
-    pub fn empty_for_test() -> Self {
-        let now = Instant::now();
+    fn from_fetched(jwks_url:&str, expected_iss:String, expected_aud:&str, fetched:FetchedJwks, fetched_at:SystemTime,
+        refresh_cooldown:Duration, max_staleness:Duration, persisted_state_path:Option<PathBuf>,
+        integrity_key:Arc<Vec<u8>>, started_on_persisted_state:bool) -> Self {
+        let now=Instant::now();
         Self {
-            jwks_url: String::new(),
-            expected_iss: String::new(),
-            expected_aud: String::new(),
-            cache: Arc::new(RwLock::new(JwksCache { keys_by_kid: HashMap::new(), fetched_at: now })),
-            refresh_gate: Arc::new(Mutex::new(now)),
-            refresh_cooldown: DEFAULT_REFRESH_COOLDOWN,
-            max_staleness: DEFAULT_MAX_STALENESS,
+            jwks_url:jwks_url.to_string(), expected_iss, expected_aud:expected_aud.to_string(),
+            cache:Arc::new(RwLock::new(JwksCache{keys_by_kid:fetched.keys_by_kid,fetched_at})),
+            refresh_gate:Arc::new(Mutex::new(now)), refresh_cooldown, max_staleness,
+            persisted_state_path, integrity_key, started_on_persisted_state,
         }
     }
+
+    fn from_loaded(jwks_url:&str, expected_iss:String, expected_aud:&str, loaded:LoadedJwks,
+        refresh_cooldown:Duration, max_staleness:Duration, path:PathBuf, key:Arc<Vec<u8>>) -> Self {
+        Self::from_fetched(jwks_url,expected_iss,expected_aud,
+            FetchedJwks{keys_by_kid:loaded.keys_by_kid,persisted_keys:Vec::new()},
+            loaded.fetched_at,refresh_cooldown,max_staleness,Some(path),key,true)
+    }
+
+    fn expected_issuer(jwks_url:&str)->std::result::Result<String,String> {
+        jwks_url.strip_suffix("/protocol/openid-connect/certs")
+            .ok_or_else(||format!("JWKS URL {jwks_url:?} doesn't end in the expected Keycloak certs path"))
+            .map(str::to_string)
+    }
+
+    pub async fn fetch(jwks_url:&str, expected_aud:&str)->std::result::Result<Self,String> {
+        Self::fetch_with_tuning(jwks_url,expected_aud,DEFAULT_REFRESH_COOLDOWN,DEFAULT_MAX_STALENESS).await
+    }
+
+    pub async fn fetch_with_tuning(jwks_url:&str, expected_aud:&str, refresh_cooldown:Duration,
+        max_staleness:Duration)->std::result::Result<Self,String> {
+        let expected_iss=Self::expected_issuer(jwks_url)?;
+        let fetched=fetch_jwks(jwks_url).await?;
+        Ok(Self::from_fetched(jwks_url,expected_iss,expected_aud,fetched,SystemTime::now(),
+            refresh_cooldown,max_staleness,None,Arc::new(Vec::new()),false))
+    }
+
+    /// Uses live JWKS when available, otherwise a signed wall-clock-dated snapshot.
+    pub async fn fetch_with_persistence(jwks_url:&str, expected_aud:&str, persisted_state_path:impl AsRef<Path>,
+        integrity_key:&[u8])->std::result::Result<Self,String> {
+        if integrity_key.is_empty(){return Err("JWKS persisted-state integrity key must not be empty".to_string());}
+        let expected_iss=Self::expected_issuer(jwks_url)?;
+        let path=persisted_state_path.as_ref().to_path_buf();
+        let key=Arc::new(integrity_key.to_vec());
+        match fetch_jwks(jwks_url).await {
+            Ok(fetched)=>{
+                let fetched_at=SystemTime::now();
+                if let Err(error)=persist_jwks(&path,&expected_iss,expected_aud,fetched_at,&fetched.persisted_keys,integrity_key){
+                    tracing::warn!(error=%error,path=%path.display(),"could not persist JWKS state; continuing with live keys");
+                }
+                Ok(Self::from_fetched(jwks_url,expected_iss,expected_aud,fetched,fetched_at,
+                    DEFAULT_REFRESH_COOLDOWN,DEFAULT_MAX_STALENESS,Some(path),key,false))
+            }
+            Err(live_error)=>{
+                let loaded=load_persisted_jwks(&path,&expected_iss,expected_aud,integrity_key)
+                    .map_err(|state_error|format!("Keycloak JWKS fetch failed ({live_error}); no usable persisted state: {state_error}"))?;
+                let age=SystemTime::now().duration_since(loaded.fetched_at)
+                    .map_err(|_|"persisted JWKS state timestamp is in the future".to_string())?;
+                if age>DEFAULT_MAX_STALENESS{
+                    return Err(format!("Keycloak JWKS fetch failed ({live_error}); persisted state is {:?} old and exceeds the {:?} staleness ceiling",age,DEFAULT_MAX_STALENESS));
+                }
+                tracing::warn!(error=%live_error,age_secs=age.as_secs(),path=%path.display(),
+                    "starting with persisted JWKS state; identity provider is unavailable");
+                Ok(Self::from_loaded(jwks_url,expected_iss,expected_aud,loaded,
+                    DEFAULT_REFRESH_COOLDOWN,DEFAULT_MAX_STALENESS,path,key))
+            }
+        }
+    }
+
+    pub fn empty_for_test()->Self {
+        let now=SystemTime::now();
+        Self {
+            jwks_url:String::new(),expected_iss:String::new(),expected_aud:String::new(),
+            cache:Arc::new(RwLock::new(JwksCache{keys_by_kid:HashMap::new(),fetched_at:now})),
+            refresh_gate:Arc::new(Mutex::new(Instant::now())),
+            refresh_cooldown:DEFAULT_REFRESH_COOLDOWN,max_staleness:DEFAULT_MAX_STALENESS,
+            persisted_state_path:None,integrity_key:Arc::new(Vec::new()),started_on_persisted_state:false,
+        }
+    }
+
+    pub fn started_on_persisted_state(&self)->bool { self.started_on_persisted_state }
 
     /// Attempts a JWKS refresh, throttled by `refresh_cooldown` and
     /// single-flighted via `refresh_gate` — see that field's doc. A no-op
@@ -534,10 +625,16 @@ impl KeycloakJwtVerifier {
         *gate = Instant::now();
 
         match fetch_jwks(&self.jwks_url).await {
-            Ok(keys) => {
+            Ok(fetched) => {
+                let fetched_at = SystemTime::now();
+                if let Some(path) = &self.persisted_state_path {
+                    if let Err(error) = persist_jwks(path, &self.expected_iss, &self.expected_aud, fetched_at, &fetched.persisted_keys, &self.integrity_key) {
+                        tracing::warn!(error = %error, path = %path.display(), "could not persist refreshed JWKS state");
+                    }
+                }
                 let mut cache = self.cache.write().await;
-                cache.keys_by_kid = keys;
-                cache.fetched_at = Instant::now();
+                cache.keys_by_kid = fetched.keys_by_kid;
+                cache.fetched_at = fetched_at;
             }
             Err(e) => {
                 tracing::error!(error = %e, url = %self.jwks_url, "JWKS refresh failed; serving cached keys");
@@ -579,10 +676,11 @@ impl IdentityProvider for KeycloakJwtVerifier {
         // doc for why this differs from PFIX-7's write-lease fail-fast.
         {
             let cache = self.cache.read().await;
-            if cache.fetched_at.elapsed() > self.max_staleness {
+            let age = SystemTime::now().duration_since(cache.fetched_at).unwrap_or_default();
+            if age > self.max_staleness {
                 return Err(Error::Other(format!(
                     "JWKS cache exceeds the {:?} staleness ceiling (Keycloak may be unreachable) \
-                     — refusing to trust it; see tasks/phase-1-context.md's P1-2 entry",
+                     — refusing to trust it; see openspec/changes/intra-region-redundancy/design.md R4",
                     self.max_staleness
                 )));
             }

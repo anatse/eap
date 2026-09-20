@@ -615,9 +615,14 @@ async fn async_main(cfg: AppConfig) {
         .unwrap_or_else(|e| panic!("failed to construct Kafka producer for {}: {e}", cfg.kafka_brokers));
 
     let keycloak = Arc::new(
-        KeycloakJwtVerifier::fetch(&cfg.keycloak_jwks_url, &cfg.keycloak_expected_audience)
-            .await
-            .unwrap_or_else(|e| panic!("failed to fetch JWKS from {}: {e}", cfg.keycloak_jwks_url)),
+        KeycloakJwtVerifier::fetch_with_persistence(
+            &cfg.keycloak_jwks_url,
+            &cfg.keycloak_expected_audience,
+            Path::new(&cfg.keycloak_jwks_state_path),
+            cfg.keycloak_jwks_state_integrity_key.as_bytes(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("failed to initialize JWKS verifier: {e}")),
     );
     // P1-2: periodic refresh, independent of the reactive per-request
     // refresh `verify_token` triggers on an unknown kid — see
@@ -693,6 +698,7 @@ async fn async_main(cfg: AppConfig) {
     // explicit override after construction" shape as any other
     // config-driven field this deliberately unparameterized function
     // doesn't take.
+    state.availability.mark_identity_state_stale(keycloak.started_on_persisted_state());
     state.git_clone_base_url = cfg.git_clone_base_url.clone();
     state.kata_runtime_class = cfg.kata_runtime_class.clone();
     // NF-1 (`tasks/new_features_plan.md`): comma-separated, matching

@@ -104,7 +104,11 @@ pub struct AppConfig {
     /// — without that scope applied, Keycloak's default `aud` is its own
     /// built-in `"account"`, not this.
     pub keycloak_expected_audience: String,
-    /// NF-26: the base URL and realm `KeycloakAdminClient` talks to —
+    /// Local last-known-good JWKS snapshot. Production mounts this file read-only.
+    pub keycloak_jwks_state_path: String,
+    /// HMAC key for the local JWKS snapshot; deployments must override the dev default.
+    pub keycloak_jwks_state_integrity_key: String,
+    /// NF-26:  the base URL and realm `KeycloakAdminClient` talks to —
     /// spelled out explicitly rather than parsed back out of
     /// `keycloak_jwks_url`, matching this struct's own convention of one
     /// field per real config knob (`git_clone_base_url` alongside
@@ -446,7 +450,9 @@ impl Default for AppConfig {
             keycloak_jwks_url:
                 "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs".to_string(),
             keycloak_expected_audience: "platform-api".to_string(),
-            keycloak_base_url: "http://127.0.0.1:8081".to_string(),
+            keycloak_jwks_state_path: "./data/keycloak-jwks.json".to_string(),
+            keycloak_jwks_state_integrity_key: "platform-dev-jwks-integrity-key".to_string(),
+            keycloak_base_url:  "http://127.0.0.1:8081".to_string(),
             keycloak_realm: "platform".to_string(),
             keycloak_admin_client_id: "platform-server".to_string(),
             keycloak_admin_client_secret: "platform-server-secret".to_string(),
@@ -547,6 +553,8 @@ mod tests {
             "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs"
         );
         assert_eq!(cfg.keycloak_expected_audience, "platform-api");
+        assert_eq!(cfg.keycloak_jwks_state_path, "./data/keycloak-jwks.json");
+        assert_eq!(cfg.keycloak_jwks_state_integrity_key, "platform-dev-jwks-integrity-key");
         assert_eq!(cfg.vault_addr, "http://127.0.0.1:8200");
         assert_eq!(cfg.vault_token, "platform-dev-root-token");
         assert_eq!(cfg.vault_transit_key_name, "platform-secrets-kek");

@@ -15,6 +15,7 @@ rust-version.workspace = true
 # the new API rather than chasing the break under time pressure.
 argon2 = "0.5"
 async-trait = "0.1"
+hmac = "0.13"
 casbin = { version = "2", default-features = false, features = ["runtime-tokio", "incremental"] }
 chrono = "0.4"
 common = { workspace = true }
@@ -50,6 +51,8 @@ serde_json = "1"
 # of the hash) -- would need switching to explicit hex-encoding, not just
 # a version bump. Re-evaluate together with that migration.
 sha2 = "0.10"
+sha2_11 = { package = "sha2", version = "0.11" }
+hex = "0.4"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono"] }
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 tracing = "0.1"
