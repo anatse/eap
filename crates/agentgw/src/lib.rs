@@ -2539,16 +2539,22 @@ impl AgentGateway {
 
         // The validation image is intentionally a preloaded, offline toolchain.
         // Do not overwrite its rustup PATH with the generic cargo path: the
-        // image keeps Rust 1.98.1 under /opt/rustup. Its server checks use
-        // ort-sys only for type-checking; skipping the network download is
-        // safe for cargo check and deliberately does not make cargo test/build
-        // link successfully without a real ONNX Runtime library.
+        // image keeps Rust 1.98.1 under /opt/rustup. The image also carries
+        // the pinned glibc ONNX Runtime archive used by ort-sys; these two
+        // variables make cargo test/build use that archive without a hidden
+        // network download or the image's musl-oriented static-link flags.
         let mut validation_env = vec![
             serde_json::json!({ "name": "PATH", "value": "/opt/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/opt/rustup/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }),
         ];
         if image.contains("rust-validation") {
             validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_TARGET", "value": "x86_64-unknown-linux-gnu" }));
+            validation_env.push(serde_json::json!({ "name": "RUSTFLAGS", "value": "" }));
+            validation_env.push(serde_json::json!({ "name": "ORT_LIB_PATH", "value": "/opt/onnxruntime" }));
             validation_env.push(serde_json::json!({ "name": "ORT_SKIP_DOWNLOAD", "value": "1" }));
+            // The workspace contains memory-heavy native crates. Keep cargo
+            // from discovering all host CPUs and starting enough rustc
+            // processes to hit the container limit during the final crates.
+            validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_JOBS", "value": "4" }));
         }
         let mut container_spec = serde_json::json!({
             "name": "validate",
@@ -2636,9 +2642,10 @@ impl AgentGateway {
         };
 
         let pods: Api<Pod> = Api::namespaced(client, Self::VALIDATION_NAMESPACE);
-        let logs = match pods.list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}"))).await {
+        let (logs, pod_status) = match pods.list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}"))).await {
             Ok(list) => match list.items.first().and_then(|p| p.metadata.name.clone()) {
                 Some(pod_name) => {
+                    let pod = list.items.first().expect("pod name came from the first pod");
                     let mut chunks = Vec::new();
                     for container in ["checkout", "validate"] {
                         let result = pods
@@ -2656,17 +2663,19 @@ impl AgentGateway {
                             Err(error) => format!("[{container}] (failed to fetch logs: {error})"),
                         });
                     }
-                    chunks.join("\n")
+                    let status = pod
+                        .status
+                        .as_ref()
+                        .and_then(|status| serde_json::to_string_pretty(status).ok())
+                        .unwrap_or_else(|| "(pod status unavailable)".to_string());
+                    (chunks.join("\n"), status)
                 }
-                None => "(no pod found for this job)".to_string(),
+                None => ("(no pod found for this job)".to_string(), "(pod status unavailable)".to_string()),
             },
-            Err(e) => format!("(failed to list pods for this job: {e})"),
+            Err(e) => (format!("(failed to list pods for this job: {e})"), "(pod status unavailable)".to_string()),
         };
-        let truncated_logs = if logs.len() > Self::LOG_BYTE_LIMIT {
-            format!("{}\n... (truncated, {} bytes total)", &logs[..Self::LOG_BYTE_LIMIT], logs.len())
-        } else {
-            logs
-        };
+        let logs = format!("{logs}\n[pod-status]\n{pod_status}");
+        let truncated_logs = truncate_validation_logs(logs, Self::LOG_BYTE_LIMIT);
 
         if let Err(e) = jobs.delete(&job_name, &DeleteParams::background()).await {
             tracing::warn!(error = %e, job_name, "failed to delete the finished validation Job (ttlSecondsAfterFinished will still clean it up)");
@@ -2726,6 +2735,27 @@ fn shell_quote(value: &str) -> String {
 
 fn shell_join(command: &[String]) -> String {
     command.iter().map(|arg| shell_quote(arg)).collect::<Vec<_>>().join(" ")
+}
+
+/// Keep both the beginning and the end of a validation result. The beginning
+/// identifies the command and checkout, while the end contains compiler
+/// diagnostics and the pod termination status. Keeping only the beginning
+/// made an OOM-killed compiler look like a successful build followed by an
+/// unexplained `job failed` outcome.
+fn truncate_validation_logs(logs: String, limit: usize) -> String {
+    if logs.len() <= limit {
+        return logs;
+    }
+
+    let marker = format!("\n... (middle truncated, {} bytes total) ...\n", logs.len());
+    let available = limit.saturating_sub(marker.len());
+    let head_len = available / 2;
+    let tail_len = available - head_len;
+    let bytes = logs.as_bytes();
+    let tail_start = bytes.len().saturating_sub(tail_len);
+    let head = String::from_utf8_lossy(&bytes[..head_len.min(bytes.len())]);
+    let tail = String::from_utf8_lossy(&bytes[tail_start..]);
+    format!("{head}{marker}{tail}")
 }
 
 /// Builds the validation container's bootstrap command. The repository URL
@@ -2849,6 +2879,17 @@ mod validation_outcome_to_check_tests {
         assert!(command_script.contains("'git' 'diff' '--check' 'HEAD^' 'HEAD'"));
         let login_command = validation_command_script(&["sh".to_string(), "-lc".to_string(), "cargo check".to_string()]);
         assert!(login_command.contains("'export PATH=/usr/local/cargo/bin:$PATH; cargo check'"));
+    }
+
+    #[test]
+    fn validation_log_truncation_preserves_the_failure_tail() {
+        let logs = format!("head\n{}\ntail-error: OOMKilled", "x".repeat(256));
+        let truncated = truncate_validation_logs(logs, 96);
+
+        assert!(truncated.len() <= 96);
+        assert!(truncated.starts_with("head"));
+        assert!(truncated.contains("tail-error: OOMKilled"));
+        assert!(truncated.contains("middle truncated"));
     }
 
     #[test]
@@ -3989,10 +4030,10 @@ pub struct SemanticSearchDecisionsOutput {
 
 // Matches `k8s/ci-job-template.yaml`'s own already-designed real
 // resource values -- reused here rather than re-guessed.
-const VALIDATE_CPU_REQUEST: &str = "1";
-const VALIDATE_CPU_LIMIT: &str = "2";
-const VALIDATE_MEMORY_REQUEST: &str = "2Gi";
-const VALIDATE_MEMORY_LIMIT: &str = "4Gi";
+const VALIDATE_CPU_REQUEST: &str = "2";
+const VALIDATE_CPU_LIMIT: &str = "4";
+const VALIDATE_MEMORY_REQUEST: &str = "8Gi";
+const VALIDATE_MEMORY_LIMIT: &str = "12Gi";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ValidateProposedChangeParams {
@@ -10262,4 +10303,3 @@ mod merge_tool_surface_tests {
         assert!(registered.iter().any(|tool| tool.name == "get_backend_build_info"));
     }
 }
-

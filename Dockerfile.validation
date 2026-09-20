@@ -18,6 +18,7 @@ RUN apt-get update && \
         pkg-config \
         software-properties-common \
         wget \
+        xz-utils \
         build-essential \
     && rm -rf /var/lib/apt/lists/*
 
@@ -28,6 +29,21 @@ RUN wget -q https://musl.cc/x86_64-linux-musl-cross.tgz && \
     rm -f x86_64-linux-musl-cross.tgz
 
 FROM dependencies AS builder
+
+ARG ORT_RUNTIME_URL=https://cdn.pyke.io/0/pyke:ort-rs/ms@1.28.0/x86_64-unknown-linux-gnu.tar.lzma2
+ARG ORT_RUNTIME_SHA256=e454f710f8a49f53aa5b4ff51e3454ae1835777e431c6c35c5255ce6f205fd68
+
+# The validation job runs the GNU target because ort-sys ships the ONNX
+# Runtime binary for glibc, not musl. Keep the archive pinned and unpack it
+# into a stable path that the validator supplies through ORT_LIB_PATH.
+RUN mkdir -p /opt/onnxruntime && \\
+    wget -q -O /tmp/onnxruntime.tar.lzma2 "$ORT_RUNTIME_URL" && \\
+    echo "$ORT_RUNTIME_SHA256 /tmp/onnxruntime.tar.lzma2" | sha256sum -c - && \\
+    tar --extract --file /tmp/onnxruntime.tar.lzma2 \\
+        --use-compress-program="xz --format=raw --lzma2=dict=64MiB" \\
+        --directory /opt/onnxruntime && \\
+    test -s /opt/onnxruntime/libonnxruntime.a && \\
+    rm -f /tmp/onnxruntime.tar.lzma2
 
 ENV PREFIX=/musl \
     SSL_VER=4.0.2 \
