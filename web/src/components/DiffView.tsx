@@ -247,7 +247,7 @@ export function DiffView({
             activeCompose={activeCompose?.filePath === selectedFile.path ? activeCompose : null}
             onToggleCompose={(side, line, extend) => toggleCompose(selectedFile.path, side, line, extend)}
             onCancelCompose={closeCompose}
-            onSubmitComment={(side, startLine, endLine, body) => submitComment(selectedFile.path, side, startLine, endLine, body)}
+            onSubmitComment={(side, startLine, endLine, body, category, severity) => submitComment(selectedFile.path, side, startLine, endLine, body, category, severity)}
           />
         </div>
       </div>
@@ -264,7 +264,7 @@ interface FileDiffCardProps {
   activeCompose: ActiveCompose | null;
   onToggleCompose: (side: Side, line: number, extend: boolean) => void;
   onCancelCompose: () => void;
-  onSubmitComment: (side: Side, startLine: number, endLine: number, body: string) => Promise<void>;
+  onSubmitComment: (side: Side, startLine: number, endLine: number, body: string, category?: "comment" | "improvement" | "issue", severity?: "minor" | "major" | "blocking") => Promise<void>;
 }
 
 function FileDiffCard({ file, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: FileDiffCardProps) {
@@ -378,7 +378,7 @@ interface HunkRowsProps {
   activeCompose: ActiveCompose | null;
   onToggleCompose: (side: Side, line: number, extend: boolean) => void;
   onCancelCompose: () => void;
-  onSubmitComment: (side: Side, startLine: number, endLine: number, body: string) => Promise<void>;
+  onSubmitComment: (side: Side, startLine: number, endLine: number, body: string, category?: "comment" | "improvement" | "issue", severity?: "minor" | "major" | "blocking") => Promise<void>;
 }
 
 /// `review-work-items` task 2.2: replies live in code threads too, not only
