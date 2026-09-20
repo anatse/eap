@@ -260,6 +260,52 @@ async fn not_found_or_conflict(pool: &PgPool, id: Uuid, action: &str) -> Error {
     }
 }
 
+/// Explains a failed merge CAS with the same gate dimensions used by the
+/// UPDATE below. This is diagnostic only; the UPDATE remains authoritative.
+async fn merge_gate_blocker(pool: &PgPool, id: Uuid) -> Result<Option<&'static str>> {
+    let blocking_comment: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM merge_request mr
+             JOIN commit_comment c ON c.mr_id = mr.id
+             WHERE mr.id = $1
+               AND mr.status = 'open'
+               AND mr.is_draft = false
+               AND c.category = 'issue'
+               AND c.severity = 'blocking'
+               AND COALESCE(c.review_state, 'open') IN ('open', 'addressed')
+         )",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| Error::Other(e.to_string()))?;
+    if blocking_comment {
+        return Ok(Some("unresolved blocking review task"));
+    }
+
+    let linked_task: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM merge_request mr
+             JOIN agent_task t ON t.merge_request_id = mr.id
+             WHERE mr.id = $1
+               AND mr.status = 'open'
+               AND mr.is_draft = false
+               AND t.status NOT IN ('done', 'cancelled')
+         )",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| Error::Other(e.to_string()))?;
+    if linked_task {
+        return Ok(Some("linked task not yet closed"));
+    }
+
+    Ok(None)
+}
+
 #[async_trait]
 impl MergeRequestRepository for PostgresMergeRequestRepository {
     async fn create(
@@ -392,6 +438,18 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
     async fn merge_into(&self, id: Uuid, merge_commit_oid: Oid) -> Result<MergeRequest> {
         let query = "UPDATE merge_request SET status = 'merged', merge_commit_oid = $2, merged_at = now(), updated_at = now() \
              WHERE id = $1 AND status = 'open' AND is_draft = false \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM commit_comment c \
+                   WHERE c.mr_id = merge_request.id \
+                     AND c.category = 'issue' \
+                     AND c.severity = 'blocking' \
+                     AND COALESCE(c.review_state, 'open') IN ('open', 'addressed') \
+               ) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM agent_task t \
+                   WHERE t.merge_request_id = merge_request.id \
+                     AND t.status NOT IN ('done', 'cancelled') \
+               ) \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
                        created_at, updated_at, merged_at, closed_at, stacked_on_mr_id";
@@ -399,7 +457,12 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
             sqlx::query_as(query).bind(id).bind(merge_commit_oid.as_str()).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
             Some(row) => row_to_mr(row),
-            None => Err(not_found_or_conflict(&self.pool, id, "be merged (must be open and not a draft)").await),
+            None => {
+                if let Some(reason) = merge_gate_blocker(&self.pool, id).await? {
+                    return Err(Error::Conflict(format!("merge gate blocked: {reason}")));
+                }
+                Err(not_found_or_conflict(&self.pool, id, "be merged (must be open and not a draft)").await)
+            }
         }
     }
 

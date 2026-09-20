@@ -919,6 +919,15 @@ pub(crate) async fn evaluate_merge_gate_for(state: &AppState, mr: &MergeRequest)
         decision.reasons.push(format!("linked task not yet closed: {}", task.title));
     }
 
+    let blocking_comments = state.commit_comments.list_comments_for_mr(mr.id).await?;
+    for comment in blocking_comments.into_iter().filter(metadata::is_unresolved_blocking_review_task) {
+        decision.allowed = false;
+        decision.reasons.push(format!(
+            "unresolved blocking review task {}: {}",
+            comment.id, comment.body
+        ));
+    }
+
     Ok(decision)
 }
 

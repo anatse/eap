@@ -248,6 +248,17 @@ pub struct CommitComment {
     pub root_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
+/// Returns whether a comment is an unresolved blocking review task.
+///
+/// A legacy issue row may have a missing `review_state` before the
+/// migration/backfill has reached it; treating that value as `open` keeps
+/// the merge gate fail-closed. The same predicate is used by REST, MCP and
+/// the repository-level merge CAS so no policy path can silently diverge.
+pub fn is_unresolved_blocking_review_task(comment: &CommitComment) -> bool {
+    comment.category == Some(CommentCategory::Issue)
+        && comment.severity == Some(CommentSeverity::Blocking)
+        && matches!(comment.review_state, None | Some(ReviewTaskState::Open) | Some(ReviewTaskState::Addressed))
+}
 
 #[async_trait]
 pub trait CommitCommentRepository: Send + Sync {
