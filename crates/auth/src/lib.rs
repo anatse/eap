@@ -1276,4 +1276,24 @@ mod tests {
         let claims = Claims::from_raw(raw).unwrap();
         assert_eq!(claims.display_name(), "alice");
     }
+
+    #[test]
+    fn persisted_jwks_state_rejects_a_tampered_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jwks.json");
+        let snapshot = serde_json::json!({
+            "version": 1,
+            "issuer": "https://issuer.example/realms/platform",
+            "audience": "platform-api",
+            "fetched_at_unix_secs": 1_700_000_000i64,
+            "keys": [],
+            "mac": "not-a-valid-integrity-tag"
+        });
+        std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+        let err = load_persisted_jwks(&path, "https://issuer.example/realms/platform", "platform-api", b"test-integrity-key")
+            .expect_err("tampered persisted state must be rejected");
+        assert!(err.contains("integrity"), "unexpected error: {err}");
+    }
+
 }
