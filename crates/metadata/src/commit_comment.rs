@@ -137,6 +137,12 @@ pub fn validate_review_task_transition(comment: &CommitComment, actor_subject: &
     if target != ReviewTaskState::Addressed && actor_subject == comment.author_subject { return Err(Error::Forbidden("the issue author cannot independently accept, dismiss, or reopen their own review task".to_string())); }
     if category_after != Some(CommentCategory::Issue) && target != ReviewTaskState::Dismissed { return Err(Error::InvalidInput("reclassifying a review task away from issue is only allowed while dismissing it".to_string())); }
     if category_after == Some(CommentCategory::Issue) && severity_after.is_none() { return Err(Error::InvalidInput("issue review tasks require severity".to_string())); }
+    if comment.severity == Some(CommentSeverity::Blocking)
+        && target != ReviewTaskState::Dismissed
+        && severity_after != Some(CommentSeverity::Blocking)
+    {
+        return Err(Error::Forbidden("blocking severity may only be weakened as part of a dismissal".to_string()));
+    }
     Ok(())
 }
 /// A scale deliberately independent of Agent Run's own `risk_class`
@@ -516,6 +522,9 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
         } else {
             severity_after.or(comment.severity)
         };
+        if target == ReviewTaskState::Dismissed && reason.map(str::trim).filter(|value| !value.is_empty()).is_none() {
+            return Err(Error::InvalidInput("dismissing a review task requires a non-empty reason".to_string()));
+        }
         validate_review_task_transition(&comment, actor_subject, actor_kind, target, category, severity)?;
         let state = if category == Some(CommentCategory::Issue) { Some(target.as_str()) } else { None };
         let update = format!("UPDATE commit_comment SET category = $1, severity = $2, review_state = $3 WHERE id = $4 AND repo_id = $5 RETURNING {COMMENT_COLUMNS}");
@@ -1154,4 +1163,30 @@ mod tests {
         let err = repo.get_comment(Uuid::new_v4()).await;
         assert!(err.is_err(), "an unknown id should error, not silently return a default");
     }
+    #[tokio::test]
+    async fn review_task_lifecycle_keeps_addressed_separate_and_records_rejection_evidence() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let repo = PostgresCommitCommentRepository::new(pool);
+        let issue = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "alice", "this blocks the release", Some("src/lib.rs"), Some(1), Some(CommentCategory::Issue), Some(CommentSeverity::Blocking), None, None, None).await.unwrap();
+        assert_eq!(issue.review_state, Some(ReviewTaskState::Open));
+        let addressed = repo.transition_review_task(repo_id, issue.id, ReviewTaskState::Addressed, "alice", ReviewAuthorKind::Human, None, None, None, Some("fixed in the next commit")).await.unwrap();
+        assert_eq!(addressed.review_state, Some(ReviewTaskState::Addressed));
+        assert_eq!(addressed.severity, Some(CommentSeverity::Blocking));
+        let own_resolve = repo.transition_review_task(repo_id, issue.id, ReviewTaskState::Resolved, "alice", ReviewAuthorKind::Human, None, None, None, Some("looks good")).await;
+        assert!(matches!(own_resolve, Err(Error::Forbidden(_))), "the issue author must not accept their own task");
+        let downgrade = repo.transition_review_task(repo_id, issue.id, ReviewTaskState::Resolved, "reviewer", ReviewAuthorKind::Human, None, Some(CommentCategory::Issue), Some(CommentSeverity::Major), Some("weakened")).await;
+        assert!(matches!(downgrade, Err(Error::InvalidInput(_)) | Err(Error::Forbidden(_))), "blocking cannot be weakened while accepting");
+        let missing_reason = repo.transition_review_task(repo_id, issue.id, ReviewTaskState::Dismissed, "reviewer", ReviewAuthorKind::Human, None, None, None, Some("   ")).await;
+        assert!(matches!(missing_reason, Err(Error::InvalidInput(_))), "dismissal must carry a reason");
+        let dismissed = repo.transition_review_task(repo_id, issue.id, ReviewTaskState::Dismissed, "reviewer", ReviewAuthorKind::Human, None, None, None, Some("accepted risk; tracked separately")).await.unwrap();
+        assert_eq!(dismissed.review_state, Some(ReviewTaskState::Dismissed));
+        let history = repo.list_review_task_history(repo_id, issue.id).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].to_state, ReviewTaskState::Addressed);
+        assert_eq!(history[1].to_state, ReviewTaskState::Dismissed);
+        assert_eq!(history[1].reason.as_deref(), Some("accepted risk; tracked separately"));
+    }
+
 }

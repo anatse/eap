@@ -7,6 +7,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { CommentAttributionBadge } from "@/components/CommentAttributionBadge";
 import { CommentClassificationBadge } from "@/components/CommentClassificationBadge";
@@ -160,7 +161,7 @@ export function DiffView({
       );
   }
 
-  async function submitComment(filePath: string, side: Side, startLine: number, endLine: number, body: string) {
+  async function submitComment(filePath: string, side: Side, startLine: number, endLine: number, body: string, category?: "comment" | "improvement" | "issue", severity?: "minor" | "major" | "blocking") {
     const created =
       mrId && diff.target_oid && diff.source_oid
         ? await createMrComment(repoId, mrId, body, filePath, startLine, {
@@ -168,7 +169,10 @@ export function DiffView({
             diffHeadSha: diff.source_oid,
             side,
             lineEnd: endLine !== startLine ? endLine : undefined,
-          })
+          },
+          undefined,
+          category,
+          severity)
         : await createComment(repoId, sha, body, filePath, startLine);
     setComments((prev) => [...(prev ?? []), created]);
     setActiveCompose(null);
@@ -243,7 +247,7 @@ export function DiffView({
             activeCompose={activeCompose?.filePath === selectedFile.path ? activeCompose : null}
             onToggleCompose={(side, line, extend) => toggleCompose(selectedFile.path, side, line, extend)}
             onCancelCompose={closeCompose}
-            onSubmitComment={(side, startLine, endLine, body) => submitComment(selectedFile.path, side, startLine, endLine, body)}
+            onSubmitComment={(side, startLine, endLine, body, category, severity) => submitComment(selectedFile.path, side, startLine, endLine, body, category, severity)}
           />
         </div>
       </div>
@@ -260,7 +264,7 @@ interface FileDiffCardProps {
   activeCompose: ActiveCompose | null;
   onToggleCompose: (side: Side, line: number, extend: boolean) => void;
   onCancelCompose: () => void;
-  onSubmitComment: (side: Side, startLine: number, endLine: number, body: string) => Promise<void>;
+  onSubmitComment: (side: Side, startLine: number, endLine: number, body: string, category?: "comment" | "improvement" | "issue", severity?: "minor" | "major" | "blocking") => Promise<void>;
 }
 
 function FileDiffCard({ file, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: FileDiffCardProps) {
@@ -374,7 +378,7 @@ interface HunkRowsProps {
   activeCompose: ActiveCompose | null;
   onToggleCompose: (side: Side, line: number, extend: boolean) => void;
   onCancelCompose: () => void;
-  onSubmitComment: (side: Side, startLine: number, endLine: number, body: string) => Promise<void>;
+  onSubmitComment: (side: Side, startLine: number, endLine: number, body: string, category?: "comment" | "improvement" | "issue", severity?: "minor" | "major" | "blocking") => Promise<void>;
 }
 
 /// `review-work-items` task 2.2: replies live in code threads too, not only
@@ -567,7 +571,8 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
                     <CommentComposer
                       rangeLabel={activeCompose.startLine !== activeCompose.endLine ? `Lines ${activeCompose.startLine}-${activeCompose.endLine}` : undefined}
                       onCancel={onCancelCompose}
-                      onSubmit={(body) => onSubmitComment(activeCompose.side, activeCompose.startLine, activeCompose.endLine, body)}
+                      allowClassification={allowComments}
+                       onSubmit={(body, category, severity) => onSubmitComment(activeCompose.side, activeCompose.startLine, activeCompose.endLine, body, category, severity)}
                     />
                   )}
                 </td>
@@ -583,6 +588,7 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
 function CommentComposer({
   rangeLabel,
   onCancel,
+  allowClassification,
   onSubmit,
 }: {
   /// Set only for a genuine multi-line range (`review-work-items` task
@@ -590,9 +596,13 @@ function CommentComposer({
   /// already unambiguous.
   rangeLabel?: string;
   onCancel: () => void;
-  onSubmit: (body: string) => Promise<void>;
+  allowClassification: boolean;
+  onSubmit: (body: string, category?: "comment" | "improvement" | "issue", severity?: "minor" | "major" | "blocking") => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [body, setBody] = useState("");
+  const [category, setCategory] = useState<"" | "comment" | "improvement" | "issue">("");
+  const [severity, setSeverity] = useState<"minor" | "major" | "blocking">("blocking");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -600,8 +610,9 @@ function CommentComposer({
     setSubmitting(true);
     setError(null);
     try {
-      await onSubmit(body);
+      await onSubmit(body, category || undefined, category === "issue" ? severity : undefined);
       setBody("");
+      setCategory("");
     } catch (e) {
       setError(String(e));
     } finally {
@@ -612,6 +623,28 @@ function CommentComposer({
   return (
     <div className="flex flex-col gap-1.5">
       {rangeLabel && <p className="text-xs font-medium text-muted-foreground">{rangeLabel}</p>}
+      {allowClassification && (
+        <div className="flex flex-wrap gap-2">
+          <Select value={category || "comment"} onValueChange={(value) => setCategory(value === "comment" ? "" : value as typeof category)}>
+            <SelectTrigger aria-label={t("mr_detail_page.comment_type")} className="h-8 w-40 text-xs"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="comment">{t("mr_detail_page.comment_type_comment")}</SelectItem>
+              <SelectItem value="improvement">{t("mr_detail_page.comment_type_improvement")}</SelectItem>
+              <SelectItem value="issue">{t("mr_detail_page.comment_type_issue")}</SelectItem>
+            </SelectContent>
+          </Select>
+          {category === "issue" && (
+            <Select value={severity} onValueChange={(value) => setSeverity(value as typeof severity)}>
+              <SelectTrigger aria-label={t("mr_detail_page.issue_severity")} className="h-8 w-32 text-xs"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="minor">{t("comment_classification.minor")}</SelectItem>
+                <SelectItem value="major">{t("comment_classification.major")}</SelectItem>
+                <SelectItem value="blocking">{t("comment_classification.blocking")}</SelectItem>
+              </SelectContent>
+            </Select>
+          )}
+        </div>
+      )}
       <textarea
         autoFocus
         value={body}

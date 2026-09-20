@@ -1945,6 +1945,8 @@ export async function createMrComment(
   line?: number,
   anchor?: MrCommentAnchor,
   parentId?: string,
+  category?: "comment" | "improvement" | "issue",
+  severity?: "minor" | "major" | "blocking",
 ): Promise<CommitComment> {
   const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/comments`, "POST", {
     body,
@@ -1955,6 +1957,8 @@ export async function createMrComment(
     diff_head_sha: anchor?.diffHeadSha,
     side: anchor?.side,
     parent_id: parentId,
+    category,
+    severity,
   });
   await expectOk(res, "POST MR comment");
   return (await res.json()) as CommitComment;
@@ -1964,6 +1968,16 @@ export async function createMrComment(
 /// (`review-work-items` task 2.2) -- one discussion's own next page of
 /// replies, oldest first. `after` is the last reply's own `created_at`
 /// from the previous page; omitted for the first page.
+
+export type ReviewTaskTransitionState = "addressed" | "resolved" | "dismissed" | "open";
+
+/// Server-authorized lifecycle transition for an issue-backed review task.
+export async function transitionReviewTask(repoId: string, commentId: string, state: ReviewTaskTransitionState, reason?: string): Promise<CommitComment> {
+  const res = await apiMutate(`/repos/${repoId}/comments/${commentId}/review-task/transition`, "POST", { state, reason });
+  await expectOk(res, "POST review task transition");
+  return (await res.json()) as CommitComment;
+}
+
 export async function listReplies(repoId: string, commentId: string, opts?: { after?: string; limit?: number }): Promise<CommentReplyPage> {
   const qs = new URLSearchParams();
   if (opts?.after) qs.set("after", opts.after);

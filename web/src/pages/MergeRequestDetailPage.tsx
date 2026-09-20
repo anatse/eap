@@ -45,6 +45,7 @@ import {
   reopenMergeRequest,
   rerunMergeRequestVerification,
   submitReview,
+  transitionReviewTask as transitionReviewTaskApi,
   type AgentTaskInfo,
   type CheckRunInfo,
   type CommitComment,
@@ -820,6 +821,8 @@ function ActivityRow({
   const [replyBody, setReplyBody] = useState("");
   const [replyBusy, setReplyBusy] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
+  const [transitionBusy, setTransitionBusy] = useState(false);
+  const [transitionError, setTransitionError] = useState<string | null>(null);
   const usersBySub = useUserDirectory();
   const at = new Date(event.at);
 
@@ -870,6 +873,31 @@ function ActivityRow({
             )}
           </p>
           <Markdown className="text-xs text-muted-foreground">{event.comment.body}</Markdown>
+          {event.comment.category === "issue" && event.comment.review_state && (
+            <div className="mt-1 flex flex-wrap gap-1">
+              {event.comment.review_state === "open" && (
+                <Button variant="outline" size="sm" disabled={transitionBusy} onClick={async () => { setTransitionBusy(true); setTransitionError(null); try { await transitionReviewTaskApi(repoId, event.comment.id, "addressed"); onReplied(); } catch (e) { setTransitionError(String(e)); } finally { setTransitionBusy(false); } }}>
+                  {t("mr_detail_page.review_transition_address")}
+                </Button>
+              )}
+              {event.comment.review_state === "addressed" && (
+                <>
+                  <Button variant="outline" size="sm" disabled={transitionBusy} onClick={async () => { setTransitionBusy(true); setTransitionError(null); try { await transitionReviewTaskApi(repoId, event.comment.id, "resolved"); onReplied(); } catch (e) { setTransitionError(String(e)); } finally { setTransitionBusy(false); } }}>
+                    {t("mr_detail_page.review_transition_resolve")}
+                  </Button>
+                  <Button variant="outline" size="sm" disabled={transitionBusy} onClick={async () => { const reason = window.prompt(t("mr_detail_page.review_dismiss_reason")); if (!reason?.trim()) return; setTransitionBusy(true); setTransitionError(null); try { await transitionReviewTaskApi(repoId, event.comment.id, "dismissed", reason.trim()); onReplied(); } catch (e) { setTransitionError(String(e)); } finally { setTransitionBusy(false); } }}>
+                    {t("mr_detail_page.review_transition_dismiss")}
+                  </Button>
+                </>
+              )}
+              {(event.comment.review_state === "resolved" || event.comment.review_state === "dismissed") && (
+                <Button variant="outline" size="sm" disabled={transitionBusy} onClick={async () => { setTransitionBusy(true); setTransitionError(null); try { await transitionReviewTaskApi(repoId, event.comment.id, "open"); onReplied(); } catch (e) { setTransitionError(String(e)); } finally { setTransitionBusy(false); } }}>
+                  {t("mr_detail_page.review_transition_reopen")}
+                </Button>
+              )}
+            </div>
+          )}
+          {transitionError && <p className="mt-1 text-xs text-destructive">{transitionError}</p>}
           {moreReplies && (
             <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => void onLoadMoreReplies(event.comment.id)}>
               {t("mr_detail_page.load_more_replies")}
