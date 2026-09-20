@@ -1803,7 +1803,6 @@ mod tests {
         let config = RuntimeConfig {
             controller: ControllerConfig::default(),
             reconcile_interval: Duration::from_secs(30),
-            intent_dir: PathBuf::from("/tmp/agent-controller-test-intents"),
             profile_catalog: None,
         };
         assert!(!config.controller.enabled);
