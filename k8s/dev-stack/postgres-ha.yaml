@@ -27,6 +27,14 @@ spec:
       owner: platform
       secret:
         name: postgres-ha-app
+  managed:
+    roles:
+      - name: platform
+        ensure: present
+        login: true
+        superuser: false
+        inRoles:
+          - pg_monitor
   postgresql:
     parameters:
       wal_level: logical
