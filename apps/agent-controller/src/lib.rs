@@ -1769,6 +1769,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
     }
 }
 
+}
+
 #[derive(Debug)]
 pub enum ConfigError {
     Controller(agent_controller_core::ConfigError),
