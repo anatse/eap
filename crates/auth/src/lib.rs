@@ -68,7 +68,7 @@ fn pat_cache_key(secret: &str) -> String {
 use async_trait::async_trait;
 use common::{Error, Result};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2_11::Sha256 as Sha256_11;
 use std::collections::HashMap;
@@ -343,6 +343,7 @@ struct FetchedJwks {
     keys_by_kid: HashMap<String, DecodingKey>,
     persisted_keys: Vec<Jwk>,
 }
+#[derive(Debug)]
 struct LoadedJwks {
     keys_by_kid: HashMap<String, DecodingKey>,
     fetched_at: SystemTime,
@@ -355,7 +356,7 @@ struct UnsignedPersistedJwks<'a> {
     fetched_at_unix_secs: i64,
     keys: &'a [Jwk],
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct PersistedJwks {
     version: u8,
     issuer: String,
