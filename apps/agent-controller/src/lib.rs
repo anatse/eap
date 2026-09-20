@@ -12,7 +12,6 @@ use rdbroker::consumer::{Consumer, StreamConsumer};
 use rdbroker::message::Message;
 use serde::Deserialize;
 use serde::Serialize;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -21,7 +20,6 @@ use std::time::Duration;
 pub struct RuntimeConfig {
     pub controller: ControllerConfig,
     pub reconcile_interval: Duration,
-    pub intent_dir: PathBuf,
     pub profile_catalog: Option<agent_controller_core::ProfileCatalog>,
 }
 
@@ -90,87 +88,6 @@ impl ControllerMetrics {
     }
     fn redelivery(&self) {
         self.redeliveries.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct JobIntent {
-    operation_key: String,
-    task_id: String,
-    repo_id: String,
-    state: IntentState,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
-enum IntentState {
-    PendingClaim,
-    Claimed,
-}
-
-/// Small durable ledger written before the platform claim. The operation key
-/// is stable across Kafka redelivery and controller restarts; this is the
-/// boundary later used to reconcile a Kubernetes Job without blind creation.
-#[derive(Clone, Debug)]
-struct IntentStore {
-    dir: PathBuf,
-}
-
-impl IntentStore {
-    fn new(dir: PathBuf) -> Self {
-        Self { dir }
-    }
-
-    fn path_for(&self, operation_key: &str) -> PathBuf {
-        self.dir
-            .join(format!("{}.json", operation_key.replace(':', "_")))
-    }
-
-    fn write_atomic(&self, path: &PathBuf, intent: &JobIntent) -> anyhow::Result<()> {
-        let temp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        std::fs::write(&temp, serde_json::to_vec(intent)?)?;
-        std::fs::rename(temp, path)?;
-        Ok(())
-    }
-
-    fn reserve(
-        &self,
-        plan: &agent_controller_core::DispatchPlan,
-        task_is_open: bool,
-    ) -> anyhow::Result<Option<JobIntent>> {
-        std::fs::create_dir_all(&self.dir)?;
-        let path = self.path_for(&plan.operation_key);
-        if let Ok(bytes) = std::fs::read(&path) {
-            let intent: JobIntent = serde_json::from_slice(&bytes)?;
-            if intent.state == IntentState::Claimed && task_is_open {
-                // A released task is a new attempt even though its task id is
-                // stable. Redelivery while in_progress remains suppressed.
-                let intent = JobIntent {
-                    operation_key: plan.operation_key.clone(),
-                    task_id: plan.task_id.clone(),
-                    repo_id: plan.repo_id.clone(),
-                    state: IntentState::PendingClaim,
-                };
-                self.write_atomic(&path, &intent)?;
-                return Ok(Some(intent));
-            }
-            return Ok((intent.state == IntentState::PendingClaim).then_some(intent));
-        }
-        let intent = JobIntent {
-            operation_key: plan.operation_key.clone(),
-            task_id: plan.task_id.clone(),
-            repo_id: plan.repo_id.clone(),
-            state: IntentState::PendingClaim,
-        };
-        self.write_atomic(&path, &intent)?;
-        Ok(Some(intent))
-    }
-
-    fn mark_claimed(&self, operation_key: &str) -> anyhow::Result<()> {
-        let path = self.path_for(operation_key);
-        let mut intent: JobIntent = serde_json::from_slice(&std::fs::read(&path)?)?;
-        intent.state = IntentState::Claimed;
-        self.write_atomic(&path, &intent)?;
-        Ok(())
     }
 }
 
@@ -984,6 +901,21 @@ impl PlatformTaskClient {
         Ok(response.json().await?)
     }
 
+    pub async fn list_due_managed_intents(&self) -> anyhow::Result<Vec<ManagedJobIntent>> {
+        let url = format!("{}/managed-job-intents/due", self.base_url);
+        let response = self
+            .http
+            .get(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform due-managed-job-intents list returned HTTP {status}");
+        }
+        Ok(response.json().await?)
+    }
+
     /// Requests a cold continuation through the platform-owned atomic resume
     /// boundary. The controller never claims the task itself and never mints
     /// a replacement grant; both ownership and fencing are decided by REST.
@@ -1231,9 +1163,6 @@ impl RuntimeConfig {
         Ok(Self {
             controller,
             reconcile_interval: Duration::from_secs(seconds),
-            intent_dir: std::env::var_os("APP_AGENT_CONTROLLER_INTENT_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/var/lib/agent-controller/intents")),
             profile_catalog,
         })
     }
@@ -1265,6 +1194,195 @@ pub async fn run_until_shutdown(config: RuntimeConfig) -> Result<(), std::io::Er
             }
         }
     }
+}
+
+fn persisted_profile_selection(
+    catalog: &agent_controller_core::ProfileCatalog,
+    intent: &ManagedJobIntent,
+) -> anyhow::Result<agent_controller_core::ProfileSelection> {
+    let profile = catalog
+        .profiles
+        .iter()
+        .find(|profile| profile.id == intent.profile_id && profile.version == intent.profile_version)
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "durable intent references unavailable profile {}@{}",
+                intent.profile_id,
+                intent.profile_version
+            )
+        })?;
+    if !profile.ready {
+        anyhow::bail!(
+            "durable intent references profile {}@{} that is no longer ready",
+            intent.profile_id,
+            intent.profile_version
+        );
+    }
+    Ok(agent_controller_core::ProfileSelection {
+        profile,
+        excluded: Vec::new(),
+        unmatched_optional_capabilities: Vec::new(),
+    })
+}
+
+async fn reconcile_managed_intents(
+    client: &PlatformTaskClient,
+    kubernetes: &KubernetesJobClient,
+    catalog: &agent_controller_core::ProfileCatalog,
+    worker_platform_base_url: &str,
+    metrics: &ControllerMetrics,
+) -> anyhow::Result<()> {
+    for intent in client.list_due_managed_intents().await? {
+        let selection = match persisted_profile_selection(catalog, &intent) {
+            Ok(selection) => selection,
+            Err(error) => {
+                metrics.set_state(ControllerState::Waiting);
+                metrics.blocked();
+                let error_text = error.to_string();
+                let _ = client
+                    .update_managed_intent(
+                        &intent.repo_id,
+                        &intent.id,
+                        "blocked",
+                        intent.run_id.as_deref(),
+                        Some(&error_text),
+                    )
+                    .await;
+                tracing::warn!(
+                    intent_id = %intent.id,
+                    operation_key = %intent.operation_key,
+                    %error,
+                    "managed intent reconciliation is blocked by its persisted profile"
+                );
+                continue;
+            }
+        };
+        let spec = match agent_controller_core::build_job_spec(&intent.operation_key, &selection) {
+            Ok(spec) => spec,
+            Err(error) => {
+                metrics.set_state(ControllerState::Waiting);
+                metrics.blocked();
+                let error_text = format!("{error:?}");
+                let _ = client
+                    .update_managed_intent(
+                        &intent.repo_id,
+                        &intent.id,
+                        "blocked",
+                        intent.run_id.as_deref(),
+                        Some(&error_text),
+                    )
+                    .await;
+                tracing::warn!(
+                    intent_id = %intent.id,
+                    operation_key = %intent.operation_key,
+                    ?error,
+                    "managed intent reconciliation is blocked by an invalid Job spec"
+                );
+                continue;
+            }
+        };
+
+        let (run_id, grant_token) = if let Some(run_id) = intent.run_id.clone() {
+            (run_id, None)
+        } else {
+            let (run, _task) = match client
+                .prepare_managed_run(
+                    &intent.repo_id,
+                    &intent.task_id,
+                    &selection.profile.id,
+                    selection.profile.version,
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    metrics.set_state(ControllerState::Waiting);
+                    metrics.blocked();
+                    tracing::warn!(
+                        intent_id = %intent.id,
+                        operation_key = %intent.operation_key,
+                        %error,
+                        "managed intent reconciliation could not create its Agent Run"
+                    );
+                    continue;
+                }
+            };
+            if let Err(error) = client
+                .update_managed_intent(
+                    &intent.repo_id,
+                    &intent.id,
+                    "run_created",
+                    Some(&run.id),
+                    None,
+                )
+                .await
+            {
+                metrics.set_state(ControllerState::Waiting);
+                metrics.blocked();
+                tracing::warn!(
+                    intent_id = %intent.id,
+                    run_id = %run.id,
+                    %error,
+                    "managed intent reconciliation could not persist Agent Run identity"
+                );
+                continue;
+            }
+            (run.id, run.grant_token)
+        };
+
+        match kubernetes
+            .create_managed(
+                &spec,
+                &intent.repo_id,
+                &run_id,
+                grant_token.as_deref(),
+                worker_platform_base_url,
+            )
+            .await
+        {
+            Ok(()) => {
+                client
+                    .update_managed_intent(
+                        &intent.repo_id,
+                        &intent.id,
+                        "job_created",
+                        Some(&run_id),
+                        None,
+                    )
+                    .await?;
+                metrics.claim();
+                tracing::info!(
+                    intent_id = %intent.id,
+                    operation_key = %intent.operation_key,
+                    run_id = %run_id,
+                    "managed intent reconciled from the durable platform ledger"
+                );
+            }
+            Err(error) => {
+                metrics.set_state(ControllerState::Waiting);
+                metrics.blocked();
+                let error_text = error.to_string();
+                let _ = client
+                    .update_managed_intent(
+                        &intent.repo_id,
+                        &intent.id,
+                        "run_created",
+                        Some(&run_id),
+                        Some(&error_text),
+                    )
+                    .await;
+                tracing::warn!(
+                    intent_id = %intent.id,
+                    operation_key = %intent.operation_key,
+                    run_id = %run_id,
+                    %error,
+                    "managed intent remains due for another reconciliation sweep"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Consumes the platform task-status topic. This process only plans work;
@@ -1323,6 +1441,34 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                 metrics.set_state(ControllerState::Waiting);
                                 metrics.blocked();
                                 tracing::warn!(%error, "managed Job reconciliation is blocked");
+                            }
+                            if let Some(catalog) = &config.profile_catalog {
+                                let worker_platform_base_url = std::env::var(
+                                    "APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL",
+                                )
+                                .or_else(|_| std::env::var("APP_PLATFORM_BASE_URL"));
+                                match worker_platform_base_url {
+                                    Ok(worker_platform_base_url) => {
+                                        if let Err(error) = reconcile_managed_intents(
+                                            client,
+                                            &kubernetes,
+                                            catalog,
+                                            &worker_platform_base_url,
+                                            &metrics,
+                                        )
+                                        .await
+                                        {
+                                            metrics.set_state(ControllerState::Waiting);
+                                            metrics.blocked();
+                                            tracing::warn!(%error, "durable managed intent reconciliation sweep failed");
+                                        }
+                                    }
+                                    Err(_) => {
+                                        metrics.set_state(ControllerState::Waiting);
+                                        metrics.blocked();
+                                        tracing::warn!("durable managed intent reconciliation is blocked: worker-visible platform base URL is not configured");
+                                    }
+                                }
                             }
                         }
                         Err(error) => {
@@ -1944,28 +2090,38 @@ mod tests {
     }
 
     #[test]
-    fn intent_ledger_allows_a_new_attempt_after_release() {
-        let dir =
-            std::env::temp_dir().join(format!("agent-controller-ledger-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = IntentStore::new(dir.clone());
-        let plan = agent_controller_core::ControllerConfig {
-            enabled: true,
-            mode: agent_controller_core::DispatchMode::Managed,
-        }
-        .plan_for(agent_controller_core::TaskStatusEvent {
-            task_id: "task-1".into(),
+    fn persisted_intent_keeps_the_profile_identity_across_reconciliation() {
+        let catalog = agent_controller_core::ProfileCatalog {
+            profiles: vec![agent_controller_core::AgentProfile {
+                id: "rust".into(),
+                version: 3,
+                ready: true,
+                capabilities: Vec::new(),
+                allowed_tools: Vec::new(),
+                isolation: agent_controller_core::IsolationClass::Standard,
+                image_digest: "registry.example/agent@sha256:abc".into(),
+                service_account: "agent-runner".into(),
+                cpu_limit: "100m".into(),
+                memory_limit: "256Mi".into(),
+                deadline_seconds: 60,
+            }],
+        };
+        let intent = ManagedJobIntent {
+            id: "intent-1".into(),
             repo_id: "repo-1".into(),
-            old_status: "blocked".into(),
-            new_status: "open".into(),
-            skill_tags: Vec::new(),
-        })
-        .unwrap();
-        assert!(store.reserve(&plan, true).unwrap().is_some());
-        store.mark_claimed(&plan.operation_key).unwrap();
-        assert!(store.reserve(&plan, false).unwrap().is_none());
-        assert!(store.reserve(&plan, true).unwrap().is_some());
-        let _ = std::fs::remove_dir_all(dir);
+            task_id: "task-1".into(),
+            dedup_key: "managed:repo-1:task-1".into(),
+            operation_key: "managed:repo-1:task-1:attempt-2".into(),
+            profile_id: "rust".into(),
+            profile_version: 3,
+            attempt: 2,
+            run_id: Some("run-1".into()),
+            state: "run_created".into(),
+            last_error: Some("pod restarted".into()),
+        };
+        let selection = persisted_profile_selection(&catalog, &intent).unwrap();
+        assert_eq!(selection.profile.id, "rust");
+        assert_eq!(selection.profile.version, 3);
     }
 
     #[test]
