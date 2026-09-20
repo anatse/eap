@@ -1,0 +1,47 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres-ha-app
+  namespace: platform-dev
+type: kubernetes.io/basic-auth
+stringData:
+  username: platform
+  password: platform
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: postgres-ha
+  namespace: platform-dev
+  labels:
+    platform.dev/availability-profile: local-ha
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:17-standard-trixie
+  storage:
+    size: 10Gi
+    storageClass: cnpg-manual
+  bootstrap:
+    initdb:
+      database: platform
+      owner: platform
+      secret:
+        name: postgres-ha-app
+  postgresql:
+    parameters:
+      wal_level: logical
+      max_replication_slots: "10"
+      max_wal_senders: "10"
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                cnpg.io/cluster: postgres-ha

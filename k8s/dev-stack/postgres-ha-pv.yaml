@@ -1,0 +1,47 @@
+# Static local PVs for the optional CloudNativePG reference profile.
+# Keep these separate from persistent-volumes.yaml: the existing singleton
+# owns that file's PVs and must not be rebound during HA experiments.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: postgres-ha-1-pv
+spec:
+  storageClassName: cnpg-manual
+  accessModes: ["ReadWriteOnce"]
+  volumeMode: Filesystem
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 10Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/postgres-ha-1
+    type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: postgres-ha-2-pv
+spec:
+  storageClassName: cnpg-manual
+  accessModes: ["ReadWriteOnce"]
+  volumeMode: Filesystem
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 10Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/postgres-ha-2
+    type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: postgres-ha-3-pv
+spec:
+  storageClassName: cnpg-manual
+  accessModes: ["ReadWriteOnce"]
+  volumeMode: Filesystem
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 10Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/postgres-ha-3
+    type: DirectoryOrCreate
