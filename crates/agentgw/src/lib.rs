@@ -2539,15 +2539,17 @@ impl AgentGateway {
 
         // The validation image is intentionally a preloaded, offline toolchain.
         // Do not overwrite its rustup PATH with the generic cargo path: the
-        // image keeps Rust 1.98.1 under /opt/rustup. Its server checks use
-        // ort-sys only for type-checking; skipping the network download is
-        // safe for cargo check and deliberately does not make cargo test/build
-        // link successfully without a real ONNX Runtime library.
+        // image keeps Rust 1.98.1 under /opt/rustup. The image also carries
+        // the pinned glibc ONNX Runtime archive used by ort-sys; these two
+        // variables make cargo test/build use that archive without a hidden
+        // network download or the image's musl-oriented static-link flags.
         let mut validation_env = vec![
             serde_json::json!({ "name": "PATH", "value": "/opt/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/opt/rustup/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }),
         ];
         if image.contains("rust-validation") {
             validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_TARGET", "value": "x86_64-unknown-linux-gnu" }));
+            validation_env.push(serde_json::json!({ "name": "RUSTFLAGS", "value": "" }));
+            validation_env.push(serde_json::json!({ "name": "ORT_LIB_PATH", "value": "/opt/onnxruntime" }));
             validation_env.push(serde_json::json!({ "name": "ORT_SKIP_DOWNLOAD", "value": "1" }));
             // The workspace contains memory-heavy native crates. Keep cargo
             // from discovering all host CPUs and starting enough rustc
