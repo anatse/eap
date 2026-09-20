@@ -571,7 +571,7 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
                     <CommentComposer
                       rangeLabel={activeCompose.startLine !== activeCompose.endLine ? `Lines ${activeCompose.startLine}-${activeCompose.endLine}` : undefined}
                       onCancel={onCancelCompose}
-                      allowClassification={Boolean(mrId)}
+                      allowClassification={allowComments}
                        onSubmit={(body, category, severity) => onSubmitComment(activeCompose.side, activeCompose.startLine, activeCompose.endLine, body, category, severity)}
                     />
                   )}
@@ -588,6 +588,7 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
 function CommentComposer({
   rangeLabel,
   onCancel,
+  allowClassification,
   onSubmit,
 }: {
   /// Set only for a genuine multi-line range (`review-work-items` task
