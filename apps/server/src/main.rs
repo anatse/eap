@@ -45,6 +45,7 @@ mod git_http;
 mod gitlab_import;
 mod agent_activity;
 mod agent_runs;
+mod managed_job_intents;
 mod agent_checkpoints;
 mod external_operations;
 mod jenkins_adapter;
@@ -1346,6 +1347,9 @@ fn build_app(state: AppState) -> Router {
         )
         .route("/repos/{id}/tasks/{task_id}/blocked", get(agent_tasks::list_task_blocked))
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
+        .route("/repos/{id}/managed-job-intents", post(managed_job_intents::reserve))
+        .route("/repos/{id}/managed-job-intents/{intent_id}", post(managed_job_intents::update))
+        .route("/managed-job-intents/due", get(managed_job_intents::list_due))
         // `repo-scoped-agent-path-policy` task 1.4 (REQ-AEP-003): the
         // repo-wide approvals inbox, registered before `{run_id}` below so
         // the literal `policy-evaluations` segment is never captured as one.
@@ -2310,6 +2314,9 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/agent-activity", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs", body: Some(r#"{"harness":"codex"}"#) },
+        RouteSpec { method: "POST", path: "/repos/{id}/managed-job-intents", body: Some(r#"{"dedup_key":"managed:repo:task","task_id":"00000000-0000-0000-0000-000000000000","profile_id":"worker","profile_version":1}"#) },
+        RouteSpec { method: "POST", path: "/repos/{id}/managed-job-intents/{intent_id}", body: Some(r#"{"state":"run_created"}"#) },
+        RouteSpec { method: "GET", path: "/managed-job-intents/due", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/context-pack", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/policy-evaluations/pending", body: None },
