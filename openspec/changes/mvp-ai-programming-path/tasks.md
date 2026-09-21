@@ -1,46 +1,68 @@
-# План — MVP-критический путь
+# План — MVP-критический путь AI Programming
 
-Зависимости: agent-work-continuity и architecture-driven-dev-verification
-уже приняты; техническая реализация опирается на managed-agent-execution,
-agent-profiles-and-access и intent-traceability.
+Этот change — интеграционная программа. Задача отмечается выполненной только по
+реальному пользовательскому вертикальному срезу; завершение отдельной функции,
+Job или mock не закрывает её. Каждая проверка исполняет настоящий артефакт и
+сначала наблюдается красной по указанной ловушке.
 
-Правило приёмки: задача отмечается только после прогона реального controller
-artifact и worker Job. Тихая ловушка указана у каждой строки.
+Критические зависимости: `intent-traceability`, `agent-profiles-and-access`,
+`managed-agent-execution`, `repository-native-build-tasks`,
+`architecture-driven-dev-verification`, `review-work-items` и принятый
+`agent-native-sdd`. Необходимая часть зависимости выполняется до задачи, которая
+на неё ссылается; весь внешний change целиком ждать не требуется, если контракт
+среза уже принят и доказан.
 
-- [x] 0. Зафиксировать границу MVP и порядок вертикального среза (Opus →
-  Sonnet; зависит от ai-programming.md; ловушка: принять технический
-  список change'ов за рабочий сценарий).
-- [ ] 1. Довести создание задачи до наблюдаемого dispatch-события (Sonnet;
-  зависит от managed 2.1; доказательство: task, outbox/Kafka offset и
-  controller observation; ловушка: запись есть только в БД, событие не
-  потреблено).
-- [ ] 2. Довести выбор профиля и durable intent до реального Agent Run
-  (Sonnet; зависит от managed 2.2 и profiles; доказательство: ровно один
-  intent/run на одну доставку и явный blocker при отсутствии capability;
-  ловушка: повторная доставка создаёт дубликаты).
-- [ ] 3. Создать и завершить изолированный worker Job (Opus → Sonnet;
-  зависит от managed 2.3–2.4; доказательство: Kubernetes Job, image/policy,
-  start/finish logs и terminal run status; ловушка: тест вызывает копию
-  scheduler вместо controller).
-- [ ] 4. Довести результат до полезного изменения и MR (Sonnet; зависит от
-  intent-traceability и шага 3; доказательство: commit/diff, draft MR,
-  check-run и связь с Agent Run; ловушка: «успех» без изменения или без
-  привязанного MR).
-- [ ] 5. Добавить cancel/retry и cold recovery (Sonnet; зависит от шагов 2–4;
-  доказательство: kill/restart, отсутствие двойного Job, видимая причина и
-  повторная попытка; ловушка: старый grant или локальный контекст продолжает
-  работу после отмены).
-- [ ] 6. Провести человеческое принятие полного сценария (Sonnet; зависит от
-  шагов 1–5; доказательство: reviewer видит статус, логи, gate, MR и
-  вручную сливает результат; ловушка: агент обходит review или merge).
-- [ ] 7. Закрыть MVP decision record и обновить карту программы (Sonnet;
-  зависит от шага 6; доказательство: ссылки на каждый артефакт и честный
-  список оставшихся возможностей; ловушка: отметить MVP зелёным по одному
-  успешному локальному запуску).
+## 1. Архитектура и исполнимая приёмка
 
-## Не входит в этот MVP
+- [ ] 1.1 Ратифицировать AIP1, AIP2, AIP4 и AIP5; применить принятое AIP3 про платформенный loop и OpenAI-compatible transport, зафиксировать первый image/profile/model deployment (Opus → Sonnet; зависит от design.md; доказательство: принятые варианты и отклонённые альтернативы записаны; ловушка: выбрать endpoint или реализацию молча внутри worker).
+- [ ] 1.2 Создать исполняемый end-to-end acceptance scenario и увидеть его красным на текущем `report-completion.sh` (Sonnet; зависит от 1.1; REQ-AIP-009; доказательство: сценарий требует durable chat, intent version, generated proposal, real code diff, checks, Dev evidence, review и archive; ловушка: тест принимает terminal Agent Run за реализацию).
 
-Explore/propose chat, полная цепочка Dev/IFT/NT, мульти-региональная
-надёжность, автоматическое слияние, бесконечный self-healing, произвольные
-инструменты worker и полная аналитика стоимости. Они остаются отдельными
-change'ами и не должны блокировать первый доказанный вертикальный срез.
+## 2. Внутренний пул и настоящий harness
+
+- [ ] 2.1 Завершить каталог внутренних agent profiles/model deployments, dispatch по capabilities/concurrency и краткоживущие model/repository credentials (Opus → Sonnet; зависит от `agent-profiles-and-access` 2.1–2.4; REQ-AIP-003,011; доказательство: выбор explore/coding профилей, bounded queue, deny пути/tool/network и отзыв секрета на живом Job; ловушка: «пул» является списком Pod, общий PAT или credential baked into image).
+- [ ] 2.2 Реализовать OpenAI-compatible model adapter и contract/readiness suite на реальном внутреннем endpoint (Sonnet; зависит от 2.1 и принятого AIP3; REQ-AIP-011; доказательство: streaming, correlated tool call через MCP, cancel, error mapping, private CA и unknown usage проверены на реальном API; ловушка: `GET /models` либо успешный текстовый completion выдаётся за совместимость agent loop).
+- [ ] 2.3 Собрать и запустить managed worker image с платформенным agent loop/HarnessAdapter, OpenAI-compatible transport, MCP bridge и ephemeral checkout (Sonnet; зависит от 2.2 и `managed-agent-execution`; REQ-AIP-003,011; доказательство: model/tool lifecycle, изменение файла и test command происходят внутри Kubernetes Job; ловушка: callback fixture, Codex на host или публичная fallback-модель делает работу за Job).
+- [ ] 2.4 Довести worker до traceable commit/MR либо проверенного no-op и запретить success без полезного артефакта (Sonnet; зависит от 2.3; REQ-AIP-003; доказательство: Agent Run → task → commit → MR → check trace; ловушка: `completed` без diff, причины no-op или MR).
+- [ ] 2.5 Доказать cold recovery настоящего coding run после kill controller/Pod без фиксированного orchestration timeout (Sonnet; зависит от 2.4 и `agent-work-continuity`; REQ-AIP-004; доказательство: checkpoint, новая attempt/grant, один MR и fenced old writer; ловушка: живая model session, host checkout или прежний диалог маскирует восстановление).
+
+## 3. Чат, explore и propose как настоящий продуктовый срез
+
+- [ ] 3.1 Реализовать durable conversation store и упорядоченный протокол сообщений/tool/provenance/request events через REST/MCP/UI (Sonnet; зависит от AIP1 и `agent-profiles-and-access` 2.1–2.3; REQ-AIP-001,010; доказательство: restart browser/server не теряет сессию, duplicate client id не дублирует сообщение, ACL скрытого репозитория проверен; ловушка: сообщения живут только в React state или task description).
+- [ ] 3.2 Реализовать streaming/reconnect и типизированные clarification/approval/risk/acceptance actions с проверкой точной версии и субъекта (Sonnet; зависит от 3.1; REQ-AIP-010; доказательство: обрыв потока восстанавливает историю, обычное «одобряю» остаётся сообщением; ловушка: UI-кнопка скрыта, но свободный текст или прямой REST обходят gate).
+- [ ] 3.3 Реализовать минимальный агентный explore loop с поиском кода/архитектуры/spec и явным provenance источников (Sonnet; зависит от 2.3 и 3.2; REQ-AIP-001,010,011; доказательство: реальный model/tool trace и ответ, меняющийся при удалении источника; ловушка: статический шаблон выдаётся за работу агента).
+- [ ] 3.4 Генерировать из согласованной сессии `intent.md`, proposal/design/tasks/spec на ветке и draft MR (Opus → Sonnet; зависит от 3.3 и `intent-traceability` 2.1–2.3; REQ-AIP-001; доказательство: точные SHA, goal IDs, validation и MR; ловушка: обычная queue task называется OpenSpec change).
+- [ ] 3.5 Добавить human approval точной пары intent/spec SHA и инвалидировать approval после правки (Sonnet; зависит от 3.4 и `intent-traceability` 2.2; REQ-AIP-001,002,010; доказательство: изменённый байт блокирует queue; ловушка: merge любого proposal MR автоматически согласует новую версию).
+
+## 4. От принятой постановки к verify и rework
+
+- [ ] 4.1 Реализовать durable change execution plan и идемпотентный adoption task DAG после согласования (Sonnet; зависит от 3.5 и `agent-task-orchestration`; REQ-AIP-002; доказательство: scope, snapshots, repository changes и зависимости созданы один раз после redelivery/restart; ловушка: coordinator сканирует ветки и запускает несогласованный draft).
+- [ ] 4.2 Реализовать минимальный `.platform/tasks.yaml` graph для build/test/lint и выполнять его по точному commit (Sonnet; зависит от 4.1 и `repository-native-build-tasks` 1.1–2.1; REQ-AIP-006; доказательство: структурированные checks/artifacts и наблюдавшийся fail при поломке реальной команды; ловушка: server знает Cargo/npm или тестирует копию конфигурации).
+- [ ] 4.3 Включить architecture-driven Dev deployment/test в execution plan и сверять actual versions (Sonnet; зависит от 4.2 и `architecture-driven-dev-verification`; REQ-AIP-006; доказательство: lease, Jenkins operation, deployed SHA/config и evidence; ловушка: зелёный build желаемого SHA выдаётся за проверку стенда).
+- [ ] 4.4 Превращать failed check/deploy/test в дедуплицированный rework task с ограниченным evidence и новой попыткой (Sonnet; зависит от 4.3; REQ-AIP-004,006; доказательство: агент читает реальный лог, исправляет код или тест и повторяет только безопасную операцию; ловушка: blind retry внешнего side effect или бесконечный loop).
+
+## 5. Уточнение постановки и review loop
+
+- [ ] 5.1 При противоречии постановки сохранять checkpoint, освобождать Job и создавать versioned clarification/update proposal в исходной session (Sonnet; зависит от 2.5,3.2 и `intent-traceability`; REQ-AIP-005,010; доказательство: affected tasks blocked, typed request и diff видны человеку, grant отозван; ловушка: агент молча переписывает принятый intent или держит Pod в ожидании чата).
+- [ ] 5.2 После human approval новой версии пересчитывать impact и продолжать только применимые задачи новой attempt (Opus → Sonnet; зависит от 5.1; REQ-AIP-005; доказательство: прежняя approval/version остаётся в истории, stale task не исполняется; ловушка: активный run незаметно переключается на новую постановку).
+- [ ] 5.3 Возвращать blocking review work item авторскому профилю, предъявлять исправление и требовать независимого resolve (Sonnet; зависит от 2.4 и `review-work-items`; REQ-AIP-007; доказательство: comment → follow-up task → new run → addressed → independent resolve → gate; ловушка: автор закрывает собственное замечание или создаются дубли).
+
+## 6. Управление полным change и завершение
+
+- [ ] 6.1 Добавить единую change-витрину этапов, blockers, conversation, task DAG, attempts, MR/checks, Dev evidence и агрегированного usage/cost (Sonnet; зависит от 4.1,4.3,5.3; REQ-AIP-008,010; доказательство: один API/UI read объясняет текущий blocker и сумму всех attempts, unknown не становится нулём; ловушка: UI склеивает несвязанные объекты по названию).
+- [ ] 6.2 Разрешать human acceptance только для точной версии при merged scope, зелёных required checks, совпавших Dev versions и разрешённых blocking items (Opus → Sonnet; зависит от 6.1; REQ-AIP-007,010; доказательство: каждый отсутствующий факт отдельно блокирует прямой REST и UI; ловушка: кнопка скрыта, но backend принимает).
+- [ ] 6.3 Выполнять OpenSpec sync/archive после acceptance идемпотентно и сохранять все ссылки/evidence после переноса change (Sonnet; зависит от 6.2; REQ-AIP-007; доказательство: повтор после crash не дублирует archive и старые URL/ID разрешаются; ловушка: каталог перенесён, а принятая spec или trace потеряны).
+
+## 7. Финальное доказательство
+
+- [ ] 7.1 Провести полный dogfood от нового explore диалога до archive с внутренним OpenAI-compatible endpoint, реальным coding Job, одним намеренным clarification и одним blocking review item (Sonnet; зависит от 1.2 и 6.3; REQ-AIP-001…011; доказательство: durable conversation/timeline и ссылки на все артефакты; ловушка: человек вручную запускает агент, переносит prompt или исправляет ветку).
+- [ ] 7.2 Повторить red/green fault suite для отключённого harness, несовместимого model endpoint, redelivery, неверного deployed SHA и открытого blocking review item (Sonnet; зависит от 7.1; REQ-AIP-009,011; доказательство: пять наблюдавшихся отказов, затем зелёный прогон тех же артефактов; ловушка: fault injection ломает копию механизма).
+- [ ] 7.3 После человеческой приёмки синхронизировать capability, архитектурную карту и статусы зависимых change, затем архивировать `mvp-ai-programming-path` (Sonnet; зависит от 7.2; доказательство: `openspec validate --strict`, принятые REQ-AIP и ссылки на evidence; ловушка: архивирование по checklist без принятого работающего продукта).
+
+## Не входит в MVP
+
+IFT, НТ, нагрузочные испытания, multi-region, автоматический merge,
+автоматическое принятие intent, marketplace skills, несколько реализаций
+production agent loop/HarnessAdapter и оптимизация стоимости. Несколько
+внутренних моделей/endpoints за одним OpenAI-compatible transport не исключены.
+Остальное не должно расширять задачи выше, пока полный single-repository Dev
+lifecycle не доказан.

@@ -223,3 +223,24 @@ Kubernetes worker Job → Agent Run result → commit/MR/check → челове�
 review и merge. Всё, что не нужно для этой цепочки (explore/propose chat,
 полноценные Dev/IFT/NT стадии, multi-region, автослияние и полная cost
 analytics), не должно блокировать MVP.
+
+### Пересмотренный MVP-критический путь (2026-09-21)
+
+Отдельный change
+[`mvp-ai-programming-path`](changes/mvp-ai-programming-path/proposal.md)
+связывает сценарий `tasks/multiaagent_env/ai-programming.md` с техническими
+change'ами и вводит интеграционную capability `ai-programming-lifecycle`
+(`REQ-AIP-001…011`).
+
+Проверка текущей системы выявила принципиальный разрыв: workbench пока
+сохраняет намерение как обычную задачу, а managed worker только сообщает
+`completed` и не запускает coding harness. Поэтому transport-цепочка
+`task → Job → MR` больше не считается достаточной.
+
+Критический путь: durable human/agent chat → explore → versioned intent/proposal
+→ human-approved specification → task DAG → internal agent pool /
+OpenAI-compatible model → real managed coding harness → repository checks → Dev
+deploy/verify → review/rework → human acceptance → sync/archive. IFT/НТ,
+multi-region, автослияние и несколько реализаций production harness остаются
+вне MVP; подключение собственных моделей через единый OpenAI-compatible
+transport входит в MVP.

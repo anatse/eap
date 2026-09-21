@@ -54,3 +54,25 @@ task event → managed controller → profile и durable intent
 Галочка ставится только по реальному артефакту и прогону; код сам по себе не
 считается доказательством. Explore/propose chat, Dev/IFT/NT, multi-region,
 автослияние и полная cost analytics не входят в первый MVP.
+
+## Пересмотренный MVP-критический путь (2026-09-21)
+
+Change `mvp-ai-programming-path` переработан после сопоставления с исходным
+`ai-programming.md`. Предыдущая цепочка `task → Job → MR` доказывала
+диспетчеризацию, но могла завершиться демонстрационным
+`report-completion.sh` без LLM, изменения кода и проверки продукта.
+
+Новый принимаемый путь:
+
+```
+explore → versioned intent/proposal → human-approved specification
+→ task DAG → internal agent pool / OpenAI-compatible model
+→ real managed coding harness → repository checks
+→ Dev deploy/verify → review/rework → human acceptance → sync/archive
+```
+
+Интеграционный change добавляет `REQ-AIP-001…011` и ссылается на существующие
+контракты подсистем, не повторяя их. IFT/НТ, multi-region, автослияние и
+несколько реализаций production harness остаются вне MVP; durable human/agent
+chat, внутренний логический пул, OpenAI-compatible transport к собственным
+моделям, реальный coding worker и один Dev-контур теперь обязательны.
