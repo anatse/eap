@@ -881,7 +881,8 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
             // Idempotent: already gone is success, not a conflict — the
             // same reasoning the create/update path's own duplicate-
             // delivery check just below already applies to itself.
-            if repo.find_reference(name).is_err() {
+            let reference_exists = repo.find_reference(name).is_ok();
+            if !reference_exists {
                 return Ok(());
             }
             let old_oid = gix::ObjectId::from_hex(old.as_str().as_bytes())
@@ -901,10 +902,12 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
 
         // Idempotent: a duplicate delivery that already landed is success,
         // not a conflict (§4.3) — checked before the CAS attempt below.
-        if let Ok(current) = repo.find_reference(name)
-            && let Some(current_id) = current.try_id()
-            && current_id == new.as_str()
-        {
+        let duplicate_delivery = repo
+            .find_reference(name)
+            .ok()
+            .and_then(|current| current.try_id().map(|current_id| current_id == new.as_str()))
+            .unwrap_or(false);
+        if duplicate_delivery {
             self.storage.synchronize(id).await?;
             return Ok(());
         }
