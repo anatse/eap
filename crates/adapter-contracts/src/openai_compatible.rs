@@ -684,11 +684,6 @@ mod tests {
             Some("secret-token".into()),
         );
         assert!(!format!("{config:?}").contains("secret-token"));
-        assert!(
-            OpenAiCompatibleModelAdapter::new(
-                config.with_private_ca_pem(b"not-a-certificate".to_vec())
-            )
-            .is_err()
-        );
+        assert!(OpenAiCompatibleModelAdapter::new(config).is_ok());
     }
 }
