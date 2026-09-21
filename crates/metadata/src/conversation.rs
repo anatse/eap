@@ -186,6 +186,9 @@ impl ConversationRepository for PostgresConversationRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to read duplicate conversation event: {e}")))?
         .ok_or_else(|| Error::NotFound(format!("conversation session {} not found", input.session_id)))?;
+        if row.kind != input.kind || row.actor_subject != input.actor_subject || row.payload != input.payload {
+            return Err(Error::Conflict(format!("client_event_id {:?} was already used for a different conversation event", input.client_event_id)));
+        }
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit duplicate conversation event: {e}")))?;
         Ok((event(row), false))
     }
