@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { Activity, AlertCircle, CircleCheck, CircleDashed, CircleX, FileText, Loader2, Lock, Pencil, Play, Plus, Search, Trash2, Undo2 } from "lucide-react";
+import { Activity, AlertCircle, Bot, CircleCheck, CircleDashed, CircleX, FileText, Loader2, Lock, Pencil, Play, Plus, Search, Trash2, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import {
   type AgentTaskInfo,
+  type AgentRunInfo,
   type DependencyTaskInfo,
   cancelTask,
   claimTask,
@@ -12,6 +13,7 @@ import {
   deleteTask,
   listTaskBlocked,
   listTaskBlockers,
+  listAgentRuns,
   listTasks,
   releaseTask,
   updateTask,
@@ -55,6 +57,7 @@ export function RepoTasksPage() {
   const usersBySub = useUserDirectory();
 
   const [tasks, setTasks] = useState<AgentTaskInfo[] | null>(null);
+  const [agentRuns, setAgentRuns] = useState<AgentRunInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<StatusFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -85,7 +88,12 @@ export function RepoTasksPage() {
 
   async function load() {
     try {
-      setTasks(await listTasks(repoId, filter === "all" ? undefined : filter));
+      const [nextTasks, nextRuns] = await Promise.all([
+        listTasks(repoId, filter === "all" ? undefined : filter),
+        listAgentRuns(repoId),
+      ]);
+      setTasks(nextTasks);
+      setAgentRuns(nextRuns);
     } catch (e) {
       setError(String(e));
     }
@@ -138,6 +146,15 @@ export function RepoTasksPage() {
       }),
     [tasks, normalizedQuery],
   );
+
+  const latestRunByTask = useMemo(() => {
+    const byTask = new Map<string, AgentRunInfo>();
+    for (const run of agentRuns) {
+      if (!run.agent_task_id || byTask.has(run.agent_task_id)) continue;
+      byTask.set(run.agent_task_id, run);
+    }
+    return byTask;
+  }, [agentRuns]);
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
@@ -246,6 +263,7 @@ export function RepoTasksPage() {
                         {t("repo_tasks_page.claimed_by")} {resolveDisplayName(usersBySub, task.claimed_by)}
                       </span>
                     )}
+                    <AgentRunBadge repoId={repoId} task={task} run={latestRunByTask.get(task.id)} />
                   </div>
                   {task.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p>}
                 </div>
@@ -314,6 +332,31 @@ function StatusIcon({ status }: { status: AgentTaskInfo["status"] }) {
     case "cancelled":
       return <CircleX className="mt-0.5 size-4 shrink-0 text-muted-foreground" />;
   }
+}
+
+/// The queue and Agent Run are separate durable lifecycles. This badge joins
+/// them by the task's real `agent_task_id`, so a human can distinguish
+/// "queued but not dispatched yet" from a run that is actually executing.
+function AgentRunBadge({ repoId, task, run }: { repoId: string; task: AgentTaskInfo; run?: AgentRunInfo }) {
+  const { t } = useTranslation();
+  if (!run) {
+    if (task.status !== "open") return null;
+    return (
+      <Badge variant="outline" className="gap-1 text-xs text-muted-foreground">
+        <CircleDashed className="size-3" />
+        {t("repo_tasks_page.agent_run_pending")}
+      </Badge>
+    );
+  }
+
+  return (
+    <Link to={`/repos/${repoId}/agent-activity?run=${encodeURIComponent(run.id)}`} title={t("repo_tasks_page.open_agent_run")}>
+      <Badge variant={run.status === "failed" || run.status === "timed_out" ? "destructive" : run.status === "completed" ? "secondary" : "outline"} className="cursor-pointer gap-1 text-xs">
+        <Bot className="size-3" />
+        {t("repo_tasks_page.agent_run")}: {t(`agent_activity_page.statuses.${run.status}`)}
+      </Badge>
+    </Link>
+  );
 }
 
 /// task 1.4 (REQ-AEP-004)'s own "чем именно задача заблокирована": a

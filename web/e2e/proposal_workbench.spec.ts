@@ -59,4 +59,21 @@ test("intent workbench persists a draft in the real task queue and reopens it", 
   await page.getByRole("link", { name: "Back to tasks" }).click();
   await expect(page.getByText(title)).toBeVisible();
   await expect(page.locator("li").filter({ hasText: title })).toContainText(intent);
+
+  // Join the same persisted task to a real Agent Run through the REST
+  // boundary, then reload the queue. The badge must come from the backend's
+  // `agent_task_id` relation, not from local UI state or a fabricated task
+  // status.
+  const tasksRes = await fetch(`${API_BASE}/repos/${fixture.repoId}/tasks`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  const tasks = (await tasksRes.json()) as { id: string; title: string }[];
+  const queuedTask = tasks.find((task) => task.title === title);
+  if (!queuedTask) throw new Error(`expected to find the queued task ${title}`);
+  const runRes = await fetch(`${API_BASE}/repos/${fixture.repoId}/agent-runs`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ harness: "e2e", agent_task_id: queuedTask.id }),
+  });
+  expect(runRes.ok).toBeTruthy();
+  await page.reload();
+  await expect(page.locator("li").filter({ hasText: title })).toContainText("Agent run: created");
 });
