@@ -285,7 +285,7 @@ impl RepositoryStorage for QuorumRepositoryStorage {
                 match std::fs::remove_file(&packed_refs) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 }
                 copy_tree(&source.join("objects"), &target.join("objects"))?;
                 copy_tree(&source.join("refs"), &target.join("refs"))?;
