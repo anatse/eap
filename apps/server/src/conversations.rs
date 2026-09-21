@@ -1,0 +1,122 @@
+//! REST surface for durable human/agent conversation events.
+
+use crate::{authn, state::AppState};
+use auth::authz::{Action, Resource};
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use common::{Error, RepoId};
+use metadata::{ConversationEvent, ConversationRepository, ConversationSession, NewConversationEvent, NewConversationSession};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize)]
+pub struct CreateSessionRequest {
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AppendEventRequest {
+    pub client_event_id: String,
+    pub kind: String,
+    pub payload: Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EventQuery {
+    pub after_sequence: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionResponse {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub subject: String,
+    pub title: Option<String>,
+    pub status: String,
+    pub next_sequence: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EventResponse {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub sequence: i64,
+    pub client_event_id: String,
+    pub kind: String,
+    pub actor_subject: String,
+    pub payload: Value,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<ConversationSession> for SessionResponse {
+    fn from(value: ConversationSession) -> Self {
+        Self { id: value.id, repo_id: value.repo_id.as_uuid(), subject: value.subject, title: value.title, status: value.status, next_sequence: value.next_sequence, created_at: value.created_at, updated_at: value.updated_at }
+    }
+}
+
+impl From<ConversationEvent> for EventResponse {
+    fn from(value: ConversationEvent) -> Self {
+        Self { id: value.id, session_id: value.session_id, sequence: value.sequence, client_event_id: value.client_event_id, kind: value.kind, actor_subject: value.actor_subject, payload: value.payload, created_at: value.created_at }
+    }
+}
+
+async fn authorize(state: &AppState, headers: &HeaderMap, repo_id: RepoId, action: Action) -> Result<auth::Claims, Response> {
+    let claims = authn::authenticate(state, headers).await?;
+    state.authorizer.enforce(&claims, Resource::Repository(repo_id), action).await.map_err(authn::forbidden)?;
+    Ok(claims)
+}
+
+fn error_response(error: Error) -> Response {
+    match error {
+        Error::NotFound(message) => (StatusCode::NOT_FOUND, message).into_response(),
+        Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+        Error::Conflict(message) => (StatusCode::CONFLICT, message).into_response(),
+        Error::Forbidden(_) => authn::forbidden(error),
+        other => {
+            tracing::error!(error = %other, "conversation API request failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
+}
+
+async fn owned_session(state: &AppState, repo_id: RepoId, session_id: Uuid) -> Result<ConversationSession, Response> {
+    let session = state.conversations.get_session(session_id).await.map_err(error_response)?;
+    if session.repo_id != repo_id {
+        return Err((StatusCode::NOT_FOUND, "conversation session not found").into_response());
+    }
+    Ok(session)
+}
+
+pub async fn create_session(State(state): State<AppState>, Path(repo_id): Path<Uuid>, headers: HeaderMap, Json(request): Json<CreateSessionRequest>) -> Result<Json<SessionResponse>, Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
+    let session = state.conversations.create_session(NewConversationSession { repo_id: RepoId::new(repo_id), subject: claims.subject, title: request.title }).await.map_err(error_response)?;
+    Ok(Json(session.into()))
+}
+
+pub async fn list_events(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, Query(query): Query<EventQuery>, headers: HeaderMap) -> Result<Json<Vec<EventResponse>>, Response> {
+    authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
+    owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let events = state.conversations.list_events(session_id, query.after_sequence.unwrap_or(0), query.limit.unwrap_or(100)).await.map_err(error_response)?;
+    Ok(Json(events.into_iter().map(Into::into).collect()))
+}
+
+pub async fn append_event(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap, Json(request): Json<AppendEventRequest>) -> Result<(StatusCode, Json<EventResponse>), Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
+    owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    if request.client_event_id.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "client_event_id must not be empty").into_response());
+    }
+    if !matches!(request.kind.as_str(), "message" | "tool" | "provenance" | "request") {
+        return Err((StatusCode::BAD_REQUEST, "unsupported conversation event kind").into_response());
+    }
+    let (event, inserted) = state.conversations.append_event(NewConversationEvent { session_id, client_event_id: request.client_event_id, kind: request.kind, actor_subject: claims.subject, payload: request.payload }).await.map_err(error_response)?;
+    Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())))
+}

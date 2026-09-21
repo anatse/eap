@@ -136,4 +136,5 @@
     <include file="0122-commit-comment-review-task.sql" relativeToChangelogFile="true"/>
     <include file="0123-review-follow-up-occasions.sql" relativeToChangelogFile="true"/>
     <include file="0124-managed-job-intent.sql" relativeToChangelogFile="true"/>
+    <include file="0125-conversation.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
