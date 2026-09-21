@@ -7,6 +7,8 @@ mod deployment;
 pub use deployment::{DeploymentAdapter, DeploymentCapabilities, DeploymentOperation, DeploymentOperationRef, DeploymentRequest, DeploymentState};
 mod observability;
 pub use observability::{redact_sensitive, ObservabilityAdapter, ObservabilityEvidence, ObservabilityEvent, ObservabilityQuery, ObservabilitySnapshot};
+mod openai_compatible;
+pub use openai_compatible::{classify_http_status, ModelAdapter, ModelErrorKind, ModelEvent, ModelFunctionCall, ModelFunctionDefinition, ModelMessage, ModelReadiness, ModelRequest, ModelRole, ModelStream, ModelStreamOptions, ModelTool, ModelToolCall, ModelToolChoice, ModelToolChoiceFunction, ModelUsage, OpenAiCompatibleModelAdapter, OpenAiModelConfig};
 
 /// Version of the platform-owned harness event protocol.
 pub const AGENT_HARNESS_PROTOCOL_VERSION: u16 = 1;
