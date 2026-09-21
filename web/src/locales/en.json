@@ -191,6 +191,7 @@
     "blockers_load_error": "Could not load blockers.",
     "blockers_none_visible": "Blocked, but no blocker is visible to you -- it may be in a repository you cannot read.",
     "new_task": "New task",
+    "new_intent": "New intent",
     "claimed_by": "claimed by",
     "claim": "Claim",
     "complete": "Complete",
@@ -219,6 +220,28 @@
       "saving": "Saving…",
       "save": "Save"
     }
+  },
+  "proposal_workbench_page": {
+    "breadcrumb": "Intent",
+    "title": "Shape an intent",
+    "description": "Describe the outcome for a person and an agent. The platform stores the draft in this repository's real task queue.",
+    "target_repository": "Target repository:",
+    "intent_title_label": "Intent title",
+    "intent_title_placeholder": "For example: add managed agent execution",
+    "intent_label": "Intent description",
+    "intent_placeholder": "What outcome is needed, why is it needed, and how will we know it is ready?",
+    "queue_hint": "Submitting creates an open task. An agent can claim it immediately, or you can edit the draft from the queue.",
+    "preview_title": "OpenSpec draft preview",
+    "preview_description": "This is a persisted MVP draft that the agent receives with the task.",
+    "send_to_queue": "Send to queue",
+    "update_queue": "Update in queue",
+    "saving": "Saving…",
+    "queued": "Queued",
+    "back_to_tasks": "Back to tasks",
+    "untitled": "Untitled",
+    "intent_preview": "Describe the intent on the left.",
+    "draft_not_found": "The draft was not found in this repository's queue.",
+    "not_workbench_draft": "This task is not a workbench draft. Open it in the regular task editor."
   },
   "mr_list_page": {
     "new_merge_request": "New merge request",
