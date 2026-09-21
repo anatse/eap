@@ -6,7 +6,7 @@
 -- concurrent work duplication, but it cannot recognise a late duplicate
 -- after the task has been completed.
 
---changeset ai-author:0123-review-follow-up-occasions
+--changeset ai-author:0123-review-follow-up-occasions splitStatements:false
 CREATE TABLE agent_task_review_link (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     agent_task_id UUID NOT NULL REFERENCES agent_task(id) ON DELETE CASCADE,
