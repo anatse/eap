@@ -14,7 +14,7 @@ use crate::{
 use crate::Ref;
 use async_trait::async_trait;
 use common::{Error, Oid, RepoId, Result};
-use storage::{RepositoryStorage, FORK_NETWORK_MARKER_FILE};
+use storage::{RepositoryStorage, FORK_NETWORK_MARKER_FILE, REPLICATION_CONFIG_FILE};
 
 /// `git`'s own well-known empty-tree object id — the hash of a tree with
 /// zero entries, content-addressed so it's identical in every git
@@ -82,67 +82,92 @@ pub const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// repo's own directory (readable without any network call) iff it
 /// currently has at least one rule.
 const PRE_RECEIVE_HOOK: &str = r#"#!/bin/sh
-# Installed by the platform at repo-creation time (2026-07-29, Finding 4;
-# extended 2026-07-29, P1-7).
-# Fencing: verifies this node still holds the write lease for this repo
-# BEFORE any ref update is allowed to land. A non-zero exit here rejects
-# the whole push -- unlike reference-transaction, this hook CAN veto.
+# Installed by the platform. This hook fences the write, evaluates branch
+# protection, and, when configured, confirms the incoming objects and refs on
+# enough independent repository copies before the primary receive-pack commits.
 repo_id=$(basename "$(pwd)" .git)
+hook_input=$(mktemp)
+hook_targets=$(mktemp)
+trap 'rm -f "$hook_input" "$hook_targets"' EXIT
+cat >"$hook_input"
+
 if [ -n "$APP_INTERNAL_FENCE_URL" ]; then
   http_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$APP_INTERNAL_FENCE_URL" \
     --cert "$APP_INTERNAL_CLIENT_CERT" --key "$APP_INTERNAL_CLIENT_KEY" --cacert "$APP_INTERNAL_CA_CERT" \
     -H "X-Repo-Id: $repo_id" 2>/dev/null)
   case "$http_code" in
     200|""|000) ;;
-    *)
-      echo "error: this node no longer holds the write lease for this repository -- rejecting push" >&2
-      exit 1
-      ;;
+    *) echo "error: write lease is no longer held for this repository" >&2; exit 1 ;;
   esac
 fi
-# Branch protection (P1-7): forwards this hook's own stdin -- the raw
-# `<old> <new> <ref>` lines git gives pre-receive, one per updated ref --
-# so the server can evaluate each ref against any protection rules for this
-# repo. Only reached if fencing above passed, and only consumes stdin once
-# (nothing after this reads it).
-#
-# Also forwards GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES --
-# receive-pack's own quarantine-directory env vars, present in this hook's
-# real environment for any push carrying new objects (Finding 1, 2026-07-30
-# review: the server process opening this repo by path cannot otherwise see
-# objects receive-pack hasn't migrated into objects/ yet, so its own
-# fast-forward check saw every non-creation update as "not fast-forward").
-#
-# Unlike the fence check above, an unreachable branch-protection check
-# fails CLOSED (Finding 10, 2026-07-30 review): fencing has the lease
-# renewal heartbeat as an independent backstop covering every push
-# everywhere, but branch protection has no other mechanism at all, and it
-# only ever applies to repositories whose owners opted a ref pattern in --
-# "don't lock out every push" is not the right default for a control this
-# narrowly scoped.
+
 if [ -n "$APP_INTERNAL_BRANCH_PROTECTION_URL" ]; then
   http_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$APP_INTERNAL_BRANCH_PROTECTION_URL" \
     --cert "$APP_INTERNAL_CLIENT_CERT" --key "$APP_INTERNAL_CLIENT_KEY" --cacert "$APP_INTERNAL_CA_CERT" \
     -H "X-Repo-Id: $repo_id" -H "X-Pusher-Subject: $APP_INTERNAL_PUSHER_SUBJECT" \
     -H "X-Git-Quarantine-Path: $GIT_OBJECT_DIRECTORY" \
     -H "X-Git-Alternate-Object-Directories: $GIT_ALTERNATE_OBJECT_DIRECTORIES" \
-    --data-binary @- 2>/dev/null)
+    --data-binary @"$hook_input" 2>/dev/null)
   case "$http_code" in
     200) ;;
     ""|000)
-      # Unreachable. Fail open UNLESS this repo actually has rules --
-      # see this hook's module doc (Finding 10, 2026-07-30 review) for why
-      # this can't just be an unconditional fail-closed.
       if [ -f ".branch_protection_active" ]; then
-        echo "error: branch protection is configured for this repository but the enforcement check could not be reached -- rejecting push to be safe" >&2
+        echo "error: branch protection check was unreachable" >&2
         exit 1
       fi
       ;;
-    *)
-      echo "error: push rejected by branch protection -- a ref matches a protected pattern and admin is required" >&2
-      exit 1
-      ;;
+    *) echo "error: push rejected by branch protection" >&2; exit 1 ;;
   esac
+fi
+
+# A configured quorum is a total-copy count, including this active copy.
+# The quarantine is copied before receive-pack migrates it into the active
+# repository, so a successful response is a real write acknowledgement.
+if [ -f "$PWD/.platform-replication" ]; then
+  required=$(sed -n '1p' "$PWD/.platform-replication")
+  sed -n '2,$p' "$PWD/.platform-replication" >"$hook_targets"
+  confirmed=1
+  while IFS= read -r target; do
+    [ -n "$target" ] || continue
+    [ "$target" = "$PWD" ] && continue
+    [ -d "$target" ] || continue
+    if ! mkdir -p "$target/objects"; then
+      continue
+    fi
+    copy_failed=0
+    for object_entry in "$PWD/objects"/*; do
+      [ -e "$object_entry" ] || continue
+      case "$(basename "$object_entry")" in
+        tmp_objdir-*) continue ;;
+      esac
+      cp -a -n "$object_entry" "$target/objects/" 2>/dev/null || copy_failed=1
+    done
+    if [ "$copy_failed" -ne 0 ]; then
+      continue
+    fi
+    quarantine_dir="${GIT_OBJECT_DIRECTORY:-$GIT_QUARANTINE_PATH}"
+    if [ -n "$quarantine_dir" ] && [ -d "$quarantine_dir" ] \
+      && ! cp -a -n "$quarantine_dir/." "$target/objects/" 2>/dev/null; then
+      echo "quorum quarantine object copy failed: $quarantine_dir -> $target/objects" >&2
+      continue
+    fi
+    refs_ok=1
+    while read -r old new ref; do
+      case "$new" in
+        0000000000000000000000000000000000000000)
+          env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref -d "$ref" >/dev/null 2>&1 || refs_ok=0
+          ;;
+        *)
+          env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref "$ref" "$new" >/dev/null 2>&1 || refs_ok=0
+          ;;
+      esac
+    done <"$hook_input"
+    [ "$refs_ok" -eq 1 ] && confirmed=$((confirmed + 1))
+  done <"$hook_targets"
+  if [ "$confirmed" -lt "$required" ]; then
+    echo "error: git object quorum unavailable: confirmed $confirmed of $required copies" >&2
+    exit 1
+  fi
 fi
 exit 0
 "#;
@@ -255,7 +280,11 @@ fn install_hook(bare_repo_path: &std::path::Path, name: &str, body: &str) -> std
 /// real bare repo in its own right (its own hooks, its own write lease,
 /// its own branch protection), just one whose object store starts out
 /// pointing at another repo's via `objects/info/alternates`.
-async fn init_bare_repo_with_hooks(dir: &std::path::Path) -> Result<()> {
+async fn init_bare_repo_with_hooks(
+    dir: &std::path::Path,
+    replica_dirs: &[std::path::PathBuf],
+    replication_quorum: usize,
+) -> Result<()> {
     let status = tokio::process::Command::new("git")
         .args(["init", "--bare", "--initial-branch=main"])
         .arg(dir)
@@ -267,6 +296,15 @@ async fn init_bare_repo_with_hooks(dir: &std::path::Path) -> Result<()> {
     install_hook(dir, "pre-receive", PRE_RECEIVE_HOOK)?;
     install_hook(dir, "post-receive", POST_RECEIVE_HOOK)?;
     install_hook(dir, "reference-transaction", REFERENCE_TRANSACTION_HOOK)?;
+    if replica_dirs.len() > 1 {
+        let mut config = format!("{replication_quorum}\n");
+        for replica_dir in replica_dirs {
+            let absolute = std::fs::canonicalize(replica_dir).unwrap_or_else(|_| replica_dir.clone());
+            config.push_str(&absolute.to_string_lossy());
+            config.push('\n');
+        }
+        std::fs::write(dir.join(REPLICATION_CONFIG_FILE), config)?;
+    }
     enable_partial_clone(dir).await?;
     Ok(())
 }
@@ -736,8 +774,11 @@ fn walk_commits_newest_first(repo: &gix::Repository, starts: Vec<gix::ObjectId>,
 #[async_trait]
 impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
     async fn create_repo(&self, id: RepoId) -> Result<()> {
-        let dir = self.storage.repo_dir(id);
-        init_bare_repo_with_hooks(&dir).await
+        let replica_dirs = self.storage.repo_dirs(id);
+        for dir in &replica_dirs {
+            init_bare_repo_with_hooks(dir, &replica_dirs, self.storage.replication_quorum()).await?;
+        }
+        Ok(())
     }
 
     /// P1-8: real fork creation, not a copy. Two things make a fork's
@@ -767,8 +808,11 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
     /// constant regardless of the parent's size — verified for real in
     /// this module's tests against two differently-sized parent repos.
     async fn create_repo_as_fork(&self, id: RepoId, network_root: RepoId) -> Result<()> {
+        let replica_dirs = self.storage.repo_dirs(id);
+        for dir in &replica_dirs {
+            init_bare_repo_with_hooks(dir, &replica_dirs, self.storage.replication_quorum()).await?;
+        }
         let dir = self.storage.repo_dir(id);
-        init_bare_repo_with_hooks(&dir).await?;
 
         let network_root_dir = self.storage.repo_dir(network_root);
         let network_root_objects = network_root_dir.join("objects");
@@ -849,7 +893,8 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
             // Idempotent: already gone is success, not a conflict — the
             // same reasoning the create/update path's own duplicate-
             // delivery check just below already applies to itself.
-            if repo.find_reference(name).is_err() {
+            let reference_exists = repo.find_reference(name).is_ok();
+            if !reference_exists {
                 return Ok(());
             }
             let old_oid = gix::ObjectId::from_hex(old.as_str().as_bytes())
@@ -863,15 +908,19 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
                 deref: false,
             })
             .map_err(|e| Error::Other(format!("ref CAS delete failed for {name}: {e}")))?;
+            self.storage.synchronize(id).await?;
             return Ok(());
         }
 
         // Idempotent: a duplicate delivery that already landed is success,
         // not a conflict (§4.3) — checked before the CAS attempt below.
-        if let Ok(current) = repo.find_reference(name)
-            && let Some(current_id) = current.try_id()
-            && current_id == new.as_str()
-        {
+        let duplicate_delivery = repo
+            .find_reference(name)
+            .ok()
+            .and_then(|current| current.try_id().map(|current_id| current_id == new.as_str()))
+            .unwrap_or(false);
+        if duplicate_delivery {
+            self.storage.synchronize(id).await?;
             return Ok(());
         }
 
@@ -909,6 +958,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         })
         .map_err(|e| Error::Other(format!("ref CAS update failed for {name}: {e}")))?;
 
+        self.storage.synchronize(id).await?;
         Ok(())
     }
 
@@ -1763,7 +1813,7 @@ mod tests {
     use super::*;
     use crate::FileMode;
     use std::time::Duration;
-    use storage::LocalFilesystemRepositoryStorage;
+    use storage::{LocalFilesystemRepositoryStorage, QuorumRepositoryStorage};
 
     async fn run_git(args: &[&str], cwd: &std::path::Path) {
         let status = tokio::process::Command::new("git")
@@ -1773,6 +1823,17 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("failed to spawn git {args:?}: {e}"));
         assert!(status.success(), "git {args:?} in {} failed", cwd.display());
+    }
+
+    async fn git_stdout(args: &[&str], cwd: &std::path::Path) -> String {
+        let output = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .await
+            .unwrap_or_else(|e| panic!("failed to spawn git {args:?}: {e}"));
+        assert!(output.status.success(), "git {args:?} in {} failed: {}", cwd.display(), String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 
     fn repo_id() -> RepoId {
@@ -4454,4 +4515,51 @@ mod tests {
         assert_eq!(lines[0].oid, oids[0]);
         assert_eq!(lines[0].content, "one");
     }
+    #[tokio::test]
+    async fn quorum_push_confirms_two_copies_and_failover_repairs_the_third() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let root_c = tempfile::tempdir().unwrap();
+        let storage = QuorumRepositoryStorage::new(
+            vec![root_a.path().to_path_buf(), root_b.path().to_path_buf(), root_c.path().to_path_buf()],
+            2,
+        )
+        .unwrap();
+        let backend = GitBinaryBackend::new(QuorumRepositoryStorage::new(
+            vec![root_a.path().to_path_buf(), root_b.path().to_path_buf(), root_c.path().to_path_buf()],
+            2,
+        ).unwrap());
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let initial_dir = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("probe.txt"), "first\n").unwrap();
+        run_git(&["add", "probe.txt"], work.path()).await;
+        run_git(&["commit", "-m", "first"], work.path()).await;
+        run_git(&["remote", "add", "origin", initial_dir.to_str().unwrap()], work.path()).await;
+        run_git(&["push", "origin", "main"], work.path()).await;
+
+        let dirs = storage.repo_dirs(id);
+        let first = git_stdout(&["rev-parse", "refs/heads/main"], &dirs[1]).await;
+        assert_eq!(git_stdout(&["rev-parse", "refs/heads/main"], &dirs[2]).await, first);
+
+        tokio::fs::remove_dir_all(&dirs[0]).await.unwrap();
+        std::fs::write(work.path().join("probe.txt"), "second\n").unwrap();
+        run_git(&["add", "probe.txt"], work.path()).await;
+        run_git(&["commit", "-m", "second"], work.path()).await;
+        run_git(&["remote", "set-url", "origin", storage.repo_dir(id).to_str().unwrap()], work.path()).await;
+        run_git(&["push", "origin", "main"], work.path()).await;
+
+        let second = git_stdout(&["rev-parse", "refs/heads/main"], &dirs[1]).await;
+        assert_ne!(second, first);
+        assert_eq!(git_stdout(&["rev-parse", "refs/heads/main"], &dirs[2]).await, second);
+
+        storage.synchronize(id).await.unwrap();
+        assert_eq!(git_stdout(&["rev-parse", "refs/heads/main"], &dirs[0]).await, second);
+    }
+
 }

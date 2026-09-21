@@ -89,6 +89,11 @@ pub struct AppConfig {
     /// `git http-backend`, ARCHITECTURE.md §4.9 — this is the
     /// `RepositoryStorage` hot path, local filesystem for now).
     pub repo_root: String,
+    /// Comma-separated roots for independent regional git replicas.
+    /// Empty keeps the existing single-root storage mode.
+    pub git_replica_roots: String,
+    /// Number of copies (including active) that must confirm a git write.
+    pub git_replica_quorum: usize,
     /// Postgres connection string. Defaults match `docker-compose.yml`'s
     /// dev credentials.
     pub database_url: String,
@@ -445,6 +450,8 @@ impl Default for AppConfig {
         Self {
             bind_addr: "0.0.0.0:8080".to_string(),
             repo_root: "./data/repos".to_string(),
+            git_replica_roots: String::new(),
+            git_replica_quorum: 1,
             database_url: "postgres://platform:platform@127.0.0.1:5432/platform".to_string(),
             kafka_brokers: "127.0.0.1:9092".to_string(),
             keycloak_jwks_url:
@@ -530,7 +537,25 @@ impl AppConfig {
             max_idle_interval_ms: self.outbox_max_idle_interval_ms,
             max_delivery_delay_ms: self.outbox_max_delivery_delay_ms,
         }
-        .validate()
+        .validate()?;
+
+        let replica_roots: Vec<_> = self.git_replica_roots.split(',').map(str::trim).filter(|root| !root.is_empty()).collect();
+        if replica_roots.is_empty() {
+            if self.git_replica_quorum != 1 {
+                return Err("APP_GIT_REPLICA_QUORUM must be 1 when APP_GIT_REPLICA_ROOTS is empty".to_string());
+            }
+        } else {
+            if replica_roots.len() < 2 {
+                return Err("APP_GIT_REPLICA_ROOTS must name at least two roots".to_string());
+            }
+            if self.git_replica_quorum < 2 || self.git_replica_quorum > replica_roots.len() {
+                return Err(format!(
+                    "APP_GIT_REPLICA_QUORUM ({}) must be between 2 and the number of configured roots ({})",
+                    self.git_replica_quorum, replica_roots.len()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -546,6 +571,8 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.bind_addr, "0.0.0.0:8080");
         assert_eq!(cfg.repo_root, "./data/repos");
+        assert!(cfg.git_replica_roots.is_empty());
+        assert_eq!(cfg.git_replica_quorum, 1);
         assert_eq!(cfg.database_url, "postgres://platform:platform@127.0.0.1:5432/platform");
         assert_eq!(cfg.kafka_brokers, "127.0.0.1:9092");
         assert_eq!(

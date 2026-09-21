@@ -21,7 +21,7 @@ use bytes::Bytes;
 use common::{RepoId, Result};
 use memmap2::Mmap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 #[async_trait]
@@ -29,10 +29,24 @@ pub trait RepositoryStorage: Send + Sync {
     /// `GIT_PROJECT_ROOT`-relative bare-repo directory — gitoxide (or `git
     /// http-backend`, at launch, §6) opens this directly.
     fn repo_dir(&self, id: RepoId) -> PathBuf;
+    /// All independent repository locations participating in this storage
+    /// policy. The default keeps the existing single-root/shared-FS mode.
+    fn repo_dirs(&self, id: RepoId) -> Vec<PathBuf> {
+        vec![self.repo_dir(id)]
+    }
+    /// Number of copies that must confirm a write, including the active copy.
+    fn replication_quorum(&self) -> usize {
+        1
+    }
     async fn open_pack(&self, id: RepoId, name: &str) -> Result<Mmap>;
     async fn read_object_range(&self, id: RepoId, key: &str, range: Range<u64>) -> Result<Bytes>;
     async fn write_object(&self, id: RepoId, key: &str, data: &[u8]) -> Result<()>;
     async fn list_objects(&self, id: RepoId, prefix: &str) -> Result<Vec<String>>;
+    /// Repair lagging copies and verify that the configured quorum is present.
+    /// Single-root/shared-FS storage intentionally keeps this as a no-op.
+    async fn synchronize(&self, _id: RepoId) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Local NVMe implementation — the only one that exists before P1-10 adds
@@ -132,6 +146,176 @@ pub const FORK_NETWORK_MARKER_FILE: &str = ".fork_network_id";
 /// owner opted into protecting.
 pub const BRANCH_PROTECTION_MARKER_FILE: &str = ".branch_protection_active";
 
+/// Per-repository metadata written by the git layer when quorum replication
+/// is enabled. It is deliberately filesystem-local so the storage crate does
+/// not depend on metadata or the application process.
+pub const REPLICATION_CONFIG_FILE: &str = ".platform-replication";
+
+/// Local independent-copy storage. The roots are separate failure domains
+/// from the application's point of view; a shared filesystem remains
+/// represented by LocalFilesystemRepositoryStorage and remains the default.
+pub struct QuorumRepositoryStorage {
+    roots: Vec<PathBuf>,
+    quorum: usize,
+}
+
+impl QuorumRepositoryStorage {
+    pub fn new(roots: Vec<PathBuf>, quorum: usize) -> Result<Self> {
+        if roots.len() < 2 {
+            return Err(common::Error::InvalidInput(
+                "quorum repository storage needs at least two independent roots".to_string(),
+            ));
+        }
+        if quorum < 2 || quorum > roots.len() {
+            return Err(common::Error::InvalidInput(format!(
+                "repository replication quorum {quorum} must be between 2 and {}",
+                roots.len()
+            )));
+        }
+        Ok(Self { roots, quorum })
+    }
+
+    fn repo_path(root: &Path, id: RepoId) -> PathBuf {
+        let hex = id.as_uuid().simple().to_string();
+        root.join(&hex[0..2]).join(&hex[2..4]).join(format!("{id}.git"))
+    }
+
+    fn active_repo_path(&self, id: RepoId) -> PathBuf {
+        self.repo_dirs(id)
+            .into_iter()
+            .find(|path| path.join("HEAD").is_file() && path.join("objects").is_dir())
+            .unwrap_or_else(|| Self::repo_path(&self.roots[0], id))
+    }
+}
+
+fn copy_tree(source: &Path, target: &Path) -> Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let source_path = entry.path();
+        let target_path = target.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_tree(&source_path, &target_path)?;
+        } else if file_type.is_file() {
+            if let Some(parent) = target_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&source_path, &target_path)?;
+        } else {
+            return Err(common::Error::Other(format!(
+                "unsupported repository entry while replicating {}",
+                source_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl RepositoryStorage for QuorumRepositoryStorage {
+    fn repo_dir(&self, id: RepoId) -> PathBuf {
+        self.active_repo_path(id)
+    }
+
+    fn repo_dirs(&self, id: RepoId) -> Vec<PathBuf> {
+        self.roots.iter().map(|root| Self::repo_path(root, id)).collect()
+    }
+
+    fn replication_quorum(&self) -> usize {
+        self.quorum
+    }
+
+    async fn open_pack(&self, id: RepoId, name: &str) -> Result<Mmap> {
+        let path = self.active_repo_path(id).join("objects").join("pack").join(name);
+        let file = std::fs::File::open(&path)?;
+        Ok(unsafe { Mmap::map(&file)? })
+    }
+
+    async fn read_object_range(&self, id: RepoId, key: &str, range: Range<u64>) -> Result<Bytes> {
+        let path = self.active_repo_path(id).join(key);
+        let mut file = tokio::fs::File::open(&path).await?;
+        file.seek(std::io::SeekFrom::Start(range.start)).await?;
+        let len = usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(0);
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf).await?;
+        Ok(Bytes::from(buf))
+    }
+
+    async fn write_object(&self, id: RepoId, key: &str, data: &[u8]) -> Result<()> {
+        let path = self.active_repo_path(id).join(key);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(path, data).await?;
+        Ok(())
+    }
+
+    async fn list_objects(&self, id: RepoId, prefix: &str) -> Result<Vec<String>> {
+        let dir = self.active_repo_path(id).join(prefix);
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut names = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+        Ok(names)
+    }
+
+    async fn synchronize(&self, id: RepoId) -> Result<()> {
+        let source = self.active_repo_path(id);
+        let mut confirmed = 1usize;
+        let mut failures = Vec::new();
+
+        for target in self.repo_dirs(id).into_iter().filter(|target| target != &source) {
+            let result = (|| -> Result<()> {
+                std::fs::create_dir_all(&target)?;
+                let refs = target.join("refs");
+                match std::fs::remove_dir_all(&refs) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                let packed_refs = target.join("packed-refs");
+                match std::fs::remove_file(&packed_refs) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                copy_tree(&source.join("objects"), &target.join("objects"))?;
+                copy_tree(&source.join("refs"), &target.join("refs"))?;
+                for name in ["HEAD", "packed-refs"] {
+                    let from = source.join(name);
+                    if from.is_file() {
+                        std::fs::copy(&from, target.join(name))?;
+                    }
+                }
+                Ok::<(), common::Error>(())
+            })();
+
+            match result {
+                Ok(()) => confirmed += 1,
+                Err(error) => failures.push(format!("{}: {error}", target.display())),
+            }
+        }
+
+        if confirmed < self.quorum {
+            return Err(common::Error::Unavailable(format!(
+                "git repository quorum unavailable: confirmed {confirmed} of {} copies; {}",
+                self.quorum,
+                failures.join("; ")
+            )));
+        }
+        Ok(())
+    }
+}
+
+
 /// A `RepositoryStorage` decorator (`ARCHITECTURE.md` §3.4/§4.6, P1-8):
 /// wraps a single inner storage (the same instance resolves every repo
 /// under one root, fork or not) and, for a repo with a
@@ -181,6 +365,14 @@ impl<S: RepositoryStorage> RepositoryStorage for ForkAwareRepositoryStorage<S> {
         self.inner.repo_dir(id)
     }
 
+    fn repo_dirs(&self, id: RepoId) -> Vec<PathBuf> {
+        self.inner.repo_dirs(id)
+    }
+
+    fn replication_quorum(&self) -> usize {
+        self.inner.replication_quorum()
+    }
+
     async fn open_pack(&self, id: RepoId, name: &str) -> Result<Mmap> {
         match self.inner.open_pack(id, name).await {
             Ok(mmap) => Ok(mmap),
@@ -223,6 +415,10 @@ impl<S: RepositoryStorage> RepositoryStorage for ForkAwareRepositoryStorage<S> {
             names.dedup();
         }
         Ok(names)
+    }
+
+    async fn synchronize(&self, id: RepoId) -> Result<()> {
+        self.inner.synchronize(id).await
     }
 }
 
@@ -515,4 +711,37 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["fork-own.pack".to_string(), "upstream.pack".to_string()]);
     }
+    #[tokio::test]
+    async fn quorum_storage_fails_over_and_repairs_a_lagging_copy() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let root_c = tempfile::tempdir().unwrap();
+        let storage = QuorumRepositoryStorage::new(
+            vec![root_a.path().to_path_buf(), root_b.path().to_path_buf(), root_c.path().to_path_buf()],
+            2,
+        )
+        .unwrap();
+        let id = repo_id();
+        let dirs = storage.repo_dirs(id);
+        for dir in &dirs {
+            tokio::fs::create_dir_all(dir.join("objects")).await.unwrap();
+            tokio::fs::create_dir_all(dir.join("refs")).await.unwrap();
+            tokio::fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").await.unwrap();
+        }
+
+        storage.write_object(id, "objects/probe", b"confirmed").await.unwrap();
+        storage.synchronize(id).await.unwrap();
+        for dir in &dirs {
+            assert_eq!(tokio::fs::read(dir.join("objects/probe")).await.unwrap(), b"confirmed");
+        }
+
+        tokio::fs::remove_dir_all(&dirs[0]).await.unwrap();
+        assert_eq!(storage.repo_dir(id), dirs[1]);
+        storage.write_object(id, "objects/after-failover", b"survived").await.unwrap();
+        storage.synchronize(id).await.unwrap();
+
+        assert_eq!(tokio::fs::read(dirs[0].join("objects/after-failover")).await.unwrap(), b"survived");
+        assert_eq!(tokio::fs::read(dirs[2].join("objects/after-failover")).await.unwrap(), b"survived");
+    }
+
 }
