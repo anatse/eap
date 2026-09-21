@@ -273,7 +273,7 @@ impl RepositoryStorage for QuorumRepositoryStorage {
         let mut failures = Vec::new();
 
         for target in self.repo_dirs(id).into_iter().filter(|target| target != &source) {
-            let result: Result<()> = (|| {
+            let result = (|| -> Result<()> {
                 std::fs::create_dir_all(&target)?;
                 let refs = target.join("refs");
                 match std::fs::remove_dir_all(&refs) {
