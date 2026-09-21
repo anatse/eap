@@ -273,6 +273,100 @@ pub struct TaskRequirements {
     pub minimum_isolation: IsolationClass,
 }
 
+/// The product role is part of dispatch identity. Explore and coding workers
+/// may share a model deployment, but they must not be interchangeable merely
+/// because their model happens to be ready.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileRole {
+    Explore,
+    Coding,
+}
+
+impl Default for ProfileRole {
+    fn default() -> Self {
+        Self::Coding
+    }
+}
+
+/// A reference to a secret in the platform SecretStore. It intentionally has
+/// no field that can carry the credential value.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRef {
+    pub store: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: Option<u32>,
+}
+
+impl SecretRef {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.store.trim().is_empty() || self.name.trim().is_empty() {
+            return Err("secret reference requires store and name".into());
+        }
+        if self.store.chars().any(char::is_whitespace)
+            || self.name.chars().any(char::is_whitespace)
+        {
+            return Err("secret reference cannot contain whitespace".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDeployment {
+    pub id: String,
+    pub version: u32,
+    pub provider: String,
+    pub model_id: String,
+    pub base_url: String,
+    pub compatibility_profile: String,
+    pub credential_ref: SecretRef,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub ready: bool,
+    pub max_concurrency: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileAssignmentEffect {
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProfileAssignmentScope {
+    Organization { organization_id: String },
+    Repository { repo_id: String },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileAssignment {
+    pub profile_id: String,
+    pub profile_version: u32,
+    pub scope: ProfileAssignmentScope,
+    pub effect: ProfileAssignmentEffect,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileRuntime {
+    pub profile_id: String,
+    pub profile_version: u32,
+    pub role: ProfileRole,
+    pub deployment_id: String,
+    pub deployment_version: u32,
+    pub priority: i32,
+    pub max_concurrency: u32,
+    #[serde(default)]
+    pub allowed_networks: Vec<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GrantInputs {
     pub requested_tools: Vec<String>,
@@ -331,6 +425,31 @@ pub struct ProfileSelection {
     pub unmatched_optional_capabilities: Vec<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DispatchRequest {
+    pub repo_id: String,
+    pub organization_id: Option<String>,
+    pub role: ProfileRole,
+    pub requirements: TaskRequirements,
+    /// Number of currently active attempts, keyed by `profile_id@version`.
+    /// Capacity is evaluated before a Job is created.
+    pub in_flight: std::collections::BTreeMap<String, u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DispatchSelection {
+    pub profile: AgentProfile,
+    pub runtime: ProfileRuntime,
+    pub deployment: ModelDeployment,
+    pub excluded: Vec<String>,
+    pub unmatched_optional_capabilities: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DispatchError {
+    NoEligibleProfile { excluded: Vec<String> },
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileCatalog {
@@ -347,6 +466,150 @@ impl ProfileCatalog {
         requirements: &TaskRequirements,
     ) -> Result<ProfileSelection, ProfileError> {
         select_profile(self.profiles.clone(), requirements)
+    }
+}
+
+/// Versioned internal worker catalog. Kept separate from the legacy runtime
+/// profile list so an old controller configuration cannot accidentally claim
+/// to support model deployments or repository assignments it does not carry.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchCatalog {
+    pub profiles: Vec<AgentProfile>,
+    #[serde(default)]
+    pub deployments: Vec<ModelDeployment>,
+    #[serde(default)]
+    pub runtimes: Vec<ProfileRuntime>,
+    #[serde(default)]
+    pub assignments: Vec<ProfileAssignment>,
+}
+
+impl DispatchCatalog {
+    /// Selects one internal worker from the versioned profile/deployment
+    /// catalog. Every rejection is retained so a queued task can explain
+    /// whether it is unassigned, not ready, incompatible, or at capacity.
+    pub fn dispatch(
+        &self,
+        request: &DispatchRequest,
+    ) -> Result<DispatchSelection, DispatchError> {
+        let mut runtimes = self.runtimes.clone();
+        runtimes.sort_by(|left, right| {
+            right
+                .priority
+                .cmp(&left.priority)
+                .then(left.profile_id.cmp(&right.profile_id))
+                .then(right.profile_version.cmp(&left.profile_version))
+        });
+        let mut excluded = Vec::new();
+        for runtime in runtimes {
+            let key = format!("{}@{}", runtime.profile_id, runtime.profile_version);
+            let profile = match self.profiles.iter().find(|profile| {
+                profile.id == runtime.profile_id && profile.version == runtime.profile_version
+            }) {
+                Some(profile) => profile,
+                None => {
+                    excluded.push(format!("{key}:missing_profile"));
+                    continue;
+                }
+            };
+            let deployment = match self.deployments.iter().find(|deployment| {
+                deployment.id == runtime.deployment_id
+                    && deployment.version == runtime.deployment_version
+            }) {
+                Some(deployment) => deployment,
+                None => {
+                    excluded.push(format!("{key}:missing_deployment"));
+                    continue;
+                }
+            };
+            if runtime.role != request.role {
+                excluded.push(format!("{key}:role_mismatch"));
+                continue;
+            }
+            if !self.assignment_allows(&runtime, request) {
+                excluded.push(format!("{key}:not_assigned"));
+                continue;
+            }
+            if !profile.ready || !deployment.ready {
+                excluded.push(format!("{key}:not_ready"));
+                continue;
+            }
+            if profile.isolation < request.requirements.minimum_isolation {
+                excluded.push(format!("{key}:insufficient_isolation"));
+                continue;
+            }
+            let has_capability = |required: &String| {
+                profile
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == required)
+                    || deployment
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability == required)
+            };
+            if let Some(missing) = request
+                .requirements
+                .required_capabilities
+                .iter()
+                .find(|required| !has_capability(required))
+            {
+                excluded.push(format!("{key}:missing_capability:{missing}"));
+                continue;
+            }
+            let limit = runtime.max_concurrency.min(deployment.max_concurrency);
+            if limit == 0 {
+                excluded.push(format!("{key}:concurrency_disabled"));
+                continue;
+            }
+            if request.in_flight.get(&key).copied().unwrap_or_default() >= limit {
+                excluded.push(format!("{key}:at_capacity"));
+                continue;
+            }
+            if let Err(reason) = deployment.credential_ref.validate() {
+                excluded.push(format!("{key}:invalid_credential_ref:{reason}"));
+                continue;
+            }
+            let unmatched_optional_capabilities = request
+                .requirements
+                .optional_capabilities
+                .iter()
+                .filter(|hint| !has_capability(hint))
+                .cloned()
+                .collect();
+            return Ok(DispatchSelection {
+                profile: profile.clone(),
+                runtime,
+                deployment: deployment.clone(),
+                excluded,
+                unmatched_optional_capabilities,
+            });
+        }
+        Err(DispatchError::NoEligibleProfile { excluded })
+    }
+
+    fn assignment_allows(&self, runtime: &ProfileRuntime, request: &DispatchRequest) -> bool {
+        let matches = self.assignments.iter().filter(|assignment| {
+            if assignment.profile_id != runtime.profile_id
+                || assignment.profile_version != runtime.profile_version
+            {
+                return false;
+            }
+            match &assignment.scope {
+                ProfileAssignmentScope::Repository { repo_id } => repo_id == &request.repo_id,
+                ProfileAssignmentScope::Organization { organization_id } => {
+                    request.organization_id.as_ref() == Some(organization_id)
+                }
+            }
+        });
+        let mut allowed = false;
+        for assignment in matches {
+            match assignment.effect {
+                ProfileAssignmentEffect::Deny => return false,
+                ProfileAssignmentEffect::Allow => allowed = true,
+            }
+        }
+        allowed
     }
 }
 
@@ -901,6 +1164,161 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, ProfileError::NoReadyProfile { .. }));
+    }
+
+    #[test]
+    fn dispatch_requires_assignment_and_capacity_ready_model_deployment() {
+        let catalog = DispatchCatalog {
+            profiles: vec![profile("coding", 1, true, IsolationClass::Standard)],
+            deployments: vec![ModelDeployment {
+                id: "local-model".into(),
+                version: 1,
+                provider: "internal".into(),
+                model_id: "coding-model".into(),
+                base_url: "https://models.internal/v1".into(),
+                compatibility_profile: "openai-chat-completions-v1".into(),
+                credential_ref: SecretRef {
+                    store: "vault".into(),
+                    name: "models/coding".into(),
+                    version: Some(3),
+                },
+                capabilities: vec!["rust".into()],
+                ready: true,
+                max_concurrency: 1,
+            }],
+            runtimes: vec![ProfileRuntime {
+                profile_id: "coding".into(),
+                profile_version: 1,
+                role: ProfileRole::Coding,
+                deployment_id: "local-model".into(),
+                deployment_version: 1,
+                priority: 10,
+                max_concurrency: 1,
+                allowed_networks: vec!["mcp".into()],
+            }],
+            assignments: vec![ProfileAssignment {
+                profile_id: "coding".into(),
+                profile_version: 1,
+                scope: ProfileAssignmentScope::Repository {
+                    repo_id: "repo-1".into(),
+                },
+                effect: ProfileAssignmentEffect::Allow,
+            }],
+        };
+        let result = catalog.dispatch(&DispatchRequest {
+            repo_id: "repo-1".into(),
+            organization_id: Some("org-1".into()),
+            role: ProfileRole::Coding,
+            requirements: TaskRequirements {
+                required_capabilities: vec!["rust".into()],
+                optional_capabilities: vec![],
+                minimum_isolation: IsolationClass::Standard,
+            },
+            in_flight: std::collections::BTreeMap::new(),
+        });
+        assert_eq!(result.unwrap().deployment.model_id, "coding-model");
+    }
+
+    #[test]
+    fn dispatch_exposes_capacity_and_scope_denials_without_fallback() {
+        let mut catalog = DispatchCatalog {
+            profiles: vec![profile("coding", 1, true, IsolationClass::Standard)],
+            deployments: vec![ModelDeployment {
+                id: "local-model".into(),
+                version: 1,
+                provider: "internal".into(),
+                model_id: "coding-model".into(),
+                base_url: "https://models.internal/v1".into(),
+                compatibility_profile: "openai-chat-completions-v1".into(),
+                credential_ref: SecretRef {
+                    store: "vault".into(),
+                    name: "models/coding".into(),
+                    version: None,
+                },
+                capabilities: vec!["rust".into()],
+                ready: true,
+                max_concurrency: 1,
+            }],
+            runtimes: vec![ProfileRuntime {
+                profile_id: "coding".into(),
+                profile_version: 1,
+                role: ProfileRole::Coding,
+                deployment_id: "local-model".into(),
+                deployment_version: 1,
+                priority: 10,
+                max_concurrency: 1,
+                allowed_networks: vec!["mcp".into()],
+            }],
+            assignments: vec![ProfileAssignment {
+                profile_id: "coding".into(),
+                profile_version: 1,
+                scope: ProfileAssignmentScope::Organization {
+                    organization_id: "org-1".into(),
+                },
+                effect: ProfileAssignmentEffect::Allow,
+            }],
+        };
+        let request = DispatchRequest {
+            repo_id: "repo-1".into(),
+            organization_id: Some("org-1".into()),
+            role: ProfileRole::Coding,
+            requirements: TaskRequirements {
+                required_capabilities: vec!["rust".into()],
+                optional_capabilities: vec![],
+                minimum_isolation: IsolationClass::Standard,
+            },
+            in_flight: [("coding@1".into(), 1)].into_iter().collect(),
+        };
+        let error = catalog.dispatch(&request).unwrap_err();
+        assert_eq!(
+            error,
+            DispatchError::NoEligibleProfile {
+                excluded: vec!["coding@1:at_capacity".into()]
+            }
+        );
+
+        catalog.assignments.push(ProfileAssignment {
+            profile_id: "coding".into(),
+            profile_version: 1,
+            scope: ProfileAssignmentScope::Repository {
+                repo_id: "repo-1".into(),
+            },
+            effect: ProfileAssignmentEffect::Deny,
+        });
+        let mut available = request;
+        available.in_flight.clear();
+        let error = catalog.dispatch(&available).unwrap_err();
+        assert_eq!(
+            error,
+            DispatchError::NoEligibleProfile {
+                excluded: vec!["coding@1:not_assigned".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn deployment_serialization_contains_only_a_secret_reference() {
+        let deployment = ModelDeployment {
+            id: "internal".into(),
+            version: 4,
+            provider: "internal".into(),
+            model_id: "model".into(),
+            base_url: "https://models.internal/v1".into(),
+            compatibility_profile: "openai-chat-completions-v1".into(),
+            credential_ref: SecretRef {
+                store: "vault".into(),
+                name: "model/token".into(),
+                version: Some(9),
+            },
+            capabilities: vec!["tool_calling".into()],
+            ready: true,
+            max_concurrency: 2,
+        };
+        let encoded = serde_json::to_string(&deployment).unwrap();
+        assert!(encoded.contains("model/token"));
+        assert!(!encoded.contains("Bearer "));
+        assert!(!encoded.contains("sk-"));
+        assert!(deployment.credential_ref.validate().is_ok());
     }
 
     #[test]
