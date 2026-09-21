@@ -23,7 +23,7 @@ This document proposes:
 These sharpen the six principles already in the README into architectural rules that are checked by the compiler, not by code review discipline.
 
 1. **The Git engine is a leaf, not a hub.** `git-service` implements `GitBackend` only. Its `Cargo.toml` must not depend on `auth`, `metadata`, `ci`, or `registry`. This is enforced by the workspace dependency graph (§4.1), not documentation.
-2. **Storage is a trait — but the *right* trait for each access pattern.** No component touches `std::fs` or an S3 SDK directly. Two traits, because git's hot path and large-blob storage are physical opposites (§4.9): **`RepositoryStorage`** (POSIX-filesystem semantics — mmap, range reads — for packfiles/loose objects the git engine reads on every operation) and **`BlobStore`** (streaming, latency-tolerant, object-store-backed — for LFS blobs, CI artifacts, caches). Serving git objects from S3 fights the grain of git and is a design mistake many hosting projects make; this platform doesn't.
+2. **Storage is a trait — but the *right* trait for each access pattern.** No component touches `std::fs` or an S3 SDK directly. Two traits, because git's hot path and large-blob storage are physical opposites (§4.9): **`RepositoryStorage`** (POSIX-filesystem semantics — mmap, range reads — for packfiles/loose objects the git engine reads on every operation; in a target-availability profile it is backed by more than one independent in-region copy with quorum confirmation) and **`BlobStore`** (streaming, latency-tolerant, object-store-backed — for LFS blobs, CI artifacts, caches). Serving git objects from S3 fights the grain of git and is a design mistake many hosting projects make; this platform doesn't.
 3. **AuthN and AuthZ are separate concerns, and AuthN is mostly delegated.** Identity federation (LDAP/SAML/Kerberos/OIDC) happens upstream at the enterprise auth gateway (Keycloak, fronted by nginx + OpenResty); the platform's own job is narrow — verify a JWT's signature, or validate the git-native credentials (SSH keys, PATs) that browser-oriented SSO doesn't cover — then hand Authorization a set of claims. Authorization never needs to know how a claim was produced.
 4. **State changes are events, not function calls.** A push doesn't call the pipeline engine. It publishes `RepositoryUpdated`. Whatever chooses to care — an internal service, or an external system like Jenkins or ArgoCD reacting to a webhook — is equally a consumer, not a peer. At launch, nothing internal to the platform consumes CI/CD events at all: that job is delegated entirely to external tooling (§4.2a).
 5. **The metadata database is metadata only.** Git blobs, trees, commits, and packfiles never enter PostgreSQL. Rows describe repositories; they don't contain them.
@@ -98,7 +98,7 @@ C4Container
     Container(mirror, "Mirror Service", "Rust, tokio-cron-scheduler", "Scheduled push/pull mirrors to and from external Git remotes")
 
     ContainerDb(pg, "Metadata Store", "PostgreSQL (SQLite for dev/single-node)", "Repos, org hierarchy, permissions, MR/review state, encrypted secret ciphertext (§4.10)")
-    ContainerDb(repostor, "Repository Storage", "POSIX FS — local NVMe / CephFS / NFS", "Git packfiles & loose objects — the hot path, filesystem-backed, NOT S3 (§4.9)")
+    ContainerDb(repostor, "Repository Storage", "RepositoryStorage — local POSIX FS or replicated copies", "Git packfiles & loose objects — POSIX hot path, NOT S3; target HA requires independent in-region copies and quorum (§3.3, §4.9)")
     ContainerDb(blob, "Blob Store", "OpenDAL — S3 / MinIO / Azure / GCS", "LFS blobs, CI artifacts, caches — large, write-once, latency-tolerant (§4.9)")
     ContainerDb(secrets, "Secret Backend", "Vault / KMS-envelope", "Secret values — plaintext never in Postgres (§4.10)")
     ContainerQueue(bus, "Event Bus", "Kafka protocol (rdkafka) — Redpanda by default", "Domain events")
@@ -156,12 +156,12 @@ C4Component
     Component(transport, "Transport engine", "git binary (subprocess)", "upload-pack / receive-pack / protocol v2 — primary at launch (§6)")
     Component(plumbing, "Plumbing engine", "gitoxide (gix)", "reads, graph walk, diff, blame, merge-base — in-process (§6)")
     Component(maintlock, "Maintenance Lease", "Postgres advisory-lock claim + lease row", "Held only during gc/repack for this repo — never on the push hot path (§4.3)")
-    Component(repoAdapter, "RepositoryStorage adapter", "POSIX FS", "gitoxide opens repo dirs & mmaps packs directly — hot path (§4.9)")
+    Component(repoAdapter, "RepositoryStorage adapter", "POSIX FS / replicated backend", "gitoxide opens repo dirs & mmaps packs directly; placement and quorum stay behind the storage contract (§3.3, §4.9)")
     Component(lfsAdapter, "BlobStore adapter", "OpenDAL", "LFS blob get/put, streaming + presigned URLs (§4.9)")
     Component(hooks, "Hook Dispatcher", "Rust", "pre-receive / post-receive → domain events")
   }
 
-  ContainerDb(repostor, "Repository Storage", "POSIX FS (NVMe/CephFS/NFS)", "")
+  ContainerDb(repostor, "Repository Storage", "POSIX FS or replicated RepositoryStorage", "")
   ContainerDb(blob, "Blob Store", "OpenDAL (S3/…)", "")
   ContainerDb(pg, "Metadata Store", "Postgres", "ref pointers, repo config, maintenance leases")
   ContainerQueue(bus, "Event Bus", "Kafka protocol", "")
@@ -288,7 +288,17 @@ C4Component
   Rel(opendalop, gcs, "")
 ```
 
-> **The hot git path and blob storage need opposite things — so they get separate traits (§4.9).** Git object access is thousands of small random reads plus mmap'd packfiles during graph traversal and pack generation; object-store per-object latency makes that unusably slow, which is exactly why GitHub (DGit/Spokes), GitLab (Gitaly), and Bitbucket all serve git from a POSIX filesystem, not S3. So **`RepositoryStorage` is filesystem-backed** (local NVMe, or CephFS/NFS for shared cluster access). **`BlobStore` is where OpenDAL earns its keep** — LFS blobs, CI artifacts, and caches are large, write-once, and latency-tolerant, the pattern object stores are built for. **[OpenDAL](https://github.com/apache/opendal)** abstracts ~30 backends behind one operator API (Apache-governed, production-proven), so `BlobStore` stays backend-agnostic without hand-writing an S3/Azure/GCS client — it's just applied to the right layer.
+> **The hot git path and blob storage need opposite things — so they get separate traits (§4.9).** Git object access is thousands of small random reads plus mmap'd packfiles during graph traversal and pack generation; object-store per-object latency makes that unusably slow, which is exactly why GitHub (DGit/Spokes), GitLab (Gitaly), and Bitbucket all serve git from a POSIX filesystem, not S3. So **`RepositoryStorage` is filesystem-backed** (local NVMe, CephFS/NFS for a small or shared deployment, or a backend exposing independent in-region copies with quorum for the target-availability profile). **`BlobStore` is where OpenDAL earns its keep** — LFS blobs, CI artifacts, and caches are large, write-once, and latency-tolerant, the pattern object stores are built for. **[OpenDAL](https://github.com/apache/opendal)** abstracts ~30 backends behind one operator API (Apache-governed, production-proven), so `BlobStore` stays backend-agnostic without hand-writing an S3/Azure/GCS client — it's just applied to the right layer.
+
+The failure-domain hierarchy is explicit: **node → availability zone → region →
+inter-region**. A node or zone failure must be handled inside the region by
+choosing a healthy repository copy and keeping confirmed writes durable on more
+than one independent storage node. The region boundary is the hand-off to the
+single-write-region/read-replica design in §4.7; inter-region replication is
+asynchronous and is not a substitute for intra-region redundancy. A shared
+filesystem remains a valid small-deployment profile, but it is not by itself
+evidence that the target-availability profile survives loss of one storage
+failure domain.
 
 #### Review & Collaboration Service
 
@@ -739,6 +749,18 @@ A few things fall out of this that are worth being explicit about:
 
 Every platform pod is interchangeable for **reads** — any node serves any clone, fetch, or API call, with no session affinity. **Writes to a single repository are serialised**, which is a real change from this section's earlier claim and the point of the re-justification below. The earlier version rested the whole argument on a Postgres ref CAS that the code never implemented (corrected 2026-07-28, §3.3: `receive-pack` writes refs itself while it owns transport). The stateless-node property survives, but it is now precise about what is stateless and what is coordinated:
 
+Stateless request handling does not imply a single undifferentiated storage
+domain. In the target-availability profile, the request node resolves a
+repository placement and healthy copy set behind `GitBackend`; the edge still
+round-robins requests and does not require sticky routing. The Postgres write
+lease serialises concurrent writers for one repository, while
+`RepositoryStorage` quorum confirms that the resulting objects and refs are
+durable on more than one independent in-region copy. These are separate
+invariants: a lease prevents conflicting writers, and quorum prevents a
+confirmed write from depending on one storage failure domain. The shared-FS
+profile keeps the same API and lease semantics for small deployments, but does
+not claim the target in-region failure guarantee on its own.
+
 - **Auth needs no session lookup, so there's nothing to pin a client to a node for.** JWT verification (§3.3, Identity & Authorization) is self-contained — the signature and claims carry everything needed, on every request, on any node.
 - **Ref updates are correct regardless of which node handles them, because writers to a given repository are serialised through a Postgres lease on `repo_id` (§3.3) — not because two writers race safely.** The node accepting a push claims the lease before touching the repository; a second node pushing to the same repository waits or is told to retry. Git's on-disk ref locking still runs, but only ever single-writer, so we never depend on `O_CREAT|O_EXCL` being atomic across nodes — the assumption that is unreliable on NFS and absent entirely on S3-as-filesystem mounts.
 - **This is a deliberate, narrow retreat from "no coordination at all", and it is worth naming precisely.** Writes to *one* repository serialise; **writes to different repositories stay fully parallel**, and **reads — clone, fetch, every API call — take no lease and remain completely stateless on any node.** Since reads dominate git traffic by orders of magnitude, this preserves the property that actually matters at cluster scale while removing the fragile one. The cost accepted in exchange: Postgres is now on the write path, so if it is unavailable pushes are rejected while reads keep serving.
@@ -923,7 +945,7 @@ flowchart LR
 
 "Replication" covers three genuinely different problems — worth separating so each gets the right owner:
 
-1. **Object durability** (surviving a disk/node/AZ failure) is **not the platform's job** — but it now has two backends to reason about. For **`RepositoryStorage`** (git hot path), durability is a property of the filesystem underneath: CephFS/Gluster replication, NFS-level RAID/DRBD, or block-level replication. For **`BlobStore`** (LFS/artifacts), it's S3 cross-region replication or Ceph RGW pool replication. Baking either into platform code would duplicate what the storage layer already does better. The one thing the platform *does* own is keeping these two — plus the Postgres ref DB — mutually consistent across a restore; that's §4.11.
+1. **Intra-region repository durability** and **cross-region replication** are separate contracts. For the target-availability profile, the platform owns the observable invariant for **`RepositoryStorage`**: more than one independent in-region copy, quorum confirmation before acknowledging a push, healthy-copy selection for reads, and repair of lagging copies. The implementation may use a local-disk replica coordinator, a storage cluster, or another backend; choosing CephFS, NFS, or a specific vendor is not the contract. A shared filesystem remains valid for small deployments, but a single shared failure domain does not satisfy this target by itself. For **`BlobStore`** (LFS/artifacts), durability remains a property of the configured object-storage backend, such as S3 cross-region replication or Ceph RGW pool replication. The one thing the platform *does* own in all profiles is keeping these stores — plus the Postgres ref DB — mutually consistent across a restore; that's §4.11.
 2. **Repository mirroring** (keeping a repo in sync with an *external* remote — GitHub, GitLab, another instance of this platform) **is** an application feature, owned by the new `mirror-service`:
 
 ```mermaid
@@ -1039,7 +1061,7 @@ flowchart LR
 
 **Consequences already threaded through the doc:**
 - `RepositoryStorage::open_pack` returns an `Mmap`, and reads are range-based — never "load the whole object into owned `Bytes`," which would blow up on multi-GB packfiles.
-- **Clustering uses shared *filesystem* for git** (CephFS or NFS), not shared S3 — so §4.3's stateless nodes attach the same `RepositoryStorage` mount, while `BlobStore` stays S3. Node-local NVMe is the single-node / dev case.
+- **The small/shared deployment profile uses a shared *filesystem* for git** (CephFS or NFS), not shared S3 — so stateless nodes can attach the same `RepositoryStorage` mount, while `BlobStore` stays S3. Node-local NVMe is the single-node / dev case. A target-availability deployment instead needs independent in-region copies and quorum; a shared mount alone is not its durability proof.
 - `BlobStore::presign_get`/`presign_put` let large LFS and artifact transfers go **client ↔ object store directly**, instead of proxying gigabytes through the platform pods.
 - This is a real cost the plan must price: it makes `RepositoryStorage` + gitoxide's storage bridge a larger task than "call OpenDAL" (see re-scoped P0-T3, `DELIVERY_PLAN.md`).
 

@@ -85,7 +85,7 @@ flowchart LR
 | P1-T3 | Hierarchical orgs (`ltree`) + casbin RBAC/ABAC inheritance + decision caching | L | P0-T5 | Permission-resolution matrix (inherit-allow, override-deny, override-allow, most-specific-wins) 100% pass; permission-check latency — *baseline in this task*; cache hit-rate baselined | Matrix green; latency baseline → regression-guarded SLO; **decision cache + `PolicyChanged`-event invalidation implemented and tested** (a role change propagates to all nodes within one bus hop, §4.4a); org-tree reorg tested under concurrent reads |
 | P1-T4 | Forks via `ForkAwareRepositoryStorage` (§4.6, §4.9) | M | P0-T4 | Fork-creation time and marginal storage roughly constant across ≥2 parent-repo sizes | Integration test forks a large synthetic repo, asserts near-constant creation time/storage via the alternates-style decorator; cross-fork MR source/target resolution tested |
 | P1-T5a | `BlobStore` (LFS/artifacts) on S3/MinIO via OpenDAL | M | — | `BlobStore` contract suite passes against MinIO (testcontainers); presigned GET/PUT round-trip works | Streaming get/put + presign tested; backend selection is config-only, proven by config swap |
-| P1-T5b | Shared `RepositoryStorage` on CephFS/NFS (multi-node hot path, §4.9) | L | P0-T4 | P0-T4's contract suite passes over a shared CephFS/NFS mount; concurrent multi-node access correctness verified | Parity suite green on shared FS; latency vs. local NVMe measured and documented (feeds the §9 #1 risk decision) |
+| P1-T5b | Shared `RepositoryStorage` compatibility profile on CephFS/NFS (multi-node hot path, §4.9) | L | P0-T4 | P0-T4's contract suite passes over a shared CephFS/NFS mount; concurrent multi-node access correctness verified | Parity suite green on shared FS; latency vs. local NVMe measured and documented; explicitly recorded as a small/shared deployment profile, not the target in-region redundancy proof |
 | P1-T6 | Secrets — `SecretStore` trait + KMS-envelope impl (§4.10) | M | P0-T5 | Round-trip encrypt/decrypt via KMS-held KEK; DB-inspection test confirms only ciphertext in `SECRET` | Envelope impl merged; every decrypt emits an `AUDIT_EVENT`; security review sign-off; Vault impl deferrable as drop-in |
 | P1-T7 | Branch protection & repository ACLs | M | P1-T3 | Protected-branch rejection matrix (direct push, force-push, documented admin override) 100% pass | Enforcement integration tests green; policy/override model documented |
 | P1-T8 | Audit service + per-consumer dead-letter framework (§4.2) | M | P0-T6 | Event-type coverage: every domain event has an audit-record type; poison-message test: a malformed event goes to DLQ and the consumer group keeps advancing | Completeness test fails the build if a new event ships without an audit handler; **reusable DLQ consumer wrapper** shipped for all bus consumers; audit log queryable via paginated API |
@@ -93,7 +93,7 @@ flowchart LR
 
 **Phase 1 exit criteria:**
 - An org admin can provision a hierarchical org, onboard users via Keycloak, set branch protection, fork a repo, and see every privileged action in the audit log — demonstrated end-to-end in a recorded walkthrough.
-- `BlobStore` swappable via config across ≥2 backends; shared `RepositoryStorage` validated on CephFS/NFS with latency measured against local NVMe.
+- `BlobStore` swappable via config across ≥2 backends; the shared `RepositoryStorage` compatibility profile is validated on CephFS/NFS with latency measured against local NVMe, while target-availability storage requires the independent-copy/quorum workstream below.
 - Secrets never appear as plaintext in Postgres (DB-inspection test); every decrypt is audited.
 - Phase 0 regression suite still green.
 
@@ -125,10 +125,45 @@ flowchart LR
 
 ---
 
+## Intra-region availability hierarchy and delivery order
+
+The availability model is hierarchical rather than a single regional switch:
+
+| Level | Failure handled | Required evidence |
+|---|---|---|
+| Node | Process, pod, disk, or node loss | The request path chooses a healthy copy; confirmed metadata and repository writes survive one node loss. |
+| Availability zone | Loss of a local fault domain | Metadata and repository copies are placed across independent zones; a one-node dev cluster proves failover mechanics, not zone independence. |
+| Region | Loss of the whole serving region | A single write region and an explicitly promoted read replica provide the recovery path; promotion is an operator-controlled event. |
+| Inter-region | Regional disaster or planned evacuation | Replication is asynchronous, with a documented RPO/RTO; multi-writer active-active remains out of scope. |
+
+The ratified G1 targets are measured over a 30-day window and by operation
+class, not by process liveness:
+
+| Operation class | Target |
+|---|---:|
+| Repository reads and API/MR operations | 99.99% |
+| Repository writes | 99.95% |
+| Degradable functions (search and semantic features) | 99.5% |
+
+Delivery order is a gate, not a list of independent feature checkboxes:
+
+1. Instrument the operation classes and targets (intra-region-redundancy 1.1 /
+   service-availability G1), so later claims are based on successful operations rather than health
+   checks.
+2. Minimise each critical path, then make metadata confirmation and
+   repository-object writes survive one in-region failure (1.3, 1.4, 1.6).
+3. Make role changes and cold starts usable during recovery (1.2, 1.5).
+4. Execute the failure drills and publish evidence (2.1–2.3), then run the
+   scheduled suite from the repository's CI workflow (2.4).
+5. Only after the intra-region gate is green should Phase 5's asynchronous
+   inter-region replication and promotion work be accepted. A green liveness
+   check, an untested replica, or a shared filesystem alone does not discharge
+   this gate.
+
 ## Phase 3 — Scale-Out
 
 **Objective:** Prove statelessness and horizontal scale under load; add search, SSH, mirroring.
-**Entry criteria:** Phase 2 exit criteria met.
+**Entry criteria:** Phase 2 exit criteria met and the intra-region availability gate above has current drill evidence.
 
 | ID | Task | Size | Depends on | Metric | Definition of Done |
 |---|---|---|---|---|---|
@@ -186,11 +221,12 @@ flowchart LR
 
 ## Phase 5 — Geo-Replication *(epic-level scope)*
 
-**Scope:** Single write-region + regional Postgres read replicas + replicated object storage.
+**Scope:** Single write-region + regional Postgres read replicas + replicated object storage, entered only after the intra-region availability gate has current evidence.
 
 **Exit criteria:**
 - Regional read-latency improvement demonstrated and measured from a simulated remote client.
 - Documented RPO/RTO for the read replica.
+- Regional promotion is tested as a recovery procedure, not used to cover an ordinary node or availability-zone failure.
 - Explicit non-goal restated: multi-writer active-active remains out of scope.
 
 ## Phase 6 — In-House Pipeline Engine *(optional, epic-level scope)*
