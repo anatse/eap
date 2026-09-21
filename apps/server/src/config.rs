@@ -89,6 +89,11 @@ pub struct AppConfig {
     /// `git http-backend`, ARCHITECTURE.md §4.9 — this is the
     /// `RepositoryStorage` hot path, local filesystem for now).
     pub repo_root: String,
+    /// Comma-separated roots for independent regional git replicas.
+    /// Empty keeps the existing single-root storage mode.
+    pub git_replica_roots: String,
+    /// Number of copies (including active) that must confirm a git write.
+    pub git_replica_quorum: usize,
     /// Postgres connection string. Defaults match `docker-compose.yml`'s
     /// dev credentials.
     pub database_url: String,
@@ -532,7 +537,7 @@ impl AppConfig {
             max_idle_interval_ms: self.outbox_max_idle_interval_ms,
             max_delivery_delay_ms: self.outbox_max_delivery_delay_ms,
         }
-        .validate()?
+        .validate()?;
 
         let replica_roots: Vec<_> = self.git_replica_roots.split(',').map(str::trim).filter(|root| !root.is_empty()).collect();
         if replica_roots.is_empty() {
