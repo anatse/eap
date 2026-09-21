@@ -210,3 +210,16 @@ Change ограничен Dev и внешним Jenkins; управляемый 
 - **Второй хост** — только для шагов 5–6 и для честных цифр доступности:
   общий хост означает общее питание, ядро и диск, то есть не второй домен
   отказа.
+
+### Зафиксированный MVP-критический путь (2026-09-21)
+
+Отдельный change mvp-ai-programming-path связывает сценарий
+tasks/multiaagent_env/ai-programming.md с техническими change'ами. Его
+tasks.md — контрольный чек-лист: галочка означает реальный controller/worker
+прогон с наблюдаемым артефактом, а не наличие кода.
+
+Критический путь: task event → managed controller → profile и durable intent →
+Kubernetes worker Job → Agent Run result → commit/MR/check → человеческий
+review и merge. Всё, что не нужно для этой цепочки (explore/propose chat,
+полноценные Dev/IFT/NT стадии, multi-region, автослияние и полная cost
+analytics), не должно блокировать MVP.
