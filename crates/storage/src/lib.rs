@@ -725,6 +725,7 @@ mod tests {
         let dirs = storage.repo_dirs(id);
         for dir in &dirs {
             tokio::fs::create_dir_all(dir.join("objects")).await.unwrap();
+            tokio::fs::create_dir_all(dir.join("refs")).await.unwrap();
             tokio::fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").await.unwrap();
         }
 
