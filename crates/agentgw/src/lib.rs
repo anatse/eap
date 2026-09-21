@@ -9965,6 +9965,7 @@ impl AgentGateway {
             .create(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject, params.merge_request_id, params.repository_change_id, &params.skill_tags)
             .await
             .map_err(Self::map_task_error)?;
+        self.publish_task_status_changed(&task, "created").await;
         Ok(Json(task.into()))
     }
 
