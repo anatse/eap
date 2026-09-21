@@ -21,9 +21,9 @@ EOF
 set +e
 (
     cd "$ROOT_DIR"
-    CARGO_TERM_COLOR=never cargo test -p auth --lib persisted_jwks_state_rejects_a_tampered_payload -- --exact --nocapture
-    CARGO_TERM_COLOR=never cargo test -p server --bin server kafka_unavailability_does_not_block_event_producer_startup -- --exact --nocapture
-    CARGO_TERM_COLOR=never cargo test -p server --bin server record_push_writes_one_row_per_update_and_leaves_them_unsent -- --exact --nocapture
+    CARGO_TERM_COLOR=never cargo test -p auth --lib persisted_jwks_state_rejects_a_tampered_payload -- --nocapture
+    CARGO_TERM_COLOR=never cargo test -p server --bin server kafka_unavailability_does_not_block_event_producer_startup -- --nocapture
+    CARGO_TERM_COLOR=never cargo test -p server --bin server record_push_writes_one_row_per_update_and_leaves_them_unsent -- --nocapture
 ) >"$ARTIFACT_DIR/test.log" 2>&1
 test_status=$?
 set -e
