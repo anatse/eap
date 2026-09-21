@@ -135,7 +135,7 @@ if [ -f "$PWD/.platform-replication" ]; then
       || ! cp -a "$PWD/objects/." "$target/objects/" 2>/dev/null; then
       continue
     fi
-    if [ -n "\${GIT_OBJECT_DIRECTORY:-}" ] && [ -d "$GIT_OBJECT_DIRECTORY" ] \
+    if [ -n "${GIT_OBJECT_DIRECTORY:-}" ] && [ -d "$GIT_OBJECT_DIRECTORY" ] \
       && ! cp -a "$GIT_OBJECT_DIRECTORY/." "$target/objects/" 2>/dev/null; then
       continue
     fi
