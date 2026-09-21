@@ -1,0 +1,29 @@
+name: Intra-region redundancy drills
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  drills:
+    # This runner must have access to the dev Kubernetes cluster, the
+    # CloudNativePG HA profile and the real local Postgres/Redpanda services.
+    # A hosted runner is intentionally not accepted: it would turn outage
+    # scenarios into a different test or silently skip them.
+    runs-on: [self-hosted, platform-dev]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run all intra-region drills
+        run: ./scripts/run-intra-region-drills.sh
+
+      - name: Upload drill evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: intra-region-drills-${{ github.run_id }}
+          path: demo/evidence/intra-region-drills-*
+          if-no-files-found: error

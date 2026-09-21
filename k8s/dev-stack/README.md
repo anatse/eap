@@ -35,6 +35,21 @@ Then the same three steps `docker-compose.yml`'s own header already documents �
 ./scripts/check-postgres-quorum.sh
 ```
 
+Регулярный автоматический прогон учений 2.1–2.3 выполняется через
+файл `.github/workflows/intra-region-drills.yml` на self-hosted runner с метками
+`self-hosted`, `platform-dev`. Он требует реальный HA-профиль и не подменяет
+отсутствующий кластер успешным статусом. Для ручного запуска на том же runner:
+
+```bash
+./scripts/run-intra-region-drills.sh
+```
+
+Прогон продолжает остальные сценарии после отказа одного из них, сохраняет
+отдельное свидетельство каждого учения и завершается с ошибкой, если хотя бы
+один сценарий не выполнился. Каталоги свидетельств содержат manifest.env,
+result.json и логи; их нельзя трактовать как успешные, если итоговый
+result.json имеет статус failed.
+
 Гейт проверяет живую базу, а не только YAML: настроенный
 synchronous_standby_names, режим synchronous_commit, потоковую репликацию и
 наличие хотя бы одной синхронной standby-копии. При текущей конфигурации он
