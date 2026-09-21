@@ -38,14 +38,14 @@ elapsed_seconds=$elapsed_seconds
 test_status=$test_status
 EOF
 
-printf '{"schema_version":1,"drill":"stale-dependency-start","status":"%s","commit_sha":"%s","started_at":"%s","finished_at":"%s","elapsed_seconds":%s,"dependencies":{"identity_provider":"persisted_jwks","event_bus":"background_provisioning"},"evidence":{"manifest":"manifest.env","log":"test.log"}}\\n' \\
-    "$([ "$test_status" -eq 0 ] && printf passed || printf failed)" \\
-    "$commit_sha" "$started_at" "$finished_at" "$elapsed_seconds" \\
+printf '{"schema_version":1,"drill":"stale-dependency-start","status":"%s","commit_sha":"%s","started_at":"%s","finished_at":"%s","elapsed_seconds":%s,"dependencies":{"identity_provider":"persisted_jwks","event_bus":"background_provisioning"},"evidence":{"manifest":"manifest.env","log":"test.log"}}\n' \
+    "$([ "$test_status" -eq 0 ] && printf passed || printf failed)" \
+    "$commit_sha" "$started_at" "$finished_at" "$elapsed_seconds" \
     >"$ARTIFACT_DIR/result.json"
 
 if [ "$test_status" -ne 0 ]; then
-    printf '%s\\n' "Stale dependency startup drill failed; evidence: $ARTIFACT_DIR" >&2
+    printf '%s\n' "Stale dependency startup drill failed; evidence: $ARTIFACT_DIR" >&2
     exit "$test_status"
 fi
 
-printf '%s\\n' "Stale dependency startup drill passed; evidence: $ARTIFACT_DIR"
+printf '%s\n' "Stale dependency startup drill passed; evidence: $ARTIFACT_DIR"
