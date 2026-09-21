@@ -423,14 +423,10 @@ pub struct EventProducer {
 static PROCESS_PUBLISHER: OnceCell<EventProducer> = OnceCell::const_new();
 
 impl EventProducer {
-    /// Constructs the producer and **explicitly provisions the topic** —
-    /// discovered for real (not hypothetically) on a genuinely fresh
-    /// Redpanda broker in Phase 0's clean-checkout verification: relying
-    /// on `auto.create.topics.enable` means the very first publish races
-    /// topic creation/leader election, and many production Kafka clusters
-    /// disable auto-creation entirely as a matter of policy — silently
-    /// dropping every event with no error if we depended on it. Idempotent:
-    /// "already exists" from a concurrent creator is not an error.
+    /// Constructs the producer without making Kafka a startup dependency.
+    /// Topic provisioning is retried in the background: a node can serve
+    /// repository reads and writes while Redpanda is down, and the durable
+    /// outbox retains events until the broker and its topics are available.
     pub async fn new(brokers: &str) -> Result<Self, String> {
         let brokers = brokers.to_owned();
         let publisher = PROCESS_PUBLISHER
@@ -443,10 +439,7 @@ impl EventProducer {
                         .create()
                         .map_err(|e| format!("failed to construct Kafka producer: {e}"))?;
 
-                    for topic in ALL_DOMAIN_EVENT_TOPICS {
-                        Self::ensure_topic_exists(&brokers, topic).await?;
-                    }
-
+                    tokio::spawn(Self::provision_topics_until_ready(brokers));
                     Ok::<Self, String>(Self { producer })
                 }
             })
@@ -465,6 +458,29 @@ impl EventProducer {
         Self::new(brokers).await
     }
 
+    async fn provision_topics_until_ready(brokers: String) {
+        loop {
+            let mut failure = None;
+            for topic in ALL_DOMAIN_EVENT_TOPICS {
+                if let Err(error) = Self::ensure_topic_exists(&brokers, topic).await {
+                    failure = Some((topic, error));
+                    break;
+                }
+            }
+
+            match failure {
+                None => {
+                    tracing::info!("Kafka event topics are provisioned");
+                    return;
+                }
+                Some((topic, error)) => {
+                    tracing::warn!(topic, %error, "Kafka event topic provisioning is unavailable; retrying in the background");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+    }
+
     async fn ensure_topic_exists(brokers: &str, topic: &str) -> Result<(), String> {
         let admin: AdminClient<rdkafka::client::DefaultClientContext> = ClientConfig::new()
             .set("bootstrap.servers", brokers)
@@ -473,7 +489,12 @@ impl EventProducer {
 
         let new_topic = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
         let results = admin
-            .create_topics(&[new_topic], &AdminOptions::new())
+            .create_topics(
+                &[new_topic],
+                &AdminOptions::new()
+                    .request_timeout(Some(Duration::from_secs(2)))
+                    .operation_timeout(Some(Duration::from_secs(1))),
+            )
             .await
             .map_err(|e| format!("failed to create topic {topic}: {e}"))?;
 
@@ -574,6 +595,21 @@ impl EventProducer {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn kafka_unavailability_does_not_block_event_producer_startup() {
+        let started = std::time::Instant::now();
+        let producer = tokio::time::timeout(
+            Duration::from_secs(1),
+            EventProducer::new("127.0.0.1:1"),
+        )
+        .await
+        .expect("Kafka outage must not block startup")
+        .expect("producer construction should not require a live broker");
+
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(producer);
+    }
 
     #[test]
     fn checkpoint_recovery_event_is_minimal_and_serializable() {
