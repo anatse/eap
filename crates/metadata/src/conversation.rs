@@ -181,7 +181,7 @@ impl ConversationRepository for PostgresConversationRepository {
             "SELECT {EVENT_COLUMNS} FROM conversation_event WHERE session_id = $1 AND client_event_id = $2"
         )))
         .bind(input.session_id)
-        .bind(input.client_event_id)
+        .bind(&input.client_event_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| Error::Other(format!("failed to read duplicate conversation event: {e}")))?
