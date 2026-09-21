@@ -19,6 +19,7 @@ import { RepoSpecPage } from "@/pages/RepoSpecPage";
 import { RepoBranchesPage } from "@/pages/RepoBranchesPage";
 import { RepoReleasesPage } from "@/pages/RepoReleasesPage";
 import { RepoTasksPage } from "@/pages/RepoTasksPage";
+import { ProposalWorkbenchPage } from "@/pages/ProposalWorkbenchPage";
 import { RepoMirrorsPage } from "@/pages/RepoMirrorsPage";
 import { RepoWebhooksPage } from "@/pages/RepoWebhooksPage";
 import { RepoAccessPage } from "@/pages/RepoAccessPage";
@@ -132,6 +133,7 @@ function App() {
           <Route path="/repos/:repoId/branches" element={<RepoBranchesPage />} />
           <Route path="/repos/:repoId/releases" element={<RepoReleasesPage />} />
           <Route path="/repos/:repoId/tasks" element={<RepoTasksPage />} />
+          <Route path="/repos/:repoId/intents/new" element={<ProposalWorkbenchPage />} />
           <Route path="/repos/:repoId/agent-activity" element={<AgentActivityPage />} />
           <Route path="/repos/:repoId/approvals" element={<RepoApprovalsPage />} />
           <Route path="/orgs" element={<OrgsPage />} />

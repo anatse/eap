@@ -186,6 +186,12 @@ export function RepoTasksPage() {
               ))}
             </SelectContent>
           </Select>
+          <Button variant="outline" size="sm" asChild>
+            <Link to={`/repos/${repoId}/intents/new`}>
+              <FileText className="size-3.5" />
+              {t("repo_tasks_page.new_intent")}
+            </Link>
+          </Button>
           <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
             <Plus className="size-3.5" />
             {t("repo_tasks_page.new_task")}
