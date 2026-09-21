@@ -135,8 +135,9 @@ if [ -f "$PWD/.platform-replication" ]; then
       || ! cp -a "$PWD/objects/." "$target/objects/" 2>/dev/null; then
       continue
     fi
-    if [ -n "${GIT_OBJECT_DIRECTORY:-}" ] && [ -d "$GIT_OBJECT_DIRECTORY" ] \
-      && ! cp -a "$GIT_OBJECT_DIRECTORY/." "$target/objects/" 2>/dev/null; then
+    quarantine_dir="${GIT_OBJECT_DIRECTORY:-$GIT_QUARANTINE_PATH}"
+    if [ -n "$quarantine_dir" ] && [ -d "$quarantine_dir" ] \
+      && ! cp -a "$quarantine_dir/." "$target/objects/" 2>/dev/null; then
       continue
     fi
     refs_ok=1
