@@ -144,10 +144,10 @@ if [ -f "$PWD/.platform-replication" ]; then
     while read -r old new ref; do
       case "$new" in
         0000000000000000000000000000000000000000)
-          GIT_OBJECT_DIRECTORY="$quarantine_dir" GIT_ALTERNATE_OBJECT_DIRECTORIES="$target/objects" git --git-dir="$target" update-ref -d "$ref" >/dev/null 2>&1 || refs_ok=0
+          env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref -d "$ref" >/dev/null 2>&1 || refs_ok=0
           ;;
         *)
-          GIT_OBJECT_DIRECTORY="$quarantine_dir" GIT_ALTERNATE_OBJECT_DIRECTORIES="$target/objects" git --git-dir="$target" update-ref "$ref" "$new" >/dev/null 2>&1 || refs_ok=0
+          env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref "$ref" "$new" >/dev/null 2>&1 || refs_ok=0
           ;;
       esac
     done <"$hook_input"
