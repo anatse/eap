@@ -130,24 +130,28 @@ if [ -f "$PWD/.platform-replication" ]; then
   while IFS= read -r target; do
     [ -n "$target" ] || continue
     [ "$target" = "$PWD" ] && continue
-    [ -d "$target" ] || continue
+    echo "quorum target=$target active=$PWD" >&2
+    [ -d "$target" ] || { echo "quorum target missing" >&2; continue; }
     if ! mkdir -p "$target/objects" \
       || ! cp -a "$PWD/objects/." "$target/objects/" 2>/dev/null; then
+      echo "quorum primary object copy failed for $target" >&2
       continue
     fi
     quarantine_dir="${GIT_OBJECT_DIRECTORY:-$GIT_QUARANTINE_PATH}"
     if [ -n "$quarantine_dir" ] && [ -d "$quarantine_dir" ] \
       && ! cp -a "$quarantine_dir/." "$target/objects/" 2>/dev/null; then
+      echo "quorum quarantine object copy failed: $quarantine_dir -> $target/objects" >&2
       continue
     fi
     refs_ok=1
     while read -r old new ref; do
+      echo "quorum ref old=$old new=$new ref=$ref target=$target" >&2
       case "$new" in
         0000000000000000000000000000000000000000)
-          env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref -d "$ref" || refs_ok=0
+          env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref -d "$ref" || { echo "quorum delete ref failed" >&2; refs_ok=0; } || refs_ok=0
           ;;
         *)
-          env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref "$ref" "$new" || refs_ok=0
+          env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref "$ref" "$new" || { echo "quorum update ref failed" >&2; refs_ok=0; } || refs_ok=0
           ;;
       esac
     done <"$hook_input"
