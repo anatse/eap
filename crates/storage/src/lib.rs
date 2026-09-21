@@ -279,7 +279,7 @@ impl RepositoryStorage for QuorumRepositoryStorage {
                 match std::fs::remove_dir_all(&refs) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 }
                 let packed_refs = target.join("packed-refs");
                 match std::fs::remove_file(&packed_refs) {
