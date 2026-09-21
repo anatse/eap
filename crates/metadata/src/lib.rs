@@ -33,6 +33,7 @@ pub mod context_pack;
 pub mod checkpoint;
 pub mod commit_comment;
 pub mod commit_index;
+pub mod conversation;
 pub mod external_issue;
 pub mod external_operation;
 pub mod lfs;
@@ -82,6 +83,7 @@ pub use commit_comment::{
     CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository, ReplyTo, ReviewTaskHistory, ReviewTaskState, is_unresolved_blocking_review_task, validate_review_task_transition,
 };
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
+pub use conversation::{ConversationEvent, ConversationRepository, ConversationSession, NewConversationEvent, NewConversationSession, PostgresConversationRepository};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};
 pub use external_operation::{ExternalOperation, ExternalOperationRepository, ExternalOperationStatus, PostgresExternalOperationRepository};
 pub use lfs::{LfsObjectMeta, LfsObjectMetaRepository, PostgresLfsObjectMetaRepository};
