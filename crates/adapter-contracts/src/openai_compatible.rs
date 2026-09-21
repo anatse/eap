@@ -6,7 +6,7 @@
 //! transport keeps cancellation, correlated tool-call deltas and unknown
 //! usage explicit.
 
-use async_stream::try_stream;
+use async_stream::stream;
 use async_trait::async_trait;
 use futures_core::Stream;
 use futures_util::StreamExt;
@@ -436,29 +436,38 @@ impl ModelAdapter for OpenAiCompatibleModelAdapter {
         request.validate(&self.model_id)?;
         let response = self.send_stream_request(request).await?;
         let mut body = response.bytes_stream();
-        let stream = try_stream! {
+        let stream = stream! {
             let mut buffer = String::new();
-            loop {
-                tokio::select! {
+            'stream: loop {
+                let chunk = tokio::select! {
                     _ = cancellation.cancelled() => {
-                        Err(Error::Other(format!("openai-compatible {}", ModelErrorKind::Cancelled.as_str())))?;
+                        yield Err(Error::Other(format!("openai-compatible {}", ModelErrorKind::Cancelled.as_str())));
+                        break 'stream;
                     }
-                    chunk = body.next() => {
-                        match chunk {
-                            Some(Ok(bytes)) => {
-                                buffer.push_str(&String::from_utf8_lossy(&bytes));
-                                for event in drain_sse_events(&mut buffer) {
-                                    yield parse_sse_event(&event)?;
+                    chunk = body.next() => chunk,
+                };
+                match chunk {
+                    Some(Ok(bytes)) => {
+                        buffer.push_str(&String::from_utf8_lossy(&bytes));
+                        for event in drain_sse_events(&mut buffer) {
+                            match parse_sse_event(&event) {
+                                Ok(event) => yield Ok(event),
+                                Err(error) => {
+                                    yield Err(error);
+                                    break 'stream;
                                 }
                             }
-                            Some(Err(error)) => Err(Error::Unavailable(format!("model stream transport: {error}")))?,
-                            None => break,
                         }
                     }
+                    Some(Err(error)) => {
+                        yield Err(Error::Unavailable(format!("model stream transport: {error}")));
+                        break;
+                    }
+                    None => break,
                 }
             }
             if !buffer.trim().is_empty() {
-                yield parse_sse_event(buffer.trim())?;
+                yield parse_sse_event(buffer.trim());
             }
         };
         Ok(Box::pin(stream))
