@@ -130,10 +130,8 @@ if [ -f "$PWD/.platform-replication" ]; then
   while IFS= read -r target; do
     [ -n "$target" ] || continue
     [ "$target" = "$PWD" ] && continue
-    echo "quorum target=$target active=$PWD" >&2
-    [ -d "$target" ] || { echo "quorum target missing" >&2; continue; }
+    [ -d "$target" ] || continue
     if ! mkdir -p "$target/objects"; then
-      echo "quorum target objects directory creation failed for $target" >&2
       continue
     fi
     copy_failed=0
@@ -142,10 +140,9 @@ if [ -f "$PWD/.platform-replication" ]; then
       case "$(basename "$object_entry")" in
         tmp_objdir-*) continue ;;
       esac
-      cp -a -n "$object_entry" "$target/objects/" || copy_failed=1
+      cp -a -n "$object_entry" "$target/objects/" 2>/dev/null || copy_failed=1
     done
     if [ "$copy_failed" -ne 0 ]; then
-      echo "quorum primary object copy failed for $target" >&2
       continue
     fi
     quarantine_dir="${GIT_OBJECT_DIRECTORY:-$GIT_QUARANTINE_PATH}"
@@ -156,13 +153,12 @@ if [ -f "$PWD/.platform-replication" ]; then
     fi
     refs_ok=1
     while read -r old new ref; do
-      echo "quorum ref old=$old new=$new ref=$ref target=$target" >&2
       case "$new" in
         0000000000000000000000000000000000000000)
-          if ! env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref -d "$ref"; then echo "quorum delete ref failed" >&2; refs_ok=0; fi
+          env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref -d "$ref" >/dev/null 2>&1 || refs_ok=0
           ;;
         *)
-          if ! env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref "$ref" "$new"; then echo "quorum update ref failed" >&2; refs_ok=0; fi
+          env -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH -u GIT_ALTERNATE_OBJECT_DIRECTORIES git --git-dir="$target" update-ref "$ref" "$new" >/dev/null 2>&1 || refs_ok=0
           ;;
       esac
     done <"$hook_input"
