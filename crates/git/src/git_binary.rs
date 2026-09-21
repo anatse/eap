@@ -142,7 +142,7 @@ if [ -f "$PWD/.platform-replication" ]; then
       case "$(basename "$object_entry")" in
         tmp_objdir-*) continue ;;
       esac
-      cp -a "$object_entry" "$target/objects/" || copy_failed=1
+      cp -a -n "$object_entry" "$target/objects/" || copy_failed=1
     done
     if [ "$copy_failed" -ne 0 ]; then
       echo "quorum primary object copy failed for $target" >&2
@@ -150,7 +150,7 @@ if [ -f "$PWD/.platform-replication" ]; then
     fi
     quarantine_dir="${GIT_OBJECT_DIRECTORY:-$GIT_QUARANTINE_PATH}"
     if [ -n "$quarantine_dir" ] && [ -d "$quarantine_dir" ] \
-      && ! cp -a "$quarantine_dir/." "$target/objects/" 2>/dev/null; then
+      && ! cp -a -n "$quarantine_dir/." "$target/objects/" 2>/dev/null; then
       echo "quorum quarantine object copy failed: $quarantine_dir -> $target/objects" >&2
       continue
     fi
