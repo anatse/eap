@@ -16,6 +16,8 @@ pub struct ConversationSession {
     pub repo_id: RepoId,
     pub subject: String,
     pub title: Option<String>,
+    pub intent_sha: Option<String>,
+    pub spec_sha: Option<String>,
     pub status: String,
     pub next_sequence: i64,
     pub created_at: DateTime<Utc>,
@@ -39,6 +41,8 @@ pub struct NewConversationSession {
     pub repo_id: RepoId,
     pub subject: String,
     pub title: Option<String>,
+    pub intent_sha: Option<String>,
+    pub spec_sha: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +80,8 @@ struct SessionRow {
     repo_id: Uuid,
     subject: String,
     title: Option<String>,
+    intent_sha: Option<String>,
+    spec_sha: Option<String>,
     status: String,
     next_sequence: i64,
     created_at: DateTime<Utc>,
@@ -100,6 +106,8 @@ fn session(row: SessionRow) -> ConversationSession {
         repo_id: RepoId::new(row.repo_id),
         subject: row.subject,
         title: row.title,
+        intent_sha: row.intent_sha,
+        spec_sha: row.spec_sha,
         status: row.status,
         next_sequence: row.next_sequence,
         created_at: row.created_at,
@@ -120,18 +128,20 @@ fn event(row: EventRow) -> ConversationEvent {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, repo_id, subject, title, status, next_sequence, created_at, updated_at";
+const SESSION_COLUMNS: &str = "id, repo_id, subject, title, intent_sha, spec_sha, status, next_sequence, created_at, updated_at";
 const EVENT_COLUMNS: &str = "id, session_id, sequence, client_event_id, kind, actor_subject, payload, created_at";
 
 #[async_trait]
 impl ConversationRepository for PostgresConversationRepository {
     async fn create_session(&self, input: NewConversationSession) -> Result<ConversationSession> {
         let row: SessionRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO conversation_session (repo_id, subject, title) VALUES ($1, $2, $3) RETURNING {SESSION_COLUMNS}"
+            "INSERT INTO conversation_session (repo_id, subject, title, intent_sha, spec_sha) VALUES ($1, $2, $3, $4, $5) RETURNING {SESSION_COLUMNS}"
         )))
         .bind(input.repo_id.as_uuid())
         .bind(input.subject)
         .bind(input.title)
+        .bind(input.intent_sha)
+        .bind(input.spec_sha)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to create conversation session: {e}")))?;

@@ -5,18 +5,21 @@ use auth::authz::{Action, Resource};
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::{sse::{Event, KeepAlive, Sse}, IntoResponse, Response},
     Json,
 };
 use common::{Error, RepoId};
 use metadata::{ConversationEvent, ConversationRepository, ConversationSession, NewConversationEvent, NewConversationSession};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::{collections::VecDeque, convert::Infallible, time::Duration};
 use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateSessionRequest {
     pub title: Option<String>,
+    pub intent_sha: Option<String>,
+    pub spec_sha: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +41,8 @@ pub struct SessionResponse {
     pub repo_id: Uuid,
     pub subject: String,
     pub title: Option<String>,
+    pub intent_sha: Option<String>,
+    pub spec_sha: Option<String>,
     pub status: String,
     pub next_sequence: i64,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -58,7 +63,7 @@ pub struct EventResponse {
 
 impl From<ConversationSession> for SessionResponse {
     fn from(value: ConversationSession) -> Self {
-        Self { id: value.id, repo_id: value.repo_id.as_uuid(), subject: value.subject, title: value.title, status: value.status, next_sequence: value.next_sequence, created_at: value.created_at, updated_at: value.updated_at }
+        Self { id: value.id, repo_id: value.repo_id.as_uuid(), subject: value.subject, title: value.title, intent_sha: value.intent_sha, spec_sha: value.spec_sha, status: value.status, next_sequence: value.next_sequence, created_at: value.created_at, updated_at: value.updated_at }
     }
 }
 
@@ -96,8 +101,8 @@ async fn owned_session(state: &AppState, repo_id: RepoId, session_id: Uuid) -> R
 }
 
 pub async fn create_session(State(state): State<AppState>, Path(repo_id): Path<Uuid>, headers: HeaderMap, Json(request): Json<CreateSessionRequest>) -> Result<Json<SessionResponse>, Response> {
-    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
-    let session = state.conversations.create_session(NewConversationSession { repo_id: RepoId::new(repo_id), subject: claims.subject, title: request.title }).await.map_err(error_response)?;
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
+    let session = state.conversations.create_session(NewConversationSession { repo_id: RepoId::new(repo_id), subject: claims.subject, title: request.title, intent_sha: request.intent_sha, spec_sha: request.spec_sha }).await.map_err(error_response)?;
     Ok(Json(session.into()))
 }
 
@@ -118,5 +123,123 @@ pub async fn append_event(State(state): State<AppState>, Path((repo_id, session_
         return Err((StatusCode::BAD_REQUEST, "unsupported conversation event kind").into_response());
     }
     let (event, inserted) = state.conversations.append_event(NewConversationEvent { session_id, client_event_id: request.client_event_id, kind: request.kind, actor_subject: claims.subject, payload: request.payload }).await.map_err(error_response)?;
+    Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationAction {
+    Clarification,
+    Approval,
+    RiskApproval,
+    Acceptance,
+}
+
+impl ConversationAction {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Clarification => "clarification",
+            Self::Approval => "approval",
+            Self::RiskApproval => "risk_approval",
+            Self::Acceptance => "acceptance",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConversationActionRequest {
+    pub client_event_id: String,
+    pub action: ConversationAction,
+    pub intent_sha: String,
+    pub spec_sha: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+fn sse_event(event: ConversationEvent) -> Event {
+    Event::default()
+        .id(event.sequence.to_string())
+        .event("conversation_event")
+        .json_data(EventResponse::from(event))
+        .unwrap_or_else(|_| Event::default().event("conversation_event").data("invalid conversation event"))
+}
+
+pub async fn stream_events(
+    State(state): State<AppState>,
+    Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<EventQuery>,
+    headers: HeaderMap,
+) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, Response> {
+    authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
+    owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let after_sequence = query.after_sequence.unwrap_or(0).max(0);
+    let conversations = state.conversations.clone();
+    let stream = futures::stream::unfold(
+        (conversations, session_id, after_sequence, VecDeque::new(), false),
+        |(conversations, session_id, mut cursor, mut pending, stopped)| async move {
+            if stopped {
+                return None;
+            }
+            loop {
+                if let Some(event) = pending.pop_front() {
+                    cursor = event.sequence;
+                    return Some((
+                        Ok(sse_event(event)),
+                        (conversations, session_id, cursor, pending, false),
+                    ));
+                }
+                match conversations.list_events(session_id, cursor, 100).await {
+                    Ok(events) if !events.is_empty() => {
+                        pending.extend(events);
+                    }
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+                    Err(error) => {
+                        tracing::error!(%error, %session_id, "conversation SSE stream failed");
+                        let event = Event::default().event("error").data("conversation stream failed");
+                        return Some((Ok(event), (conversations, session_id, cursor, pending, true)));
+                    }
+                }
+            }
+        },
+    );
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    ))
+}
+
+pub async fn submit_action(
+    State(state): State<AppState>,
+    Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(request): Json<ConversationActionRequest>,
+) -> Result<(StatusCode, Json<EventResponse>), Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
+    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    if session.subject != claims.subject {
+        return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
+    }
+    if request.client_event_id.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "client_event_id must not be empty").into_response());
+    }
+    if session.intent_sha.as_deref() != Some(request.intent_sha.as_str())
+        || session.spec_sha.as_deref() != Some(request.spec_sha.as_str())
+    {
+        return Err((StatusCode::CONFLICT, "conversation action version does not match the session").into_response());
+    }
+    let payload = serde_json::json!({
+        "action": request.action.as_str(),
+        "intent_sha": request.intent_sha,
+        "spec_sha": request.spec_sha,
+        "payload": request.payload,
+    });
+    let (event, inserted) = state.conversations.append_event(NewConversationEvent {
+        session_id,
+        client_event_id: request.client_event_id,
+        kind: "request".to_string(),
+        actor_subject: claims.subject,
+        payload,
+    }).await.map_err(error_response)?;
     Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())))
 }

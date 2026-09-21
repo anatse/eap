@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 136140)
-Total output lines: 10446
-
 //! Agent Gateway (Phase 7, 7A; `ARCHITECTURE.md` §4.13/§6:
 //! `agentgw/ # MCP server, agent principals & capability tokens`).
 //!
@@ -184,7 +181,7 @@ use metadata::{
     observe_changed_paths, AgentRun, AgentRunRepository, AgentRunStatus, AgentRunPathPolicyRepository, AgentTask, AgentTaskPriority,
     AgentTaskRepository, AgentTaskStatus, AgentWriteTracePolicyRepository, Annotation, BranchProtectionRepository, CheckConclusion,
     CheckRun, CheckRunRepository, CheckStatus, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository,
-    ContextPackRepository, CheckpointArtifact, CheckpointState, ConversationRepository, ConversationSession, McpAuditPublisher, MergeRequest, MergeRequestRepository,
+    ContextPackRepository, CheckpointArtifact, CheckpointState, ConversationEvent, ConversationRepository, ConversationSession, NewConversationEvent, McpAuditPublisher, MergeRequest, MergeRequestRepository,
     MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation,
     Effect, OrgKind, OrganizationRepository, Role, RoleBindingRepository, RiskDecision, RiskFacts,
     ReviewState, ReviewTaskHistory, ReviewTaskState, SystemRepositoryRepository, SystemRepositoryRole, TaskReferenceRepository,
@@ -816,6 +813,106 @@ pub struct AgentGateway {
     rate_limit_config: RateLimitConfig,
     agent_run_budget_config: AgentRunBudgetConfig,
     agent_run_path_policy_config: AgentRunPathPolicyConfig,
+}
+
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateConversationSessionParams {
+    pub repo_id: Uuid,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub intent_sha: Option<String>,
+    #[serde(default)]
+    pub spec_sha: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConversationEventsParams {
+    pub repo_id: Uuid,
+    pub session_id: Uuid,
+    #[serde(default)]
+    pub after_sequence: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AppendConversationEventParams {
+    pub repo_id: Uuid,
+    pub session_id: Uuid,
+    pub client_event_id: String,
+    pub kind: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConversationActionParams {
+    pub repo_id: Uuid,
+    pub session_id: Uuid,
+    pub client_event_id: String,
+    pub action: String,
+    pub intent_sha: String,
+    pub spec_sha: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ConversationSessionOutput {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub subject: String,
+    pub title: Option<String>,
+    pub intent_sha: Option<String>,
+    pub spec_sha: Option<String>,
+    pub status: String,
+    pub next_sequence: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<ConversationSession> for ConversationSessionOutput {
+    fn from(value: ConversationSession) -> Self {
+        Self {
+            id: value.id,
+            repo_id: value.repo_id.as_uuid(),
+            subject: value.subject,
+            title: value.title,
+            intent_sha: value.intent_sha,
+            spec_sha: value.spec_sha,
+            status: value.status,
+            next_sequence: value.next_sequence,
+            created_at: value.created_at,
+            updated_at: value.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ConversationEventOutput {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub sequence: i64,
+    pub client_event_id: String,
+    pub kind: String,
+    pub actor_subject: String,
+    pub payload: serde_json::Value,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<ConversationEvent> for ConversationEventOutput {
+    fn from(value: ConversationEvent) -> Self {
+        Self {
+            id: value.id,
+            session_id: value.session_id,
+            sequence: value.sequence,
+            client_event_id: value.client_event_id,
+            kind: value.kind,
+            actor_subject: value.actor_subject,
+            payload: value.payload,
+            created_at: value.created_at,
+        }
+    }
 }
 
 impl AgentGateway {
@@ -5729,7 +5826,7 @@ pub struct SemanticCommitHit {
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "create_conversation_session", path: None, resource_ref: "" }).await?;
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
         let session = conversations
-            .create_session(metadata::NewConversationSession { repo_id, subject: claims.subject, title: params.title })
+            .create_session(metadata::NewConversationSession { repo_id, subject: claims.subject, title: params.title, intent_sha: params.intent_sha, spec_sha: params.spec_sha })
             .await
             .map_err(Self::map_conversation_error)?;
         Ok(Json(session.into()))
@@ -5774,6 +5871,54 @@ pub struct SemanticCommitHit {
             .append_event(metadata::NewConversationEvent { session_id: params.session_id, client_event_id: params.client_event_id, kind: params.kind, actor_subject: claims.subject, payload: params.payload })
             .await
             .map_err(Self::map_conversation_error)?;
+        Ok(Json(event.into()))
+    }
+
+
+    #[tool(name = "submit_conversation_action", description = "Submit a typed clarification, approval, risk approval, or acceptance action for an exact conversation version")]
+    async fn submit_conversation_action(
+        &self,
+        Parameters(params): Parameters<ConversationActionParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ConversationEventOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall {
+            repo_id,
+            action: Action::Write,
+            tool: "submit_conversation_action",
+            path: None,
+            resource_ref: "",
+        }).await?;
+        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        if params.client_event_id.trim().is_empty() {
+            return Err(McpError::invalid_request("client_event_id must not be empty", None));
+        }
+        if !matches!(params.action.as_str(), "clarification" | "approval" | "risk_approval" | "acceptance") {
+            return Err(McpError::invalid_request("action must be clarification, approval, risk_approval, or acceptance", None));
+        }
+        if session.subject != claims.subject {
+            return Err(McpError::invalid_request("conversation session belongs to another subject", None));
+        }
+        if session.intent_sha.as_deref() != Some(params.intent_sha.as_str())
+            || session.spec_sha.as_deref() != Some(params.spec_sha.as_str())
+        {
+            return Err(McpError::invalid_request("conversation action version does not match the session", None));
+        }
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let payload = serde_json::json!({
+            "action": params.action,
+            "intent_sha": params.intent_sha,
+            "spec_sha": params.spec_sha,
+            "payload": params.payload,
+        });
+        let (event, _) = conversations.append_event(NewConversationEvent {
+            session_id: params.session_id,
+            client_event_id: params.client_event_id,
+            kind: "request".to_string(),
+            actor_subject: claims.subject,
+            payload,
+        }).await.map_err(Self::map_conversation_error)?;
         Ok(Json(event.into()))
     }
 
