@@ -119,7 +119,7 @@ use metadata::{
 use state::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use storage::{ForkAwareRepositoryStorage, LocalFilesystemRepositoryStorage};
+use storage::{ForkAwareRepositoryStorage, LocalFilesystemRepositoryStorage, QuorumRepositoryStorage};
 
 /// A real, client-reported OOM blocker (`tasks/impr_and_errors.md`),
 /// root-caused via a real `malloc_trim(0)` measurement, not assumed:
@@ -699,6 +699,31 @@ async fn async_main(cfg: AppConfig) {
     // config-driven field this deliberately unparameterized function
     // doesn't take.
     state.availability.mark_identity_state_stale(keycloak.started_on_persisted_state());
+
+    // REQ-AVAIL-003: an explicit multi-root profile opts into local
+    // repository copies with synchronous pre-receive quorum acknowledgement.
+    // The empty setting deliberately preserves the existing shared-FS mode
+    // for small deployments.
+    let replica_roots: Vec<PathBuf> = cfg
+        .git_replica_roots
+        .split(',')
+        .map(str::trim)
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if !replica_roots.is_empty() {
+        let storage = QuorumRepositoryStorage::new(replica_roots.clone(), cfg.git_replica_quorum)
+            .unwrap_or_else(|error| panic!("invalid git repository replication configuration: {error}"));
+        let backend_storage = QuorumRepositoryStorage::new(replica_roots, cfg.git_replica_quorum)
+            .unwrap_or_else(|error| panic!("invalid git repository replication configuration: {error}"));
+        tracing::info!(
+            roots = cfg.git_replica_roots.as_str(),
+            quorum = cfg.git_replica_quorum,
+            "git repository quorum replication enabled"
+        );
+        state.storage = Arc::new(ForkAwareRepositoryStorage::new(storage));
+        state.git_backend = Arc::new(GitBinaryBackend::new(ForkAwareRepositoryStorage::new(backend_storage)));
+    }
     state.git_clone_base_url = cfg.git_clone_base_url.clone();
     state.kata_runtime_class = cfg.kata_runtime_class.clone();
     // NF-1 (`tasks/new_features_plan.md`): comma-separated, matching
