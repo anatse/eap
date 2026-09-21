@@ -53,8 +53,10 @@ up() {
         *) echo "could not resolve imported worker image digest for $worker_image" >&2; exit 1 ;;
     esac
 
-    profile_catalog=$(jq -cn --arg image "${worker_image%@*}@${worker_digest}" \
-        '{profiles:[{id:"continuity-worker",version:1,ready:true,capabilities:[],allowed_tools:[],isolation:"standard",image_digest:$image,service_account:"managed-agent-worker",cpu_limit:"250m",memory_limit:"256Mi",deadline_seconds:300}]}')
+    worker_capabilities=${AGENT_WORKER_CAPABILITIES:-mvp,managed-agent-execution}
+    worker_capabilities_json=$(printf '%s' "$worker_capabilities" | jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+    profile_catalog=$(jq -cn --arg image "${worker_image%@*}@${worker_digest}" --argjson capabilities "$worker_capabilities_json" \
+        '{profiles:[{id:"continuity-worker",version:1,ready:true,capabilities:$capabilities,allowed_tools:[],isolation:"standard",image_digest:$image,service_account:"managed-agent-worker",cpu_limit:"250m",memory_limit:"256Mi",deadline_seconds:300}]}')
 
     kubectl -n "$namespace" create configmap agent-controller-config \
         --from-literal=worker-platform-base-url="$worker_base_url" \
