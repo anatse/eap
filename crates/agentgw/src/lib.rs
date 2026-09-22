@@ -757,6 +757,10 @@ pub struct AgentGateway {
     /// it at all (see that module's own doc for the full reasoning).
     task_references: Arc<dyn TaskReferenceRepository>,
     task_tracker: Arc<dyn TaskTrackerConnector>,
+    /// `delete_branch`'s own dependency, for the identical
+    /// `allowed_pushers` `team:` resolution `auth::branch_protection::
+    /// evaluate_ref_updates` already needs on the REST side.
+    keycloak: Arc<auth::keycloak_admin::KeycloakAdminClient>,
     /// NF-1 (`tasks/new_features_plan.md`): the only images
     /// `validate_proposed_change` will run. Config-driven, never
     /// caller-supplied. Changed by operator request (2026-09-07) from
@@ -954,6 +958,7 @@ impl AgentGateway {
         kata_runtime_class: Option<String>,
         task_references: Arc<dyn TaskReferenceRepository>,
         task_tracker: Arc<dyn TaskTrackerConnector>,
+        keycloak: Arc<auth::keycloak_admin::KeycloakAdminClient>,
         image_allowlist: Vec<String>,
         check_runs: Arc<dyn CheckRunRepository>,
         agent_tasks: Arc<dyn AgentTaskRepository>,
@@ -987,6 +992,7 @@ impl AgentGateway {
             kata_runtime_class,
             task_references,
             task_tracker,
+            keycloak,
             image_allowlist,
             check_runs,
             agent_tasks,
@@ -4356,6 +4362,34 @@ pub struct ProposeFileChangeOutput {
     pub branch: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DeleteBranchParams {
+    pub repo_id: Uuid,
+    /// The branch's short name (`"agent/claude/some-topic"`, never
+    /// `refs/heads/...`) -- the same shape `new_branch` on
+    /// `propose_file_change` takes.
+    pub branch: String,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
+    #[serde(default)]
+    pub repository_change_id: Option<Uuid>,
+    #[serde(default)]
+    pub agent_task_id: Option<Uuid>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DeleteBranchOutput {
+    pub branch: String,
+    /// The commit the branch pointed at just before deletion -- for the
+    /// caller's own record, since after this call `branch` no longer
+    /// resolves to anything.
+    pub deleted_commit: String,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct CommitWorkspaceChangesOutput {
     pub workspace_id: Uuid,
@@ -7117,6 +7151,95 @@ impl AgentGateway {
         Ok(Json(ProposeFileChangeOutput { commit: commit.to_string(), branch: params.new_branch }))
     }
 
+    /// The architectural gap named live during `mvp-ai-programming-path`
+    /// (`propose_file_change`'s own diff mode) closed a class of accidental
+    /// content corruption; this closes the matching cleanup gap it left
+    /// open -- an agent could create a throwaway branch (a `propose_file_change`
+    /// call gone stale, a live-check like this tool's own test) but had no
+    /// MCP path to remove it again, only a raw `git push --delete` this
+    /// platform's own working agreement forbids (it carries no Agent Run
+    /// trace and bypasses `agent-writes-carry-their-trace` entirely).
+    ///
+    /// Enforces the *exact* rejection matrix a real `git push --delete` and
+    /// `DELETE /repos/{id}/branches/{name}` already do --
+    /// `auth::branch_protection::evaluate_ref_updates`, not a second,
+    /// potentially-diverging copy of it: a protected branch (the default
+    /// branch, or any pattern with `block_direct_push`/`block_force_push`
+    /// set) is refused unless the caller holds `admin` or is a listed
+    /// `allowed_pushers` — deleting is exactly as governed as force-pushing,
+    /// never a lesser action. The CAS is real: the branch's own current tip
+    /// is read fresh and passed as `old` to `update_ref`, so a branch that
+    /// moved between the read and the delete fails atomically rather than
+    /// deleting whatever the caller merely *remembered* the tip to be.
+    #[tool(
+        name = "delete_branch",
+        description = "Delete a branch, governed by the same branch-protection rule a real `git push --delete` obeys -- refused for the default branch or any protected pattern unless the caller holds admin or is a listed allowed pusher."
+    )]
+    async fn delete_branch(&self, Parameters(params): Parameters<DeleteBranchParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<DeleteBranchOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "delete_branch", None).await?;
+
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
+        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
+        let trace_policy_source = self
+            .enforce_agent_write_trace(repo_id, kind, params.agent_run_id, params.repository_change_id, params.agent_task_id)
+            .await?;
+
+        if params.branch.is_empty() {
+            return Err(McpError::invalid_request("branch must not be empty", None));
+        }
+        let ref_name = format!("refs/heads/{}", params.branch);
+        let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
+        let Some(current) = refs.iter().find(|r| r.name == ref_name) else {
+            return Err(McpError::invalid_request(format!("branch {:?} not found", params.branch), None));
+        };
+        let current_target = current.target.clone();
+
+        let update = auth::branch_protection::RefUpdate { old: current_target.to_string(), new: "0".repeat(40), refname: ref_name.clone() };
+        match auth::branch_protection::evaluate_ref_updates(
+            self.branch_protection.as_ref(),
+            self.git_backend.as_ref(),
+            self.authorizer.as_ref(),
+            &self.keycloak,
+            repo_id,
+            &claims.subject,
+            std::slice::from_ref(&update),
+            None,
+        )
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to evaluate branch protection: {e}"), None))?
+        {
+            auth::branch_protection::RefUpdateDecision::Allowed => {}
+            auth::branch_protection::RefUpdateDecision::Denied(rejection) => {
+                return Err(McpError::invalid_request(
+                    format!("branch protection: {} matches protected pattern {:?}; admin required", rejection.refname, rejection.pattern),
+                    None,
+                ));
+            }
+        }
+
+        let zero = common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex");
+        self.git_backend
+            .update_ref(repo_id, &ref_name, current_target.clone(), zero)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to delete branch {:?} (it may have moved): {e}", params.branch), None))?;
+
+        let meta = ProvenanceMeta {
+            model_id: params.model_id.clone(),
+            session_id: Self::session_id_header(&parts),
+            prompt_hash: params.prompt_hash.clone(),
+            repository_change_id: params.repository_change_id,
+            agent_task_id: params.agent_task_id,
+            agent_run_id: params.agent_run_id,
+            trace_policy_source,
+            ..Default::default()
+        };
+        self.record_provenance(repo_id, &claims.subject, kind, "delete_branch", &params.branch, None, &meta).await;
+
+        Ok(Json(DeleteBranchOutput { branch: params.branch, deleted_commit: current_target.to_string() }))
+    }
+
     /// Adds the next commit to a branch owned by a durable coordinated
     /// workspace. Unlike `propose_file_change`, this operation is allowed to
     /// move one existing ref, but only after resolving that ref from the
@@ -9365,6 +9488,758 @@ impl AgentGateway {
         let blocked = self.agent_tasks.list_blocked_by(params.task_id).await.map_err(Self::map_task_error)?;
         Ok(Json(ListDependencyTasksOutput { tasks: self.filter_readable_tasks(&claims, repo_id, blocked).await }))
     }
+
+    /// Lists every repository the calling identity may read — the exact
+    /// ACL-filtered shape `apps/server::repos::list_repos` already
+    /// established (list every id, then `Authorizer::enforce` per one,
+    /// skip what's denied), reused here rather than re-invented so this
+    /// tool inherits that same, already-tested filtering behavior rather
+    /// than a second implementation of it that could silently drift.
+    #[tool(name = "list_repositories", description = "List repositories the authenticated caller may read")]
+    async fn list_repositories(
+        &self,
+        Parameters(ListRepositoriesParams {}): Parameters<ListRepositoriesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListRepositoriesOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "list_repositories")?;
+
+        let ids = self
+            .metadata
+            .list_all_repository_ids()
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list repositories: {e}"), None))?;
+
+        let mut repositories = Vec::new();
+        for id in ids {
+            if self.authorizer.enforce(&claims, Resource::Repository(id), Action::Read).await.is_err() {
+                continue;
+            }
+            match self.metadata.get_repository(id).await {
+                Ok(repo) => repositories.push(RepositorySummary { id: id.as_uuid(), path: repo.path.to_string() }),
+                // Same "listed a moment ago, gone since -- skip it, don't
+                // fail the whole listing" race `list_repos` itself accepts.
+                Err(_) => continue,
+            }
+        }
+
+        Ok(Json(ListRepositoriesOutput { repositories }))
+    }
+
+    /// Phase 9/9c-1: list the current projected capabilities of a
+    /// repository. This is a read of the platform's parsed OpenSpec model,
+    /// not a fresh markdown parse, so the agent also sees source health and
+    /// the last-good SHA when a later push was malformed.
+    #[tool(name = "list_capabilities", description = "List the projected OpenSpec capabilities in a repository, including projection health")]
+    async fn list_capabilities(
+        &self,
+        Parameters(params): Parameters<ListCapabilitiesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListCapabilitiesOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_capabilities", path: None, resource_ref: "" }).await?;
+        // Task 1.6: an implementation repository resolves to its System's own
+        // specification, so an agent never has to know where the specs live.
+        // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
+        let stored = self
+            .spec
+            .resolve_specs_for(repo_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve the spec projection: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("neither this repository nor its System has a projected OpenSpec tree", None))?;
+        let capabilities = stored
+            .capabilities
+            .into_iter()
+            .map(|capability| CapabilitySummary {
+                key: capability.id,
+                title: capability.title,
+                purpose: capability.purpose,
+                requirement_count: capability.requirements.len(),
+            })
+            .collect();
+        Ok(Json(ListCapabilitiesOutput {
+            system_id: stored.system_id,
+            source_sha: stored.source_sha,
+            last_good_sha: stored.last_good_sha,
+            parse_error: stored.parse_error,
+            system_registration_out_of_date: stored.system_registration_out_of_date,
+            capabilities,
+        }))
+    }
+
+    /// Phase 9/9c-1: resolve one stable requirement id from the projected
+    /// model, returning its scenarios and owning capability so the agent can
+    /// use the requirement as a traceability root without reading markdown.
+    #[tool(name = "get_requirement", description = "Read one projected OpenSpec requirement by stable or provisional id")]
+    async fn get_requirement(
+        &self,
+        Parameters(params): Parameters<GetRequirementParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetRequirementOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_requirement", path: None, resource_ref: "" }).await?;
+        // Task 1.6: an implementation repository resolves to its System's own
+        // specification, so an agent never has to know where the specs live.
+        // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
+        let stored = self
+            .spec
+            .resolve_specs_for(repo_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve the spec projection: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("neither this repository nor its System has a projected OpenSpec tree", None))?;
+        let found = stored.capabilities.iter().find_map(|capability| {
+            capability
+                .requirements
+                .iter()
+                .find(|requirement| requirement.id.as_str() == params.requirement_key)
+                .map(|requirement| (capability.id.as_str(), requirement))
+        });
+        let Some((capability_key, requirement)) = found else {
+            return Err(McpError::invalid_request(format!("no requirement {:?} exists in the current projection", params.requirement_key), None));
+        };
+        Ok(Json(GetRequirementOutput {
+            requirement: RequirementOutput {
+                id: requirement.id.as_str().to_string(),
+                is_stable: requirement.id.is_stable(),
+                name: requirement.name.clone(),
+                text: requirement.text.clone(),
+                scenarios: requirement.scenarios.iter().map(|scenario| ScenarioOutput { name: scenario.name.clone(), text: scenario.text.clone() }).collect(),
+                capability_key: capability_key.to_string(),
+            },
+        }))
+    }
+
+    #[tool(
+        name = "get_working_agreement",
+        description = "Get this repository's own working agreement (rules, project context, and how to work with the tools) before doing anything else -- optionally scoped to one artifact type"
+    )]
+    async fn get_working_agreement(
+        &self,
+        Parameters(params): Parameters<GetWorkingAgreementParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetWorkingAgreementOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_working_agreement", path: Some("openspec/config.yaml"), resource_ref: "" }).await?;
+
+        let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let blob = self.git_backend.read_blob_at_path(repo_id, oid, "openspec/config.yaml").await.map_err(|e| McpError::internal_error(format!("failed to read openspec/config.yaml: {e}"), None))?;
+        // No file at all is the same "nothing declared" case as a file
+        // present but empty -- both parse to the same
+        // `WorkingAgreementConfig::default()` (spec::config's own doc).
+        let config = match blob {
+            Some(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| McpError::invalid_request("openspec/config.yaml is not valid UTF-8", None))?;
+                spec::parse_config(&text).map_err(|e| McpError::invalid_request(format!("openspec/config.yaml is malformed: {e}"), None))?
+            }
+            None => spec::WorkingAgreementConfig::default(),
+        };
+
+        let working_agreement = metadata::PostgresWorkingAgreementDeclarationRepository::new(self.db_pool.clone());
+        let layers = working_agreement_layers(config, &working_agreement, repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve the platform-side working agreement: {e}"), None))?;
+        // The one place this shape is assembled -- shared verbatim with
+        // `GET /repos/{id}/working-agreement` so the tool and the route
+        // cannot word the same answer two ways (REQ-AGENT-SDD-032).
+        let resolved = spec::resolve_agreement_layered(&layers, params.artifact_type.as_deref());
+
+        Ok(Json(GetWorkingAgreementOutput {
+            repo_id: params.repo_id,
+            context_source: resolved.context_provenance.map(WorkingAgreementProvenance::from),
+            context: resolved.context,
+            rule: resolved.rule.map(|rule| WorkingAgreementRuleOutput { artifact_type: rule.artifact_type, text: rule.text, source: rule.provenance.into() }),
+            available_artifact_types: resolved
+                .available_artifact_types
+                .into_iter()
+                .map(|t| WorkingAgreementArtifactTypeOutput { artifact_type: t.artifact_type, source: t.provenance.into() })
+                .collect(),
+            has_agreement: resolved.has_agreement,
+            incomplete_reason: resolved.incomplete_reason,
+        }))
+    }
+
+    /// Phase 9g-3: return the same factual impact result exposed by REST.
+    /// The shared service applies repository ACLs independently and never
+    /// guesses from names, embeddings, or source imports.
+    #[tool(name = "get_impact", description = "Find architecture and submodule repositories affected by a repository change")]
+    async fn get_impact(
+        &self,
+        Parameters(params): Parameters<GetImpactParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ImpactAnalysisOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "get_impact")?;
+        let result = self
+            .impact_analysis
+            .analyze(&claims, RepoId::new(params.repo_id), &params.path)
+            .await
+            .map_err(|error| match error {
+                common::Error::Forbidden(_) => McpError::invalid_request("impact target is not readable", None),
+                other => McpError::internal_error(format!("impact analysis failed: {other}"), None),
+            })?;
+        Ok(Json(result))
+    }
+
+    /// Phase 9/9c-1: list System-level changes from the SPEC projection.
+    /// Authorization is deliberately on the System, not on every scoped
+    /// implementation repository: scope is the object the agent is reading.
+    #[tool(name = "list_spec_changes", description = "List projected OpenSpec changes for a System")]
+    async fn list_spec_changes(
+        &self,
+        Parameters(params): Parameters<ListSpecChangesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListSpecChangesOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "list_spec_changes").await?;
+        let changes = self
+            .spec
+            .get_changes(params.system_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list spec changes: {e}"), None))?;
+        Ok(Json(ListSpecChangesOutput {
+            changes: changes
+                .into_iter()
+                .map(|change| SpecChangeSummaryOutput {
+                    slug: change.slug,
+                    title: change.title,
+                    created_from_sha: change.created_from_sha,
+                    archived_at: change.archived_at,
+                    delta_count: change.delta_count,
+                    task_count: change.task_count,
+                })
+                .collect(),
+        }))
+    }
+
+    /// Phase 9/9c-1: read a complete System-level change, including its
+    /// declared scope, mutable execution rows and immutable snapshots.
+    #[tool(name = "get_spec_change", description = "Read one projected OpenSpec change with scope, repository lifecycle and immutable snapshots")]
+    async fn get_spec_change(
+        &self,
+        Parameters(params): Parameters<GetSpecChangeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetSpecChangeOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_spec_change").await?;
+        let change = self
+            .spec
+            .get_change(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let mut lifecycle = Vec::with_capacity(repository_changes.len());
+        for row in repository_changes {
+            lifecycle.push(
+                self.spec
+                    .reconcile_repository_change(params.system_id, &params.slug, row.repo_id)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to reconcile repository change: {e}"), None))?,
+            );
+        }
+        let snapshots = self
+            .spec
+            .list_change_snapshots(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read change snapshots: {e}"), None))?;
+        Ok(Json(GetSpecChangeOutput {
+            slug: change.slug,
+            title: change.title,
+            proposal: change.proposal,
+            created_from_sha: change.created_from_sha,
+            archived_at: change.archived_at,
+            deltas: change
+                .deltas
+                .into_iter()
+                .map(|delta| SpecChangeDeltaOutput {
+                    capability_key: delta.capability_key,
+                    requirement_key: delta.requirement_key,
+                    operation: format!("{:?}", delta.operation).to_uppercase(),
+                    name: delta.name,
+                    text: delta.text,
+                })
+                .collect(),
+            tasks: change
+                .tasks
+                .into_iter()
+                .map(|task| SpecChangeTaskOutput { section: task.section, number: task.number, text: task.text, done: task.done })
+                .collect(),
+            scope: lifecycle.iter().map(|progress| progress.repository_change.repo_id.as_uuid()).collect(),
+            repository_changes: lifecycle
+                .into_iter()
+                .map(|progress| {
+                    let blockers = lifecycle_blockers(&progress);
+                    let repository_change = progress.repository_change;
+                    RepositoryChangeOutput {
+                    id: repository_change.id,
+                    spec_change_id: repository_change.spec_change_id,
+                    repo_id: repository_change.repo_id.as_uuid(),
+                    status: repository_change.status.as_str().to_string(),
+                    task_count: progress.task_count,
+                    completed_task_count: progress.completed_task_count,
+                    artifact_count: progress.artifact_count,
+                    verified_artifact_count: progress.verified_artifact_count,
+                    merge_request_count: progress.merge_request_count,
+                    merged_merge_request_count: progress.merged_merge_request_count,
+                    blockers,
+                    }
+                })
+                .collect(),
+            snapshots: snapshots
+                .into_iter()
+                .map(|snapshot| ChangeSnapshotOutput {
+                    spec_change_id: snapshot.spec_change_id,
+                    repo_id: snapshot.repo_id.as_uuid(),
+                    base_sha: snapshot.base_sha,
+                    taken_at: snapshot.taken_at,
+                })
+                .collect(),
+        }))
+    }
+
+    /// Phase 9e: read the complete trace for a System-level change. The
+    /// System permission reveals the requirement deltas, while every
+    /// implementation repository is filtered independently before its tasks
+    /// or agent artifacts are loaded. This makes the trace useful to a
+    /// coordinator without turning a System membership into repository read
+    /// access.
+    #[tool(name = "get_change_trace", description = "Trace a System change from requirement deltas through repository changes and adopted agent tasks to commits and Merge Requests")]
+    async fn get_change_trace(
+        &self,
+        Parameters(params): Parameters<GetChangeTraceParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetChangeTraceOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_change_trace").await?;
+
+        let change = self
+            .spec
+            .get_change(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+
+        let mut repositories = Vec::new();
+        for repository_change in repository_changes {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
+                continue;
+            }
+            let tasks = self
+                .agent_tasks
+                .list_for_repo(repository_change.repo_id, None)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to read agent tasks: {e}"), None))?
+                .into_iter()
+                .filter(|task| task.repository_change_id == Some(repository_change.id))
+                .map(AgentTaskOutput::from)
+                .collect();
+            let artifacts: Vec<ChangeTraceArtifactOutput> = sqlx::query_as(
+                "SELECT action, resource_ref, subject, token_kind, created_at, repository_change_id, agent_task_id, commit_sha, merge_request_id \
+                 FROM agent_provenance WHERE repository_change_id = $1 ORDER BY created_at",
+            )
+            .bind(repository_change.id)
+            .fetch_all(&self.db_pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read agent trace artifacts: {e}"), None))?;
+            repositories.push(ChangeTraceRepositoryOutput {
+                repo_id: repository_change.repo_id.as_uuid(),
+                repository_change_id: repository_change.id,
+                status: repository_change.status.as_str().to_string(),
+                tasks,
+                artifacts,
+            });
+        }
+
+        Ok(Json(GetChangeTraceOutput {
+            system_id: params.system_id,
+            slug: change.slug,
+            requirements: change
+                .deltas
+                .into_iter()
+                .map(|delta| SpecChangeDeltaOutput {
+                    capability_key: delta.capability_key,
+                    requirement_key: delta.requirement_key,
+                    operation: format!("{:?}", delta.operation).to_uppercase(),
+                    name: delta.name,
+                    text: delta.text,
+                })
+                .collect(),
+            repositories,
+        }))
+    }
+
+    #[tool(
+        name = "adopt_spec_change",
+        description = "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This is what makes a task show up nested under its own tasks.md line in the spec view -- create_task does NOT do this, it creates an unrelated, unlinked task. Call this after tasks.md exists in git, before claim_task/create_agent_run for that work."
+    )]
+    async fn adopt_spec_change(
+        &self,
+        Parameters(params): Parameters<AdoptSpecChangeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<AdoptSpecChangeOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Write, "adopt_spec_change").await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "adopt_spec_change", path: None, resource_ref: "" }).await?;
+
+        let repository_change = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?
+            .into_iter()
+            .find(|row| row.repo_id == repo_id)
+            .ok_or_else(|| McpError::invalid_request(format!("repository {repo_id} is not in change {:?} scope", params.slug), None))?;
+
+        let tasks = self
+            .agent_tasks
+            .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &params.slug, &claims.subject)
+            .await
+            .map_err(Self::map_task_error)?;
+        if tasks.is_empty() {
+            return Err(McpError::invalid_request("the change has no tasks to adopt", None));
+        }
+        let active = self
+            .spec
+            .mark_repository_change_in_progress(params.system_id, &params.slug, repo_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to start repository change: {e}"), None))?;
+        Ok(Json(AdoptSpecChangeOutput {
+            repo_id: repo_id.as_uuid(),
+            repository_change_id: active.id,
+            repository_change_status: active.status.as_str().to_string(),
+            tasks: tasks.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    #[tool(
+        name = "ensure_operations_change",
+        description = "Establish (idempotently) this repository's standing 'operations' change -- the home for ad-hoc agent work (tests, infra, tooling) that has no behaviour-contract change and no openspec/changes/<slug>/ directory. Returns its repository_change_id; create a task under it per work item with create_task, then create_agent_run, so an agent write carries its trace."
+    )]
+    async fn ensure_operations_change(
+        &self,
+        Parameters(params): Parameters<EnsureOperationsChangeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<EnsureOperationsChangeOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "ensure_operations_change", path: None, resource_ref: "" }).await?;
+        let operations = self
+            .spec
+            .ensure_operations_change(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to ensure the operations change: {e}"), None))?;
+        Ok(Json(EnsureOperationsChangeOutput { repo_id: params.repo_id, repository_change_id: operations.id }))
+    }
+
+    /// Phase 9/9c-3: gives a coordinator one traceability-aware view of the
+    /// adopted queue for a System change. Repository ACLs are applied to each
+    /// group independently, so System visibility cannot be used to enumerate
+    /// tasks from an implementation repository the caller cannot read.
+    #[tool(name = "list_change_tasks", description = "List adopted agent tasks for a System change, grouped by readable repository")]
+    async fn list_change_tasks(
+        &self,
+        Parameters(params): Parameters<ListChangeTasksParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListChangeTasksOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "list_change_tasks").await?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let mut repositories = Vec::new();
+        for repository_change in repository_changes {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
+                continue;
+            }
+            let tasks = self
+                .agent_tasks
+                .list_for_repo(repository_change.repo_id, None)
+                .await
+                .map_err(Self::map_task_error)?
+                .into_iter()
+                .filter(|task| task.repository_change_id == Some(repository_change.id))
+                .map(Into::into)
+                .collect();
+            repositories.push(ChangeRepositoryTasksOutput {
+                repo_id: repository_change.repo_id.as_uuid(),
+                repository_change_id: repository_change.id,
+                repository_change_status: repository_change.status.as_str().to_string(),
+                tasks,
+            });
+        }
+        Ok(Json(ListChangeTasksOutput { slug: params.slug, repositories }))
+    }
+
+    /// Phase 9/9d-1: reports whether each readable implementation repository
+    /// in a System change still points at its immutable snapshot baseline.
+    /// This deliberately performs live Git reads instead of trusting a
+    /// cached commit-index row: a workspace coordinator needs the current
+    /// branch tip, including changes that arrived after the snapshot.
+    #[tool(name = "get_workspace_status", description = "Compare readable repositories in a System change with their immutable snapshot baselines")]
+    async fn get_workspace_status(
+        &self,
+        Parameters(params): Parameters<GetWorkspaceStatusParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetWorkspaceStatusOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_workspace_status").await?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let snapshots = self
+            .spec
+            .list_change_snapshots(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace snapshot: {e}"), None))?;
+        let baselines: HashMap<Uuid, String> = snapshots.into_iter().map(|snapshot| (snapshot.repo_id.as_uuid(), snapshot.base_sha)).collect();
+        let mut repositories = Vec::new();
+        for repository_change in repository_changes {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
+                continue;
+            }
+            let default_branch = self
+                .git_backend
+                .resolve_head(repository_change.repo_id)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to resolve repository default branch: {e}"), None))?;
+            let current_sha = if let Some(branch) = &default_branch {
+                let ref_name = format!("refs/heads/{branch}");
+                self.git_backend
+                    .list_refs(repository_change.repo_id)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to list repository refs: {e}"), None))?
+                    .into_iter()
+                    .find(|reference| reference.name == ref_name)
+                    .map(|reference| reference.target.to_string())
+            } else {
+                None
+            };
+            let baseline_sha = baselines.get(&repository_change.repo_id.as_uuid()).cloned();
+            let diverged = workspace_diverged(baseline_sha.as_deref(), current_sha.as_deref());
+            repositories.push(WorkspaceRepositoryStatusOutput {
+                repo_id: repository_change.repo_id.as_uuid(),
+                repository_change_id: repository_change.id,
+                repository_change_status: repository_change.status.as_str().to_string(),
+                default_branch,
+                baseline_sha,
+                current_sha,
+                diverged,
+            });
+        }
+        Ok(Json(GetWorkspaceStatusOutput { slug: params.slug, repositories }))
+    }
+
+    #[tool(name = "create_workspace", description = "Create or resume a durable coordinated workspace with one baseline branch per repository in a System change")]
+    async fn create_workspace(
+        &self,
+        Parameters(params): Parameters<CreateWorkspaceParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<CreateWorkspaceOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Write, "create_workspace").await?;
+        validate_workspace_component(&params.workspace_key, "workspace_key")?;
+        let branch_prefix = params.branch_prefix.unwrap_or_else(|| "agent/workspace".to_string());
+        validate_workspace_branch_prefix(&branch_prefix)?;
+        if self.spec.get_change(params.system_id, &params.slug).await.map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?.is_none() {
+            return Err(McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None));
+        }
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+            .bind(params.system_id).bind(&params.slug).fetch_one(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve spec change identity: {e}"), None))?;
+        let repository_changes = self.spec.list_repository_changes(params.system_id, &params.slug).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace scope: {e}"), None))?;
+        if repository_changes.is_empty() {
+            return Err(McpError::invalid_request("this change has no implementation repositories in scope", None));
+        }
+        let snapshots = self.spec.list_change_snapshots(params.system_id, &params.slug).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace snapshots: {e}"), None))?;
+        let baselines: HashMap<Uuid, String> = snapshots.into_iter().map(|snapshot| (snapshot.repo_id.as_uuid(), snapshot.base_sha)).collect();
+        let workspace_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) \
+             VALUES ($1, $2, $3, $4, $5, 'CREATING', $6) \
+             ON CONFLICT (system_id, spec_change_id, workspace_key) DO UPDATE SET updated_at = now() RETURNING id",
+        ).bind(Uuid::new_v4()).bind(params.system_id).bind(spec_change_id).bind(&params.workspace_key).bind(&branch_prefix).bind(&claims.subject)
+            .fetch_one(&self.db_pool).await.map_err(|e| McpError::internal_error(format!("failed to create workspace identity: {e}"), None))?;
+        let stored_prefix: String = sqlx::query_scalar("SELECT branch_prefix FROM agent_workspace WHERE id = $1").bind(workspace_id).fetch_one(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace identity: {e}"), None))?;
+        if stored_prefix != branch_prefix {
+            return Err(McpError::invalid_request(format!("workspace_key {:?} already belongs to a workspace with branch_prefix {:?}", params.workspace_key, stored_prefix), None));
+        }
+        let branch_name = format!("{stored_prefix}/{}/{}", params.slug, params.workspace_key);
+        for repository_change in &repository_changes {
+            sqlx::query(
+                "INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, baseline_sha, status) \
+                 VALUES ($1, $2, $3, $4, $5, 'PENDING') \
+                 ON CONFLICT (workspace_id, repo_id) DO UPDATE SET baseline_sha = COALESCE(agent_workspace_repository.baseline_sha, EXCLUDED.baseline_sha), updated_at = now()",
+            ).bind(workspace_id).bind(repository_change.id).bind(repository_change.repo_id.as_uuid()).bind(&branch_name).bind(baselines.get(&repository_change.repo_id.as_uuid()))
+                .execute(&self.db_pool).await.map_err(|e| McpError::internal_error(format!("failed to record workspace repository: {e}"), None))?;
+        }
+        for repository_change in &repository_changes {
+            let repo_id = repository_change.repo_id;
+            let baseline = baselines.get(&repo_id.as_uuid()).cloned();
+            if let Err(error) = self.create_or_resume_workspace_branch(&claims, workspace_id, repo_id, &branch_name, baseline.as_deref()).await {
+                self.record_workspace_branch_failure(workspace_id, repo_id, &error).await?;
+            }
+        }
+        let output = self.read_workspace_output(workspace_id).await?;
+        Ok(Json(CreateWorkspaceOutput { workspace_id: output.workspace_id, system_id: output.system_id, slug: output.slug, status: output.status, repositories: output.repositories }))
+    }
+
+    #[tool(name = "get_workspace", description = "Read a durable coordinated workspace and the branch result for each repository")]
+    async fn get_workspace(
+        &self,
+        Parameters(params): Parameters<GetWorkspaceParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetWorkspaceOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let system_id: Uuid = sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1").bind(params.workspace_id).fetch_optional(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve workspace: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no workspace {} exists", params.workspace_id), None))?;
+        self.authorize_system_tool(&claims, system_id, Action::Read, "get_workspace").await?;
+        Ok(Json(self.read_workspace_output_for_claims(&claims, params.workspace_id).await?))
+    }
+
+    #[tool(name = "get_workspace_context", description = "Return changed files and linked agent tasks for each readable repository in a coordinated workspace")]
+    async fn get_workspace_context(
+        &self,
+        Parameters(params): Parameters<GetWorkspaceContextParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetWorkspaceContextOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let system_id: Uuid = sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1").bind(params.workspace_id).fetch_optional(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve workspace: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no workspace {} exists", params.workspace_id), None))?;
+        self.authorize_system_tool(&claims, system_id, Action::Read, "get_workspace_context").await?;
+        let workspace = self.read_workspace_output_for_claims(&claims, params.workspace_id).await?;
+        let mut repositories = Vec::with_capacity(workspace.repositories.len());
+        for branch in workspace.repositories {
+            let repo_id = RepoId::new(branch.repo_id);
+            let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to inspect workspace repository {repo_id}: {e}"), None))?;
+            let current_oid = refs.iter().find(|reference| reference.name == format!("refs/heads/{}", branch.branch_name)).map(|reference| reference.target.clone());
+            let (files, truncated) = match (branch.baseline_sha.as_deref(), current_oid.as_ref()) {
+                (Some(baseline), Some(current)) if baseline != current.to_string() => {
+                    let baseline_oid = common::Oid::new(baseline.to_string()).map_err(|_| McpError::internal_error(format!("workspace baseline for repository {repo_id} is not a valid oid"), None))?;
+                    let diff = self.git_backend.diff_tree(repo_id, baseline_oid, current.clone(), git::DiffBudget::default()).await
+                        .map_err(|e| McpError::internal_error(format!("failed to compute workspace diff for repository {repo_id}: {e}"), None))?;
+                    (diff.files.into_iter().map(FileChangeSummary::from).collect(), diff.truncated)
+                }
+                _ => (Vec::new(), false),
+            };
+            let tasks = self.agent_tasks.list_for_repo(repo_id, None).await.map_err(Self::map_task_error)?.into_iter()
+                .filter(|task| task.repository_change_id == Some(branch.repository_change_id)).map(AgentTaskOutput::from).collect();
+            repositories.push(WorkspaceRepositoryContextOutput { repo_id: branch.repo_id, repository_change_id: branch.repository_change_id, branch_name: branch.branch_name, baseline_sha: branch.baseline_sha, current_sha: current_oid.map(|oid| oid.to_string()), status: branch.status, files, truncated, tasks });
+        }
+        Ok(Json(GetWorkspaceContextOutput { workspace_id: workspace.workspace_id, system_id: workspace.system_id, slug: workspace.slug, status: workspace.status, repositories }))
+    }
+
+    #[tool(
+        name = "ensure_system_for_repository",
+        description = "Make an existing repository able to own OpenSpec changes: creates (or reuses) the System it belongs to, registering it with role SPEC. Call this once before pushing openspec/changes/... to a repository that isn't part of a System yet. The repository's own organization/ACL placement is never touched -- System membership is a separate label, not a relocation; pass parent_org_id to nest the new System's own org node under an existing one you admin, instead of getting a disconnected root org. The response's authoring_notes field explains the requirement-id rules that most often trip up a first spec push."
+    )]
+    async fn ensure_system_for_repository(
+        &self,
+        Parameters(params): Parameters<EnsureSystemForRepositoryParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<EnsureSystemForRepositoryOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Admin, tool: "ensure_system_for_repository", path: None, resource_ref: "" }).await?;
+        let parent_org_id = params.parent_org_id.map(OrgId::new);
+        if let Some(parent_org_id) = parent_org_id {
+            self.authorizer.enforce(&claims, Resource::Organization(parent_org_id), Action::Admin).await.map_err(|e| {
+                McpError::invalid_request(format!("parent_org_id {parent_org_id}: {e} -- creating a System under an existing org needs admin on that org, the same rule POST /orgs itself uses for a sub-org"), None)
+            })?;
+        }
+
+        let existing = self
+            .system_repositories
+            .list_for_repo(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to check existing System membership: {e}"), None))?;
+        if let Some(membership) = existing.iter().find(|m| m.role == SystemRepositoryRole::Spec).or_else(|| existing.first()) {
+            let org = self
+                .organizations
+                .get_organization(membership.system_id)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to resolve existing System: {e}"), None))?;
+            return Ok(Json(EnsureSystemForRepositoryOutput {
+                system_id: membership.system_id.as_uuid(),
+                system_slug: org.slug.as_str().to_string(),
+                created: false,
+                authoring_notes: SPEC_AUTHORING_NOTES.to_string(),
+            }));
+        }
+
+        let repo = self
+            .metadata
+            .get_repository(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve repository: {e}"), None))?;
+        let default_slug: String = repo.path.as_str().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        let slug = OrgSlug::new(params.system_slug.unwrap_or_else(|| format!("{default_slug}_spec")))
+            .map_err(|e| McpError::invalid_request(format!("invalid system_slug: {e}"), None))?;
+        let name = params.system_name.unwrap_or_else(|| format!("{} System", repo.path));
+
+        let system_id = OrgId::generate();
+        let org = self
+            .organizations
+            .create_organization(system_id, parent_org_id, &name, slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to create System: {e}"), None))?;
+
+        // The bootstrap grant -- mirrors `orgs::create_org`'s own "only a
+        // *root* org needs one" rule exactly: a sub-org under
+        // `parent_org_id` already inherits the caller's standing from
+        // whatever ancestor binding satisfied the `Admin` check above
+        // (casbin's most-specific-wins ancestry, `ARCHITECTURE.md` §4.4a),
+        // so granting Owner again here would be redundant, and for a root
+        // org it is the only thing that keeps a freshly created System
+        // from being one no one -- including its creator -- can do
+        // anything in.
+        if parent_org_id.is_none()
+            && let Err(e) = self.role_bindings.create_binding(Uuid::new_v4(), system_id, &claims.subject, Role::Owner, Effect::Allow).await
+        {
+            tracing::error!(error = %e, system_id = %system_id, subject = %claims.subject, "created a System but failed to grant its creator Owner");
+            return Err(McpError::internal_error(format!("created the System but failed to grant ownership: {e}"), None));
+        }
+        if let Err(e) = self.authorizer.invalidate(&org.path).await {
+            tracing::error!(error = %e, org_path = %org.path, "failed to invalidate this node's authorization cache after creating a System");
+        }
+
+        self.organizations
+            .update_project_fields(system_id, OrgKind::System, None)
+            .await
+            .map_err(|e| McpError::internal_error(format!("created the System but failed to mark it as kind SYSTEM: {e}"), None))?;
+        self.system_repositories
+            .add(system_id, repo_id, SystemRepositoryRole::Spec)
+            .await
+            .map_err(|e| McpError::internal_error(format!("created the System but failed to register the repository into it: {e}"), None))?;
+
+        Ok(Json(EnsureSystemForRepositoryOutput {
+            system_id: system_id.as_uuid(),
+            system_slug: org.slug.as_str().to_string(),
+            created: true,
+            authoring_notes: SPEC_AUTHORING_NOTES.to_string(),
+        }))
+    }
+
 }
 
 /// `add-working-agreement-tool` task 1.3 (REQ-AGENT-SDD-029). The MCP
