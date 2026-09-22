@@ -175,7 +175,7 @@ pub async fn stream_events(
     let after_sequence = query.after_sequence.unwrap_or(0).max(0);
     let conversations = state.conversations.clone();
     let stream = futures::stream::unfold(
-        (conversations, session_id, after_sequence, VecDeque::new(), false),
+        (conversations, session_id, after_sequence, VecDeque::<ConversationEvent>::new(), false),
         |(conversations, session_id, mut cursor, mut pending, stopped)| async move {
             if stopped {
                 return None;
