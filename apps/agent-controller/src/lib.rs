@@ -106,6 +106,67 @@ pub struct ClaimedTask {
     pub id: String,
     pub status: String,
     pub claimed_by: Option<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Clone, Debug)]
+struct ManagedWorkerConfig {
+    platform_url: String,
+    repository_url: String,
+    base_ref: String,
+    model_url: String,
+    model_id: String,
+    model_secret_name: String,
+    model_secret_key: String,
+    task_prompt: String,
+    check_command: String,
+    allowed_commands: String,
+    command_timeout_seconds: String,
+}
+
+impl ManagedWorkerConfig {
+    fn from_env(platform_url: &str, task_prompt: Option<&str>) -> anyhow::Result<Self> {
+        fn required(name: &str) -> anyhow::Result<String> {
+            let value = std::env::var(name)
+                .map_err(|_| anyhow::anyhow!("{name} is not configured for managed workers"))?;
+            if value.trim().is_empty() {
+                anyhow::bail!("{name} is empty");
+            }
+            Ok(value)
+        }
+
+        let task_prompt = task_prompt
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| std::env::var("APP_WORKER_TASK_PROMPT").ok())
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!(
+                "managed worker task description is empty and APP_WORKER_TASK_PROMPT is not configured"
+            ))?;
+
+        let command_timeout_seconds = std::env::var("APP_WORKER_COMMAND_TIMEOUT_SECONDS")
+            .unwrap_or_else(|_| "300".into());
+        command_timeout_seconds.parse::<u64>().map_err(|_| {
+            anyhow::anyhow!("APP_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")
+        })?;
+
+        Ok(Self {
+            platform_url: platform_url.to_owned(),
+            repository_url: required("APP_WORKER_REPOSITORY_URL")?,
+            base_ref: std::env::var("APP_WORKER_BASE_REF").unwrap_or_else(|_| "master".into()),
+            model_url: required("APP_WORKER_MODEL_URL")?,
+            model_id: required("APP_WORKER_MODEL_ID")?,
+            model_secret_name: required("APP_WORKER_MODEL_SECRET_NAME")?,
+            model_secret_key: std::env::var("APP_WORKER_MODEL_SECRET_KEY")
+                .unwrap_or_else(|_| "api_key".into()),
+            task_prompt,
+            check_command: required("APP_WORKER_CHECK_COMMAND")?,
+            allowed_commands: std::env::var("APP_WORKER_ALLOWED_COMMANDS")
+                .unwrap_or_else(|_| "cargo,git".into()),
+            command_timeout_seconds,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,11 +437,13 @@ impl KubernetesJobClient {
         repo_id: &str,
         run_id: &str,
         grant_token: Option<&str>,
+        task_prompt: Option<&str>,
         worker_platform_base_url: &str,
     ) -> anyhow::Result<()> {
         if worker_platform_base_url.trim().is_empty() {
             anyhow::bail!("worker-visible platform base URL is empty");
         }
+        let worker_config = ManagedWorkerConfig::from_env(worker_platform_base_url, task_prompt)?;
         let observed = self.list_by_operation_key(&spec.operation_key).await?;
         if observed.len() > 1 {
             anyhow::bail!("refusing to reconcile multiple Jobs for operation key {}", spec.operation_key);
@@ -417,13 +480,7 @@ impl KubernetesJobClient {
             }
             Err(error) => return Err(error.into()),
         }
-        let body = job_manifest_for_run(
-            spec,
-            &secret_name,
-            repo_id,
-            run_id,
-            worker_platform_base_url,
-        );
+        let body = job_manifest_for_run(spec, &secret_name, repo_id, run_id, &worker_config);
         if let Err(error) = self.jobs.create(&PostParams::default(), &body).await {
             let already_exists = matches!(&error, kube::Error::Api(response) if response.code == 409);
             if created_secret && !already_exists {
@@ -642,7 +699,7 @@ fn job_manifest_for_run(
     secret_name: &str,
     repo_id: &str,
     run_id: &str,
-    worker_platform_base_url: &str,
+    worker_config: &ManagedWorkerConfig,
 ) -> DynamicObject {
     let mut body = job_manifest_with_secret(spec, secret_name);
     let run_label = label_value(run_id);
@@ -661,15 +718,32 @@ fn job_manifest_for_run(
         );
     body.data["spec"]["template"]["spec"]["containers"][0]["env"] =
         serde_json::json!([
+            {"name": "AGENT_WORKER_PLATFORM_URL", "value": worker_config.platform_url},
             {
-                "name": "PLATFORM_AGENT_TOKEN",
+                "name": "AGENT_WORKER_PLATFORM_TOKEN",
                 "valueFrom": {"secretKeyRef": {"name": secret_name, "key": "token"}}
             },
-            {"name": "PLATFORM_BASE_URL", "value": worker_platform_base_url},
-            {"name": "PLATFORM_REPOSITORY_ID", "value": repo_id},
-            {"name": "PLATFORM_AGENT_RUN_ID", "value": run_id},
-            {"name": "PLATFORM_CHECKPOINT_ID", "value": spec.operation_key},
-            {"name": "PLATFORM_WORKSPACE_REF", "value": "managed-task"}
+            {"name": "AGENT_WORKER_REPOSITORY_URL", "value": worker_config.repository_url},
+            {"name": "AGENT_WORKER_BASE_REF", "value": worker_config.base_ref},
+            {"name": "AGENT_WORKER_WORKSPACE", "value": "/workspace"},
+            {"name": "AGENT_WORKER_MODEL_URL", "value": worker_config.model_url},
+            {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
+            {
+                "name": "AGENT_WORKER_MODEL_API_KEY",
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": worker_config.model_secret_name,
+                        "key": worker_config.model_secret_key
+                    }
+                }
+            },
+            {"name": "AGENT_WORKER_TASK_PROMPT", "value": worker_config.task_prompt},
+            {"name": "AGENT_WORKER_CHECK_COMMAND", "value": worker_config.check_command},
+            {"name": "AGENT_WORKER_ALLOWED_COMMANDS", "value": worker_config.allowed_commands},
+            {
+                "name": "AGENT_WORKER_COMMAND_TIMEOUT_SECONDS",
+                "value": worker_config.command_timeout_seconds
+            }
         ]);
     body
 }
@@ -848,7 +922,7 @@ impl PlatformTaskClient {
         Ok(response.json().await?)
     }
 
-    pub async fn task_status(&self, repo_id: &str, task_id: &str) -> anyhow::Result<String> {
+    pub async fn task_details(&self, repo_id: &str, task_id: &str) -> anyhow::Result<ClaimedTask> {
         let url = format!("{}/repos/{repo_id}/tasks/{task_id}", self.base_url);
         let response = self
             .http
@@ -860,7 +934,11 @@ impl PlatformTaskClient {
         if !status.is_success() {
             anyhow::bail!("platform task read returned HTTP {status}");
         }
-        Ok(response.json::<ClaimedTask>().await?.status)
+        Ok(response.json().await?)
+    }
+
+    pub async fn task_status(&self, repo_id: &str, task_id: &str) -> anyhow::Result<String> {
+        Ok(self.task_details(repo_id, task_id).await?.status)
     }
 
 
@@ -1284,10 +1362,24 @@ async fn reconcile_managed_intents(
             }
         };
 
-        let (run_id, grant_token) = if let Some(run_id) = intent.run_id.clone() {
-            (run_id, None)
+        let (run_id, grant_token, task_prompt) = if let Some(run_id) = intent.run_id.clone() {
+            let task = match client.task_details(&intent.repo_id, &intent.task_id).await {
+                Ok(task) => task,
+                Err(error) => {
+                    metrics.set_state(ControllerState::Waiting);
+                    metrics.blocked();
+                    tracing::warn!(
+                        intent_id = %intent.id,
+                        task_id = %intent.task_id,
+                        %error,
+                        "managed intent reconciliation could not read its task description"
+                    );
+                    continue;
+                }
+            };
+            (run_id, None, Some(task.description))
         } else {
-            let (run, _task) = match client
+            let (run, task) = match client
                 .prepare_managed_run(
                     &intent.repo_id,
                     &intent.task_id,
@@ -1329,7 +1421,7 @@ async fn reconcile_managed_intents(
                 );
                 continue;
             }
-            (run.id, run.grant_token)
+            (run.id, run.grant_token, Some(task.description))
         };
 
         match kubernetes
@@ -1338,6 +1430,7 @@ async fn reconcile_managed_intents(
                 &intent.repo_id,
                 &run_id,
                 grant_token.as_deref(),
+                task_prompt.as_deref(),
                 worker_platform_base_url,
             )
             .await
@@ -1660,8 +1753,17 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             );
                             continue;
                         }
-                        let (run_id, grant_token, task_status, claimed_by) = if let Some(run_id) = intent.run_id.clone() {
-                            (run_id, None, "in_progress".to_string(), None)
+                        let (run_id, grant_token, task_status, claimed_by, task_prompt) = if let Some(run_id) = intent.run_id.clone() {
+                            let task = match client.task_details(&plan.repo_id, &plan.task_id).await {
+                                Ok(task) => task,
+                                Err(error) => {
+                                    metrics.set_state(ControllerState::Waiting);
+                                    metrics.blocked();
+                                    tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: task description could not be read");
+                                    continue;
+                                }
+                            };
+                            (run_id, None, task.status, task.claimed_by, Some(task.description))
                         } else {
                             let (run, task) = match client
                                 .prepare_managed_run(
@@ -1693,7 +1795,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                 tracing::warn!(task_id = %plan.task_id, run_id = %run.id, %error, "managed dispatch blocked: Agent Run identity was not durably recorded");
                                 continue;
                             }
-                            (run.id, run.grant_token, task.status, task.claimed_by)
+                            (run.id, run.grant_token, task.status, task.claimed_by, Some(task.description))
                         };
                         let namespace = std::env::var("APP_AGENT_CONTROLLER_NAMESPACE")
                             .unwrap_or_else(|_| "default".into());
@@ -1712,6 +1814,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                     &plan.repo_id,
                                     &run_id,
                                     grant_token.as_deref(),
+                                    task_prompt.as_deref(),
                                     &worker_url,
                                 )
                                 .await,
@@ -1886,12 +1989,25 @@ mod tests {
             memory_limit: "256Mi".into(),
             deadline_seconds: 60,
         };
+        let worker_config = ManagedWorkerConfig {
+            platform_url: "https://platform.internal:8080".into(),
+            repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
+            base_ref: "master".into(),
+            model_url: "https://model.internal/v1".into(),
+            model_id: "internal-model".into(),
+            model_secret_name: "model-credentials".into(),
+            model_secret_key: "api_key".into(),
+            task_prompt: "Implement the task".into(),
+            check_command: "cargo test".into(),
+            allowed_commands: "cargo,git".into(),
+            command_timeout_seconds: "300".into(),
+        };
         let manifest = serde_json::to_value(job_manifest_for_run(
             &spec,
             "agent-managed-run-1",
             "repo-1",
             "run-1",
-            "https://platform.internal:8080",
+            &worker_config,
         ))
         .unwrap();
 
@@ -1907,7 +2023,20 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(env.iter().any(|entry| {
-            entry["name"] == "PLATFORM_AGENT_RUN_ID" && entry["value"] == "run-1"
+            entry["name"] == "AGENT_WORKER_PLATFORM_URL"
+                && entry["value"] == "https://platform.internal:8080"
+        }));
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "AGENT_WORKER_PLATFORM_TOKEN"
+                && entry["valueFrom"]["secretKeyRef"]["name"] == "agent-managed-run-1"
+        }));
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "AGENT_WORKER_MODEL_API_KEY"
+                && entry["valueFrom"]["secretKeyRef"]["name"] == "model-credentials"
+                && entry["valueFrom"]["secretKeyRef"]["key"] == "api_key"
+        }));
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "AGENT_WORKER_TASK_PROMPT" && entry["value"] == "Implement the task"
         }));
     }
 
