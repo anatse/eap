@@ -60,7 +60,7 @@ up() {
     esac
 
     worker_capabilities=${AGENT_WORKER_CAPABILITIES:-mvp,managed-agent-execution}
-    worker_capabilities_json=$(printf '%s' "$worker_capabilities" | jq -Rc 'split(",") | map(gsub("^\s+|\s+$"; "")) | map(select(length > 0))')
+    worker_capabilities_json=$(printf '%s' "$worker_capabilities" | jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
     profile_catalog=$(jq -cn --arg image "${worker_image%@*}@${worker_digest}" --argjson capabilities "$worker_capabilities_json" \
         '{profiles:[{id:"openai-compatible-worker",version:1,ready:true,capabilities:$capabilities,allowed_tools:[],isolation:"standard",image_digest:$image,service_account:"managed-agent-worker",cpu_limit:"2",memory_limit:"8Gi",deadline_seconds:1800}]}')
 
