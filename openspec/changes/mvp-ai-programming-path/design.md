@@ -220,17 +220,21 @@ blocking review item или merge.
 
 ### AIP1 — хранилище workbench session
 
+**Ратифицировано: B.**
+
 - **A:** переиспользовать `agent_task.description`. Дешевле, но смешивает
   несогласованное обсуждение с исполнимой задачей и не даёт версий/источников.
-- **B (рекомендуется):** отдельная durable proposal session в Postgres, а при
+- **B:** отдельная durable proposal session в Postgres, а при
   propose — Git-артефакт `intent.md`. Это сохраняет границу «обсуждение ≠
   принятая постановка» и соответствует I1-B.
 
 ### AIP2 — размещение change coordinator
 
+**Ратифицировано: B.**
+
 - **A:** background loop в `apps/server`. Меньше deployment units, но
   lifecycle/retries снова конкурируют с API.
-- **B (рекомендуется):** отдельный модуль/state machine в deployment
+- **B:** отдельный модуль/state machine в deployment
   `agent-controller`, использующий публичные API и durable state платформы.
   Это продолжает ратифицированное M1-B и не создаёт новый привилегированный путь.
 
@@ -250,16 +254,20 @@ Process adapters к Codex/Claude и альтернативная реализа�
 
 ### AIP4 — топология результата
 
+**Ратифицировано: B.**
+
 - **A:** один общий MR независимо от числа репозиториев — невозможно без
   смешения Git histories.
-- **B (рекомендуется):** один repository change/MR на репозиторий и
+- **B:** один repository change/MR на репозиторий и
   существующий change set как агрегат. Частичный результат остаётся видимым.
 
 ### AIP5 — минимальный verification gate
 
+**Ратифицировано: B.**
+
 - **A:** только repository checks. Быстрее, но не доказывает сценарий со
   стендом и внешними интеграциями.
-- **B (рекомендуется):** repository checks плюс один реальный shared Dev
+- **B:** repository checks плюс один реальный shared Dev
   deployment/test cycle. IFT/НТ остаются следующим этапом.
 
 ## 8. Доказательство MVP
