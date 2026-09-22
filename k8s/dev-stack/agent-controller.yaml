@@ -122,6 +122,12 @@ spec:
                 configMapKeyRef:
                   name: agent-controller-config
                   key: worker-model-id
+            - name: APP_WORKER_MODEL_TOOL_CALL_MODE
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-model-tool-call-mode
+                  optional: true
             - name: APP_WORKER_MODEL_SECRET_NAME
               valueFrom:
                 configMapKeyRef:

@@ -33,6 +33,7 @@ pub struct WorkerConfig {
     pub model_url: String,
     pub model_id: String,
     pub model_api_key: String,
+    pub model_tool_call_mode: ModelToolCallMode,
     pub task_prompt: String,
     pub check_command: Vec<String>,
     pub allowed_commands: Vec<String>,
@@ -77,6 +78,10 @@ impl WorkerConfig {
                 .to_owned(),
             model_id: required("AGENT_WORKER_MODEL_ID")?,
             model_api_key: required("AGENT_WORKER_MODEL_API_KEY")?,
+            model_tool_call_mode: parse_model_tool_call_mode(
+                &env::var("AGENT_WORKER_MODEL_TOOL_CALL_MODE")
+                    .unwrap_or_else(|_| "standard".into()),
+            )?,
             task_prompt: required("AGENT_WORKER_TASK_PROMPT")?,
             check_command,
             allowed_commands,
@@ -85,6 +90,22 @@ impl WorkerConfig {
                 .parse()
                 .context("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")?,
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModelToolCallMode {
+    Standard,
+    OllamaJsonContent,
+}
+
+fn parse_model_tool_call_mode(value: &str) -> Result<ModelToolCallMode> {
+    match value.trim() {
+        "standard" => Ok(ModelToolCallMode::Standard),
+        "ollama-json-content" => Ok(ModelToolCallMode::OllamaJsonContent),
+        other => bail!(
+            "AGENT_WORKER_MODEL_TOOL_CALL_MODE must be standard or ollama-json-content, got {other}"
+        ),
     }
 }
 
@@ -174,6 +195,7 @@ struct OpenAiCompatibleAdapter {
     url: String,
     api_key: String,
     model: String,
+    tool_call_mode: ModelToolCallMode,
 }
 
 impl OpenAiCompatibleAdapter {
@@ -192,6 +214,7 @@ impl OpenAiCompatibleAdapter {
             url: format!("{}/chat/completions", config.model_url),
             api_key: config.model_api_key.clone(),
             model: config.model_id.clone(),
+            tool_call_mode: config.model_tool_call_mode,
         })
     }
 
@@ -271,7 +294,7 @@ impl OpenAiCompatibleAdapter {
             usage = chunk.usage.or(usage);
         }
 
-        let tool_calls = calls
+        let mut tool_calls = calls
             .into_iter()
             .map(|(_, (id, name, arguments))| {
                 let arguments: Value = serde_json::from_str(&arguments)
@@ -283,12 +306,43 @@ impl OpenAiCompatibleAdapter {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        if tool_calls.is_empty()
+            && self.tool_call_mode == ModelToolCallMode::OllamaJsonContent
+            && let Some(call) = parse_ollama_json_tool_call(&text)?
+        {
+            tool_calls.push(call);
+            text.clear();
+        }
         Ok(AssistantTurn {
             text,
             tool_calls,
             usage,
         })
     }
+}
+
+fn parse_ollama_json_tool_call(text: &str) -> Result<Option<ToolCall>> {
+    let value: Value = match serde_json::from_str(text.trim()) {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+    let Some(name) = value.get("name").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let arguments = value
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let arguments = if let Some(arguments) = arguments.as_str() {
+        serde_json::from_str(arguments).context("decode Ollama JSON tool arguments")?
+    } else {
+        arguments
+    };
+    Ok(Some(ToolCall {
+        id: "ollama-content-0".into(),
+        name: name.into(),
+        arguments,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1013,7 +1067,8 @@ fn truncate(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        checkpoint_changes, parse_command, truncate, OpenAiCompatibleAdapter, WorkerConfig,
+        checkpoint_changes, parse_command, parse_ollama_json_tool_call, truncate,
+        ModelToolCallMode, OpenAiCompatibleAdapter, WorkerConfig,
     };
     use std::net::SocketAddr;
     use std::path::PathBuf;
@@ -1058,6 +1113,7 @@ mod tests {
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
+            model_tool_call_mode: ModelToolCallMode::Standard,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             allowed_commands: vec!["cargo".into(), "git".into()],
@@ -1099,6 +1155,7 @@ mod tests {
             model_url: format!("http://{address}"),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
+            model_tool_call_mode: ModelToolCallMode::Standard,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             allowed_commands: vec!["cargo".into(), "git".into()],
@@ -1109,5 +1166,63 @@ mod tests {
 
         assert_eq!(turn.text, "hello world");
         assert_eq!(turn.usage.unwrap().total_tokens, Some(7));
+    }
+
+    #[tokio::test]
+    async fn openai_stream_normalizes_ollama_content_tool_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address: SocketAddr = listener.local_addr().unwrap();
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"name\\\":\\\"workspace__read_file\\\",\\\"arguments\\\":{\\\"path\\\":\\\"README.md\\\"}}\"}}]}\n",
+            "data: {\"choices\":[],\"usage\":{\"total_tokens\":14}}\n",
+            "data: [DONE]\n\n"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(), body
+        );
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let config = WorkerConfig {
+            repository_id: "repo".into(),
+            agent_run_id: "run".into(),
+            agent_task_id: "task".into(),
+            repository_change_id: "change".into(),
+            platform_url: "https://platform".into(),
+            platform_token: "secret".into(),
+            repository_url: "https://git/repo".into(),
+            base_ref: "master".into(),
+            workspace: PathBuf::from("/tmp/workspace"),
+            model_url: format!("http://{address}"),
+            model_id: "qwen2.5-coder:1.5b-instruct".into(),
+            model_api_key: "secret".into(),
+            model_tool_call_mode: ModelToolCallMode::OllamaJsonContent,
+            task_prompt: "read a file".into(),
+            check_command: vec!["cargo".into(), "test".into()],
+            allowed_commands: vec!["cargo".into(), "git".into()],
+            max_command_seconds: 300,
+        };
+        let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
+        let turn = adapter.stream_chat(&[], &[]).await.unwrap();
+
+        assert!(turn.text.is_empty());
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "workspace__read_file");
+        assert_eq!(turn.tool_calls[0].arguments["path"], "README.md");
+    }
+
+    #[test]
+    fn ollama_content_mode_normalizes_explicit_json_tool_calls() {
+        let call = parse_ollama_json_tool_call(
+            r#"{"name":"workspace__read_file","arguments":{"path":"README.md"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(call.id, "ollama-content-0");
+        assert_eq!(call.name, "workspace__read_file");
+        assert_eq!(call.arguments["path"], "README.md");
     }
 }

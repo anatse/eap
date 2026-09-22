@@ -118,6 +118,7 @@ struct ManagedWorkerConfig {
     base_ref: String,
     model_url: String,
     model_id: String,
+    model_tool_call_mode: String,
     model_secret_name: String,
     model_secret_key: String,
     task_prompt: String,
@@ -169,6 +170,8 @@ impl ManagedWorkerConfig {
             base_ref: std::env::var("APP_WORKER_BASE_REF").unwrap_or_else(|_| "master".into()),
             model_url: required("APP_WORKER_MODEL_URL")?,
             model_id: required("APP_WORKER_MODEL_ID")?,
+            model_tool_call_mode: std::env::var("APP_WORKER_MODEL_TOOL_CALL_MODE")
+                .unwrap_or_else(|_| "standard".into()),
             model_secret_name: required("APP_WORKER_MODEL_SECRET_NAME")?,
             model_secret_key: std::env::var("APP_WORKER_MODEL_SECRET_KEY")
                 .unwrap_or_else(|_| "api_key".into()),
@@ -764,6 +767,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_WORKSPACE", "value": "/workspace"},
             {"name": "AGENT_WORKER_MODEL_URL", "value": worker_config.model_url},
             {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
+            {"name": "AGENT_WORKER_MODEL_TOOL_CALL_MODE", "value": worker_config.model_tool_call_mode},
             {
                 "name": "AGENT_WORKER_MODEL_API_KEY",
                 "valueFrom": {
@@ -2048,6 +2052,7 @@ mod tests {
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
+            model_tool_call_mode: "standard".into(),
         }
     }
     use agent_controller_core::{DispatchDecision, DispatchMode};
@@ -2150,6 +2155,7 @@ mod tests {
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
+            model_tool_call_mode: "standard".into(),
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
             &spec,

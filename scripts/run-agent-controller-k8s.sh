@@ -70,6 +70,7 @@ up() {
         --from-literal=worker-base-ref="${APP_WORKER_BASE_REF:-master}" \
         --from-literal=worker-model-url="$APP_WORKER_MODEL_URL" \
         --from-literal=worker-model-id="$APP_WORKER_MODEL_ID" \
+        --from-literal=worker-model-tool-call-mode="${APP_WORKER_MODEL_TOOL_CALL_MODE:-standard}" \
         --from-literal=worker-model-secret-name=agent-worker-model-credentials \
         --from-literal=worker-model-secret-key=api_key \
         --from-literal=worker-task-prompt="${APP_WORKER_TASK_PROMPT:-}" \
