@@ -1,0 +1,409 @@
+//! `mvp-ai-programming-path` task 1.2 (REQ-AIP-009): the end-to-end
+//! acceptance oracle for one AI Programming run, keyed by its
+//! `repository_change_id` (AIP4: one repository change/MR per repo is the
+//! unit this platform already tracks). Every check here reads a real
+//! artifact the platform writes elsewhere -- a durable conversation event,
+//! a resolvable git commit, an actual tree diff, a real check run, a real
+//! deployed version, a real review-task state, a real archived spec_change
+//! -- **never** a terminal Agent Run status by itself. This is the literal
+//! trap the task names: a `completed` run with `outcome:
+//! "worker_reported_completion"` (`demo/continuity-worker/report-completion.sh`,
+//! today's only "done" signal) satisfies none of these checks, and this
+//! module's own test observes exactly that, red, against the real script.
+//!
+//! Most checks below will legitimately stay missing until the change's
+//! later tasks land (3.1-3.5 wire the conversation-to-proposal trace,
+//! 4.1-4.4 wire execution/verify, 5.3 wires the independent-resolve gate,
+//! 6.3 wires archive) -- that is the intended state of this oracle today,
+//! not a bug in it. `evaluate` never invents a fact it cannot observe.
+//!
+//! Not wired into any route yet -- that is task 6.1's own change-витрина,
+//! which is this oracle's first real caller. `#[allow(dead_code)]` here is
+//! that gap named honestly rather than silenced by a fake caller.
+#![allow(dead_code)]
+
+use crate::state::AppState;
+use common::{Oid, RepoId, Result};
+use uuid::Uuid;
+
+/// One fact REQ-AIP-009's own acceptance scenario requires. Each variant
+/// name matches the requirement's own list verbatim so a missing-items
+/// report reads the same as the requirement text it enforces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptanceItem {
+    /// A durable conversation session with at least one real event --
+    /// never messages that only ever lived in UI state.
+    DurableChat,
+    /// The session's `intent_sha` names a commit that really exists in
+    /// this repository's own history.
+    IntentVersion,
+    /// The session's `spec_sha` names a real commit, and the spec_change
+    /// this repository_change belongs to carries an actual proposal body
+    /// and at least one requirement delta -- not an empty placeholder.
+    GeneratedProposal,
+    /// At least one commit attributed to this repository_change through
+    /// real agent provenance (`propose_file_change`) both exists and has a
+    /// non-empty diff against its own parent -- a real code change, not
+    /// just a provenance row pointing at nothing.
+    RealCodeDiff,
+    /// That commit carries at least one check run, and none of them
+    /// failed.
+    ChecksGreen,
+    /// Some deployment unit's own `deployed_version` equals that commit's
+    /// sha -- a real Dev deployment observed that exact version, not a
+    /// desired one asserted from the build.
+    DevEvidence,
+    /// At least one review-task comment on this run's own MR reached
+    /// `resolved`. `validate_review_task_transition` already forbids an
+    /// issue's own author from resolving it, so a resolved row is
+    /// structurally an independent resolve already -- this check does not
+    /// re-verify that separately.
+    ReviewResolved,
+    /// The spec_change this repository_change belongs to has been
+    /// archived.
+    Archived,
+}
+
+impl AcceptanceItem {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DurableChat => "durable_chat",
+            Self::IntentVersion => "intent_version",
+            Self::GeneratedProposal => "generated_proposal",
+            Self::RealCodeDiff => "real_code_diff",
+            Self::ChecksGreen => "checks_green",
+            Self::DevEvidence => "dev_evidence",
+            Self::ReviewResolved => "review_resolved",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+pub const ALL_ITEMS: [AcceptanceItem; 8] = [
+    AcceptanceItem::DurableChat,
+    AcceptanceItem::IntentVersion,
+    AcceptanceItem::GeneratedProposal,
+    AcceptanceItem::RealCodeDiff,
+    AcceptanceItem::ChecksGreen,
+    AcceptanceItem::DevEvidence,
+    AcceptanceItem::ReviewResolved,
+    AcceptanceItem::Archived,
+];
+
+#[derive(Debug, Clone)]
+pub struct AcceptanceVerdict {
+    pub missing: Vec<AcceptanceItem>,
+}
+
+impl AcceptanceVerdict {
+    /// MVP is reached for this run only when every item is present --
+    /// REQ-AIP-009's own "MUST считаться достигнутым только после" is an
+    /// all-of, not a majority.
+    pub fn accepted(&self) -> bool {
+        self.missing.is_empty()
+    }
+}
+
+/// `conversation_session_id` is supplied by the caller because nothing yet
+/// links a `repository_change` back to the session that proposed it --
+/// that linkage is task 3.4/4.1's own future work, not this oracle's.
+/// `None` (every run today, before 3.4/4.1 land) alone fails `DurableChat`,
+/// `IntentVersion`, and half of `GeneratedProposal`.
+pub async fn evaluate(state: &AppState, repo_id: RepoId, repository_change_id: Uuid, conversation_session_id: Option<Uuid>) -> Result<AcceptanceVerdict> {
+    let mut missing = Vec::new();
+
+    let session = match conversation_session_id {
+        Some(id) => state.conversations.get_session(id).await.ok(),
+        None => None,
+    };
+    let has_real_event = match &session {
+        Some(s) => !state.conversations.list_events(s.id, 0, 1).await.unwrap_or_default().is_empty(),
+        None => false,
+    };
+    if !has_real_event {
+        missing.push(AcceptanceItem::DurableChat);
+    }
+
+    let intent_commit = resolve_real_commit(state, repo_id, session.as_ref().and_then(|s| s.intent_sha.as_deref())).await;
+    if intent_commit.is_none() {
+        missing.push(AcceptanceItem::IntentVersion);
+    }
+
+    let spec_commit = resolve_real_commit(state, repo_id, session.as_ref().and_then(|s| s.spec_sha.as_deref())).await;
+    let proposal_row: Option<(Uuid, String)> = sqlx::query_as("SELECT sc.system_id, sc.slug FROM repository_change rc JOIN spec_change sc ON sc.id = rc.spec_change_id WHERE rc.id = $1")
+        .bind(repository_change_id)
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|e| common::Error::Other(e.to_string()))?;
+    let stored_change = match &proposal_row {
+        Some((system_id, slug)) => state.spec.get_change(*system_id, slug).await.unwrap_or(None),
+        None => None,
+    };
+    let has_real_proposal_body = stored_change.as_ref().is_some_and(|c| c.proposal.as_deref().is_some_and(|p| !p.trim().is_empty()) && !c.deltas.is_empty());
+    if spec_commit.is_none() || !has_real_proposal_body {
+        missing.push(AcceptanceItem::GeneratedProposal);
+    }
+
+    // Real code diff: an actual commit, attributed to this repository_change
+    // through real agent provenance, whose tree differs from its own
+    // parent's -- a provenance row alone (`commit_sha` set, no file ever
+    // touched) does not count.
+    let provenance_commit: Option<String> = sqlx::query_scalar(
+        "SELECT commit_sha FROM agent_provenance WHERE repository_change_id = $1 AND commit_sha IS NOT NULL AND merge_request_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(repository_change_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|e| common::Error::Other(e.to_string()))?;
+    let commit_oid = match provenance_commit.as_deref().map(|s| Oid::new(s.to_string())) {
+        Some(Ok(oid)) => Some(oid),
+        _ => None,
+    };
+    let mut real_diff = false;
+    let mut checks_green = false;
+    if let Some(oid) = &commit_oid {
+        if let Ok(mut commits) = state.git_backend.commit_log_page(repo_id, oid.clone(), 1).await
+            && let Some(commit) = commits.pop()
+        {
+            real_diff = match commit.parents.first() {
+                Some(parent) => state.git_backend.diff_tree(repo_id, parent.clone(), oid.clone(), git::DiffBudget::new(0)).await.map(|d| !d.files.is_empty()).unwrap_or(false),
+                // A root commit's own tree, diffed against itself, is
+                // never a real change -- against an empty tree it always
+                // would be, but this codebase's `diff_tree` takes two real
+                // commits, so a rootless real diff is out of this oracle's
+                // reach today; treated conservatively as not yet proven.
+                None => false,
+            };
+        }
+        if let Ok(runs) = state.check_runs.list_check_runs(repo_id, oid).await {
+            checks_green = !runs.is_empty() && !runs.iter().any(|r| r.conclusion == Some(metadata::CheckConclusion::Failure));
+        }
+    }
+    if !real_diff {
+        missing.push(AcceptanceItem::RealCodeDiff);
+    }
+    if !checks_green {
+        missing.push(AcceptanceItem::ChecksGreen);
+    }
+
+    // Dev evidence: best-effort until task 4.3 wires a specific run to a
+    // specific architecture element -- today this can only ask "did *any*
+    // deployment unit ever observe this exact commit as deployed," across
+    // the whole platform, not scoped to this repo_id (`deployment_unit`
+    // has no `repo_id` column; it is scoped to an architecture element).
+    let deployed = commit_oid.as_ref().map(|oid| oid.as_str().to_string());
+    let dev_evidence = match &deployed {
+        Some(sha) => sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployment_unit WHERE deployed_version = $1")
+            .bind(sha)
+            .fetch_one(&state.db_pool)
+            .await
+            .map_err(|e| common::Error::Other(e.to_string()))?
+            > 0,
+        None => false,
+    };
+    if !dev_evidence {
+        missing.push(AcceptanceItem::DevEvidence);
+    }
+
+    // Review resolved: at least one review-task comment, on this run's own
+    // MR, that actually reached `resolved`.
+    let mr_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT merge_request_id FROM agent_provenance WHERE repository_change_id = $1 AND merge_request_id IS NOT NULL ORDER BY created_at DESC LIMIT 1")
+            .bind(repository_change_id)
+            .fetch_optional(&state.db_pool)
+            .await
+            .map_err(|e| common::Error::Other(e.to_string()))?;
+    let review_resolved = match mr_id {
+        Some(mr_id) => sqlx::query_scalar::<_, i64>("SELECT count(*) FROM commit_comment WHERE mr_id = $1 AND category = 'issue' AND review_state = 'resolved'")
+            .bind(mr_id)
+            .fetch_one(&state.db_pool)
+            .await
+            .map_err(|e| common::Error::Other(e.to_string()))?
+            > 0,
+        None => false,
+    };
+    if !review_resolved {
+        missing.push(AcceptanceItem::ReviewResolved);
+    }
+
+    let archived = stored_change.as_ref().is_some_and(|c| c.archived_at.is_some());
+    if !archived {
+        missing.push(AcceptanceItem::Archived);
+    }
+
+    Ok(AcceptanceVerdict { missing })
+}
+
+/// `sha` names a commit that really resolves in `repo_id`'s own history --
+/// a stored SHA string is not itself proof; only a successful
+/// `commit_log_page` lookup is.
+async fn resolve_real_commit(state: &AppState, repo_id: RepoId, sha: Option<&str>) -> Option<git::CommitInfo> {
+    let oid = Oid::new(sha?.to_string()).ok()?;
+    state.git_backend.commit_log_page(repo_id, oid, 1).await.ok()?.into_iter().next()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::EventProducer;
+    use crate::{build_app, build_state};
+    use auth::{KeycloakJwtVerifier, PlatformIdentityProvider};
+    use std::sync::Arc;
+
+    /// A self-contained fixture builder, deliberately **not** shared with
+    /// `main.rs`'s own `mod tests` -- those helpers are module-private to
+    /// that block and this module cannot reach them, but duplicating this
+    /// one small builder (rather than widening their visibility) keeps
+    /// this file's own edits from colliding with concurrent work on
+    /// `main.rs`'s much larger, actively-changing test module.
+    async fn mvp_test_state(repo_root: &std::path::Path) -> AppState {
+        let pool = test_support::ephemeral_db_pool().await;
+        build_state(
+            repo_root,
+            &repo_root.join(".search-index"),
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").expect("failed to construct event producer"),
+            "http://127.0.0.1:0".to_string(),
+            crate::internal_tls::HookClientPaths::unused(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+            secrets::VaultTransitConfig {
+                addr: "http://127.0.0.1:8200".to_string(),
+                token: "platform-dev-root-token".to_string(),
+                key_name: "platform-secrets-kek".to_string(),
+            },
+            "http://127.0.0.1:9300".to_string(),
+        )
+        .await
+    }
+
+    async fn create_test_repo(state: &AppState, path: &str) -> RepoId {
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.expect("failed to create repo fixture on disk");
+        let disk_path = state.storage.repo_dir(repo_id);
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(path).unwrap(), None, &disk_path.to_string_lossy())
+            .await
+            .expect("failed to register repo fixture in metadata");
+        repo_id
+    }
+
+    /// REQ-AIP-009's own "Транспорт работает, а coding harness отключён"
+    /// scenario, run for real: a real Agent Run is created against a real
+    /// adopted task, and then the *actual*
+    /// `demo/continuity-worker/report-completion.sh` script -- unmodified,
+    /// invoked as a real subprocess over a real HTTP connection to a real
+    /// bound server, the same way a Kubernetes Job's own sidecar calls it
+    /// today -- is what reports the run `completed`. No harness ever ran:
+    /// no commit, no diff, no check, no review, no proposal, no deployment,
+    /// no archive.
+    ///
+    /// `evaluate` MUST refuse every single item despite the run's own
+    /// terminal, "successful" status -- the concrete form of task 1.2's
+    /// own named trap, "тест принимает terminal Agent Run за реализацию."
+    #[tokio::test]
+    async fn report_completion_alone_satisfies_no_acceptance_item() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = mvp_test_state(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let repo_id = create_test_repo(&state, &format!("mvp-acceptance-red-{}", Uuid::new_v4().simple())).await;
+
+        // A real System/spec_change/repository_change/agent_task chain --
+        // the same shape `ensure_operations_change`/`claim_task` require in
+        // production -- not a fixture row inserted around the rule.
+        let system_id = Uuid::new_v4();
+        state
+            .organizations
+            .create_organization(common::OrgId::new(system_id), None, "MVP Acceptance Org", common::OrgSlug::new(format!("mvp_acc_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')")
+            .bind(repo_id.as_uuid())
+            .bind(system_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'mvp-acceptance-red', 'deadbeef')")
+            .bind(spec_change_id)
+            .bind(system_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let repository_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')")
+            .bind(repository_change_id)
+            .bind(spec_change_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status) VALUES ($1, $2, 'mvp acceptance red-run fixture task', 'alice', 'open')")
+            .bind(task_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let run = state
+            .agent_runs
+            .create(metadata::NewAgentRun {
+                id: Uuid::new_v4(),
+                repo_id,
+                system_id: Some(system_id),
+                spec_change_id: Some(spec_change_id),
+                agent_task_id: Some(task_id),
+                repository_change_id: Some(repository_change_id),
+                parent_run_id: None,
+                subject: "alice".to_string(),
+                token_kind: "agent".to_string(),
+                harness: "claude".to_string(),
+                provider: None,
+                model_id: None,
+            })
+            .await
+            .unwrap();
+
+        // A real worker transitions `created -> running` before it ever
+        // does anything else (`AgentRunStatus::can_transition_to` forbids
+        // jumping straight to `completed`) -- without this,
+        // `report-completion.sh`'s own retry loop just burns through its
+        // 10 attempts against a real, correctly-enforced 409 that has
+        // nothing to do with this test's own point.
+        state.agent_runs.transition(run.id, "alice", metadata::AgentRunStatus::Running, None, None, &metadata::AgentRunUsageReport::default()).await.unwrap();
+
+        let grant = auth::pat::create_agent_scoped(&pool, "alice", "mvp-acceptance-red", None, auth::pat::AgentScope::default()).await.unwrap();
+        sqlx::query("UPDATE personal_access_token SET agent_run_id = $2 WHERE id = $1").bind(grant.id).bind(run.id).execute(&pool).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state_for_serve = state.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, build_app(state_for_serve)).await.unwrap();
+        });
+
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/continuity-worker/report-completion.sh");
+        let status = tokio::process::Command::new("sh")
+            .arg(&script)
+            .env("PLATFORM_BASE_URL", format!("http://127.0.0.1:{}", addr.port()))
+            .env("PLATFORM_REPOSITORY_ID", repo_id.as_uuid().to_string())
+            .env("PLATFORM_AGENT_RUN_ID", run.id.to_string())
+            .env("PLATFORM_AGENT_TOKEN", &grant.token)
+            .env("PLATFORM_CHECKPOINT_ID", Uuid::new_v4().to_string())
+            .env("PLATFORM_WORKSPACE_REF", "refs/heads/main")
+            .status()
+            .await
+            .expect("failed to spawn report-completion.sh");
+        assert!(status.success(), "the real completion callback must itself succeed for this to be a meaningful red run");
+
+        let verdict = evaluate(&state, repo_id, repository_change_id, None).await.unwrap();
+        assert!(!verdict.accepted(), "a terminal, successful Agent Run alone must never satisfy MVP acceptance: missing = {:?}", verdict.missing);
+        assert_eq!(verdict.missing.len(), ALL_ITEMS.len(), "report-completion.sh proves nothing: every item must be missing, got {:?}", verdict.missing);
+        for item in ALL_ITEMS {
+            assert!(verdict.missing.contains(&item), "{item:?} must be reported missing");
+        }
+    }
+}
