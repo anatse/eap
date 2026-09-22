@@ -7820,12 +7820,15 @@ rules:
                 .to_string();
             let task_id = Uuid::new_v4();
             let run_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject) VALUES ($1, $2, 'checkpoint HTTP', $3)")
-                .bind(task_id).bind(repo_id.as_uuid()).bind("checkpoint-alice").execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness) VALUES ($1, $2, $3, $4, 'human', 'checkpoint-test')")
-                .bind(run_id).bind(repo_id.as_uuid()).bind(task_id).bind("checkpoint-alice").execute(&pool).await.unwrap();
+            let repository_change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO repository_change (id, repo_id, status, kind) VALUES ($1, $2, 'IN_PROGRESS', 'operations')")
+                .bind(repository_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, repository_change_id) VALUES ($1, $2, 'checkpoint HTTP', $3, $4)")
+                .bind(task_id).bind(repo_id.as_uuid()).bind("checkpoint-alice").bind(repository_change_id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness) VALUES ($1, $2, $3, $4, $5, 'human', 'checkpoint-test')")
+                .bind(run_id).bind(repo_id.as_uuid()).bind(task_id).bind(repository_change_id).bind("checkpoint-alice").execute(&pool).await.unwrap();
             let app = build_app(state.clone());
-            let (status, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints"), serde_json::json!({ "task_id": task_id, "schema_version": 1, "manifest": { "next": "verify", "repository": { "source_sha": source_sha } }, "artifacts": [{ "path": "bin.dat", "content_base64": base64::engine::general_purpose::STANDARD.encode([0, 255, 1]), "required": true }] })).await;
+            let (status, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints"), serde_json::json!({ "task_id": task_id, "schema_version": 1, "manifest": { "next": "verify", "task_prompt": "resume this checkpoint", "repository": { "source_sha": source_sha } }, "artifacts": [{ "path": "bin.dat", "content_base64": base64::engine::general_purpose::STANDARD.encode([0, 255, 1]), "required": true }] })).await;
             assert_eq!(status, StatusCode::CREATED, "{created}");
             assert_eq!(created["artifacts"][0]["integrity"], "verified");
             let checkpoint_id = created["id"].as_str().unwrap();
@@ -7846,6 +7849,8 @@ rules:
             let (status, resumed) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/resume"), serde_json::json!({})).await;
             assert_eq!(status, StatusCode::CREATED, "checkpoint resume must atomically create a new run: {resumed}");
             assert_eq!(resumed["parent_run_id"], run_id.to_string());
+            assert_eq!(resumed["repository_change_id"], repository_change_id.to_string());
+            assert_eq!(resumed["task_prompt"], "resume this checkpoint");
             let continuation_pack_id = resumed["context_pack_id"].as_str().expect("continuation must receive a context pack");
             let continuation_run_id = resumed["run_id"].as_str().expect("continuation must return the new run id");
             let (status, continuation_pack) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{continuation_run_id}/context-pack")).await;
@@ -7872,11 +7877,11 @@ rules:
 
             let race_task_id = Uuid::new_v4();
             let race_run_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject) VALUES ($1, $2, 'checkpoint race', $3)")
-                .bind(race_task_id).bind(repo_id.as_uuid()).bind("checkpoint-alice").execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness) VALUES ($1, $2, $3, $4, 'human', 'checkpoint-race')")
-                .bind(race_run_id).bind(repo_id.as_uuid()).bind(race_task_id).bind("checkpoint-alice").execute(&pool).await.unwrap();
-            let (status, race_checkpoint) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{race_run_id}/checkpoints"), serde_json::json!({ "task_id": race_task_id, "schema_version": 1, "manifest": { "repository": { "source_sha": source_sha } }, "artifacts": [{ "path": "race.bin", "content_base64": "cmFjZQ==" }] })).await;
+            sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, repository_change_id) VALUES ($1, $2, 'checkpoint race', $3, $4)")
+                .bind(race_task_id).bind(repo_id.as_uuid()).bind("checkpoint-alice").bind(repository_change_id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness) VALUES ($1, $2, $3, $4, $5, 'human', 'checkpoint-race')")
+                .bind(race_run_id).bind(repo_id.as_uuid()).bind(race_task_id).bind(repository_change_id).bind("checkpoint-alice").execute(&pool).await.unwrap();
+            let (status, race_checkpoint) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{race_run_id}/checkpoints"), serde_json::json!({ "task_id": race_task_id, "schema_version": 1, "manifest": { "task_prompt": "resume race checkpoint", "repository": { "source_sha": source_sha } }, "artifacts": [{ "path": "race.bin", "content_base64": "cmFjZQ==" }] })).await;
             assert_eq!(status, StatusCode::CREATED, "race fixture checkpoint must publish: {race_checkpoint}");
             let race_checkpoint_id = race_checkpoint["id"].as_str().unwrap().to_owned();
             let race_url = format!("/repos/{repo_id}/agent-runs/{race_run_id}/checkpoints/{race_checkpoint_id}/resume");

@@ -27,11 +27,20 @@ spec:
       owner: platform
       secret:
         name: postgres-ha-app
+      # Test-support creates isolated databases from template1. Provision the
+      # extension there as the CNPG bootstrap superuser so the application
+      # role never needs superuser privileges merely to replay migrations.
+      postInitTemplateSQL:
+        - CREATE EXTENSION IF NOT EXISTS vector;
   managed:
     roles:
       - name: platform
         ensure: present
         login: true
+        # Integration validation creates a per-test database, then applies
+        # the real changelogs there. Grant only CREATEDB, not superuser or
+        # role-management privileges.
+        createdb: true
         superuser: false
         inRoles:
           - pg_monitor

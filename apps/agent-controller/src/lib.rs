@@ -186,6 +186,8 @@ pub struct ResumedAgentRun {
     pub run_id: String,
     pub parent_run_id: String,
     pub task_id: String,
+    pub repository_change_id: String,
+    pub task_prompt: String,
     pub checkpoint_id: String,
     pub fencing_epoch: i64,
     pub grant_token: String,
@@ -606,12 +608,12 @@ impl KubernetesJobClient {
         self.secrets
             .create(&PostParams::default(), &serde_json::from_value(secret)?)
             .await?;
-        let body = job_manifest_with_recovery(
-            spec,
-            &secret_name,
-            recovery,
+        let mut worker_config = ManagedWorkerConfig::from_env(
             worker_platform_base_url,
-        );
+            Some(&recovery.task_prompt),
+        )?;
+        worker_config.base_ref = recovery.workspace.branch.clone();
+        let body = job_manifest_with_recovery(spec, &secret_name, recovery, &worker_config);
         if let Err(error) = self.jobs.create(&PostParams::default(), &body).await {
             let _ = self
                 .secrets
@@ -782,13 +784,22 @@ fn job_manifest_with_recovery(
     spec: &agent_controller_core::ManagedJobSpec,
     secret_name: &str,
     recovery: &ResumedAgentRun,
-    worker_platform_base_url: &str,
+    worker_config: &ManagedWorkerConfig,
 ) -> DynamicObject {
-    job_manifest_with_recovery_context(
+    let mut body = job_manifest_for_run(
         spec,
         secret_name,
-        Some((recovery, worker_platform_base_url)),
-    )
+        &recovery.repo_id,
+        &recovery.run_id,
+        &recovery.task_id,
+        &recovery.repository_change_id,
+        worker_config,
+    );
+    let labels = body.metadata.labels.get_or_insert_with(Default::default);
+    labels.insert("platform.example/recovery-run".into(), label_value(&recovery.run_id));
+    labels.insert("platform.example/checkpoint".into(), label_value(&recovery.checkpoint_id));
+    labels.insert("platform.example/recovery-repo".into(), label_value(&recovery.repo_id));
+    body
 }
 
 fn job_manifest_with_recovery_context(
@@ -2008,6 +2019,22 @@ impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recovery_worker_config(recovery: &ResumedAgentRun) -> ManagedWorkerConfig {
+        ManagedWorkerConfig {
+            platform_url: "https://platform.internal:8080".into(),
+            repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
+            base_ref: recovery.workspace.branch.clone(),
+            model_url: "https://model.internal/v1".into(),
+            model_id: "internal-model".into(),
+            model_secret_name: "model-credentials".into(),
+            model_secret_key: "api_key".into(),
+            task_prompt: recovery.task_prompt.clone(),
+            check_command: "cargo test".into(),
+            allowed_commands: "cargo,git".into(),
+            command_timeout_seconds: "300".into(),
+        }
+    }
     use agent_controller_core::{DispatchDecision, DispatchMode};
 
     #[test]
@@ -2198,6 +2225,8 @@ mod tests {
             "run_id": "run-1",
             "parent_run_id": "old-run",
             "task_id": "task",
+            "repository_change_id": "change-1",
+            "task_prompt": "Continue the task",
             "checkpoint_id": "checkpoint-1",
             "fencing_epoch": 2,
             "grant_token": "secret-value",
@@ -2207,7 +2236,7 @@ mod tests {
             &spec,
             "secret-run-1",
             &recovery,
-            "https://platform.internal:8080",
+            &recovery_worker_config(&recovery),
         ))
         .unwrap();
         let labels = &manifest["metadata"]["labels"];
@@ -2218,11 +2247,11 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(env.iter().any(|entry| {
-            entry["name"] == "PLATFORM_BASE_URL"
+            entry["name"] == "AGENT_WORKER_PLATFORM_URL"
                 && entry["value"] == "https://platform.internal:8080"
         }));
         assert!(env.iter().any(|entry| {
-            entry["name"] == "PLATFORM_REPOSITORY_ID" && entry["value"] == "repo-1"
+            entry["name"] == "AGENT_WORKER_REPOSITORY_ID" && entry["value"] == "repo-1"
         }));
         assert!(
             serde_json::to_string(&manifest)
@@ -2264,6 +2293,8 @@ mod tests {
             "run_id": "f86e33d3-3f36-41cd-8d63-e0dcda49a7e4",
             "parent_run_id": "3f388cdc-e646-4379-9406-57f911ce829f",
             "task_id": "53c382d6-a049-434d-9257-678a68a31e68",
+            "repository_change_id": "change-1",
+            "task_prompt": "Continue the task",
             "checkpoint_id": "813d04e5-f924-40df-9691-f1150e3594f7",
             "fencing_epoch": 2,
             "grant_token": "secret-value",
@@ -2275,7 +2306,7 @@ mod tests {
             &spec,
             "agent-recovery-f86e33d3-3f36-41cd-8d63-e0dcda49a7e4",
             &recovery,
-            "https://platform.internal:8080",
+            &recovery_worker_config(&recovery),
         ))
         .unwrap();
 
@@ -2395,6 +2426,8 @@ mod tests {
             "run_id": "new-run",
             "parent_run_id": "old-run",
             "task_id": "task",
+            "repository_change_id": "change",
+            "task_prompt": "Continue the task",
             "checkpoint_id": "checkpoint",
             "fencing_epoch": 7,
             "grant_token": "one-time-secret",
