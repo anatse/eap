@@ -1,4 +1,5 @@
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
 use futures_util::StreamExt;
 use reqwest::{header, Client};
 use serde::{Deserialize, Serialize};
@@ -523,16 +524,31 @@ impl Worker {
         } else {
             fs::create_dir_all(&self.config.workspace).await?;
         }
-        let output = Command::new("git")
-            .args([
-                "clone",
-                "--depth",
-                "1",
-                "--branch",
-                &self.config.base_ref,
-                &self.config.repository_url,
-                self.config.workspace.to_str().unwrap_or("/tmp/workspace"),
-            ])
+        if !self.config.repository_url.starts_with("http://")
+            && !self.config.repository_url.starts_with("https://")
+        {
+            bail!("AGENT_WORKER_REPOSITORY_URL must use HTTP(S) so the platform token can authenticate checkout");
+        }
+        let authorization = base64::engine::general_purpose::STANDARD
+            .encode(format!("git:{}", self.config.platform_token));
+        let mut command = Command::new("git");
+        command.args([
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            &self.config.base_ref,
+            &self.config.repository_url,
+            self.config.workspace.to_str().unwrap_or("/tmp/workspace"),
+        ]);
+        command
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: Basic {authorization}"),
+            );
+        let output = command
             .output()
             .await
             .context("clone repository into ephemeral workspace")?;

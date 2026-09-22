@@ -11,6 +11,7 @@ controller = ["dep:rdbroker"]
 
 [dependencies]
 agent-controller-core = { package = "agent-controller-core", path = "../../crates/agent-controller" }
+base64 = "0.23"
 futures-util = "0.3"
 anyhow = "1"
 k8s-openapi = { version = "0.24", features = ["latest"] }
