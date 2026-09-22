@@ -121,15 +121,18 @@ Capability [`agent-work-continuity`](changes/agent-work-continuity/proposal.md)
 Также подготовлены [`intent-traceability`](changes/intent-traceability/proposal.md)
 (6 требований, 7 задач; I1-B, I2 и I3-B ратифицированы) и
 [`review-work-items`](changes/review-work-items/proposal.md)
-(7 новых требований code-review, 9 задач; R1-B, R2-B, R3 и legacy R4-A ратифицированы;
-задачей ревью является только комментарий типа task, требующий действия).
-Это черновики предложений, не новые принятые capability; реализация не начата.
+(7 новых требований code-review, 9/9 задач отмечены выполненными; R1-B, R2-B,
+R3 и legacy R4-A ратифицированы; задачей ревью является только комментарий
+типа task, требующий действия). `intent-traceability` остаётся
+нереализованным черновиком; `review-work-items` реализован, но его дельта ещё
+не синхронизирована и не заархивирована как принятая capability.
 
 Подготовлены ещё три зависимых change:
 [`agent-profiles-and-access`](changes/agent-profiles-and-access/proposal.md)
 (8 требований, 6 задач; P1-B/P2-A/P3-B/P4-B ратифицированы),
 [`managed-agent-execution`](changes/managed-agent-execution/proposal.md)
-(9 требований, 9 задач; M1-B…M5-B ратифицированы) и
+(9 требований, 9/9 задач отмечены выполненными; M1-B…M5-B ратифицированы;
+controller/Job lifecycle доказан, но production coding harness ещё отсутствует) и
 [`architecture-driven-dev-verification`](changes/architecture-driven-dev-verification/proposal.md)
 принят и реализован: 8 требований и 8 задач; V1-B/V2-A/V3-B/V4-B ратифицированы.
 Change ограничен Dev и внешним Jenkins; управляемый пул остаётся опциональным
@@ -210,19 +213,6 @@ Change ограничен Dev и внешним Jenkins; управляемый 
 - **Второй хост** — только для шагов 5–6 и для честных цифр доступности:
   общий хост означает общее питание, ядро и диск, то есть не второй домен
   отказа.
-
-### Зафиксированный MVP-критический путь (2026-09-21)
-
-Отдельный change mvp-ai-programming-path связывает сценарий
-tasks/multiaagent_env/ai-programming.md с техническими change'ами. Его
-tasks.md — контрольный чек-лист: галочка означает реальный controller/worker
-прогон с наблюдаемым артефактом, а не наличие кода.
-
-Критический путь: task event → managed controller → profile и durable intent →
-Kubernetes worker Job → Agent Run result → commit/MR/check → человеческий
-review и merge. Всё, что не нужно для этой цепочки (explore/propose chat,
-полноценные Dev/IFT/NT стадии, multi-region, автослияние и полная cost
-analytics), не должно блокировать MVP.
 
 ### Пересмотренный MVP-критический путь (2026-09-21)
 
