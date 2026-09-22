@@ -265,11 +265,12 @@ impl OpenAiCompatibleAdapter {
         let tool_calls = calls
             .into_iter()
             .map(|(_, (id, name, arguments))| {
+                let arguments: Value = serde_json::from_str(&arguments)
+                    .with_context(|| format!("decode arguments for model tool {name}"))?;
                 Ok(ToolCall {
                     id,
                     name,
-                    arguments: serde_json::from_str(&arguments)
-                        .with_context(|| format!("decode arguments for model tool {name}"))?,
+                    arguments,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
