@@ -1,3 +1,5 @@
+#![cfg(feature = "controller")]
+
 //! Runtime boundary for the optional managed-agent controller process.
 
 mod external_http;
