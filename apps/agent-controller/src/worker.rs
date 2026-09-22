@@ -104,7 +104,6 @@ pub enum HarnessEvent {
     Committed { sha: String },
     NoOp { reason: String },
     Finished { outcome: String },
-    Failed { error: String },
 }
 
 #[derive(Debug, Deserialize)]
