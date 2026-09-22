@@ -229,13 +229,29 @@ impl FileMode {
 }
 
 /// NF-23: one file operation inside a [`GitBackend::write_tree_with_files`]
-/// call — either a real write (add or replace, with a real mode) or a
-/// delete. `path` is the tree path (`git update-index`'s own convention:
-/// no leading `/`, `/`-separated for a nested path).
+/// call — a real write (add or replace, with a real mode), a delete, or a
+/// patch. `path` is the tree path (`git update-index`'s own convention: no
+/// leading `/`, `/`-separated for a nested path).
+///
+/// `Patch` exists for the MCP `propose_file_change` tool's own diff-mode
+/// (the architectural gap named live: a full-content `Write` forces a
+/// caller to reproduce a large file byte-for-byte just to change a few
+/// lines, and a caller that gets that reconstruction wrong silently
+/// corrupts every untouched byte it never needed to touch at all). It reads
+/// the *current* content of `path` — the running write-tree-with-files
+/// batch's own pending value for `path` if an earlier op in the same call
+/// already wrote it, otherwise `path`'s real blob at `base` — requires
+/// `old_content` to occur in it **exactly once**, and replaces that one
+/// occurrence with `new_content`. Anything else (path missing at `base`,
+/// content not valid UTF-8, zero or more-than-one occurrence) is a real
+/// error, never a guessed match — the same unambiguity contract a local
+/// find-and-replace edit already gives a caller working against its own
+/// checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileOp {
     Write { path: String, mode: FileMode, content: Vec<u8> },
     Delete { path: String },
+    Patch { path: String, mode: FileMode, old_content: String, new_content: String },
 }
 
 impl FileOp {
@@ -243,6 +259,7 @@ impl FileOp {
         match self {
             FileOp::Write { path, .. } => path,
             FileOp::Delete { path } => path,
+            FileOp::Patch { path, .. } => path,
         }
     }
 }

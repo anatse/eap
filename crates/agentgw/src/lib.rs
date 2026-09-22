@@ -4202,6 +4202,21 @@ pub struct FileChangeParam {
     pub mode: Option<String>,
     #[serde(default)]
     pub delete: bool,
+    /// Diff mode, the alternative to `content`/`content_base64`: changes
+    /// one exact, unique occurrence of `old_string` to `new_string` in
+    /// `path`'s own current content at `base_ref` — the caller never
+    /// reconstructs the rest of the file. Both fields are required
+    /// together; neither may be combined with `content`/`content_base64`/
+    /// `delete`. `old_string` must occur exactly once — zero or more than
+    /// one occurrence is refused as a real error (see [`file_ops`]), the
+    /// same unambiguity contract a local find-and-replace edit already
+    /// gives a caller working against its own checkout. Use this for a
+    /// small, precise change to a large file; use `content` for a new
+    /// file or a wholesale rewrite.
+    #[serde(default)]
+    pub old_string: Option<String>,
+    #[serde(default)]
+    pub new_string: Option<String>,
 }
 
 fn parse_file_mode(mode: Option<&str>) -> Result<git::FileMode, McpError> {
@@ -4218,10 +4233,10 @@ fn file_ops(files: &[FileChangeParam]) -> Result<Vec<git::FileOp>, McpError> {
         .iter()
         .map(|file| {
             if file.delete {
-                if file.content.is_some() || file.content_base64.is_some() || file.mode.is_some() {
+                if file.content.is_some() || file.content_base64.is_some() || file.mode.is_some() || file.old_string.is_some() || file.new_string.is_some() {
                     return Err(McpError::invalid_request(
                         format!(
-                            "{:?}: delete must not also set content/content_base64/mode",
+                            "{:?}: delete must not also set content/content_base64/mode/old_string/new_string",
                             file.path
                         ),
                         None,
@@ -4233,6 +4248,22 @@ fn file_ops(files: &[FileChangeParam]) -> Result<Vec<git::FileOp>, McpError> {
             }
 
             let mode = parse_file_mode(file.mode.as_deref())?;
+
+            if file.old_string.is_some() || file.new_string.is_some() {
+                let (Some(old_content), Some(new_content)) = (&file.old_string, &file.new_string) else {
+                    return Err(McpError::invalid_request(format!("{:?}: old_string and new_string must be set together", file.path), None));
+                };
+                if file.content.is_some() || file.content_base64.is_some() {
+                    return Err(McpError::invalid_request(format!("{:?}: old_string/new_string must not also set content/content_base64", file.path), None));
+                }
+                return Ok(git::FileOp::Patch {
+                    path: file.path.clone(),
+                    mode,
+                    old_content: old_content.clone(),
+                    new_content: new_content.clone(),
+                });
+            }
+
             let content = match (&file.content, &file.content_base64) {
                 (Some(text), None) => text.clone().into_bytes(),
                 (None, Some(base64)) => {
@@ -4249,7 +4280,7 @@ fn file_ops(files: &[FileChangeParam]) -> Result<Vec<git::FileOp>, McpError> {
                 (None, None) => {
                     return Err(McpError::invalid_request(
                         format!(
-                            "{:?}: set content, content_base64, or delete",
+                            "{:?}: set content, content_base64, old_string+new_string, or delete",
                             file.path
                         ),
                         None,
@@ -6993,10 +7024,21 @@ impl AgentGateway {
     ///
     /// **NF-23**: one real commit built from N file operations
     /// (`params.files`), not one — see [`FileChangeParam`]'s own doc for
-    /// the write/delete/binary-content shapes each entry may take.
+    /// the write/delete/binary-content/diff shapes each entry may take.
+    ///
+    /// **Diff mode** (`old_string`/`new_string` on a `FileChangeParam`,
+    /// architectural gap named live during `mvp-ai-programming-path`):
+    /// for a small, precise change to a large file, this changes one
+    /// exact, unique occurrence in `path`'s own current content at
+    /// `base_ref` instead of requiring the caller to reproduce the rest
+    /// of the file byte-for-byte just to touch a few lines — the same
+    /// contract a local find-and-replace edit already gives, and the
+    /// same one it closes: a caller that gets a large full-content
+    /// reconstruction wrong silently corrupts every byte it never
+    /// needed to touch.
     #[tool(
         name = "propose_file_change",
-        description = "Commit one or more file changes (writes, with a real mode, or deletes) onto a brand-new branch (never an existing one), atomically as a single commit — the first step of proposing a change without direct push access to any existing branch. Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write"
+        description = "Commit one or more file changes onto a brand-new branch (never an existing one), atomically as a single commit — the first step of proposing a change without direct push access to any existing branch. Each file is a full write (content/content_base64, with a real mode), a delete, or -- for a precise change to a large file without reproducing the rest of it -- a diff (old_string/new_string, changing one exact, unique occurrence in the file's current content at base_ref). Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write"
     )]
     async fn propose_file_change(
         &self,

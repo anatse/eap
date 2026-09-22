@@ -7,7 +7,7 @@
 //! for why and which task owns each.
 
 use crate::{
-    BlameLine, ChangeKind, CommitInfo, DiffBudget, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, FileOp, GitBackend,
+    BlameLine, ChangeKind, CommitInfo, DiffBudget, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, FileMode, FileOp, GitBackend,
     MergeResult, MergeStrategy, PackStream, PathChange, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials,
     Signature, TreeDiff, TreeEntry,
 };
@@ -341,6 +341,45 @@ async fn enable_partial_clone(dir: &std::path::Path) -> Result<()> {
         if !status.success() {
             return Err(Error::Other(format!("git config {key}={value} failed for {}", dir.display())));
         }
+    }
+    Ok(())
+}
+
+/// Hashes `content` into the object database and stages it into the temp
+/// index at `path` with `mode` -- the shared write path for
+/// [`GitBinaryBackend::write_tree_with_files`]'s `Write` and `Patch` ops
+/// (a `Patch` is, once its new content is computed, staged exactly the
+/// same way a `Write` with that same content would be).
+async fn write_blob_at(dir: &std::path::Path, index_path: &std::path::Path, path: &str, mode: FileMode, content: &[u8]) -> Result<()> {
+    let mut hash_object = tokio::process::Command::new("git")
+        .args(["--git-dir", ".", "hash-object", "-w", "--stdin"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stdin = hash_object.stdin.take().expect("stdin was requested as piped");
+        stdin.write_all(content).await?;
+        // Dropped here (end of block) -- closes the pipe so `hash-object`
+        // sees EOF and returns; `wait_with_output` below would otherwise
+        // block forever waiting for a stdout it can't produce until stdin
+        // closes.
+    }
+    let hash_object_output = hash_object.wait_with_output().await?;
+    if !hash_object_output.status.success() {
+        return Err(Error::Other(format!("git hash-object for {path:?} failed: {}", String::from_utf8_lossy(&hash_object_output.stderr))));
+    }
+    let blob_oid = String::from_utf8_lossy(&hash_object_output.stdout).trim().to_string();
+
+    let update_index = tokio::process::Command::new("git")
+        .args(["--git-dir", ".", "update-index", "--add", "--cacheinfo", &format!("{},{blob_oid},{path}", mode.as_cacheinfo_str())])
+        .current_dir(dir)
+        .env("GIT_INDEX_FILE", index_path)
+        .output()
+        .await?;
+    if !update_index.status.success() {
+        return Err(Error::Other(format!("git update-index for {path:?} failed: {}", String::from_utf8_lossy(&update_index.stderr))));
     }
     Ok(())
 }
@@ -1451,40 +1490,43 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
             return Err(Error::Other(format!("git read-tree {base} failed: {}", String::from_utf8_lossy(&read_tree.stderr))));
         }
 
+        // `FileOp::Patch`'s own "current content" -- the running batch's
+        // pending value for a path already written earlier in this same
+        // call, so two ops touching the same path in one call compose in
+        // order instead of a `Patch` silently reading stale, pre-batch
+        // content. Not populated for `Delete`: patching a path this same
+        // batch already deleted is a real error, not a resurrection.
+        let mut pending: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+
         for op in ops {
             match op {
                 FileOp::Write { path, mode, content } => {
-                    let mut hash_object = tokio::process::Command::new("git")
-                        .args(["--git-dir", ".", "hash-object", "-w", "--stdin"])
-                        .current_dir(&dir)
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::piped())
-                        .spawn()?;
-                    {
-                        use tokio::io::AsyncWriteExt;
-                        let mut stdin = hash_object.stdin.take().expect("stdin was requested as piped");
-                        stdin.write_all(content).await?;
-                        // Dropped here (end of block) -- closes the pipe
-                        // so `hash-object` sees EOF and returns;
-                        // `wait_with_output` below would otherwise block
-                        // forever waiting for a stdout it can't produce
-                        // until stdin closes.
+                    write_blob_at(&dir, &index_path, path, *mode, content).await?;
+                    pending.insert(path.clone(), content.clone());
+                }
+                FileOp::Patch { path, mode, old_content, new_content } => {
+                    let current = match pending.get(path) {
+                        Some(bytes) => bytes.clone(),
+                        None => self
+                            .read_blob_at_path(id, base.clone(), path)
+                            .await?
+                            .ok_or_else(|| Error::InvalidInput(format!("{path:?}: no such file at {base} to patch")))?,
+                    };
+                    let current_text = String::from_utf8(current)
+                        .map_err(|_| Error::InvalidInput(format!("{path:?}: not valid UTF-8, cannot be patched by old_content/new_content")))?;
+                    let occurrences = current_text.matches(old_content.as_str()).count();
+                    if occurrences == 0 {
+                        return Err(Error::InvalidInput(format!("{path:?}: old_content not found -- the file has moved on since base_ref, or the text was never exact")));
                     }
-                    let hash_object_output = hash_object.wait_with_output().await?;
-                    if !hash_object_output.status.success() {
-                        return Err(Error::Other(format!("git hash-object for {path:?} failed: {}", String::from_utf8_lossy(&hash_object_output.stderr))));
+                    if occurrences > 1 {
+                        return Err(Error::InvalidInput(format!(
+                            "{path:?}: old_content matches {occurrences} times, not exactly once -- give enough surrounding context to make it unique"
+                        )));
                     }
-                    let blob_oid = String::from_utf8_lossy(&hash_object_output.stdout).trim().to_string();
-
-                    let update_index = tokio::process::Command::new("git")
-                        .args(["--git-dir", ".", "update-index", "--add", "--cacheinfo", &format!("{},{blob_oid},{path}", mode.as_cacheinfo_str())])
-                        .current_dir(&dir)
-                        .env("GIT_INDEX_FILE", &index_path)
-                        .output()
-                        .await?;
-                    if !update_index.status.success() {
-                        return Err(Error::Other(format!("git update-index for {path:?} failed: {}", String::from_utf8_lossy(&update_index.stderr))));
-                    }
+                    let patched = current_text.replacen(old_content.as_str(), new_content, 1);
+                    let patched_bytes = patched.into_bytes();
+                    write_blob_at(&dir, &index_path, path, *mode, &patched_bytes).await?;
+                    pending.insert(path.clone(), patched_bytes);
                 }
                 FileOp::Delete { path } => {
                     // `--force-remove` was the first thing tried here —
@@ -2802,6 +2844,131 @@ mod tests {
             )
             .await;
         assert!(result.is_err(), "a batch with one invalid path must fail as a whole, got {result:?}");
+    }
+
+    /// The MCP `propose_file_change` diff-mode gap, closed at the primitive
+    /// level: a `Patch` op changes one exact, unique occurrence without the
+    /// caller ever having to reproduce the rest of the file.
+    #[tokio::test]
+    async fn write_tree_with_files_patches_one_unique_occurrence() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), "one\ntwo\nthree\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "base"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let base_commit = rev_parse(work.path(), "main").await;
+
+        let tree = backend
+            .write_tree_with_files(
+                id,
+                Oid::new(base_commit).unwrap(),
+                &[FileOp::Patch { path: "f.txt".to_string(), mode: FileMode::Regular, old_content: "two".to_string(), new_content: "TWO CHANGED".to_string() }],
+            )
+            .await
+            .unwrap();
+
+        let show = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "show", &format!("{tree}:f.txt")])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&show.stdout), "one\nTWO CHANGED\nthree\n", "only the matched occurrence should change, everything else untouched");
+        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
+    }
+
+    /// A patch that touches a path an earlier op in the *same* batch
+    /// already wrote must see that pending content, not the stale
+    /// pre-batch blob -- otherwise two ops in one call would silently
+    /// diverge from what a caller who applied them one at a time, in
+    /// order, would get.
+    #[tokio::test]
+    async fn write_tree_with_files_patch_sees_an_earlier_write_in_the_same_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), "original\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "base"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let base_commit = rev_parse(work.path(), "main").await;
+
+        let tree = backend
+            .write_tree_with_files(
+                id,
+                Oid::new(base_commit).unwrap(),
+                &[
+                    FileOp::Write { path: "f.txt".to_string(), mode: FileMode::Regular, content: b"freshly written\n".to_vec() },
+                    FileOp::Patch { path: "f.txt".to_string(), mode: FileMode::Regular, old_content: "freshly written".to_string(), new_content: "and then patched".to_string() },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let show = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "show", &format!("{tree}:f.txt")])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&show.stdout), "and then patched\n");
+    }
+
+    /// The two real error shapes a caller must be told apart, never
+    /// silently guessed: `old_content` absent (the file moved on) and
+    /// `old_content` ambiguous (not enough context to be unique).
+    #[tokio::test]
+    async fn write_tree_with_files_refuses_a_missing_or_ambiguous_patch() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), "dup\ndup\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "base"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let base_commit = rev_parse(work.path(), "main").await;
+        let base_oid = Oid::new(base_commit).unwrap();
+
+        let missing = backend
+            .write_tree_with_files(id, base_oid.clone(), &[FileOp::Patch { path: "f.txt".to_string(), mode: FileMode::Regular, old_content: "not present".to_string(), new_content: "x".to_string() }])
+            .await;
+        assert!(missing.is_err(), "old_content absent from the file must be a real error");
+
+        let ambiguous = backend
+            .write_tree_with_files(id, base_oid.clone(), &[FileOp::Patch { path: "f.txt".to_string(), mode: FileMode::Regular, old_content: "dup".to_string(), new_content: "x".to_string() }])
+            .await;
+        assert!(ambiguous.is_err(), "old_content matching twice must be refused, not silently pick the first");
+
+        let no_such_file = backend
+            .write_tree_with_files(id, base_oid, &[FileOp::Patch { path: "nope.txt".to_string(), mode: FileMode::Regular, old_content: "x".to_string(), new_content: "y".to_string() }])
+            .await;
+        assert!(no_such_file.is_err(), "patching a path that does not exist at base must be a real error, not a silent create");
     }
 
     /// Phase 7, 7B's own missing primitive: a real checkout on real disk,
