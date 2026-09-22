@@ -106,6 +106,7 @@ pub struct ClaimedTask {
     pub id: String,
     pub status: String,
     pub claimed_by: Option<String>,
+    pub repository_change_id: Option<String>,
     #[serde(default)]
     pub description: String,
 }
@@ -436,10 +437,18 @@ impl KubernetesJobClient {
         spec: &agent_controller_core::ManagedJobSpec,
         repo_id: &str,
         run_id: &str,
+        task_id: &str,
+        repository_change_id: &str,
         grant_token: Option<&str>,
         task_prompt: Option<&str>,
         worker_platform_base_url: &str,
     ) -> anyhow::Result<()> {
+        if task_id.trim().is_empty() {
+            anyhow::bail!("managed task id is empty");
+        }
+        if repository_change_id.trim().is_empty() {
+            anyhow::bail!("managed repository change id is empty");
+        }
         if worker_platform_base_url.trim().is_empty() {
             anyhow::bail!("worker-visible platform base URL is empty");
         }
@@ -480,7 +489,15 @@ impl KubernetesJobClient {
             }
             Err(error) => return Err(error.into()),
         }
-        let body = job_manifest_for_run(spec, &secret_name, repo_id, run_id, &worker_config);
+        let body = job_manifest_for_run(
+            spec,
+            &secret_name,
+            repo_id,
+            run_id,
+            task_id,
+            repository_change_id,
+            &worker_config,
+        );
         if let Err(error) = self.jobs.create(&PostParams::default(), &body).await {
             let already_exists = matches!(&error, kube::Error::Api(response) if response.code == 409);
             if created_secret && !already_exists {
@@ -699,6 +716,8 @@ fn job_manifest_for_run(
     secret_name: &str,
     repo_id: &str,
     run_id: &str,
+    task_id: &str,
+    repository_change_id: &str,
     worker_config: &ManagedWorkerConfig,
 ) -> DynamicObject {
     let mut body = job_manifest_with_secret(spec, secret_name);
@@ -719,6 +738,10 @@ fn job_manifest_for_run(
     body.data["spec"]["template"]["spec"]["containers"][0]["env"] =
         serde_json::json!([
             {"name": "AGENT_WORKER_PLATFORM_URL", "value": worker_config.platform_url},
+            {"name": "AGENT_WORKER_REPOSITORY_ID", "value": repo_id},
+            {"name": "AGENT_WORKER_AGENT_RUN_ID", "value": run_id},
+            {"name": "AGENT_WORKER_TASK_ID", "value": task_id},
+            {"name": "AGENT_WORKER_REPOSITORY_CHANGE_ID", "value": repository_change_id},
             {
                 "name": "AGENT_WORKER_PLATFORM_TOKEN",
                 "valueFrom": {"secretKeyRef": {"name": secret_name, "key": "token"}}
@@ -1362,7 +1385,8 @@ async fn reconcile_managed_intents(
             }
         };
 
-        let (run_id, grant_token, task_prompt) = if let Some(run_id) = intent.run_id.clone() {
+        let (run_id, grant_token, task_id, repository_change_id, task_prompt) =
+            if let Some(run_id) = intent.run_id.clone() {
             let task = match client.task_details(&intent.repo_id, &intent.task_id).await {
                 Ok(task) => task,
                 Err(error) => {
@@ -1377,7 +1401,13 @@ async fn reconcile_managed_intents(
                     continue;
                 }
             };
-            (run_id, None, Some(task.description))
+            (
+                run_id,
+                None,
+                task.id,
+                task.repository_change_id,
+                Some(task.description),
+            )
         } else {
             let (run, task) = match client
                 .prepare_managed_run(
@@ -1421,7 +1451,35 @@ async fn reconcile_managed_intents(
                 );
                 continue;
             }
-            (run.id, run.grant_token, Some(task.description))
+            (
+                run.id,
+                run.grant_token,
+                task.id,
+                task.repository_change_id,
+                Some(task.description),
+            )
+        };
+
+        let Some(repository_change_id) = repository_change_id else {
+            metrics.set_state(ControllerState::Waiting);
+            metrics.blocked();
+            let error = "managed task has no repository change trace";
+            let _ = client
+                .update_managed_intent(
+                    &intent.repo_id,
+                    &intent.id,
+                    "blocked",
+                    Some(&run_id),
+                    Some(error),
+                )
+                .await;
+            tracing::warn!(
+                intent_id = %intent.id,
+                task_id = %task_id,
+                %error,
+                "managed intent reconciliation is blocked without repository change trace"
+            );
+            continue;
         };
 
         match kubernetes
@@ -1429,6 +1487,8 @@ async fn reconcile_managed_intents(
                 &spec,
                 &intent.repo_id,
                 &run_id,
+                &task_id,
+                &repository_change_id,
                 grant_token.as_deref(),
                 task_prompt.as_deref(),
                 worker_platform_base_url,
@@ -1753,7 +1813,15 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             );
                             continue;
                         }
-                        let (run_id, grant_token, task_status, claimed_by, task_prompt) = if let Some(run_id) = intent.run_id.clone() {
+                        let (
+                            run_id,
+                            grant_token,
+                            task_status,
+                            claimed_by,
+                            task_id,
+                            repository_change_id,
+                            task_prompt,
+                        ) = if let Some(run_id) = intent.run_id.clone() {
                             let task = match client.task_details(&plan.repo_id, &plan.task_id).await {
                                 Ok(task) => task,
                                 Err(error) => {
@@ -1763,7 +1831,15 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                     continue;
                                 }
                             };
-                            (run_id, None, task.status, task.claimed_by, Some(task.description))
+                            (
+                                run_id,
+                                None,
+                                task.status,
+                                task.claimed_by,
+                                task.id,
+                                task.repository_change_id,
+                                Some(task.description),
+                            )
                         } else {
                             let (run, task) = match client
                                 .prepare_managed_run(
@@ -1795,7 +1871,36 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                 tracing::warn!(task_id = %plan.task_id, run_id = %run.id, %error, "managed dispatch blocked: Agent Run identity was not durably recorded");
                                 continue;
                             }
-                            (run.id, run.grant_token, task.status, task.claimed_by, Some(task.description))
+                            (
+                                run.id,
+                                run.grant_token,
+                                task.status,
+                                task.claimed_by,
+                                task.id,
+                                task.repository_change_id,
+                                Some(task.description),
+                            )
+                        };
+                        let Some(repository_change_id) = repository_change_id else {
+                            metrics.set_state(ControllerState::Waiting);
+                            metrics.blocked();
+                            let error = "managed task has no repository change trace";
+                            let _ = client
+                                .update_managed_intent(
+                                    &plan.repo_id,
+                                    &intent.id,
+                                    "blocked",
+                                    Some(&run_id),
+                                    Some(error),
+                                )
+                                .await;
+                            tracing::warn!(
+                                task_id = %task_id,
+                                run_id = %run_id,
+                                %error,
+                                "managed dispatch blocked without repository change trace"
+                            );
+                            continue;
                         };
                         let namespace = std::env::var("APP_AGENT_CONTROLLER_NAMESPACE")
                             .unwrap_or_else(|_| "default".into());
@@ -1813,6 +1918,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                     &spec,
                                     &plan.repo_id,
                                     &run_id,
+                                    &task_id,
+                                    &repository_change_id,
                                     grant_token.as_deref(),
                                     task_prompt.as_deref(),
                                     &worker_url,
@@ -2007,6 +2114,8 @@ mod tests {
             "agent-managed-run-1",
             "repo-1",
             "run-1",
+            "task-1",
+            "change-1",
             &worker_config,
         ))
         .unwrap();
@@ -2025,6 +2134,19 @@ mod tests {
         assert!(env.iter().any(|entry| {
             entry["name"] == "AGENT_WORKER_PLATFORM_URL"
                 && entry["value"] == "https://platform.internal:8080"
+        }));
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "AGENT_WORKER_REPOSITORY_ID" && entry["value"] == "repo-1"
+        }));
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "AGENT_WORKER_AGENT_RUN_ID" && entry["value"] == "run-1"
+        }));
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "AGENT_WORKER_TASK_ID" && entry["value"] == "task-1"
+        }));
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "AGENT_WORKER_REPOSITORY_CHANGE_ID"
+                && entry["value"] == "change-1"
         }));
         assert!(env.iter().any(|entry| {
             entry["name"] == "AGENT_WORKER_PLATFORM_TOKEN"

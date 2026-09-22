@@ -21,6 +21,10 @@ const MAX_MODEL_ROUNDS: usize = 32;
 
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
+    pub repository_id: String,
+    pub agent_run_id: String,
+    pub agent_task_id: String,
+    pub repository_change_id: String,
     pub platform_url: String,
     pub platform_token: String,
     pub repository_url: String,
@@ -55,6 +59,10 @@ impl WorkerConfig {
             bail!("AGENT_WORKER_ALLOWED_COMMANDS must not be empty");
         }
         Ok(Self {
+            repository_id: required("AGENT_WORKER_REPOSITORY_ID")?,
+            agent_run_id: required("AGENT_WORKER_AGENT_RUN_ID")?,
+            agent_task_id: required("AGENT_WORKER_TASK_ID")?,
+            repository_change_id: required("AGENT_WORKER_REPOSITORY_CHANGE_ID")?,
             platform_url: required("AGENT_WORKER_PLATFORM_URL")?
                 .trim_end_matches('/')
                 .to_owned(),
@@ -103,6 +111,7 @@ pub enum HarnessEvent {
     CheckStarted { command: Vec<String> },
     CheckFinished { command: Vec<String>, exit_code: i32, output: String },
     Committed { sha: String },
+    MergeRequestOpened { id: String, commit: String },
     NoOp { reason: String },
     Finished { outcome: String },
 }
@@ -418,7 +427,23 @@ impl Worker {
             reference: self.config.base_ref.clone(),
         });
         self.mcp.initialize().await?;
-        let mcp_tools = self.mcp.tools().await?;
+        let mcp_tools = self
+            .mcp
+            .tools()
+            .await?
+            .into_iter()
+            .filter(|tool| {
+                !matches!(
+                    tool["function"]["name"].as_str(),
+                    Some(
+                        "mcp__propose_file_change"
+                            | "mcp__open_merge_request"
+                            | "mcp__transition_agent_run"
+                            | "mcp__complete_task"
+                    )
+                )
+            })
+            .collect::<Vec<_>>();
         let mut messages = vec![
             json!({
                 "role": "system",
@@ -502,17 +527,154 @@ impl Worker {
             bail!("check command failed with exit code {check_exit}: {}", truncate(&check_output));
         }
         if !changed && !self.has_changes().await? {
+            let reason = "check passed and the model produced no workspace diff";
             self.emit(HarnessEvent::NoOp {
-                reason: "the model completed without a workspace diff".into(),
+                reason: reason.into(),
             });
-            bail!("worker completed without a useful workspace artifact");
+            self.report_terminal("completed", reason, "verified_noop").await?;
+            self.emit(HarnessEvent::Finished {
+                outcome: "verified_noop".into(),
+            });
+            return Ok(());
         }
         let sha = self.commit_workspace().await?;
-        self.emit(HarnessEvent::Committed { sha });
+        self.emit(HarnessEvent::Committed { sha: sha.clone() });
+        let (branch, merge_request_id, published_commit) = self.publish_artifact(&sha).await?;
+        self.emit(HarnessEvent::MergeRequestOpened {
+            id: merge_request_id.clone(),
+            commit: published_commit.clone(),
+        });
+        self.report_terminal(
+            "completed",
+            &format!("published commit {published_commit} in {branch} as merge request {merge_request_id}"),
+            "completed_with_merge_request",
+        )
+        .await?;
         self.emit(HarnessEvent::Finished {
-            outcome: "completed_with_local_commit".into(),
+            outcome: "completed_with_merge_request".into(),
         });
         Ok(())
+    }
+
+    async fn publish_artifact(&mut self, commit: &str) -> Result<(String, String, String)> {
+        let files = self.changed_files().await?;
+        if files.is_empty() {
+            bail!("workspace commit {commit} contains no changed files");
+        }
+        let branch = format!("agent/managed/{}", self.config.agent_run_id);
+        let proposed = self
+            .mcp
+            .call(
+                "mcp__propose_file_change",
+                json!({
+                    "repo_id": self.config.repository_id,
+                    "agent_run_id": self.config.agent_run_id,
+                    "agent_task_id": self.config.agent_task_id,
+                    "repository_change_id": self.config.repository_change_id,
+                    "base_ref": self.config.base_ref,
+                    "new_branch": branch,
+                    "author_name": "Enterprise Git Platform managed worker",
+                    "author_email": "managed-worker@invalid",
+                    "message": "managed worker: apply task artifact",
+                    "files": files
+                }),
+            )
+            .await
+            .context("publish managed worker commit")?;
+        let proposed = structured_result(&proposed);
+        let published_branch = proposed
+            .get("branch")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("propose_file_change returned no branch"))?
+            .to_owned();
+        let published_commit = proposed
+            .get("commit")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("propose_file_change returned no commit"))?;
+        let mr = self
+            .mcp
+            .call(
+                "mcp__open_merge_request",
+                json!({
+                    "repo_id": self.config.repository_id,
+                    "agent_run_id": self.config.agent_run_id,
+                    "agent_task_id": self.config.agent_task_id,
+                    "repository_change_id": self.config.repository_change_id,
+                    "source_branch": published_branch,
+                    "target_branch": self.config.base_ref,
+                    "title": "Managed worker task artifact",
+                    "description": format!("Managed worker produced commit {published_commit} from Agent Run {}.", self.config.agent_run_id),
+                    "is_draft": true
+                }),
+            )
+            .await
+            .context("open managed worker merge request")?;
+        let merge_request_id = structured_result(&mr)
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("open_merge_request returned no id"))?
+            .to_owned();
+        Ok((published_branch, merge_request_id, published_commit.to_owned()))
+    }
+
+    async fn changed_files(&self) -> Result<Vec<Value>> {
+        let result = self
+            .run_sandbox_command(&[
+                "git".into(),
+                "diff".into(),
+                "--name-status".into(),
+                "--find-renames=false".into(),
+                "HEAD^".into(),
+                "HEAD".into(),
+            ])
+            .await?;
+        if result["exit_code"].as_i64() != Some(0) {
+            bail!("git diff failed: {}", result["output"]);
+        }
+        result["output"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let (status, path) = line
+                    .split_once('\t')
+                    .ok_or_else(|| anyhow!("invalid git name-status line: {line}"))?;
+                match status {
+                    "A" | "M" => {
+                        let bytes = std::fs::read(self.config.workspace.join(path))
+                            .with_context(|| format!("read changed file {path}"))?;
+                        if let Ok(content) = String::from_utf8(bytes.clone()) {
+                            Ok(json!({"path": path, "content": content, "mode": "regular"}))
+                        } else {
+                            Ok(json!({
+                                "path": path,
+                                "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+                                "mode": "regular"
+                            }))
+                        }
+                    }
+                    "D" => Ok(json!({"path": path, "delete": true})),
+                    other => bail!("unsupported changed-file status {other} for {path}"),
+                }
+            })
+            .collect()
+    }
+
+    async fn report_terminal(&mut self, status: &str, summary: &str, outcome: &str) -> Result<()> {
+        self.mcp
+            .call(
+                "mcp__transition_agent_run",
+                json!({
+                    "repo_id": self.config.repository_id,
+                    "run_id": self.config.agent_run_id,
+                    "status": status,
+                    "summary": summary,
+                    "outcome": outcome
+                }),
+            )
+            .await
+            .map(|_| ())
+            .context("report terminal managed worker outcome")
     }
 
     async fn prepare_checkout(&self) -> Result<()> {
@@ -751,6 +913,13 @@ fn local_tool_definitions() -> Vec<Value> {
     ]
 }
 
+fn structured_result(result: &Value) -> &Value {
+    result
+        .get("structuredContent")
+        .filter(|value| !value.is_null())
+        .unwrap_or(result)
+}
+
 fn truncate(value: &str) -> String {
     if value.len() <= MAX_TOOL_OUTPUT {
         return value.to_owned();
@@ -783,6 +952,10 @@ mod tests {
     #[test]
     fn worker_config_never_uses_a_public_default_model() {
         let config = WorkerConfig {
+            repository_id: "repo".into(),
+            agent_run_id: "run".into(),
+            agent_task_id: "task".into(),
+            repository_change_id: "change".into(),
             platform_url: "https://platform".into(),
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
