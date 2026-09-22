@@ -32,6 +32,10 @@ spec:
       - name: platform
         ensure: present
         login: true
+        # Integration validation creates a per-test database, then applies
+        # the real changelogs there. Grant only CREATEDB, not superuser or
+        # role-management privileges.
+        createdb: true
         superuser: false
         inRoles:
           - pg_monitor
