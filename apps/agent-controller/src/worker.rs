@@ -598,7 +598,7 @@ impl Worker {
         {
             bail!("command {program} is not allowed by the worker profile");
         }
-        let mut child = Command::new(program)
+        let child = Command::new(program)
             .args(&command[1..])
             .current_dir(&self.config.workspace)
             .stdin(Stdio::null())
