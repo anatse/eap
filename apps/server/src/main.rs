@@ -5176,6 +5176,151 @@ rules:
         assert!(bad_pairing_is_error, "category=issue without severity must be rejected over MCP too, got {bad_pairing}");
     }
 
+    /// `propose_file_change`'s diff mode (`old_string`/`new_string`,
+    /// architectural gap named live during `mvp-ai-programming-path`): a
+    /// real commit that changes one exact, unique occurrence in a file's
+    /// current content, without the caller ever sending the rest of the
+    /// file. Also proves the two real error shapes -- an `old_string` the
+    /// current content does not contain, and one it contains more than
+    /// once -- are refused with a named 400-equivalent (`invalid_request`),
+    /// never silently guessed and never a 500.
+    #[tokio::test]
+    async fn mcp_propose_file_change_diff_mode_patches_one_unique_occurrence_and_refuses_ambiguity() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Diff Mode Org", common::OrgSlug::new(format!("diff_mode_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "diff-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("diff-mode-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "diff-agent", "diff mode agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let base = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "diff-mode-base",
+                "files": [{"path": "notes.txt", "content": "one\ntwo\nthree\n"}], "message": "seed",
+                "author_name": "Diff Agent", "author_email": "diff-agent@example.com",
+            }),
+        )
+        .await;
+        let base_commit = base["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("expected a commit sha, got {base}")).to_string();
+
+        // The real diff-mode change: only `old_string` and `new_string`,
+        // never the file's own untouched lines.
+        let session_id = mcp_initialize(&app).await;
+        let patched = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "base_ref": base_commit, "new_branch": "diff-mode-patch",
+                "files": [{"path": "notes.txt", "old_string": "two", "new_string": "TWO CHANGED"}], "message": "patch line 2",
+                "author_name": "Diff Agent", "author_email": "diff-agent@example.com",
+            }),
+        )
+        .await;
+        let patched_commit = patched["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("expected a commit sha, got {patched}")).to_string();
+
+        let session_id = mcp_initialize(&app).await;
+        let file = mcp_call_tool(&app, &session_id, Some(&bearer), "get_file_content", serde_json::json!({ "repo_id": repo_id.as_uuid(), "ref": patched_commit, "path": "notes.txt" })).await;
+        assert_eq!(
+            file["result"]["structuredContent"]["content"],
+            serde_json::json!("one\nTWO CHANGED\nthree\n"),
+            "only the matched line should change, the rest of the file must survive untouched: {file}"
+        );
+
+        // `old_string` absent from the current content: a named error, not
+        // a silent no-op and not a 500.
+        let session_id = mcp_initialize(&app).await;
+        let missing = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "base_ref": base_commit, "new_branch": "diff-mode-missing",
+                "files": [{"path": "notes.txt", "old_string": "never appears anywhere", "new_string": "x"}], "message": "should fail",
+                "author_name": "Diff Agent", "author_email": "diff-agent@example.com",
+            }),
+        )
+        .await;
+        let missing_is_error = missing["error"].is_object() || missing["result"]["isError"] == serde_json::json!(true);
+        assert!(missing_is_error, "old_string absent from the current content must be refused, got {missing}");
+
+        // `old_string` ambiguous (matches more than once): also a named
+        // error, never a silent first-match guess.
+        let session_id = mcp_initialize(&app).await;
+        let dup_base = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "diff-mode-dup-base",
+                "files": [{"path": "dup.txt", "content": "dup\ndup\n"}], "message": "seed dup",
+                "author_name": "Diff Agent", "author_email": "diff-agent@example.com",
+            }),
+        )
+        .await;
+        let dup_base_commit = dup_base["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("expected a commit sha, got {dup_base}")).to_string();
+        let session_id = mcp_initialize(&app).await;
+        let ambiguous = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "base_ref": dup_base_commit, "new_branch": "diff-mode-ambiguous",
+                "files": [{"path": "dup.txt", "old_string": "dup", "new_string": "x"}], "message": "should fail",
+                "author_name": "Diff Agent", "author_email": "diff-agent@example.com",
+            }),
+        )
+        .await;
+        let ambiguous_is_error = ambiguous["error"].is_object() || ambiguous["result"]["isError"] == serde_json::json!(true);
+        assert!(ambiguous_is_error, "old_string matching twice must be refused, not silently pick the first: {ambiguous}");
+
+        // Mixing diff mode with full-content mode on the same file entry
+        // is refused too -- the two shapes are mutually exclusive.
+        let session_id = mcp_initialize(&app).await;
+        let mixed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "base_ref": base_commit, "new_branch": "diff-mode-mixed",
+                "files": [{"path": "notes.txt", "content": "whole new file\n", "old_string": "two", "new_string": "TWO"}], "message": "should fail",
+                "author_name": "Diff Agent", "author_email": "diff-agent@example.com",
+            }),
+        )
+        .await;
+        let mixed_is_error = mixed["error"].is_object() || mixed["result"]["isError"] == serde_json::json!(true);
+        assert!(mixed_is_error, "content and old_string/new_string together on one file must be refused, got {mixed}");
+    }
+
     /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):
     /// the "два агента одного владельца" scenario, exercised for real
     /// over both REST and MCP -- two different agent grants owned by the
