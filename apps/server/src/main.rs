@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 114633)
-Total output lines: 7747
-
 //! Phase 0: minimal axum server — `/healthz`, layered config, structured
 //! (JSON) logs (P0-1); Smart HTTP git clone/push via `git http-backend`
 //! (P0-2/P0-3); repo-creation API + Postgres metadata row (P0-4);
@@ -1393,6 +1390,8 @@ fn build_app(state: AppState) -> Router {
             "/repos/{id}/conversations/{session_id}/events",
             get(conversations::list_events).post(conversations::append_event),
         )
+        .route("/repos/{id}/conversations/{session_id}/stream", get(conversations::stream_events))
+        .route("/repos/{id}/conversations/{session_id}/actions", post(conversations::submit_action))
         .route("/repos/{id}/managed-job-intents", post(managed_job_intents::reserve))
         .route("/repos/{id}/managed-job-intents/{intent_id}", post(managed_job_intents::update))
         .route("/managed-job-intents/due", get(managed_job_intents::list_due))
