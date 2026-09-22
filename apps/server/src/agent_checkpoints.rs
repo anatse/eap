@@ -463,9 +463,16 @@ pub async fn resume_checkpoint(
     let repo_id = RepoId::new(repo);
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await { Ok(claims) => claims, Err(response) => return response };
     let old_run = match owned_run(&state, repo_id, old_run_id, None).await { Ok(run) => run, Err(error) => return error_response(error) };
+    let Some(repository_change_id) = old_run.repository_change_id else {
+        return error_response(Error::Conflict("checkpoint run has no repository_change_id for a traceable continuation".to_string()));
+    };
     let checkpoint = match state.checkpoints.get(checkpoint_id).await { Ok(checkpoint) => checkpoint, Err(error) => return error_response(error) };
     if checkpoint.run_id != old_run_id { return error_response(Error::InvalidInput("checkpoint does not belong to the requested Agent Run".to_string())); }
     if checkpoint.expires_at <= chrono::Utc::now() { return error_response(Error::Conflict("checkpoint retention period has expired".to_string())); }
+    let task_prompt = match checkpoint.manifest.get("task_prompt").and_then(serde_json::Value::as_str).filter(|value| !value.trim().is_empty()) {
+        Some(task_prompt) => task_prompt.to_owned(),
+        None => return error_response(Error::Conflict("checkpoint has no task_prompt for a cold continuation".to_string())),
+    };
     for artifact in &checkpoint.artifacts {
         if !valid_path_for_resume(&artifact.path) { return error_response(Error::InvalidInput(format!("checkpoint contains an unsafe path: {}", artifact.path))); }
         if !artifact.is_deleted
@@ -610,8 +617,8 @@ pub async fn resume_checkpoint(
         .execute(&mut *tx)
         .await
     { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
-    let inserted = sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, parent_run_id, subject, token_kind, harness) VALUES ($1, $2, $3, $4, $5, 'agent', 'continuation')")
-        .bind(new_run_id).bind(repo_id.as_uuid()).bind(task_id).bind(old_run_id).bind(&claims.subject).execute(&mut *tx).await;
+    let inserted = sqlx::query("INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'agent', 'continuation', $9, $10)")
+        .bind(new_run_id).bind(repo_id.as_uuid()).bind(old_run.system_id).bind(old_run.spec_change_id).bind(task_id).bind(repository_change_id).bind(old_run_id).bind(&claims.subject).bind(&old_run.provider).bind(&old_run.model_id).execute(&mut *tx).await;
     if let Err(error) = inserted { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
     if let Err(error) = sqlx::query("INSERT INTO agent_run_fence (run_id, task_id, epoch, active) VALUES ($1, $2, $3, true)")
         .bind(new_run_id)
@@ -637,6 +644,7 @@ pub async fn resume_checkpoint(
         "parent_run_id": old_run_id,
         "task_id": task_id,
         "checkpoint_id": checkpoint_id,
+        "repository_change_id": repository_change_id,
         "repository": { "id": repo_id.as_uuid(), "source_sha": restored_commit.to_string() },
         "workspace": { "branch": restore_branch, "ref": restore_ref, "base_sha": base_sha, "commit_sha": restored_commit.to_string() },
         "progress": checkpoint.manifest.get("progress").cloned().unwrap_or_else(|| serde_json::json!({})),
@@ -664,7 +672,7 @@ pub async fn resume_checkpoint(
         return error_response(Error::Other(format!("continuation workspace could not be published: {error}")));
     }
     if let Some(old_grant_id) = old_run.grant_id { let _ = auth::pat::revoke(&state.db_pool, old_grant_id, &old_run.subject).await; }
-    (StatusCode::CREATED, Json(serde_json::json!({ "run_id": new_run_id, "parent_run_id": old_run_id, "task_id": task_id, "fencing_epoch": next_epoch, "checkpoint_id": checkpoint_id, "context_pack_id": continuation_pack_id, "grant_id": grant.id, "grant_token": grant.token, "workspace": { "branch": restore_branch, "ref": restore_ref, "base_sha": base_sha, "commit_sha": restored_commit.to_string() } }))).into_response()
+    (StatusCode::CREATED, Json(serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": new_run_id, "parent_run_id": old_run_id, "task_id": task_id, "repository_change_id": repository_change_id, "task_prompt": task_prompt, "fencing_epoch": next_epoch, "checkpoint_id": checkpoint_id, "context_pack_id": continuation_pack_id, "grant_id": grant.id, "grant_token": grant.token, "workspace": { "branch": restore_branch, "ref": restore_ref, "base_sha": base_sha, "commit_sha": restored_commit.to_string() } }))).into_response()
 }
 
 /// Publishes a durable recovery request. The controller consumes this signal

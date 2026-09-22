@@ -110,6 +110,7 @@ pub enum HarnessEvent {
     ToolFinished { name: String, call_id: String, ok: bool },
     CheckStarted { command: Vec<String> },
     CheckFinished { command: Vec<String>, exit_code: i32, output: String },
+    CheckpointPublished { id: String, reason: String },
     Committed { sha: String },
     MergeRequestOpened { id: String, commit: String },
     NoOp { reason: String },
@@ -427,6 +428,7 @@ impl Worker {
             reference: self.config.base_ref.clone(),
         });
         self.mcp.initialize().await?;
+        self.checkpoint_workspace("checkout completed").await?;
         let mcp_tools = self
             .mcp
             .tools()
@@ -440,6 +442,7 @@ impl Worker {
                             | "mcp__open_merge_request"
                             | "mcp__transition_agent_run"
                             | "mcp__complete_task"
+                            | "mcp__create_checkpoint"
                     )
                 )
             })
@@ -503,6 +506,9 @@ impl Worker {
                 let value = result.unwrap_or_else(|error| json!({ "error": error.to_string() }));
                 if call.name == "workspace__write_file" && ok {
                     changed = true;
+                }
+                if ok && matches!(call.name.as_str(), "workspace__write_file" | "workspace__run_command") {
+                    self.checkpoint_workspace(&format!("completed tool {}", call.name)).await?;
                 }
                 self.emit(HarnessEvent::ToolFinished {
                     name: call.name.clone(),
@@ -658,6 +664,65 @@ impl Worker {
                 }
             })
             .collect()
+    }
+
+    /// Persists the filesystem state required to recreate this checkout after
+    /// a Pod loss. Untracked files are included because a coding task normally
+    /// creates new files before the final Git commit.
+    async fn checkpoint_workspace(&mut self, reason: &str) -> Result<()> {
+        let base = self.run_sandbox_command(&["git".into(), "rev-parse".into(), "HEAD".into()]).await?;
+        if base["exit_code"].as_i64() != Some(0) {
+            bail!("cannot determine checkpoint base: {}", base["output"]);
+        }
+        let source_sha = base["output"].as_str().unwrap_or_default().trim().to_owned();
+        let status = self.run_sandbox_command(&[
+            "git".into(), "diff".into(), "--name-status".into(), "--find-renames=false".into(), "HEAD".into(),
+        ]).await?;
+        if status["exit_code"].as_i64() != Some(0) {
+            bail!("cannot collect checkpoint delta: {}", status["output"]);
+        }
+        let untracked = self.run_sandbox_command(&[
+            "git".into(), "ls-files".into(), "--others".into(), "--exclude-standard".into(),
+        ]).await?;
+        if untracked["exit_code"].as_i64() != Some(0) {
+            bail!("cannot collect untracked checkpoint artifacts: {}", untracked["output"]);
+        }
+        let artifacts = checkpoint_changes(
+            status["output"].as_str().unwrap_or_default(),
+            untracked["output"].as_str().unwrap_or_default(),
+        )?
+        .iter()
+        .map(|(kind, path)| match kind.as_str() {
+            "A" | "M" => {
+                let bytes = std::fs::read(self.config.workspace.join(path))
+                    .with_context(|| format!("read checkpoint artifact {path}"))?;
+                Ok(json!({
+                    "path": path,
+                    "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+                    "required": true,
+                    "content_type": "application/octet-stream"
+                }))
+            }
+            "D" => Ok(json!({"path": path, "is_deleted": true, "required": true})),
+            other => bail!("unsupported checkpoint status {other} for {path}"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+        let checkpoint = self.mcp.call("mcp__create_checkpoint", json!({
+            "repo_id": self.config.repository_id,
+            "run_id": self.config.agent_run_id,
+            "task_id": self.config.agent_task_id,
+            "schema_version": 1,
+            "manifest": {
+                "repository": { "source_sha": source_sha },
+                "task_prompt": self.config.task_prompt,
+                "next_step": reason,
+            },
+            "artifacts": artifacts,
+        })).await.context("publish managed worker checkpoint")?;
+        let id = structured_result(&checkpoint).get("id").and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("create_checkpoint returned no id"))?;
+        self.emit(HarnessEvent::CheckpointPublished { id: id.to_owned(), reason: reason.to_owned() });
+        Ok(())
     }
 
     async fn report_terminal(&mut self, status: &str, summary: &str, outcome: &str) -> Result<()> {
@@ -864,6 +929,21 @@ impl Worker {
     }
 }
 
+fn checkpoint_changes(tracked: &str, untracked: &str) -> Result<Vec<(String, String)>> {
+    let mut changes = BTreeMap::new();
+    for line in tracked.lines() {
+        let (kind, path) = line.split_once('\t').ok_or_else(|| anyhow!("invalid checkpoint status line: {line}"))?;
+        if !matches!(kind, "A" | "M" | "D") || path.is_empty() {
+            bail!("unsupported checkpoint status {kind} for {path}");
+        }
+        changes.insert(path.to_owned(), kind.to_owned());
+    }
+    for path in untracked.lines().filter(|path| !path.is_empty()) {
+        changes.entry(path.to_owned()).or_insert_with(|| "A".to_owned());
+    }
+    Ok(changes.into_iter().map(|(path, kind)| (kind, path)).collect())
+}
+
 fn local_tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -933,7 +1013,7 @@ fn truncate(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_command, truncate, WorkerConfig};
+    use super::{checkpoint_changes, parse_command, truncate, WorkerConfig};
     use std::path::PathBuf;
 
     #[test]
@@ -947,6 +1027,16 @@ mod tests {
     #[test]
     fn truncation_is_bounded() {
         assert!(truncate(&"x".repeat(100_000)).len() <= 64 * 1024 + 64);
+    }
+
+    #[test]
+    fn checkpoint_changes_include_untracked_workspace_files() {
+        let changes = checkpoint_changes("M\ttracked.rs\nD\tremoved.rs\n", "new.rs\ntracked.rs\n").unwrap();
+        assert_eq!(changes, vec![
+            ("A".to_owned(), "new.rs".to_owned()),
+            ("D".to_owned(), "removed.rs".to_owned()),
+            ("M".to_owned(), "tracked.rs".to_owned()),
+        ]);
     }
 
     #[test]
