@@ -1,20 +1,19 @@
-use agent_controller::ControllerConfig;
-use std::env;
+use agent_controller::RuntimeConfig;
 
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
-    let enabled = env::var("APP_AGENT_CONTROLLER_ENABLED").unwrap_or_else(|_| "false".into());
-    let mode = env::var("APP_AGENT_CONTROLLER_MODE").unwrap_or_else(|_| "external".into());
-    let config = ControllerConfig::from_env_values(&enabled, &mode)
-        .unwrap_or_else(|error| panic!("invalid agent controller configuration: {error:?}"));
-
-    tracing::info!(
-        enabled = config.enabled,
-        mode = ?config.mode,
-        "agent controller process started"
-    );
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        panic!("agent controller shutdown signal failed: {error}");
+    let config = RuntimeConfig::from_env().unwrap_or_else(|error| panic!("{error}"));
+    let result = if config.controller.enabled {
+        let brokers =
+            std::env::var("APP_KAFKA_BROKERS").unwrap_or_else(|_| "127.0.0.1:9092".into());
+        agent_controller::run_event_loop(config, &brokers).await
+    } else {
+        agent_controller::run_until_shutdown(config)
+            .await
+            .map_err(Into::into)
+    };
+    if let Err(error) = result {
+        panic!("agent controller failed: {error}");
     }
 }
