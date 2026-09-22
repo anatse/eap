@@ -1012,8 +1012,13 @@ fn truncate(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{checkpoint_changes, parse_command, truncate, WorkerConfig};
+    use super::{
+        checkpoint_changes, parse_command, truncate, OpenAiCompatibleAdapter, WorkerConfig,
+    };
+    use std::net::SocketAddr;
     use std::path::PathBuf;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
 
     #[test]
     fn command_parser_keeps_arguments_separate() {
@@ -1060,5 +1065,49 @@ mod tests {
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
+    }
+
+    #[tokio::test]
+    async fn openai_stream_consumes_each_sse_frame_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address: SocketAddr = listener.local_addr().unwrap();
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n",
+            "data: {\"choices\":[],\"usage\":{\"total_tokens\":7}}\n",
+            "data: [DONE]\n\n"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(), body
+        );
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let config = WorkerConfig {
+            repository_id: "repo".into(),
+            agent_run_id: "run".into(),
+            agent_task_id: "task".into(),
+            repository_change_id: "change".into(),
+            platform_url: "https://platform".into(),
+            platform_token: "secret".into(),
+            repository_url: "https://git/repo".into(),
+            base_ref: "master".into(),
+            workspace: PathBuf::from("/tmp/workspace"),
+            model_url: format!("http://{address}"),
+            model_id: "internal-coder".into(),
+            model_api_key: "secret".into(),
+            task_prompt: "change a file".into(),
+            check_command: vec!["cargo".into(), "test".into()],
+            allowed_commands: vec!["cargo".into(), "git".into()],
+            max_command_seconds: 300,
+        };
+        let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
+        let turn = adapter.stream_chat(&[], &[]).await.unwrap();
+
+        assert_eq!(turn.text, "hello world");
+        assert_eq!(turn.usage.unwrap().total_tokens, Some(7));
     }
 }
