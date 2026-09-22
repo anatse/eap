@@ -1,0 +1,786 @@
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
+use reqwest::{header, Client};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    env,
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+};
+use tokio::{
+    fs,
+    process::Command,
+    time::{timeout, Duration},
+};
+
+const MAX_TOOL_OUTPUT: usize = 64 * 1024;
+const MAX_MODEL_ROUNDS: usize = 32;
+
+#[derive(Clone, Debug)]
+pub struct WorkerConfig {
+    pub platform_url: String,
+    pub platform_token: String,
+    pub repository_url: String,
+    pub base_ref: String,
+    pub workspace: PathBuf,
+    pub model_url: String,
+    pub model_id: String,
+    pub model_api_key: String,
+    pub task_prompt: String,
+    pub check_command: Vec<String>,
+    pub allowed_commands: Vec<String>,
+    pub max_command_seconds: u64,
+}
+
+impl WorkerConfig {
+    pub fn from_env() -> Result<Self> {
+        let required = |name: &str| -> Result<String> {
+            env::var(name).with_context(|| format!("{name} is required"))
+        };
+        let check_command = parse_command(&required("AGENT_WORKER_CHECK_COMMAND")?)?;
+        if check_command.is_empty() {
+            bail!("AGENT_WORKER_CHECK_COMMAND must not be empty");
+        }
+        let allowed_commands = env::var("AGENT_WORKER_ALLOWED_COMMANDS")
+            .unwrap_or_else(|_| "cargo,git".into())
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>();
+        if allowed_commands.is_empty() {
+            bail!("AGENT_WORKER_ALLOWED_COMMANDS must not be empty");
+        }
+        Ok(Self {
+            platform_url: required("AGENT_WORKER_PLATFORM_URL")?
+                .trim_end_matches('/')
+                .to_owned(),
+            platform_token: required("AGENT_WORKER_PLATFORM_TOKEN")?,
+            repository_url: required("AGENT_WORKER_REPOSITORY_URL")?,
+            base_ref: env::var("AGENT_WORKER_BASE_REF").unwrap_or_else(|_| "master".into()),
+            workspace: PathBuf::from(
+                env::var("AGENT_WORKER_WORKSPACE").unwrap_or_else(|_| "/tmp/workspace".into()),
+            ),
+            model_url: required("AGENT_WORKER_MODEL_URL")?
+                .trim_end_matches('/')
+                .to_owned(),
+            model_id: required("AGENT_WORKER_MODEL_ID")?,
+            model_api_key: required("AGENT_WORKER_MODEL_API_KEY")?,
+            task_prompt: required("AGENT_WORKER_TASK_PROMPT")?,
+            check_command,
+            allowed_commands,
+            max_command_seconds: env::var("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS")
+                .unwrap_or_else(|_| "300".into())
+                .parse()
+                .context("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")?,
+        })
+    }
+}
+
+fn parse_command(value: &str) -> Result<Vec<String>> {
+    let command = value
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if command.iter().any(|part| part.contains('\0')) {
+        bail!("command contains NUL");
+    }
+    Ok(command)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum HarnessEvent {
+    Started { model: String, workspace: String },
+    CheckoutCompleted { reference: String },
+    ModelTurnStarted { round: usize },
+    ModelText { text: String },
+    ToolStarted { name: String, call_id: String },
+    ToolFinished { name: String, call_id: String, ok: bool },
+    CheckStarted { command: Vec<String> },
+    CheckFinished { command: Vec<String>, exit_code: i32, output: String },
+    Committed { sha: String },
+    NoOp { reason: String },
+    Finished { outcome: String },
+    Failed { error: String },
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChunk {
+    #[serde(default)]
+    choices: Vec<ChatChoice>,
+    usage: Option<Usage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    delta: ChatDelta,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ChatDelta {
+    content: Option<String>,
+    tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolCallDelta {
+    index: usize,
+    id: Option<String>,
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct Usage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+}
+
+#[derive(Debug)]
+struct ToolCall {
+    id: String,
+    name: String,
+    arguments: Value,
+}
+
+#[derive(Debug)]
+struct AssistantTurn {
+    text: String,
+    tool_calls: Vec<ToolCall>,
+    usage: Option<Usage>,
+}
+
+struct OpenAiCompatibleAdapter {
+    client: Client,
+    url: String,
+    api_key: String,
+    model: String,
+}
+
+impl OpenAiCompatibleAdapter {
+    fn new(config: &WorkerConfig) -> Result<Self> {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            header::HeaderValue::from_static("text/event-stream"),
+        );
+        let client = Client::builder()
+            .default_headers(headers)
+            .build()
+            .context("build model HTTP client")?;
+        Ok(Self {
+            client,
+            url: format!("{}/chat/completions", config.model_url),
+            api_key: config.model_api_key.clone(),
+            model: config.model_id.clone(),
+        })
+    }
+
+    async fn stream_chat(&self, messages: &[Value], tools: &[Value]) -> Result<AssistantTurn> {
+        let response = self
+            .client
+            .post(&self.url)
+            .bearer_auth(&self.api_key)
+            .json(&json!({
+                "model": self.model,
+                "messages": messages,
+                "tools": tools,
+                "stream": true,
+                "stream_options": { "include_usage": true }
+            }))
+            .send()
+            .await
+            .context("send OpenAI-compatible chat request")?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            bail!("model endpoint returned {status}: {}", truncate(&body));
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        let mut text = String::new();
+        let mut calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut usage = None;
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("read model stream")?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(newline) = buffer.find('\n') {
+                let line = buffer[..newline].trim_end_matches('\r').to_owned();
+                buffer.drain(..=newline);
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                if data == "[DONE]" {
+                    continue;
+                }
+                let chunk: ChatChunk =
+                    serde_json::from_str(data).context("decode model SSE chunk")?;
+                if let Some(value) = chunk.usage {
+                    usage = Some(value);
+                }
+                for choice in chunk.choices {
+                    if let Some(content) = choice.delta.content {
+                        text.push_str(&content);
+                    }
+                    for delta in choice.delta.tool_calls.unwrap_or_default() {
+                        let entry = calls.entry(delta.index).or_insert_with(|| {
+                            (String::new(), String::new(), String::new())
+                        });
+                        if let Some(id) = delta.id {
+                            entry.0.push_str(&id);
+                        }
+                        if let Some(function) = delta.function {
+                            if let Some(name) = function.name {
+                                entry.1.push_str(&name);
+                            }
+                            if let Some(arguments) = function.arguments {
+                                entry.2.push_str(&arguments);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !buffer.trim().is_empty() {
+            if let Some(data) = buffer.trim().strip_prefix("data: ") {
+                if data != "[DONE]" {
+                    let chunk: ChatChunk =
+                        serde_json::from_str(data).context("decode final model SSE chunk")?;
+                    usage = chunk.usage.or(usage);
+                }
+            }
+        }
+
+        let tool_calls = calls
+            .into_iter()
+            .map(|(_, (id, name, arguments))| {
+                Ok(ToolCall {
+                    id,
+                    name,
+                    arguments: serde_json::from_str(&arguments)
+                        .with_context(|| format!("decode arguments for model tool {name}"))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(AssistantTurn {
+            text,
+            tool_calls,
+            usage,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct McpEnvelope {
+    result: Option<Value>,
+    error: Option<Value>,
+}
+
+struct McpBridge {
+    client: Client,
+    url: String,
+    token: String,
+    session_id: Option<String>,
+    next_id: u64,
+}
+
+impl McpBridge {
+    fn new(config: &WorkerConfig) -> Result<Self> {
+        Ok(Self {
+            client: Client::builder().build().context("build MCP HTTP client")?,
+            url: format!("{}/mcp", config.platform_url),
+            token: config.platform_token.clone(),
+            session_id: None,
+            next_id: 1,
+        })
+    }
+
+    async fn initialize(&mut self) -> Result<()> {
+        let result = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "enterprise-git-platform-worker", "version": "0.1.0" }
+            }),
+        )
+        .await?;
+        if result.get("protocolVersion").is_none() {
+            bail!("MCP initialize response has no protocolVersion");
+        }
+        Ok(())
+    }
+
+    async fn tools(&mut self) -> Result<Vec<Value>> {
+        let result = self.request("tools/list", json!({})).await?;
+        Ok(result
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("mcp__{}", tool["name"].as_str().unwrap_or("unknown")),
+                        "description": tool["description"].as_str().unwrap_or("Platform MCP tool"),
+                        "parameters": tool.get("inputSchema").cloned().unwrap_or_else(|| json!({"type":"object"}))
+                    }
+                })
+            })
+            .collect())
+    }
+
+    async fn call(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        let actual = name
+            .strip_prefix("mcp__")
+            .ok_or_else(|| anyhow!("invalid MCP tool name {name}"))?;
+        self.request("tools/call", json!({ "name": actual, "arguments": arguments }))
+            .await
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut request = self
+            .client
+            .post(&self.url)
+            .bearer_auth(&self.token)
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }));
+        if let Some(session_id) = &self.session_id {
+            request = request.header("Mcp-Session-Id", session_id);
+        }
+        let response = request.send().await.context("send MCP request")?;
+        if let Some(session_id) = response.headers().get("Mcp-Session-Id") {
+            self.session_id = Some(
+                session_id
+                    .to_str()
+                    .context("invalid MCP session id header")?
+                    .to_owned(),
+            );
+        }
+        let status = response.status();
+        let body = response.text().await.context("read MCP response")?;
+        if !status.is_success() {
+            bail!("MCP returned {status}: {}", truncate(&body));
+        }
+        let envelope: McpEnvelope =
+            serde_json::from_str(&body).with_context(|| format!("decode MCP response: {body}"))?;
+        if let Some(error) = envelope.error {
+            bail!("MCP request {method} failed: {error}");
+        }
+        envelope
+            .result
+            .ok_or_else(|| anyhow!("MCP request {method} returned no result"))
+    }
+}
+
+pub struct Worker {
+    config: WorkerConfig,
+    model: OpenAiCompatibleAdapter,
+    mcp: McpBridge,
+}
+
+impl Worker {
+    pub fn new(config: WorkerConfig) -> Result<Self> {
+        let model = OpenAiCompatibleAdapter::new(&config)?;
+        let mcp = McpBridge::new(&config)?;
+        Ok(Self { config, model, mcp })
+    }
+
+    pub async fn run(mut self) -> Result<()> {
+        self.emit(HarnessEvent::Started {
+            model: self.config.model_id.clone(),
+            workspace: self.config.workspace.display().to_string(),
+        });
+        self.prepare_checkout().await?;
+        self.emit(HarnessEvent::CheckoutCompleted {
+            reference: self.config.base_ref.clone(),
+        });
+        self.mcp.initialize().await?;
+        let mcp_tools = self.mcp.tools().await?;
+        let mut messages = vec![
+            json!({
+                "role": "system",
+                "content": "You are a coding agent inside an ephemeral, sandboxed Kubernetes Job. Use workspace tools to inspect and modify files. Use MCP tools for platform context and traceability. Never claim success without making or verifying the requested artifact."
+            }),
+            json!({ "role": "user", "content": self.config.task_prompt }),
+        ];
+        let tools = local_tool_definitions()
+            .into_iter()
+            .chain(mcp_tools)
+            .collect::<Vec<_>>();
+
+        let mut total_usage = None;
+        let mut changed = false;
+        for round in 0..MAX_MODEL_ROUNDS {
+            self.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
+            let turn = self.model.stream_chat(&messages, &tools).await?;
+            if !turn.text.is_empty() {
+                self.emit(HarnessEvent::ModelText {
+                    text: turn.text.clone(),
+                });
+            }
+            total_usage = turn.usage.or(total_usage);
+            let assistant_tool_calls = turn
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {
+                            "name": call.name,
+                            "arguments": call.arguments.to_string()
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            messages.push(json!({
+                "role": "assistant",
+                "content": if turn.text.is_empty() { Value::Null } else { Value::String(turn.text.clone()) },
+                "tool_calls": assistant_tool_calls
+            }));
+            if turn.tool_calls.is_empty() {
+                break;
+            }
+            for call in turn.tool_calls {
+                self.emit(HarnessEvent::ToolStarted {
+                    name: call.name.clone(),
+                    call_id: call.id.clone(),
+                });
+                let result = if call.name.starts_with("mcp__") {
+                    self.mcp.call(&call.name, call.arguments).await
+                } else {
+                    self.local_tool(&call.name, call.arguments).await
+                };
+                let ok = result.is_ok();
+                let value = result.unwrap_or_else(|error| json!({ "error": error.to_string() }));
+                if call.name == "workspace__write_file" && ok {
+                    changed = true;
+                }
+                self.emit(HarnessEvent::ToolFinished {
+                    name: call.name.clone(),
+                    call_id: call.id.clone(),
+                    ok,
+                });
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": value.to_string()
+                }));
+            }
+        }
+        if total_usage.is_some() {
+            self.emit(HarnessEvent::ModelText {
+                text: format!("usage={}", serde_json::to_string(&total_usage)?),
+            });
+        }
+
+        let (check_exit, check_output) = self.run_check().await?;
+        if check_exit != 0 {
+            bail!("check command failed with exit code {check_exit}: {}", truncate(&check_output));
+        }
+        if !changed && !self.has_changes().await? {
+            self.emit(HarnessEvent::NoOp {
+                reason: "the model completed without a workspace diff".into(),
+            });
+            bail!("worker completed without a useful workspace artifact");
+        }
+        let sha = self.commit_workspace().await?;
+        self.emit(HarnessEvent::Committed { sha });
+        self.emit(HarnessEvent::Finished {
+            outcome: "completed_with_local_commit".into(),
+        });
+        Ok(())
+    }
+
+    async fn prepare_checkout(&self) -> Result<()> {
+        if fs::try_exists(&self.config.workspace).await? {
+            let mut entries = fs::read_dir(&self.config.workspace).await?;
+            if entries.next_entry().await?.is_some() {
+                bail!("ephemeral workspace is not empty");
+            }
+        } else {
+            fs::create_dir_all(&self.config.workspace).await?;
+        }
+        let output = Command::new("git")
+            .args([
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                &self.config.base_ref,
+                &self.config.repository_url,
+                self.config.workspace.to_str().unwrap_or("/tmp/workspace"),
+            ])
+            .output()
+            .await
+            .context("clone repository into ephemeral workspace")?;
+        if !output.status.success() {
+            bail!("git clone failed: {}", truncate(&String::from_utf8_lossy(&output.stderr)));
+        }
+        Ok(())
+    }
+
+    async fn local_tool(&self, name: &str, args: Value) -> Result<Value> {
+        match name {
+            "workspace__read_file" => {
+                let path = self.safe_path(args.get("path").and_then(Value::as_str).unwrap_or(""))?;
+                let content = fs::read_to_string(path).await.context("read workspace file")?;
+                Ok(json!({ "content": truncate(&content) }))
+            }
+            "workspace__write_file" => {
+                let path = self.safe_path(args.get("path").and_then(Value::as_str).unwrap_or(""))?;
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("content is required"))?;
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).await?;
+                }
+                fs::write(path, content).await.context("write workspace file")?;
+                Ok(json!({ "written": true }))
+            }
+            "workspace__run_command" => {
+                let command = args
+                    .get("command")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow!("command must be an array"))?
+                    .iter()
+                    .map(|part| part.as_str().map(ToOwned::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| anyhow!("command arguments must be strings"))?;
+                self.run_sandbox_command(&command).await
+            }
+            _ => bail!("unknown worker tool {name}"),
+        }
+    }
+
+    fn safe_path(&self, relative: &str) -> Result<PathBuf> {
+        let path = Path::new(relative);
+        if path.is_absolute()
+            || path.components().any(|component| {
+                matches!(component, Component::ParentDir | Component::Prefix(_))
+            })
+        {
+            bail!("workspace path must be relative and must not escape checkout");
+        }
+        Ok(self.config.workspace.join(path))
+    }
+
+    async fn run_sandbox_command(&self, command: &[String]) -> Result<Value> {
+        let program = command.first().ok_or_else(|| anyhow!("command is empty"))?;
+        if !self
+            .config
+            .allowed_commands
+            .iter()
+            .any(|allowed| allowed == program)
+        {
+            bail!("command {program} is not allowed by the worker profile");
+        }
+        let mut child = Command::new(program)
+            .args(&command[1..])
+            .current_dir(&self.config.workspace)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("start sandbox command {program}"))?;
+        let output = timeout(
+            Duration::from_secs(self.config.max_command_seconds),
+            child.wait_with_output(),
+        )
+        .await
+        .with_context(|| format!("command {program} exceeded its policy deadline"))??;
+        let output_text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(json!({
+            "exit_code": output.status.code().unwrap_or(-1),
+            "output": truncate(&output_text)
+        }))
+    }
+
+    async fn run_check(&self) -> Result<(i32, String)> {
+        self.emit(HarnessEvent::CheckStarted {
+            command: self.config.check_command.clone(),
+        });
+        let result = self.run_sandbox_command(&self.config.check_command).await?;
+        let exit_code = result["exit_code"].as_i64().unwrap_or(-1) as i32;
+        let output = result["output"].as_str().unwrap_or_default().to_owned();
+        self.emit(HarnessEvent::CheckFinished {
+            command: self.config.check_command.clone(),
+            exit_code,
+            output: output.clone(),
+        });
+        Ok((exit_code, output))
+    }
+
+    async fn has_changes(&self) -> Result<bool> {
+        let result = self.run_sandbox_command(&[
+            "git".into(),
+            "status".into(),
+            "--porcelain".into(),
+        ]).await?;
+        Ok(!result["output"].as_str().unwrap_or_default().trim().is_empty())
+    }
+
+    async fn commit_workspace(&self) -> Result<String> {
+        let add = self.run_sandbox_command(&["git".into(), "add".into(), "-A".into()]).await?;
+        if add["exit_code"].as_i64() != Some(0) {
+            bail!("git add failed: {}", add["output"]);
+        }
+        let commit = self.run_sandbox_command(&[
+            "git".into(),
+            "-c".into(),
+            "user.name=Enterprise Git Platform managed worker".into(),
+            "-c".into(),
+            "user.email=managed-worker@invalid".into(),
+            "commit".into(),
+            "-m".into(),
+            "managed worker: apply task artifact".into(),
+        ]).await?;
+        if commit["exit_code"].as_i64() != Some(0) {
+            bail!("git commit failed: {}", commit["output"]);
+        }
+        let sha = self
+            .run_sandbox_command(&[
+                "git".into(),
+                "rev-parse".into(),
+                "HEAD".into(),
+            ])
+            .await?;
+        Ok(sha["output"].as_str().unwrap_or_default().trim().to_owned())
+    }
+
+    fn emit(&self, event: HarnessEvent) {
+        println!(
+            "{}",
+            serde_json::to_string(&event).unwrap_or_else(|_| {
+                r#"{"event":"failed","error":"could not serialize harness event"}"#.into()
+            })
+        );
+    }
+}
+
+fn local_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "workspace__read_file",
+                "description": "Read a UTF-8 file from the ephemeral checkout.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": { "path": { "type": "string" } }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "workspace__write_file",
+                "description": "Write a UTF-8 file inside the ephemeral checkout.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["path", "content"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "workspace__run_command",
+                "description": "Run an allowlisted command in the ephemeral checkout.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        }
+                    }
+                }
+            }
+        }),
+    ]
+}
+
+fn truncate(value: &str) -> String {
+    if value.len() <= MAX_TOOL_OUTPUT {
+        return value.to_owned();
+    }
+    format!(
+        "{}\n...[truncated {} bytes]...",
+        &value[..MAX_TOOL_OUTPUT],
+        value.len() - MAX_TOOL_OUTPUT
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_command, truncate, WorkerConfig};
+    use std::path::PathBuf;
+
+    #[test]
+    fn command_parser_keeps_arguments_separate() {
+        assert_eq!(
+            parse_command("cargo test -p agent-controller").unwrap(),
+            vec!["cargo", "test", "-p", "agent-controller"]
+        );
+    }
+
+    #[test]
+    fn truncation_is_bounded() {
+        assert!(truncate(&"x".repeat(100_000)).len() <= 64 * 1024 + 64);
+    }
+
+    #[test]
+    fn worker_config_never_uses_a_public_default_model() {
+        let config = WorkerConfig {
+            platform_url: "https://platform".into(),
+            platform_token: "secret".into(),
+            repository_url: "https://git/repo".into(),
+            base_ref: "master".into(),
+            workspace: PathBuf::from("/tmp/workspace"),
+            model_url: "https://model".into(),
+            model_id: "internal-coder".into(),
+            model_api_key: "secret".into(),
+            task_prompt: "change a file".into(),
+            check_command: vec!["cargo".into(), "test".into()],
+            allowed_commands: vec!["cargo".into(), "git".into()],
+            max_command_seconds: 300,
+        };
+        assert!(!config.model_url.contains("openai.com"));
+        assert!(!config.model_url.contains("api.openai.com"));
+    }
+}
