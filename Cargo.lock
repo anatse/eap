@@ -433,6 +433,7 @@ dependencies = [
  "casbin",
  "chrono",
  "common",
+ "git",
  "hex",
  "hmac",
  "jsonwebtoken",

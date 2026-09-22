@@ -1188,6 +1188,7 @@ async fn async_main(cfg: AppConfig) {
             state.kata_runtime_class.clone(),
             state.task_references.clone(),
             state.task_tracker.clone(),
+            state.keycloak.clone(),
             state.validation_image_allowlist.clone(),
             state.check_runs.clone(),
             state.agent_tasks.clone(),
@@ -1663,6 +1664,7 @@ fn build_app(state: AppState) -> Router {
                 state.kata_runtime_class.clone(),
                 state.task_references.clone(),
                 state.task_tracker.clone(),
+                state.keycloak.clone(),
                 state.validation_image_allowlist.clone(),
                 state.check_runs.clone(),
                 state.agent_tasks.clone(),
@@ -2488,6 +2490,7 @@ mod tests {
             .replace("{run_id}", &id.to_string())
             .replace("{workspace_id}", &id.to_string())
             .replace("{comment_id}", &id.to_string())
+            .replace("{intent_id}", &id.to_string())
             // `external_operations`'s own id is caller-chosen text, not a
             // Uuid path segment -- same reasoning as `{sha}`/`{name}`
             // below, a placeholder value is fine since this sweep never
@@ -5319,6 +5322,96 @@ rules:
         .await;
         let mixed_is_error = mixed["error"].is_object() || mixed["result"]["isError"] == serde_json::json!(true);
         assert!(mixed_is_error, "content and old_string/new_string together on one file must be refused, got {mixed}");
+    }
+
+    /// The MCP `delete_branch` tool: a real branch is really gone from
+    /// `list_refs` afterward (not just reported deleted), and a branch
+    /// matching a real protection rule with `block_direct_push` set is
+    /// refused by the *same* `auth::branch_protection::evaluate_ref_updates`
+    /// the REST `DELETE /repos/{id}/branches/{name}` route and a real
+    /// `pre-receive` push already run through -- not a second, potentially-
+    /// diverging copy of the rule.
+    #[tokio::test]
+    async fn mcp_delete_branch_removes_a_real_ref_and_refuses_a_protected_one() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Delete Branch Org", common::OrgSlug::new(format!("delete_branch_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "delete-branch-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("delete-branch-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        // A real rule protecting `release/*` against direct pushes -- the
+        // identical rule shape the REST route's own equivalent test uses.
+        state
+            .branch_protection
+            .create_rule(Uuid::new_v4(), repo_id, "release/*", true, true, 0, 0, &[], &[])
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "delete-branch-agent", "delete branch agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let git_backend = state.git_backend.clone();
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let ok_base = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "agent/delete-me", "files": [{"path": "x.txt", "content": "x\n"}], "message": "throwaway",
+                "author_name": "Delete Branch Agent", "author_email": "delete-branch-agent@example.com",
+            }),
+        )
+        .await;
+        assert!(ok_base["result"]["structuredContent"]["commit"].is_string(), "seed branch must be created, got {ok_base}");
+
+        let session_id = mcp_initialize(&app).await;
+        let protected_base = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "release/v1", "files": [{"path": "x.txt", "content": "x\n"}], "message": "throwaway",
+                "author_name": "Delete Branch Agent", "author_email": "delete-branch-agent@example.com",
+            }),
+        )
+        .await;
+        assert!(protected_base["result"]["structuredContent"]["commit"].is_string(), "protected seed branch must be created, got {protected_base}");
+
+        // The real delete: the unprotected branch is really gone afterward.
+        let session_id = mcp_initialize(&app).await;
+        let deleted = mcp_call_tool(&app, &session_id, Some(&bearer), "delete_branch", serde_json::json!({ "repo_id": repo_id.as_uuid(), "branch": "agent/delete-me" })).await;
+        assert!(deleted["result"]["structuredContent"]["deleted_commit"].is_string(), "got {deleted}");
+
+        let refs = git_backend.list_refs(repo_id).await.unwrap();
+        assert!(!refs.iter().any(|r| r.name == "refs/heads/agent/delete-me"), "the deleted branch must be really gone from list_refs, got {refs:?}");
+
+        // The protected branch is refused, by the real rule, not deleted.
+        let session_id = mcp_initialize(&app).await;
+        let refused = mcp_call_tool(&app, &session_id, Some(&bearer), "delete_branch", serde_json::json!({ "repo_id": repo_id.as_uuid(), "branch": "release/v1" })).await;
+        let refused_is_error = refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true);
+        assert!(refused_is_error, "a branch matching a block_direct_push/block_force_push rule must be refused, got {refused}");
+
+        let refs = git_backend.list_refs(repo_id).await.unwrap();
+        assert!(refs.iter().any(|r| r.name == "refs/heads/release/v1"), "the protected branch must still be there after the refusal, got {refs:?}");
     }
 
     /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):

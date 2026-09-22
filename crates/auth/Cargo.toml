@@ -19,11 +19,21 @@ hmac = "0.13"
 casbin = { version = "2", default-features = false, features = ["runtime-tokio", "incremental"] }
 chrono = "0.4"
 common = { workspace = true }
+git = { workspace = true }
 # P1-5: the `auth -> metadata` edge `ARCHITECTURE.md` §4.1 always showed,
 # deferred by P1-1 until something actually needed it ("Add it when `user()`
 # actually needs Postgres"). The authorization engine needs it now, to read
 # `ORG_ROLE_BINDING` and the org tree through `metadata`'s traits rather
 # than issuing its own SQL. Not a forbidden edge — see `apps/xtask`'s lint.
+#
+# `auth -> git`, added the identical way and for the identical reason:
+# `branch_protection::evaluate_ref_updates` (moved here from `apps/server`
+# so `crates/agentgw`'s own `delete_branch` MCP tool can enforce the exact
+# same rejection matrix a real `git push`/the REST route already does,
+# rather than a second hand-written copy that could silently drift) needs
+# `GitBackend::merge_base` to tell a fast-forward apart from a rewrite.
+# `apps/xtask`'s lint only forbids the opposite direction (`git ->
+# auth`/`git -> metadata`), so this is not a forbidden edge either.
 metadata = { workspace = true }
 jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 # Pinned below latest (0.10) on purpose: that major dropped the
