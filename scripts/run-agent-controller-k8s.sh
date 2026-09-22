@@ -3,7 +3,7 @@ set -eu
 
 namespace=${AGENT_CONTROLLER_NAMESPACE:-platform-dev}
 controller_image=${AGENT_CONTROLLER_IMAGE:-localhost/enterprise-git-platform/agent-controller:dev}
-worker_image=${AGENT_WORKER_IMAGE:-localhost/egp-continuity-worker:live}
+worker_image=${AGENT_WORKER_IMAGE:-localhost/enterprise-git-platform/managed-agent-worker:dev}
 
 require_command() {
     command -v "$1" >/dev/null 2>&1 || {
@@ -31,6 +31,11 @@ load_image() {
 
 up() {
     : "${APP_AGENT_CONTROLLER_TOKEN:?APP_AGENT_CONTROLLER_TOKEN is required}"
+    : "${APP_WORKER_REPOSITORY_URL:?APP_WORKER_REPOSITORY_URL is required}"
+    : "${APP_WORKER_MODEL_URL:?APP_WORKER_MODEL_URL is required}"
+    : "${APP_WORKER_MODEL_ID:?APP_WORKER_MODEL_ID is required}"
+    : "${APP_WORKER_MODEL_API_KEY:?APP_WORKER_MODEL_API_KEY is required}"
+    : "${APP_WORKER_CHECK_COMMAND:?APP_WORKER_CHECK_COMMAND is required}"
     require_command cargo
     require_command podman
     require_command kubectl
@@ -39,8 +44,9 @@ up() {
     require_command jq
 
     cargo build --release -p agent-controller
+    cargo build --release -p agent-controller --no-default-features --bin agent-worker
     podman build --pull=never -f apps/agent-controller/Containerfile -t "$controller_image" target/release
-    podman build --pull=never -f demo/continuity-worker/Containerfile -t "$worker_image" demo/continuity-worker
+    podman build --pull=never -f apps/agent-controller/Worker.Containerfile -t "$worker_image" target/release
 
     load_image "$controller_image" /tmp/agent-controller.oci
     load_image "$worker_image" /tmp/managed-agent-worker.oci
@@ -54,18 +60,31 @@ up() {
     esac
 
     worker_capabilities=${AGENT_WORKER_CAPABILITIES:-mvp,managed-agent-execution}
-    worker_capabilities_json=$(printf '%s' "$worker_capabilities" | jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+    worker_capabilities_json=$(printf '%s' "$worker_capabilities" | jq -Rc 'split(",") | map(gsub("^\s+|\s+$"; "")) | map(select(length > 0))')
     profile_catalog=$(jq -cn --arg image "${worker_image%@*}@${worker_digest}" --argjson capabilities "$worker_capabilities_json" \
-        '{profiles:[{id:"continuity-worker",version:1,ready:true,capabilities:$capabilities,allowed_tools:[],isolation:"standard",image_digest:$image,service_account:"managed-agent-worker",cpu_limit:"250m",memory_limit:"256Mi",deadline_seconds:300}]}')
+        '{profiles:[{id:"openai-compatible-worker",version:1,ready:true,capabilities:$capabilities,allowed_tools:[],isolation:"standard",image_digest:$image,service_account:"managed-agent-worker",cpu_limit:"2",memory_limit:"8Gi",deadline_seconds:1800}]}')
 
     kubectl -n "$namespace" create configmap agent-controller-config \
         --from-literal=worker-platform-base-url="$worker_base_url" \
+        --from-literal=worker-repository-url="$APP_WORKER_REPOSITORY_URL" \
+        --from-literal=worker-base-ref="${APP_WORKER_BASE_REF:-master}" \
+        --from-literal=worker-model-url="$APP_WORKER_MODEL_URL" \
+        --from-literal=worker-model-id="$APP_WORKER_MODEL_ID" \
+        --from-literal=worker-model-secret-name=agent-worker-model-credentials \
+        --from-literal=worker-model-secret-key=api_key \
+        --from-literal=worker-task-prompt="${APP_WORKER_TASK_PROMPT:-}" \
+        --from-literal=worker-check-command="$APP_WORKER_CHECK_COMMAND" \
+        --from-literal=worker-allowed-commands="${APP_WORKER_ALLOWED_COMMANDS:-cargo,git}" \
+        --from-literal=worker-command-timeout-seconds="${APP_WORKER_COMMAND_TIMEOUT_SECONDS:-300}" \
         --dry-run=client -o yaml | kubectl apply -f -
     kubectl -n "$namespace" create configmap agent-controller-profile-catalog \
         --from-literal=profiles.json="$profile_catalog" \
         --dry-run=client -o yaml | kubectl apply -f -
     kubectl -n "$namespace" create secret generic agent-controller-token \
         --from-literal=token="$APP_AGENT_CONTROLLER_TOKEN" \
+        --dry-run=client -o yaml | kubectl apply -f -
+    kubectl -n "$namespace" create secret generic agent-worker-model-credentials \
+        --from-literal=api_key="$APP_WORKER_MODEL_API_KEY" \
         --dry-run=client -o yaml | kubectl apply -f -
     kubectl apply -f k8s/dev-stack/agent-controller.yaml
     kubectl -n "$namespace" rollout status deployment/agent-controller --timeout=180s
@@ -76,7 +95,7 @@ down() {
     require_command kubectl
     kubectl delete -f k8s/dev-stack/agent-controller.yaml --ignore-not-found
     kubectl -n "$namespace" delete configmap agent-controller-config agent-controller-profile-catalog --ignore-not-found
-    kubectl -n "$namespace" delete secret agent-controller-token --ignore-not-found
+    kubectl -n "$namespace" delete secret agent-controller-token agent-worker-model-credentials --ignore-not-found
 }
 
 case "${1:-up}" in

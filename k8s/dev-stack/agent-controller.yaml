@@ -102,6 +102,57 @@ spec:
                 configMapKeyRef:
                   name: agent-controller-config
                   key: worker-platform-base-url
+            - name: APP_WORKER_REPOSITORY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-repository-url
+            - name: APP_WORKER_BASE_REF
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-base-ref
+            - name: APP_WORKER_MODEL_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-model-url
+            - name: APP_WORKER_MODEL_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-model-id
+            - name: APP_WORKER_MODEL_SECRET_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-model-secret-name
+            - name: APP_WORKER_MODEL_SECRET_KEY
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-model-secret-key
+            - name: APP_WORKER_TASK_PROMPT
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-task-prompt
+            - name: APP_WORKER_CHECK_COMMAND
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-check-command
+            - name: APP_WORKER_ALLOWED_COMMANDS
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-allowed-commands
+            - name: APP_WORKER_COMMAND_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-command-timeout-seconds
+                  key: worker-platform-base-url
             - name: APP_AGENT_CONTROLLER_PROFILE_CATALOG
               valueFrom:
                 configMapKeyRef:
