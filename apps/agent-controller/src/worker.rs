@@ -262,14 +262,13 @@ impl OpenAiCompatibleAdapter {
                 }
             }
         }
-        if !buffer.trim().is_empty() {
-            if let Some(data) = buffer.trim().strip_prefix("data: ") {
-                if data != "[DONE]" {
-                    let chunk: ChatChunk =
-                        serde_json::from_str(data).context("decode final model SSE chunk")?;
-                    usage = chunk.usage.or(usage);
-                }
-            }
+        if !buffer.trim().is_empty()
+            && let Some(data) = buffer.trim().strip_prefix("data: ")
+            && data != "[DONE]"
+        {
+            let chunk: ChatChunk =
+                serde_json::from_str(data).context("decode final model SSE chunk")?;
+            usage = chunk.usage.or(usage);
         }
 
         let tool_calls = calls

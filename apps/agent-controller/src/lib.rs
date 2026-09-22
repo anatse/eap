@@ -126,6 +126,17 @@ struct ManagedWorkerConfig {
     command_timeout_seconds: String,
 }
 
+struct ManagedCreateRequest<'a> {
+    spec: &'a agent_controller_core::ManagedJobSpec,
+    repo_id: &'a str,
+    run_id: &'a str,
+    task_id: &'a str,
+    repository_change_id: &'a str,
+    grant_token: Option<&'a str>,
+    task_prompt: Option<&'a str>,
+    worker_platform_base_url: &'a str,
+}
+
 impl ManagedWorkerConfig {
     fn from_env(platform_url: &str, task_prompt: Option<&str>) -> anyhow::Result<Self> {
         fn required(name: &str) -> anyhow::Result<String> {
@@ -434,17 +445,17 @@ impl KubernetesJobClient {
     /// Creates the managed task Job after the platform has atomically created
     /// the Agent Run and claimed the task. The token is delivered only through
     /// an immutable namespaced Secret; it is never placed in a Job label or log.
-    pub async fn create_managed(
-        &self,
-        spec: &agent_controller_core::ManagedJobSpec,
-        repo_id: &str,
-        run_id: &str,
-        task_id: &str,
-        repository_change_id: &str,
-        grant_token: Option<&str>,
-        task_prompt: Option<&str>,
-        worker_platform_base_url: &str,
-    ) -> anyhow::Result<()> {
+    pub(crate) async fn create_managed(&self, request: ManagedCreateRequest<'_>) -> anyhow::Result<()> {
+        let ManagedCreateRequest {
+            spec,
+            repo_id,
+            run_id,
+            task_id,
+            repository_change_id,
+            grant_token,
+            task_prompt,
+            worker_platform_base_url,
+        } = request;
         if task_id.trim().is_empty() {
             anyhow::bail!("managed task id is empty");
         }
@@ -658,21 +669,21 @@ impl KubernetesJobClient {
         let operation_key = spec.operation_key.clone();
         let action =
             agent_controller_core::reconcile_job(&operation_key, intent_exists, spec, &observed);
-        if let agent_controller_core::ReconcileAction::Create(job) = &action {
-            if let Err(error) = self.create(job).await {
-                // Two replicas can both observe an empty set between list and
-                // create. Kubernetes' deterministic Job name is the shared
-                // compare-and-set boundary: one create wins, the other gets
-                // AlreadyExists and must converge on the winner on its next
-                // bounded tick instead of reporting a false dispatch failure.
-                if !is_already_exists(&error) {
-                    return Err(error);
-                }
-                tracing::info!(
-                    operation_key = %job.operation_key,
-                    "managed Job already created by another controller replica; adopting on next reconciliation"
-                );
+        if let agent_controller_core::ReconcileAction::Create(job) = &action
+            && let Err(error) = self.create(job).await
+        {
+            // Two replicas can both observe an empty set between list and
+            // create. Kubernetes' deterministic Job name is the shared
+            // compare-and-set boundary: one create wins, the other gets
+            // AlreadyExists and must converge on the winner on its next
+            // bounded tick instead of reporting a false dispatch failure.
+            if !is_already_exists(&error) {
+                return Err(error);
             }
+            tracing::info!(
+                operation_key = %job.operation_key,
+                "managed Job already created by another controller replica; adopting on next reconciliation"
+            );
         }
         Ok(action)
     }
@@ -1495,14 +1506,16 @@ async fn reconcile_managed_intents(
 
         match kubernetes
             .create_managed(
-                &spec,
-                &intent.repo_id,
-                &run_id,
-                &task_id,
-                &repository_change_id,
-                grant_token.as_deref(),
-                task_prompt.as_deref(),
-                worker_platform_base_url,
+                ManagedCreateRequest {
+                    spec: &spec,
+                    repo_id: &intent.repo_id,
+                    run_id: &run_id,
+                    task_id: &task_id,
+                    repository_change_id: &repository_change_id,
+                    grant_token: grant_token.as_deref(),
+                    task_prompt: task_prompt.as_deref(),
+                    worker_platform_base_url,
+                },
             )
             .await
         {
@@ -1926,14 +1939,16 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                         ) {
                             (Ok(spec), Ok(worker_url), Ok(kubernetes)) => kubernetes
                                 .create_managed(
-                                    &spec,
-                                    &plan.repo_id,
-                                    &run_id,
-                                    &task_id,
-                                    &repository_change_id,
-                                    grant_token.as_deref(),
-                                    task_prompt.as_deref(),
-                                    &worker_url,
+                                    ManagedCreateRequest {
+                                        spec: &spec,
+                                        repo_id: &plan.repo_id,
+                                        run_id: &run_id,
+                                        task_id: &task_id,
+                                        repository_change_id: &repository_change_id,
+                                        grant_token: grant_token.as_deref(),
+                                        task_prompt: task_prompt.as_deref(),
+                                        worker_platform_base_url: &worker_url,
+                                    },
                                 )
                                 .await,
                             (Err(error), _, _) => Err(anyhow::anyhow!(format!("{error:?}"))),
