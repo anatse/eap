@@ -5873,6 +5873,29 @@ const SEMANTIC_SEARCH_DECISIONS_MAX_LIMIT: i64 = 50;
 
 const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
 
+/// Registered tools an Agent Run's own grant deliberately does **not** get by
+/// default. Every registered tool must be in exactly one of
+/// [`AGENT_RUN_TOOLS`] or this list (a test enforces it), so a newly added
+/// tool cannot be silently missing from run grants -- that gap is what
+/// left every `semantic_search_*` tool unreachable for a run-scoped grant
+/// ("this token's tool allowlist does not include this tool") long after
+/// the tools existed.
+#[cfg(test)]
+const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
+    // Human decisions and identity: never an agent's own call.
+    "approve_agent_run_policy", "submit_conversation_action", "ensure_system_for_repository",
+    // Spawning more executions, or destroying refs, is not a default run power.
+    "create_agent_run", "delete_branch",
+    // Writes into the review/conversation/dependency graph: a profile that
+    // needs one asks for it explicitly.
+    "post_comment", "open_change_set", "add_task_dependency", "remove_task_dependency",
+    "allocate_requirement_ids", "create_conversation_session", "append_conversation_event",
+    // Read-only, not needed by any run yet. Add to `AGENT_RUN_TOOLS` when a
+    // profile actually needs one.
+    "get_blame", "list_replies", "list_tasks", "list_task_blocked", "list_task_blockers",
+    "list_conversation_events",
+];
+
 const AGENT_RUN_TOOLS: &[&str] = &[
     "list_repositories", "get_repo_tree", "get_file_content", "search_commits",
     "get_working_agreement",
@@ -5882,7 +5905,9 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
     "index_repository", "find_code_references", "explain_commit", "record_decision",
-    "semantic_search_commits", "validate_proposed_change", "resolve_task_references",
+    "semantic_search_commits", "semantic_search_files", "semantic_search_specifications",
+    "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
+    "validate_proposed_change", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
     "submit_review", "get_diff", "list_comments", "list_review_task_history", "transition_review_task", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
@@ -10416,6 +10441,36 @@ mod merge_tool_surface_tests {
         assert!(allowed.iter().any(|tool| tool == "mark_ready"));
         assert!(allowed.iter().any(|tool| tool == "get_working_agreement"));
         assert!(!allowed.iter().any(|tool| tool == "merge" || tool.starts_with("merge_")));
+    }
+
+
+    #[test]
+    fn every_registered_tool_is_either_in_the_run_scope_or_deliberately_withheld() {
+        use super::{AGENT_RUN_TOOLS, AGENT_RUN_WITHHELD_TOOLS};
+        let registered: Vec<String> = AgentGateway::registered_tool_names().into_iter().map(|tool| tool.name).collect();
+        let unclassified: Vec<&String> = registered
+            .iter()
+            .filter(|name| !AGENT_RUN_TOOLS.contains(&name.as_str()) && !AGENT_RUN_WITHHELD_TOOLS.contains(&name.as_str()))
+            .collect();
+        assert!(
+            unclassified.is_empty(),
+            "these tools are in neither AGENT_RUN_TOOLS nor AGENT_RUN_WITHHELD_TOOLS, so a run-scoped grant silently cannot call them: {unclassified:?}"
+        );
+        let both: Vec<&&str> = AGENT_RUN_WITHHELD_TOOLS.iter().filter(|name| AGENT_RUN_TOOLS.contains(*name)).collect();
+        assert!(both.is_empty(), "a tool cannot be both granted and withheld: {both:?}");
+        let stale: Vec<&&str> = AGENT_RUN_TOOLS.iter().chain(AGENT_RUN_WITHHELD_TOOLS.iter()).filter(|name| !registered.iter().any(|r| r == **name)).collect();
+        assert!(stale.is_empty(), "listed but no longer registered: {stale:?}");
+    }
+
+    #[test]
+    fn a_run_scoped_grant_can_call_every_semantic_search_tool_and_no_write_or_human_tool() {
+        let allowed = pilot_agent_run_scope(RepoId::generate(), &AgentScope::default()).tool_allowlist.unwrap();
+        for tool in ["semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests"] {
+            assert!(allowed.iter().any(|t| t == tool), "{tool} must be callable from a run-scoped grant");
+        }
+        for tool in ["approve_agent_run_policy", "submit_conversation_action", "delete_branch", "create_agent_run"] {
+            assert!(!allowed.iter().any(|t| t == tool), "{tool} must not be in the default run scope");
+        }
     }
 
     #[test]
