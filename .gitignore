@@ -43,4 +43,9 @@ data
 /capability-matrix.md
 /build-step-*.log
 
+# Each developer's own MCP client config (server URL plus a Bearer header read
+# from an environment variable). Never committed; ignored so that a
+# `git stash -u` or `git clean` in any checkout cannot sweep it away.
+/.mcp.json
+
 !vendor/**
