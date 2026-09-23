@@ -69,19 +69,34 @@ up() {
         --arg model_url "$APP_WORKER_MODEL_URL" \
         --arg model_id "$worker_model_id" \
         '{
-          profiles:[{
-            id:"openai-compatible-worker",
-            version:1,
-            ready:true,
-            capabilities:$capabilities,
-            allowed_tools:[],
-            isolation:"standard",
-            image_digest:$image,
-            service_account:"managed-agent-worker",
-            cpu_limit:"2",
-            memory_limit:"8Gi",
-            deadline_seconds:1800
-          }],
+          profiles:[
+            {
+              id:"openai-compatible-coding-worker",
+              version:1,
+              ready:true,
+              capabilities:$capabilities,
+              allowed_tools:[],
+              isolation:"standard",
+              image_digest:$image,
+              service_account:"managed-agent-worker",
+              cpu_limit:"2",
+              memory_limit:"8Gi",
+              deadline_seconds:1800
+            },
+            {
+              id:"openai-compatible-explore-worker",
+              version:1,
+              ready:true,
+              capabilities:($capabilities + ["explore", "read-only"] | unique),
+              allowed_tools:[],
+              isolation:"standard",
+              image_digest:$image,
+              service_account:"managed-agent-worker",
+              cpu_limit:"1",
+              memory_limit:"4Gi",
+              deadline_seconds:900
+            }
+          ],
           deployments:[{
             id:"qwen-coder",
             version:1,
@@ -93,17 +108,41 @@ up() {
             capabilities:["tool_calling","streaming"],
             ready:true,
             max_concurrency:1
+          },
+          {
+            id:"qwen-explorer",
+            version:1,
+            provider:"openai-compatible",
+            model_id:$model_id,
+            base_url:$model_url,
+            compatibility_profile:"openai-chat-completions-v1",
+            credential_ref:{store:"kubernetes",name:"agent-worker-model-credentials",version:1},
+            capabilities:["tool_calling", "streaming"],
+            ready:true,
+            max_concurrency:1
           }],
-          runtimes:[{
-            profile_id:"openai-compatible-worker",
-            profile_version:1,
-            role:"coding",
-            deployment_id:"qwen-coder",
-            deployment_version:1,
-            priority:100,
-            max_concurrency:1,
-            allowed_networks:["platform-api","model-endpoint"]
-          }],
+          runtimes:[
+            {
+              profile_id:"openai-compatible-coding-worker",
+              profile_version:1,
+              role:"coding",
+              deployment_id:"qwen-coder",
+              deployment_version:1,
+              priority:100,
+              max_concurrency:1,
+              allowed_networks:["platform-api","model-endpoint"]
+            },
+            {
+              profile_id:"openai-compatible-explore-worker",
+              profile_version:1,
+              role:"explore",
+              deployment_id:"qwen-explorer",
+              deployment_version:1,
+              priority:100,
+              max_concurrency:1,
+              allowed_networks:["platform-api","model-endpoint"]
+            }
+          ],
           assignments:[]
         }')
 
