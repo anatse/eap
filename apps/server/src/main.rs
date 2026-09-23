@@ -1388,6 +1388,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/tasks/{task_id}/blocked", get(agent_tasks::list_task_blocked))
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
+        .route("/repos/{id}/conversations/{session_id}", get(conversations::get_session))
         .route(
             "/repos/{id}/conversations/{session_id}/events",
             get(conversations::list_events).post(conversations::append_event),
@@ -5777,6 +5778,42 @@ rules:
             seen.push_str(&String::from_utf8_lossy(&chunk));
         }
         assert!(!seen.contains("message 1"), "an event the client already had must not be replayed, got {seen}");
+    }
+
+    /// `GET /repos/{id}/conversations/{session_id}`: what the chat page
+    /// reads to learn the exact version its typed-action buttons must
+    /// name. Gated like every other read of the session.
+    #[tokio::test]
+    async fn a_single_conversation_session_is_readable_with_its_version_and_gated_by_acl() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Conversation Org", common::OrgSlug::new(format!("conversation_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("conversation-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let other_repo_id = create_repo_in_org(&state, org_id, &format!("other-{}", Uuid::new_v4().simple())).await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let bob = authenticated_as(&pool, "bob").await;
+        let app = build_app(state);
+
+        let (_, session) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({ "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
+        let session_id = session["id"].as_str().unwrap();
+
+        let (status, got) = get_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{session_id}", repo_id.as_uuid())).await;
+        assert_eq!(status, StatusCode::OK, "got {got}");
+        assert_eq!(got["intent_sha"], "intent-v1");
+        assert_eq!(got["spec_sha"], "spec-v1");
+
+        let (status, forbidden) = get_json_as(&app, Some(&bob), &format!("/repos/{}/conversations/{session_id}", repo_id.as_uuid())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "got {forbidden}");
+
+        let (status, wrong_repo) = get_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{session_id}", other_repo_id.as_uuid())).await;
+        assert!(status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN, "a session must not resolve through another repository's path, got {status} {wrong_repo}");
     }
 
     /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):

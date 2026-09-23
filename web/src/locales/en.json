@@ -102,6 +102,20 @@
       "tool": "Tool call",
       "provenance": "Provenance",
       "request": "Request"
+    },
+    "reconnecting": "Reconnecting...",
+    "actions": {
+      "version": "Version: intent {{intent}} · spec {{spec}}",
+      "clarification": "Clarification",
+      "approval": "Approve",
+      "risk_approval": "Approve risk",
+      "acceptance": "Accept",
+      "confirm": "{{action}} for intent {{intent}} · spec {{spec}}. The server checks this exact version and that you own the conversation.",
+      "note_placeholder": "Optional note",
+      "clarification_placeholder": "Your clarification",
+      "submit": "Confirm",
+      "cancel": "Cancel",
+      "owner_only": "Only the conversation's owner can submit actions, and only for the version it was opened on."
     }
   },
   "repo_branch_protection_page": {

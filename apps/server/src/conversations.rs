@@ -115,6 +115,16 @@ pub async fn list_sessions(State(state): State<AppState>, Path(repo_id): Path<Uu
     Ok(Json(sessions.into_iter().map(Into::into).collect()))
 }
 
+/// One session by id, so the chat page can learn the exact `intent_sha`/
+/// `spec_sha` the typed-action buttons must name -- the list endpoint is
+/// capped, and a session older than its window would otherwise render
+/// with its actions silently missing.
+pub async fn get_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap) -> Result<Json<SessionResponse>, Response> {
+    authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
+    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    Ok(Json(session.into()))
+}
+
 pub async fn list_events(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, Query(query): Query<EventQuery>, headers: HeaderMap) -> Result<Json<Vec<EventResponse>>, Response> {
     authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
     owned_session(&state, RepoId::new(repo_id), session_id).await?;
