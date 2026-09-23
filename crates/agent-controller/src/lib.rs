@@ -480,6 +480,38 @@ pub struct DispatchCatalog {
 }
 
 impl DispatchCatalog {
+    pub fn from_json(payload: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(payload)
+    }
+
+    /// Select a coding worker for the managed controller's current request.
+    /// The event loop supplies only capability requirements; repository
+    /// assignment and in-flight accounting are added when a richer caller
+    /// has those facts available.  An empty assignment list is deliberately
+    /// the explicit development default, not an implicit credential grant.
+    pub fn select(
+        &self,
+        requirements: &TaskRequirements,
+    ) -> Result<ProfileSelection, ProfileError> {
+        self.dispatch(&DispatchRequest {
+            repo_id: String::new(),
+            organization_id: None,
+            role: ProfileRole::Coding,
+            requirements: requirements.clone(),
+            in_flight: std::collections::BTreeMap::new(),
+        })
+        .map(|selection| ProfileSelection {
+            profile: selection.profile,
+            excluded: selection.excluded,
+            unmatched_optional_capabilities: selection.unmatched_optional_capabilities,
+        })
+        .map_err(|error| match error {
+            DispatchError::NoEligibleProfile { excluded } => {
+                ProfileError::NoReadyProfile { excluded }
+            }
+        })
+    }
+
     /// Selects one internal worker from the versioned profile/deployment
     /// catalog. Every rejection is retained so a queued task can explain
     /// whether it is unassigned, not ready, incompatible, or at capacity.
@@ -597,6 +629,12 @@ impl DispatchCatalog {
                 }
             }
         });
+        // A catalog without assignments is the explicitly configured
+        // single-repository development mode. Once assignments exist, the
+        // allow/deny list becomes closed by default.
+        if self.assignments.is_empty() {
+            return true;
+        }
         let mut allowed = false;
         for assignment in matches {
             match assignment.effect {

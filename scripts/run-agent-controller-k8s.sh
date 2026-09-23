@@ -63,8 +63,49 @@ up() {
 
     worker_capabilities=${AGENT_WORKER_CAPABILITIES:-mvp,managed-agent-execution}
     worker_capabilities_json=$(printf '%s' "$worker_capabilities" | jq -Rc 'split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(length > 0))')
-    profile_catalog=$(jq -cn --arg image "$worker_image_base@$worker_digest" --argjson capabilities "$worker_capabilities_json" \
-        '{profiles:[{id:"openai-compatible-worker",version:1,ready:true,capabilities:$capabilities,allowed_tools:[],isolation:"standard",image_digest:$image,service_account:"managed-agent-worker",cpu_limit:"2",memory_limit:"8Gi",deadline_seconds:1800}]}')
+    profile_catalog=$(jq -cn \
+        --arg image "$worker_image_base@$worker_digest" \
+        --argjson capabilities "$worker_capabilities_json" \
+        --arg model_url "$APP_WORKER_MODEL_URL" \
+        --arg model_id "$worker_model_id" \
+        '{
+          profiles:[{
+            id:"openai-compatible-worker",
+            version:1,
+            ready:true,
+            capabilities:$capabilities,
+            allowed_tools:[],
+            isolation:"standard",
+            image_digest:$image,
+            service_account:"managed-agent-worker",
+            cpu_limit:"2",
+            memory_limit:"8Gi",
+            deadline_seconds:1800
+          }],
+          deployments:[{
+            id:"qwen-coder",
+            version:1,
+            provider:"openai-compatible",
+            model_id:$model_id,
+            base_url:$model_url,
+            compatibility_profile:"openai-chat-completions-v1",
+            credential_ref:{store:"kubernetes",name:"agent-worker-model-credentials",version:1},
+            capabilities:["tool_calling","streaming"],
+            ready:true,
+            max_concurrency:1
+          }],
+          runtimes:[{
+            profile_id:"openai-compatible-worker",
+            profile_version:1,
+            role:"coding",
+            deployment_id:"qwen-coder",
+            deployment_version:1,
+            priority:100,
+            max_concurrency:1,
+            allowed_networks:["platform-api","model-endpoint"]
+          }],
+          assignments:[]
+        }')
 
     kubectl -n "$namespace" create configmap agent-controller-config \
         --from-literal=worker-platform-base-url="$worker_base_url" \

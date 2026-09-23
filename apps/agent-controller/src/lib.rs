@@ -23,7 +23,7 @@ use std::time::Duration;
 pub struct RuntimeConfig {
     pub controller: ControllerConfig,
     pub reconcile_interval: Duration,
-    pub profile_catalog: Option<agent_controller_core::ProfileCatalog>,
+    pub profile_catalog: Option<agent_controller_core::DispatchCatalog>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1394,7 +1394,7 @@ impl RuntimeConfig {
         }
         let profile_catalog = std::env::var("APP_AGENT_CONTROLLER_PROFILE_CATALOG")
             .ok()
-            .map(|payload| agent_controller_core::ProfileCatalog::from_json(payload.as_bytes()))
+            .map(|payload| agent_controller_core::DispatchCatalog::from_json(payload.as_bytes()))
             .transpose()
             .map_err(|_| ConfigError::InvalidProfileCatalog)?;
         if controller.enabled
@@ -1444,7 +1444,7 @@ pub async fn run_until_shutdown(config: RuntimeConfig) -> Result<(), std::io::Er
 }
 
 fn persisted_profile_selection(
-    catalog: &agent_controller_core::ProfileCatalog,
+    catalog: &agent_controller_core::DispatchCatalog,
     intent: &ManagedJobIntent,
 ) -> anyhow::Result<agent_controller_core::ProfileSelection> {
     let profile = catalog
@@ -1464,6 +1464,47 @@ fn persisted_profile_selection(
             "durable intent references profile {}@{} that is no longer ready",
             intent.profile_id,
             intent.profile_version
+        );
+    }
+    let runtime = catalog
+        .runtimes
+        .iter()
+        .find(|runtime| {
+            runtime.profile_id == intent.profile_id
+                && runtime.profile_version == intent.profile_version
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "durable intent references unavailable runtime {}@{}",
+                intent.profile_id,
+                intent.profile_version
+            )
+        })?;
+    let deployment = catalog
+        .deployments
+        .iter()
+        .find(|deployment| {
+            deployment.id == runtime.deployment_id
+                && deployment.version == runtime.deployment_version
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "runtime {}@{} references unavailable deployment {}@{}",
+                intent.profile_id,
+                intent.profile_version,
+                runtime.deployment_id,
+                runtime.deployment_version
+            )
+        })?;
+    deployment
+        .credential_ref
+        .validate()
+        .map_err(|error| anyhow::anyhow!("invalid model credential reference: {error}"))?;
+    if !deployment.ready {
+        anyhow::bail!(
+            "durable intent references deployment {}@{} that is no longer ready",
+            deployment.id,
+            deployment.version
         );
     }
     Ok(agent_controller_core::ProfileSelection {
@@ -1560,7 +1601,7 @@ async fn recover_lost_managed_job(
 async fn reconcile_managed_intents(
     client: &PlatformTaskClient,
     kubernetes: &KubernetesJobClient,
-    catalog: &agent_controller_core::ProfileCatalog,
+    catalog: &agent_controller_core::DispatchCatalog,
     worker_platform_base_url: &str,
     metrics: &ControllerMetrics,
 ) -> anyhow::Result<()> {
@@ -2621,7 +2662,7 @@ mod tests {
 
     #[test]
     fn persisted_intent_keeps_the_profile_identity_across_reconciliation() {
-        let catalog = agent_controller_core::ProfileCatalog {
+        let catalog = agent_controller_core::DispatchCatalog {
             profiles: vec![agent_controller_core::AgentProfile {
                 id: "rust".into(),
                 version: 3,
@@ -2635,6 +2676,33 @@ mod tests {
                 memory_limit: "256Mi".into(),
                 deadline_seconds: 60,
             }],
+            deployments: vec![agent_controller_core::ModelDeployment {
+                id: "model".into(),
+                version: 1,
+                provider: "openai-compatible".into(),
+                model_id: "model".into(),
+                base_url: "https://model.internal/v1".into(),
+                compatibility_profile: "openai-chat-completions-v1".into(),
+                credential_ref: agent_controller_core::SecretRef {
+                    store: "kubernetes".into(),
+                    name: "model-credentials".into(),
+                    version: Some(1),
+                },
+                capabilities: vec!["streaming".into(), "tool_calling".into()],
+                ready: true,
+                max_concurrency: 1,
+            }],
+            runtimes: vec![agent_controller_core::ProfileRuntime {
+                profile_id: "rust".into(),
+                profile_version: 3,
+                role: agent_controller_core::ProfileRole::Coding,
+                deployment_id: "model".into(),
+                deployment_version: 1,
+                priority: 1,
+                max_concurrency: 1,
+                allowed_networks: vec!["model-endpoint".into()],
+            }],
+            assignments: Vec::new(),
         };
         let intent = ManagedJobIntent {
             id: "intent-1".into(),
