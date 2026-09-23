@@ -1076,6 +1076,7 @@ impl PlatformTaskClient {
         &self,
         plan: &agent_controller_core::DispatchPlan,
         profile: &agent_controller_core::AgentProfile,
+        max_concurrency: u32,
     ) -> anyhow::Result<ManagedJobIntent> {
         let url = format!("{}/repos/{}/managed-job-intents", self.base_url, plan.repo_id);
         let response = self.http.post(url)
@@ -1085,6 +1086,7 @@ impl PlatformTaskClient {
                 "task_id": plan.task_id,
                 "profile_id": profile.id,
                 "profile_version": profile.version,
+                "max_concurrency": max_concurrency,
             }))
             .send().await?;
         let status = response.status();
@@ -2122,7 +2124,14 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                 continue;
                             }
                         };
-                        let intent = match client.reserve_managed_intent(&plan, &selection.profile).await {
+                        let max_concurrency = selection
+                            .runtime
+                            .max_concurrency
+                            .min(selection.deployment.max_concurrency);
+                        let intent = match client
+                            .reserve_managed_intent(&plan, &selection.profile, max_concurrency)
+                            .await
+                        {
                             Ok(intent) => intent,
                             Err(error) => {
                                 metrics.set_state(ControllerState::Waiting);

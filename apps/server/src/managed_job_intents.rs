@@ -54,6 +54,8 @@ pub struct ReserveIntentRequest {
     pub task_id: Uuid,
     pub profile_id: String,
     pub profile_version: u32,
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,6 +153,68 @@ pub async fn reserve(
         Ok(transaction) => transaction,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
+    // Capacity is a reservation invariant, not an advisory hint in the
+    // controller. Serialize reservations for the same profile so two
+    // controller replicas cannot both observe the last free slot.
+    if let Err(error) = sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("{}@{}", request.profile_id.trim(), request.profile_version))
+        .execute(&mut *transaction)
+        .await
+    {
+        return error_response(Error::Other(error.to_string()));
+    }
+    let dedup_exists: bool = match sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM managed_job_intent
+              WHERE repo_id = $1 AND dedup_key = $2
+         )",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(request.dedup_key.trim())
+    .fetch_one(&mut *transaction)
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    if !dedup_exists {
+        if let Some(max_concurrency) = request.max_concurrency {
+            if max_concurrency == 0 {
+                return error_response(Error::InvalidInput(
+                    "max_concurrency must be positive".into(),
+                ));
+            }
+            let active: i64 = match sqlx::query_scalar(
+                "SELECT COUNT(*)
+                   FROM managed_job_intent intent
+              LEFT JOIN agent_run run ON run.id = intent.run_id
+                  WHERE intent.profile_id = $1
+                    AND intent.profile_version = $2
+                    AND (
+                         intent.state IN ('pending', 'run_created')
+                         OR (
+                             intent.state = 'job_created'
+                             AND run.status IN ('created', 'running')
+                         )
+                    )",
+            )
+            .bind(request.profile_id.trim())
+            .bind(request.profile_version as i32)
+            .fetch_one(&mut *transaction)
+            .await
+            {
+                Ok(value) => value,
+                Err(error) => return error_response(Error::Other(error.to_string())),
+            };
+            if active >= i64::from(max_concurrency) {
+                return error_response(Error::Conflict(format!(
+                    "profile {}@{} is at capacity ({active}/{max_concurrency})",
+                    request.profile_id.trim(),
+                    request.profile_version
+                )));
+            }
+        }
+    }
     // Insert first so concurrent reservations do not both observe an empty
     // table and race into a unique-constraint error. `ON CONFLICT DO NOTHING`
     // waits for the competing transaction, then the loser reads the committed
