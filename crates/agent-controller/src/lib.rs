@@ -276,17 +276,12 @@ pub struct TaskRequirements {
 /// The product role is part of dispatch identity. Explore and coding workers
 /// may share a model deployment, but they must not be interchangeable merely
 /// because their model happens to be ready.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileRole {
     Explore,
+    #[default]
     Coding,
-}
-
-impl Default for ProfileRole {
-    fn default() -> Self {
-        Self::Coding
-    }
 }
 
 /// A reference to a secret in the platform SecretStore. It intentionally has

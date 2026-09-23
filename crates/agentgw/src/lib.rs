@@ -5447,6 +5447,7 @@ pub fn pilot_agent_run_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) ->
 pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
     const CONTINUATION_TOOLS: &[&str] = &[
         "list_repositories", "get_repo_tree", "get_file_content", "get_diff",
+        "get_working_agreement",
         "get_context_pack", "get_checkpoint", "list_checkpoints", "list_agent_runs",
         "get_agent_run", "transition_agent_run", "create_checkpoint",
         "propose_file_change", "open_merge_request", "validate_proposed_change",
@@ -5874,6 +5875,7 @@ const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
 
 const AGENT_RUN_TOOLS: &[&str] = &[
     "list_repositories", "get_repo_tree", "get_file_content", "search_commits",
+    "get_working_agreement",
     "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
     "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
@@ -10411,6 +10413,7 @@ mod merge_tool_surface_tests {
         let child = pilot_agent_run_scope(RepoId::generate(), &AgentScope::default());
         let allowed = child.tool_allowlist.expect("child grants have an explicit tool allowlist");
         assert!(allowed.iter().any(|tool| tool == "mark_ready"));
+        assert!(allowed.iter().any(|tool| tool == "get_working_agreement"));
         assert!(!allowed.iter().any(|tool| tool == "merge" || tool.starts_with("merge_")));
     }
 

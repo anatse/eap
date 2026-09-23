@@ -13,7 +13,7 @@ async fn main() {
             "{}",
             serde_json::json!({
                 "event": "failed",
-                "error": error.to_string()
+                "error": format!("{error:#}")
             })
         );
         std::process::exit(1);

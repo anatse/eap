@@ -10,14 +10,24 @@
 #   ./demo/run-demo.sh up      # start infra + migrations/init, build+start the server
 #   ./demo/run-demo.sh down    # stop the server and tear down the infra stand
 #
-# Server logs: demo/server.log · Server PID: demo/server.pid
-# Repo data lives under demo/data/repos (separate from the root ./data/,
-# so this never touches the non-demo dev stack's own state).
+# By default server logs/PID and repo data live under demo/. Set
+# APP_RUNTIME_DIR to move all mutable server state outside the checkout.
 
 set -eu
 
 DEMO_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$DEMO_DIR/.." && pwd)"
+# Mutable runtime state can live outside every agent checkout.
+RUNTIME_DIR="${APP_RUNTIME_DIR:-$DEMO_DIR}"
+RUNTIME_DATA_DIR="$RUNTIME_DIR/data"
+RUNTIME_REPO_ROOT="$RUNTIME_DATA_DIR/repos"
+RUNTIME_SSH_HOST_KEY_PATH="$RUNTIME_DATA_DIR/ssh_host_key"
+RUNTIME_SEARCH_INDEX_DIR="${APP_SEARCH_INDEX_DIR:-$RUNTIME_DATA_DIR/search-index}"
+RUNTIME_KEYCLOAK_JWKS_STATE_PATH="${APP_KEYCLOAK_JWKS_STATE_PATH:-$RUNTIME_DATA_DIR/keycloak-jwks.json}"
+RUNTIME_TLS_CERT_PATH="${APP_TLS_CERT_PATH:-$RUNTIME_DATA_DIR/server_tls_cert.pem}"
+RUNTIME_TLS_KEY_PATH="${APP_TLS_KEY_PATH:-$RUNTIME_DATA_DIR/server_tls_key.pem}"
+RUNTIME_EMBEDDING_MODEL_DIR="${APP_EMBEDDING_MODEL_DIR:-$RUNTIME_DATA_DIR/embedding-model}"
+RUNTIME_BLOB_STORE_FS_ROOT="${APP_BLOB_STORE_FS_ROOT:-$RUNTIME_DATA_DIR/blob-store}"
 TLS_ENABLED="${APP_TLS_ENABLED:-true}"
 if [ "$TLS_ENABLED" = "true" ]; then
   SERVER_SCHEME="https"
@@ -206,10 +216,10 @@ cmd_up() {
   echo "== building the real server binary (release) =="
   (cd "$ROOT_DIR" && cargo build --release -p server)
 
-  mkdir -p "$DEMO_DIR/data/repos"
+  mkdir -p "$RUNTIME_REPO_ROOT" "$RUNTIME_DIR"
 
-  if [ -f "$DEMO_DIR/server.pid" ] && kill -0 "$(cat "$DEMO_DIR/server.pid")" 2>/dev/null; then
-    echo "server already running (pid $(cat "$DEMO_DIR/server.pid")), leaving it up."
+  if [ -f "$RUNTIME_DIR/server.pid" ] && kill -0 "$(cat "$RUNTIME_DIR/server.pid")" 2>/dev/null; then
+    echo "server already running (pid $(cat "$RUNTIME_DIR/server.pid")), leaving it up."
   else
     echo "== starting the server =="
     # NF-32 (found live, scenario_agent_gateway.sh's own 7F step): the
@@ -229,17 +239,25 @@ cmd_up() {
       echo "warning: could not auto-detect a LAN address; validate_proposed_change's real k8s Job path (7F) may not reach this server -- set APP_GIT_CLONE_BASE_URL yourself if so." >&2
       LAN_ADDR="127.0.0.1"
     fi
-    # P3-6: APP_SSH_HOST_KEY_PATH pinned under demo/data/ explicitly, same
-    # reasoning as APP_REPO_ROOT below it -- AppConfig's own default
-    # ("./data/ssh_host_key") is relative to wherever this script itself
-    # was invoked from, not to $DEMO_DIR, and would otherwise leave a
-    # stray host-key file outside the demo stand's own scoped data dir.
+    # P3-6: pin mutable paths under the selected runtime directory. AppConfig
+    # defaults are relative to the caller's cwd, which is unsafe when two
+    # agents launch the same binary from different worktrees.
     # The prebuilt ONNX Runtime uses OpenMP for some operators; fastembed's
     # intra-op setting does not cap those workers. Keep the process-wide OpenMP
     # pool bounded so background inference cannot consume every CPU.
-    APP_REPO_ROOT="$DEMO_DIR/data/repos" \
-      APP_SSH_HOST_KEY_PATH="$DEMO_DIR/data/ssh_host_key" \
+    # The managed worker reaches the host-networked server through the node
+    # address, rather than the browser's localhost origin. Keep the MCP
+    # DNS-rebinding guard enabled, but permit that deployed endpoint.
+    APP_REPO_ROOT="$RUNTIME_REPO_ROOT" \
+      APP_SSH_HOST_KEY_PATH="$RUNTIME_SSH_HOST_KEY_PATH" \
+      APP_SEARCH_INDEX_DIR="$RUNTIME_SEARCH_INDEX_DIR" \
+      APP_KEYCLOAK_JWKS_STATE_PATH="$RUNTIME_KEYCLOAK_JWKS_STATE_PATH" \
+      APP_TLS_CERT_PATH="$RUNTIME_TLS_CERT_PATH" \
+      APP_TLS_KEY_PATH="$RUNTIME_TLS_KEY_PATH" \
+      APP_EMBEDDING_MODEL_DIR="$RUNTIME_EMBEDDING_MODEL_DIR" \
+      APP_BLOB_STORE_FS_ROOT="$RUNTIME_BLOB_STORE_FS_ROOT" \
       APP_VALIDATION_IMAGE_ALLOWLIST="${APP_VALIDATION_IMAGE_ALLOWLIST:-docker.io/alpine/git:latest,docker.io/library/rust:1.98.1-slim-trixie,docker.io/library/node:22-bookworm-slim}" \
+      APP_MCP_ALLOWED_HOSTS="${APP_MCP_ALLOWED_HOSTS:-localhost,127.0.0.1,::1,$LAN_ADDR:8080}" \
       APP_MCP_RATE_LIMIT_BURST="${APP_MCP_RATE_LIMIT_BURST:-100}" \
       APP_MCP_RATE_LIMIT_REFILL_PER_SEC="${APP_MCP_RATE_LIMIT_REFILL_PER_SEC:-1}" \
       APP_TOKIO_WORKER_THREADS="${APP_TOKIO_WORKER_THREADS:-16}" \
@@ -251,9 +269,9 @@ cmd_up() {
       MALLOC_CONF="${MALLOC_CONF:-background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:16}" \
       APP_TLS_ENABLED="$TLS_ENABLED" \
       APP_GIT_CLONE_BASE_URL="${APP_GIT_CLONE_BASE_URL:-$SERVER_SCHEME://$LAN_ADDR:8080}" \
-      "$ROOT_DIR/target/release/server" >"$DEMO_DIR/server.log" 2>&1 &
-    echo $! >"$DEMO_DIR/server.pid"
-    echo "server pid $(cat "$DEMO_DIR/server.pid"), logging to $DEMO_DIR/server.log"
+      "$ROOT_DIR/target/release/server" >"$RUNTIME_DIR/server.log" 2>&1 &
+    echo $! >"$RUNTIME_DIR/server.pid"
+    echo "server pid $(cat "$RUNTIME_DIR/server.pid"), logging to $RUNTIME_DIR/server.log"
   fi
 
   echo "== waiting for the server to accept connections on 127.0.0.1:8080 =="
@@ -263,8 +281,8 @@ cmd_up() {
   deadline=$(($(date +%s) + 60))
   while ! curl $SERVER_CURL_ARGS -s -o /dev/null "$SERVER_SCHEME://127.0.0.1:8080/orgs" 2>/dev/null; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
-      echo "server never came up -- check $DEMO_DIR/server.log" >&2
-      tail -n 60 "$DEMO_DIR/server.log" >&2 || true
+      echo "server never came up -- check $RUNTIME_DIR/server.log" >&2
+      tail -n 60 "$RUNTIME_DIR/server.log" >&2 || true
       exit 1
     fi
     sleep 1
@@ -273,13 +291,13 @@ cmd_up() {
 }
 
 cmd_down() {
-  if [ -f "$DEMO_DIR/server.pid" ]; then
-    pid="$(cat "$DEMO_DIR/server.pid")"
+  if [ -f "$RUNTIME_DIR/server.pid" ]; then
+    pid="$(cat "$RUNTIME_DIR/server.pid")"
     if kill -0 "$pid" 2>/dev/null; then
       echo "stopping server (pid $pid)"
       kill "$pid"
     fi
-    rm -f "$DEMO_DIR/server.pid"
+    rm -f "$RUNTIME_DIR/server.pid"
   fi
   # Only tear down infra this script itself started (`compose ps -q`
   # returns nothing if demo/docker-compose.yml was never brought up --

@@ -306,6 +306,15 @@ pub async fn list_due(State(state): State<AppState>, headers: HeaderMap) -> Resp
                 profile_version, attempt, run_id, state, last_error
            FROM managed_job_intent
           WHERE state IN ('pending', 'run_created')
+             OR (
+                state = 'job_created'
+                AND EXISTS (
+                    SELECT 1
+                      FROM agent_run
+                     WHERE agent_run.id = managed_job_intent.run_id
+                       AND agent_run.status IN ('created', 'running')
+                )
+             )
           ORDER BY updated_at, id
           LIMIT 100",
     )

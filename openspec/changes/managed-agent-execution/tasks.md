@@ -11,6 +11,6 @@ M4-B и M5-B ратифицированы 2026-09-14.
 - [ ] 2.2 Profile selection и durable Job intent/reconciliation (Sonnet; зависит от profiles 2.3,2.1; REQ-MAE-003,005; ловушка: restart создаёт второй Job).
 - [ ] 2.3 Kubernetes Job с policy-derived isolation/resources (Opus → Sonnet; зависит от 2.2; REQ-MAE-004; ловушка: отсутствие Kata молча включает runc).
 - [ ] 2.4 Adapter events, usage, cancel и terminal lifecycle (Sonnet; зависит от 1.2,2.3; REQ-MAE-008; ловушка: adapter становится второй БД task state).
-- [ ] 2.5 Waiting без Pod и cold recovery новой попыткой (Sonnet; зависит от continuity 2.6,2.4; REQ-MAE-006,007; ловушка: старый grant сохраняет запись).
+- [x] 2.5 Waiting без Pod и cold recovery новой попыткой (Sonnet; зависит от continuity 2.6,2.4; REQ-MAE-006,007; выполнено 2026-09-23: реальный worker создал immutable checkpoint, перешёл в `waiting_human` и освободил Job; controlled deletion Job после checkpoint зафиксировала исходный run как `lost`, создала fenced continuation с новым grant и epoch 2, без пересоздания старого Job).
 - [ ] 2.6 Idle/load/restart contract на двух controller replicas (Sonnet; зависит от 2.5; REQ-MAE-005,009; ловушка: тест не запускает настоящий service loop).
 - [ ] 3.1 Dogfood автономной задачи до MR с kill/restart (Sonnet; зависит от 2.6 и profiles 2.4; результат: реальный K8s evidence; ловушка: пользователь вручную переносит контекст).

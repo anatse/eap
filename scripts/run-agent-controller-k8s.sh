@@ -20,8 +20,8 @@ load_image() {
     digest=$(sudo ctr -n k8s.io images ls | awk -v image="$image" '$1 == image {print $3; exit}')
     case "$digest" in
         sha256:*)
-            base_image=${image%@*}
-            sudo ctr -n k8s.io images tag --force "$image" "${image%@*}@${digest}" >/dev/null
+            image_name=${image%@*}
+            base_image=${image_name%:*}
             sudo ctr -n k8s.io images tag --force "$image" "$base_image@$digest" >/dev/null
             ;;
         *) echo "could not resolve imported image digest for $image" >&2; exit 1 ;;
@@ -53,29 +53,34 @@ up() {
 
     node_ip=$(kubectl get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
     worker_base_url=${APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL:-https://${node_ip}:8080}
+    controller_kafka_brokers=${APP_AGENT_CONTROLLER_KAFKA_BROKERS:-redpanda-internal.${namespace}.svc.cluster.local:19092}
     worker_digest=$(sudo ctr -n k8s.io images ls | awk -v image="$worker_image" '$1 == image {print $3; exit}')
     case "$worker_digest" in
         sha256:*) ;;
         *) echo "could not resolve imported worker image digest for $worker_image" >&2; exit 1 ;;
     esac
+    worker_image_base=${worker_image%:*}
 
     worker_capabilities=${AGENT_WORKER_CAPABILITIES:-mvp,managed-agent-execution}
-    worker_capabilities_json=$(printf '%s' "$worker_capabilities" | jq -Rc 'split(",") | map(gsub("^\s+|\s+$"; "")) | map(select(length > 0))')
-    profile_catalog=$(jq -cn --arg image "${worker_image%@*}@${worker_digest}" --argjson capabilities "$worker_capabilities_json" \
+    worker_capabilities_json=$(printf '%s' "$worker_capabilities" | jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+    profile_catalog=$(jq -cn --arg image "$worker_image_base@$worker_digest" --argjson capabilities "$worker_capabilities_json" \
         '{profiles:[{id:"openai-compatible-worker",version:1,ready:true,capabilities:$capabilities,allowed_tools:[],isolation:"standard",image_digest:$image,service_account:"managed-agent-worker",cpu_limit:"2",memory_limit:"8Gi",deadline_seconds:1800}]}')
 
     kubectl -n "$namespace" create configmap agent-controller-config \
         --from-literal=worker-platform-base-url="$worker_base_url" \
+        --from-literal=kafka-brokers="$controller_kafka_brokers" \
         --from-literal=worker-repository-url="$APP_WORKER_REPOSITORY_URL" \
         --from-literal=worker-base-ref="${APP_WORKER_BASE_REF:-master}" \
         --from-literal=worker-model-url="$APP_WORKER_MODEL_URL" \
         --from-literal=worker-model-id="$APP_WORKER_MODEL_ID" \
+        --from-literal=worker-model-tool-call-mode="${APP_WORKER_MODEL_TOOL_CALL_MODE:-standard}" \
         --from-literal=worker-model-secret-name=agent-worker-model-credentials \
         --from-literal=worker-model-secret-key=api_key \
         --from-literal=worker-task-prompt="${APP_WORKER_TASK_PROMPT:-}" \
         --from-literal=worker-check-command="$APP_WORKER_CHECK_COMMAND" \
         --from-literal=worker-allowed-commands="${APP_WORKER_ALLOWED_COMMANDS:-cargo,git}" \
         --from-literal=worker-command-timeout-seconds="${APP_WORKER_COMMAND_TIMEOUT_SECONDS:-300}" \
+        --from-literal=worker-tls-insecure="${APP_WORKER_TLS_INSECURE:-false}" \
         --dry-run=client -o yaml | kubectl apply -f -
     kubectl -n "$namespace" create configmap agent-controller-profile-catalog \
         --from-literal=profiles.json="$profile_catalog" \
@@ -87,6 +92,10 @@ up() {
         --from-literal=api_key="$APP_WORKER_MODEL_API_KEY" \
         --dry-run=client -o yaml | kubectl apply -f -
     kubectl apply -f k8s/dev-stack/agent-controller.yaml
+    # ConfigMap and Secret values are consumed as container environment
+    # variables. Applying their objects alone does not update a live pod, so
+    # always roll the controller before reporting this deployment as ready.
+    kubectl -n "$namespace" rollout restart deployment/agent-controller
     kubectl -n "$namespace" rollout status deployment/agent-controller --timeout=180s
     kubectl -n "$namespace" get pods -l app.kubernetes.io/name=agent-controller -o wide
 }

@@ -6,6 +6,7 @@ mod external_http;
 pub use external_http::{ExternalHttpAdapter, ExternalHttpFault, ExternalHttpResponse, ExternalHttpSubmission};
 
 use agent_controller_core::ControllerConfig;
+use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Router};
 use futures_util::StreamExt;
 use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, ListParams, PostParams};
 use kube::{Client, ResourceExt};
@@ -13,7 +14,8 @@ use rdbroker::ClientConfig;
 use rdbroker::consumer::{Consumer, StreamConsumer};
 use rdbroker::message::Message;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Configuration loaded by the controller process.
@@ -35,6 +37,7 @@ pub enum ControllerState {
 
 #[derive(Debug, Default)]
 pub struct ControllerMetrics {
+    ready: AtomicBool,
     state: AtomicU64,
     events: AtomicU64,
     plans: AtomicU64,
@@ -54,6 +57,8 @@ pub struct MetricsSnapshot {
 }
 
 impl ControllerMetrics {
+    fn set_ready(&self, ready: bool) { self.ready.store(ready, Ordering::Relaxed); }
+    fn ready(&self) -> bool { self.ready.load(Ordering::Relaxed) }
     fn set_state(&self, state: ControllerState) {
         self.state.store(state as u64, Ordering::Relaxed);
     }
@@ -92,6 +97,33 @@ impl ControllerMetrics {
     }
 }
 
+fn prometheus_metrics(metrics: &ControllerMetrics) -> String {
+    let snapshot = metrics.snapshot();
+    let mut body = format!("# TYPE agent_controller_ready gauge\nagent_controller_ready {}\n# TYPE agent_controller_state gauge\n", u8::from(metrics.ready()));
+    for (name, state) in [("idle", ControllerState::Idle), ("running", ControllerState::Running), ("waiting", ControllerState::Waiting), ("throttled", ControllerState::Throttled), ("unhealthy", ControllerState::Unhealthy)] {
+        body.push_str(&format!("agent_controller_state{{state=\"{name}\"}} {}\n", u8::from(snapshot.state == state)));
+    }
+    for (name, value) in [("events", snapshot.events), ("plans", snapshot.plans), ("claims", snapshot.claims), ("blocked", snapshot.blocked), ("redeliveries", snapshot.redeliveries)] {
+        body.push_str(&format!("# TYPE agent_controller_{name}_total counter\nagent_controller_{name}_total {value}\n"));
+    }
+    body
+}
+
+async fn controller_healthz(State(metrics): State<Arc<ControllerMetrics>>) -> impl IntoResponse {
+    if metrics.ready() { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
+}
+
+async fn controller_metrics(State(metrics): State<Arc<ControllerMetrics>>) -> impl IntoResponse {
+    ([("content-type", "text/plain; version=0.0.4; charset=utf-8")], prometheus_metrics(&metrics))
+}
+
+async fn start_observability_server(metrics: Arc<ControllerMetrics>) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let address = std::env::var("APP_AGENT_CONTROLLER_METRICS_ADDR").unwrap_or_else(|_| "0.0.0.0:9090".into());
+    let listener = tokio::net::TcpListener::bind(&address).await?;
+    let app = Router::new().route("/healthz", get(controller_healthz)).route("/metrics", get(controller_metrics)).with_state(metrics);
+    Ok(tokio::spawn(async move { let _ = axum::serve(listener, app).await; }))
+}
+
 /// The only queue mutation a controller may request. The server remains the
 /// owner of the atomic CAS and returns conflict when another worker won.
 #[derive(Clone, Debug)]
@@ -118,12 +150,25 @@ struct ManagedWorkerConfig {
     base_ref: String,
     model_url: String,
     model_id: String,
+    model_tool_call_mode: String,
     model_secret_name: String,
     model_secret_key: String,
     task_prompt: String,
     check_command: String,
     allowed_commands: String,
     command_timeout_seconds: String,
+    tls_insecure: String,
+}
+
+struct ManagedCreateRequest<'a> {
+    spec: &'a agent_controller_core::ManagedJobSpec,
+    repo_id: &'a str,
+    run_id: &'a str,
+    task_id: &'a str,
+    repository_change_id: &'a str,
+    grant_token: Option<&'a str>,
+    task_prompt: Option<&'a str>,
+    worker_platform_base_url: &'a str,
 }
 
 impl ManagedWorkerConfig {
@@ -158,6 +203,8 @@ impl ManagedWorkerConfig {
             base_ref: std::env::var("APP_WORKER_BASE_REF").unwrap_or_else(|_| "master".into()),
             model_url: required("APP_WORKER_MODEL_URL")?,
             model_id: required("APP_WORKER_MODEL_ID")?,
+            model_tool_call_mode: std::env::var("APP_WORKER_MODEL_TOOL_CALL_MODE")
+                .unwrap_or_else(|_| "standard".into()),
             model_secret_name: required("APP_WORKER_MODEL_SECRET_NAME")?,
             model_secret_key: std::env::var("APP_WORKER_MODEL_SECRET_KEY")
                 .unwrap_or_else(|_| "api_key".into()),
@@ -166,6 +213,8 @@ impl ManagedWorkerConfig {
             allowed_commands: std::env::var("APP_WORKER_ALLOWED_COMMANDS")
                 .unwrap_or_else(|_| "cargo,git".into()),
             command_timeout_seconds,
+            tls_insecure: std::env::var("APP_WORKER_TLS_INSECURE")
+                .unwrap_or_else(|_| "false".into()),
         })
     }
 }
@@ -206,6 +255,12 @@ pub struct ResumedWorkspace {
 #[derive(Debug, Deserialize)]
 struct AgentRunStatusResponse {
     status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckpointSummary {
+    id: String,
+    state: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -434,17 +489,17 @@ impl KubernetesJobClient {
     /// Creates the managed task Job after the platform has atomically created
     /// the Agent Run and claimed the task. The token is delivered only through
     /// an immutable namespaced Secret; it is never placed in a Job label or log.
-    pub async fn create_managed(
-        &self,
-        spec: &agent_controller_core::ManagedJobSpec,
-        repo_id: &str,
-        run_id: &str,
-        task_id: &str,
-        repository_change_id: &str,
-        grant_token: Option<&str>,
-        task_prompt: Option<&str>,
-        worker_platform_base_url: &str,
-    ) -> anyhow::Result<()> {
+    pub(crate) async fn create_managed(&self, request: ManagedCreateRequest<'_>) -> anyhow::Result<()> {
+        let ManagedCreateRequest {
+            spec,
+            repo_id,
+            run_id,
+            task_id,
+            repository_change_id,
+            grant_token,
+            task_prompt,
+            worker_platform_base_url,
+        } = request;
         if task_id.trim().is_empty() {
             anyhow::bail!("managed task id is empty");
         }
@@ -544,6 +599,12 @@ impl KubernetesJobClient {
             let phase = observed_job(job)?.phase;
             let status = client.agent_run_status(&repo_id, &run_id).await?.status;
             match (phase, status.as_str()) {
+                (_, "waiting_feedback" | "waiting_human" | "waiting_external") => {
+                    // The worker has checkpointed and yielded ownership. Its
+                    // Job may exit successfully without a terminal run state;
+                    // remove the one-shot grant Secret but preserve the wait.
+                    self.delete_managed_secret_for_run(&run_id).await?;
+                }
                 (agent_controller_core::JobPhase::Pending | agent_controller_core::JobPhase::Running, "created") => {
                     client.transition_agent_run(&repo_id, &run_id, "running", "managed Kubernetes Job is running", "job_running").await?;
                 }
@@ -658,21 +719,21 @@ impl KubernetesJobClient {
         let operation_key = spec.operation_key.clone();
         let action =
             agent_controller_core::reconcile_job(&operation_key, intent_exists, spec, &observed);
-        if let agent_controller_core::ReconcileAction::Create(job) = &action {
-            if let Err(error) = self.create(job).await {
-                // Two replicas can both observe an empty set between list and
-                // create. Kubernetes' deterministic Job name is the shared
-                // compare-and-set boundary: one create wins, the other gets
-                // AlreadyExists and must converge on the winner on its next
-                // bounded tick instead of reporting a false dispatch failure.
-                if !is_already_exists(&error) {
-                    return Err(error);
-                }
-                tracing::info!(
-                    operation_key = %job.operation_key,
-                    "managed Job already created by another controller replica; adopting on next reconciliation"
-                );
+        if let agent_controller_core::ReconcileAction::Create(job) = &action
+            && let Err(error) = self.create(job).await
+        {
+            // Two replicas can both observe an empty set between list and
+            // create. Kubernetes' deterministic Job name is the shared
+            // compare-and-set boundary: one create wins, the other gets
+            // AlreadyExists and must converge on the winner on its next
+            // bounded tick instead of reporting a false dispatch failure.
+            if !is_already_exists(&error) {
+                return Err(error);
             }
+            tracing::info!(
+                operation_key = %job.operation_key,
+                "managed Job already created by another controller replica; adopting on next reconciliation"
+            );
         }
         Ok(action)
     }
@@ -753,6 +814,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_WORKSPACE", "value": "/workspace"},
             {"name": "AGENT_WORKER_MODEL_URL", "value": worker_config.model_url},
             {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
+            {"name": "AGENT_WORKER_MODEL_TOOL_CALL_MODE", "value": worker_config.model_tool_call_mode},
             {
                 "name": "AGENT_WORKER_MODEL_API_KEY",
                 "valueFrom": {
@@ -768,7 +830,8 @@ fn job_manifest_for_run(
             {
                 "name": "AGENT_WORKER_COMMAND_TIMEOUT_SECONDS",
                 "value": worker_config.command_timeout_seconds
-            }
+            },
+            {"name": "AGENT_WORKER_TLS_INSECURE", "value": worker_config.tls_insecure}
         ]);
     body
 }
@@ -816,6 +879,7 @@ fn job_manifest_with_recovery_context(
         "containers": [{
             "name": "agent",
             "image": spec.image_digest,
+            "imagePullPolicy": "IfNotPresent",
             "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": false},
             "resources": {
                 "requests": {"cpu": spec.cpu_limit, "memory": spec.memory_limit},
@@ -1058,6 +1122,56 @@ impl PlatformTaskClient {
         Ok(response.json().await?)
     }
 
+    async fn latest_published_checkpoint(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let url = format!(
+            "{}/repos/{repo_id}/agent-runs/{run_id}/checkpoints",
+            self.base_url
+        );
+        let response = self
+            .http
+            .get(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform checkpoint list returned HTTP {status}");
+        }
+        let checkpoints: Vec<CheckpointSummary> = response.json().await?;
+        Ok(checkpoints
+            .into_iter()
+            .find(|checkpoint| checkpoint.state == "PUBLISHED")
+            .map(|checkpoint| checkpoint.id))
+    }
+
+    async fn request_checkpoint_recovery(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        checkpoint_id: &str,
+    ) -> anyhow::Result<()> {
+        let url = format!(
+            "{}/repos/{repo_id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/request-recovery",
+            self.base_url
+        );
+        let response = self
+            .http
+            .post(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform checkpoint recovery request returned HTTP {status}");
+        }
+        Ok(())
+    }
+
     /// `agent-work-continuity` task 2.6 (REQ-AWC-006). Deliberately not
     /// repository-scoped -- see `apps/server::external_operations`'s own
     /// doc for why (the same shape `/cluster/nodes` already uses).
@@ -1168,6 +1282,7 @@ impl PlatformTaskClient {
         &self,
         repo_id: &str,
         task_id: &str,
+        repository_change_id: Option<&str>,
         profile_id: &str,
         profile_version: u32,
     ) -> anyhow::Result<CreatedAgentRun> {
@@ -1179,6 +1294,11 @@ impl PlatformTaskClient {
             .json(&serde_json::json!({
                 "harness": "managed",
                 "agent_task_id": task_id,
+                // A continuation is only valid when its originating run is
+                // attached to the same repository-change trace as its task.
+                // Persist it at creation time; the checkpoint resume API
+                // deliberately refuses to infer this relationship later.
+                "repository_change_id": repository_change_id,
                 "provider": profile_id,
                 "model_id": format!("profile-version-{profile_version}"),
             }))
@@ -1228,8 +1348,22 @@ impl PlatformTaskClient {
         profile_id: &str,
         profile_version: u32,
     ) -> anyhow::Result<(CreatedAgentRun, ClaimedTask)> {
+        // Read the immutable task trace before creating the run.  The claim
+        // remains the atomic ownership decision below, while this makes the
+        // run traceable from its first persisted record and therefore cold
+        // recoverable after a waiting checkpoint.
+        let task = self.task_details(repo_id, task_id).await?;
+        let repository_change_id = task.repository_change_id.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("managed task has no repository change trace")
+        })?;
         let run = self
-            .create_agent_run(repo_id, task_id, profile_id, profile_version)
+            .create_agent_run(
+                repo_id,
+                task_id,
+                Some(repository_change_id),
+                profile_id,
+                profile_version,
+            )
             .await?;
         match self.claim_task(repo_id, task_id).await {
             Ok(task) => Ok((run, task)),
@@ -1339,6 +1473,90 @@ fn persisted_profile_selection(
     })
 }
 
+/// Reconciles the dangerous case where the platform still records a live
+/// managed attempt, but Kubernetes no longer has the Job identified by its
+/// immutable operation key.  Recreating that Job would hand an old grant back
+/// to an attempt whose environment was lost; request a fenced continuation
+/// from the latest published checkpoint instead.
+async fn recover_lost_managed_job(
+    client: &PlatformTaskClient,
+    kubernetes: &KubernetesJobClient,
+    intent: &ManagedJobIntent,
+    metrics: &ControllerMetrics,
+) -> anyhow::Result<bool> {
+    if intent.state != "job_created" {
+        return Ok(false);
+    }
+    let Some(run_id) = intent.run_id.as_deref() else {
+        anyhow::bail!("managed Job intent marked job_created without an Agent Run");
+    };
+    if !kubernetes.list_by_operation_key(&intent.operation_key).await?.is_empty() {
+        return Ok(false);
+    }
+    let run_status = client.agent_run_status(&intent.repo_id, run_id).await?.status;
+    if !matches!(run_status.as_str(), "created" | "running") {
+        return Ok(false);
+    }
+
+    let checkpoint_id = client
+        .latest_published_checkpoint(&intent.repo_id, run_id)
+        .await?;
+    let outcome = match checkpoint_id.as_deref() {
+        Some(checkpoint_id) => {
+            client
+                .request_checkpoint_recovery(&intent.repo_id, run_id, &checkpoint_id)
+                .await?;
+            // The recovery request is durable before the old run is marked
+            // lost.  Once the request has been accepted, retaining `running`
+            // would misrepresent an environment that Kubernetes no longer
+            // has.  The continuation fences this run before it can write.
+            client
+                .transition_agent_run(
+                    &intent.repo_id,
+                    run_id,
+                    "failed",
+                    "managed Kubernetes Job disappeared after a published checkpoint",
+                    "lost",
+                )
+                .await?;
+            format!(
+                "managed Job disappeared; requested fenced recovery from checkpoint {checkpoint_id}"
+            )
+        }
+        None => {
+            client
+                .transition_agent_run(
+                    &intent.repo_id,
+                    run_id,
+                    "failed",
+                    "managed Kubernetes Job disappeared before a recoverable checkpoint",
+                    "lost_without_checkpoint",
+                )
+                .await?;
+            "managed Job disappeared before any published checkpoint".to_owned()
+        }
+    };
+    client
+        .update_managed_intent(
+            &intent.repo_id,
+            &intent.id,
+            "blocked",
+            Some(run_id),
+            Some(&outcome),
+        )
+        .await?;
+    metrics.set_state(ControllerState::Waiting);
+    metrics.blocked();
+    tracing::warn!(
+        intent_id = %intent.id,
+        run_id,
+        operation_key = %intent.operation_key,
+        checkpoint_id = ?checkpoint_id,
+        "managed Kubernetes Job disappeared; old attempt is not recreated"
+    );
+    Ok(true)
+}
+
 async fn reconcile_managed_intents(
     client: &PlatformTaskClient,
     kubernetes: &KubernetesJobClient,
@@ -1395,6 +1613,22 @@ async fn reconcile_managed_intents(
                 continue;
             }
         };
+
+        match recover_lost_managed_job(client, kubernetes, &intent, metrics).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                metrics.set_state(ControllerState::Waiting);
+                metrics.blocked();
+                tracing::warn!(
+                    intent_id = %intent.id,
+                    operation_key = %intent.operation_key,
+                    %error,
+                    "managed Job loss reconciliation is blocked"
+                );
+                continue;
+            }
+        }
 
         let (run_id, grant_token, task_id, repository_change_id, task_prompt) =
             if let Some(run_id) = intent.run_id.clone() {
@@ -1495,14 +1729,16 @@ async fn reconcile_managed_intents(
 
         match kubernetes
             .create_managed(
-                &spec,
-                &intent.repo_id,
-                &run_id,
-                &task_id,
-                &repository_change_id,
-                grant_token.as_deref(),
-                task_prompt.as_deref(),
-                worker_platform_base_url,
+                ManagedCreateRequest {
+                    spec: &spec,
+                    repo_id: &intent.repo_id,
+                    run_id: &run_id,
+                    task_id: &task_id,
+                    repository_change_id: &repository_change_id,
+                    grant_token: grant_token.as_deref(),
+                    task_prompt: task_prompt.as_deref(),
+                    worker_platform_base_url,
+                },
             )
             .await
         {
@@ -1580,7 +1816,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
             tracing::warn!(%error, "invalid APP_AGENT_CONTROLLER_EXTERNAL_ENDPOINT; external-operation reconciliation stays disabled");
             None
         });
-    let metrics = ControllerMetrics::default();
+    let metrics = Arc::new(ControllerMetrics::default());
+    let observability = start_observability_server(Arc::clone(&metrics)).await?;
     metrics.set_state(ControllerState::Idle);
     let mut reconcile_tick = tokio::time::interval(config.reconcile_interval);
     reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1589,6 +1826,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
         brokers,
         "agent controller subscribed to task-status-changed"
     );
+    metrics.set_ready(true);
     loop {
         tokio::select! {
             _ = reconcile_tick.tick() => {
@@ -1654,6 +1892,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
             }
             result = tokio::signal::ctrl_c() => {
                 result?;
+                metrics.set_ready(false);
+                observability.abort();
                 tracing::info!(?metrics, snapshot = ?metrics.snapshot(), "agent controller metrics at shutdown");
                 return Ok(());
             }
@@ -1926,14 +2166,16 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                         ) {
                             (Ok(spec), Ok(worker_url), Ok(kubernetes)) => kubernetes
                                 .create_managed(
-                                    &spec,
-                                    &plan.repo_id,
-                                    &run_id,
-                                    &task_id,
-                                    &repository_change_id,
-                                    grant_token.as_deref(),
-                                    task_prompt.as_deref(),
-                                    &worker_url,
+                                    ManagedCreateRequest {
+                                        spec: &spec,
+                                        repo_id: &plan.repo_id,
+                                        run_id: &run_id,
+                                        task_id: &task_id,
+                                        repository_change_id: &repository_change_id,
+                                        grant_token: grant_token.as_deref(),
+                                        task_prompt: task_prompt.as_deref(),
+                                        worker_platform_base_url: &worker_url,
+                                    },
                                 )
                                 .await,
                             (Err(error), _, _) => Err(anyhow::anyhow!(format!("{error:?}"))),
@@ -2033,6 +2275,8 @@ mod tests {
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
+            tls_insecure: "false".into(),
+            model_tool_call_mode: "standard".into(),
         }
     }
     use agent_controller_core::{DispatchDecision, DispatchMode};
@@ -2135,6 +2379,8 @@ mod tests {
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
+            tls_insecure: "false".into(),
+            model_tool_call_mode: "standard".into(),
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
             &spec,
@@ -2418,6 +2664,20 @@ mod tests {
         assert_eq!(snapshot.state, ControllerState::Waiting);
         assert_eq!(snapshot.events, 1);
         assert_eq!(snapshot.blocked, 1);
+    }
+
+    #[test]
+    fn prometheus_metrics_report_readiness_and_one_active_state() {
+        let metrics = ControllerMetrics::default();
+        metrics.set_ready(true);
+        metrics.set_state(ControllerState::Waiting);
+        metrics.event();
+
+        let rendered = prometheus_metrics(&metrics);
+        assert!(rendered.contains("agent_controller_ready 1"));
+        assert!(rendered.contains("agent_controller_state{state=\"waiting\"} 1"));
+        assert!(rendered.contains("agent_controller_state{state=\"idle\"} 0"));
+        assert!(rendered.contains("agent_controller_events_total 1"));
     }
 
     #[test]
