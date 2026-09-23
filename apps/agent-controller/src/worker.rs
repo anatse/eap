@@ -554,6 +554,17 @@ fn bind_wait_transition_identity(arguments: &mut Value, repo_id: &str, run_id: &
     arguments.insert("run_id".into(), Value::String(run_id.to_owned()));
 }
 
+fn bind_working_agreement_identity(arguments: &mut Value, repo_id: &str, base_ref: &str) {
+    let Value::Object(arguments) = arguments else {
+        return;
+    };
+    // A task description can mention an OpenSpec slug such as
+    // `mvp-ai-programming-path`, but that is not a repository id or a git ref.
+    // Both values belong to the runtime and must not be model-controlled.
+    arguments.insert("repo_id".into(), Value::String(repo_id.to_owned()));
+    arguments.insert("ref".into(), Value::String(base_ref.to_owned()));
+}
+
 struct McpBridge {
     client: Client,
     url: String,
@@ -824,6 +835,13 @@ impl Worker {
                 } else if call.name == "mcp__transition_agent_run" && !waiting_for_human {
                     Err(anyhow!("managed workers may only transition a run to waiting_human"))
                 } else if call.name.starts_with("mcp__") {
+                    if call.name == "mcp__get_working_agreement" {
+                        bind_working_agreement_identity(
+                            &mut arguments,
+                            &self.config.repository_id,
+                            &self.config.base_ref,
+                        );
+                    }
                     self.mcp.call(&call.name, arguments).await
                 } else {
                     self.local_tool(&call.name, arguments).await
@@ -1377,7 +1395,7 @@ fn truncate(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_wait_transition_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
+        bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
         parse_command, parse_ollama_json_tool_call, truncate, worker_mcp_tool_allowed, ModelToolCallMode,
         OpenAiCompatibleAdapter, WorkerConfig, WorkerMode,
     };
@@ -1456,6 +1474,17 @@ mod tests {
         assert_eq!(arguments["repo_id"], "repo-1");
         assert_eq!(arguments["run_id"], "run-1");
         assert_eq!(arguments["summary"], "need approval");
+    }
+
+    #[test]
+    fn managed_worker_binds_working_agreement_to_runtime_repository_and_ref() {
+        let mut arguments = serde_json::json!({
+            "repo_id": "mvp-ai-programming-path",
+            "ref": "mvp-ai-programming-path"
+        });
+        bind_working_agreement_identity(&mut arguments, "repo-1", "master");
+        assert_eq!(arguments["repo_id"], "repo-1");
+        assert_eq!(arguments["ref"], "master");
     }
 
     #[test]
