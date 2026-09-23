@@ -10,6 +10,20 @@ spec:
     requests:
       storage: 10Gi
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redpanda-internal
+  namespace: platform-dev
+spec:
+  selector:
+    app: redpanda
+  ports:
+    - name: kafka-internal
+      port: 19092
+      targetPort: 19092
+      protocol: TCP
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -48,13 +62,17 @@ spec:
             - --overprovisioned
             - --node-id=0
             - --check=false
-            - --kafka-addr=PLAINTEXT://0.0.0.0:9092
-            - --advertise-kafka-addr=PLAINTEXT://127.0.0.1:9092
+            # Host-resident services keep the historic listener.  Ordinary
+            # Pods use the Service listener, whose advertised address is
+            # routable after Kafka metadata discovery.
+            - --kafka-addr=external://0.0.0.0:9092,internal://0.0.0.0:19092
+            - --advertise-kafka-addr=external://127.0.0.1:9092,internal://redpanda-internal.platform-dev.svc.cluster.local:19092
             - --pandaproxy-addr=PLAINTEXT://0.0.0.0:8082
             - --advertise-pandaproxy-addr=PLAINTEXT://127.0.0.1:8082
             - --schema-registry-addr=PLAINTEXT://0.0.0.0:18081
           ports:
             - containerPort: 9092
+            - containerPort: 19092
             - containerPort: 9644
             - containerPort: 8082
           readinessProbe:

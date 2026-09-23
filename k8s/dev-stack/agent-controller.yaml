@@ -64,8 +64,7 @@ spec:
     spec:
       serviceAccountName: agent-controller
       automountServiceAccountToken: true
-      hostNetwork: true
-      dnsPolicy: ClusterFirstWithHostNet
+      dnsPolicy: ClusterFirst
       terminationGracePeriodSeconds: 15
       securityContext:
         runAsNonRoot: true
@@ -75,6 +74,14 @@ spec:
         - name: controller
           image: localhost/enterprise-git-platform/agent-controller:dev
           imagePullPolicy: Never
+          ports:
+            - name: metrics
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 5
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: false

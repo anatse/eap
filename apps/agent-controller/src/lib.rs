@@ -6,6 +6,7 @@ mod external_http;
 pub use external_http::{ExternalHttpAdapter, ExternalHttpFault, ExternalHttpResponse, ExternalHttpSubmission};
 
 use agent_controller_core::ControllerConfig;
+use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Router};
 use futures_util::StreamExt;
 use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, ListParams, PostParams};
 use kube::{Client, ResourceExt};
@@ -13,7 +14,8 @@ use rdbroker::ClientConfig;
 use rdbroker::consumer::{Consumer, StreamConsumer};
 use rdbroker::message::Message;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Configuration loaded by the controller process.
@@ -35,6 +37,7 @@ pub enum ControllerState {
 
 #[derive(Debug, Default)]
 pub struct ControllerMetrics {
+    ready: AtomicBool,
     state: AtomicU64,
     events: AtomicU64,
     plans: AtomicU64,
@@ -54,6 +57,8 @@ pub struct MetricsSnapshot {
 }
 
 impl ControllerMetrics {
+    fn set_ready(&self, ready: bool) { self.ready.store(ready, Ordering::Relaxed); }
+    fn ready(&self) -> bool { self.ready.load(Ordering::Relaxed) }
     fn set_state(&self, state: ControllerState) {
         self.state.store(state as u64, Ordering::Relaxed);
     }
@@ -90,6 +95,33 @@ impl ControllerMetrics {
     fn redelivery(&self) {
         self.redeliveries.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+fn prometheus_metrics(metrics: &ControllerMetrics) -> String {
+    let snapshot = metrics.snapshot();
+    let mut body = format!("# TYPE agent_controller_ready gauge\nagent_controller_ready {}\n# TYPE agent_controller_state gauge\n", u8::from(metrics.ready()));
+    for (name, state) in [("idle", ControllerState::Idle), ("running", ControllerState::Running), ("waiting", ControllerState::Waiting), ("throttled", ControllerState::Throttled), ("unhealthy", ControllerState::Unhealthy)] {
+        body.push_str(&format!("agent_controller_state{{state=\"{name}\"}} {}\n", u8::from(snapshot.state == state)));
+    }
+    for (name, value) in [("events", snapshot.events), ("plans", snapshot.plans), ("claims", snapshot.claims), ("blocked", snapshot.blocked), ("redeliveries", snapshot.redeliveries)] {
+        body.push_str(&format!("# TYPE agent_controller_{name}_total counter\nagent_controller_{name}_total {value}\n"));
+    }
+    body
+}
+
+async fn controller_healthz(State(metrics): State<Arc<ControllerMetrics>>) -> impl IntoResponse {
+    if metrics.ready() { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
+}
+
+async fn controller_metrics(State(metrics): State<Arc<ControllerMetrics>>) -> impl IntoResponse {
+    ([("content-type", "text/plain; version=0.0.4; charset=utf-8")], prometheus_metrics(&metrics))
+}
+
+async fn start_observability_server(metrics: Arc<ControllerMetrics>) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let address = std::env::var("APP_AGENT_CONTROLLER_METRICS_ADDR").unwrap_or_else(|_| "0.0.0.0:9090".into());
+    let listener = tokio::net::TcpListener::bind(&address).await?;
+    let app = Router::new().route("/healthz", get(controller_healthz)).route("/metrics", get(controller_metrics)).with_state(metrics);
+    Ok(tokio::spawn(async move { let _ = axum::serve(listener, app).await; }))
 }
 
 /// The only queue mutation a controller may request. The server remains the
@@ -1784,7 +1816,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
             tracing::warn!(%error, "invalid APP_AGENT_CONTROLLER_EXTERNAL_ENDPOINT; external-operation reconciliation stays disabled");
             None
         });
-    let metrics = ControllerMetrics::default();
+    let metrics = Arc::new(ControllerMetrics::default());
+    let observability = start_observability_server(Arc::clone(&metrics)).await?;
     metrics.set_state(ControllerState::Idle);
     let mut reconcile_tick = tokio::time::interval(config.reconcile_interval);
     reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1793,6 +1826,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
         brokers,
         "agent controller subscribed to task-status-changed"
     );
+    metrics.set_ready(true);
     loop {
         tokio::select! {
             _ = reconcile_tick.tick() => {
@@ -1858,6 +1892,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
             }
             result = tokio::signal::ctrl_c() => {
                 result?;
+                metrics.set_ready(false);
+                observability.abort();
                 tracing::info!(?metrics, snapshot = ?metrics.snapshot(), "agent controller metrics at shutdown");
                 return Ok(());
             }
@@ -2628,6 +2664,20 @@ mod tests {
         assert_eq!(snapshot.state, ControllerState::Waiting);
         assert_eq!(snapshot.events, 1);
         assert_eq!(snapshot.blocked, 1);
+    }
+
+    #[test]
+    fn prometheus_metrics_report_readiness_and_one_active_state() {
+        let metrics = ControllerMetrics::default();
+        metrics.set_ready(true);
+        metrics.set_state(ControllerState::Waiting);
+        metrics.event();
+
+        let rendered = prometheus_metrics(&metrics);
+        assert!(rendered.contains("agent_controller_ready 1"));
+        assert!(rendered.contains("agent_controller_state{state=\"waiting\"} 1"));
+        assert!(rendered.contains("agent_controller_state{state=\"idle\"} 0"));
+        assert!(rendered.contains("agent_controller_events_total 1"));
     }
 
     #[test]

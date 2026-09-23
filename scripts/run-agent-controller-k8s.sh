@@ -53,7 +53,7 @@ up() {
 
     node_ip=$(kubectl get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
     worker_base_url=${APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL:-https://${node_ip}:8080}
-    controller_kafka_brokers=${APP_AGENT_CONTROLLER_KAFKA_BROKERS:-${node_ip}:9092}
+    controller_kafka_brokers=${APP_AGENT_CONTROLLER_KAFKA_BROKERS:-redpanda-internal.${namespace}.svc.cluster.local:19092}
     worker_digest=$(sudo ctr -n k8s.io images ls | awk -v image="$worker_image" '$1 == image {print $3; exit}')
     case "$worker_digest" in
         sha256:*) ;;
