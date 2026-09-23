@@ -162,6 +162,7 @@ struct ManagedWorkerConfig {
 
 struct ManagedCreateRequest<'a> {
     spec: &'a agent_controller_core::ManagedJobSpec,
+    deployment: &'a agent_controller_core::ModelDeployment,
     repo_id: &'a str,
     run_id: &'a str,
     task_id: &'a str,
@@ -216,6 +217,32 @@ impl ManagedWorkerConfig {
             tls_insecure: std::env::var("APP_WORKER_TLS_INSECURE")
                 .unwrap_or_else(|_| "false".into()),
         })
+    }
+
+    fn from_env_for_deployment(
+        platform_url: &str,
+        task_prompt: Option<&str>,
+        deployment: &agent_controller_core::ModelDeployment,
+    ) -> anyhow::Result<Self> {
+        if deployment.credential_ref.store != "kubernetes" {
+            anyhow::bail!(
+                "managed worker deployment {} uses unsupported credential store {}",
+                deployment.id,
+                deployment.credential_ref.store
+            );
+        }
+        let mut config = Self::from_env(platform_url, task_prompt)?;
+        config.model_url = deployment.base_url.clone();
+        config.model_id = deployment.model_id.clone();
+        config.model_secret_name = deployment.credential_ref.name.clone();
+        config
+            .model_url
+            .parse::<reqwest::Url>()
+            .map_err(|error| anyhow::anyhow!("model deployment URL is invalid: {error}"))?;
+        if config.model_id.trim().is_empty() {
+            anyhow::bail!("model deployment {} has an empty model id", deployment.id);
+        }
+        Ok(config)
     }
 }
 
@@ -492,6 +519,7 @@ impl KubernetesJobClient {
     pub(crate) async fn create_managed(&self, request: ManagedCreateRequest<'_>) -> anyhow::Result<()> {
         let ManagedCreateRequest {
             spec,
+            deployment,
             repo_id,
             run_id,
             task_id,
@@ -509,7 +537,11 @@ impl KubernetesJobClient {
         if worker_platform_base_url.trim().is_empty() {
             anyhow::bail!("worker-visible platform base URL is empty");
         }
-        let worker_config = ManagedWorkerConfig::from_env(worker_platform_base_url, task_prompt)?;
+        let worker_config = ManagedWorkerConfig::from_env_for_deployment(
+            worker_platform_base_url,
+            task_prompt,
+            deployment,
+        )?;
         let observed = self.list_by_operation_key(&spec.operation_key).await?;
         if observed.len() > 1 {
             anyhow::bail!("refusing to reconcile multiple Jobs for operation key {}", spec.operation_key);
@@ -1446,7 +1478,7 @@ pub async fn run_until_shutdown(config: RuntimeConfig) -> Result<(), std::io::Er
 fn persisted_profile_selection(
     catalog: &agent_controller_core::DispatchCatalog,
     intent: &ManagedJobIntent,
-) -> anyhow::Result<agent_controller_core::ProfileSelection> {
+) -> anyhow::Result<agent_controller_core::DispatchSelection> {
     let profile = catalog
         .profiles
         .iter()
@@ -1507,8 +1539,11 @@ fn persisted_profile_selection(
             deployment.version
         );
     }
-    Ok(agent_controller_core::ProfileSelection {
+    let runtime = runtime.clone();
+    Ok(agent_controller_core::DispatchSelection {
         profile,
+        runtime,
+        deployment: deployment.clone(),
         excluded: Vec::new(),
         unmatched_optional_capabilities: Vec::new(),
     })
@@ -1630,7 +1665,10 @@ async fn reconcile_managed_intents(
                 continue;
             }
         };
-        let spec = match agent_controller_core::build_job_spec(&intent.operation_key, &selection) {
+        let spec = match agent_controller_core::build_job_spec(
+            &intent.operation_key,
+            &selection.profile_selection(),
+        ) {
             Ok(spec) => spec,
             Err(error) => {
                 metrics.set_state(ControllerState::Waiting);
@@ -1772,6 +1810,7 @@ async fn reconcile_managed_intents(
             .create_managed(
                 ManagedCreateRequest {
                     spec: &spec,
+                    deployment: &selection.deployment,
                     repo_id: &intent.repo_id,
                     run_id: &run_id,
                     task_id: &task_id,
@@ -2068,7 +2107,13 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             optional_capabilities: Vec::new(),
                             minimum_isolation: agent_controller_core::IsolationClass::Standard,
                         };
-                        let selection = match catalog.select(&requirements) {
+                        let selection = match catalog.dispatch(&agent_controller_core::DispatchRequest {
+                            repo_id: plan.repo_id.clone(),
+                            organization_id: None,
+                            role: agent_controller_core::ProfileRole::Coding,
+                            requirements: requirements.clone(),
+                            in_flight: std::collections::BTreeMap::new(),
+                        }) {
                             Ok(selection) => selection,
                             Err(error) => {
                                 metrics.set_state(ControllerState::Waiting);
@@ -2201,7 +2246,10 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                         )
                         .or_else(|_| std::env::var("APP_PLATFORM_BASE_URL"));
                         let job_result = match (
-                            agent_controller_core::build_job_spec(&intent.operation_key, &selection),
+                            agent_controller_core::build_job_spec(
+                                &intent.operation_key,
+                                &selection.profile_selection(),
+                            ),
                             worker_platform_base_url,
                             KubernetesJobClient::in_cluster(namespace).await,
                         ) {
@@ -2209,6 +2257,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                 .create_managed(
                                     ManagedCreateRequest {
                                         spec: &spec,
+                                        deployment: &selection.deployment,
                                         repo_id: &plan.repo_id,
                                         run_id: &run_id,
                                         task_id: &task_id,
@@ -2720,6 +2769,8 @@ mod tests {
         let selection = persisted_profile_selection(&catalog, &intent).unwrap();
         assert_eq!(selection.profile.id, "rust");
         assert_eq!(selection.profile.version, 3);
+        assert_eq!(selection.deployment.model_id, "model");
+        assert_eq!(selection.deployment.credential_ref.name, "model-credentials");
     }
 
     #[test]
