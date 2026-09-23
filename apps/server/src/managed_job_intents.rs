@@ -151,20 +151,46 @@ pub async fn reserve(
         Ok(transaction) => transaction,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
-    let existing = match sqlx::query_as::<_, IntentRow>(
-        "SELECT id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                profile_version, attempt, run_id, state, last_error
-           FROM managed_job_intent
-          WHERE repo_id = $1 AND dedup_key = $2
-          FOR UPDATE",
+    // Insert first so concurrent reservations do not both observe an empty
+    // table and race into a unique-constraint error. `ON CONFLICT DO NOTHING`
+    // waits for the competing transaction, then the loser reads the committed
+    // row under the same transaction lock below.
+    let inserted = match sqlx::query_as::<_, IntentRow>(
+        "INSERT INTO managed_job_intent
+            (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version)
+         VALUES ($1, $2, $3, $3, $4, $5)
+         ON CONFLICT (repo_id, dedup_key) DO NOTHING
+         RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
+                   profile_version, attempt, run_id, state, last_error",
     )
     .bind(repo_id.as_uuid())
+    .bind(request.task_id)
     .bind(request.dedup_key.trim())
+    .bind(request.profile_id.trim())
+    .bind(request.profile_version as i32)
     .fetch_optional(&mut *transaction)
     .await
     {
         Ok(row) => row,
         Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    let existing = match inserted {
+        Some(row) => Some(row),
+        None => match sqlx::query_as::<_, IntentRow>(
+            "SELECT id, repo_id, task_id, dedup_key, operation_key, profile_id,
+                    profile_version, attempt, run_id, state, last_error
+               FROM managed_job_intent
+              WHERE repo_id = $1 AND dedup_key = $2
+              FOR UPDATE",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(request.dedup_key.trim())
+        .fetch_optional(&mut *transaction)
+        .await
+        {
+            Ok(row) => row,
+            Err(error) => return error_response(Error::Other(error.to_string())),
+        },
     };
 
     let row = if let Some(row) = existing {
@@ -220,24 +246,7 @@ pub async fn reserve(
             row
         }
     } else {
-        match sqlx::query_as::<_, IntentRow>(
-            "INSERT INTO managed_job_intent
-                (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version)
-             VALUES ($1, $2, $3, $3, $4, $5)
-          RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                    profile_version, attempt, run_id, state, last_error",
-        )
-        .bind(repo_id.as_uuid())
-        .bind(request.task_id)
-        .bind(request.dedup_key.trim())
-        .bind(request.profile_id.trim())
-        .bind(request.profile_version as i32)
-        .fetch_one(&mut *transaction)
-        .await
-        {
-            Ok(row) => row,
-            Err(error) => return error_response(Error::Other(error.to_string())),
-        }
+        unreachable!("managed Job intent insert must return the inserted row")
     };
     if let Err(error) = transaction.commit().await {
         return error_response(Error::Other(error.to_string()));

@@ -33,7 +33,7 @@ up() {
     : "${APP_AGENT_CONTROLLER_TOKEN:?APP_AGENT_CONTROLLER_TOKEN is required}"
     : "${APP_WORKER_REPOSITORY_URL:?APP_WORKER_REPOSITORY_URL is required}"
     : "${APP_WORKER_MODEL_URL:?APP_WORKER_MODEL_URL is required}"
-    : "${APP_WORKER_MODEL_ID:?APP_WORKER_MODEL_ID is required}"
+    worker_model_id=${APP_WORKER_MODEL_ID:-qwen2.5-coder:1.5b-instruct}
     : "${APP_WORKER_MODEL_API_KEY:?APP_WORKER_MODEL_API_KEY is required}"
     : "${APP_WORKER_CHECK_COMMAND:?APP_WORKER_CHECK_COMMAND is required}"
     require_command cargo
@@ -62,9 +62,50 @@ up() {
     worker_image_base=${worker_image%:*}
 
     worker_capabilities=${AGENT_WORKER_CAPABILITIES:-mvp,managed-agent-execution}
-    worker_capabilities_json=$(printf '%s' "$worker_capabilities" | jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
-    profile_catalog=$(jq -cn --arg image "$worker_image_base@$worker_digest" --argjson capabilities "$worker_capabilities_json" \
-        '{profiles:[{id:"openai-compatible-worker",version:1,ready:true,capabilities:$capabilities,allowed_tools:[],isolation:"standard",image_digest:$image,service_account:"managed-agent-worker",cpu_limit:"2",memory_limit:"8Gi",deadline_seconds:1800}]}')
+    worker_capabilities_json=$(printf '%s' "$worker_capabilities" | jq -Rc 'split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(length > 0))')
+    profile_catalog=$(jq -cn \
+        --arg image "$worker_image_base@$worker_digest" \
+        --argjson capabilities "$worker_capabilities_json" \
+        --arg model_url "$APP_WORKER_MODEL_URL" \
+        --arg model_id "$worker_model_id" \
+        '{
+          profiles:[{
+            id:"openai-compatible-worker",
+            version:1,
+            ready:true,
+            capabilities:$capabilities,
+            allowed_tools:[],
+            isolation:"standard",
+            image_digest:$image,
+            service_account:"managed-agent-worker",
+            cpu_limit:"2",
+            memory_limit:"8Gi",
+            deadline_seconds:1800
+          }],
+          deployments:[{
+            id:"qwen-coder",
+            version:1,
+            provider:"openai-compatible",
+            model_id:$model_id,
+            base_url:$model_url,
+            compatibility_profile:"openai-chat-completions-v1",
+            credential_ref:{store:"kubernetes",name:"agent-worker-model-credentials",version:1},
+            capabilities:["tool_calling","streaming"],
+            ready:true,
+            max_concurrency:1
+          }],
+          runtimes:[{
+            profile_id:"openai-compatible-worker",
+            profile_version:1,
+            role:"coding",
+            deployment_id:"qwen-coder",
+            deployment_version:1,
+            priority:100,
+            max_concurrency:1,
+            allowed_networks:["platform-api","model-endpoint"]
+          }],
+          assignments:[]
+        }')
 
     kubectl -n "$namespace" create configmap agent-controller-config \
         --from-literal=worker-platform-base-url="$worker_base_url" \
@@ -72,7 +113,7 @@ up() {
         --from-literal=worker-repository-url="$APP_WORKER_REPOSITORY_URL" \
         --from-literal=worker-base-ref="${APP_WORKER_BASE_REF:-master}" \
         --from-literal=worker-model-url="$APP_WORKER_MODEL_URL" \
-        --from-literal=worker-model-id="$APP_WORKER_MODEL_ID" \
+        --from-literal=worker-model-id="$worker_model_id" \
         --from-literal=worker-model-tool-call-mode="${APP_WORKER_MODEL_TOOL_CALL_MODE:-standard}" \
         --from-literal=worker-model-secret-name=agent-worker-model-credentials \
         --from-literal=worker-model-secret-key=api_key \

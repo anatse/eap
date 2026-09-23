@@ -16,7 +16,7 @@ use axum::{
 };
 use base64::Engine;
 use common::{Error, Oid, RepoId};
-use metadata::{AgentRun, AgentRunFeedbackEvent, AgentRunStatus, NewAgentRun};
+use metadata::{AgentRun, AgentRunFeedbackEvent, AgentRunStatus, NewAgentRun, RiskFacts};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -530,6 +530,59 @@ pub async fn create_agent_run(
             return error_response(error);
         }
     };
+    // REST-created managed runs use the same persisted risk boundary as MCP
+    // runs.  The worker's run-scoped grant is checked by MCP before every
+    // write; without this row the first write fails with "no persisted risk
+    // policy decision", leaving a real managed coding run unable to publish
+    // its already-created commit.
+    let repository_count = if let Some(system_id) = request.system_id {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM system_repository WHERE system_id = $1",
+        )
+        .bind(system_id)
+        .fetch_one(&state.db_pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to inspect Agent Run repository scope: {error}")))
+        .unwrap_or(1)
+        .max(1) as u32
+    } else {
+        1
+    };
+    let risk_facts = RiskFacts {
+        repository_count,
+        ..RiskFacts::default()
+    };
+    let risk_decision = metadata::evaluate_risk(&risk_facts);
+    let policy_decision_id = Uuid::new_v4();
+    let facts_json = match serde_json::to_value(&risk_facts) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = auth::pat::revoke(&state.db_pool, grant.id, &subject).await;
+            return error_response(Error::Other(format!("failed to serialize Agent Run risk facts: {error}")));
+        }
+    };
+    let decision_json = match serde_json::to_value(&risk_decision) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = auth::pat::revoke(&state.db_pool, grant.id, &subject).await;
+            return error_response(Error::Other(format!("failed to serialize Agent Run risk decision: {error}")));
+        }
+    };
+    if let Err(error) = sqlx::query(
+        "INSERT INTO agent_run_policy_decision (id, agent_run_id, policy_version, risk_class, facts, decision) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(policy_decision_id)
+    .bind(run.id)
+    .bind(&risk_decision.policy_version)
+    .bind(risk_decision.risk_class.as_str())
+    .bind(facts_json)
+    .bind(decision_json)
+    .execute(&state.db_pool)
+    .await
+    {
+        let _ = auth::pat::revoke(&state.db_pool, grant.id, &subject).await;
+        return error_response(Error::Other(format!("failed to persist Agent Run risk policy decision: {error}")));
+    }
     let run = match state
         .agent_runs
         .set_grant_id(run.id, &subject, grant.id)

@@ -59,6 +59,15 @@ elements:
   - name: OpenObserve
     id: ARCH-OPENOBSERVE
     kind: external_system
+  - name: ManagedAgentController
+    id: ARCH-MANAGED-AGENT-CONTROLLER
+    kind: container
+  - name: ManagedAgentWorker
+    id: ARCH-MANAGED-AGENT-WORKER
+    kind: container
+  - name: QwenCoderModel
+    id: ARCH-QWEN-CODER
+    kind: external_system
 
 relations:
   - from: web
@@ -109,12 +118,40 @@ relations:
     protocol: otlp/grpc
     port: "5081"
     data: logs and traces
+  - from: ManagedAgentController
+    to: server
+    kind: dispatches_via
+    protocol: https
+    port: "8080"
+    data: durable Agent Run/task/intent lifecycle
+  - from: ManagedAgentController
+    to: Redpanda
+    kind: consumes
+    protocol: kafka
+    port: "9092"
+    data: task status and checkpoint recovery events
+  - from: ManagedAgentController
+    to: QwenCoderModel
+    kind: selects_model_deployment
+    protocol: http
+    port: "11434"
+    data: OpenAI-compatible Chat Completions and model profile credential reference
+  - from: ManagedAgentController
+    to: ManagedAgentWorker
+    kind: creates_ephemeral_jobs
+    protocol: kubernetes
+    data: versioned profile, bounded concurrency and per-run grant
+  - from: ManagedAgentWorker
+    to: server
+    kind: uses_mcp_and_git
+    protocol: https/ssh
+    port: "8080,2233"
+    data: ephemeral checkout, MCP tools, checks and traceable commit/MR
 
 environments:
-  # The `docker-compose.yml`-based local stand -- `k8s/dev-stack/` stands
-  # up the identical services on a real cluster instead; not yet its own
-  # declared environment here (its own config is Kubernetes manifests,
-  # a shape this design doesn't have a dialect for).
+  # The `docker-compose.yml`-based local stand. The Kubernetes-backed stand
+  # is declared separately below because it is a different deployment mode,
+  # even though it provides the same foundational services.
   - name: dev
     sources:
       - path: docker-compose.yml
@@ -125,3 +162,29 @@ environments:
     sources:
       - path: docker-compose.demo.yml
         dialect: yaml
+  # The real Kubernetes-backed Dev stand used by the managed-agent MVP.
+  # Runtime addresses, image digests and model tags are observed in the
+  # companion runbook, not duplicated as architectural constants here.
+  - name: dev-kubernetes
+    sources:
+      - path: k8s/dev-stack
+        dialect: kubernetes
+      - path: scripts/run-platform.sh
+        dialect: shell
+      - path: scripts/run-agent-controller-k8s.sh
+        dialect: shell
+    deployment:
+      adapter: local-kubernetes
+      integration_ref: platform-dev
+      job: scripts/run-platform.sh
+      parameters:
+        - name: image_digest
+          type: string
+          required: true
+        - name: worker_model_id
+          type: string
+          required: true
+      result_policy:
+        required_checks:
+          - server-ready
+          - agent-controller-ready
