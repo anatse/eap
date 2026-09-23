@@ -280,3 +280,13 @@ ONNX Runtime (`dfb12d43`) и clippy-cleanup (`9096bb09`) доставлены о
 (`waiting_human` или `verified_noop`). Имя модели закреплено default-значением
 в `scripts/run-agent-controller-k8s.sh`; явный `APP_WORKER_MODEL_ID` может
 выбрать другой совместимый deployment, но не должен молча возвращать qwen3.
+
+### Решение: где фиксируется конфигурация Dev-стенда
+
+Структурированные архитектурные факты фиксируются в корневом
+`architecture.yaml`: компоненты, связи, environment и deployment binding.
+Операционные команды, namespace, адреса, model tag и ограничения текущего
+хоста фиксируются в `tasks/multiaagent_env/dev-stand.md`. Фактические результаты
+прогонов и их идентификаторы фиксируются в evidence-файлах, например
+`tasks/multiaagent_env/mvp-2.1-evidence.md`. Секреты и PAT не записываются ни в
+один из этих артефактов.
