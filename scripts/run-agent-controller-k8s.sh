@@ -33,7 +33,7 @@ up() {
     : "${APP_AGENT_CONTROLLER_TOKEN:?APP_AGENT_CONTROLLER_TOKEN is required}"
     : "${APP_WORKER_REPOSITORY_URL:?APP_WORKER_REPOSITORY_URL is required}"
     : "${APP_WORKER_MODEL_URL:?APP_WORKER_MODEL_URL is required}"
-    : "${APP_WORKER_MODEL_ID:?APP_WORKER_MODEL_ID is required}"
+    worker_model_id=${APP_WORKER_MODEL_ID:-qwen2.5-coder:1.5b-instruct}
     : "${APP_WORKER_MODEL_API_KEY:?APP_WORKER_MODEL_API_KEY is required}"
     : "${APP_WORKER_CHECK_COMMAND:?APP_WORKER_CHECK_COMMAND is required}"
     require_command cargo
@@ -72,7 +72,7 @@ up() {
         --from-literal=worker-repository-url="$APP_WORKER_REPOSITORY_URL" \
         --from-literal=worker-base-ref="${APP_WORKER_BASE_REF:-master}" \
         --from-literal=worker-model-url="$APP_WORKER_MODEL_URL" \
-        --from-literal=worker-model-id="$APP_WORKER_MODEL_ID" \
+        --from-literal=worker-model-id="$worker_model_id" \
         --from-literal=worker-model-tool-call-mode="${APP_WORKER_MODEL_TOOL_CALL_MODE:-standard}" \
         --from-literal=worker-model-secret-name=agent-worker-model-credentials \
         --from-literal=worker-model-secret-key=api_key \
