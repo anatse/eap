@@ -131,6 +131,7 @@ pub async fn append_event(State(state): State<AppState>, Path((repo_id, session_
     if !matches!(request.kind.as_str(), "message" | "tool" | "provenance" | "request") {
         return Err((StatusCode::BAD_REQUEST, "unsupported conversation event kind").into_response());
     }
+    metadata::refuse_typed_action_on_plain_append(&request.kind, &request.payload).map_err(error_response)?;
     let (event, inserted) = state.conversations.append_event(NewConversationEvent { session_id, client_event_id: request.client_event_id, kind: request.kind, actor_subject: claims.subject, payload: request.payload }).await.map_err(error_response)?;
     Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())))
 }
@@ -181,7 +182,11 @@ pub async fn stream_events(
 ) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, Response> {
     authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
     owned_session(&state, RepoId::new(repo_id), session_id).await?;
-    let after_sequence = query.after_sequence.unwrap_or(0).max(0);
+    // A browser `EventSource` reconnects with the last SSE `id:` it saw
+    // (`sse_event` sets that to the event's sequence) in `Last-Event-ID`
+    // and cannot add a query parameter; an explicit `after_sequence` wins.
+    let last_event_id = headers.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<i64>().ok());
+    let after_sequence = query.after_sequence.or(last_event_id).unwrap_or(0).max(0);
     let conversations = state.conversations.clone();
     let stream = futures::stream::unfold(
         (conversations, session_id, after_sequence, VecDeque::<ConversationEvent>::new(), false),

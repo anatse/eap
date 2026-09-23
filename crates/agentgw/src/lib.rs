@@ -8104,6 +8104,7 @@ impl AgentGateway {
         if !matches!(params.kind.as_str(), "message" | "tool" | "provenance" | "request") {
             return Err(McpError::invalid_request("kind must be message, tool, provenance, or request", None));
         }
+        metadata::refuse_typed_action_on_plain_append(&params.kind, &params.payload).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
         let (event, _) = conversations
             .append_event(metadata::NewConversationEvent { session_id: params.session_id, client_event_id: params.client_event_id, kind: params.kind, actor_subject: claims.subject, payload: params.payload })
