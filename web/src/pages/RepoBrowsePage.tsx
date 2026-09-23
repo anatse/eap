@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Lock, Network, RefreshCw, ScrollText, Settings, ShieldAlert, ShieldCheck, Tag, UserRound, Webhook } from "lucide-react";
+import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Lock, MessageSquare, Network, RefreshCw, ScrollText, Settings, ShieldAlert, ShieldCheck, Tag, UserRound, Webhook } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getRepo, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
@@ -366,6 +366,14 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
           >
             <ListTodo className="size-3.5 text-muted-foreground" />
             {t("repo_nav.tasks")}
+          </Link>
+          <Link
+            to={`/repos/${repoId}/conversations`}
+            state={{ repoPath: repoName }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
+          >
+            <MessageSquare className="size-3.5 text-muted-foreground" />
+            {t("repo_nav.conversations")}
           </Link>
           <Link
             to={`/repos/${repoId}/merge-requests`}

@@ -1387,7 +1387,7 @@ fn build_app(state: AppState) -> Router {
         )
         .route("/repos/{id}/tasks/{task_id}/blocked", get(agent_tasks::list_task_blocked))
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
-        .route("/repos/{id}/conversations", post(conversations::create_session))
+        .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
         .route(
             "/repos/{id}/conversations/{session_id}/events",
             get(conversations::list_events).post(conversations::append_event),

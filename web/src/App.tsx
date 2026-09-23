@@ -32,6 +32,8 @@ import { AgentGuidePage } from "@/pages/AgentGuidePage";
 import { ManualPage } from "@/pages/ManualPage";
 import { AgentActivityPage } from "@/pages/AgentActivityPage";
 import { RepoApprovalsPage } from "@/pages/RepoApprovalsPage";
+import { RepoConversationsPage } from "@/pages/RepoConversationsPage";
+import { RepoConversationPage } from "@/pages/RepoConversationPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -133,6 +135,8 @@ function App() {
           <Route path="/repos/:repoId/branches" element={<RepoBranchesPage />} />
           <Route path="/repos/:repoId/releases" element={<RepoReleasesPage />} />
           <Route path="/repos/:repoId/tasks" element={<RepoTasksPage />} />
+          <Route path="/repos/:repoId/conversations" element={<RepoConversationsPage />} />
+          <Route path="/repos/:repoId/conversations/:sessionId" element={<RepoConversationPage />} />
           <Route path="/repos/:repoId/intents/new" element={<ProposalWorkbenchPage />} />
           <Route path="/repos/:repoId/agent-activity" element={<AgentActivityPage />} />
           <Route path="/repos/:repoId/approvals" element={<RepoApprovalsPage />} />

@@ -73,6 +73,7 @@
     "branches": "Branches",
     "releases": "Releases",
     "tasks": "Tasks",
+    "conversations": "Conversations",
     "merge_requests": "Merge requests",
     "architecture": "Architecture",
     "specifications": "Specifications",
@@ -85,6 +86,23 @@
     "default_reviewers": "Default reviewers",
     "settings": "Settings",
     "fork": "Fork"
+  },
+  "repo_conversations_page": {
+    "new_conversation": "New conversation",
+    "untitled": "Untitled conversation",
+    "updated_at": "Updated {{date}}",
+    "no_conversations": "No conversations yet -- start one."
+  },
+  "repo_conversation_page": {
+    "loading": "Loading...",
+    "empty": "No messages yet. Say hello.",
+    "message_placeholder": "Message... (Enter to send, Shift+Enter for a new line)",
+    "send": "Send",
+    "event_kind": {
+      "tool": "Tool call",
+      "provenance": "Provenance",
+      "request": "Request"
+    }
   },
   "repo_branch_protection_page": {
     "description": "Rules that gate merges into matching branches -- required approvals, required human approvals, required CI checks, and who may push directly. This is the Merge Gate's own real configuration."

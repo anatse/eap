@@ -58,6 +58,10 @@ pub struct NewConversationEvent {
 pub trait ConversationRepository: Send + Sync {
     async fn create_session(&self, input: NewConversationSession) -> Result<ConversationSession>;
     async fn get_session(&self, session_id: Uuid) -> Result<ConversationSession>;
+    /// Newest-first, for the UI's own "your conversations" list -- a
+    /// durable store a human can never navigate back to is durable in
+    /// name only.
+    async fn list_sessions(&self, repo_id: RepoId, subject: &str, limit: i64) -> Result<Vec<ConversationSession>>;
     /// Returns `(event, inserted)`. A duplicate client event returns the
     /// original event with `inserted = false`, never a second sequence.
     async fn append_event(&self, input: NewConversationEvent) -> Result<(ConversationEvent, bool)>;
@@ -158,6 +162,19 @@ impl ConversationRepository for PostgresConversationRepository {
         .map_err(|e| Error::Other(format!("failed to read conversation session: {e}")))?
         .ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
         Ok(session(row))
+    }
+
+    async fn list_sessions(&self, repo_id: RepoId, subject: &str, limit: i64) -> Result<Vec<ConversationSession>> {
+        let rows: Vec<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {SESSION_COLUMNS} FROM conversation_session WHERE repo_id = $1 AND subject = $2 ORDER BY updated_at DESC LIMIT $3"
+        )))
+        .bind(repo_id.as_uuid())
+        .bind(subject)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to list conversation sessions: {e}")))?;
+        Ok(rows.into_iter().map(session).collect())
     }
 
     async fn append_event(&self, input: NewConversationEvent) -> Result<(ConversationEvent, bool)> {
