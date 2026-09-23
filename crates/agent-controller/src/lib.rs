@@ -440,6 +440,19 @@ pub struct DispatchSelection {
     pub unmatched_optional_capabilities: Vec<String>,
 }
 
+impl DispatchSelection {
+    /// Returns the legacy profile-only view for callers that build the
+    /// Kubernetes resource specification. The model deployment remains
+    /// available on the dispatch selection for worker environment binding.
+    pub fn profile_selection(&self) -> ProfileSelection {
+        ProfileSelection {
+            profile: self.profile.clone(),
+            excluded: self.excluded.clone(),
+            unmatched_optional_capabilities: self.unmatched_optional_capabilities.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DispatchError {
     NoEligibleProfile { excluded: Vec<String> },
