@@ -125,6 +125,7 @@ struct ManagedWorkerConfig {
     check_command: String,
     allowed_commands: String,
     command_timeout_seconds: String,
+    tls_insecure: String,
 }
 
 struct ManagedCreateRequest<'a> {
@@ -180,6 +181,8 @@ impl ManagedWorkerConfig {
             allowed_commands: std::env::var("APP_WORKER_ALLOWED_COMMANDS")
                 .unwrap_or_else(|_| "cargo,git".into()),
             command_timeout_seconds,
+            tls_insecure: std::env::var("APP_WORKER_TLS_INSECURE")
+                .unwrap_or_else(|_| "false".into()),
         })
     }
 }
@@ -220,6 +223,12 @@ pub struct ResumedWorkspace {
 #[derive(Debug, Deserialize)]
 struct AgentRunStatusResponse {
     status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckpointSummary {
+    id: String,
+    state: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -558,6 +567,12 @@ impl KubernetesJobClient {
             let phase = observed_job(job)?.phase;
             let status = client.agent_run_status(&repo_id, &run_id).await?.status;
             match (phase, status.as_str()) {
+                (_, "waiting_feedback" | "waiting_human" | "waiting_external") => {
+                    // The worker has checkpointed and yielded ownership. Its
+                    // Job may exit successfully without a terminal run state;
+                    // remove the one-shot grant Secret but preserve the wait.
+                    self.delete_managed_secret_for_run(&run_id).await?;
+                }
                 (agent_controller_core::JobPhase::Pending | agent_controller_core::JobPhase::Running, "created") => {
                     client.transition_agent_run(&repo_id, &run_id, "running", "managed Kubernetes Job is running", "job_running").await?;
                 }
@@ -783,7 +798,8 @@ fn job_manifest_for_run(
             {
                 "name": "AGENT_WORKER_COMMAND_TIMEOUT_SECONDS",
                 "value": worker_config.command_timeout_seconds
-            }
+            },
+            {"name": "AGENT_WORKER_TLS_INSECURE", "value": worker_config.tls_insecure}
         ]);
     body
 }
@@ -831,6 +847,7 @@ fn job_manifest_with_recovery_context(
         "containers": [{
             "name": "agent",
             "image": spec.image_digest,
+            "imagePullPolicy": "IfNotPresent",
             "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": false},
             "resources": {
                 "requests": {"cpu": spec.cpu_limit, "memory": spec.memory_limit},
@@ -1073,6 +1090,56 @@ impl PlatformTaskClient {
         Ok(response.json().await?)
     }
 
+    async fn latest_published_checkpoint(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let url = format!(
+            "{}/repos/{repo_id}/agent-runs/{run_id}/checkpoints",
+            self.base_url
+        );
+        let response = self
+            .http
+            .get(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform checkpoint list returned HTTP {status}");
+        }
+        let checkpoints: Vec<CheckpointSummary> = response.json().await?;
+        Ok(checkpoints
+            .into_iter()
+            .find(|checkpoint| checkpoint.state == "PUBLISHED")
+            .map(|checkpoint| checkpoint.id))
+    }
+
+    async fn request_checkpoint_recovery(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        checkpoint_id: &str,
+    ) -> anyhow::Result<()> {
+        let url = format!(
+            "{}/repos/{repo_id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/request-recovery",
+            self.base_url
+        );
+        let response = self
+            .http
+            .post(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform checkpoint recovery request returned HTTP {status}");
+        }
+        Ok(())
+    }
+
     /// `agent-work-continuity` task 2.6 (REQ-AWC-006). Deliberately not
     /// repository-scoped -- see `apps/server::external_operations`'s own
     /// doc for why (the same shape `/cluster/nodes` already uses).
@@ -1183,6 +1250,7 @@ impl PlatformTaskClient {
         &self,
         repo_id: &str,
         task_id: &str,
+        repository_change_id: Option<&str>,
         profile_id: &str,
         profile_version: u32,
     ) -> anyhow::Result<CreatedAgentRun> {
@@ -1194,6 +1262,11 @@ impl PlatformTaskClient {
             .json(&serde_json::json!({
                 "harness": "managed",
                 "agent_task_id": task_id,
+                // A continuation is only valid when its originating run is
+                // attached to the same repository-change trace as its task.
+                // Persist it at creation time; the checkpoint resume API
+                // deliberately refuses to infer this relationship later.
+                "repository_change_id": repository_change_id,
                 "provider": profile_id,
                 "model_id": format!("profile-version-{profile_version}"),
             }))
@@ -1243,8 +1316,22 @@ impl PlatformTaskClient {
         profile_id: &str,
         profile_version: u32,
     ) -> anyhow::Result<(CreatedAgentRun, ClaimedTask)> {
+        // Read the immutable task trace before creating the run.  The claim
+        // remains the atomic ownership decision below, while this makes the
+        // run traceable from its first persisted record and therefore cold
+        // recoverable after a waiting checkpoint.
+        let task = self.task_details(repo_id, task_id).await?;
+        let repository_change_id = task.repository_change_id.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("managed task has no repository change trace")
+        })?;
         let run = self
-            .create_agent_run(repo_id, task_id, profile_id, profile_version)
+            .create_agent_run(
+                repo_id,
+                task_id,
+                Some(repository_change_id),
+                profile_id,
+                profile_version,
+            )
             .await?;
         match self.claim_task(repo_id, task_id).await {
             Ok(task) => Ok((run, task)),
@@ -1354,6 +1441,90 @@ fn persisted_profile_selection(
     })
 }
 
+/// Reconciles the dangerous case where the platform still records a live
+/// managed attempt, but Kubernetes no longer has the Job identified by its
+/// immutable operation key.  Recreating that Job would hand an old grant back
+/// to an attempt whose environment was lost; request a fenced continuation
+/// from the latest published checkpoint instead.
+async fn recover_lost_managed_job(
+    client: &PlatformTaskClient,
+    kubernetes: &KubernetesJobClient,
+    intent: &ManagedJobIntent,
+    metrics: &ControllerMetrics,
+) -> anyhow::Result<bool> {
+    if intent.state != "job_created" {
+        return Ok(false);
+    }
+    let Some(run_id) = intent.run_id.as_deref() else {
+        anyhow::bail!("managed Job intent marked job_created without an Agent Run");
+    };
+    if !kubernetes.list_by_operation_key(&intent.operation_key).await?.is_empty() {
+        return Ok(false);
+    }
+    let run_status = client.agent_run_status(&intent.repo_id, run_id).await?.status;
+    if !matches!(run_status.as_str(), "created" | "running") {
+        return Ok(false);
+    }
+
+    let checkpoint_id = client
+        .latest_published_checkpoint(&intent.repo_id, run_id)
+        .await?;
+    let outcome = match checkpoint_id.as_deref() {
+        Some(checkpoint_id) => {
+            client
+                .request_checkpoint_recovery(&intent.repo_id, run_id, &checkpoint_id)
+                .await?;
+            // The recovery request is durable before the old run is marked
+            // lost.  Once the request has been accepted, retaining `running`
+            // would misrepresent an environment that Kubernetes no longer
+            // has.  The continuation fences this run before it can write.
+            client
+                .transition_agent_run(
+                    &intent.repo_id,
+                    run_id,
+                    "failed",
+                    "managed Kubernetes Job disappeared after a published checkpoint",
+                    "lost",
+                )
+                .await?;
+            format!(
+                "managed Job disappeared; requested fenced recovery from checkpoint {checkpoint_id}"
+            )
+        }
+        None => {
+            client
+                .transition_agent_run(
+                    &intent.repo_id,
+                    run_id,
+                    "failed",
+                    "managed Kubernetes Job disappeared before a recoverable checkpoint",
+                    "lost_without_checkpoint",
+                )
+                .await?;
+            "managed Job disappeared before any published checkpoint".to_owned()
+        }
+    };
+    client
+        .update_managed_intent(
+            &intent.repo_id,
+            &intent.id,
+            "blocked",
+            Some(run_id),
+            Some(&outcome),
+        )
+        .await?;
+    metrics.set_state(ControllerState::Waiting);
+    metrics.blocked();
+    tracing::warn!(
+        intent_id = %intent.id,
+        run_id,
+        operation_key = %intent.operation_key,
+        checkpoint_id = ?checkpoint_id,
+        "managed Kubernetes Job disappeared; old attempt is not recreated"
+    );
+    Ok(true)
+}
+
 async fn reconcile_managed_intents(
     client: &PlatformTaskClient,
     kubernetes: &KubernetesJobClient,
@@ -1410,6 +1581,22 @@ async fn reconcile_managed_intents(
                 continue;
             }
         };
+
+        match recover_lost_managed_job(client, kubernetes, &intent, metrics).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                metrics.set_state(ControllerState::Waiting);
+                metrics.blocked();
+                tracing::warn!(
+                    intent_id = %intent.id,
+                    operation_key = %intent.operation_key,
+                    %error,
+                    "managed Job loss reconciliation is blocked"
+                );
+                continue;
+            }
+        }
 
         let (run_id, grant_token, task_id, repository_change_id, task_prompt) =
             if let Some(run_id) = intent.run_id.clone() {
@@ -2052,6 +2239,7 @@ mod tests {
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
+            tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(),
         }
     }
@@ -2155,6 +2343,7 @@ mod tests {
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
+            tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(),
         };
         let manifest = serde_json::to_value(job_manifest_for_run(

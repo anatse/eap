@@ -92,9 +92,15 @@ spec:
             - name: APP_AGENT_CONTROLLER_INTENT_DIR
               value: /var/lib/agent-controller/intents
             - name: APP_KAFKA_BROKERS
-              value: 127.0.0.1:9092
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: kafka-brokers
             - name: APP_PLATFORM_BASE_URL
-              value: https://127.0.0.1:8080
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-platform-base-url
             - name: APP_PLATFORM_INSECURE_TLS
               value: "true"
             - name: APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL
@@ -158,7 +164,11 @@ spec:
                 configMapKeyRef:
                   name: agent-controller-config
                   key: worker-command-timeout-seconds
-                  key: worker-platform-base-url
+            - name: APP_WORKER_TLS_INSECURE
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-tls-insecure
             - name: APP_AGENT_CONTROLLER_PROFILE_CATALOG
               valueFrom:
                 configMapKeyRef:

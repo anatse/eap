@@ -38,6 +38,7 @@ pub struct WorkerConfig {
     pub check_command: Vec<String>,
     pub allowed_commands: Vec<String>,
     pub max_command_seconds: u64,
+    pub tls_insecure: bool,
 }
 
 impl WorkerConfig {
@@ -89,6 +90,7 @@ impl WorkerConfig {
                 .unwrap_or_else(|_| "300".into())
                 .parse()
                 .context("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")?,
+            tls_insecure: env::var("AGENT_WORKER_TLS_INSECURE").is_ok_and(|value| value == "true"),
         })
     }
 }
@@ -125,10 +127,11 @@ fn parse_command(value: &str) -> Result<Vec<String>> {
 pub enum HarnessEvent {
     Started { model: String, workspace: String },
     CheckoutCompleted { reference: String },
+    WaitingForHuman { summary: String },
     ModelTurnStarted { round: usize },
     ModelText { text: String },
     ToolStarted { name: String, call_id: String },
-    ToolFinished { name: String, call_id: String, ok: bool },
+    ToolFinished { name: String, call_id: String, ok: bool, error: Option<String> },
     CheckStarted { command: Vec<String> },
     CheckFinished { command: Vec<String>, exit_code: i32, output: String },
     CheckpointPublished { id: String, reason: String },
@@ -207,6 +210,7 @@ impl OpenAiCompatibleAdapter {
         );
         let client = Client::builder()
             .default_headers(headers)
+            .danger_accept_invalid_certs(config.tls_insecure)
             .build()
             .context("build model HTTP client")?;
         Ok(Self {
@@ -322,11 +326,34 @@ impl OpenAiCompatibleAdapter {
 }
 
 fn parse_ollama_json_tool_call(text: &str) -> Result<Option<ToolCall>> {
-    let value: Value = match serde_json::from_str(text.trim()) {
+    let mut payload = text.trim();
+    if let Some(stripped) = payload
+        .strip_prefix("<function_call>")
+        .and_then(|value| value.strip_suffix("</function_call>"))
+    {
+        payload = stripped.trim();
+    } else if let Some(stripped) = payload
+        .strip_prefix("<tool_call>")
+        .and_then(|value| value.strip_suffix("</tool_call>"))
+    {
+        payload = stripped.trim();
+    } else if let Some(stripped) = payload.strip_prefix("```json") {
+        payload = stripped.trim_start();
+    } else if let Some(stripped) = payload.strip_prefix("```") {
+        payload = stripped.trim_start();
+    }
+    if let Some(stripped) = payload.strip_suffix("```") {
+        payload = stripped.trim_end();
+    }
+    let value: Value = match serde_json::from_str(payload) {
         Ok(value) => value,
         Err(_) => return Ok(None),
     };
-    let Some(name) = value.get("name").and_then(Value::as_str) else {
+    let Some(name) = value
+        .get("name")
+        .or_else(|| value.get("function"))
+        .and_then(Value::as_str)
+    else {
         return Ok(None);
     };
     let arguments = value
@@ -351,6 +378,115 @@ struct McpEnvelope {
     error: Option<Value>,
 }
 
+fn decode_mcp_envelope(body: &str) -> Result<McpEnvelope> {
+    if let Ok(envelope) = serde_json::from_str(body) {
+        return Ok(envelope);
+    }
+
+    // Streamable HTTP servers may return a JSON-RPC response inside an SSE
+    // event. Ignore SSE metadata and empty data frames, and decode the JSON
+    // payload rather than attempting to parse the transport framing as JSON.
+    let mut event_data = Vec::new();
+    let mut parse_error = None;
+    for line in body.lines().chain(std::iter::once("")) {
+        if let Some(data) = line.strip_prefix("data:") {
+            let data = data.strip_prefix(' ').unwrap_or(data);
+            if !data.is_empty() {
+                event_data.push(data);
+            }
+        } else if line.is_empty() && !event_data.is_empty() {
+            let payload = event_data.join("\n");
+            match serde_json::from_str(&payload) {
+                Ok(envelope) => return Ok(envelope),
+                Err(error) => parse_error = Some(error),
+            }
+            event_data.clear();
+        }
+    }
+
+    match parse_error {
+        Some(error) => Err(error).context("decode JSON-RPC payload in MCP SSE response"),
+        None => Err(anyhow!("MCP response contained no JSON-RPC data event")),
+    }
+}
+
+fn normalize_tool_schema(schema: Value) -> Value {
+    match schema {
+        Value::Bool(true) => json!({}),
+        Value::Bool(false) => json!({"not": {}}),
+        Value::Array(items) => Value::Array(items.into_iter().map(normalize_tool_schema).collect()),
+        Value::Object(mut object) => {
+            for key in ["properties", "patternProperties", "$defs", "definitions"] {
+                if let Some(Value::Object(entries)) = object.get_mut(key) {
+                    for schema in entries.values_mut() {
+                        *schema = normalize_tool_schema(std::mem::take(schema));
+                    }
+                }
+            }
+            for key in [
+                "items",
+                "additionalProperties",
+                "not",
+                "if",
+                "then",
+                "else",
+                "contains",
+                "propertyNames",
+                "unevaluatedProperties",
+                "unevaluatedItems",
+            ] {
+                if let Some(schema) = object.get_mut(key) {
+                    *schema = normalize_tool_schema(std::mem::take(schema));
+                }
+            }
+            for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+                if let Some(Value::Array(schemas)) = object.get_mut(key) {
+                    for schema in schemas {
+                        *schema = normalize_tool_schema(std::mem::take(schema));
+                    }
+                }
+            }
+            Value::Object(object)
+        }
+        other => other,
+    }
+}
+
+fn worker_mcp_tool_allowed(name: &str) -> bool {
+    matches!(name, "mcp__get_working_agreement" | "mcp__transition_agent_run")
+}
+
+fn mcp_application_error(result: &Value) -> Option<String> {
+    if result.get("isError").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    Some(
+        result
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| result.to_string()),
+    )
+}
+
+fn bind_wait_transition_identity(arguments: &mut Value, repo_id: &str, run_id: &str) {
+    let Value::Object(arguments) = arguments else {
+        return;
+    };
+    // The worker owns these identifiers and must not delegate their spelling
+    // to a model. This is both more reliable for small local models and a
+    // boundary against a model attempting to transition another execution.
+    arguments.insert("repo_id".into(), Value::String(repo_id.to_owned()));
+    arguments.insert("run_id".into(), Value::String(run_id.to_owned()));
+}
+
 struct McpBridge {
     client: Client,
     url: String,
@@ -362,7 +498,10 @@ struct McpBridge {
 impl McpBridge {
     fn new(config: &WorkerConfig) -> Result<Self> {
         Ok(Self {
-            client: Client::builder().build().context("build MCP HTTP client")?,
+            client: Client::builder()
+                .danger_accept_invalid_certs(config.tls_insecure)
+                .build()
+                .context("build MCP HTTP client")?,
             url: format!("{}/mcp", config.platform_url),
             token: config.platform_token.clone(),
             session_id: None,
@@ -383,6 +522,37 @@ impl McpBridge {
         if result.get("protocolVersion").is_none() {
             bail!("MCP initialize response has no protocolVersion");
         }
+        self.notify_initialized().await?;
+        Ok(())
+    }
+
+    /// Streamable HTTP servers may discard a freshly-created session unless
+    /// the client completes the MCP initialization handshake. In particular,
+    /// a later tools/call must not be the first request carrying that session
+    /// identifier.
+    async fn notify_initialized(&self) -> Result<()> {
+        let Some(session_id) = &self.session_id else {
+            bail!("MCP initialize response did not include a session id");
+        };
+        let response = self
+            .client
+            .post(&self.url)
+            .bearer_auth(&self.token)
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("Mcp-Session-Id", session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .await
+            .context("send MCP initialized notification")?;
+        let status = response.status();
+        let body = response.text().await.context("read MCP initialized response")?;
+        if !status.is_success() {
+            bail!("MCP initialized notification returned {status}: {}", truncate(&body));
+        }
         Ok(())
     }
 
@@ -400,7 +570,11 @@ impl McpBridge {
                     "function": {
                         "name": format!("mcp__{}", tool["name"].as_str().unwrap_or("unknown")),
                         "description": tool["description"].as_str().unwrap_or("Platform MCP tool"),
-                        "parameters": tool.get("inputSchema").cloned().unwrap_or_else(|| json!({"type":"object"}))
+                        "parameters": normalize_tool_schema(
+                            tool.get("inputSchema")
+                                .cloned()
+                                .unwrap_or_else(|| json!({"type":"object"}))
+                        )
                     }
                 })
             })
@@ -411,8 +585,17 @@ impl McpBridge {
         let actual = name
             .strip_prefix("mcp__")
             .ok_or_else(|| anyhow!("invalid MCP tool name {name}"))?;
-        self.request("tools/call", json!({ "name": actual, "arguments": arguments }))
-            .await
+        let result = self
+            .request("tools/call", json!({ "name": actual, "arguments": arguments }))
+            .await?;
+        // MCP tool failures are represented inside a successful JSON-RPC
+        // envelope. Treating `isError: true` as a tool success made the
+        // worker publish a false waiting_for_human event even though the
+        // platform had rejected the lifecycle transition.
+        if let Some(details) = mcp_application_error(&result) {
+            bail!("MCP tool {actual} returned an application error: {details}");
+        }
+        Ok(result)
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -447,8 +630,8 @@ impl McpBridge {
         if !status.is_success() {
             bail!("MCP returned {status}: {}", truncate(&body));
         }
-        let envelope: McpEnvelope =
-            serde_json::from_str(&body).with_context(|| format!("decode MCP response: {body}"))?;
+        let envelope = decode_mcp_envelope(&body)
+            .with_context(|| format!("decode MCP response: {}", truncate(&body)))?;
         if let Some(error) = envelope.error {
             bail!("MCP request {method} failed: {error}");
         }
@@ -488,22 +671,15 @@ impl Worker {
             .await?
             .into_iter()
             .filter(|tool| {
-                !matches!(
-                    tool["function"]["name"].as_str(),
-                    Some(
-                        "mcp__propose_file_change"
-                            | "mcp__open_merge_request"
-                            | "mcp__transition_agent_run"
-                            | "mcp__complete_task"
-                            | "mcp__create_checkpoint"
-                    )
-                )
+                tool["function"]["name"]
+                    .as_str()
+                    .is_some_and(worker_mcp_tool_allowed)
             })
             .collect::<Vec<_>>();
         let mut messages = vec![
             json!({
                 "role": "system",
-                "content": "You are a coding agent inside an ephemeral, sandboxed Kubernetes Job. Use workspace tools to inspect and modify files. Use MCP tools for platform context and traceability. Never claim success without making or verifying the requested artifact."
+                "content": format!("You are a coding agent inside an ephemeral, sandboxed Kubernetes Job. First call mcp__get_working_agreement with repo_id {} and follow the returned rules. Use only tool names and identifiers actually provided; never invent them. Runtime identifiers: repo_id={}, agent_run_id={}, task_id={}. Use workspace tools to inspect and modify files. Every workspace path must be relative to /workspace: pass `app.py`, never `/workspace/app.py` or any absolute path. Use MCP tools for platform context and traceability. If the task requires waiting for a human, the transition is mandatory: before any final text or verification call mcp__transition_agent_run with exactly {{\"repo_id\":\"{}\",\"run_id\":\"{}\",\"status\":\"waiting_human\",\"summary\":\"<concise reason>\"}}. The worker checkpoints and exits automatically after that call; do not mark the task completed and do not replace this call with explanatory prose. Never claim success without making or verifying the requested artifact.", self.config.repository_id, self.config.repository_id, self.config.agent_run_id, self.config.agent_task_id, self.config.repository_id, self.config.agent_run_id)
             }),
             json!({ "role": "user", "content": self.config.task_prompt }),
         ];
@@ -550,13 +726,44 @@ impl Worker {
                     name: call.name.clone(),
                     call_id: call.id.clone(),
                 });
-                let result = if call.name.starts_with("mcp__") {
-                    self.mcp.call(&call.name, call.arguments).await
+                let mut arguments = call.arguments;
+                let waiting_for_human = call.name == "mcp__transition_agent_run"
+                    && arguments.get("status").and_then(Value::as_str)
+                        == Some("waiting_human");
+                if waiting_for_human {
+                    bind_wait_transition_identity(
+                        &mut arguments,
+                        &self.config.repository_id,
+                        &self.config.agent_run_id,
+                    );
+                    self.checkpoint_workspace("waiting for human feedback").await?;
+                }
+                let result = if call.name.starts_with("mcp__")
+                    && !worker_mcp_tool_allowed(&call.name)
+                {
+                    Err(anyhow!("MCP tool {} is outside the managed worker allowlist", call.name))
+                } else if call.name == "mcp__transition_agent_run" && !waiting_for_human {
+                    Err(anyhow!("managed workers may only transition a run to waiting_human"))
+                } else if call.name.starts_with("mcp__") {
+                    self.mcp.call(&call.name, arguments).await
                 } else {
-                    self.local_tool(&call.name, call.arguments).await
+                    self.local_tool(&call.name, arguments).await
                 };
                 let ok = result.is_ok();
+                let error = result
+                    .as_ref()
+                    .err()
+                    .map(|error| truncate(&error.to_string()));
                 let value = result.unwrap_or_else(|error| json!({ "error": error.to_string() }));
+                if waiting_for_human && ok {
+                    self.emit(HarnessEvent::WaitingForHuman {
+                        summary: value["summary"]
+                            .as_str()
+                            .unwrap_or("run is waiting for human feedback")
+                            .to_owned(),
+                    });
+                    return Ok(());
+                }
                 if call.name == "workspace__write_file" && ok {
                     changed = true;
                 }
@@ -567,6 +774,7 @@ impl Worker {
                     name: call.name.clone(),
                     call_id: call.id.clone(),
                     ok,
+                    error,
                 });
                 messages.push(json!({
                     "role": "tool",
@@ -678,14 +886,7 @@ impl Worker {
 
     async fn changed_files(&self) -> Result<Vec<Value>> {
         let result = self
-            .run_sandbox_command(&[
-                "git".into(),
-                "diff".into(),
-                "--name-status".into(),
-                "--find-renames=false".into(),
-                "HEAD^".into(),
-                "HEAD".into(),
-            ])
+            .run_sandbox_command(&git_name_status_args(&["HEAD^", "HEAD"]))
             .await?;
         if result["exit_code"].as_i64() != Some(0) {
             bail!("git diff failed: {}", result["output"]);
@@ -728,9 +929,9 @@ impl Worker {
             bail!("cannot determine checkpoint base: {}", base["output"]);
         }
         let source_sha = base["output"].as_str().unwrap_or_default().trim().to_owned();
-        let status = self.run_sandbox_command(&[
-            "git".into(), "diff".into(), "--name-status".into(), "--find-renames=false".into(), "HEAD".into(),
-        ]).await?;
+        let status = self
+            .run_sandbox_command(&git_name_status_args(&["HEAD"]))
+            .await?;
         if status["exit_code"].as_i64() != Some(0) {
             bail!("cannot collect checkpoint delta: {}", status["output"]);
         }
@@ -804,6 +1005,21 @@ impl Worker {
         } else {
             fs::create_dir_all(&self.config.workspace).await?;
         }
+        // Kubernetes mounts an emptyDir owned by root while the worker runs
+        // unprivileged. Git therefore rejects the checkout as dubious unless
+        // this exact ephemeral workspace is explicitly trusted.
+        let safe_directory = Command::new("git")
+            .args(["config", "--global", "--add", "safe.directory"])
+            .arg(&self.config.workspace)
+            .output()
+            .await
+            .context("trust the isolated worker workspace for Git")?;
+        if !safe_directory.status.success() {
+            bail!(
+                "could not trust worker workspace for Git: {}",
+                truncate(&String::from_utf8_lossy(&safe_directory.stderr))
+            );
+        }
         if !self.config.repository_url.starts_with("http://")
             && !self.config.repository_url.starts_with("https://")
         {
@@ -828,6 +1044,9 @@ impl Worker {
                 "GIT_CONFIG_VALUE_0",
                 format!("Authorization: Basic {authorization}"),
             );
+        if self.config.tls_insecure {
+            command.env("GIT_SSL_NO_VERIFY", "true");
+        }
         let output = command
             .output()
             .await
@@ -997,6 +1216,14 @@ fn checkpoint_changes(tracked: &str, untracked: &str) -> Result<Vec<(String, Str
     Ok(changes.into_iter().map(|(path, kind)| (kind, path)).collect())
 }
 
+fn git_name_status_args(revisions: &[&str]) -> Vec<String> {
+    ["git", "diff", "--name-status", "--no-renames"]
+        .into_iter()
+        .chain(revisions.iter().copied())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 fn local_tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -1067,13 +1294,86 @@ fn truncate(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        checkpoint_changes, parse_command, parse_ollama_json_tool_call, truncate,
-        ModelToolCallMode, OpenAiCompatibleAdapter, WorkerConfig,
+        bind_wait_transition_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
+        parse_command, parse_ollama_json_tool_call, truncate, worker_mcp_tool_allowed, ModelToolCallMode,
+        OpenAiCompatibleAdapter, WorkerConfig,
     };
-    use std::net::SocketAddr;
+    use std::{
+        fs,
+        net::SocketAddr,
+        process::Command as StdCommand,
+        time::{SystemTime, UNIX_EPOCH},
+    };
     use std::path::PathBuf;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn mcp_response_decodes_json_payload_from_sse_transport() {
+        let body = concat!(
+            "data: \n",
+            "id: 0\n",
+            "retry: 3000\n",
+            "\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"tools\":{}}}}\n",
+            "\n"
+        );
+
+        let envelope = decode_mcp_envelope(body).unwrap();
+        assert_eq!(
+            envelope.result.unwrap()["capabilities"]["tools"],
+            serde_json::json!({})
+        );
+    }
+
+    #[test]
+    fn tool_schema_normalizes_boolean_json_schemas_without_rewriting_defaults() {
+        let normalized = normalize_tool_schema(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "payload": true,
+                "impossible": false,
+                "enabled": {"type": "boolean", "default": true}
+            }
+        }));
+
+        assert_eq!(normalized["properties"]["payload"], serde_json::json!({}));
+        assert_eq!(normalized["properties"]["impossible"], serde_json::json!({"not": {}}));
+        assert_eq!(normalized["properties"]["enabled"]["default"], true);
+    }
+
+    #[test]
+    fn managed_worker_exposes_only_working_agreement_and_wait_transition_mcp_tools() {
+        assert!(worker_mcp_tool_allowed("mcp__get_working_agreement"));
+        assert!(worker_mcp_tool_allowed("mcp__transition_agent_run"));
+        assert!(!worker_mcp_tool_allowed("mcp__submit_review"));
+        assert!(!worker_mcp_tool_allowed("mcp__submit_conversation_action"));
+        assert!(!worker_mcp_tool_allowed("mcp__complete_task"));
+    }
+
+    #[test]
+    fn mcp_application_errors_are_not_treated_as_successful_tool_calls() {
+        let error = mcp_application_error(&serde_json::json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "run is not allowed to transition"}]
+        }));
+        assert_eq!(error.as_deref(), Some("run is not allowed to transition"));
+        assert!(mcp_application_error(&serde_json::json!({"isError": false})).is_none());
+    }
+
+    #[test]
+    fn managed_worker_binds_wait_transition_to_its_own_run() {
+        let mut arguments = serde_json::json!({
+            "repo_id": "model-typo",
+            "run_id": "another-run",
+            "status": "waiting_human",
+            "summary": "need approval"
+        });
+        bind_wait_transition_identity(&mut arguments, "repo-1", "run-1");
+        assert_eq!(arguments["repo_id"], "repo-1");
+        assert_eq!(arguments["run_id"], "run-1");
+        assert_eq!(arguments["summary"], "need approval");
+    }
 
     #[test]
     fn command_parser_keeps_arguments_separate() {
@@ -1099,6 +1399,42 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_diff_arguments_work_with_git_on_a_real_repository() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!("agent-worker-git-diff-{unique}"));
+        fs::create_dir(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            StdCommand::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+        };
+
+        assert!(run_git(&["init", "-q"]).status.success());
+        assert!(run_git(&["config", "user.name", "Worker Test"]).status.success());
+        assert!(run_git(&["config", "user.email", "worker@example.invalid"]).status.success());
+        fs::write(repo.join("tracked.txt"), "before\n").unwrap();
+        assert!(run_git(&["add", "tracked.txt"]).status.success());
+        assert!(run_git(&["commit", "-qm", "baseline"]).status.success());
+        fs::write(repo.join("tracked.txt"), "after\n").unwrap();
+
+        let args = git_name_status_args(&["HEAD"]);
+        let output = StdCommand::new(&args[0])
+            .args(&args[1..])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "M\ttracked.txt\n");
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn worker_config_never_uses_a_public_default_model() {
         let config = WorkerConfig {
             repository_id: "repo".into(),
@@ -1118,6 +1454,7 @@ mod tests {
             check_command: vec!["cargo".into(), "test".into()],
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
+            tls_insecure: false,
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
@@ -1160,6 +1497,7 @@ mod tests {
             check_command: vec!["cargo".into(), "test".into()],
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
+            tls_insecure: false,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[]).await.unwrap();
@@ -1204,6 +1542,7 @@ mod tests {
             check_command: vec!["cargo".into(), "test".into()],
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
+            tls_insecure: false,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[]).await.unwrap();
@@ -1224,5 +1563,27 @@ mod tests {
         assert_eq!(call.id, "ollama-content-0");
         assert_eq!(call.name, "workspace__read_file");
         assert_eq!(call.arguments["path"], "README.md");
+    }
+
+    #[test]
+    fn ollama_content_mode_accepts_qwen_function_json_in_markdown_fence() {
+        let call = parse_ollama_json_tool_call(
+            "```json\n{\"function\":\"mcp__transition_agent_run\",\"arguments\":{\"status\":\"waiting_human\"}}\n```",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(call.name, "mcp__transition_agent_run");
+        assert_eq!(call.arguments["status"], "waiting_human");
+    }
+
+    #[test]
+    fn ollama_content_mode_accepts_qwen_function_call_envelope() {
+        let call = parse_ollama_json_tool_call(
+            "<function_call>\n{\"function\":\"mcp__transition_agent_run\",\"arguments\":{\"status\":\"waiting_human\"}}\n</function_call>",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(call.name, "mcp__transition_agent_run");
+        assert_eq!(call.arguments["status"], "waiting_human");
     }
 }

@@ -245,6 +245,9 @@ cmd_up() {
     # The prebuilt ONNX Runtime uses OpenMP for some operators; fastembed's
     # intra-op setting does not cap those workers. Keep the process-wide OpenMP
     # pool bounded so background inference cannot consume every CPU.
+    # The managed worker reaches the host-networked server through the node
+    # address, rather than the browser's localhost origin. Keep the MCP
+    # DNS-rebinding guard enabled, but permit that deployed endpoint.
     APP_REPO_ROOT="$RUNTIME_REPO_ROOT" \
       APP_SSH_HOST_KEY_PATH="$RUNTIME_SSH_HOST_KEY_PATH" \
       APP_SEARCH_INDEX_DIR="$RUNTIME_SEARCH_INDEX_DIR" \
@@ -254,6 +257,7 @@ cmd_up() {
       APP_EMBEDDING_MODEL_DIR="$RUNTIME_EMBEDDING_MODEL_DIR" \
       APP_BLOB_STORE_FS_ROOT="$RUNTIME_BLOB_STORE_FS_ROOT" \
       APP_VALIDATION_IMAGE_ALLOWLIST="${APP_VALIDATION_IMAGE_ALLOWLIST:-docker.io/alpine/git:latest,docker.io/library/rust:1.98.1-slim-trixie,docker.io/library/node:22-bookworm-slim}" \
+      APP_MCP_ALLOWED_HOSTS="${APP_MCP_ALLOWED_HOSTS:-localhost,127.0.0.1,::1,$LAN_ADDR:8080}" \
       APP_MCP_RATE_LIMIT_BURST="${APP_MCP_RATE_LIMIT_BURST:-100}" \
       APP_MCP_RATE_LIMIT_REFILL_PER_SEC="${APP_MCP_RATE_LIMIT_REFILL_PER_SEC:-1}" \
       APP_TOKIO_WORKER_THREADS="${APP_TOKIO_WORKER_THREADS:-16}" \
