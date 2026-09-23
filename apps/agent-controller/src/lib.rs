@@ -455,23 +455,33 @@ impl KubernetesJobClient {
             .jobs
             .list(&ListParams::default().labels("platform.example/recovery-run"))
             .await?;
-        jobs.items
-            .into_iter()
-            .map(|job| {
-                let run_id = job
-                    .labels()
-                    .get("platform.example/recovery-run")
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("recovery Job has no run-id label"))?;
-                let repo_id = job
-                    .labels()
-                    .get("platform.example/recovery-repo")
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("recovery Job has no repo-id label"))?;
-                let name = job.name_any();
-                Ok((name, repo_id, run_id, observed_job(job)?.phase))
-            })
-            .collect()
+        let mut observed = Vec::with_capacity(jobs.items.len());
+        for job in jobs.items {
+            let name = job.name_any();
+            let run_id = match job.labels().get("platform.example/recovery-run").cloned() {
+                Some(run_id) => run_id,
+                None => {
+                    tracing::warn!(job = %name, "skipping recovery Job without run-id label");
+                    continue;
+                }
+            };
+            let repo_id = match job.labels().get("platform.example/recovery-repo").cloned() {
+                Some(repo_id) => repo_id,
+                None => {
+                    tracing::warn!(job = %name, run_id = %run_id, "skipping recovery Job without repo-id label");
+                    continue;
+                }
+            };
+            let phase = match observed_job(job) {
+                Ok(observed) => observed.phase,
+                Err(error) => {
+                    tracing::warn!(job = %name, run_id = %run_id, %error, "skipping malformed recovery Job");
+                    continue;
+                }
+            };
+            observed.push((name, repo_id, run_id, phase));
+        }
+        Ok(observed)
     }
 
     /// Reconciles terminal Kubernetes outcomes with the platform-owned Agent
@@ -479,24 +489,39 @@ impl KubernetesJobClient {
     /// is terminal, so a failed transition cannot strand an unaudited result.
     pub async fn recovery_jobs(&self, client: &PlatformTaskClient) -> anyhow::Result<()> {
         for (job_name, repo_id, run_id, phase) in self.list_recovery_jobs().await? {
-            let status = client.agent_run_status(&repo_id, &run_id).await?;
+            let status = match client.agent_run_status(&repo_id, &run_id).await {
+                Ok(status) => status,
+                Err(error) => {
+                    tracing::warn!(job = %job_name, repo_id = %repo_id, run_id = %run_id, %error, "recovery Job status could not be read; continuing sweep");
+                    continue;
+                }
+            };
             match recovery_job_action(&status.status, phase) {
                 RecoveryJobAction::Transition {
                     status,
                     summary,
                     outcome,
                 } => {
-                    client
+                    if let Err(error) = client
                         .transition_agent_run(&repo_id, &run_id, status, summary, outcome)
-                        .await?;
+                        .await
+                    {
+                        tracing::warn!(job = %job_name, repo_id = %repo_id, run_id = %run_id, %error, "recovery Agent Run transition failed; continuing sweep");
+                    }
                 }
                 RecoveryJobAction::DeleteSecret => {
-                    self.delete_recovery_secret_for_run(&run_id).await?;
+                    if let Err(error) = self.delete_recovery_secret_for_run(&run_id).await {
+                        tracing::warn!(job = %job_name, run_id = %run_id, %error, "recovery Secret cleanup failed; continuing sweep");
+                    }
                 }
                 RecoveryJobAction::DeleteJob => {
-                    self.jobs.delete(&job_name, &DeleteParams::default()).await?;
-                    self.delete_recovery_secret_for_run(&run_id).await?;
-                    tracing::info!(namespace = %self.namespace, job = %job_name, run_id = %run_id, "waiting managed recovery Job released");
+                    if let Err(error) = self.jobs.delete(&job_name, &DeleteParams::default()).await {
+                        tracing::warn!(job = %job_name, run_id = %run_id, %error, "recovery Job cleanup failed; continuing sweep");
+                    } else if let Err(error) = self.delete_recovery_secret_for_run(&run_id).await {
+                        tracing::warn!(job = %job_name, run_id = %run_id, %error, "recovery Secret cleanup failed; continuing sweep");
+                    } else {
+                        tracing::info!(namespace = %self.namespace, job = %job_name, run_id = %run_id, "waiting managed recovery Job released");
+                    }
                 }
                 RecoveryJobAction::None => {}
             }
@@ -618,36 +643,56 @@ impl KubernetesJobClient {
             .list(&ListParams::default().labels("platform.example/managed-run"))
             .await?;
         for job in jobs.items {
-            let run_id = job
-                .labels()
-                .get("platform.example/managed-run")
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("managed Job has no run-id label"))?;
-            let repo_id = job
-                .labels()
-                .get("platform.example/managed-repo")
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("managed Job has no repo-id label"))?;
-            let phase = observed_job(job)?.phase;
-            let status = client.agent_run_status(&repo_id, &run_id).await?.status;
+            let job_name = job.name_any();
+            let Some(run_id) = job.labels().get("platform.example/managed-run").cloned() else {
+                tracing::warn!(job = %job_name, "skipping managed Job without run-id label");
+                continue;
+            };
+            let Some(repo_id) = job.labels().get("platform.example/managed-repo").cloned() else {
+                tracing::warn!(job = %job_name, run_id = %run_id, "skipping managed Job without repo-id label");
+                continue;
+            };
+            let phase = match observed_job(job) {
+                Ok(observed) => observed.phase,
+                Err(error) => {
+                    tracing::warn!(job = %job_name, run_id = %run_id, %error, "skipping malformed managed Job");
+                    continue;
+                }
+            };
+            let status = match client.agent_run_status(&repo_id, &run_id).await {
+                Ok(status) => status.status,
+                Err(error) => {
+                    tracing::warn!(job = %job_name, repo_id = %repo_id, run_id = %run_id, %error, "managed Job status could not be read; continuing sweep");
+                    continue;
+                }
+            };
             match (phase, status.as_str()) {
                 (_, "waiting_feedback" | "waiting_human" | "waiting_external") => {
                     // The worker has checkpointed and yielded ownership. Its
                     // Job may exit successfully without a terminal run state;
                     // remove the one-shot grant Secret but preserve the wait.
-                    self.delete_managed_secret_for_run(&run_id).await?;
+                    if let Err(error) = self.delete_managed_secret_for_run(&run_id).await {
+                        tracing::warn!(job = %job_name, run_id = %run_id, %error, "managed Secret cleanup failed; continuing sweep");
+                    }
                 }
                 (agent_controller_core::JobPhase::Pending | agent_controller_core::JobPhase::Running, "created") => {
-                    client.transition_agent_run(&repo_id, &run_id, "running", "managed Kubernetes Job is running", "job_running").await?;
+                    if let Err(error) = client.transition_agent_run(&repo_id, &run_id, "running", "managed Kubernetes Job is running", "job_running").await {
+                        tracing::warn!(job = %job_name, repo_id = %repo_id, run_id = %run_id, %error, "managed Agent Run transition failed; continuing sweep");
+                    }
                 }
                 (agent_controller_core::JobPhase::Failed, status)
                     if !is_terminal_agent_run(status) =>
                 {
-                    client.transition_agent_run(&repo_id, &run_id, "failed", "managed Kubernetes Job failed", "job_failed").await?;
-                    self.delete_managed_secret_for_run(&run_id).await?;
+                    if let Err(error) = client.transition_agent_run(&repo_id, &run_id, "failed", "managed Kubernetes Job failed", "job_failed").await {
+                        tracing::warn!(job = %job_name, repo_id = %repo_id, run_id = %run_id, %error, "managed Agent Run failure transition failed; continuing sweep");
+                    } else if let Err(error) = self.delete_managed_secret_for_run(&run_id).await {
+                        tracing::warn!(job = %job_name, run_id = %run_id, %error, "managed Secret cleanup failed; continuing sweep");
+                    }
                 }
                 (_, status) if is_terminal_agent_run(status) => {
-                    self.delete_managed_secret_for_run(&run_id).await?;
+                    if let Err(error) = self.delete_managed_secret_for_run(&run_id).await {
+                        tracing::warn!(job = %job_name, run_id = %run_id, %error, "managed Secret cleanup failed; continuing sweep");
+                    }
                 }
                 _ => {}
             }
