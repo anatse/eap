@@ -107,6 +107,9 @@ up() {
           assignments:[]
         }')
 
+    # The local dev API uses a self-signed certificate. Production callers
+    # must explicitly set APP_WORKER_TLS_INSECURE=false when using this
+    # helper against a trusted endpoint.
     kubectl -n "$namespace" create configmap agent-controller-config \
         --from-literal=worker-platform-base-url="$worker_base_url" \
         --from-literal=kafka-brokers="$controller_kafka_brokers" \
@@ -121,7 +124,7 @@ up() {
         --from-literal=worker-check-command="$APP_WORKER_CHECK_COMMAND" \
         --from-literal=worker-allowed-commands="${APP_WORKER_ALLOWED_COMMANDS:-cargo,git}" \
         --from-literal=worker-command-timeout-seconds="${APP_WORKER_COMMAND_TIMEOUT_SECONDS:-300}" \
-        --from-literal=worker-tls-insecure="${APP_WORKER_TLS_INSECURE:-false}" \
+        --from-literal=worker-tls-insecure="${APP_WORKER_TLS_INSECURE:-true}" \
         --dry-run=client -o yaml | kubectl apply -f -
     kubectl -n "$namespace" create configmap agent-controller-profile-catalog \
         --from-literal=profiles.json="$profile_catalog" \
