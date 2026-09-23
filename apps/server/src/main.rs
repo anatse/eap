@@ -5414,6 +5414,219 @@ rules:
         assert!(refs.iter().any(|r| r.name == "refs/heads/release/v1"), "the protected branch must still be there after the refusal, got {refs:?}");
     }
 
+    /// `mvp-ai-programming-path` task 3.1's own restart claim ("restart
+    /// browser/server не теряет сессию") demands a *second* `AppState` built
+    /// fresh from the same durable pool -- a second `authz_test_state` call
+    /// would open a brand-new ephemeral database and prove nothing. This is
+    /// that second boot: same `db_pool`, a fresh `Authorizer` cache and a
+    /// fresh in-memory everything else, exactly what a real process restart
+    /// gives you.
+    async fn authz_test_state_reusing_pool(repo_root: &std::path::Path, search_index_dir: &std::path::Path, callback_base_url: String, pool: sqlx::PgPool) -> AppState {
+        build_state(
+            repo_root,
+            search_index_dir,
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url,
+            internal_tls::HookClientPaths::unused(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await
+    }
+
+    /// `mvp-ai-programming-path` task 3.1, доказательство #1: a conversation
+    /// session and its events are read back from a **second, independently
+    /// built `AppState` sharing only the durable pool** -- not the same
+    /// in-process `Arc<dyn ConversationRepository>`, which would prove
+    /// nothing about durability. Postgres is the only thing carrying the
+    /// data across this "restart".
+    #[tokio::test]
+    async fn conversation_session_and_events_survive_a_simulated_server_restart() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Conversation Org", common::OrgSlug::new(format!("conversation_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("conversation-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let app = build_app(state);
+        let (status, session) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({ "title": "before restart" })).await;
+        assert_eq!(status, StatusCode::OK, "got {session}");
+        let session_id = session["id"].as_str().unwrap();
+
+        let (status, event) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{}/conversations/{session_id}/events", repo_id.as_uuid()),
+            serde_json::json!({ "client_event_id": "msg-1", "kind": "message", "payload": {"text": "hello before restart"} }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "got {event}");
+
+        // The "restart": a second AppState, built the same way `main()`
+        // would on process start, sharing nothing with the first except
+        // the durable pool.
+        // A separate on-disk search index -- restarting a real process
+        // closes the first `IndexWriter`'s lock before opening a new one;
+        // here both `AppState`s stay alive at once, so a shared index
+        // directory would deadlock on tantivy's own lockfile for a reason
+        // that has nothing to do with what this test is proving.
+        let search_index_root = tempfile::tempdir().unwrap();
+        let state2 = authz_test_state_reusing_pool(repo_root.path(), &search_index_root.path().join(".search-index"), format!("http://127.0.0.1:{}", addr.port()), pool.clone()).await;
+        let app2 = build_app(state2);
+
+        let (status, events) = get_json_as(&app2, Some(&alice), &format!("/repos/{}/conversations/{session_id}/events", repo_id.as_uuid())).await;
+        assert_eq!(status, StatusCode::OK, "got {events}");
+        let events = events.as_array().unwrap();
+        assert_eq!(events.len(), 1, "the event written before the restart must still be there, got {events:?}");
+        assert_eq!(events[0]["client_event_id"], "msg-1");
+        assert_eq!(events[0]["payload"]["text"], "hello before restart");
+    }
+
+    /// `mvp-ai-programming-path` task 3.1, доказательство #2: "duplicate
+    /// client id не дублирует сообщение" -- a retried append (the real
+    /// scenario, a client that never saw its own 201 and retries) returns
+    /// the *original* event, not a second sequence, and a client_event_id
+    /// reused for a genuinely different event is a real conflict, not a
+    /// silent overwrite.
+    #[tokio::test]
+    async fn duplicate_client_event_id_does_not_duplicate_the_conversation_event() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Conversation Org", common::OrgSlug::new(format!("conversation_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("conversation-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        let (_, session) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({})).await;
+        let session_id = session["id"].as_str().unwrap();
+        let events_uri = format!("/repos/{}/conversations/{session_id}/events", repo_id.as_uuid());
+
+        let (status, first) = post_json_as(&app, Some(&alice), &events_uri, serde_json::json!({ "client_event_id": "retry-me", "kind": "message", "payload": {"text": "hi"} })).await;
+        assert_eq!(status, StatusCode::CREATED, "got {first}");
+
+        // The exact retry a client that timed out on its own 201 would send.
+        let (status, retried) = post_json_as(&app, Some(&alice), &events_uri, serde_json::json!({ "client_event_id": "retry-me", "kind": "message", "payload": {"text": "hi"} })).await;
+        assert_eq!(status, StatusCode::OK, "a retried client_event_id must not be a new 201, got {retried}");
+        assert_eq!(retried["id"], first["id"], "a retried append must return the original event, not a new one");
+        assert_eq!(retried["sequence"], first["sequence"]);
+
+        let (status, list) = get_json_as(&app, Some(&alice), &events_uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list.as_array().unwrap().len(), 1, "a duplicate client_event_id must never produce a second event, got {list}");
+
+        // Reusing the same client_event_id for a genuinely different event
+        // is a real conflict, not a second silent write.
+        let (status, conflict) = post_json_as(&app, Some(&alice), &events_uri, serde_json::json!({ "client_event_id": "retry-me", "kind": "message", "payload": {"text": "a different message"} })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "reusing client_event_id for a different event must conflict, got {conflict}");
+    }
+
+    /// `mvp-ai-programming-path` task 3.1, доказательство #3: "ACL скрытого
+    /// репозитория проверен" -- reading a conversation is gated by the same
+    /// repository ACL as everything else, not merely by holding a valid
+    /// credential, and a session id cannot be read through a *different*
+    /// repository's own conversations path even by its own owner.
+    #[tokio::test]
+    async fn conversation_events_are_gated_by_the_real_repository_acl() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Conversation Org", common::OrgSlug::new(format!("conversation_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("conversation-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        // bob holds a real, valid credential but no binding anywhere near
+        // this repository's org -- a plain "logged in", not "authorized".
+        let alice = authenticated_as(&pool, "alice").await;
+        let bob = authenticated_as(&pool, "bob").await;
+
+        // A second, unrelated repository -- to prove a session can't be
+        // read through the wrong repository's own conversations path.
+        let other_org_id = common::OrgId::generate();
+        state.organizations.create_organization(other_org_id, None, "Other", common::OrgSlug::new(format!("other_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, other_org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let other_repo_id = create_repo_in_org(&state, other_org_id, &format!("other-{}", Uuid::new_v4().simple())).await;
+
+        let app = build_app(state);
+        let (_, session) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({})).await;
+        let session_id = session["id"].as_str().unwrap();
+        let events_uri = format!("/repos/{}/conversations/{session_id}/events", repo_id.as_uuid());
+        let (status, _) = post_json_as(&app, Some(&alice), &events_uri, serde_json::json!({ "client_event_id": "e1", "kind": "message", "payload": {} })).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, forbidden) = get_json_as(&app, Some(&bob), &events_uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a credential with no ACL on this repository must not read its conversation, got {forbidden}");
+
+        // Same session id, same owner, wrong repository in the path.
+        let wrong_repo_uri = format!("/repos/{}/conversations/{session_id}/events", other_repo_id.as_uuid());
+        let (status, not_found) = get_json_as(&app, Some(&alice), &wrong_repo_uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a session must not resolve through a different repository's own path, got {not_found}");
+    }
+
+    /// `mvp-ai-programming-path` task 3.2's own version/subject gate: a
+    /// typed conversation action (clarification/approval/risk_approval/
+    /// acceptance) only lands for the exact `intent_sha`/`spec_sha` pair the
+    /// session was opened on, and only from the session's own subject --
+    /// the task's named ловушка is a stale approval silently carrying
+    /// forward onto an edited proposal.
+    #[tokio::test]
+    async fn conversation_actions_require_the_exact_session_version_and_subject() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Conversation Org", common::OrgSlug::new(format!("conversation_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("conversation-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "carol", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let carol = authenticated_as(&pool, "carol").await;
+        let app = build_app(state);
+
+        let (_, session) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({ "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
+        let session_id = session["id"].as_str().unwrap();
+        let actions_uri = format!("/repos/{}/conversations/{session_id}/actions", repo_id.as_uuid());
+
+        // A stale approval -- the intent moved on to v2, this one still
+        // names v1.
+        let (status, stale) = post_json_as(&app, Some(&alice), &actions_uri, serde_json::json!({ "client_event_id": "a1", "action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v2" })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "an action naming a stale spec_sha must be refused, got {stale}");
+
+        // Another repository member, not this session's own subject.
+        let (status, wrong_subject) = post_json_as(&app, Some(&carol), &actions_uri, serde_json::json!({ "client_event_id": "a2", "action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an action from a subject other than the session's own owner must be refused, got {wrong_subject}");
+
+        // The exact pair, from the session's own subject: a real,
+        // ordinary "одобряю" is just a message, but a typed action needs
+        // the gate to actually land.
+        let (status, ok) = post_json_as(&app, Some(&alice), &actions_uri, serde_json::json!({ "client_event_id": "a3", "action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
+        assert_eq!(status, StatusCode::CREATED, "the exact matching version from the session owner must land, got {ok}");
+        assert_eq!(ok["payload"]["action"], "approval");
+    }
+
     /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):
     /// the "два агента одного владельца" scenario, exercised for real
     /// over both REST and MCP -- two different agent grants owned by the
