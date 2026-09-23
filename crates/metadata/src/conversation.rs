@@ -54,6 +54,23 @@ pub struct NewConversationEvent {
     pub payload: Value,
 }
 
+/// The one guard both plain-append surfaces (REST `POST .../events`, MCP
+/// `append_conversation_event`) run before storing an event. A typed
+/// clarification/approval/risk/acceptance action is stored as
+/// `kind: "request"` with an `"action"` key -- and only the action
+/// endpoints check the exact `intent_sha`/`spec_sha` and the session
+/// owner. Letting the plain endpoint store the same shape would make that
+/// gate optional: a direct call writes the "approval" with no check at
+/// all. So the shape is reserved for the gated path.
+pub fn refuse_typed_action_on_plain_append(kind: &str, payload: &Value) -> Result<()> {
+    if kind == "request" && payload.get("action").is_some() {
+        return Err(Error::InvalidInput(
+            "a typed conversation action (clarification/approval/risk_approval/acceptance) must be submitted through the action endpoint, not appended as a plain event".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait]
 pub trait ConversationRepository: Send + Sync {
     async fn create_session(&self, input: NewConversationSession) -> Result<ConversationSession>;

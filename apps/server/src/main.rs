@@ -5627,6 +5627,158 @@ rules:
         assert_eq!(ok["payload"]["action"], "approval");
     }
 
+    /// The UI's own "your conversations" list (`GET /repos/{id}/
+    /// conversations`): newest-first, scoped to the caller's own
+    /// sessions -- a durable store nobody can navigate back into isn't
+    /// durable in any way that matters to the human using it.
+    #[tokio::test]
+    async fn conversation_sessions_are_listed_newest_first_and_scoped_to_the_caller() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Conversation Org", common::OrgSlug::new(format!("conversation_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("conversation-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "carol", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let carol = authenticated_as(&pool, "carol").await;
+        let app = build_app(state);
+
+        let (_, first) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({ "title": "first" })).await;
+        let (_, second) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({ "title": "second" })).await;
+        let (_, _carols_own) = post_json_as(&app, Some(&carol), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({ "title": "carol's own" })).await;
+
+        let (status, list) = get_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid())).await;
+        assert_eq!(status, StatusCode::OK, "got {list}");
+        let ids: Vec<&str> = list.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec![second["id"].as_str().unwrap(), first["id"].as_str().unwrap()], "must be newest-first and scoped to alice's own sessions, got {list}");
+    }
+
+
+    /// `mvp-ai-programming-path` task 3.2's named ловушка: "UI-кнопка скрыта,
+    /// но свободный текст или прямой REST обходят gate". The typed-action
+    /// gate (`submit_action`: exact `intent_sha`/`spec_sha`, session owner
+    /// only) is worthless if the plain event endpoint will store the same
+    /// `{"action": "approval", ...}` payload under `kind: "request"` with no
+    /// such check -- so a stale-version approval, or one from a subject that
+    /// isn't the session's owner, could be written directly. A plain
+    /// «одобряю» typed as a message must stay exactly that: a message.
+    #[tokio::test]
+    async fn typed_actions_cannot_be_forged_through_the_plain_event_endpoint() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Conversation Org", common::OrgSlug::new(format!("conversation_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("conversation-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "carol", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "conversation-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let carol = authenticated_as(&pool, "carol").await;
+        let agent_token = auth::pat::create_agent(&pool, "conversation-agent", "conversation agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let (_, session) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({ "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
+        let session_id = session["id"].as_str().unwrap();
+        let events_uri = format!("/repos/{}/conversations/{session_id}/events", repo_id.as_uuid());
+
+        // Another member forging the exact, correct-looking approval into
+        // alice's session.
+        let (status, forged) = post_json_as(&app, Some(&carol), &events_uri, serde_json::json!({ "client_event_id": "f1", "kind": "request", "payload": {"action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1"} })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a typed action written through the plain event endpoint must be refused, got {forged}");
+
+        // Even the session's own owner, naming a stale version, cannot
+        // sidestep the version check by using the plain endpoint.
+        let (status, stale) = post_json_as(&app, Some(&alice), &events_uri, serde_json::json!({ "client_event_id": "f2", "kind": "request", "payload": {"action": "risk_approval", "intent_sha": "intent-v0", "spec_sha": "spec-v0"} })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "got {stale}");
+
+        // Free text saying "одобряю" is just a message.
+        let (status, message) = post_json_as(&app, Some(&alice), &events_uri, serde_json::json!({ "client_event_id": "m1", "kind": "message", "payload": {"text": "одобряю"} })).await;
+        assert_eq!(status, StatusCode::CREATED, "got {message}");
+        assert_eq!(message["kind"], "message");
+
+        // The same forgery through MCP's own append tool.
+        let mcp_session = mcp_initialize(&app).await;
+        let mcp_forged = mcp_call_tool(&app, &mcp_session, Some(&bearer), "append_conversation_event", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "session_id": session_id, "client_event_id": "f3", "kind": "request",
+            "payload": {"action": "acceptance", "intent_sha": "intent-v1", "spec_sha": "spec-v1"},
+        })).await;
+        let mcp_refused = mcp_forged["error"].is_object() || mcp_forged["result"]["isError"] == serde_json::json!(true);
+        assert!(mcp_refused, "the MCP append tool must refuse a typed action too, got {mcp_forged}");
+
+        // Only forged/refused writes so far: the log holds exactly the one
+        // real message.
+        let (_, list) = get_json_as(&app, Some(&alice), &events_uri).await;
+        let kinds: Vec<&str> = list.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, vec!["message"], "no forged action may reach the event log, got {list}");
+
+        // The real gate still lands.
+        let (status, ok) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{session_id}/actions", repo_id.as_uuid()), serde_json::json!({ "client_event_id": "a1", "action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
+        assert_eq!(status, StatusCode::CREATED, "got {ok}");
+    }
+
+    /// `mvp-ai-programming-path` task 3.2's "обрыв потока восстанавливает
+    /// историю": a browser `EventSource` that loses its connection
+    /// reconnects with a `Last-Event-ID` header (the last SSE `id:` it saw,
+    /// which `sse_event` sets to the event's own sequence), not with an
+    /// `after_sequence` query the browser cannot know to add. The stream
+    /// must resume *after* that id -- neither replaying what the client has
+    /// nor skipping what it missed.
+    #[tokio::test]
+    async fn conversation_stream_resumes_after_last_event_id() {
+        use futures::StreamExt;
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Conversation Org", common::OrgSlug::new(format!("conversation_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("conversation-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        let (_, session) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({})).await;
+        let session_id = session["id"].as_str().unwrap();
+        let events_uri = format!("/repos/{}/conversations/{session_id}/events", repo_id.as_uuid());
+        for n in 1..=3 {
+            let (status, _) = post_json_as(&app, Some(&alice), &events_uri, serde_json::json!({ "client_event_id": format!("e{n}"), "kind": "message", "payload": {"text": format!("message {n}")} })).await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+
+        // The reconnect: the client last saw sequence 1.
+        let request = Request::builder()
+            .uri(format!("/repos/{}/conversations/{session_id}/stream", repo_id.as_uuid()))
+            .header("authorization", &alice)
+            .header("last-event-id", "1")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut seen = String::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !(seen.contains("message 2") && seen.contains("message 3")) {
+            let chunk = tokio::time::timeout_at(deadline, stream.next()).await.expect("the resumed stream must deliver the missed events within 5s").expect("stream ended early").unwrap();
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(!seen.contains("message 1"), "an event the client already had must not be replayed, got {seen}");
+    }
+
     /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):
     /// the "два агента одного владельца" scenario, exercised for real
     /// over both REST and MCP -- two different agent grants owned by the

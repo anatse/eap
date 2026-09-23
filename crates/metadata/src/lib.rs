@@ -83,7 +83,7 @@ pub use commit_comment::{
     CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository, ReplyTo, ReviewTaskHistory, ReviewTaskState, is_unresolved_blocking_review_task, validate_review_task_transition,
 };
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
-pub use conversation::{ConversationEvent, ConversationRepository, ConversationSession, NewConversationEvent, NewConversationSession, PostgresConversationRepository};
+pub use conversation::{ConversationEvent, ConversationRepository, ConversationSession, NewConversationEvent, NewConversationSession, PostgresConversationRepository, refuse_typed_action_on_plain_append};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};
 pub use external_operation::{ExternalOperation, ExternalOperationRepository, ExternalOperationStatus, PostgresExternalOperationRepository};
 pub use lfs::{LfsObjectMeta, LfsObjectMetaRepository, PostgresLfsObjectMetaRepository};
