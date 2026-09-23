@@ -2823,3 +2823,63 @@ export async function updateRepoDescription(repoId: string, description: string)
   await expectOk(res, "PATCH repo description");
   return (await res.json()) as { description?: string };
 }
+
+/// `mvp-ai-programming-path` task 3.1: the durable conversation store's
+/// own UI-facing shape -- `crates/metadata::ConversationSession`/
+/// `ConversationEvent` through `apps/server/src/conversations.rs`'s
+/// `SessionResponse`/`EventResponse`.
+export interface ConversationSessionInfo {
+  id: string;
+  repo_id: string;
+  subject: string;
+  title?: string;
+  intent_sha?: string;
+  spec_sha?: string;
+  status: string;
+  next_sequence: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConversationEventInfo {
+  id: string;
+  session_id: string;
+  sequence: number;
+  client_event_id: string;
+  kind: "message" | "tool" | "provenance" | "request";
+  actor_subject: string;
+  payload: unknown;
+  created_at: string;
+}
+
+/// `GET /repos/{id}/conversations` -- the caller's own sessions in this
+/// repository, newest first.
+export async function listConversationSessions(repoId: string): Promise<ConversationSessionInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/conversations`), "GET conversations");
+  return (await res.json()) as ConversationSessionInfo[];
+}
+
+export async function createConversationSession(repoId: string, title?: string): Promise<ConversationSessionInfo> {
+  const res = await apiMutate(`/repos/${repoId}/conversations`, "POST", { title: title || undefined });
+  await expectOk(res, "POST conversation session");
+  return (await res.json()) as ConversationSessionInfo;
+}
+
+/// `afterSequence`: the last sequence the caller already has -- omit (or
+/// 0) to read from the start. Used both for the initial load and for
+/// polling only what's new.
+export async function listConversationEvents(repoId: string, sessionId: string, afterSequence = 0): Promise<ConversationEventInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/conversations/${sessionId}/events?after_sequence=${afterSequence}`), "GET conversation events");
+  return (await res.json()) as ConversationEventInfo[];
+}
+
+/// `clientEventId`: the idempotency key (`crypto.randomUUID()` at the
+/// call site) -- a retried call with the same id is safe, never a
+/// duplicate message (task 3.1's own "duplicate client id не дублирует
+/// сообщение").
+export async function appendConversationMessage(repoId: string, sessionId: string, clientEventId: string, text: string): Promise<ConversationEventInfo> {
+  const res = await apiMutate(`/repos/${repoId}/conversations/${sessionId}/events`, "POST", { client_event_id: clientEventId, kind: "message", payload: { text } });
+  await expectOk(res, "POST conversation event");
+  return (await res.json()) as ConversationEventInfo;
+}
+

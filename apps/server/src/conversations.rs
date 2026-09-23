@@ -106,6 +106,15 @@ pub async fn create_session(State(state): State<AppState>, Path(repo_id): Path<U
     Ok(Json(session.into()))
 }
 
+/// The caller's own conversations in this repository, newest first -- a
+/// durable store the UI can navigate back into, not only one a caller
+/// can read given a session id it already had.
+pub async fn list_sessions(State(state): State<AppState>, Path(repo_id): Path<Uuid>, headers: HeaderMap) -> Result<Json<Vec<SessionResponse>>, Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
+    let sessions = state.conversations.list_sessions(RepoId::new(repo_id), &claims.subject, 50).await.map_err(error_response)?;
+    Ok(Json(sessions.into_iter().map(Into::into).collect()))
+}
+
 pub async fn list_events(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, Query(query): Query<EventQuery>, headers: HeaderMap) -> Result<Json<Vec<EventResponse>>, Response> {
     authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
     owned_session(&state, RepoId::new(repo_id), session_id).await?;
