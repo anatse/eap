@@ -2883,3 +2883,114 @@ export async function appendConversationMessage(repoId: string, sessionId: strin
   return (await res.json()) as ConversationEventInfo;
 }
 
+
+export async function getConversationSession(repoId: string, sessionId: string): Promise<ConversationSessionInfo> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/conversations/${sessionId}`), "GET conversation session");
+  return (await res.json()) as ConversationSessionInfo;
+}
+
+export type ConversationActionKind = "clarification" | "approval" | "risk_approval" | "acceptance";
+
+/// `POST .../actions` -- a typed action for the *exact* `intent_sha`/
+/// `spec_sha` the session was opened on, from the session's own owner.
+/// The server refuses (409/403) anything else; this call never decides
+/// that itself, so a stale page or a hand-built request gets the same
+/// answer the button does.
+export async function submitConversationAction(
+  repoId: string,
+  sessionId: string,
+  clientEventId: string,
+  action: ConversationActionKind,
+  intentSha: string,
+  specSha: string,
+  payload?: unknown,
+): Promise<ConversationEventInfo> {
+  const res = await apiMutate(`/repos/${repoId}/conversations/${sessionId}/actions`, "POST", {
+    client_event_id: clientEventId,
+    action,
+    intent_sha: intentSha,
+    spec_sha: specSha,
+    payload: payload ?? {},
+  });
+  await expectOk(res, "POST conversation action");
+  return (await res.json()) as ConversationEventInfo;
+}
+
+/// A stream failure retrying cannot fix (no access, no such session) --
+/// distinct from a dropped connection, which `streamConversationEvents`
+/// reconnects through on its own.
+export class ConversationStreamFatalError extends Error {}
+
+export type ConversationStreamState = "connected" | "reconnecting";
+
+/// `GET .../stream` (SSE), consumed with `fetch` rather than
+/// `EventSource`: `EventSource` cannot send the `Authorization` header
+/// this API requires. Resumes exactly like `EventSource` would -- after
+/// a dropped connection it reconnects with `Last-Event-ID` set to the
+/// last sequence it delivered, so history is neither replayed nor
+/// skipped, and a sequence it already delivered is never delivered twice.
+/// Runs until `signal` aborts; only a `ConversationStreamFatalError`
+/// (401/403/404) ends it early.
+export async function streamConversationEvents(
+  repoId: string,
+  sessionId: string,
+  afterSequence: number,
+  onEvent: (event: ConversationEventInfo) => void,
+  signal: AbortSignal,
+  onState?: (state: ConversationStreamState) => void,
+): Promise<void> {
+  let cursor = afterSequence;
+  let delayMs = 1000;
+  while (!signal.aborted) {
+    try {
+      const res = await fetch(`${config.apiBaseUrl}/repos/${repoId}/conversations/${sessionId}/stream`, {
+        signal,
+        headers: {
+          Authorization: `Bearer ${getAccessToken() ?? ""}`,
+          Accept: "text/event-stream",
+          ...(cursor > 0 ? { "Last-Event-ID": String(cursor) } : {}),
+        },
+      });
+      if (res.status === 401 || res.status === 403 || res.status === 404) {
+        throw new ConversationStreamFatalError(`conversation stream -> HTTP ${res.status}`);
+      }
+      if (!res.ok || !res.body) throw new Error(`conversation stream -> HTTP ${res.status}`);
+      onState?.("connected");
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+        let boundary: number;
+        while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          let name = "message";
+          const data: string[] = [];
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("event:")) name = line.slice(6).trim();
+            else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+          }
+          if (name !== "conversation_event" || data.length === 0) continue;
+          const event = JSON.parse(data.join("\n")) as ConversationEventInfo;
+          if (event.sequence > cursor) {
+            cursor = event.sequence;
+            delayMs = 1000;
+            onEvent(event);
+          }
+        }
+      }
+    } catch (e) {
+      if (signal.aborted) return;
+      if (e instanceof ConversationStreamFatalError) throw e;
+    }
+    if (signal.aborted) return;
+    onState?.("reconnecting");
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, delayMs);
+      signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+    delayMs = Math.min(delayMs * 2, 10000);
+  }
+}

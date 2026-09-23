@@ -102,6 +102,20 @@
       "tool": "Вызов инструмента",
       "provenance": "Provenance",
       "request": "Запрос"
+    },
+    "reconnecting": "Переподключение...",
+    "actions": {
+      "version": "Версия: intent {{intent}} · spec {{spec}}",
+      "clarification": "Уточнение",
+      "approval": "Одобрить",
+      "risk_approval": "Принять риск",
+      "acceptance": "Принять",
+      "confirm": "{{action}} для intent {{intent}} · spec {{spec}}. Сервер проверит именно эту версию и что вы владелец диалога.",
+      "note_placeholder": "Комментарий (необязательно)",
+      "clarification_placeholder": "Ваше уточнение",
+      "submit": "Подтвердить",
+      "cancel": "Отмена",
+      "owner_only": "Действия может отправлять только владелец диалога и только для версии, на которой он открыт."
     }
   },
   "repo_branch_protection_page": {
