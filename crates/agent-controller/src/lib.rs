@@ -1343,6 +1343,39 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_keeps_explore_and_coding_runtimes_separate() {
+        let deployment = |id: &str, model_id: &str| ModelDeployment {
+            id: id.into(), version: 1, provider: "openai-compatible".into(),
+            model_id: model_id.into(), base_url: "http://model.internal/v1".into(),
+            compatibility_profile: "openai-chat-completions-v1".into(),
+            credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
+            capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
+        };
+        let catalog = DispatchCatalog {
+            profiles: vec![profile("coding", 1, true, IsolationClass::Standard), profile("explore", 1, true, IsolationClass::Standard)],
+            deployments: vec![deployment("coding-model", "coding-model"), deployment("explore-model", "explore-model")],
+            runtimes: vec![
+                ProfileRuntime { profile_id: "coding".into(), profile_version: 1, role: ProfileRole::Coding, deployment_id: "coding-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
+                ProfileRuntime { profile_id: "explore".into(), profile_version: 1, role: ProfileRole::Explore, deployment_id: "explore-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
+            ],
+            assignments: Vec::new(),
+        };
+        let request = |role| DispatchRequest {
+            repo_id: "repo-1".into(), organization_id: None, role,
+            requirements: TaskRequirements { required_capabilities: vec!["rust".into()], optional_capabilities: vec![], minimum_isolation: IsolationClass::Standard },
+            in_flight: std::collections::BTreeMap::new(),
+        };
+        let coding = catalog.dispatch(&request(ProfileRole::Coding)).unwrap();
+        assert_eq!(coding.profile.id, "coding");
+        assert_eq!(coding.deployment.model_id, "coding-model");
+        let explore = catalog.dispatch(&request(ProfileRole::Explore)).unwrap();
+        assert_eq!(explore.profile.id, "explore");
+        assert_eq!(explore.deployment.model_id, "explore-model");
+        let coding_only = DispatchCatalog { runtimes: catalog.runtimes.iter().filter(|runtime| runtime.role == ProfileRole::Coding).cloned().collect(), ..catalog };
+        assert_eq!(coding_only.dispatch(&request(ProfileRole::Explore)).unwrap_err(), DispatchError::NoEligibleProfile { excluded: vec!["coding@1:role_mismatch".into()] });
+    }
+
+    #[test]
     fn deployment_serialization_contains_only_a_secret_reference() {
         let deployment = ModelDeployment {
             id: "internal".into(),
