@@ -36,6 +36,7 @@ mod browse;
 mod commit_comments;
 mod conversations;
 mod model_catalog;
+mod agent_catalog;
 mod config;
 mod dlq;
 mod events;
@@ -1390,6 +1391,7 @@ fn build_app(state: AppState) -> Router {
         )
         .route("/repos/{id}/tasks/{task_id}/blocked", get(agent_tasks::list_task_blocked))
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
+        .route("/agent-catalog", get(agent_catalog::get))
         .route("/orgs/{id}/model-catalog", get(model_catalog::list).post(model_catalog::create))
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version))
         .route("/model-catalog/{id}/history", get(model_catalog::history))
@@ -2273,6 +2275,7 @@ mod tests {
         RouteSpec { method: "POST", path: "/ssh-keys", body: Some(r#"{"name":"x","public_key_openssh":"ssh-ed25519 AAAA x"}"#) },
         RouteSpec { method: "DELETE", path: "/ssh-keys/{id}", body: None },
         RouteSpec { method: "GET", path: "/orgs", body: None },
+        RouteSpec { method: "GET", path: "/agent-catalog", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/model-catalog", body: None },
         RouteSpec { method: "POST", path: "/orgs/{id}/model-catalog", body: Some(r#"{"kind":"provider","slug":"x","body":{}}"#) },
         RouteSpec { method: "GET", path: "/model-catalog/{id}", body: None },
@@ -6295,7 +6298,7 @@ rules:
         let other_admin = authenticated_as(&pool, "admin-b").await;
         let app = build_app(state);
         let list_uri = format!("/orgs/{}/model-catalog", org_a.as_uuid());
-        let provider = |url: &str| serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": url, "external": false, "enabled": true});
+        let provider = |url: &str| serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": url, "secret_ref": {"store": "kubernetes", "name": "model-credentials", "version": 1}, "external": false, "enabled": true});
 
         // A developer cannot create; the refusal is on record, with who asked.
         let (status, _) = post_json_as(&app, Some(&developer), &list_uri, serde_json::json!({"kind": "provider", "slug": "ollama", "body": provider("http://a/v1")})).await;
@@ -6332,12 +6335,12 @@ rules:
 
         // A key pasted into the body is refused and never echoed back.
         let secret = "sk-live-do-not-echo-0123456789";
-        let (status, refused) = post_json_as(&app, Some(&admin), &list_uri, serde_json::json!({"kind": "provider", "slug": "leaky", "body": {"display_name": "x", "kind": "openai-compatible", "base_url": "http://x", "external": true, "enabled": true, "api_key": secret}})).await;
+        let (status, refused) = post_json_as(&app, Some(&admin), &list_uri, serde_json::json!({"kind": "provider", "slug": "leaky", "body": {"display_name": "x", "kind": "openai-compatible", "base_url": "http://x", "secret_ref": {"store": "kubernetes", "name": "n"}, "external": true, "enabled": true, "api_key": secret}})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "got {refused}");
         assert!(!refused.to_string().contains(secret), "the response must not echo the value: {refused}");
 
         // The audit trail: who did what, and the refusals; and no body, so no secret.
-        let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY id")
+        let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY created_at, id")
             .bind(events::MODEL_CATALOG_CHANGED_TOPIC)
             .bind(org_a.as_uuid())
             .fetch_all(&pool)
@@ -6351,6 +6354,127 @@ rules:
         assert!(!serde_json::to_string(&rows).unwrap().contains(secret));
         let versioned = rows.iter().map(|(p,)| p).find(|p| p["action"] == "versioned").unwrap();
         assert_eq!((versioned["kind"].as_str(), versioned["slug"].as_str(), versioned["version"].as_i64()), (Some("provider"), Some("ollama"), Some(2)));
+    }
+
+    /// `model-provider-admin` (REQ-MPA-004, design.md §5): `GET /agent-catalog`
+    /// serves the catalog as the controller's own `DispatchCatalog`. Proven the
+    /// only way that matters: the response goes into the real `from_json`, and
+    /// the parsed catalog is asked to dispatch a real explore task.
+    #[tokio::test]
+    async fn agent_catalog_is_a_dispatch_catalog_the_controller_can_parse_and_dispatch_from() {
+        use agent_controller_core::{DispatchCatalog, DispatchRequest, IsolationClass, ProfileRole, TaskRequirements};
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (org_a, org_b) = (common::OrgId::generate(), common::OrgId::generate());
+        for (org, name) in [(org_a, "Catalog Feed A"), (org_b, "Catalog Feed B")] {
+            state.organizations.create_organization(org, None, name, common::OrgSlug::new(format!("feed_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        }
+        bind_and_invalidate(&state, org_a, "controller-a", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_a, "dev-a", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_b, "controller-b", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let controller = authenticated_as(&pool, "controller-a").await;
+        let developer = authenticated_as(&pool, "dev-a").await;
+        let controller_b = authenticated_as(&pool, "controller-b").await;
+        let app = build_app(state);
+        let uri_a = format!("/orgs/{}/model-catalog", org_a.as_uuid());
+        let uri_b = format!("/orgs/{}/model-catalog", org_b.as_uuid());
+
+        let make = |kind: &'static str, slug: &'static str, body: serde_json::Value| (kind, slug, body);
+        let entities = [
+            make("profile", "explore-worker", serde_json::json!({"ready": true, "capabilities": ["explore", "read-only", "mvp"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900})),
+            make("provider", "local-ollama", serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": "http://qwen-ollama:11434/v1", "secret_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "external": false, "enabled": true})),
+            make("deployment", "qwen-explorer", serde_json::json!({"provider": "local-ollama", "model_id": "qwen2.5-coder:1.5b-instruct", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})),
+            make("runtime", "explore", serde_json::json!({"profile_id": "explore-worker", "profile_version": 1, "role": "explore", "deployment": "qwen-explorer", "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"], "enabled": true})),
+        ];
+        let mut deployment_id = String::new();
+        for (kind, slug, body) in &entities {
+            let (status, created) = post_json_as(&app, Some(&controller), &uri_a, serde_json::json!({"kind": kind, "slug": slug, "body": body})).await;
+            assert_eq!(status, StatusCode::CREATED, "{kind} {slug}: {created}");
+            if *kind == "deployment" {
+                deployment_id = created["id"].as_str().unwrap().to_owned();
+            }
+        }
+        // Organization B publishes something the first controller must never see.
+        let (status, _) = post_json_as(&app, Some(&controller_b), &uri_b, serde_json::json!({"kind": "provider", "slug": "b-private", "body": entities[1].2.clone()})).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let fetch = |auth: String, etag: Option<String>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder().uri("/agent-catalog").header("authorization", auth);
+                if let Some(etag) = etag {
+                    request = request.header("if-none-match", etag);
+                }
+                let response = app.oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+                let status = response.status();
+                let etag = response.headers().get("etag").map(|v| v.to_str().unwrap().to_owned());
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, etag, bytes)
+            }
+        };
+
+        // 1. The controller's own parser accepts it, and it can dispatch from it.
+        let (status, etag, bytes) = fetch(controller.clone(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let etag = etag.expect("an ETag");
+        let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let keys: Vec<&str> = document.as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(keys.iter().all(|k| ["profiles", "deployments", "runtimes", "assignments"].contains(k)), "the body must hold nothing DispatchCatalog denies, got {keys:?}");
+        let catalog = DispatchCatalog::from_json(&bytes).expect("the controller's own parser must accept the feed");
+        let request = || DispatchRequest {
+            repo_id: "repo".into(),
+            organization_id: None,
+            role: ProfileRole::Explore,
+            requirements: TaskRequirements { required_capabilities: vec!["explore".into()], optional_capabilities: vec![], minimum_isolation: IsolationClass::Standard },
+            in_flight: std::collections::BTreeMap::new(),
+        };
+        let selection = catalog.dispatch(&request()).expect("an explore task must be dispatchable from the feed");
+        assert_eq!(selection.deployment.model_id, "qwen2.5-coder:1.5b-instruct");
+        assert_eq!(selection.deployment.base_url, "http://qwen-ollama:11434/v1", "the URL comes from the provider");
+        assert_eq!((selection.deployment.credential_ref.store.as_str(), selection.deployment.credential_ref.name.as_str()), ("kubernetes", "agent-worker-model-credentials"));
+        assert_eq!(selection.deployment.skills.as_ref().map(|s| s.max_chars), Some(4000), "the skills profile travels with the deployment version");
+        assert_eq!((selection.deployment.version, selection.runtime.deployment_version), (1, 1));
+        assert!(catalog.deployments.iter().all(|d| d.id != "b-private") && catalog.deployments.len() == 1, "another organization's entities are not in this feed");
+
+        // 2. Nothing changed: not modified. A caller with another scope has another validator.
+        let (status, _, _) = fetch(controller.clone(), Some(etag.clone())).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        let (_, other_etag, _) = fetch(controller_b.clone(), None).await;
+        assert_ne!(other_etag, Some(etag.clone()), "a different scope must not share a validator");
+        // A write in an organization this caller cannot see does not change its validator.
+        let (status, _) = post_json_as(&app, Some(&controller_b), &uri_b, serde_json::json!({"kind": "provider", "slug": "b-second", "body": entities[1].2.clone()})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(fetch(controller.clone(), Some(etag.clone())).await.0, StatusCode::NOT_MODIFIED, "an unrelated write must not invalidate this poll");
+
+        // 3. An edit through the REST is a new version, seen by the next poll.
+        let mut edited = entities[2].2.clone();
+        edited["model_id"] = serde_json::json!("qwen2.5-coder:7b-instruct");
+        let (status, _) = put_json_as(&app, Some(&controller), &format!("/model-catalog/{deployment_id}"), serde_json::json!({"expected_version": 1, "body": edited})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, new_etag, bytes) = fetch(controller.clone(), Some(etag.clone())).await;
+        assert_eq!(status, StatusCode::OK, "the old validator must no longer match");
+        assert_ne!(new_etag, Some(etag));
+        let selection = DispatchCatalog::from_json(&bytes).unwrap().dispatch(&request()).unwrap();
+        assert_eq!(selection.deployment.model_id, "qwen2.5-coder:7b-instruct");
+        assert_eq!((selection.deployment.version, selection.runtime.deployment_version), (2, 2), "new tasks pin the new version");
+
+        // 4. A disabled deployment is not ready, so it is not selected.
+        let mut disabled = edited.clone();
+        disabled["enabled"] = serde_json::json!(false);
+        put_json_as(&app, Some(&controller), &format!("/model-catalog/{deployment_id}"), serde_json::json!({"expected_version": 2, "body": disabled})).await;
+        let (_, _, bytes) = fetch(controller.clone(), None).await;
+        let catalog = DispatchCatalog::from_json(&bytes).unwrap();
+        assert!(!catalog.deployments[0].ready);
+        assert!(catalog.dispatch(&request()).is_err(), "a disabled deployment must not be dispatched to");
+
+        // 5. Someone who administers nothing sees an empty catalog, not someone else's.
+        let (status, _, bytes) = fetch(developer, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let catalog = DispatchCatalog::from_json(&bytes).unwrap();
+        assert!(catalog.profiles.is_empty() && catalog.deployments.is_empty() && catalog.runtimes.is_empty());
     }
 
     /// Task 3.3's proof on a REAL model: the same explore path as the test
