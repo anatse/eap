@@ -143,5 +143,6 @@
     <include file="0129-model-catalog.sql" relativeToChangelogFile="true"/>
     <include file="0130-spec-execution-plan.sql" relativeToChangelogFile="true"/>
     <include file="0130-model-catalog-global-slugs.sql" relativeToChangelogFile="true"/>
+    <include file="0131-model-catalog-secret.sql" relativeToChangelogFile="true"/>
     <include file="0131-dev-verification-session.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

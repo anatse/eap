@@ -72,10 +72,15 @@ export function OrgDetailPage() {
               <p className="font-mono text-xs text-muted-foreground">{org.path}</p>
             </div>
           </div>
-          <Button variant="outline" size="sm" onClick={() => setCreateRepoOpen(true)}>
-            <Plus className="size-3.5" />
-            {t("repo_list_page.new_repository")}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" asChild>
+              <Link to={`/orgs/${org.id}/models`}>{t("org_models.title")}</Link>
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => setCreateRepoOpen(true)}>
+              <Plus className="size-3.5" />
+              {t("repo_list_page.new_repository")}
+            </Button>
+          </div>
         </div>
       )}
 

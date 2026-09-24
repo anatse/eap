@@ -3025,3 +3025,65 @@ export async function askExplorer(repoId: string, sessionId: string, clientEvent
   await expectOk(res, "POST explore request");
   return (await res.json()) as ExploreRequestResult;
 }
+
+// ---- model-provider-admin: providers, model deployments, runtimes ----------
+
+export type CatalogKind = "provider" | "deployment" | "runtime" | "profile";
+
+export interface CatalogEntity {
+  id: string;
+  org_id: string;
+  kind: CatalogKind;
+  slug: string;
+  version: number;
+  body: Record<string, unknown>;
+  created_by: string;
+  changed_by: string;
+  changed_at: string;
+}
+
+export interface CatalogSecretRef {
+  name: string;
+  version: number;
+  updated_by: string;
+  updated_at: string;
+}
+
+export async function listCatalog(orgId: string, kind?: CatalogKind): Promise<CatalogEntity[]> {
+  const query = kind ? `?kind=${kind}` : "";
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/model-catalog${query}`), "GET model catalog");
+  return (await res.json()) as CatalogEntity[];
+}
+
+export async function createCatalogEntity(orgId: string, kind: CatalogKind, slug: string, body: Record<string, unknown>): Promise<CatalogEntity> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/model-catalog`, "POST", { kind, slug, body }), "POST model catalog");
+  return (await res.json()) as CatalogEntity;
+}
+
+/// `expectedVersion` is the version the form was loaded from: a stale edit is
+/// a conflict (HTTP 409), never a silent overwrite.
+export async function updateCatalogEntity(id: string, expectedVersion: number, body: Record<string, unknown>): Promise<CatalogEntity> {
+  const res = await expectOk(await apiMutate(`/model-catalog/${id}`, "PUT", { expected_version: expectedVersion, body }), "PUT model catalog");
+  return (await res.json()) as CatalogEntity;
+}
+
+export async function listCatalogHistory(id: string): Promise<CatalogEntity[]> {
+  const res = await expectOk(await apiFetch(`/model-catalog/${id}/history`), "GET model catalog history");
+  return (await res.json()) as CatalogEntity[];
+}
+
+export async function listCatalogSecrets(orgId: string): Promise<CatalogSecretRef[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/model-catalog-secrets`), "GET model catalog secrets");
+  return (await res.json()) as CatalogSecretRef[];
+}
+
+/// Enters (or rotates) a provider key. The answer is a name and a version; the
+/// value is never returned by any call, so there is nothing to read back.
+export async function putCatalogSecret(orgId: string, name: string, value: string): Promise<CatalogSecretRef> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/model-catalog-secrets/${encodeURIComponent(name)}`, "PUT", { value }), "PUT model catalog secret");
+  return (await res.json()) as CatalogSecretRef;
+}
+
+export async function deleteCatalogSecret(orgId: string, name: string): Promise<void> {
+  await expectOk(await apiMutate(`/orgs/${orgId}/model-catalog-secrets/${encodeURIComponent(name)}`, "DELETE"), "DELETE model catalog secret");
+}

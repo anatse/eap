@@ -1394,6 +1394,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
         .route("/agent-catalog", get(agent_catalog::get))
         .route("/orgs/{id}/model-catalog", get(model_catalog::list).post(model_catalog::create))
+        .route("/orgs/{id}/model-catalog-secrets", get(model_catalog::list_secrets))
+        .route("/orgs/{id}/model-catalog-secrets/{name}", put(model_catalog::put_secret).delete(model_catalog::delete_secret))
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version))
         .route("/model-catalog/{id}/history", get(model_catalog::history))
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
@@ -2279,6 +2281,7 @@ mod tests {
         RouteSpec { method: "DELETE", path: "/ssh-keys/{id}", body: None },
         RouteSpec { method: "GET", path: "/orgs", body: None },
         RouteSpec { method: "GET", path: "/agent-catalog", body: None },
+        RouteSpec { method: "GET", path: "/orgs/{id}/model-catalog-secrets", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/model-catalog", body: None },
         RouteSpec { method: "POST", path: "/orgs/{id}/model-catalog", body: Some(r#"{"kind":"provider","slug":"x","body":{}}"#) },
         RouteSpec { method: "GET", path: "/model-catalog/{id}", body: None },
@@ -6478,6 +6481,124 @@ rules:
         assert_eq!(status, StatusCode::OK);
         let catalog = DispatchCatalog::from_json(&bytes).unwrap();
         assert!(catalog.profiles.is_empty() && catalog.deployments.is_empty() && catalog.runtimes.is_empty());
+    }
+
+    /// `model-provider-admin` (REQ-MPA-003): a provider key is entered once and
+    /// is only ever a name and a version afterwards -- not in any response, not
+    /// in the audit trail -- while it really is in the SecretStore, rotates
+    /// without leaving the old value behind, and is gone once revoked.
+    #[tokio::test]
+    async fn a_provider_key_is_entered_once_and_never_read_back() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let store = state.secret_store.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Key Org", common::OrgSlug::new(format!("keys_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-k", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "dev-k", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-k").await;
+        let developer = authenticated_as(&pool, "dev-k").await;
+        let app = build_app(state);
+        let key_uri = format!("/orgs/{}/model-catalog-secrets/openai-key", org.as_uuid());
+        let catalog_uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let (first, second) = ("sk-first-secret-value-0001", "sk-second-secret-value-0002");
+        let resolve = |secret_id: Uuid| {
+            let store = store.clone();
+            async move { store.resolve(common::SecretId::new(secret_id)).await.map(|v| String::from_utf8(v.as_bytes().to_vec()).unwrap()) }
+        };
+        let stored_id = || {
+            let pool = pool.clone();
+            let org = org.as_uuid();
+            async move { sqlx::query_as::<_, (Uuid,)>("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = 'openai-key'").bind(org).fetch_optional(&pool).await.unwrap().map(|r| r.0) }
+        };
+
+        // Only an administrator may enter a key.
+        let (status, _) = put_json_as(&app, Some(&developer), &key_uri, serde_json::json!({"value": first})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(stored_id().await.is_none(), "a refused request stores nothing");
+
+        // Entering it: the answer is a name and a version, never the value.
+        let (status, entered) = put_json_as(&app, Some(&admin), &key_uri, serde_json::json!({"value": first})).await;
+        assert_eq!(status, StatusCode::OK, "got {entered}");
+        assert_eq!((entered["name"].as_str(), entered["version"].as_i64()), (Some("openai-key"), Some(1)));
+        assert!(!entered.to_string().contains(first));
+        let first_id = stored_id().await.expect("registered");
+        assert_eq!(resolve(first_id).await.unwrap(), first, "the key really is in the SecretStore");
+
+        // A provider can point at it; one that points at a key nobody entered is refused.
+        let provider = |secret: &str| serde_json::json!({"display_name": "OpenAI", "kind": "openai-compatible", "base_url": "https://api.example.com/v1", "secret_ref": {"store": "platform", "name": secret, "version": 1}, "external": true, "enabled": true});
+        let (status, refused) = post_json_as(&app, Some(&admin), &catalog_uri, serde_json::json!({"kind": "provider", "slug": "openai", "body": provider("typo-key")})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "got {refused}");
+        let (status, created) = post_json_as(&app, Some(&admin), &catalog_uri, serde_json::json!({"kind": "provider", "slug": "openai", "body": provider("openai-key")})).await;
+        assert_eq!(status, StatusCode::CREATED, "got {created}");
+
+        // Nothing that reads the catalog returns the value.
+        let entity_uri = format!("/model-catalog/{}", created["id"].as_str().unwrap());
+        let (_, listed) = get_json_as(&app, Some(&admin), &format!("/orgs/{}/model-catalog-secrets", org.as_uuid())).await;
+        let (_, entity) = get_json_as(&app, Some(&admin), &entity_uri).await;
+        let (_, history) = get_json_as(&app, Some(&admin), &format!("{entity_uri}/history")).await;
+        for (label, body) in [("secret list", &listed), ("entity", &entity), ("history", &history), ("create response", &created)] {
+            assert!(!body.to_string().contains(first), "{label} must not contain the key: {body}");
+        }
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        // Rotation: a higher version, the new value in the store, the old one gone.
+        let (status, rotated) = put_json_as(&app, Some(&admin), &key_uri, serde_json::json!({"value": second})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rotated["version"], 2);
+        let second_id = stored_id().await.unwrap();
+        assert_ne!(first_id, second_id);
+        assert_eq!(resolve(second_id).await.unwrap(), second);
+        assert!(resolve(first_id).await.is_err(), "the rotated-out value must not remain in the store");
+
+        // Revocation: the key can no longer be resolved.
+        let (status, _) = delete_as(&app, Some(&developer), &key_uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = delete_as(&app, Some(&admin), &key_uri).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(stored_id().await.is_none());
+        assert!(resolve(second_id).await.is_err(), "a revoked key must not be resolvable");
+
+        // The audit trail: who set, rotated, revoked -- and no value anywhere in it.
+        let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY created_at, id")
+            .bind(events::MODEL_CATALOG_CHANGED_TOPIC)
+            .bind(org.as_uuid())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let trail: Vec<(String, String)> = rows.iter().filter(|(p,)| p["kind"] == "secret").map(|(p,)| (p["action"].as_str().unwrap().to_owned(), p["actor"].as_str().unwrap().to_owned())).collect();
+        assert_eq!(trail.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(), vec!["secret_set", "secret_rotated", "secret_revoked"], "{trail:?}");
+        assert!(trail.iter().all(|(_, actor)| actor == "admin-k"));
+        let everything = serde_json::to_string(&rows).unwrap();
+        assert!(!everything.contains(first) && !everything.contains(second), "the audit trail must not hold a key");
+    }
+
+    /// Not a test: serves a real server (ephemeral database, no Kafka) with one
+    /// organization, an administrator and a worker profile, for looking at the
+    /// models page in a browser. `cargo test -p server -- --ignored serve_model_catalog_for_ui --nocapture`
+    #[tokio::test]
+    #[ignore = "keeps a server alive for a browser; prints MODELS_UI_READY"]
+    async fn serve_model_catalog_for_ui() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{port}")).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Acme", common::OrgSlug::new(format!("acme_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "bob", metadata::Role::Developer, metadata::Effect::Allow).await;
+        state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, "explore-worker", &serde_json::json!({"ready": true, "capabilities": ["explore", "read-only"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc123", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900}), "alice").await.unwrap();
+        let admin = auth::pat::create(&pool, "alice", "models ui admin", None).await.unwrap().token;
+        let developer = auth::pat::create(&pool, "bob", "models ui developer", None).await.unwrap().token;
+        let app = build_app(state);
+        let serving = app.clone();
+        tokio::spawn(async move { axum::serve(listener, serving).await.unwrap() });
+        eprintln!("MODELS_UI_READY port={port} org={} admin={admin} developer={developer}", org.as_uuid());
+        tokio::time::sleep(std::time::Duration::from_secs(1800)).await;
     }
 
     /// Task 3.3's proof on a REAL model: the same explore path as the test
