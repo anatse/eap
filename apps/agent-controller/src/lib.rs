@@ -2,6 +2,8 @@
 
 //! Runtime boundary for the optional managed-agent controller process.
 
+mod catalog_sync;
+pub use catalog_sync::{CatalogHandle, CatalogSource, CatalogStatus};
 mod external_http;
 pub use external_http::{ExternalHttpAdapter, ExternalHttpFault, ExternalHttpResponse, ExternalHttpSubmission};
 
@@ -44,6 +46,8 @@ pub struct ControllerMetrics {
     claims: AtomicU64,
     blocked: AtomicU64,
     redeliveries: AtomicU64,
+    /// The catalog in use, and how it got here (`model-provider-admin` 3.1).
+    catalog: Arc<CatalogHandle>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,6 +106,15 @@ fn prometheus_metrics(metrics: &ControllerMetrics) -> String {
     let mut body = format!("# TYPE agent_controller_ready gauge\nagent_controller_ready {}\n# TYPE agent_controller_state gauge\n", u8::from(metrics.ready()));
     for (name, state) in [("idle", ControllerState::Idle), ("running", ControllerState::Running), ("waiting", ControllerState::Waiting), ("throttled", ControllerState::Throttled), ("unhealthy", ControllerState::Unhealthy)] {
         body.push_str(&format!("agent_controller_state{{state=\"{name}\"}} {}\n", u8::from(snapshot.state == state)));
+    }
+    let catalog = metrics.catalog.status();
+    body.push_str("# TYPE agent_controller_catalog_source gauge\n");
+    for source in [CatalogSource::Env, CatalogSource::Platform, CatalogSource::LastGood] {
+        body.push_str(&format!("agent_controller_catalog_source{{source=\"{}\"}} {}\n", source.as_str(), u8::from(catalog.source == source)));
+    }
+    body.push_str(&format!("# TYPE agent_controller_catalog_sync_ok gauge\nagent_controller_catalog_sync_ok {}\n", u8::from(catalog.error.is_none())));
+    if let Some(age) = catalog.age {
+        body.push_str(&format!("# TYPE agent_controller_catalog_age_seconds gauge\nagent_controller_catalog_age_seconds {}\n", age.as_secs()));
     }
     for (name, value) in [("events", snapshot.events), ("plans", snapshot.plans), ("claims", snapshot.claims), ("blocked", snapshot.blocked), ("redeliveries", snapshot.redeliveries)] {
         body.push_str(&format!("# TYPE agent_controller_{name}_total counter\nagent_controller_{name}_total {value}\n"));
@@ -1136,6 +1149,11 @@ impl PlatformTaskClient {
         })
     }
 
+    /// A client for a given platform, for callers that do not read the environment.
+    pub fn new(base_url: &str, bearer_token: &str) -> anyhow::Result<Self> {
+        Ok(Self { http: reqwest::Client::builder().build()?, base_url: base_url.trim_end_matches('/').into(), bearer_token: bearer_token.into() })
+    }
+
     /// Uses the platform's atomic claim endpoint; a conflict is a normal
     /// race with an external worker and is returned to the caller unchanged.
     pub async fn claim_task(&self, repo_id: &str, task_id: &str) -> anyhow::Result<ClaimedTask> {
@@ -1542,6 +1560,8 @@ impl RuntimeConfig {
                     | agent_controller_core::DispatchMode::Mixed
             )
             && profile_catalog.is_none()
+            // The platform's own catalog can stand in for a bootstrap one.
+            && PlatformTaskClient::from_env().is_none()
         {
             return Err(ConfigError::MissingProfileCatalog);
         }
@@ -2004,6 +2024,13 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
             None
         });
     let metrics = Arc::new(ControllerMetrics::default());
+    // The catalog dispatch reads: the bootstrap from the environment until the
+    // platform has one, then the platform's, polled without a restart.
+    metrics.catalog.seed_env(config.profile_catalog.clone());
+    if let Some(client) = &task_client {
+        let seconds = std::env::var("APP_AGENT_CONTROLLER_CATALOG_POLL_SECS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|s| *s > 0).unwrap_or(30);
+        catalog_sync::spawn_poller(Arc::clone(&metrics.catalog), client.clone(), Duration::from_secs(seconds));
+    }
     let observability = start_observability_server(Arc::clone(&metrics)).await?;
     metrics.set_state(ControllerState::Idle);
     let mut reconcile_tick = tokio::time::interval(config.reconcile_interval);
@@ -2032,7 +2059,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                 metrics.blocked();
                                 tracing::warn!(%error, "managed Job reconciliation is blocked");
                             }
-                            if let Some(catalog) = &config.profile_catalog {
+                            let catalog_now = metrics.catalog.current();
+                            if let Some(catalog) = &catalog_now {
                                 let worker_platform_base_url = std::env::var(
                                     "APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL",
                                 )
@@ -2110,7 +2138,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             // platform recovery data; the event supplies the
                             // repository scope needed by later reconciliation.
                             resumed.repo_id = recovery.repo_id.clone();
-                            let Some(catalog) = &config.profile_catalog else {
+                            let catalog_now = metrics.catalog.current();
+                            let Some(catalog) = &catalog_now else {
                                 metrics.set_state(ControllerState::Waiting);
                                 metrics.blocked();
                                 tracing::warn!(run_id = %resumed.run_id, "checkpoint recovery blocked: profile catalog is not configured");
@@ -2205,7 +2234,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                     if plan.decision == agent_controller_core::DispatchDecision::ManagedWorker
                         && let Some(client) = &task_client
                     {
-                        let Some(catalog) = &config.profile_catalog else {
+                        let catalog_now = metrics.catalog.current();
+                        let Some(catalog) = &catalog_now else {
                             tracing::warn!(task_id = %plan.task_id, "managed dispatch blocked: profile catalog is not configured");
                             continue;
                         };
