@@ -75,7 +75,9 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
             Some(ModelDeployment {
                 id: e.slug.clone(),
                 version: e.version as u32,
-                provider: provider.slug.clone(),
+                // The controller's `provider` is the kind of provider (which transport
+                // adapter speaks to it), not the platform's name for the entity.
+                provider: text(&provider.body, "kind"),
                 model_id: text(&e.body, "model_id"),
                 base_url: text(&provider.body, "base_url"),
                 compatibility_profile: text(&e.body, "compatibility_profile"),
