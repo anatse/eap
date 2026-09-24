@@ -36,6 +36,19 @@ pub struct ConversationEvent {
     pub created_at: DateTime<Utc>,
 }
 
+/// A question a human asked an explorer inside a conversation, and the agent
+/// task that answers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExploreRequest {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub agent_task_id: Uuid,
+    pub client_event_id: String,
+    pub requested_by: String,
+    pub question: String,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewConversationSession {
     pub repo_id: RepoId,
@@ -55,17 +68,28 @@ pub struct NewConversationEvent {
 }
 
 /// The one guard both plain-append surfaces (REST `POST .../events`, MCP
-/// `append_conversation_event`) run before storing an event. A typed
-/// clarification/approval/risk/acceptance action is stored as
-/// `kind: "request"` with an `"action"` key -- and only the action
-/// endpoints check the exact `intent_sha`/`spec_sha` and the session
-/// owner. Letting the plain endpoint store the same shape would make that
-/// gate optional: a direct call writes the "approval" with no check at
-/// all. So the shape is reserved for the gated path.
-pub fn refuse_typed_action_on_plain_append(kind: &str, payload: &Value) -> Result<()> {
+/// `append_conversation_event`) run before storing an event. Two payload
+/// shapes carry a claim only the platform may make, so a plain append may not
+/// carry them:
+///
+/// - A typed clarification/approval/risk/acceptance action is stored as
+///   `kind: "request"` with an `"action"` key -- and only the action
+///   endpoints check the exact `intent_sha`/`spec_sha` and the session owner.
+///   Letting the plain endpoint store the same shape would make that gate
+///   optional: a direct call writes the "approval" with no check at all.
+/// - `"agent_run_id"` says "an Agent Run wrote this". Only
+///   `publish_explore_result` may write it, after checking that run is the one
+///   answering a question asked in this very session; anyone else typing it
+///   would be forging an agent's answer.
+pub fn refuse_reserved_shapes_on_plain_append(kind: &str, payload: &Value) -> Result<()> {
     if kind == "request" && payload.get("action").is_some() {
         return Err(Error::InvalidInput(
             "a typed conversation action (clarification/approval/risk_approval/acceptance) must be submitted through the action endpoint, not appended as a plain event".to_string(),
+        ));
+    }
+    if payload.get("agent_run_id").is_some() {
+        return Err(Error::InvalidInput(
+            "agent_run_id marks an event written by an Agent Run and is set only by the platform when a run publishes; it cannot be part of a plain event".to_string(),
         ));
     }
     Ok(())
@@ -83,6 +107,14 @@ pub trait ConversationRepository: Send + Sync {
     /// original event with `inserted = false`, never a second sequence.
     async fn append_event(&self, input: NewConversationEvent) -> Result<(ConversationEvent, bool)>;
     async fn list_events(&self, session_id: Uuid, after_sequence: i64, limit: i64) -> Result<Vec<ConversationEvent>>;
+    /// Links a session to the agent task that answers a question asked in it.
+    /// Idempotent per `(session_id, client_event_id)`: the same question asked
+    /// again returns the first request (`inserted = false`), never a second task.
+    async fn create_explore_request(&self, session_id: Uuid, agent_task_id: Uuid, client_event_id: &str, requested_by: &str, question: &str) -> Result<(ExploreRequest, bool)>;
+    async fn find_explore_request(&self, session_id: Uuid, client_event_id: &str) -> Result<Option<ExploreRequest>>;
+    /// The session a task publishes into -- how a run is allowed to write to
+    /// a conversation at all.
+    async fn explore_request_for_task(&self, agent_task_id: Uuid) -> Result<Option<ExploreRequest>>;
 }
 
 pub struct PostgresConversationRepository {
@@ -148,6 +180,31 @@ fn event(row: EventRow) -> ConversationEvent {
         created_at: row.created_at,
     }
 }
+
+#[derive(sqlx::FromRow)]
+struct ExploreRow {
+    id: Uuid,
+    session_id: Uuid,
+    agent_task_id: Uuid,
+    client_event_id: String,
+    requested_by: String,
+    question: String,
+    created_at: DateTime<Utc>,
+}
+
+fn explore(row: ExploreRow) -> ExploreRequest {
+    ExploreRequest {
+        id: row.id,
+        session_id: row.session_id,
+        agent_task_id: row.agent_task_id,
+        client_event_id: row.client_event_id,
+        requested_by: row.requested_by,
+        question: row.question,
+        created_at: row.created_at,
+    }
+}
+
+const EXPLORE_COLUMNS: &str = "id, session_id, agent_task_id, client_event_id, requested_by, question, created_at";
 
 const SESSION_COLUMNS: &str = "id, repo_id, subject, title, intent_sha, spec_sha, status, next_sequence, created_at, updated_at";
 const EVENT_COLUMNS: &str = "id, session_id, sequence, client_event_id, kind, actor_subject, payload, created_at";
@@ -248,5 +305,50 @@ impl ConversationRepository for PostgresConversationRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to list conversation events: {e}")))?;
         Ok(rows.into_iter().map(event).collect())
+    }
+    async fn create_explore_request(&self, session_id: Uuid, agent_task_id: Uuid, client_event_id: &str, requested_by: &str, question: &str) -> Result<(ExploreRequest, bool)> {
+        let inserted: Option<ExploreRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO conversation_explore_request (session_id, agent_task_id, client_event_id, requested_by, question) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (session_id, client_event_id) DO NOTHING RETURNING {EXPLORE_COLUMNS}"
+        )))
+        .bind(session_id)
+        .bind(agent_task_id)
+        .bind(client_event_id)
+        .bind(requested_by)
+        .bind(question)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to record the explore request: {e}")))?;
+        if let Some(row) = inserted {
+            return Ok((explore(row), true));
+        }
+        let existing = self
+            .find_explore_request(session_id, client_event_id)
+            .await?
+            .ok_or_else(|| Error::Other("explore request vanished after a conflicting insert".to_string()))?;
+        Ok((existing, false))
+    }
+
+    async fn find_explore_request(&self, session_id: Uuid, client_event_id: &str) -> Result<Option<ExploreRequest>> {
+        let row: Option<ExploreRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {EXPLORE_COLUMNS} FROM conversation_explore_request WHERE session_id = $1 AND client_event_id = $2"
+        )))
+        .bind(session_id)
+        .bind(client_event_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the explore request: {e}")))?;
+        Ok(row.map(explore))
+    }
+
+    async fn explore_request_for_task(&self, agent_task_id: Uuid) -> Result<Option<ExploreRequest>> {
+        let row: Option<ExploreRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {EXPLORE_COLUMNS} FROM conversation_explore_request WHERE agent_task_id = $1"
+        )))
+        .bind(agent_task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the explore request for a task: {e}")))?;
+        Ok(row.map(explore))
     }
 }

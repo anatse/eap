@@ -116,6 +116,20 @@
       "submit": "Confirm",
       "cancel": "Cancel",
       "owner_only": "Only the conversation's owner can submit actions, and only for the version it was opened on."
+    },
+    "ask_explorer": "Ask explorer",
+    "ask_explorer_hint": "Ask an explorer this question: it searches the repository and answers here with its sources",
+    "explorer_queued": "Question queued for an explorer run. Its trace, sources and answer will appear here.",
+    "explore": {
+      "explorer": "Explorer",
+      "tool_ok": "{{count}} source(s)",
+      "tool_failed": "failed",
+      "sources": "Sources",
+      "grounded": "{{count}} consulted",
+      "ungrounded": "none consulted",
+      "answer_grounded": "based on sources",
+      "answer_ungrounded": "NOT based on any source",
+      "unverified_summary": "What the model said without consulting a source (unverified)"
     }
   },
   "repo_branch_protection_page": {

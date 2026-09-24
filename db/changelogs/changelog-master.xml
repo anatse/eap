@@ -138,4 +138,5 @@
     <include file="0124-managed-job-intent.sql" relativeToChangelogFile="true"/>
     <include file="0125-conversation.sql" relativeToChangelogFile="true"/>
     <include file="0126-conversation-version.sql" relativeToChangelogFile="true"/>
+    <include file="0127-conversation-explore-request.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
