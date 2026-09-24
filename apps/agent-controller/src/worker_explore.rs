@@ -78,6 +78,15 @@ fn is_schema_fragment(value: &Value) -> bool {
     })
 }
 
+/// A string a model writes to fill a form field rather than to ask for
+/// something: `default`, `none`, an empty string, `<branch>`.
+fn is_placeholder(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| {
+        let text = text.trim().to_lowercase();
+        matches!(text.as_str(), "" | "default" | "none" | "null" | "undefined" | "string" | "n/a" | "nil") || (text.starts_with('<') && text.ends_with('>'))
+    })
+}
+
 /// Argument hygiene for small models, done by the worker rather than hoped
 /// for from the model: keep only the arguments the tool declares, drop the
 /// ones that are just a schema fragment, and if a required one is left
@@ -87,7 +96,8 @@ fn prepare_explore_arguments(spec: &ExploreToolSpec, raw: &Value) -> std::result
     let mut cleaned = serde_json::Map::new();
     if let Some(map) = raw.as_object() {
         for (key, value) in map {
-            if spec.properties.contains(key) && !is_schema_fragment(value) {
+            let placeholder_for_optional = !spec.required.contains(key) && is_placeholder(value);
+            if spec.properties.contains(key) && !is_schema_fragment(value) && !placeholder_for_optional {
                 cleaned.insert(key.clone(), value.clone());
             }
         }
@@ -946,6 +956,23 @@ mod tests {
         let (model, _) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "x"}))), Ok(""), Ok("")]).await;
         let (result, _) = run_explore(explore_config(model, mcp)).await;
         assert!(result.is_err(), "an endless empty model must not be turned into an answer");
+    }
+
+    /// Live stand: asked to read a file, the 1.5B model also sent
+    /// `"ref": "default"`, which no repository has, and the read failed. An
+    /// optional argument holding a placeholder is the model filling a form, not
+    /// asking for something; it is dropped so the tool's own default applies.
+    #[test]
+    fn an_optional_argument_that_is_only_a_placeholder_is_dropped_but_a_real_one_is_kept() {
+        use super::{prepare_explore_arguments, ExploreToolSpec};
+        let spec = ExploreToolSpec { properties: ["path".to_owned(), "ref".to_owned(), "limit".to_owned()].into(), required: vec!["path".to_owned()] };
+        for placeholder in ["default", "Default", "none", "null", "", "string", "<branch>", "N/A"] {
+            let cleaned = prepare_explore_arguments(&spec, &json!({"path": "probe.txt", "ref": placeholder})).unwrap();
+            assert_eq!(cleaned, json!({"path": "probe.txt"}), "{placeholder:?} must not reach the tool");
+        }
+        assert_eq!(prepare_explore_arguments(&spec, &json!({"path": "probe.txt", "ref": "main", "limit": 5})).unwrap(), json!({"path": "probe.txt", "ref": "main", "limit": 5}));
+        // A required argument is never silently dropped: it is refused with a worked example instead.
+        assert!(prepare_explore_arguments(&spec, &json!({"path": "default"})).is_ok(), "a path literally named default is the model's to choose");
     }
 
     #[test]

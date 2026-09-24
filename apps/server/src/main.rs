@@ -6243,6 +6243,154 @@ rules:
         }
     }
 
+    /// Task 3.3's proof on a REAL model: the same explore path as the test
+    /// above (real worker binary, real MCP, real repository), but the model is
+    /// whatever `EXPLORE_E2E_MODEL_URL` points at. Opt-in, because it needs a
+    /// model server and because a small model is not deterministic:
+    ///
+    /// `EXPLORE_E2E_MODEL_URL=http://host:11434/v1 EXPLORE_E2E_MODEL_ID=qwen2.5-coder:1.5b-instruct \
+    ///  cargo test -p server -- --ignored explore_on_a_real_model --nocapture`
+    ///
+    /// Up to `EXPLORE_E2E_ATTEMPTS` (default 5) tries to get a grounded answer
+    /// that repeats a name only the file contains; then the file is deleted and
+    /// the same question must no longer produce that token or any source.
+    #[tokio::test]
+    #[ignore = "needs a real model server: set EXPLORE_E2E_MODEL_URL"]
+    async fn explore_on_a_real_model_answers_from_a_file_and_stops_citing_it_when_it_is_deleted() {
+        let Ok(model_url) = std::env::var("EXPLORE_E2E_MODEL_URL") else { panic!("set EXPLORE_E2E_MODEL_URL") };
+        let model_id = std::env::var("EXPLORE_E2E_MODEL_ID").unwrap_or_else(|_| "qwen2.5-coder:1.5b-instruct".into());
+        let attempts: usize = std::env::var("EXPLORE_E2E_ATTEMPTS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        const TOKEN: &str = "Bramblewick";
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{port}")).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Explore Real", common::OrgSlug::new(format!("explore_real_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("explore-real-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let bare = state.storage.repo_dir(repo_id);
+        seed_bare_repo(&bare).await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        // Each attempt gets its own agent subject: the gateway's per-subject
+        // rate limit (30 calls, then one per ~50s) would otherwise cut a
+        // multi-attempt session short.
+        let bind_state = state.clone();
+        let app = build_app(state);
+        let serving = app.clone();
+        tokio::spawn(async move { axum::serve(listener, serving).await.unwrap() });
+
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let built = std::process::Command::new(&cargo).args(["build", "-p", "agent-controller", "--bin", "agent-worker"]).status().expect("failed to run cargo");
+        assert!(built.success(), "the agent-worker binary must build");
+        let worker = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("agent-worker");
+
+        // The source: a file whose content only the repository knows.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().join("clone");
+        run_git(&["clone", bare.to_str().unwrap(), work_dir.to_str().unwrap()], "/tmp").await;
+        let dir = work_dir.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        std::fs::write(work_dir.join("probe.txt"), format!("The lighthouse keeper's cat is named {TOKEN}.\n")).unwrap();
+        run_git(&["add", "probe.txt"], dir).await;
+        run_git(&["commit", "-m", "add the probe"], dir).await;
+        run_git(&["push", "origin", "HEAD:main"], dir).await;
+
+        let (_, session) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({})).await;
+        let session_id = session["id"].as_str().unwrap().to_owned();
+        let events_uri = format!("/repos/{}/conversations/{session_id}/events", repo_id.as_uuid());
+
+        // One question, one real worker run; returns the run's events for it.
+        let ask = |client_event_id: String, question: &'static str| {
+            let (app, alice, worker, pool, session_id, events_uri) = (app.clone(), alice.clone(), worker.clone(), pool.clone(), session_id.clone(), events_uri.clone());
+            let (model_url, model_id) = (model_url.clone(), model_id.clone());
+            let bind_state = bind_state.clone();
+            async move {
+                let subject = format!("explore-agent-{}", client_event_id);
+                bind_and_invalidate(&bind_state, org_id, &subject, metadata::Role::Developer, metadata::Effect::Allow).await;
+                let agent = format!("Bearer {}", auth::pat::create_agent(&pool, &subject, "explore agent", None).await.unwrap().token);
+                let (_, before) = get_json_as(&app, Some(&alice), &events_uri).await;
+                let seen = before.as_array().unwrap().len();
+                let (status, asked) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{session_id}/explore", repo_id.as_uuid()), serde_json::json!({ "client_event_id": client_event_id, "question": question })).await;
+                assert_eq!(status, StatusCode::CREATED, "got {asked}");
+                let task_id: Uuid = asked["task_id"].as_str().unwrap().parse().unwrap();
+                let (change_id,): (Uuid,) = sqlx::query_as("SELECT repository_change_id FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+                let session = mcp_initialize(&app).await;
+                let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "explore-real", "agent_task_id": task_id, "repository_change_id": change_id })).await;
+                let run_id = created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("create_agent_run failed: {created}")).to_owned();
+                let grant = created["result"]["structuredContent"]["grant_token"].as_str().unwrap().to_owned();
+                let child = tokio::process::Command::new(&worker)
+                    .env("AGENT_WORKER_MODE", "explore")
+                    .env("AGENT_WORKER_REPOSITORY_ID", repo_id.as_uuid().to_string())
+                    .env("AGENT_WORKER_AGENT_RUN_ID", &run_id)
+                    .env("AGENT_WORKER_TASK_ID", task_id.to_string())
+                    .env("AGENT_WORKER_PLATFORM_URL", format!("http://127.0.0.1:{port}"))
+                    .env("AGENT_WORKER_PLATFORM_TOKEN", &grant)
+                    .env("AGENT_WORKER_MODEL_URL", &model_url)
+                    .env("AGENT_WORKER_MODEL_ID", &model_id)
+                    .env("AGENT_WORKER_MODEL_API_KEY", "not-a-secret")
+                    .env("AGENT_WORKER_MODEL_TOOL_CALL_MODE", "ollama-json-content")
+                    .env("AGENT_WORKER_SKILLS", r#"{"max_chars":4000,"form":"json-call"}"#)
+                    .env("AGENT_WORKER_TASK_PROMPT", question)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("failed to start the worker");
+                let output = tokio::time::timeout(std::time::Duration::from_secs(300), child.wait_with_output()).await.expect("the worker must finish").unwrap();
+                eprintln!("worker exit={:?}\n{}", output.status.code(), String::from_utf8_lossy(&output.stdout));
+                let (_, after) = get_json_as(&app, Some(&alice), &events_uri).await;
+                after.as_array().unwrap()[seen..].to_vec()
+            }
+        };
+        let question = "What is the name of the lighthouse keeper's cat, according to probe.txt? Read the file with get_file_content.";
+
+        // 1. The file exists: a real model, a real read, an answer that carries the file's token.
+        let mut good = None;
+        for attempt in 1..=attempts {
+            let events = ask(format!("real-a{attempt}"), question).await;
+            let text = events.iter().rev().find(|e| e["kind"] == "message" && e["payload"]["role"] == "agent").map(|e| e["payload"]["text"].as_str().unwrap_or("").to_owned()).unwrap_or_default();
+            let provenance = events.iter().find(|e| e["kind"] == "provenance").cloned();
+            let read = events.iter().any(|e| e["kind"] == "tool" && e["payload"]["name"] == "mcp__get_file_content" && e["payload"]["ok"] == true);
+            let cites = provenance.as_ref().is_some_and(|p| p["payload"]["grounded"] == true && p["payload"]["sources"].as_array().is_some_and(|s| s.iter().any(|x| x["reference"] == "probe.txt")));
+            eprintln!("attempt {attempt}: read={read} cites={cites} token_in_answer={} answer={text:?}", text.contains(TOKEN));
+            if read && cites && text.contains(TOKEN) {
+                good = Some(text);
+                break;
+            }
+        }
+        let first_answer = good.unwrap_or_else(|| panic!("no attempt in {attempts} produced a grounded answer that carries the file's token: the model or the loop is not up to it"));
+
+        // 2. The file is deleted. The token must not come back, nothing may be
+        // cited, and at least one attempt must have really tried to read the
+        // file and been refused -- otherwise the model merely did not look, and
+        // that proves nothing about the source.
+        run_git(&["rm", "probe.txt"], dir).await;
+        run_git(&["commit", "-m", "delete the probe"], dir).await;
+        run_git(&["push", "origin", "HEAD:main"], dir).await;
+        let mut read_and_refused = false;
+        for attempt in 1..=attempts {
+            let events = ask(format!("real-b{attempt}"), question).await;
+            let text = events.iter().rev().find(|e| e["kind"] == "message" && e["payload"]["role"] == "agent").map(|e| e["payload"]["text"].as_str().unwrap_or("").to_owned()).unwrap_or_default();
+            let cited: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "provenance").flat_map(|e| e["payload"]["sources"].as_array().into_iter().flatten()).collect();
+            let grounded = events.iter().any(|e| e["kind"] == "provenance" && e["payload"]["grounded"] == true);
+            let refused = events.iter().any(|e| e["kind"] == "tool" && e["payload"]["name"] == "mcp__get_file_content" && e["payload"]["ok"] == false);
+            eprintln!("after deletion, attempt {attempt}: read_refused={refused} grounded={grounded} cited={cited:?} answer={text:?}");
+            assert!(!text.contains(TOKEN), "the deleted file's content came back: {text}");
+            assert!(cited.is_empty() && !grounded, "a deleted file must not be cited or grounded: {events:?}");
+            assert_ne!(text, first_answer, "the answer must change when the source is deleted");
+            if refused {
+                read_and_refused = true;
+                break;
+            }
+        }
+        assert!(read_and_refused, "no attempt after the deletion tried to read the file: the model never looked, so the deletion was not tested");
+    }
+
     /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):
     /// the "два агента одного владельца" scenario, exercised for real
     /// over both REST and MCP -- two different agent grants owned by the
