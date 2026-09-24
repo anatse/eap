@@ -8343,6 +8343,34 @@ impl AgentGateway {
             return Err(McpError::invalid_request("conversation action version does not match the session", None));
         }
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        if params.action == "approval" && params.payload.get("new_intent_sha").is_some() {
+            let object = params.payload.as_object().ok_or_else(|| McpError::invalid_request("approval payload must be an object", None))?;
+            let new_intent_sha = object.get("new_intent_sha").and_then(serde_json::Value::as_str).unwrap_or_default().trim();
+            let new_spec_sha = object.get("new_spec_sha").and_then(serde_json::Value::as_str).unwrap_or_default().trim();
+            let clarification_event_id = object.get("clarification_event_id").and_then(serde_json::Value::as_str).ok_or_else(|| McpError::invalid_request("clarification_event_id is required", None))?.parse::<Uuid>().map_err(|_| McpError::invalid_request("clarification_event_id must be a UUID", None))?;
+            if new_intent_sha.is_empty() || new_spec_sha.is_empty() || (new_intent_sha == params.intent_sha && new_spec_sha == params.spec_sha) {
+                return Err(McpError::invalid_request("approval must name a different non-empty new intent/spec version", None));
+            }
+            let events = conversations.list_events(params.session_id, 0, 200).await.map_err(Self::map_conversation_error)?;
+            let clarification = events.iter().find(|event| event.id == clarification_event_id).ok_or_else(|| McpError::invalid_request("clarification event is not in this conversation", None))?;
+            if clarification.kind != "request" || clarification.payload.get("action").and_then(serde_json::Value::as_str) != Some("clarification") {
+                return Err(McpError::invalid_request("approval must reference a typed clarification request", None));
+            }
+            let task_ids = object.get("applicable_task_ids").and_then(serde_json::Value::as_array).ok_or_else(|| McpError::invalid_request("applicable_task_ids is required", None))?.iter().map(|value| value.as_str().ok_or_else(|| McpError::invalid_request("applicable_task_ids must contain UUID strings", None))?.parse::<Uuid>().map_err(|_| McpError::invalid_request("applicable_task_ids must contain UUID strings", None))).collect::<Result<Vec<_>, _>>()?;
+            if task_ids.is_empty() { return Err(McpError::invalid_request("applicable_task_ids must not be empty", None)); }
+            for task_id in &task_ids {
+                let task = self.agent_tasks.get(*task_id).await.map_err(|error| McpError::invalid_request(error.to_string(), None))?;
+                if task.repo_id != repo_id || task.status != AgentTaskStatus::Blocked {
+                    return Err(McpError::invalid_request(format!("task {task_id} is not a blocked task in this repository"), None));
+                }
+            }
+            let changed_paths = object.get("changed_paths").and_then(serde_json::Value::as_array).map(|paths| paths.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
+            let impact = self.impact_analysis.analyze(&claims, repo_id, &changed_paths).await.map_err(|error| McpError::invalid_request(error.to_string(), None))?;
+            let impact = serde_json::to_value(impact).map_err(|error| McpError::internal_error(format!("failed to serialize impact analysis: {error}"), None))?;
+            let (event, _, inserted) = conversations.approve_version(params.session_id, &params.intent_sha, &params.spec_sha, new_intent_sha, new_spec_sha, &claims.subject, &params.client_event_id, Some(clarification_event_id), &impact, &task_ids).await.map_err(Self::map_conversation_error)?;
+            if inserted { for task_id in &task_ids { self.agent_tasks.reopen_for_new_attempt(*task_id).await.map_err(|error| McpError::invalid_request(error.to_string(), None))?; } }
+            return Ok(Json(event.into()));
+        }
         let payload = serde_json::json!({
             "action": params.action,
             "intent_sha": params.intent_sha,

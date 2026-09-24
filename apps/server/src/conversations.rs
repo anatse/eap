@@ -9,7 +9,7 @@ use axum::{
     Json,
 };
 use common::{Error, RepoId};
-use metadata::{AgentTaskPriority, ConversationEvent, ConversationRepository, ConversationSession, NewConversationEvent, NewConversationSession};
+use metadata::{AgentTaskPriority, ConversationEvent, ConversationSession, NewConversationEvent, NewConversationSession};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::VecDeque, convert::Infallible, time::Duration};
@@ -334,10 +334,114 @@ pub async fn submit_action(
     if request.client_event_id.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "client_event_id must not be empty").into_response());
     }
+    // A retried versioned approval may arrive after the session pointer has
+    // advanced. Return the original durable event before applying the new
+    // version CAS; otherwise a network retry would look like a stale action.
+    if let Some(existing) = state
+        .conversations
+        .list_events(session_id, 0, 200)
+        .await
+        .map_err(error_response)?
+        .into_iter()
+        .find(|event| event.client_event_id == request.client_event_id)
+    {
+        let same_action = existing.actor_subject == claims.subject
+            && existing.kind == "request"
+            && existing.payload.get("action").and_then(Value::as_str) == Some(request.action.as_str())
+            && existing.payload.get("intent_sha").and_then(Value::as_str)
+                == Some(if request.action.as_str() == "approval" { request.payload.get("new_intent_sha").and_then(Value::as_str).unwrap_or(request.intent_sha.as_str()) } else { request.intent_sha.as_str() })
+            && existing.payload.get("spec_sha").and_then(Value::as_str)
+                == Some(if request.action.as_str() == "approval" { request.payload.get("new_spec_sha").and_then(Value::as_str).unwrap_or(request.spec_sha.as_str()) } else { request.spec_sha.as_str() });
+        if same_action {
+            return Ok((StatusCode::OK, Json(existing.into())));
+        }
+        return Err((StatusCode::CONFLICT, "client_event_id was already used for another event").into_response());
+    }
     if session.intent_sha.as_deref() != Some(request.intent_sha.as_str())
         || session.spec_sha.as_deref() != Some(request.spec_sha.as_str())
     {
         return Err((StatusCode::CONFLICT, "conversation action version does not match the session").into_response());
+    }
+
+    // A clarification approval is the only action that may advance the
+    // conversation version. The old pair stays the request's CAS fence;
+    // the new pair is explicit payload, never inferred from free text.
+    if matches!(request.action, ConversationAction::Approval)
+        && request.payload.get("new_intent_sha").is_some()
+    {
+        let object = request.payload.as_object().ok_or_else(|| (StatusCode::BAD_REQUEST, "approval payload must be an object").into_response())?;
+        let new_intent_sha = object.get("new_intent_sha").and_then(Value::as_str).unwrap_or_default().trim();
+        let new_spec_sha = object.get("new_spec_sha").and_then(Value::as_str).unwrap_or_default().trim();
+        let clarification_event_id = object
+            .get("clarification_event_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "clarification_event_id is required").into_response())?
+            .parse::<Uuid>()
+            .map_err(|_| (StatusCode::BAD_REQUEST, "clarification_event_id must be a UUID").into_response())?;
+        if new_intent_sha.is_empty() || new_spec_sha.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "new_intent_sha and new_spec_sha are required").into_response());
+        }
+        if new_intent_sha == request.intent_sha && new_spec_sha == request.spec_sha {
+            return Err((StatusCode::BAD_REQUEST, "new approval version must differ from the current version").into_response());
+        }
+        let events = state.conversations.list_events(session_id, 0, 200).await.map_err(error_response)?;
+        let clarification = events.iter().find(|event| event.id == clarification_event_id).ok_or_else(|| (StatusCode::CONFLICT, "clarification event is not in this conversation").into_response())?;
+        let clarification_is_typed = clarification.kind == "request"
+            && clarification.payload.get("action").and_then(Value::as_str) == Some("clarification");
+        if !clarification_is_typed {
+            return Err((StatusCode::CONFLICT, "approval must reference a typed clarification request").into_response());
+        }
+        let task_ids = object
+            .get("applicable_task_ids")
+            .and_then(Value::as_array)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "applicable_task_ids is required").into_response())?
+            .iter()
+            .map(|value| value.as_str().ok_or_else(|| (StatusCode::BAD_REQUEST, "applicable_task_ids must contain UUID strings").into_response())?.parse::<Uuid>().map_err(|_| (StatusCode::BAD_REQUEST, "applicable_task_ids must contain UUID strings").into_response()))
+            .collect::<Result<Vec<_>, Response>>()?;
+        if task_ids.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "applicable_task_ids must not be empty").into_response());
+        }
+        for task_id in &task_ids {
+            let task = state.agent_tasks.get(*task_id).await.map_err(error_response)?;
+            if task.repo_id != RepoId::new(repo_id) || task.status != metadata::AgentTaskStatus::Blocked {
+                return Err((StatusCode::CONFLICT, format!("task {task_id} is not a blocked task in this repository")).into_response());
+            }
+        }
+        let changed_paths = object
+            .get("changed_paths")
+            .and_then(Value::as_array)
+            .map(|paths| paths.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let analyzer = agentgw::ImpactAnalysis::new(
+            state.authorizer.clone(),
+            state.metadata.clone(),
+            state.architecture.clone(),
+            state.git_backend.clone(),
+        );
+        let impact = analyzer
+            .analyze(&claims, RepoId::new(repo_id), &changed_paths)
+            .await
+            .map_err(error_response)?;
+        let impact = serde_json::to_value(impact).map_err(|error| error_response(Error::Other(format!("failed to serialize impact analysis: {error}"))))?;
+        let (event, _, inserted) = state.conversations.approve_version(
+            session_id,
+            &request.intent_sha,
+            &request.spec_sha,
+            new_intent_sha,
+            new_spec_sha,
+            &claims.subject,
+            &request.client_event_id,
+            Some(clarification_event_id),
+            &impact,
+            &task_ids,
+        ).await.map_err(error_response)?;
+        if inserted {
+            for task_id in &task_ids {
+                let task = state.agent_tasks.reopen_for_new_attempt(*task_id).await.map_err(error_response)?;
+                crate::agent_tasks::publish_task_status_changed(&state, &task, "open").await;
+            }
+        }
+        return Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())));
     }
     let payload = serde_json::json!({
         "action": request.action.as_str(),

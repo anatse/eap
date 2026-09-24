@@ -207,6 +207,11 @@ pub trait AgentTaskRepository: Send + Sync {
     /// approved intent; it is idempotent for an already-blocked task.
     async fn block(&self, id: Uuid, claimant: &str) -> Result<AgentTask>;
 
+    /// `blocked -> open` for a human-approved new intent/spec attempt. The
+    /// old run remains historical; only a task explicitly named by the
+    /// approval can become claimable again.
+    async fn reopen_for_new_attempt(&self, id: Uuid) -> Result<AgentTask>;
+
     /// `in_progress -> open`, clearing `claimed_by`/`claimed_at`.
     /// `Conflict` if not `in_progress`, or if `claimed_by` isn't
     /// `claimant` (only the current claimant may release their own
@@ -612,6 +617,18 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             Some(row) => row_to_task(row),
             None => Err(claim_conflict_reason(&self.pool, id, claimant, "be blocked").await),
         }
+    }
+
+    async fn reopen_for_new_attempt(&self, id: Uuid) -> Result<AgentTask> {
+        let query = format!(
+            "UPDATE agent_task SET status = 'open', claimed_by = NULL, claimed_at = NULL, updated_at = now() WHERE id = $1 AND status = 'blocked' RETURNING {TASK_COLUMNS}"
+        );
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        row_to_task(row.ok_or_else(|| Error::Conflict(format!("agent task {id} is not blocked")))?)
     }
 
     async fn release(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {

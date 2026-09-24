@@ -36,6 +36,21 @@ pub struct ConversationEvent {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConversationVersionApproval {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub previous_intent_sha: Option<String>,
+    pub previous_spec_sha: Option<String>,
+    pub intent_sha: String,
+    pub spec_sha: String,
+    pub approved_by: String,
+    pub clarification_event_id: Option<Uuid>,
+    pub impact: Value,
+    pub applicable_task_ids: Vec<Uuid>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// A question a human asked an explorer inside a conversation, and the agent
 /// task that answers it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +121,23 @@ pub trait ConversationRepository: Send + Sync {
     /// Returns `(event, inserted)`. A duplicate client event returns the
     /// original event with `inserted = false`, never a second sequence.
     async fn append_event(&self, input: NewConversationEvent) -> Result<(ConversationEvent, bool)>;
+    /// Atomically records approval of a new exact version, advances the
+    /// session pointer, and preserves the previous version in immutable
+    /// history. The returned task ids are only a plan; callers must still
+    /// reopen each task with its own CAS before dispatching a new attempt.
+    async fn approve_version(
+        &self,
+        session_id: Uuid,
+        expected_intent_sha: &str,
+        expected_spec_sha: &str,
+        intent_sha: &str,
+        spec_sha: &str,
+        approved_by: &str,
+        client_event_id: &str,
+        clarification_event_id: Option<Uuid>,
+        impact: &Value,
+        applicable_task_ids: &[Uuid],
+    ) -> Result<(ConversationEvent, ConversationVersionApproval, bool)>;
     async fn list_events(&self, session_id: Uuid, after_sequence: i64, limit: i64) -> Result<Vec<ConversationEvent>>;
     /// Links a session to the agent task that answers a question asked in it.
     /// Idempotent per `(session_id, client_event_id)`: the same question asked
@@ -153,6 +185,21 @@ struct EventRow {
     created_at: DateTime<Utc>,
 }
 
+#[derive(sqlx::FromRow)]
+struct ApprovalRow {
+    id: Uuid,
+    session_id: Uuid,
+    previous_intent_sha: Option<String>,
+    previous_spec_sha: Option<String>,
+    intent_sha: String,
+    spec_sha: String,
+    approved_by: String,
+    clarification_event_id: Option<Uuid>,
+    impact: Value,
+    applicable_task_ids: Vec<Uuid>,
+    created_at: DateTime<Utc>,
+}
+
 fn session(row: SessionRow) -> ConversationSession {
     ConversationSession {
         id: row.id,
@@ -177,6 +224,22 @@ fn event(row: EventRow) -> ConversationEvent {
         kind: row.kind,
         actor_subject: row.actor_subject,
         payload: row.payload,
+        created_at: row.created_at,
+    }
+}
+
+fn approval(row: ApprovalRow) -> ConversationVersionApproval {
+    ConversationVersionApproval {
+        id: row.id,
+        session_id: row.session_id,
+        previous_intent_sha: row.previous_intent_sha,
+        previous_spec_sha: row.previous_spec_sha,
+        intent_sha: row.intent_sha,
+        spec_sha: row.spec_sha,
+        approved_by: row.approved_by,
+        clarification_event_id: row.clarification_event_id,
+        impact: row.impact,
+        applicable_task_ids: row.applicable_task_ids,
         created_at: row.created_at,
     }
 }
@@ -294,6 +357,143 @@ impl ConversationRepository for PostgresConversationRepository {
         Ok((event(row), false))
     }
 
+    async fn approve_version(
+        &self,
+        session_id: Uuid,
+        expected_intent_sha: &str,
+        expected_spec_sha: &str,
+        intent_sha: &str,
+        spec_sha: &str,
+        approved_by: &str,
+        client_event_id: &str,
+        clarification_event_id: Option<Uuid>,
+        impact: &Value,
+        applicable_task_ids: &[Uuid],
+    ) -> Result<(ConversationEvent, ConversationVersionApproval, bool)> {
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(format!("failed to start version approval transaction: {e}")))?;
+        let session: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
+            "SELECT intent_sha, spec_sha, next_sequence FROM conversation_session WHERE id = $1 FOR UPDATE",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to lock conversation session: {e}")))?;
+        let (current_intent, current_spec, next_sequence) = session.ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
+        // Idempotency is checked before the current-version CAS: a retry can
+        // legitimately arrive after the first request advanced the pointer.
+        if let Some(row) = sqlx::query_as::<_, EventRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {EVENT_COLUMNS} FROM conversation_event WHERE session_id = $1 AND client_event_id = $2"
+        )))
+        .bind(session_id)
+        .bind(client_event_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to inspect duplicate approval: {e}")))?
+        {
+            let same = row.actor_subject == approved_by
+                && row.kind == "request"
+                && row.payload.get("action").and_then(Value::as_str) == Some("approval")
+                && row.payload.get("intent_sha").and_then(Value::as_str) == Some(intent_sha)
+                && row.payload.get("spec_sha").and_then(Value::as_str) == Some(spec_sha);
+            if !same {
+                return Err(Error::Conflict(format!("client_event_id {client_event_id:?} was already used for a different approval")));
+            }
+            let approval_row: ApprovalRow = sqlx::query_as(
+                "SELECT id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, clarification_event_id, impact, applicable_task_ids, created_at FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3",
+            )
+            .bind(session_id)
+            .bind(intent_sha)
+            .bind(spec_sha)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to read duplicate version approval: {e}")))?;
+            let approval = approval(approval_row);
+            tx.commit().await.map_err(|e| Error::Other(format!("failed to commit duplicate version approval: {e}")))?;
+            return Ok((event(row), approval, false));
+        }
+        if current_intent.as_deref() != Some(expected_intent_sha) || current_spec.as_deref() != Some(expected_spec_sha) {
+            return Err(Error::Conflict("conversation approval version is stale".to_string()));
+        }
+        if intent_sha.trim().is_empty() || spec_sha.trim().is_empty() {
+            return Err(Error::InvalidInput("approved intent_sha and spec_sha must not be empty".to_string()));
+        }
+
+        let payload = serde_json::json!({
+            "action": "approval",
+            "intent_sha": intent_sha,
+            "spec_sha": spec_sha,
+            "payload": {
+                "clarification_event_id": clarification_event_id,
+                "previous_intent_sha": current_intent.clone(),
+                "previous_spec_sha": current_spec.clone(),
+                "impact": impact,
+                "applicable_task_ids": applicable_task_ids,
+            }
+        });
+        let inserted_event: Option<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO conversation_event (session_id, sequence, client_event_id, kind, actor_subject, payload) VALUES ($1, $2, $3, 'request', $4, $5) ON CONFLICT (session_id, client_event_id) DO NOTHING RETURNING {EVENT_COLUMNS}"
+        )))
+        .bind(session_id)
+        .bind(next_sequence)
+        .bind(client_event_id)
+        .bind(approved_by)
+        .bind(&payload)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to append version approval event: {e}")))?;
+
+        if let Some(row) = inserted_event {
+            sqlx::query("UPDATE conversation_session SET intent_sha = $2, spec_sha = $3, next_sequence = next_sequence + 1, updated_at = now() WHERE id = $1")
+                .bind(session_id)
+                .bind(intent_sha)
+                .bind(spec_sha)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to advance conversation version: {e}")))?;
+            let approval: ConversationVersionApproval = sqlx::query_as::<_, ApprovalRow>(
+                "INSERT INTO conversation_version_approval (session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, clarification_event_id, impact, applicable_task_ids) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, clarification_event_id, impact, applicable_task_ids, created_at",
+            )
+            .bind(session_id)
+            .bind(current_intent)
+            .bind(current_spec)
+            .bind(intent_sha)
+            .bind(spec_sha)
+            .bind(approved_by)
+            .bind(clarification_event_id)
+            .bind(impact)
+            .bind(applicable_task_ids)
+            .fetch_one(&mut *tx)
+            .await
+            .map(approval)
+            .map_err(|e| Error::Other(format!("failed to persist version approval: {e}")))?;
+            tx.commit().await.map_err(|e| Error::Other(format!("failed to commit version approval: {e}")))?;
+            return Ok((event(row), approval, true));
+        }
+
+        let row: EventRow = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {EVENT_COLUMNS} FROM conversation_event WHERE session_id = $1 AND client_event_id = $2")))
+            .bind(session_id)
+            .bind(client_event_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to read duplicate approval event: {e}")))?
+            .ok_or_else(|| Error::NotFound(format!("conversation event {client_event_id} not found")))?;
+        if row.kind != "request" || row.actor_subject != approved_by || row.payload != payload {
+            return Err(Error::Conflict(format!("client_event_id {client_event_id:?} was already used for a different approval")));
+        }
+        let approval_row: ApprovalRow = sqlx::query_as(
+            "SELECT id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, clarification_event_id, impact, applicable_task_ids, created_at FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3",
+        )
+        .bind(session_id)
+        .bind(intent_sha)
+        .bind(spec_sha)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read duplicate version approval: {e}")))?;
+        let approval = approval(approval_row);
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit duplicate version approval: {e}")))?;
+        Ok((event(row), approval, false))
+    }
+
     async fn list_events(&self, session_id: Uuid, after_sequence: i64, limit: i64) -> Result<Vec<ConversationEvent>> {
         let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {EVENT_COLUMNS} FROM conversation_event WHERE session_id = $1 AND sequence > $2 ORDER BY sequence ASC LIMIT $3"
@@ -350,5 +550,93 @@ impl ConversationRepository for PostgresConversationRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to read the explore request for a task: {e}")))?;
         Ok(row.map(explore))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConversationRepository, NewConversationEvent, NewConversationSession, PostgresConversationRepository};
+    use common::{RepoId, Result};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    async fn repository(pool: &sqlx::PgPool) -> RepoId {
+        let id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(id.as_uuid())
+            .bind(format!("conversation-{id}"))
+            .bind(format!("/tmp/conversation-{id}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn approving_new_version_preserves_history_and_is_idempotent() -> Result<()> {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = repository(&pool).await;
+        let conversations = PostgresConversationRepository::new(pool.clone());
+        let session = conversations
+            .create_session(NewConversationSession {
+                repo_id,
+                subject: "human".to_string(),
+                title: None,
+                intent_sha: Some("intent-v1".to_string()),
+                spec_sha: Some("spec-v1".to_string()),
+            })
+            .await?;
+        let (clarification, _) = conversations
+            .append_event(NewConversationEvent {
+                session_id: session.id,
+                client_event_id: "clarification-1".to_string(),
+                kind: "request".to_string(),
+                actor_subject: "agent".to_string(),
+                payload: json!({"action":"clarification", "intent_sha":"intent-v1", "spec_sha":"spec-v1"}),
+            })
+            .await?;
+        let task_id = Uuid::new_v4();
+        let (event, approval, inserted) = conversations
+            .approve_version(
+                session.id,
+                "intent-v1",
+                "spec-v1",
+                "intent-v2",
+                "spec-v2",
+                "human",
+                "approval-1",
+                Some(clarification.id),
+                &json!({"architecture":[],"submodules":[]}),
+                &[task_id],
+            )
+            .await?;
+        assert!(inserted);
+        assert_eq!(event.payload["intent_sha"], "intent-v2");
+        assert_eq!(approval.previous_intent_sha.as_deref(), Some("intent-v1"));
+        assert_eq!(conversations.get_session(session.id).await?.intent_sha.as_deref(), Some("intent-v2"));
+
+        let (_, duplicate, inserted) = conversations
+            .approve_version(
+                session.id,
+                "intent-v1",
+                "spec-v1",
+                "intent-v2",
+                "spec-v2",
+                "human",
+                "approval-1",
+                Some(clarification.id),
+                &json!({"architecture":[],"submodules":[]}),
+                &[task_id],
+            )
+            .await?;
+        assert!(!inserted);
+        assert_eq!(duplicate.id, approval.id);
+        let approvals: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_version_approval WHERE session_id = $1")
+            .bind(session.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(approvals, 1);
+        Ok(())
     }
 }
