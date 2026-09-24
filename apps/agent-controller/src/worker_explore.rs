@@ -165,6 +165,22 @@ fn explore_mcp_tool_allowed(name: &str) -> bool {
     )
 }
 
+/// Where a tool goes in the list the model is shown: search by meaning first,
+/// then reading what a search found, the exact-symbol search last. The same order
+/// is used for the tool definitions and, because the cards are asked for in the
+/// order of what is offered, for the cards.
+fn explore_tool_rank(name: &str) -> u8 {
+    match name.strip_prefix("mcp__").unwrap_or(name) {
+        "semantic_search_specifications" => 0,
+        "semantic_search_architecture" => 1,
+        "semantic_search_files" => 2,
+        "get_requirement" => 3,
+        "get_file_content" => 4,
+        "find_code_references" => 5,
+        _ => 6,
+    }
+}
+
 /// Maps a model-written tool name that differs from an offered one only in
 /// letter case (or a missing `mcp__` prefix) to the real name. Anything else
 /// stays as written and is refused. The candidates are the tools this run was
@@ -420,7 +436,7 @@ impl Worker {
                 }),
             )
             .await;
-        let tools = self
+        let mut tools = self
             .mcp
             .tools()
             .await?
@@ -428,6 +444,10 @@ impl Worker {
             .filter(|tool| tool["function"]["name"].as_str().is_some_and(explore_mcp_tool_allowed))
             .map(compact_explore_tool)
             .collect::<Vec<_>>();
+        // The platform lists tools alphabetically; a small model leans to the first
+        // one it is shown. `sort_by_key` is stable, so tools of equal rank keep the
+        // platform's order.
+        tools.sort_by_key(|tool| explore_tool_rank(tool["function"]["name"].as_str().unwrap_or("")));
         if tools.is_empty() {
             bail!("the platform exposes none of the explore search tools; refusing to answer from nothing");
         }
@@ -771,11 +791,13 @@ mod tests {
             let result = match method {
                 "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
                 "tools/list" => json!({"tools": [
-                    {"name": "semantic_search_files", "description": "Find files in a repository by meaning, not by keyword, using ACL-filtered vector search over the indexed file contents. Returns paths and blob ids. This second sentence is long and only clutters a small model's context.", "inputSchema": {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "properties": {"repo_id": {"type": "string", "format": "uuid"}, "query": {"type": "string", "description": "Natural-language description"}, "limit": {"type": ["integer", "null"], "default": null}}, "required": ["repo_id", "query"]}},
+                    {"name": "find_code_references", "description": "Find real definitions/references of a symbol in an already-indexed repository (see index_repository).", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "query": {"type": "string"}}, "required": ["repo_id", "query"]}},
                     {"name": "get_file_content", "description": "read", "inputSchema": {"type": "object"}},
                     {"name": "get_requirement", "description": "Read one projected OpenSpec requirement by stable or provisional id", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "requirement_key": {"type": "string"}}, "required": ["repo_id", "requirement_key"]}},
-                    {"name": "get_conversation_history", "description": "the worker reads this itself", "inputSchema": {"type": "object"}},
                     {"name": "propose_file_change", "description": "WRITE", "inputSchema": {"type": "object"}},
+                    {"name": "semantic_search_architecture", "description": "Find architecture model elements by meaning.", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "query": {"type": "string"}}, "required": ["repo_id", "query"]}},
+                    {"name": "semantic_search_files", "description": "Find files in a repository by meaning, not by keyword, using ACL-filtered vector search over the indexed file contents. Returns paths and blob ids. This second sentence is long and only clutters a small model's context.", "inputSchema": {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "properties": {"repo_id": {"type": "string", "format": "uuid"}, "query": {"type": "string", "description": "Natural-language description"}, "limit": {"type": ["integer", "null"], "default": null}}, "required": ["repo_id", "query"]}},
+                    {"name": "semantic_search_specifications", "description": "Find OpenSpec requirements by meaning.", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "query": {"type": "string"}}, "required": ["repo_id", "query"]}},
                     {"name": "transition_agent_run", "description": "lifecycle", "inputSchema": {"type": "object"}},
                 ]}),
                 "tools/call" => {
@@ -940,7 +962,7 @@ mod tests {
         let second = requests.lock().unwrap()[1]["messages"].clone();
         let refusal = second.as_array().unwrap().iter().find(|m| m["role"] == "tool").expect("a tool message")["content"].to_string();
         assert!(refusal.contains("mcp__semantic_search_files") && refusal.contains("mcp__get_file_content"), "the tools this run was offered: {refusal}");
-        assert!(!refusal.contains("semantic_search_specifications"), "a tool this run was not offered must not be advertised: {refusal}");
+        assert!(!refusal.contains("propose_file_change") && !refusal.contains("transition_agent_run"), "a tool this run was not offered must not be advertised: {refusal}");
     }
 
     #[tokio::test]
@@ -1340,6 +1362,30 @@ mod tests {
         assert!(requirement_keys("REQ- alone, REQ-AWA (no number), req-awa-001 lowercase").is_empty());
     }
 
+    /// REQ-EAQ-005: the platform lists tools alphabetically and a small model leans
+    /// to the first one it is shown, which put the symbol search ahead of the
+    /// requirement search. The worker offers them general to narrow, and the cards
+    /// come in that same order.
+    #[tokio::test]
+    async fn tools_are_offered_general_to_narrow_and_the_cards_follow_the_same_order() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, requests) = mock_model(vec![Ok("nothing")]).await;
+        let config = with_skills(explore_config(model, mcp), r#"{"max_chars":8000,"form":"json-call"}"#);
+        let (result, _) = run_explore(config).await;
+        result.unwrap();
+        let expected = ["semantic_search_specifications", "semantic_search_architecture", "semantic_search_files", "get_requirement", "get_file_content", "find_code_references"];
+        let offered: Vec<String> = requests.lock().unwrap()[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_owned)).collect();
+        assert_eq!(offered, expected.iter().map(|n| format!("mcp__{n}")).collect::<Vec<_>>(), "the tool list the model gets");
+        let asked = calls.lock().unwrap().iter().find(|(n, _)| n == "get_tool_skills").map(|(_, a)| a.clone()).unwrap();
+        assert_eq!(asked["tools"], json!(expected), "the cards are asked for in the same order: {asked}");
+        let system = system_message(&requests);
+        let position = |name: &str| system.find(&format!("- mcp__{name}:")).unwrap_or_else(|| panic!("no card for {name}: {system}"));
+        assert!(position("semantic_search_specifications") < position("find_code_references"), "the requirement search is shown before the symbol search: {system}");
+        let mut positions: Vec<usize> = expected.iter().map(|n| position(n)).collect();
+        let sorted = { let mut p = positions.clone(); p.sort(); p };
+        assert_eq!(positions.split_off(0), sorted, "the cards appear in the offered order");
+    }
+
     fn with_history(mut config: WorkerConfig, max_chars: usize) -> WorkerConfig {
         config.history_max_chars = Some(max_chars);
         config
@@ -1458,13 +1504,13 @@ mod tests {
         let (result, events) = run_explore(config).await;
         result.unwrap();
         let asked = calls.lock().unwrap().iter().find(|(n, _)| n == "get_tool_skills").map(|(_, a)| a.clone()).expect("skills must be requested");
-        assert_eq!(asked["tools"], json!(["semantic_search_files", "get_file_content", "get_requirement"]), "only tools this run offers: {asked}");
+        assert_eq!(asked["tools"], json!(["semantic_search_specifications", "semantic_search_architecture", "semantic_search_files", "get_requirement", "get_file_content", "find_code_references"]), "only tools this run offers: {asked}");
         assert_eq!(asked["omit_params"], json!(["repo_id"]));
         let system = system_message(&requests);
         assert!(system.contains("mcp__semantic_search_files: Skill text of semantic_search_files."), "{system}");
         assert!(!system.contains("propose_file_change") && !system.contains("transition_agent_run"), "a card for a tool the run does not have: {system}");
         let injected = events.iter().find(|e| e["event"] == "skills_injected").expect("the injection must be visible in the events");
-        assert_eq!(injected["tools"], json!(["mcp__semantic_search_files", "mcp__get_file_content", "mcp__get_requirement"]));
+        assert_eq!(injected["tools"], json!(["mcp__semantic_search_specifications", "mcp__semantic_search_architecture", "mcp__semantic_search_files", "mcp__get_requirement", "mcp__get_file_content", "mcp__find_code_references"]));
         assert_eq!(injected["omitted"], json!([]));
     }
 
@@ -1487,7 +1533,10 @@ mod tests {
         let (result, events) = run_explore(config).await;
         result.unwrap();
         let injected = events.iter().find(|e| e["event"] == "skills_injected").unwrap();
-        assert_eq!(injected["omitted"], json!(["mcp__get_file_content", "mcp__get_requirement"]), "{injected}");
+        // The offered order is the priority order: what fits is the most general
+        // search, and what is cut is named, in that order.
+        assert_eq!(injected["tools"], json!(["mcp__semantic_search_specifications"]), "{injected}");
+        assert_eq!(injected["omitted"], json!(["mcp__semantic_search_architecture", "mcp__semantic_search_files", "mcp__get_requirement", "mcp__get_file_content", "mcp__find_code_references"]), "{injected}");
         assert!(!system_message(&requests).contains("mcp__get_file_content: Skill"), "a dropped card reached the model");
     }
 
