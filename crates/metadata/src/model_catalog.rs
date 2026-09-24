@@ -71,6 +71,8 @@ pub trait ModelCatalogRepository: Send + Sync {
     async fn revision(&self) -> Result<i64>;
 }
 
+/// Shape-only: the fields are read by serde into a validated type, not by callers.
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SecretRefBody {
@@ -79,6 +81,8 @@ struct SecretRefBody {
     version: Option<u32>,
 }
 
+/// Shape-only: the fields are read by serde into a validated type, not by callers.
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProviderBody {
@@ -93,6 +97,8 @@ struct ProviderBody {
     enabled: bool,
 }
 
+/// Shape-only: the fields are read by serde into a validated type, not by callers.
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeploymentBody {
@@ -109,6 +115,8 @@ struct DeploymentBody {
     verification: Option<Value>,
 }
 
+/// Shape-only: the fields are read by serde into a validated type, not by callers.
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuntimeBody {

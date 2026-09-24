@@ -115,6 +115,8 @@ pub struct AppState {
     pub agent_runs: Arc<dyn AgentRunRepository>,
     /// Durable human/agent conversation sessions and append-only protocol events.
     pub conversations: Arc<dyn ConversationRepository>,
+    /// `model-provider-admin`: versioned providers, model deployments and runtimes.
+    pub model_catalog: Arc<dyn metadata::ModelCatalogRepository>,
     /// Pilot Track PT-5: immutable feedback facts routed back to an Agent Run.
     pub agent_run_feedback: Arc<dyn AgentRunFeedbackRepository>,
     /// Pilot Track PT-3: immutable context manifests linked to runs.
