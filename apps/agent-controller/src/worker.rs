@@ -418,7 +418,10 @@ fn parse_ollama_json_tool_call(text: &str) -> Result<Option<ToolCall>> {
     }
     let value: Value = match serde_json::from_str(payload) {
         Ok(value) => value,
-        Err(_) => return Ok(None),
+        Err(_) => match embedded_json_tool_call(payload) {
+            Some(value) => value,
+            None => return Ok(None),
+        },
     };
     let Some(name) = value
         .get("name")
@@ -441,6 +444,23 @@ fn parse_ollama_json_tool_call(text: &str) -> Result<Option<ToolCall>> {
         name: name.into(),
         arguments,
     }))
+}
+
+/// Small models wrap a call in prose or leave a stray character after it.  Take
+/// the first JSON object in the text that looks like a call (a name/function
+/// plus an `arguments` object) and ignore whatever surrounds it.
+fn embedded_json_tool_call(text: &str) -> Option<Value> {
+    text.match_indices('{').find_map(|(start, _)| {
+        let value = serde_json::Deserializer::from_str(&text[start..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()?;
+        let named = value
+            .get("name")
+            .or_else(|| value.get("function"))
+            .is_some_and(Value::is_string);
+        (named && value.get("arguments").is_some()).then_some(value)
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1693,6 +1713,24 @@ mod tests {
         .unwrap();
         assert_eq!(call.name, "mcp__transition_agent_run");
         assert_eq!(call.arguments["status"], "waiting_human");
+    }
+
+    #[test]
+    fn ollama_content_mode_takes_a_fenced_call_out_of_prose_and_ignores_a_stray_brace() {
+        let call = parse_ollama_json_tool_call(
+            "I will look it up first.\n```json\n{\"name\":\"semantic_search_files\",\"arguments\":{\"query\":\"x\"}}}\n```\nThen I answer.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(call.name, "semantic_search_files");
+        assert_eq!(call.arguments["query"], "x");
+    }
+
+    #[test]
+    fn ollama_content_mode_does_not_mistake_prose_or_a_non_call_object_for_a_call() {
+        assert!(parse_ollama_json_tool_call("The answer is {\"a\": 1}.").unwrap().is_none());
+        assert!(parse_ollama_json_tool_call("Use {\"name\":\"x\"} as the label").unwrap().is_none());
+        assert!(parse_ollama_json_tool_call("no json at all").unwrap().is_none());
     }
 
     #[test]
