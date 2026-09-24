@@ -158,6 +158,22 @@ fn explore_mcp_tool_allowed(name: &str) -> bool {
     )
 }
 
+/// Maps a model-written tool name that differs from an allowlisted one only in
+/// letter case (or a missing `mcp__` prefix) to the real name. Anything else
+/// stays as written and is refused by the allowlist.
+fn canonical_explore_tool_name(name: &str) -> Option<&'static str> {
+    const TOOLS: [&str; 5] = [
+        "mcp__semantic_search_files",
+        "mcp__semantic_search_specifications",
+        "mcp__semantic_search_architecture",
+        "mcp__find_code_references",
+        "mcp__get_file_content",
+    ];
+    let bare = name.trim();
+    let bare = bare.strip_prefix("mcp__").or_else(|| bare.strip_prefix("MCP__")).unwrap_or(bare);
+    TOOLS.into_iter().find(|tool| tool["mcp__".len()..].eq_ignore_ascii_case(bare))
+}
+
 /// Cut on a character boundary. The existing `truncate` slices bytes and
 /// would panic inside a multi-byte character (Cyrillic file content).
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -393,8 +409,11 @@ impl Worker {
                 "content": if turn.text.is_empty() { Value::Null } else { Value::String(turn.text.clone()) },
                 "tool_calls": assistant_tool_calls
             }));
-            for call in turn.tool_calls {
+            for mut call in turn.tool_calls {
                 tool_calls += 1;
+                if let Some(canonical) = canonical_explore_tool_name(&call.name) {
+                    call.name = canonical.to_owned();
+                }
                 let mut arguments = call.arguments.clone();
                 let prepared = match specs.get(&call.name) {
                     Some(spec) if explore_mcp_tool_allowed(&call.name) => prepare_explore_arguments(&call.name, spec, &call.arguments),
@@ -920,6 +939,28 @@ mod tests {
         assert_eq!(calls[first_transition].1["status"], "running");
         let first_search = calls.iter().position(|(n, _)| n == "semantic_search_files").expect("a search");
         assert!(first_transition < first_search);
+    }
+
+    /// The stand's 1.5B coder wrote `mcp__Semantic_search_files`. The name is
+    /// only misspelled in case; refusing it produced a run that could never
+    /// ground an answer, while accepting it widens nothing.
+    #[tokio::test]
+    async fn a_tool_name_that_differs_only_in_case_or_prefix_still_reaches_the_allowlisted_tool() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, _) = mock_model(vec![Err(("mcp__Semantic_search_files", json!({"query": "x"}))), Ok("It is in a.rs.")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert!(call_names(&calls).iter().any(|n| n == "semantic_search_files"));
+        assert_eq!(publish_args(&calls).unwrap()["grounded"], true);
+    }
+
+    #[tokio::test]
+    async fn a_case_variant_of_a_write_tool_is_still_refused() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, _) = mock_model(vec![Err(("mcp__Propose_file_change", json!({"new_branch": "x", "files": []}))), Ok("done")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert!(!call_names(&calls).iter().any(|n| n == "propose_file_change"));
     }
 
     #[tokio::test]
