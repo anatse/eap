@@ -91,6 +91,7 @@ mod semantic_architecture_indexer;
 mod semantic_decision_indexer;
 mod verify_trigger;
 mod verification_lease;
+mod dev_verification;
 mod secrets_audit;
 mod server_tls;
 mod ssh_keys;
@@ -1431,6 +1432,8 @@ fn build_app(state: AppState) -> Router {
         .route("/external-operations/due", get(external_operations::list_due))
         .route("/repos/{id}/verification-leases", get(verification_lease::list_leases).post(verification_lease::request_lease))
         .route("/repos/{id}/verification-leases/{lease_id}/release", post(verification_lease::release_lease))
+            .route("/repos/{id}/execution-plans/{plan_id}/dev-verifications", post(dev_verification::start))
+            .route("/repos/{id}/execution-plans/{plan_id}/dev-verifications/{operation_id}", get(dev_verification::status))
         .route("/repos/{id}/agent-runs/{run_id}/feedback", get(agent_runs::get_agent_run_feedback))
         .route("/repos/{id}/agent-runs/{run_id}/policy-evaluations", get(agent_runs::get_agent_run_policy_evaluations))
         .route("/repos/{id}/agent-runs/{run_id}/policy-approvals", post(agent_runs::approve_agent_run_policy))

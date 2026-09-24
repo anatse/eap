@@ -78,7 +78,8 @@ impl JenkinsAdapter {
         if response.status() == StatusCode::NOT_FOUND { return Ok(Self::operation(reference, DeploymentState::Unknown("Jenkins build disappeared".into()), Some(url), None, None)); }
         let body: BuildResponse = response.json().await.map_err(|error| Error::Other(format!("invalid Jenkins build response: {error}")))?;
         let state = if body.building { DeploymentState::Running } else { match body.result.as_deref() { Some("SUCCESS") => DeploymentState::Succeeded, Some("ABORTED") => DeploymentState::Cancelled, Some("FAILURE") | Some("UNSTABLE") => DeploymentState::Failed, Some(other) => DeploymentState::Unknown(other.to_owned()), None => DeploymentState::Unknown("Jenkins build has no result".into()) } };
-        Ok(Self::operation(reference, state, Some(url.clone()), Some(format!("{}/console", url.trim_end_matches('/'))), body.result))
+        let actual = actual_versions(&body.actions);
+        Ok(DeploymentOperation { reference, state, status_url: Some(url.clone()), logs_url: Some(format!("{}/console", url.trim_end_matches('/'))), deployed_versions: actual, message: body.result })
     }
 }
 
@@ -122,11 +123,23 @@ impl DeploymentAdapter for JenkinsAdapter {
 
 #[derive(Debug, Deserialize)] struct QueueResponse { #[serde(default)] cancelled: bool, #[serde(default)] why: Option<String>, executable: Option<Executable> }
 #[derive(Debug, Deserialize)] struct Executable { url: String }
-#[derive(Debug, Deserialize)] struct BuildResponse { #[serde(default)] building: bool, result: Option<String> }
+#[derive(Debug, Deserialize)] struct BuildResponse { #[serde(default)] building: bool, result: Option<String>, #[serde(default)] actions: Vec<Action> }
 #[derive(Debug, Deserialize)] struct JobResponse { #[serde(default)] builds: Vec<Build> }
 #[derive(Debug, Deserialize)] struct Build { url: String, #[serde(default)] actions: Vec<Action> }
 #[derive(Debug, Deserialize)] struct Action { #[serde(default)] parameters: Vec<Parameter> }
 #[derive(Debug, Deserialize)] struct Parameter { name: String, value: Option<String> }
+
+/// Jenkins jobs publish observed deployment facts as parameters named
+/// `PLATFORM_DEPLOYED_<KEY>`.  This keeps the adapter vendor-neutral: a job
+/// that cannot report the actual deployed versions produces an empty map and
+/// the verifier must remain `unknown`, never green.
+fn actual_versions(actions: &[Action]) -> BTreeMap<String, String> {
+    actions.iter().flat_map(|action| action.parameters.iter()).filter_map(|parameter| {
+        let key = parameter.name.strip_prefix("PLATFORM_DEPLOYED_")?.to_ascii_lowercase();
+        let value = parameter.value.clone()?.trim().to_owned();
+        (!key.is_empty() && !value.is_empty()).then_some((key, value))
+    }).collect()
+}
 
 #[cfg(test)]
 mod tests {

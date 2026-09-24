@@ -34,9 +34,9 @@ pub struct VerificationLeaseResponse {
     pub release_reason: Option<String>,
 }
 
-type LeaseRow = (Uuid, Uuid, String, String, Option<Uuid>, i64, String, DateTime<Utc>, Option<DateTime<Utc>>, DateTime<Utc>, Option<DateTime<Utc>>, Option<String>);
+pub(crate) type LeaseRow = (Uuid, Uuid, String, String, Option<Uuid>, i64, String, DateTime<Utc>, Option<DateTime<Utc>>, DateTime<Utc>, Option<DateTime<Utc>>, Option<String>);
 
-fn response(row: LeaseRow) -> VerificationLeaseResponse {
+pub(crate) fn response(row: LeaseRow) -> VerificationLeaseResponse {
     let (id, repo_id, scope_key, holder_change, holder_run_id, fencing_epoch, status, queued_at, acquired_at, deadline_at, released_at, release_reason) = row;
     VerificationLeaseResponse { id, repo_id, scope_key, holder_change, holder_run_id, fencing_epoch, status, queued_at, acquired_at, deadline_at, released_at, release_reason }
 }
