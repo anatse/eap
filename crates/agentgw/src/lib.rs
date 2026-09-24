@@ -10591,7 +10591,7 @@ impl AgentGateway {
 
         // MCP is a second adoption surface, so it enforces the same durable
         // approval and merged-proposal fence as REST.
-        let proposal_source: Uuid = sqlx::query_scalar("SELECT source_repo_id FROM spec_change WHERE system_id = $1 AND slug = $2")
+        let proposal_source: Uuid = sqlx::query_scalar("SELECT repo_id FROM spec_change WHERE system_id = $1 AND slug = $2")
             .bind(params.system_id)
             .bind(&params.slug)
             .fetch_optional(&self.db_pool)
