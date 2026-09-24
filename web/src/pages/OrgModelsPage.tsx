@@ -7,12 +7,15 @@ import {
   type CatalogKind,
   type CatalogSecretRef,
   createCatalogEntity,
+  getDeploymentVerification,
   getOrg,
   listCatalog,
   listCatalogSecrets,
   type OrgSummary,
   putCatalogSecret,
   updateCatalogEntity,
+  type Verification,
+  verifyDeployment,
 } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -66,10 +69,21 @@ export function OrgModelsPage() {
   const [secrets, setSecrets] = useState<CatalogSecretRef[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState>(null);
+  // The standing verification of each deployment's current configuration (null: none stands).
+  const [verifications, setVerifications] = useState<Record<string, Verification | null>>({});
+  const [verifying, setVerifying] = useState<string | null>(null);
+  const [result, setResult] = useState<{ slug: string; verification: Verification } | null>(null);
+  const [enableFor, setEnableFor] = useState<CatalogEntity | null>(null);
 
   async function load() {
     try {
-      setEntities(await listCatalog(orgId));
+      const loaded = await listCatalog(orgId);
+      const standing = await Promise.all(
+        loaded.filter((e) => e.kind === "deployment").map(async (e) => [e.id, await getDeploymentVerification(e.id).catch(() => null)] as const),
+      );
+      // Together, so a row never shows a new state with the previous verdict.
+      setVerifications(Object.fromEntries(standing));
+      setEntities(loaded);
       // The key registry is a separate endpoint; the page still works without it.
       setSecrets(await listCatalogSecrets(orgId).catch(() => []));
     } catch (e) {
@@ -91,7 +105,25 @@ export function OrgModelsPage() {
       await updateCatalogEntity(entity.id, entity.version, { ...entity.body, enabled: !flag(entity.body, "enabled") });
       await load();
     } catch (e) {
+      // Enabling a deployment nobody has verified is refused; offer the two ways forward.
+      if (entity.kind === "deployment" && isVerificationRefusal(e)) setEnableFor(entity);
+      else setError(String(e));
+    }
+  }
+
+  async function runVerify(entity: CatalogEntity): Promise<Verification | null> {
+    setError(null);
+    setVerifying(entity.id);
+    try {
+      const verification = await verifyDeployment(entity.id);
+      setVerifications((v) => ({ ...v, [entity.id]: verification }));
+      setResult({ slug: entity.slug, verification });
+      return verification;
+    } catch (e) {
       setError(String(e));
+      return null;
+    } finally {
+      setVerifying(null);
     }
   }
 
@@ -149,7 +181,9 @@ export function OrgModelsPage() {
             {of("deployment").map((e) => (
               <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
-                extra={e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off")} />
+                extra={e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off")}
+                verification={<VerificationBadge verification={verifications[e.id] ?? null} />}
+                onVerify={() => void runVerify(e)} verifying={verifying === e.id} />
             ))}
           </Section>
           <Section title={t("org_models.runtimes")} onAdd={() => setDialog({ kind: "runtime" })} disabled={of("deployment").length === 0 || of("profile").length === 0} hint={of("profile").length === 0 ? t("org_models.need_profile") : of("deployment").length === 0 ? t("org_models.need_deployment") : undefined}>
@@ -171,6 +205,37 @@ export function OrgModelsPage() {
         </div>
       )}
 
+      {result && <VerificationResultDialog slug={result.slug} verification={result.verification} onClose={() => setResult(null)} />}
+      {enableFor && (
+        <EnableAnywayDialog
+          entity={enableFor}
+          verifying={verifying === enableFor.id}
+          onClose={() => setEnableFor(null)}
+          onVerify={async () => {
+            const verification = await runVerify(enableFor);
+            if (verification?.ok) {
+              // Passed: the refusal no longer applies, so enable it now.
+              try {
+                await updateCatalogEntity(enableFor.id, enableFor.version, { ...enableFor.body, enabled: true });
+                setEnableFor(null);
+                await load();
+              } catch (e) {
+                setError(String(e));
+              }
+            }
+          }}
+          onAccept={async (reason) => {
+            try {
+              await updateCatalogEntity(enableFor.id, enableFor.version, { ...enableFor.body, enabled: true }, { acceptUnverified: true, reason });
+              setEnableFor(null);
+              await load();
+            } catch (e) {
+              setError(String(e));
+              setEnableFor(null);
+            }
+          }}
+        />
+      )}
       {dialog && entities && (
         <EntityDialog orgId={orgId} state={dialog} entities={entities} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void load(); }} />
       )}
@@ -213,7 +278,7 @@ function Section({ title, onAdd, disabled, hint, children }: { title: string; on
   );
 }
 
-function Row({ entity, detail, extra, onEdit, onToggle }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle: () => void }) {
+function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, verifying }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean }) {
   const { t } = useTranslation();
   const enabled = flag(entity.body, "enabled");
   return (
@@ -226,13 +291,101 @@ function Row({ entity, detail, extra, onEdit, onToggle }: { entity: CatalogEntit
         </div>
         <div className="truncate text-xs">{detail}</div>
         {extra && <div className="text-xs text-muted-foreground">{extra}</div>}
+        {verification && <div className="mt-0.5">{verification}</div>}
         <div className="text-xs text-muted-foreground">{t("org_models.changed_by", { who: entity.changed_by })}</div>
       </div>
       <div className="flex items-center gap-2">
+        {onVerify && (
+          <Button size="sm" variant="outline" onClick={onVerify} disabled={verifying}>
+            {verifying ? t("org_models.verifying") : t("org_models.verify")}
+          </Button>
+        )}
         <Button size="sm" variant="ghost" onClick={onToggle}>{enabled ? t("org_models.disable") : t("org_models.enable")}</Button>
         <Button size="sm" variant="outline" onClick={onEdit}><Pencil className="size-3.5" />{t("org_models.edit")}</Button>
       </div>
     </li>
+  );
+}
+
+/// The server's refusal to enable a deployment nobody has verified.
+function isVerificationRefusal(e: unknown): boolean {
+  const message = String(e);
+  return message.includes("HTTP 400") && message.includes("passed verification");
+}
+
+function VerificationBadge({ verification }: { verification: Verification | null }) {
+  const { t } = useTranslation();
+  if (!verification) return <Badge variant="secondary">{t("org_models.not_verified")}</Badge>;
+  if (verification.accepted_by) {
+    return <Badge variant="outline" title={verification.accepted_reason ?? ""}>{t("org_models.accepted_by", { who: verification.accepted_by })}</Badge>;
+  }
+  return verification.ok ? <Badge>{t("org_models.verified")}</Badge> : <Badge variant="destructive">{t("org_models.verification_failed")}</Badge>;
+}
+
+/// Every check with its reason. A passing verdict must show the tool call passed,
+/// not just that the server answered.
+function VerificationResultDialog({ slug, verification, onClose }: { slug: string; verification: Verification; onClose: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{t("org_models.verification_of", { slug })}</DialogTitle>
+        </DialogHeader>
+        <Alert variant={verification.ok ? "default" : "destructive"}>
+          <AlertCircle />
+          <AlertTitle>{verification.ok ? t("org_models.verification_passed") : t("org_models.verification_not_passed")}</AlertTitle>
+        </Alert>
+        <ul className="flex flex-col gap-2 text-sm" data-testid="verification-checks">
+          {verification.checks.map((check) => (
+            <li key={check.name} className="flex gap-2">
+              <span className={check.ok ? "text-green-600" : "text-destructive"} aria-label={check.ok ? "passed" : "failed"}>{check.ok ? "✓" : "✗"}</span>
+              <div>
+                <div className="font-medium">{t(`org_models.check_${check.name}`, { defaultValue: check.name })}</div>
+                <div className="break-words text-xs text-muted-foreground">{check.detail}</div>
+              </div>
+            </li>
+          ))}
+        </ul>
+        {verification.note && <p className="text-xs text-muted-foreground">{verification.note}</p>}
+        <DialogFooter>
+          <Button onClick={onClose}>{t("org_models.close")}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/// Shown when enabling was refused: verify now, or accept the risk on record.
+function EnableAnywayDialog({ entity, verifying, onClose, onVerify, onAccept }: { entity: CatalogEntity; verifying: boolean; onClose: () => void; onVerify: () => Promise<void>; onAccept: (reason: string) => Promise<void> }) {
+  const { t } = useTranslation();
+  const [accept, setAccept] = useState(false);
+  const [reason, setReason] = useState("");
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{t("org_models.enable_needs_verification", { slug: entity.slug })}</DialogTitle>
+        </DialogHeader>
+        <p className="text-sm text-muted-foreground">{t("org_models.enable_needs_verification_hint")}</p>
+        <Button onClick={() => void onVerify()} disabled={verifying}>{verifying ? t("org_models.verifying") : t("org_models.verify_and_enable")}</Button>
+        <div className="flex flex-col gap-2 border-t pt-3">
+          <label className="flex items-center gap-2 text-sm text-destructive">
+            <input type="checkbox" checked={accept} onChange={(e) => setAccept(e.target.checked)} />
+            {t("org_models.accept_risk")}
+          </label>
+          {accept && (
+            <Field label={t("org_models.accept_reason")}>
+              <Input value={reason} onChange={(e) => setReason(e.target.value)} />
+            </Field>
+          )}
+          <Button variant="outline" disabled={!accept || reason.trim() === "" || verifying} onClick={() => void onAccept(reason.trim())}>{t("org_models.enable_anyway")}</Button>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" onClick={onClose}>{t("org_models.cancel")}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -329,7 +482,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
       onSaved();
     } catch (e) {
       const message = String(e);
-      setError(message.includes("HTTP 409") ? t("org_models.stale") : message);
+      setError(message.includes("HTTP 409") ? t("org_models.stale") : isVerificationRefusal(e) ? t("org_models.reverify_needed") : message);
       setBusy(false);
     }
   }
@@ -425,7 +578,11 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
             </>
           )}
 
-          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />{t("org_models.enabled")}</label>
+          {kind === "deployment" && !editing ? (
+            <p className="text-xs text-muted-foreground">{t("org_models.starts_disabled")}</p>
+          ) : (
+            <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />{t("org_models.enabled")}</label>
+          )}
           {needsConfirm && (
             <label className="flex items-center gap-2 text-sm text-destructive"><input type="checkbox" checked={confirmExternal} onChange={(e) => setConfirmExternal(e.target.checked)} />{t("org_models.external_confirm")}</label>
           )}
