@@ -104,6 +104,7 @@ pub(crate) async fn record(state: &AppState, org_id: Uuid, entity: Option<&Catal
         action: action.to_owned(),
         actor: actor.to_owned(),
         occurred_at: chrono::Utc::now().to_rfc3339(),
+        run_id: None,
     };
     let payload = serde_json::to_value(&event).expect("ModelCatalogChanged always serializes");
     let key = entity.map(|e| e.id.to_string()).unwrap_or_else(|| org_id.to_string());
@@ -216,6 +217,7 @@ async fn record_secret(state: &AppState, org_id: Uuid, name: &str, version: Opti
         action: action.to_owned(),
         actor: actor.to_owned(),
         occurred_at: chrono::Utc::now().to_rfc3339(),
+        run_id: None,
     };
     let payload = serde_json::to_value(&event).expect("ModelCatalogChanged always serializes");
     if let Err(error) = outbox::record_event(&state.db_pool, org_id, events::MODEL_CATALOG_CHANGED_TOPIC, &format!("secret:{name}"), &payload).await {
@@ -575,4 +577,76 @@ async fn check_assignment(state: &AppState, org_id: Uuid, kind: CatalogKind, bod
         return Err(error_response(Error::InvalidInput(format!("profile {profile_id} is at version {}; an assignment names its current version", profile.version))));
     }
     Ok(())
+}
+
+// ---- the key of a deployment, for one run (REQ-MPA-003, REQ-APA-006) --------
+
+#[derive(Debug, Deserialize)]
+pub struct ModelCredentialRequest {
+    pub deployment_id: String,
+}
+
+#[derive(Serialize)]
+pub struct ModelCredentialResponse {
+    pub name: String,
+    pub version: i32,
+    pub value: String,
+}
+
+/// The one place the plaintext of a provider key leaves the SecretStore: to the
+/// controller, for one live run, so it can hand it to that run's Job as a
+/// Secret that lives only as long as the run. Refused unless the caller
+/// administers the deployment's organization, the repository belongs to that
+/// organization, the run belongs to the repository and has not ended, and the
+/// deployment's key is one the platform holds. Every resolution is audited with
+/// the run, never with the value.
+pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap, Path((repo_id, run_id)): Path<(Uuid, Uuid)>, Json(request): Json<ModelCredentialRequest>) -> Result<Response, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let deployments = state.model_catalog.list(None, Some(CatalogKind::Deployment)).await.map_err(error_response)?;
+    let deployment = deployments.into_iter().find(|d| d.slug == request.deployment_id).ok_or_else(|| error_response(Error::NotFound(format!("deployment {}", request.deployment_id))))?;
+    let claims = require_admin(&state, claims, deployment.org_id, Some(&deployment)).await?;
+
+    let repo_org: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1").bind(repo_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
+    if repo_org.and_then(|r| r.0) != Some(deployment.org_id) {
+        return Err(error_response(Error::Forbidden("the repository does not belong to the deployment's organization".into())));
+    }
+    let run: Option<(Uuid, String)> = sqlx::query_as("SELECT repo_id, status FROM agent_run WHERE id = $1").bind(run_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
+    match run {
+        Some((run_repo, status)) if run_repo == repo_id && matches!(status.as_str(), "created" | "running") => {}
+        Some((run_repo, _)) if run_repo != repo_id => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+        Some(_) => return Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into()))),
+        None => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+    }
+
+    let provider = provider_body(&state, deployment.org_id, &deployment.body).await?;
+    let secret_ref = &provider["secret_ref"];
+    if secret_ref["store"].as_str() != Some("platform") {
+        return Err(error_response(Error::InvalidInput("the deployment's key is not held by the platform".into())));
+    }
+    let name = secret_ref["name"].as_str().unwrap_or_default().to_owned();
+    let row: Option<(Uuid, i32)> = sqlx::query_as("SELECT secret_id, version FROM catalog_secret WHERE org_id = $1 AND name = $2").bind(deployment.org_id).bind(&name).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
+    let Some((secret_id, version)) = row else {
+        return Err(error_response(Error::NotFound(format!("secret {name}"))));
+    };
+    let value = state.secret_store.resolve(SecretId::new(secret_id)).await.map_err(error_response)?;
+    let value = String::from_utf8(value.as_bytes().to_vec()).map_err(|_| error_response(Error::Other("the stored key is not text".into())))?;
+
+    let event = events::ModelCatalogChanged {
+        org_id: deployment.org_id.to_string(),
+        entity_id: Some(deployment.id.to_string()),
+        kind: Some("secret".to_owned()),
+        slug: Some(name.clone()),
+        version: Some(version),
+        action: "secret_resolved".to_owned(),
+        actor: claims.subject.clone(),
+        occurred_at: chrono::Utc::now().to_rfc3339(),
+        run_id: Some(run_id.to_string()),
+    };
+    let payload = serde_json::to_value(&event).expect("ModelCatalogChanged always serializes");
+    outbox::record_event(&state.db_pool, deployment.org_id, events::MODEL_CATALOG_CHANGED_TOPIC, &format!("resolve:{run_id}"), &payload)
+        .await
+        .map_err(|e| error_response(Error::Other(format!("could not record the resolution: {e}"))))?;
+    let mut response = Json(ModelCredentialResponse { name, version, value }).into_response();
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    Ok(response)
 }

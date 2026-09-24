@@ -378,10 +378,13 @@ pub struct ModelCatalogChanged {
     pub kind: Option<String>,
     pub slug: Option<String>,
     pub version: Option<i32>,
-    /// `created`, `versioned` or `denied`.
+    /// `created`, `versioned`, `denied`, `secret_resolved`, ...
     pub action: String,
     pub actor: String,
     pub occurred_at: String,
+    /// The Agent Run a secret was resolved for, when the action is `secret_resolved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// task-webhooks (REQ-TWH-002/003). One real status transition of one
