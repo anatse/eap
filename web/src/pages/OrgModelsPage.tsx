@@ -26,6 +26,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
 
 /// `model-provider-admin` task 4.1: providers, model deployments and runtimes
@@ -186,7 +187,7 @@ export function OrgModelsPage() {
             {of("deployment").map((e) => (
               <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
-                extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), e.body.history ? t("org_models.history_on") : t("org_models.history_off")].join(" · ")}
+                extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
                 verification={<VerificationBadge verification={verifications[e.id] ?? null} />}
                 onVerify={() => void runVerify(e)} verifying={verifying === e.id} />
             ))}
@@ -521,9 +522,13 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [providerSlug, setProviderSlug] = useState(text(body, "provider") || providers[0]?.slug || "");
   const [modelId, setModelId] = useState(text(body, "model_id"));
   const [compat, setCompat] = useState(text(body, "compatibility_profile") || COMPATIBILITY[0]);
-  const skills = body.skills as { max_chars?: number; form?: string } | null | undefined;
+  const skills = body.skills as { max_chars?: number; form?: string; notes?: string | null; tools?: string[] | null } | null | undefined;
   const [skillForm, setSkillForm] = useState<string>(skills?.form ?? "json-call");
   const [skillChars, setSkillChars] = useState(String(skills?.max_chars ?? 4000));
+  // Notes for this model and the tools it is shown (one per line, in order): the
+  // administrator's binding of skills to the model.
+  const [skillNotes, setSkillNotes] = useState(skills?.notes ?? "");
+  const [skillTools, setSkillTools] = useState((skills?.tools ?? []).join("\n"));
   const history = body.history as { max_chars?: number } | null | undefined;
   const [historyChars, setHistoryChars] = useState(history?.max_chars ? String(history.max_chars) : "");
   const [capabilities, setCapabilities] = useState(list(body, "capabilities").join(",") || "tool_calling,streaming");
@@ -568,7 +573,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           provider: providerSlug,
           model_id: modelId,
           compatibility_profile: compat,
-          skills: skillForm === "none" ? null : { max_chars: Number(skillChars), form: skillForm },
+          skills: skillForm === "none" ? null : buildSkills(skills, Number(skillChars), skillForm, skillNotes, skillTools),
           history: historyChars.trim() === "" ? null : { max_chars: Number(historyChars) },
           capabilities: csv(capabilities),
           max_concurrency: Number(concurrency),
@@ -648,6 +653,12 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 </Field>
                 <Field label={t("org_models.skills_chars")}><Input type="number" value={skillChars} disabled={skillForm === "none"} onChange={(e) => setSkillChars(e.target.value)} /></Field>
               </div>
+              <Field label={t("org_models.skills_notes")}>
+                <Textarea rows={3} value={skillNotes} disabled={skillForm === "none"} maxLength={1500} placeholder={t("org_models.skills_notes_hint")} onChange={(e) => setSkillNotes(e.target.value)} />
+              </Field>
+              <Field label={t("org_models.skills_tools")}>
+                <Textarea rows={3} className="font-mono" value={skillTools} disabled={skillForm === "none"} placeholder={t("org_models.skills_tools_hint")} onChange={(e) => setSkillTools(e.target.value)} />
+              </Field>
               <Field label={t("org_models.history_chars")}>
                 <Input type="number" min={1} value={historyChars} placeholder={t("org_models.history_off")} onChange={(e) => setHistoryChars(e.target.value)} />
               </Field>
@@ -699,4 +710,24 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
       </DialogContent>
     </Dialog>
   );
+}
+
+/// The skills profile to save. It starts from what the deployment already had, so a
+/// field this form does not edit (or does not know yet) is kept rather than dropped;
+/// notes and tools are set when filled in and removed when cleared.
+export function buildSkills(
+  existing: Record<string, unknown> | null | undefined,
+  maxChars: number,
+  form: string,
+  notes: string,
+  tools: string,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...(existing ?? {}), max_chars: maxChars, form };
+  const trimmedNotes = notes.trim();
+  if (trimmedNotes) next.notes = trimmedNotes;
+  else delete next.notes;
+  const names = tools.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (names.length > 0) next.tools = names;
+  else delete next.tools;
+  return next;
 }
