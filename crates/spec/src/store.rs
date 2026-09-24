@@ -218,6 +218,19 @@ pub struct StoredRepositoryChange {
     pub status: RepositoryChangeStatus,
 }
 
+/// Immutable proof that a System change crossed the human-approved, merged
+/// proposal boundary. Repository/task rows are projections below this row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredExecutionPlan {
+    pub id: Uuid,
+    pub spec_change_id: Uuid,
+    pub proposal_merge_request_id: Uuid,
+    pub approved_intent_sha: String,
+    pub approved_spec_sha: String,
+    pub approved_proposal_commit_sha: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// The standing per-repository `operations` change
 /// (`SpecStore::ensure_operations_change`, REQ-AGENT-SDD-036). It has no
 /// `spec_change_id` and no `system_id`/`slug`, so it never appears in a
@@ -1000,6 +1013,47 @@ impl SpecStore {
                 status: RepositoryChangeStatus::from_db_str(&status),
             })
             .collect())
+    }
+
+    /// Creates (or reads) the one execution plan for one exact approved
+    /// proposal version. The unique spec_change_id plus immutable-value
+    /// comparison makes redelivery and restart safe.
+    pub async fn ensure_execution_plan(
+        &self,
+        spec_change_id: Uuid,
+        proposal_merge_request_id: Uuid,
+        approved_intent_sha: &str,
+        approved_spec_sha: &str,
+        approved_proposal_commit_sha: &str,
+    ) -> Result<StoredExecutionPlan> {
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start execution-plan transaction: {e}")))?;
+        sqlx::query(
+            "INSERT INTO spec_execution_plan
+                (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (spec_change_id) DO NOTHING",
+        )
+        .bind(spec_change_id)
+        .bind(proposal_merge_request_id)
+        .bind(approved_intent_sha)
+        .bind(approved_spec_sha)
+        .bind(approved_proposal_commit_sha)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to create execution plan: {e}")))?;
+        let row: (Uuid, Uuid, String, String, String, DateTime<Utc>) = sqlx::query_as(
+            "SELECT id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha, created_at
+             FROM spec_execution_plan WHERE spec_change_id = $1 FOR UPDATE",
+        )
+        .bind(spec_change_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read execution plan: {e}")))?;
+        if row.1 != proposal_merge_request_id || row.2 != approved_intent_sha || row.3 != approved_spec_sha || row.4 != approved_proposal_commit_sha {
+            return Err(Error::Conflict(format!("execution plan for spec change {spec_change_id} is already bound to another approved proposal version")));
+        }
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit execution plan: {e}")))?;
+        Ok(StoredExecutionPlan { id: row.0, spec_change_id, proposal_merge_request_id: row.1, approved_intent_sha: row.2, approved_spec_sha: row.3, approved_proposal_commit_sha: row.4, created_at: row.5 })
     }
 
     /// Returns the SPEC repository plus every repository declared in the
@@ -1992,6 +2046,22 @@ mod tests {
             .await
             .unwrap();
         (SpecStore::new(pool.clone()), system_id, implementation_repo, repository_change_id, agent_task_id)
+    }
+
+    #[tokio::test]
+    async fn execution_plan_is_created_once_for_one_approved_version() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, _system_id, repo_id, _repository_change_id, _agent_task_id) = lifecycle_fixture(&pool).await;
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT spec_change_id FROM repository_change LIMIT 1").fetch_one(&pool).await.unwrap();
+        let mr_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'main', $2, 'proposal', 'Approved proposal', 'human')")
+            .bind(mr_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let first = store.ensure_execution_plan(spec_change_id, mr_id, "intent-a", "spec-a", "proposal-a").await.unwrap();
+        let repeated = store.ensure_execution_plan(spec_change_id, mr_id, "intent-a", "spec-a", "proposal-a").await.unwrap();
+        assert_eq!(first, repeated, "redelivery must return the same immutable plan");
+        assert!(matches!(store.ensure_execution_plan(spec_change_id, mr_id, "intent-b", "spec-a", "proposal-a").await, Err(Error::Conflict(_))));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 1);
     }
 
     async fn insert_artifact(pool: &sqlx::PgPool, repo_id: RepoId, repository_change_id: Uuid, agent_task_id: Uuid, suffix: &str) -> (String, Uuid) {
