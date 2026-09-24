@@ -1514,6 +1514,37 @@ mod tests {
         assert_eq!(injected["omitted"], json!([]));
     }
 
+    /// REQ-MSB-002: what an administrator wrote for this model reaches the model,
+    /// after the cards, and the event says how much it is.
+    #[tokio::test]
+    async fn a_deployments_notes_reach_the_model_after_the_cards_and_the_event_names_their_size() {
+        let (mcp, _) = mock_mcp(json!([])).await;
+        let (model, requests) = mock_model(vec![Ok("nothing")]).await;
+        let notes = "For requirements always call the requirement search first.";
+        let config = with_skills(explore_config(model, mcp), &format!(r#"{{"max_chars":4000,"form":"json-call","notes":"{notes}"}}"#));
+        let (result, events) = run_explore(config).await;
+        result.unwrap();
+        let system = system_message(&requests);
+        assert!(system.contains(notes), "{system}");
+        assert!(system.find("- mcp__find_code_references:").unwrap() < system.find(notes).unwrap(), "the notes come after the last card: {system}");
+        let injected = events.iter().find(|e| e["event"] == "skills_injected").unwrap();
+        assert_eq!(injected["notes_chars"], notes.chars().count(), "{injected}");
+    }
+
+    /// The notes are in the profile, not fetched: cards that could not be produced
+    /// must not take the administrator's words with them.
+    #[tokio::test]
+    async fn the_notes_still_reach_the_model_when_the_platform_could_not_produce_the_cards() {
+        let (mcp, _) = mock_mcp_full(json!([]), false, true).await;
+        let (model, requests) = mock_model(vec![Ok("nothing")]).await;
+        let notes = "For requirements always call the requirement search first.";
+        let config = with_skills(explore_config(model, mcp), &format!(r#"{{"max_chars":4000,"form":"json-call","notes":"{notes}"}}"#));
+        let (result, events) = run_explore(config).await;
+        result.unwrap();
+        assert!(system_message(&requests).contains(notes), "{}", system_message(&requests));
+        assert!(events.iter().any(|e| e["event"] == "skills_unavailable"), "the missing cards are still reported: {events:?}");
+    }
+
     #[tokio::test]
     async fn without_a_skills_profile_no_skills_are_requested_and_the_events_say_nothing_was_injected() {
         let (mcp, calls) = mock_mcp(json!([])).await;
