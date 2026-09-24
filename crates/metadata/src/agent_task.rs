@@ -199,7 +199,10 @@ pub trait AgentTaskRepository: Send + Sync {
 
     /// `open -> in_progress`. Atomic CAS: `Conflict` if not `open`
     /// (including "someone else already claimed it" as its own,
-    /// specifically-worded case).
+    /// specifically-worded case). Review follow-ups are additionally
+    /// restricted to their persisted `author_subject`: the review
+    /// workflow must return the correction to the profile that authored
+    /// the MR, rather than merely displaying that subject on the task.
     async fn claim(&self, id: Uuid, claimant: &str) -> Result<AgentTask>;
 
     /// `in_progress -> blocked`, clearing the active claim. This is used when
@@ -600,6 +603,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         let unblocked = unblocked_predicate();
         let query = format!("UPDATE agent_task SET status = 'in_progress', claimed_by = $2, claimed_at = now(), updated_at = now() \
              WHERE id = $1 AND status = 'open' AND {unblocked} \
+               AND (task_kind <> 'review_follow_up' OR author_subject = $2) \
              RETURNING {TASK_COLUMNS}");
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
@@ -1172,9 +1176,11 @@ mod tests {
         assert_eq!(first.merge_request_id, Some(mr_id));
         assert_eq!(first.status, AgentTaskStatus::Open);
 
-        tasks.claim(first.id, "worker").await.unwrap();
+        let wrong_claimant = tasks.claim(first.id, "different-agent").await;
+        assert!(matches!(wrong_claimant, Err(Error::Conflict(_))), "a review follow-up must be claimable only by its author profile");
+        tasks.claim(first.id, "mr-author").await.unwrap();
         assert!(tasks.create_review_follow_up(repo_id, mr_id, "mr-author").await.unwrap().is_none());
-        tasks.complete(first.id, "worker").await.unwrap();
+        tasks.complete(first.id, "mr-author").await.unwrap();
 
         let next = tasks.create_review_follow_up(repo_id, mr_id, "mr-author").await.unwrap().expect("closed feedback permits a new occasion");
         assert_ne!(next.id, first.id);
