@@ -114,6 +114,8 @@ struct DeploymentBody {
     #[serde(default)]
     skills: Option<Value>,
     #[serde(default)]
+    history: Option<Value>,
+    #[serde(default)]
     capabilities: Vec<String>,
     max_concurrency: u32,
     enabled: bool,
@@ -225,6 +227,12 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind,
                 let form = skills.get("form").and_then(Value::as_str).unwrap_or("");
                 if max_chars == 0 || !matches!(form, "json-call" | "native") {
                     return Err(invalid("skills needs max_chars > 0 and form json-call or native"));
+                }
+            }
+            if let Some(history) = &body.history {
+                let max_chars = history.get("max_chars").and_then(Value::as_u64).unwrap_or(0);
+                if max_chars == 0 || history.as_object().is_none_or(|o| o.len() != 1) {
+                    return Err(invalid("history needs exactly max_chars > 0"));
                 }
             }
             if !valid_slug(&body.provider) {
@@ -475,7 +483,7 @@ mod tests {
     /// Slugs are global, so a test starts from an empty catalog. Safe because
     /// tests here run one at a time and the database is this binary's own.
     async fn reset(pool: &PgPool) {
-        sqlx::query("TRUNCATE catalog_entity_version, catalog_entity").execute(pool).await.unwrap();
+        sqlx::query("TRUNCATE catalog_entity_version, catalog_entity CASCADE").execute(pool).await.unwrap();
     }
 
     async fn org(pool: &PgPool) -> Uuid {
@@ -593,6 +601,8 @@ mod tests {
             ("an unknown compatibility profile", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "magic", "max_concurrency": 1, "enabled": true})),
             ("zero concurrency", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "max_concurrency": 0, "enabled": true})),
             ("skills with no budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 0, "form": "json-call"}, "max_concurrency": 1, "enabled": true})),
+            ("history with no budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "history": {"max_chars": 0}, "max_concurrency": 1, "enabled": true})),
+            ("history with a field it does not have", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "history": {"max_chars": 10, "turns": 3}, "max_concurrency": 1, "enabled": true})),
             ("skills with an unknown form", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 10, "form": "pretty"}, "max_concurrency": 1, "enabled": true})),
         ] {
             assert!(matches!(repo.create(org, CatalogKind::Deployment, "bad", &body, "alice").await, Err(Error::InvalidInput(_))), "{label}");

@@ -175,6 +175,9 @@ struct ManagedWorkerConfig {
     /// Serialized profile selected from the immutable ModelDeployment entry.
     /// None deliberately means that the worker receives no skills variable.
     skills: Option<String>,
+    /// Character budget for conversation history, from the deployment's
+    /// `history` profile. None: the worker receives no history variable.
+    history_max_chars: Option<usize>,
     deployment_trace: Option<String>,
 }
 
@@ -293,10 +296,12 @@ impl ManagedWorkerConfig {
             tls_insecure: env("APP_WORKER_TLS_INSECURE").unwrap_or_else(|| "false".into()),
             worker_mode: "coding".into(),
             skills: None,
+            history_max_chars: None,
             deployment_trace: None,
         };
         if let Some(deployment) = deployment {
             config.skills = deployment.skills.as_ref().map(serde_json::to_string).transpose()?;
+            config.history_max_chars = deployment.history.as_ref().map(|h| h.max_chars);
             config.deployment_trace = Some(format!("{}@{}", deployment.id, deployment.version));
             config
                 .model_url
@@ -1011,6 +1016,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
             {"name": "AGENT_WORKER_MODEL_TOOL_CALL_MODE", "value": worker_config.model_tool_call_mode},
             {"name": "AGENT_WORKER_SKILLS", "value": worker_config.skills},
+            {"name": "AGENT_WORKER_HISTORY_MAX_CHARS", "value": worker_config.history_max_chars.map(|n| n.to_string())},
             {"name": "AGENT_WORKER_MODE", "value": worker_config.worker_mode},
             {
                 "name": "AGENT_WORKER_MODEL_API_KEY",
@@ -1035,6 +1041,12 @@ fn job_manifest_for_run(
             .as_array_mut()
             .expect("managed Job environment is an array");
         env.retain(|entry| entry["name"] != "AGENT_WORKER_SKILLS");
+    }
+    if worker_config.history_max_chars.is_none() {
+        let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array");
+        env.retain(|entry| entry["name"] != "AGENT_WORKER_HISTORY_MAX_CHARS");
     }
     if let Some(deployment) = &worker_config.deployment_trace {
         body.metadata
@@ -2814,6 +2826,7 @@ mod tests {
             model_tool_call_mode: "standard".into(),
             worker_mode: "coding".into(),
             skills: None,
+            history_max_chars: None,
             deployment_trace: None,
         }
     }
@@ -2921,6 +2934,7 @@ mod tests {
             model_tool_call_mode: "standard".into(),
             worker_mode: "coding".into(),
             skills: None,
+            history_max_chars: None,
             deployment_trace: None,
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
@@ -3012,6 +3026,7 @@ mod tests {
             model_tool_call_mode: "standard".into(),
             worker_mode: "explore".into(),
             skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
+            history_max_chars: None,
             deployment_trace: Some("qwen-explorer@1".into()),
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
@@ -3039,6 +3054,31 @@ mod tests {
             manifest["metadata"]["annotations"]["platform.example/skills-profile"],
             r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#
         );
+    }
+
+    #[test]
+    fn a_job_gets_the_history_budget_of_its_deployment_and_none_without_one() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "managed-job-history".into(),
+            operation_key: "managed:repo:history".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: None,
+            cpu_limit: "100m".into(),
+            memory_limit: "256Mi".into(),
+            deadline_seconds: 60,
+        };
+        let env_names = |deployment: &agent_controller_core::ModelDeployment| {
+            let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
+            let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
+            manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().clone()
+        };
+        let mut deployment = deployment_for_test("ollama-json-content-v1");
+        assert!(!env_names(&deployment).iter().any(|e| e["name"] == "AGENT_WORKER_HISTORY_MAX_CHARS"), "no profile, no variable");
+        deployment.history = Some(agent_controller_core::HistoryProfile { max_chars: 6000 });
+        let env = env_names(&deployment);
+        let entry = env.iter().find(|e| e["name"] == "AGENT_WORKER_HISTORY_MAX_CHARS").expect("the budget must reach the Job");
+        assert_eq!(entry["value"], "6000");
     }
 
     #[test]
@@ -3257,6 +3297,7 @@ mod tests {
                 ready: true,
                 max_concurrency: 1,
                 skills: None,
+                history: None,
             }],
             runtimes: vec![agent_controller_core::ProfileRuntime {
                 profile_id: "rust".into(),

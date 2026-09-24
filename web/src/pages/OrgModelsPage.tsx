@@ -186,7 +186,7 @@ export function OrgModelsPage() {
             {of("deployment").map((e) => (
               <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
-                extra={e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off")}
+                extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), e.body.history ? t("org_models.history_on") : t("org_models.history_off")].join(" · ")}
                 verification={<VerificationBadge verification={verifications[e.id] ?? null} />}
                 onVerify={() => void runVerify(e)} verifying={verifying === e.id} />
             ))}
@@ -524,6 +524,8 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const skills = body.skills as { max_chars?: number; form?: string } | null | undefined;
   const [skillForm, setSkillForm] = useState<string>(skills?.form ?? "json-call");
   const [skillChars, setSkillChars] = useState(String(skills?.max_chars ?? 4000));
+  const history = body.history as { max_chars?: number } | null | undefined;
+  const [historyChars, setHistoryChars] = useState(history?.max_chars ? String(history.max_chars) : "");
   const [capabilities, setCapabilities] = useState(list(body, "capabilities").join(",") || "tool_calling,streaming");
   const [concurrency, setConcurrency] = useState(String(num(body, "max_concurrency", 1)));
   // runtime
@@ -567,6 +569,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           model_id: modelId,
           compatibility_profile: compat,
           skills: skillForm === "none" ? null : { max_chars: Number(skillChars), form: skillForm },
+          history: historyChars.trim() === "" ? null : { max_chars: Number(historyChars) },
           capabilities: csv(capabilities),
           max_concurrency: Number(concurrency),
           enabled,
@@ -645,6 +648,9 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 </Field>
                 <Field label={t("org_models.skills_chars")}><Input type="number" value={skillChars} disabled={skillForm === "none"} onChange={(e) => setSkillChars(e.target.value)} /></Field>
               </div>
+              <Field label={t("org_models.history_chars")}>
+                <Input type="number" min={1} value={historyChars} placeholder={t("org_models.history_off")} onChange={(e) => setHistoryChars(e.target.value)} />
+              </Field>
               <Field label={t("org_models.capabilities")}><Input value={capabilities} onChange={(e) => setCapabilities(e.target.value)} /></Field>
               <Field label={t("org_models.concurrency")}><Input type="number" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} /></Field>
             </>
