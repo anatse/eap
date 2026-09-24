@@ -6524,7 +6524,7 @@ rules:
         let entities = [
             make("profile", &profile_slug, serde_json::json!({"ready": true, "capabilities": ["explore", "read-only", "mvp"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900})),
             make("provider", &provider_slug, serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": "http://qwen-ollama:11434/v1", "secret_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "external": false, "enabled": true})),
-            make("deployment", &deployment_slug, serde_json::json!({"provider": provider_slug, "model_id": "qwen2.5-coder:1.5b-instruct", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})),
+            make("deployment", &deployment_slug, serde_json::json!({"provider": provider_slug, "model_id": "qwen2.5-coder:1.5b-instruct", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call"}, "history": {"max_chars": 6000}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})),
             make("runtime", &runtime_slug, serde_json::json!({"profile_id": profile_slug, "profile_version": 1, "role": "explore", "deployment": deployment_slug, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"], "enabled": true})),
         ];
         let mut deployment_id = String::new();
@@ -6574,6 +6574,7 @@ rules:
         assert_eq!(selection.deployment.base_url, "http://qwen-ollama:11434/v1", "the URL comes from the provider");
         assert_eq!((selection.deployment.credential_ref.store.as_str(), selection.deployment.credential_ref.name.as_str()), ("kubernetes", "agent-worker-model-credentials"));
         assert_eq!(selection.deployment.skills.as_ref().map(|s| s.max_chars), Some(4000), "the skills profile travels with the deployment version");
+        assert_eq!(selection.deployment.history.as_ref().map(|h| h.max_chars), Some(6000), "the history profile travels with the deployment version too");
         assert_eq!((selection.deployment.version, selection.runtime.deployment_version), (1, 1));
         assert!(catalog.deployments.iter().all(|d| !d.id.starts_with("b-private")) && catalog.deployments.len() == 1, "another organization's entities are not in this feed");
 
@@ -6741,7 +6742,7 @@ rules:
             ],
             "deployments": [
                 {"id": "qwen-coder", "version": 1, "provider": "openai-compatible", "model_id": "qwen2.5-coder:1.5b-instruct", "base_url": "http://qwen-ollama.platform-dev.svc:11434/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "capabilities": ["tool_calling", "streaming"], "ready": true, "max_concurrency": 1},
-                {"id": "qwen-explorer", "version": 1, "provider": "openai-compatible", "model_id": "qwen2.5-coder:1.5b-instruct", "base_url": "http://qwen-ollama.platform-dev.svc:11434/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling", "streaming"], "ready": true, "max_concurrency": 1}
+                {"id": "qwen-explorer", "version": 1, "provider": "openai-compatible", "model_id": "qwen2.5-coder:1.5b-instruct", "base_url": "http://qwen-ollama.platform-dev.svc:11434/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "skills": {"max_chars": 4000, "form": "json-call"}, "history": {"max_chars": 6000}, "capabilities": ["tool_calling", "streaming"], "ready": true, "max_concurrency": 1}
             ],
             "runtimes": [
                 {"profile_id": "openai-compatible-coding-worker", "profile_version": 1, "role": "coding", "deployment_id": "qwen-coder", "deployment_version": 1, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"]},

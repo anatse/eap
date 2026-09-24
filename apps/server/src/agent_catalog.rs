@@ -8,7 +8,7 @@
 
 use crate::{authn, state::AppState};
 use agent_controller_core::{
-    AgentProfile, DispatchCatalog, IsolationClass, ModelDeployment, ProfileAssignment, ProfileAssignmentEffect, ProfileAssignmentScope, ProfileRole, ProfileRuntime, SecretRef, SkillProfile,
+    AgentProfile, DispatchCatalog, IsolationClass, HistoryProfile, ModelDeployment, ProfileAssignment, ProfileAssignmentEffect, ProfileAssignmentScope, ProfileRole, ProfileRuntime, SecretRef, SkillProfile,
 };
 use auth::authz::{Action, Resource};
 use axum::{
@@ -72,6 +72,7 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
             let provider = providers.get(text(&e.body, "provider").as_str())?;
             let secret = provider.body.get("secret_ref")?;
             let skills = e.body.get("skills").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value::<SkillProfile>(v.clone()).ok());
+            let history = e.body.get("history").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value::<HistoryProfile>(v.clone()).ok());
             Some(ModelDeployment {
                 id: e.slug.clone(),
                 version: e.version as u32,
@@ -83,6 +84,7 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
                 compatibility_profile: text(&e.body, "compatibility_profile"),
                 credential_ref: SecretRef { store: text(secret, "store"), name: text(secret, "name"), version: secret.get("version").and_then(Value::as_u64).map(|v| v as u32) },
                 skills,
+                history,
                 capabilities: strings(&e.body, "capabilities"),
                 ready: flag(&e.body, "enabled") && flag(&provider.body, "enabled"),
                 max_concurrency: number(&e.body, "max_concurrency") as u32,

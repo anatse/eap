@@ -324,6 +324,36 @@ pub enum SkillForm {
     Native,
 }
 
+/// How much of an earlier conversation an explorer may be shown, per
+/// deployment. Absent means the model answers without history (a small model
+/// may do worse with a long prompt); the field is declared here because the
+/// catalog denies unknown fields, so it cannot be dropped silently.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryProfile {
+    pub max_chars: usize,
+}
+
+impl HistoryProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_chars == 0 {
+            return Err("history.max_chars must be greater than zero".into());
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_history_profile<'de, D>(deserializer: D) -> Result<Option<HistoryProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let profile = Option::<HistoryProfile>::deserialize(deserializer)?;
+    if let Some(profile) = &profile {
+        profile.validate().map_err(serde::de::Error::custom)?;
+    }
+    Ok(profile)
+}
+
 fn deserialize_skill_profile<'de, D>(deserializer: D) -> Result<Option<SkillProfile>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -361,6 +391,8 @@ pub struct ModelDeployment {
     pub credential_ref: SecretRef,
     #[serde(default, deserialize_with = "deserialize_skill_profile")]
     pub skills: Option<SkillProfile>,
+    #[serde(default, deserialize_with = "deserialize_history_profile")]
+    pub history: Option<HistoryProfile>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     pub ready: bool,
@@ -1271,6 +1303,7 @@ mod tests {
                     version: Some(3),
                 },
                 skills: None,
+            history: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1325,6 +1358,7 @@ mod tests {
                     version: None,
                 },
                 skills: None,
+            history: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1394,6 +1428,7 @@ mod tests {
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
             skills: None,
+            history: None,
             capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
         };
         let catalog = DispatchCatalog {
@@ -1435,6 +1470,7 @@ mod tests {
                 version: Some(9),
             },
             skills: None,
+            history: None,
             capabilities: vec!["tool_calling".into()],
             ready: true,
             max_concurrency: 2,
@@ -1466,6 +1502,23 @@ mod tests {
         assert_eq!(skills.max_chars, 4000);
         assert_eq!(skills.form, SkillForm::JsonCall);
         assert_eq!(skills.tools, Some(vec!["get_diff".to_owned()]));
+    }
+
+    #[test]
+    fn model_deployment_accepts_a_history_budget_and_refuses_a_malformed_one() {
+        let base = r#"{
+            "id":"model","version":1,"provider":"internal","model_id":"model",
+            "base_url":"http://model/v1","compatibility_profile":"openai-chat-completions-v1",
+            "credential_ref":{"store":"kubernetes","name":"model-credentials"},
+            "capabilities":[],"ready":true,"max_concurrency":1
+        }"#;
+        assert_eq!(serde_json::from_str::<ModelDeployment>(base).unwrap().history, None, "no profile: no history");
+        let with = |history: &str| base.replace("\"capabilities\":[]", &format!("\"history\":{history},\"capabilities\":[]"));
+        let ok: ModelDeployment = serde_json::from_str(&with(r#"{"max_chars":6000}"#)).unwrap();
+        assert_eq!(ok.history, Some(HistoryProfile { max_chars: 6000 }));
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_chars":0}"#)).is_err());
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_chars":10,"turns":3}"#)).is_err(), "an unknown field must fail, not be ignored");
+        assert!(serde_json::from_str::<ModelDeployment>(&with("{}")).is_err());
     }
 
     #[test]
