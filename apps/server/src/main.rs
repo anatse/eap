@@ -6852,17 +6852,43 @@ rules:
         assert!(again["created"].as_array().unwrap().is_empty() && again["updated"].as_array().unwrap().is_empty());
         assert_eq!(feed(admin.clone(), etag.clone()).await.0, StatusCode::NOT_MODIFIED);
 
-        // A changed field is a new version of just that entity.
+        // An import never overwrites what the platform already holds: a deployment
+        // that differs from the file (an administrator edited it since) is reported
+        // as diverged, not applied. Re-running it once wiped a model change and a
+        // history budget that had been set on the models page.
         let mut changed = stand.clone();
         changed["deployments"][1]["model_id"] = serde_json::json!("qwen2.5-coder:7b-instruct");
-        let (_, updated) = post_raw(admin.clone(), import_uri.clone(), changed.to_string()).await;
-        assert_eq!(updated["updated"], serde_json::json!(["deployment/qwen-explorer"]), "{updated}");
+        let (status, drift) = post_raw(admin.clone(), import_uri.clone(), changed.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{drift}");
+        assert!(drift["updated"].as_array().unwrap().is_empty(), "a differing deployment must not be overwritten: {drift}");
+        assert_eq!(drift["diverged"], serde_json::json!(["deployment/qwen-explorer"]), "{drift}");
+        assert_eq!(feed(admin.clone(), etag.clone()).await.0, StatusCode::NOT_MODIFIED, "nothing the controller reads may have changed");
+
+        // The one legitimate update: a worker image rollout changes only the
+        // profile's image digest. The profile becomes a new version, and the runtime
+        // that named the old one follows it in the feed.
+        let mut rollout = stand.clone();
+        rollout["profiles"][1]["image_digest"] = serde_json::json!("localhost/registry/worker@sha256:bbb");
+        let (_, rolled) = post_raw(admin.clone(), import_uri.clone(), rollout.to_string()).await;
+        assert_eq!(rolled["updated"], serde_json::json!(["profile/openai-compatible-explore-worker"]), "{rolled}");
+        assert!(rolled["diverged"].as_array().unwrap().is_empty(), "{rolled}");
         let (status, new_etag, bytes) = feed(admin.clone(), etag).await;
         assert_eq!(status, StatusCode::OK);
         assert_ne!(new_etag, None);
         let catalog = DispatchCatalog::from_json(&bytes).unwrap();
+        let explore = catalog.profiles.iter().find(|p| p.id == "openai-compatible-explore-worker").unwrap();
+        assert_eq!((explore.image_digest.as_str(), explore.version), ("localhost/registry/worker@sha256:bbb", 2));
         let explorer = catalog.deployments.iter().find(|d| d.id == "qwen-explorer").unwrap();
-        assert_eq!((explorer.model_id.as_str(), explorer.version), ("qwen2.5-coder:7b-instruct", 2));
+        assert_eq!((explorer.model_id.as_str(), explorer.version), ("qwen2.5-coder:1.5b-instruct", 1), "the deployment stays exactly as the platform holds it");
+        let runtime = catalog.runtimes.iter().find(|r| r.profile_id == "openai-compatible-explore-worker").unwrap();
+        assert_eq!(runtime.profile_version, 2, "the runtime must follow the profile to its new version");
+
+        // A profile that differs in anything but the image is diverged, not overwritten.
+        let mut edited = rollout.clone();
+        edited["profiles"][1]["capabilities"] = serde_json::json!(["explore"]);
+        let (_, edited_summary) = post_raw(admin.clone(), import_uri.clone(), edited.to_string()).await;
+        assert_eq!(edited_summary["diverged"], serde_json::json!(["profile/openai-compatible-explore-worker"]), "{edited_summary}");
+        assert!(edited_summary["updated"].as_array().unwrap().is_empty(), "{edited_summary}");
 
         // Another organization cannot import over these entities.
         let (status, body) = post_raw(other_admin, format!("/orgs/{}/model-catalog/import", other.as_uuid()), stand.to_string()).await;

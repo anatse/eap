@@ -4,10 +4,14 @@
 //!
 //! The body is the controller's own `DispatchCatalog`, parsed by its own type,
 //! so what the platform accepts here is exactly what the controller accepts.
-//! The load is idempotent: an entity that already holds the same content is
-//! left alone (no new version, no audit noise); one that differs gets a new
-//! version. Order is providers, profiles, deployments, runtimes, so a re-run
-//! after a failure finishes the job.
+//! The load only adds what is missing. An entity the platform already holds is
+//! never overwritten: whatever an administrator has set on the models page
+//! (a model, a history budget, a concurrency limit) outranks the file, and a
+//! difference is reported under `diverged` instead of being applied. The one
+//! exception is a profile whose *image digest* differs: that is how a new worker
+//! image is rolled out, so the profile gets a new version with the new digest and
+//! keeps everything else it already had. Order is providers, profiles,
+//! deployments, runtimes, so a re-run after a failure finishes the job.
 
 use crate::{authn, model_catalog::require_admin, state::AppState};
 use agent_controller_core::{DispatchCatalog, ProfileRole};
@@ -28,6 +32,8 @@ pub struct ImportSummary {
     pub created: Vec<String>,
     pub updated: Vec<String>,
     pub unchanged: Vec<String>,
+    /// Entities that differ from the file and were left as the platform holds them.
+    pub diverged: Vec<String>,
 }
 
 /// One entity to write: kind, slug, body.
@@ -161,13 +167,18 @@ pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMa
                 return Err((StatusCode::CONFLICT, format!("{label} already exists in another organization")).into_response());
             }
             Some(found) if found.body == body => summary.unchanged.push(label),
-            Some(found) => {
-                crate::model_catalog::require_platform_secret(&state, org_id, kind, &body).await?;
-                let entity = state.model_catalog.new_version(found.id, found.version, &body, &claims.subject).await.map_err(crate::model_catalog::error_response)?;
-                crate::model_catalog::record(&state, org_id, Some(&entity), "versioned", &claims.subject).await;
-                accept_bootstrap(&state, &entity, &claims.subject).await;
-                summary.updated.push(label);
+            Some(found) if kind == CatalogKind::Profile => {
+                let (rolled, differs_elsewhere) = profile_rollout(&found.body, &body);
+                if rolled != found.body {
+                    let entity = state.model_catalog.new_version(found.id, found.version, &rolled, &claims.subject).await.map_err(crate::model_catalog::error_response)?;
+                    crate::model_catalog::record(&state, org_id, Some(&entity), "versioned", &claims.subject).await;
+                    summary.updated.push(label.clone());
+                }
+                if differs_elsewhere {
+                    summary.diverged.push(label);
+                }
             }
+            Some(_) => summary.diverged.push(label),
             None => {
                 crate::model_catalog::require_platform_secret(&state, org_id, kind, &body).await?;
                 let entity = state.model_catalog.create(org_id, kind, &slug, &body, &claims.subject).await.map_err(crate::model_catalog::error_response)?;
@@ -178,6 +189,23 @@ pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMa
         }
     }
     Ok(Json(summary))
+}
+
+/// What an import may do to a profile that already exists: take the incoming
+/// worker image digest and nothing else. Returns the body to store and whether
+/// the profile also differs from the file in some other field (which is reported,
+/// not applied).
+fn profile_rollout(existing: &Value, incoming: &Value) -> (Value, bool) {
+    let mut rolled = existing.clone();
+    if let Some(digest) = incoming.get("image_digest") {
+        rolled["image_digest"] = digest.clone();
+    }
+    let strip = |body: &Value| {
+        let mut body = body.clone();
+        body["image_digest"] = Value::Null;
+        body
+    };
+    (rolled, strip(existing) != strip(incoming))
 }
 
 /// The catalog being loaded describes deployments that already run. Loading it

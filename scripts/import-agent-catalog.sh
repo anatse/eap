@@ -1,6 +1,10 @@
 #!/bin/sh
 # Loads a controller catalog into the platform's own model catalog
-# (model-provider-admin task 1.3). Idempotent: run it again and nothing changes.
+# (model-provider-admin task 1.3). It only ADDS what the platform lacks: an entity
+# that already exists is never overwritten (what was set on the models page
+# outranks this file), and a difference is listed under "diverged". The one thing
+# it does update is a profile's worker image digest, which is how a new worker
+# image is rolled out (run the controller script's `up`, then this).
 #
 #   ORG_ID=<organization uuid> AUTH_HEADER='Authorization: Bearer <token>' \
 #     sh scripts/import-agent-catalog.sh [catalog.json]
