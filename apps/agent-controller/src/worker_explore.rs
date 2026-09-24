@@ -175,6 +175,17 @@ fn canonical_explore_tool_name(name: &str) -> Option<&'static str> {
     EXPLORE_TOOLS.into_iter().find(|tool| tool["mcp__".len()..].eq_ignore_ascii_case(bare))
 }
 
+/// An answer is "based on" the sources only if it names at least one of them:
+/// the reference itself, or its last segment (a file name, a requirement key).
+fn answer_cites_a_source(answer: &str, sources: &[ExploreSource]) -> bool {
+    let answer = answer.to_lowercase();
+    sources.iter().any(|source| {
+        let reference = source.reference.to_lowercase();
+        let last = reference.rsplit('/').next().unwrap_or(&reference);
+        answer.contains(&reference) || (!last.is_empty() && answer.contains(last))
+    })
+}
+
 /// Cut on a character boundary. The existing `truncate` slices bytes and
 /// would panic inside a multi-byte character (Cyrillic file content).
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -378,24 +389,34 @@ impl Worker {
                     continue;
                 }
                 let consulted_nothing = tool_calls == 0;
+                let cites = answer_cites_a_source(&answer, &sources);
                 let (text, unverified) = if consulted_nothing {
                     (
                         "No answer: the model replied without consulting any tool or source, so nothing it said can be verified.".to_owned(),
                         Some(answer),
                     )
+                } else if !sources.is_empty() && !cites {
+                    (
+                        format!(
+                            "No verified answer: the tools returned {} source(s), but the model's reply names none of them, so it is not shown as based on them.",
+                            sources.len()
+                        ),
+                        Some(answer),
+                    )
                 } else {
                     (answer, None)
                 };
+                let grounded = !sources.is_empty() && cites;
                 self.emit(HarnessEvent::ExploreAnswer {
                     text: text.clone(),
-                    grounded: !sources.is_empty(),
+                    grounded,
                     sources: sources.clone(),
                     tool_calls,
                     rounds: round,
                     unverified_model_text: unverified.clone(),
                 });
-                self.publish_explore(&text, !sources.is_empty(), &sources, &trace, unverified.as_deref()).await;
-                let outcome = if sources.is_empty() { "explore_ungrounded" } else { "explore_answered" };
+                self.publish_explore(&text, grounded, &sources, &trace, unverified.as_deref()).await;
+                let outcome = if grounded { "explore_answered" } else { "explore_ungrounded" };
                 self.report_terminal(
                     "completed",
                     &format!("explore answered from {} source(s) after {tool_calls} tool call(s)", sources.len()),
@@ -980,6 +1001,39 @@ mod tests {
         let (result, _) = run_explore(explore_config(model, mcp)).await;
         result.unwrap();
         assert!(!call_names(&calls).iter().any(|n| n == "propose_file_change"));
+    }
+
+    /// Live stand: the model searched, got five specifications, then wrote
+    /// "Would you like to continue refining the requirements?". Having *called*
+    /// a tool is not having *used* it; an answer that cites none of what the
+    /// tools returned must not be labelled as based on those sources.
+    #[tokio::test]
+    async fn an_answer_that_cites_none_of_the_sources_is_not_reported_as_grounded() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "crates/metadata/src/conversation.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, _) = mock_model(vec![
+            Err(("mcp__semantic_search_files", json!({"query": "ConversationRepository"}))),
+            Ok("Would you like to continue refining the requirements?"),
+        ])
+        .await;
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        let args = publish_args(&calls).unwrap();
+        assert_eq!(args["grounded"], false);
+        assert_eq!(args["sources"].as_array().unwrap().len(), 1, "the consulted sources are still shown");
+        assert_eq!(args["unverified_model_text"], "Would you like to continue refining the requirements?");
+        assert!(!args["answer"].as_str().unwrap().contains("continue refining"), "{args}");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_ungrounded");
+        assert_eq!(events.iter().find(|e| e["event"] == "finished").unwrap()["outcome"], "explore_ungrounded");
+    }
+
+    #[test]
+    fn citing_a_source_means_naming_its_path_file_name_or_requirement_key() {
+        let source = |reference: &str| ExploreSource { tool: "t".into(), kind: "k".into(), reference: reference.into(), revision: None };
+        assert!(answer_cites_a_source("see crates/metadata/src/conversation.rs", &[source("crates/metadata/src/conversation.rs")]));
+        assert!(answer_cites_a_source("in conversation.rs it is", &[source("crates/metadata/src/conversation.rs")]));
+        assert!(answer_cites_a_source("per REQ-AGENT-SDD-010, the grant expires", &[source("agent-native-sdd/REQ-AGENT-SDD-010")]));
+        assert!(!answer_cites_a_source("It is somewhere in the repository.", &[source("agent-native-sdd/REQ-AGENT-SDD-010")]));
+        assert!(!answer_cites_a_source("anything", &[]));
     }
 
     #[tokio::test]
