@@ -195,6 +195,27 @@ struct RuntimeBody {
     enabled: bool,
 }
 
+/// The skill set a deployment's skills profile names, if any. A set stands in for
+/// the deployment's own notes and tools, so naming both is refused: two sources of
+/// the same text would leave it unclear which one the model is given
+/// (`skill-sets` REQ-SKS-002).
+fn skill_set_reference(skills: Option<&Value>) -> Result<Option<String>> {
+    let Some(set) = skills.and_then(|skills| skills.get("set")).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(set) = set.as_str() else {
+        return Err(invalid("skills.set must be the name of a skill set"));
+    };
+    if !valid_slug(set) {
+        return Err(invalid("skills.set must be the slug of a skill set"));
+    }
+    let own = |field: &str| skills.and_then(|skills| skills.get(field)).is_some_and(|value| !value.is_null());
+    if own("notes") || own("tools") {
+        return Err(invalid("skills.set cannot be combined with skills.notes or skills.tools: use a skill set or the deployment's own fields, not both"));
+    }
+    Ok(Some(set.to_owned()))
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidInput(message.into())
 }
@@ -216,7 +237,7 @@ fn valid_slug(slug: &str) -> bool {
 
 /// A shape check that needs no other rows. What the body refers to is checked
 /// against the database by the repository.
-fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind, String)>> {
+fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, String)>> {
     match kind {
         CatalogKind::Skillset => {
             let body: SkillsetBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid skill set: {e}")))?;
@@ -224,7 +245,7 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind,
             if body.notes.as_deref().is_some_and(|notes| notes.chars().count() > 1500) {
                 return Err(invalid("skill set notes are longer than 1500 characters"));
             }
-            Ok(None)
+            Ok(Vec::new())
         }
         CatalogKind::Provider => {
             let body: ProviderBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid provider: {e}")))?;
@@ -237,7 +258,7 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind,
             }
             non_empty("secret_ref.store", &body.secret_ref.store)?;
             non_empty("secret_ref.name", &body.secret_ref.name)?;
-            Ok(None)
+            Ok(Vec::new())
         }
         CatalogKind::Deployment => {
             let body: DeploymentBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid deployment: {e}")))?;
@@ -276,7 +297,12 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind,
             if !valid_slug(&body.provider) {
                 return Err(invalid("deployment.provider must be a provider slug"));
             }
-            Ok(Some((CatalogKind::Provider, body.provider)))
+            // What this deployment refers to: its provider, and a skill set when it uses one.
+            let mut references = vec![(CatalogKind::Provider, body.provider)];
+            if let Some(set) = skill_set_reference(body.skills.as_ref())? {
+                references.push((CatalogKind::Skillset, set));
+            }
+            Ok(references)
         }
         CatalogKind::Profile => {
             let body: ProfileBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid profile: {e}")))?;
@@ -288,7 +314,7 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind,
             if body.deadline_seconds == 0 {
                 return Err(invalid("deadline_seconds must be greater than 0"));
             }
-            Ok(None)
+            Ok(Vec::new())
         }
         CatalogKind::Assignment => {
             let body: AssignmentBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid assignment: {e}")))?;
@@ -304,7 +330,7 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind,
             if !valid_slug(&body.profile_id) {
                 return Err(invalid("assignment.profile_id must be a profile slug"));
             }
-            Ok(Some((CatalogKind::Profile, body.profile_id)))
+            Ok(vec![(CatalogKind::Profile, body.profile_id)])
         }
         CatalogKind::Runtime => {
             let body: RuntimeBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid runtime: {e}")))?;
@@ -318,7 +344,7 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind,
             if !valid_slug(&body.deployment) {
                 return Err(invalid("runtime.deployment must be a deployment slug"));
             }
-            Ok(Some((CatalogKind::Deployment, body.deployment)))
+            Ok(vec![(CatalogKind::Deployment, body.deployment)])
         }
     }
 }
@@ -379,17 +405,18 @@ fn db_error(error: sqlx::Error) -> Error {
 }
 
 impl PostgresModelCatalogRepository {
-    async fn require_reference(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, org_id: Uuid, reference: Option<(CatalogKind, String)>) -> Result<()> {
-        let Some((kind, slug)) = reference else { return Ok(()) };
-        let found: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM catalog_entity WHERE org_id = $1 AND kind = $2 AND slug = $3")
-            .bind(org_id)
-            .bind(kind.as_str())
-            .bind(&slug)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db_error)?;
-        if found.is_none() {
-            return Err(invalid(format!("{} {slug} does not exist in this organization", kind.as_str())));
+    async fn require_references(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, org_id: Uuid, references: Vec<(CatalogKind, String)>) -> Result<()> {
+        for (kind, slug) in references {
+            let found: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM catalog_entity WHERE org_id = $1 AND kind = $2 AND slug = $3")
+                .bind(org_id)
+                .bind(kind.as_str())
+                .bind(&slug)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_error)?;
+            if found.is_none() {
+                return Err(invalid(format!("{} {slug} does not exist in this organization", kind.as_str())));
+            }
         }
         Ok(())
     }
@@ -406,9 +433,9 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         if !valid_slug(slug) {
             return Err(invalid("slug must be 1-63 characters of lowercase letters, digits and dashes, not starting with a dash"));
         }
-        let reference = validate_body(kind, body)?;
+        let references = validate_body(kind, body)?;
         let mut tx = self.pool.begin().await.map_err(db_error)?;
-        self.require_reference(&mut tx, org_id, reference).await?;
+        self.require_references(&mut tx, org_id, references).await?;
         let inserted: std::result::Result<(Uuid,), sqlx::Error> =
             sqlx::query_as("INSERT INTO catalog_entity (org_id, kind, slug, current_version, created_by) VALUES ($1, $2, $3, 1, $4) RETURNING id")
                 .bind(org_id)
@@ -446,8 +473,8 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         if current != expected_version {
             return Err(Error::Conflict(format!("the entity is at version {current}, not {expected_version}: reload and retry")));
         }
-        let reference = validate_body(kind, body)?;
-        self.require_reference(&mut tx, org_id, reference).await?;
+        let references = validate_body(kind, body)?;
+        self.require_references(&mut tx, org_id, references).await?;
         let next = current + 1;
         sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, $4)")
             .bind(id)
@@ -617,6 +644,44 @@ mod tests {
         let broken = deployment("gone", "m");
         assert!(matches!(repo.new_version(deployment_entity.id, 1, &broken, "alice").await, Err(Error::InvalidInput(_))));
         assert_eq!(repo.get(deployment_entity.id).await?.version, 1);
+        Ok(())
+    }
+
+    /// `skill-sets` REQ-SKS-002: a deployment uses a set of its own organization
+    /// *or* its own notes and tools, never both.
+    #[tokio::test]
+    async fn a_deployment_uses_a_skill_set_of_its_organization_or_its_own_fields_never_both() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let (one, two) = (org(&pool).await, org(&pool).await);
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        repo.create(one, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        repo.create(one, CatalogKind::Skillset, "rules", &json!({"display_name": "Rules", "notes": "n"}), "alice").await?;
+        repo.create(two, CatalogKind::Skillset, "theirs", &json!({"display_name": "Theirs"}), "bob").await?;
+        let with = |skills: Value| json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": skills, "max_concurrency": 1, "enabled": true});
+        let base = |extra: Value| { let mut skills = json!({"max_chars": 4000, "form": "json-call"}); skills.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); skills };
+
+        let created = repo.create(one, CatalogKind::Deployment, "by-set", &with(base(json!({"set": "rules"}))), "alice").await?;
+        assert_eq!(created.body["skills"]["set"], "rules");
+        // The old way still works, untouched: own notes and tools, no set.
+        repo.create(one, CatalogKind::Deployment, "own", &with(base(json!({"notes": "mine", "tools": ["mcp__get_requirement"]}))), "alice").await?;
+        repo.create(one, CatalogKind::Deployment, "null-set", &with(base(json!({"set": null, "notes": "mine"}))), "alice").await?;
+        for (label, skills) in [
+            ("a set together with own notes", base(json!({"set": "rules", "notes": "mine"}))),
+            ("a set together with own tools", base(json!({"set": "rules", "tools": ["mcp__get_requirement"]}))),
+            ("a set that does not exist", base(json!({"set": "missing"}))),
+            ("another organization's set", base(json!({"set": "theirs"}))),
+            ("a set name that is not a slug", base(json!({"set": "Not A Slug"}))),
+            ("a set that is not text", base(json!({"set": 5}))),
+        ] {
+            assert!(matches!(repo.create(one, CatalogKind::Deployment, "bad", &with(skills), "alice").await, Err(Error::InvalidInput(_))), "{label} must be refused");
+        }
+        // An edit is held to the same rules and writes nothing when refused.
+        assert!(matches!(repo.new_version(created.id, 1, &with(base(json!({"set": "rules", "notes": "mine"}))), "alice").await, Err(Error::InvalidInput(_))));
+        assert!(matches!(repo.new_version(created.id, 1, &with(base(json!({"set": "missing"}))), "alice").await, Err(Error::InvalidInput(_))), "an edit that points at a set that does not exist is refused");
+        assert!(matches!(repo.new_version(created.id, 1, &with(base(json!({"set": "theirs"}))), "alice").await, Err(Error::InvalidInput(_))), "and so is one that points at another organization's set");
+        assert_eq!(repo.get(created.id).await?.version, 1);
         Ok(())
     }
 
