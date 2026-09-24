@@ -447,7 +447,16 @@ impl Worker {
         // The platform lists tools alphabetically; a small model leans to the first
         // one it is shown. `sort_by_key` is stable, so tools of equal rank keep the
         // platform's order.
-        tools.sort_by_key(|tool| explore_tool_rank(tool["function"]["name"].as_str().unwrap_or("")));
+        // What the deployment's profile names comes first, in the profile's order
+        // (`model-skill-binding` MB3); the rest keep the general-to-narrow order.
+        let chosen: Vec<String> = self.config.skills.as_ref().and_then(|profile| profile.tools.clone()).unwrap_or_default();
+        tools.sort_by_key(|tool| {
+            let name = tool["function"]["name"].as_str().unwrap_or("");
+            match chosen.iter().position(|wanted| wanted == name) {
+                Some(index) => (0, index as u8),
+                None => (1, explore_tool_rank(name)),
+            }
+        });
         if tools.is_empty() {
             bail!("the platform exposes none of the explore search tools; refusing to answer from nothing");
         }
@@ -1384,6 +1393,30 @@ mod tests {
         let mut positions: Vec<usize> = expected.iter().map(|n| position(n)).collect();
         let sorted = { let mut p = positions.clone(); p.sort(); p };
         assert_eq!(positions.split_off(0), sorted, "the cards appear in the offered order");
+    }
+
+    /// `model-skill-binding` REQ-MSB-003: what an administrator chose for this model
+    /// is what it is shown, in that order -- in the tool list and in the cards.
+    /// Tools the profile does not name follow in the general-to-narrow order and get
+    /// no card.
+    #[tokio::test]
+    async fn the_profiles_tool_order_rules_the_tool_list_and_the_cards_and_the_rest_follow() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, requests) = mock_model(vec![Ok("nothing")]).await;
+        let profile = r#"{"max_chars":8000,"form":"json-call","tools":["mcp__get_requirement","mcp__semantic_search_specifications","mcp__not_offered_anywhere"]}"#;
+        let (result, _) = run_explore(with_skills(explore_config(model, mcp), profile)).await;
+        result.unwrap();
+        let offered: Vec<String> = requests.lock().unwrap()[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_owned)).collect();
+        assert_eq!(
+            offered,
+            ["get_requirement", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_files", "get_file_content", "find_code_references"].map(|n| format!("mcp__{n}")),
+            "the profile's tools first in the profile's order, then the rest general to narrow"
+        );
+        let asked = calls.lock().unwrap().iter().find(|(n, _)| n == "get_tool_skills").map(|(_, a)| a.clone()).unwrap();
+        assert_eq!(asked["tools"], json!(["get_requirement", "semantic_search_specifications"]), "cards only for the tools the profile names, in its order: {asked}");
+        let system = system_message(&requests);
+        assert!(system.find("- mcp__get_requirement:").unwrap() < system.find("- mcp__semantic_search_specifications:").unwrap(), "{system}");
+        assert!(!system.contains("- mcp__find_code_references:"), "a tool the profile does not name gets no card: {system}");
     }
 
     fn with_history(mut config: WorkerConfig, max_chars: usize) -> WorkerConfig {
