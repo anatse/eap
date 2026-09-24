@@ -3000,6 +3000,22 @@ export interface ExploreRequestResult {
   task_id: string;
 }
 
+export interface CreateProposalResult {
+  event: ConversationEventInfo;
+  branch: string;
+  commit: string;
+  merge_request_id: string;
+  artifact_paths: string[];
+}
+
+/// Materialise an explicitly approved conversation into one OpenSpec commit
+/// and a draft MR. The server enforces the exact approval/version fence.
+export async function createConversationProposal(repoId: string, sessionId: string, clientEventId: string, slug: string, title: string): Promise<CreateProposalResult> {
+  const res = await apiMutate(`/repos/${repoId}/conversations/${sessionId}/proposal`, "POST", { client_event_id: clientEventId, slug, title });
+  await expectOk(res, "POST conversation proposal");
+  return (await res.json()) as CreateProposalResult;
+}
+
 /// `POST .../explore` -- ask an explorer a question inside this conversation:
 /// it lands as an ordinary message and puts one linked task on the queue.
 /// `clientEventId` is the idempotency key: a retried question is neither a

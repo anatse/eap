@@ -9,6 +9,7 @@ import {
   ConversationStreamFatalError,
   appendConversationMessage,
   askExplorer,
+  createConversationProposal,
   getConversationSession,
   getCurrentUser,
   streamConversationEvents,
@@ -55,6 +56,7 @@ export function RepoConversationPage() {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [explorerQueued, setExplorerQueued] = useState(false);
+  const [proposalPending, setProposalPending] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -137,6 +139,21 @@ export function RepoConversationPage() {
 
   const canAct = !!session && !!session.intent_sha && !!session.spec_sha && mySubject !== null && session.subject === mySubject;
 
+  async function createProposal() {
+    if (!session?.title || !canAct) return;
+    setProposalPending(true);
+    setError(null);
+    try {
+      const slug = session.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "conversation-proposal";
+      const result = await createConversationProposal(repoId, sessionId, crypto.randomUUID(), slug, session.title);
+      setEvents((prev) => mergeEvent(prev ?? [], result.event));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setProposalPending(false);
+    }
+  }
+
   return (
     <div className="mx-auto flex h-[calc(100vh-2rem)] max-w-3xl flex-col px-4 py-8">
       <div className="mb-4 flex items-center justify-between gap-2">
@@ -208,6 +225,13 @@ export function RepoConversationPage() {
           enabled={canAct}
           onSubmitted={(event) => setEvents((prev) => mergeEvent(prev ?? [], event))}
         />
+      )}
+      {session?.intent_sha && session.spec_sha && (
+        <div className="mt-2 flex justify-end">
+          <Button variant="secondary" size="sm" disabled={!canAct || proposalPending} onClick={() => void createProposal()}>
+            {proposalPending ? "Создание draft MR…" : "Создать OpenSpec draft MR"}
+          </Button>
+        </div>
       )}
 
       <div className="mt-3 flex items-end gap-2">

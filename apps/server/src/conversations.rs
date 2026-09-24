@@ -8,7 +8,8 @@ use axum::{
     response::{sse::{Event, KeepAlive, Sse}, IntoResponse, Response},
     Json,
 };
-use common::{Error, RepoId};
+use common::{Error, Oid, RepoId};
+use git::{FileMode, FileOp, Signature};
 use metadata::{AgentTaskPriority, ConversationEvent, ConversationSession, NewConversationEvent, NewConversationSession};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -245,6 +246,46 @@ pub struct ExploreRequestResponse {
     pub task_id: Uuid,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CreateProposalRequest {
+    pub client_event_id: String,
+    pub slug: String,
+    pub title: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreateProposalResponse {
+    pub event: EventResponse,
+    pub branch: String,
+    pub commit: String,
+    pub merge_request_id: Uuid,
+    pub artifact_paths: Vec<String>,
+}
+
+const PROPOSAL_MARKER: &str = "<!-- egp-mvp-proposal:v1 -->";
+
+/// Builds the five OpenSpec files from the durable conversation, keeping the
+/// generated proposal auditable even when the model is unavailable. The
+/// conversation is input data only; approval is checked by the handler.
+fn proposal_files(session: &ConversationSession, events: &[ConversationEvent], slug: &str, title: &str) -> Vec<(String, Vec<u8>)> {
+    let messages = events.iter().filter_map(|event| {
+        event.payload.get("text").and_then(Value::as_str).map(|text| format!("- {}: {}", event.actor_subject, text.trim()))
+    }).collect::<Vec<_>>().join("\n");
+    let trace = format!("session: {}\nintent_version: {}\nspec_version: {}\n", session.id, session.intent_sha.as_deref().unwrap_or("unversioned"), session.spec_sha.as_deref().unwrap_or("unversioned"));
+    let intent = format!("{PROPOSAL_MARKER}\n# {title}\n\n## Исходное намерение\n{messages}\n\n## Цели\n- GOAL-001: провести согласованный change через проверяемый draft MR\n\n## Критерии успеха\n- Все пять артефактов созданы одним коммитом и связаны с этой сессией.\n\n## Трассировка\n{trace}");
+    let proposal = format!("{PROPOSAL_MARKER}\n# {title}\n\n## Why\nПостановка сформирована из согласованной conversation session.\n\n## What changes\nРеализуется change `{slug}` с явной трассировкой к GOAL-001.\n\n## Trace\n{trace}");
+    let design = format!("{PROPOSAL_MARKER}\n# Design: {title}\n\n## Решение\nИзменение выполняется как вертикальный срез; execution начинается только после отдельного human approval.\n\n## Trace\n{trace}");
+    let tasks = format!("{PROPOSAL_MARKER}\n# Tasks: {title}\n\n- [ ] Реализовать вертикальный срез GOAL-001\n- [ ] Запустить repository-native validation\n- [ ] Предъявить evidence и запросить acceptance\n\n## Trace\n{trace}");
+    let spec = format!("{PROPOSAL_MARKER}\n# {title}\n\n## Purpose\nПроверяемый результат для GOAL-001.\n\n## Requirements\n\n### Requirement: Change сохраняет трассировку session\n<!-- id: REQ-MVP-001 -->\nСистема MUST сохранять ссылку на исходную сессию и точную версию постановки.\n\n#### Scenario: Draft создан\n- **WHEN** человек одобрил точную версию session\n- **THEN** draft MR содержит intent, proposal, design, tasks и этот spec\n\n## Trace\n{trace}");
+    vec![
+        (format!("openspec/changes/{slug}/intent.md"), intent.into_bytes()),
+        (format!("openspec/changes/{slug}/proposal.md"), proposal.into_bytes()),
+        (format!("openspec/changes/{slug}/design.md"), design.into_bytes()),
+        (format!("openspec/changes/{slug}/tasks.md"), tasks.into_bytes()),
+        (format!("openspec/changes/{slug}/specs/{slug}/spec.md"), spec.into_bytes()),
+    ]
+}
+
 /// `POST /repos/{id}/conversations/{session_id}/explore` -- a human asks an
 /// explorer a question inside this conversation.
 ///
@@ -318,6 +359,62 @@ pub async fn ask_explorer(
         .map_err(error_response)?;
     crate::agent_tasks::publish_task_status_changed(&state, &task, "created").await;
     Ok((StatusCode::CREATED, Json(ExploreRequestResponse { event: event.into(), task_id: link.agent_task_id })))
+}
+
+/// `POST /repos/{id}/conversations/{session_id}/proposal` -- materialise an
+/// explicitly approved conversation as one real OpenSpec commit and a draft
+/// MR. There is intentionally no queue-task shortcut here: the approval event
+/// and the resulting commit are the durable boundary between discussion and a
+/// proposal that can later be accepted.
+pub async fn create_proposal(
+    State(state): State<AppState>,
+    Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(request): Json<CreateProposalRequest>,
+) -> Result<(StatusCode, Json<CreateProposalResponse>), Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
+    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    if session.subject != claims.subject {
+        return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
+    }
+    if request.client_event_id.trim().is_empty() || request.slug.trim().is_empty() || request.title.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "client_event_id, slug and title must not be empty").into_response());
+    }
+    let events = state.conversations.list_events(session_id, 0, 500).await.map_err(error_response)?;
+    let approved = events.iter().rev().find(|event| {
+        event.kind == "request" && event.payload.get("action").and_then(Value::as_str) == Some("approval")
+            && event.payload.get("intent_sha").and_then(Value::as_str) == session.intent_sha.as_deref()
+            && event.payload.get("spec_sha").and_then(Value::as_str) == session.spec_sha.as_deref()
+    });
+    if approved.is_none() || session.intent_sha.is_none() || session.spec_sha.is_none() {
+        return Err((StatusCode::CONFLICT, "proposal requires an explicit approval of the session's exact intent/spec version").into_response());
+    }
+    if let Some(existing) = events.iter().find(|event| event.client_event_id == request.client_event_id) {
+        if existing.kind == "provenance" && existing.payload.get("action").and_then(Value::as_str) == Some("proposal_created") {
+            let branch = existing.payload.get("branch").and_then(Value::as_str).unwrap_or_default().to_string();
+            let commit = existing.payload.get("commit").and_then(Value::as_str).unwrap_or_default().to_string();
+            let mr_id = existing.payload.get("merge_request_id").and_then(Value::as_str).and_then(|v| v.parse().ok()).ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "proposal event has invalid merge request id").into_response())?;
+            return Ok((StatusCode::OK, Json(CreateProposalResponse { event: existing.clone().into(), branch, commit, merge_request_id: mr_id, artifact_paths: proposal_files(&session, &events, &request.slug, &request.title).into_iter().map(|(path, _)| path).collect() })));
+        }
+        return Err((StatusCode::CONFLICT, "client_event_id was already used for another event").into_response());
+    }
+    let slug: String = request.slug.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '-' }).collect();
+    if slug.is_empty() || slug.len() > 64 {
+        return Err((StatusCode::BAD_REQUEST, "slug must contain 1..64 ASCII letters, digits or hyphens").into_response());
+    }
+    let default_branch = state.git_backend.resolve_head(RepoId::new(repo_id)).await.map_err(error_response)?.ok_or_else(|| (StatusCode::CONFLICT, "repository has no default branch").into_response())?;
+    let base = crate::browse::resolve_ref(state.git_backend.as_ref(), RepoId::new(repo_id), &default_branch).await?;
+    let branch = format!("agent/proposal/{session_id}/{slug}");
+    let files = proposal_files(&session, &events, &slug, request.title.trim());
+    let operations = files.iter().map(|(path, content)| FileOp::Write { path: path.clone(), mode: FileMode::Regular, content: content.clone() }).collect::<Vec<_>>();
+    let tree = state.git_backend.write_tree_with_files(RepoId::new(repo_id), base.clone(), &operations).await.map_err(error_response)?;
+    let commit = state.git_backend.create_commit(RepoId::new(repo_id), tree, &[base], Signature { name: claims.subject.clone(), email: format!("{}@platform.invalid", claims.subject) }, &format!("proposal: {}", request.title.trim())).await.map_err(error_response)?;
+    let zero = Oid::new("0".repeat(40)).expect("zero oid is valid");
+    state.git_backend.update_ref(RepoId::new(repo_id), &format!("refs/heads/{branch}"), zero, commit.clone()).await.map_err(error_response)?;
+    let mr = state.merge_requests.create(Uuid::new_v4(), RepoId::new(repo_id), &default_branch, RepoId::new(repo_id), &branch, request.title.trim(), &format!("Generated from conversation session {session_id}.\n\nIntent SHA: {}\nSpec SHA: {}", session.intent_sha.as_deref().unwrap_or_default(), session.spec_sha.as_deref().unwrap_or_default()), &claims.subject, true, None).await.map_err(error_response)?;
+    let payload = serde_json::json!({ "action": "proposal_created", "session_id": session_id, "branch": branch, "commit": commit.to_string(), "merge_request_id": mr.id, "intent_sha": session.intent_sha, "spec_sha": session.spec_sha, "artifact_paths": files.iter().map(|(path, _)| path).collect::<Vec<_>>() });
+    let (event, _) = state.conversations.append_event(NewConversationEvent { session_id, client_event_id: request.client_event_id, kind: "provenance".to_string(), actor_subject: claims.subject, payload }).await.map_err(error_response)?;
+    Ok((StatusCode::CREATED, Json(CreateProposalResponse { event: event.into(), branch, commit: commit.to_string(), merge_request_id: mr.id, artifact_paths: files.into_iter().map(|(path, _)| path).collect() })))
 }
 
 pub async fn submit_action(
@@ -457,4 +554,34 @@ pub async fn submit_action(
         payload,
     }).await.map_err(error_response)?;
     Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{proposal_files, PROPOSAL_MARKER};
+    use common::RepoId;
+    use metadata::{ConversationEvent, ConversationSession};
+    use chrono::Utc;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn proposal_is_a_traceable_five_file_openspec_slice() {
+        let session = ConversationSession {
+            id: Uuid::new_v4(), repo_id: RepoId::generate(), subject: "alice".into(),
+            title: Some("session".into()), intent_sha: Some("intent-sha".into()),
+            spec_sha: Some("spec-sha".into()), status: "open".into(), next_sequence: 2,
+            created_at: Utc::now(), updated_at: Utc::now(),
+        };
+        let event = ConversationEvent {
+            id: Uuid::new_v4(), session_id: session.id, sequence: 1,
+            client_event_id: "message-1".into(), kind: "message".into(),
+            actor_subject: "alice".into(), payload: json!({"text": "Add a health check"}), created_at: Utc::now(),
+        };
+        let files = proposal_files(&session, &[event], "health-check", "Health check");
+        assert_eq!(files.len(), 5);
+        assert!(files.iter().all(|(_, content)| String::from_utf8_lossy(content).starts_with(PROPOSAL_MARKER)));
+        assert!(files.iter().all(|(_, content)| String::from_utf8_lossy(content).contains(&session.id.to_string())));
+        assert!(files.iter().any(|(path, _)| path.ends_with("/spec.md")));
+    }
 }
