@@ -50,6 +50,12 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
     let of = |kind: CatalogKind| entities.iter().filter(move |e| e.kind == kind);
     let providers: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Provider).map(|e| (e.slug.as_str(), e)).collect();
     let deployments_by_slug: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Deployment).map(|e| (e.slug.as_str(), e)).collect();
+    // A runtime or a rule names a profile by slug. Its stored `profile_version` is
+    // the version current when it was written, and every edit of the profile is a
+    // new version, so following the stored number would leave it pointing at a
+    // profile the feed no longer contains. The feed refers to the profile it
+    // actually serves, as it already does for a runtime's deployment.
+    let profile_versions: BTreeMap<&str, u32> = of(CatalogKind::Profile).map(|e| (e.slug.as_str(), e.version as u32)).collect();
 
     let profiles = of(CatalogKind::Profile)
         .map(|e| AgentProfile {
@@ -96,9 +102,10 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
         .filter(|e| flag(&e.body, "enabled"))
         .filter_map(|e| {
             let deployment = deployments_by_slug.get(text(&e.body, "deployment").as_str())?;
+            let profile_version = *profile_versions.get(text(&e.body, "profile_id").as_str())?;
             Some(ProfileRuntime {
                 profile_id: text(&e.body, "profile_id"),
-                profile_version: number(&e.body, "profile_version") as u32,
+                profile_version,
                 role: if text(&e.body, "role") == "explore" { ProfileRole::Explore } else { ProfileRole::Coding },
                 deployment_id: deployment.slug.clone(),
                 deployment_version: deployment.version as u32,
@@ -116,9 +123,10 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
         .filter_map(|e| {
             let scope = e.body.get("scope")?;
             let id = text(scope, "id");
+            let profile_version = *profile_versions.get(text(&e.body, "profile_id").as_str())?;
             Some(ProfileAssignment {
                 profile_id: text(&e.body, "profile_id"),
-                profile_version: number(&e.body, "profile_version") as u32,
+                profile_version,
                 scope: if text(scope, "kind") == "repository" { ProfileAssignmentScope::Repository { repo_id: id } } else { ProfileAssignmentScope::Organization { organization_id: id } },
                 effect: if text(&e.body, "effect") == "deny" { ProfileAssignmentEffect::Deny } else { ProfileAssignmentEffect::Allow },
             })
@@ -166,4 +174,68 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
     let mut response = if matches { StatusCode::NOT_MODIFIED.into_response() } else { Json(build_catalog(&scoped)).into_response() };
     response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&tag).expect("an ETag is ASCII"));
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn entity(kind: CatalogKind, slug: &str, version: i32, body: Value) -> CatalogEntity {
+        CatalogEntity {
+            id: Uuid::new_v4(),
+            org_id: Uuid::new_v4(),
+            kind,
+            slug: slug.to_owned(),
+            version,
+            body,
+            created_by: "t".into(),
+            changed_by: "t".into(),
+            changed_at: chrono::Utc::now(),
+        }
+    }
+
+    fn catalog_after_a_profile_edit() -> Vec<CatalogEntity> {
+        // The stand's history: the runtime and the rule were written when the
+        // profile was at version 1 (their bodies keep saying so); the profile has
+        // since been edited (a new worker image), so it is now at version 2.
+        vec![
+            entity(CatalogKind::Provider, "ollama", 1, json!({"display_name": "o", "kind": "openai-compatible", "base_url": "http://x/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})),
+            entity(CatalogKind::Deployment, "qwen", 3, json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true})),
+            entity(CatalogKind::Profile, "explore-worker", 2, json!({"ready": true, "capabilities": ["explore"], "allowed_tools": [], "isolation": "standard", "image_digest": "img@sha256:new", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
+            entity(CatalogKind::Runtime, "explore-qwen", 1, json!({"profile_id": "explore-worker", "profile_version": 1, "role": "explore", "deployment": "qwen", "priority": 1, "max_concurrency": 1, "enabled": true})),
+            entity(CatalogKind::Assignment, "rule-1", 1, json!({"profile_id": "explore-worker", "profile_version": 1, "scope": {"kind": "organization", "id": "org-7"}, "effect": "allow", "enabled": true})),
+        ]
+    }
+
+    /// An edited profile is a new version, but a runtime or rule written earlier
+    /// still says "version 1". Dispatch matches on the exact version, so the feed
+    /// must refer to the profile the controller is actually given -- as it already
+    /// does for a runtime's deployment -- or a worker-image update silently makes
+    /// the profile undispatchable.
+    #[test]
+    fn a_runtime_and_a_rule_follow_the_profile_edited_since_they_were_written() {
+        let catalog = build_catalog(&catalog_after_a_profile_edit());
+        assert_eq!(catalog.profiles[0].version, 2);
+        assert_eq!(catalog.runtimes[0].profile_version, 2, "the runtime must point at the profile version in the feed");
+        assert_eq!(catalog.assignments[0].profile_version, 2, "and so must the rule");
+        let selection = catalog
+            .dispatch(&agent_controller_core::DispatchRequest {
+                repo_id: "r".into(),
+                organization_id: Some("org-7".into()),
+                role: ProfileRole::Explore,
+                requirements: agent_controller_core::TaskRequirements { required_capabilities: vec!["explore".into()], optional_capabilities: vec![], minimum_isolation: IsolationClass::Standard },
+                in_flight: BTreeMap::new(),
+            })
+            .expect("an explore question must still be dispatchable after the profile was edited");
+        assert_eq!(selection.profile.image_digest, "img@sha256:new", "the Job must get the edited profile's image");
+    }
+
+    #[test]
+    fn a_runtime_or_rule_of_a_profile_that_no_longer_exists_is_left_out() {
+        let mut entities = catalog_after_a_profile_edit();
+        entities.retain(|e| e.kind != CatalogKind::Profile);
+        let catalog = build_catalog(&entities);
+        assert!(catalog.runtimes.is_empty() && catalog.assignments.is_empty(), "nothing may refer to a profile the feed does not contain");
+    }
 }
