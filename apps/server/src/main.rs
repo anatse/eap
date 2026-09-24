@@ -7819,6 +7819,38 @@ rules:
         assert!(!serde_json::to_string(&rows).unwrap().contains(&secret_words), "the audit must not carry the notes");
     }
 
+    /// `skill-sets` task 2.2 (REQ-SKS-002) through the real REST: the rules for a
+    /// deployment's reference to a set are the server's, not a form's.
+    #[tokio::test]
+    async fn a_deployment_reference_to_a_skill_set_is_checked_on_the_server() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Ref Org", common::OrgSlug::new(format!("ref_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "ref-admin", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "ref-admin").await;
+        let app = build_app(state);
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
+        let (status, _) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "provider", "slug": format!("p-{s}"), "body": {"display_name": "p", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true}})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "skillset", "slug": format!("set-{s}"), "body": {"display_name": "Rules", "notes": "n"}})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let deployment = |skills: serde_json::Value| serde_json::json!({"provider": format!("p-{s}"), "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": skills, "capabilities": [], "max_concurrency": 1, "enabled": false});
+        let (status, created) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "deployment", "slug": format!("ok-{s}"), "body": deployment(serde_json::json!({"max_chars": 4000, "form": "json-call", "set": format!("set-{s}")}))})).await;
+        assert_eq!(status, StatusCode::CREATED, "a deployment may use a set of its organization: {created}");
+        for (label, skills) in [
+            ("a set together with own notes", serde_json::json!({"max_chars": 4000, "form": "json-call", "set": format!("set-{s}"), "notes": "mine"})),
+            ("a set that does not exist", serde_json::json!({"max_chars": 4000, "form": "json-call", "set": "missing"})),
+        ] {
+            let (status, refused) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "deployment", "slug": format!("bad-{s}"), "body": deployment(skills)})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {refused}");
+        }
+    }
+
     /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):
     /// the "два агента одного владельца" scenario, exercised for real
     /// over both REST and MCP -- two different agent grants owned by the
