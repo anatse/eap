@@ -5628,6 +5628,12 @@ rules:
         let (status, ok) = post_json_as(&app, Some(&alice), &actions_uri, serde_json::json!({ "client_event_id": "a3", "action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
         assert_eq!(status, StatusCode::CREATED, "the exact matching version from the session owner must land, got {ok}");
         assert_eq!(ok["payload"]["action"], "approval");
+        let approvals: (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = 'intent-v1' AND spec_sha = 'spec-v1'")
+            .bind(Uuid::parse_str(session_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(approvals.0, 1, "initial typed approval must be durable evidence, not only an event");
     }
 
     /// The UI's own "your conversations" list (`GET /repos/{id}/
