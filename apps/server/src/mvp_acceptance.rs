@@ -22,6 +22,7 @@
 //! that gap named honestly rather than silenced by a fake caller.
 #![allow(dead_code)]
 
+use crate::{events, outbox};
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
