@@ -6049,6 +6049,125 @@ rules:
         assert_eq!(status, StatusCode::BAD_REQUEST, "a plain event must not be able to claim it came from an agent run, got {forged}");
     }
 
+    /// `conversation-dialogue` task 2.1 (REQ-CDM-003): a run reads the earlier
+    /// finished turns of the conversation its own question was asked in -- the
+    /// question, the published answer and its sources, nothing of the trace or
+    /// of the model's unverified text -- and cannot name any other conversation.
+    #[tokio::test]
+    async fn a_run_reads_the_earlier_turns_of_its_own_conversation_and_nothing_else() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "History Org", common::OrgSlug::new(format!("history_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("history-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "history-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let agent_token = auth::pat::create_agent(&pool, "history-agent", "history agent", None).await.unwrap();
+        let agent = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let base = format!("/repos/{}", repo_id.as_uuid());
+
+        let new_conversation = || {
+            let (app, alice, base) = (app.clone(), alice.clone(), base.clone());
+            async move { post_json_as(&app, Some(&alice), &format!("{base}/conversations"), serde_json::json!({})).await.1["id"].as_str().unwrap().to_owned() }
+        };
+        // Asks a question; returns (task, run, grant) of the run that answers it.
+        let ask = |conversation: String, event: &'static str, question: &'static str| {
+            let (app, alice, base, agent, pool) = (app.clone(), alice.clone(), base.clone(), agent.clone(), pool.clone());
+            async move {
+                let (status, asked) = post_json_as(&app, Some(&alice), &format!("{base}/conversations/{conversation}/explore"), serde_json::json!({"client_event_id": event, "question": question})).await;
+                assert_eq!(status, StatusCode::CREATED, "{asked}");
+                let task_id: Uuid = asked["task_id"].as_str().unwrap().parse().unwrap();
+                let (change_id,): (Uuid,) = sqlx::query_as("SELECT repository_change_id FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+                let session = mcp_initialize(&app).await;
+                let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "history-test", "agent_task_id": task_id, "repository_change_id": change_id})).await;
+                let run = Uuid::parse_str(created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("{created}"))).unwrap();
+                (run, format!("Bearer {}", created["result"]["structuredContent"]["grant_token"].as_str().unwrap()))
+            }
+        };
+        let publish = |run: Uuid, grant: String, answer: &'static str, unverified: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                let reply = mcp_call_tool(&app, &session, Some(&grant), "publish_explore_result", serde_json::json!({
+                    "repo_id": repo_id.as_uuid(), "agent_run_id": run, "answer": answer, "grounded": unverified.is_none(),
+                    "sources": [{"tool": "semantic_search_files", "kind": "file", "reference": "crates/a.rs", "revision": "r1"}],
+                    "tool_calls": [{"round": 1, "name": "semantic_search_files", "arguments": {"query": "TRACE-MARK"}, "ok": true, "sources": 1}],
+                    "unverified_model_text": unverified,
+                })).await;
+                assert!(reply["result"]["structuredContent"].is_object(), "{reply}");
+            }
+        };
+        let history = |run: Uuid, grant: String, extra: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                let mut args = serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_run_id": run});
+                args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                mcp_call_tool(&app, &session, Some(&grant), "get_conversation_history", args).await
+            }
+        };
+
+        let (mine, elsewhere) = (new_conversation().await, new_conversation().await);
+        let (run1, grant1) = ask(mine.clone(), "q1", "Where is ConversationRepository defined?").await;
+        publish(run1, grant1, "It is defined in crates/a.rs.", None).await;
+        let (other_run, other_grant) = ask(elsewhere.clone(), "z1", "A question in another conversation").await;
+        publish(other_run, other_grant, "Answer that belongs elsewhere.", None).await;
+        let (run2, grant2) = ask(mine.clone(), "q2", "And who calls it?").await;
+        // Asked after run2's question: not history for it.
+        let (run3, grant3) = ask(mine.clone(), "q3", "A later question").await;
+        publish(run3, grant3, "A later answer.", None).await;
+
+        let reply = history(run2, grant2.clone(), serde_json::json!({})).await;
+        let turns = reply["result"]["structuredContent"]["turns"].as_array().unwrap_or_else(|| panic!("history failed: {reply}"));
+        assert_eq!(turns.len(), 1, "only the finished question asked before this one, in this conversation: {reply}");
+        assert_eq!(turns[0]["question"], "Where is ConversationRepository defined?");
+        assert_eq!(turns[0]["answer"], "It is defined in crates/a.rs.");
+        assert_eq!(turns[0]["grounded"], true);
+        assert_eq!(turns[0]["sources"][0]["reference"], "crates/a.rs");
+        let text = reply.to_string();
+        assert!(!text.contains("TRACE-MARK") && !text.contains("elsewhere"), "no trace and no other conversation: {reply}");
+
+        // An ungrounded answer is history too, but the model's unverified text is not.
+        publish(run2, grant2.clone(), "No source was found.", Some("UNVERIFIED-CLAIM")).await;
+        let (run4, grant4) = ask(mine.clone(), "q4", "Follow-up").await;
+        let reply = history(run4, grant4, serde_json::json!({"limit": 2})).await;
+        let turns = reply["result"]["structuredContent"]["turns"].as_array().unwrap();
+        let questions: Vec<&str> = turns.iter().map(|t| t["question"].as_str().unwrap()).collect();
+        assert_eq!(questions, vec!["And who calls it?", "A later question"], "the newest two answered turns, oldest first: {reply}");
+        assert_eq!((turns[0]["grounded"].as_bool(), turns[1]["grounded"].as_bool()), (Some(false), Some(true)));
+        assert!(!reply.to_string().contains("UNVERIFIED-CLAIM"), "the model's unverified text must not enter history: {reply}");
+
+        // The oldest turns are the ones a limit drops.
+        let (run5, grant5) = ask(mine.clone(), "q5", "Last").await;
+        let reply = history(run5, grant5.clone(), serde_json::json!({"limit": 1})).await;
+        assert_eq!(reply["result"]["structuredContent"]["turns"].as_array().unwrap().len(), 1, "{reply}");
+        assert_eq!(reply["result"]["structuredContent"]["turns"][0]["question"], "A later question", "the unanswered q4 is not history and the oldest turns are dropped first: {reply}");
+
+        // No argument names a conversation: an unknown field cannot redirect the read.
+        let reply = history(run2, grant2, serde_json::json!({"session_id": elsewhere})).await;
+        assert!(!reply.to_string().contains("belongs elsewhere"), "a session id from the caller must not be honoured: {reply}");
+
+        // A run that is answering no question is refused, and the refusal is on record.
+        let session = mcp_initialize(&app).await;
+        let stray = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "history-stray"})).await;
+        let stray_run = Uuid::parse_str(stray["result"]["structuredContent"]["id"].as_str().unwrap()).unwrap();
+        let stray_grant = format!("Bearer {}", stray["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+        let refused = history(stray_run, stray_grant.clone(), serde_json::json!({})).await;
+        assert!(refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true), "{refused}");
+        // ...and cannot read as another run.
+        let impersonating = history(run1, stray_grant, serde_json::json!({})).await;
+        assert!(impersonating["error"].is_object() || impersonating["result"]["isError"] == serde_json::json!(true), "{impersonating}");
+        let recorded: Vec<(Option<String>,)> = sqlx::query_as("SELECT outcome FROM agent_provenance WHERE action = 'get_conversation_history' AND agent_run_id = $1").bind(stray_run).fetch_all(&pool).await.unwrap();
+        assert!(recorded.iter().any(|(o,)| o.as_deref().is_some_and(|o| o.starts_with("error: "))), "the refused attempt must be recorded: {recorded:?}");
+    }
+
     /// A scripted OpenAI-compatible model for the explore acceptance test. It
     /// reads what the platform's tools actually returned (the last `tool`
     /// message) and builds its answer from that -- so the answer can only be as

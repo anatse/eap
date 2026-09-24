@@ -64,6 +64,19 @@ pub struct ExploreRequest {
     pub created_at: DateTime<Utc>,
 }
 
+/// One finished question of a conversation and the answer an explorer gave.
+/// Only what a later question may quote: the trace and the model's unverified
+/// text are deliberately not here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExploreTurn {
+    pub question: String,
+    pub asked_at: DateTime<Utc>,
+    pub answer: String,
+    pub grounded: bool,
+    /// The provenance sources of that answer, as published.
+    pub sources: Value,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewConversationSession {
     pub repo_id: RepoId,
@@ -149,6 +162,10 @@ pub trait ConversationRepository: Send + Sync {
     /// The session a task publishes into -- how a run is allowed to write to
     /// a conversation at all.
     async fn explore_request_for_task(&self, agent_task_id: Uuid) -> Result<Option<ExploreRequest>>;
+    /// The answered questions asked in the same session *before* the one this
+    /// task answers, oldest first, at most `limit` (the newest ones). The
+    /// session comes from the task's own request, never from a caller.
+    async fn explore_history_before_task(&self, agent_task_id: Uuid, limit: i64) -> Result<Vec<ExploreTurn>>;
 }
 
 pub struct PostgresConversationRepository {
@@ -561,6 +578,32 @@ impl ConversationRepository for PostgresConversationRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to read the explore request for a task: {e}")))?;
         Ok(row.map(explore))
+    }
+
+    async fn explore_history_before_task(&self, agent_task_id: Uuid, limit: i64) -> Result<Vec<ExploreTurn>> {
+        // An answer is the `message` published under the run's own client event
+        // id; a question with no such message is not finished and is not history.
+        // Several runs of one task (a retry): the latest answer wins.
+        let rows: Vec<(String, DateTime<Utc>, Value, Option<Value>)> = sqlx::query_as(
+            "SELECT question, created_at, answer, provenance FROM (                 SELECT DISTINCT ON (r.id) r.question, r.created_at, a.payload AS answer, p.payload AS provenance                 FROM conversation_explore_request cur                 JOIN conversation_explore_request r ON r.session_id = cur.session_id AND r.created_at < cur.created_at                 JOIN agent_run ar ON ar.agent_task_id = r.agent_task_id                 JOIN conversation_event a ON a.session_id = r.session_id AND a.client_event_id = 'explore:' || ar.id::text || ':answer'                 LEFT JOIN conversation_event p ON p.session_id = r.session_id AND p.client_event_id = 'explore:' || ar.id::text || ':provenance'                 WHERE cur.agent_task_id = $1                 ORDER BY r.id, a.sequence DESC              ) t ORDER BY created_at DESC LIMIT $2",
+        )
+        .bind(agent_task_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the explore history: {e}")))?;
+        let mut turns: Vec<ExploreTurn> = rows
+            .into_iter()
+            .map(|(question, asked_at, answer, provenance)| ExploreTurn {
+                question,
+                asked_at,
+                answer: answer.get("text").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                grounded: answer.get("grounded").and_then(Value::as_bool).unwrap_or(false),
+                sources: provenance.and_then(|p| p.get("sources").cloned()).unwrap_or_else(|| Value::Array(Vec::new())),
+            })
+            .collect();
+        turns.reverse();
+        Ok(turns)
     }
 }
 
