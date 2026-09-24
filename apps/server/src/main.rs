@@ -6477,6 +6477,31 @@ rules:
         assert!(catalog.profiles.is_empty() && catalog.deployments.is_empty() && catalog.runtimes.is_empty());
     }
 
+    /// Not a test: serves a real server (ephemeral database, no Kafka) with one
+    /// organization, an administrator and a worker profile, for looking at the
+    /// models page in a browser. `cargo test -p server -- --ignored serve_model_catalog_for_ui --nocapture`
+    #[tokio::test]
+    #[ignore = "keeps a server alive for a browser; prints MODELS_UI_READY"]
+    async fn serve_model_catalog_for_ui() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{port}")).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Acme", common::OrgSlug::new(format!("acme_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "bob", metadata::Role::Developer, metadata::Effect::Allow).await;
+        state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, "explore-worker", &serde_json::json!({"ready": true, "capabilities": ["explore", "read-only"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc123", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900}), "alice").await.unwrap();
+        let admin = auth::pat::create(&pool, "alice", "models ui admin", None).await.unwrap().token;
+        let developer = auth::pat::create(&pool, "bob", "models ui developer", None).await.unwrap().token;
+        let app = build_app(state);
+        let serving = app.clone();
+        tokio::spawn(async move { axum::serve(listener, serving).await.unwrap() });
+        eprintln!("MODELS_UI_READY port={port} org={} admin={admin} developer={developer}", org.as_uuid());
+        tokio::time::sleep(std::time::Duration::from_secs(1800)).await;
+    }
+
     /// Task 3.3's proof on a REAL model: the same explore path as the test
     /// above (real worker binary, real MCP, real repository), but the model is
     /// whatever `EXPLORE_E2E_MODEL_URL` points at. Opt-in, because it needs a
