@@ -6291,13 +6291,19 @@ rules:
         assert!(skills[0]["not_for"].as_str().is_some_and(|t| !t.is_empty()), "{reply}");
     }
 
-    async fn stub_explore_model() -> std::net::SocketAddr {
+    /// The scripted model. Every request it receives is kept, so a test can look at
+    /// what the worker really sent (the system message, the tool list) and not at a
+    /// string the test built itself.
+    async fn stub_explore_model() -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let received: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+        let log = received.clone();
         tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
+                let log = log.clone();
                 tokio::spawn(async move {
                     let mut raw = Vec::new();
                     let mut chunk = [0u8; 8192];
@@ -6324,6 +6330,7 @@ rules:
                         raw.extend_from_slice(&chunk[..n]);
                     }
                     let body: serde_json::Value = serde_json::from_slice(&raw[header_end..]).unwrap_or(serde_json::Value::Null);
+                    log.lock().unwrap().push(body.clone());
                     let messages = body["messages"].as_array().cloned().unwrap_or_default();
                     let delta = match messages.iter().rev().find(|m| m["role"] == "tool") {
                         None => serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_read", "function": {
@@ -6344,7 +6351,7 @@ rules:
                 });
             }
         });
-        address
+        (address, received)
     }
 
     /// `mvp-ai-programming-path` task 3.3 (slice 2), end to end and with real
@@ -6379,7 +6386,7 @@ rules:
         let app = build_app(state);
         let serving = app.clone();
         tokio::spawn(async move { axum::serve(listener, serving).await.unwrap() });
-        let model = stub_explore_model().await;
+        let (model, model_requests) = stub_explore_model().await;
 
         // The real worker binary, rebuilt so this test never runs a stale one.
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
@@ -6438,6 +6445,34 @@ rules:
 
         // 1. The source exists: the answer is built from it and cites it.
         let first_run = ask_and_explore("q1", "What does seed.txt say?").await;
+
+        // `explore-answer-quality` task 3.1 (REQ-EAQ-003..005): what the model was
+        // actually sent. The stub kept the request the real worker made, whose cards
+        // came from the real platform over MCP under the run's own grant.
+        {
+            let first = model_requests.lock().unwrap()[0].clone();
+            let offered: Vec<String> = first["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_owned()).collect();
+            let general_to_narrow = ["semantic_search_specifications", "semantic_search_architecture", "semantic_search_files", "get_requirement", "get_file_content", "find_code_references"].map(|n| format!("mcp__{n}"));
+            assert_eq!(offered, general_to_narrow, "the tools the model was offered, general to narrow, not the platform's alphabetical order");
+            let system = first["messages"][0]["content"].as_str().unwrap().to_owned();
+            // Exactly the offered tools have a card, in the offered order.
+            let card_lines: Vec<&str> = system.lines().filter(|l| l.starts_with("- mcp__")).collect();
+            let card_names: Vec<String> = card_lines.iter().map(|l| l[2..l.find(':').unwrap()].to_owned()).collect();
+            assert_eq!(card_names, offered, "one card per offered tool, in the offered order:\n{system}");
+            // Each card carries the platform's own when-to-call and when-not sentences.
+            for (line, name) in card_lines.iter().zip(&offered) {
+                let bare = name.trim_start_matches("mcp__");
+                let (_, use_when, not_for) = agentgw::tool_skills::TOOL_GUIDANCE.iter().find(|(tool, _, _)| *tool == bare).unwrap_or_else(|| panic!("{bare} is offered to the model but the platform has written no guidance for it"));
+                assert!(line.contains(use_when) && line.contains(not_for), "the card for {bare} lacks the platform's guidance: {line}");
+            }
+            // The symbol search is not shown before the requirement search, and a
+            // write tool is neither offered nor described.
+            assert!(system.find("- mcp__semantic_search_specifications:").unwrap() < system.find("- mcp__find_code_references:").unwrap());
+            assert!(!system.contains("propose_file_change") && !offered.iter().any(|n| n.contains("propose_file_change")), "the model must not be told about a write tool");
+            // The question reaches the model as the user message, alone: this run has no history profile.
+            assert_eq!(first["messages"][1]["content"], "What does seed.txt say?");
+        }
+
         let (_, events) = get_json_as(&app, Some(&alice), &events_uri).await;
         let events = events.as_array().unwrap().clone();
         let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
