@@ -191,60 +191,112 @@ struct ManagedCreateRequest<'a> {
     role: agent_controller_core::ProfileRole,
 }
 
+/// How the model returns tool calls, from the deployment's own compatibility
+/// profile. This was read from a controller environment variable, which could
+/// disagree with the catalog (a live run went to the wrong mode that way); the
+/// deployment version is now the only source, and a profile the controller does
+/// not know is refused rather than guessed.
+fn tool_call_mode_for(compatibility_profile: &str) -> anyhow::Result<&'static str> {
+    match compatibility_profile {
+        "ollama-json-content-v1" => Ok("ollama-json-content"),
+        "openai-chat-completions-v1" => Ok("standard"),
+        other => anyhow::bail!("unknown model compatibility profile {other}"),
+    }
+}
+
 impl ManagedWorkerConfig {
     fn from_env(platform_url: &str, task_prompt: Option<&str>) -> anyhow::Result<Self> {
-        fn required(name: &str) -> anyhow::Result<String> {
-            let value = std::env::var(name)
-                .map_err(|_| anyhow::anyhow!("{name} is not configured for managed workers"))?;
+        Self::build(platform_url, task_prompt, &|name| std::env::var(name).ok(), None)
+    }
+
+    /// `env` is injected so the choice of what comes from where can be tested
+    /// without touching the process environment.
+    fn build(
+        platform_url: &str,
+        task_prompt: Option<&str>,
+        env: &dyn Fn(&str) -> Option<String>,
+        deployment: Option<&agent_controller_core::ModelDeployment>,
+    ) -> anyhow::Result<Self> {
+        let required = |name: &str| -> anyhow::Result<String> {
+            let value = env(name)
+                .ok_or_else(|| anyhow::anyhow!("{name} is not configured for managed workers"))?;
             if value.trim().is_empty() {
                 anyhow::bail!("{name} is empty");
             }
             Ok(value)
-        }
+        };
+        // What a deployment states is not asked of the environment.
+        let model = |name: &str, from_deployment: Option<String>| -> anyhow::Result<String> {
+            match from_deployment {
+                Some(value) => Ok(value),
+                None => required(name),
+            }
+        };
 
         let task_prompt = task_prompt
             .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
-            .or_else(|| std::env::var("APP_WORKER_TASK_PROMPT").ok())
+            .or_else(|| env("APP_WORKER_TASK_PROMPT"))
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!(
                 "managed worker task description is empty and APP_WORKER_TASK_PROMPT is not configured"
             ))?;
 
-        let command_timeout_seconds = std::env::var("APP_WORKER_COMMAND_TIMEOUT_SECONDS")
-            .unwrap_or_else(|_| "300".into());
+        let command_timeout_seconds = env("APP_WORKER_COMMAND_TIMEOUT_SECONDS")
+            .unwrap_or_else(|| "300".into());
         command_timeout_seconds.parse::<u64>().map_err(|_| {
             anyhow::anyhow!("APP_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")
         })?;
 
-        Ok(Self {
+        let tool_call_mode = match deployment {
+            Some(deployment) => tool_call_mode_for(&deployment.compatibility_profile)?.to_owned(),
+            None => env("APP_WORKER_MODEL_TOOL_CALL_MODE").unwrap_or_else(|| "standard".into()),
+        };
+        let mut config = Self {
             platform_url: platform_url.to_owned(),
             repository_url: required("APP_WORKER_REPOSITORY_URL")?,
-            base_ref: std::env::var("APP_WORKER_BASE_REF").unwrap_or_else(|_| "master".into()),
-            model_url: required("APP_WORKER_MODEL_URL")?,
-            model_id: required("APP_WORKER_MODEL_ID")?,
-            model_tool_call_mode: std::env::var("APP_WORKER_MODEL_TOOL_CALL_MODE")
-                .unwrap_or_else(|_| "standard".into()),
-            model_secret_name: required("APP_WORKER_MODEL_SECRET_NAME")?,
-            model_secret_key: std::env::var("APP_WORKER_MODEL_SECRET_KEY")
-                .unwrap_or_else(|_| "api_key".into()),
+            base_ref: env("APP_WORKER_BASE_REF").unwrap_or_else(|| "master".into()),
+            model_url: model("APP_WORKER_MODEL_URL", deployment.map(|d| d.base_url.clone()))?,
+            model_id: model("APP_WORKER_MODEL_ID", deployment.map(|d| d.model_id.clone()))?,
+            model_tool_call_mode: tool_call_mode,
+            model_secret_name: model("APP_WORKER_MODEL_SECRET_NAME", deployment.map(|d| d.credential_ref.name.clone()))?,
+            model_secret_key: env("APP_WORKER_MODEL_SECRET_KEY").unwrap_or_else(|| "api_key".into()),
             task_prompt,
             check_command: required("APP_WORKER_CHECK_COMMAND")?,
-            allowed_commands: std::env::var("APP_WORKER_ALLOWED_COMMANDS")
-                .unwrap_or_else(|_| "cargo,git".into()),
+            allowed_commands: env("APP_WORKER_ALLOWED_COMMANDS").unwrap_or_else(|| "cargo,git".into()),
             command_timeout_seconds,
-            tls_insecure: std::env::var("APP_WORKER_TLS_INSECURE")
-                .unwrap_or_else(|_| "false".into()),
+            tls_insecure: env("APP_WORKER_TLS_INSECURE").unwrap_or_else(|| "false".into()),
             worker_mode: "coding".into(),
             skills: None,
             deployment_trace: None,
-        })
+        };
+        if let Some(deployment) = deployment {
+            config.skills = deployment.skills.as_ref().map(serde_json::to_string).transpose()?;
+            config.deployment_trace = Some(format!("{}@{}", deployment.id, deployment.version));
+            config
+                .model_url
+                .parse::<reqwest::Url>()
+                .map_err(|error| anyhow::anyhow!("model deployment URL is invalid: {error}"))?;
+            if config.model_id.trim().is_empty() {
+                anyhow::bail!("model deployment {} has an empty model id", deployment.id);
+            }
+        }
+        Ok(config)
     }
 
     fn from_env_for_deployment(
         platform_url: &str,
         task_prompt: Option<&str>,
         deployment: &agent_controller_core::ModelDeployment,
+    ) -> anyhow::Result<Self> {
+        Self::for_deployment_with(platform_url, task_prompt, deployment, &|name| std::env::var(name).ok())
+    }
+
+    fn for_deployment_with(
+        platform_url: &str,
+        task_prompt: Option<&str>,
+        deployment: &agent_controller_core::ModelDeployment,
+        env: &dyn Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
         if deployment.credential_ref.store != "kubernetes" {
             anyhow::bail!(
@@ -253,24 +305,7 @@ impl ManagedWorkerConfig {
                 deployment.credential_ref.store
             );
         }
-        let mut config = Self::from_env(platform_url, task_prompt)?;
-        config.model_url = deployment.base_url.clone();
-        config.model_id = deployment.model_id.clone();
-        config.model_secret_name = deployment.credential_ref.name.clone();
-        config.skills = deployment
-            .skills
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        config.deployment_trace = Some(format!("{}@{}", deployment.id, deployment.version));
-        config
-            .model_url
-            .parse::<reqwest::Url>()
-            .map_err(|error| anyhow::anyhow!("model deployment URL is invalid: {error}"))?;
-        if config.model_id.trim().is_empty() {
-            anyhow::bail!("model deployment {} has an empty model id", deployment.id);
-        }
-        Ok(config)
+        Self::build(platform_url, task_prompt, env, Some(deployment))
     }
 }
 
@@ -1152,6 +1187,20 @@ impl PlatformTaskClient {
     /// A client for a given platform, for callers that do not read the environment.
     pub fn new(base_url: &str, bearer_token: &str) -> anyhow::Result<Self> {
         Ok(Self { http: reqwest::Client::builder().build()?, base_url: base_url.trim_end_matches('/').into(), bearer_token: bearer_token.into() })
+    }
+
+    /// The organization a repository belongs to. Dispatch needs it to apply
+    /// organization-scoped profile assignments; it was passed as `None`, so an
+    /// organization rule could never match. `None` is a repository outside any
+    /// organization.
+    pub async fn repository_org_id(&self, repo_id: &str) -> anyhow::Result<Option<String>> {
+        let response = self.http.get(format!("{}/repos/{repo_id}", self.base_url)).basic_auth("git", Some(&self.bearer_token)).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform repository lookup returned HTTP {status}");
+        }
+        let body: serde_json::Value = response.json().await?;
+        Ok(body.get("org_id").and_then(serde_json::Value::as_str).map(str::to_owned))
     }
 
     /// Uses the platform's atomic claim endpoint; a conflict is a normal
@@ -2245,9 +2294,18 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             minimum_isolation: agent_controller_core::IsolationClass::Standard,
                         };
                         let role = dispatch_role(&plan.skill_tags);
+                        // An organization-scoped assignment can only match when the
+                        // repository's organization is known.
+                        let organization_id = match client.repository_org_id(&plan.repo_id).await {
+                            Ok(org) => org,
+                            Err(error) => {
+                                tracing::warn!(task_id = %plan.task_id, repo_id = %plan.repo_id, %error, "could not resolve the repository's organization; organization-scoped profile rules cannot apply to this dispatch");
+                                None
+                            }
+                        };
                         let selection = match catalog.dispatch(&agent_controller_core::DispatchRequest {
                             repo_id: plan.repo_id.clone(),
-                            organization_id: None,
+                            organization_id,
                             role,
                             requirements: requirements.clone(),
                             in_flight: std::collections::BTreeMap::new(),
@@ -2497,6 +2555,115 @@ impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn deployment_for_test(compatibility_profile: &str) -> agent_controller_core::ModelDeployment {
+        serde_json::from_value(serde_json::json!({
+            "id": "qwen", "version": 3, "provider": "openai-compatible", "model_id": "qwen2.5-coder:7b-instruct",
+            "base_url": "http://qwen-ollama:11434/v1", "compatibility_profile": compatibility_profile,
+            "credential_ref": {"store": "kubernetes", "name": "model-key", "version": 1},
+            "skills": {"max_chars": 4000, "form": "json-call"}, "ready": true, "max_concurrency": 1
+        }))
+        .unwrap()
+    }
+
+    /// The environment the controller ran with when the tool-call mode went
+    /// wrong on the stand: it said `standard`, the catalog said Ollama JSON.
+    fn stale_env(name: &str) -> Option<String> {
+        match name {
+            "APP_WORKER_REPOSITORY_URL" => Some("https://platform/repo.git".into()),
+            "APP_WORKER_CHECK_COMMAND" => Some("git diff --check".into()),
+            "APP_WORKER_MODEL_TOOL_CALL_MODE" => Some("standard".into()),
+            "APP_WORKER_MODEL_URL" => Some("http://stale-url/v1".into()),
+            "APP_WORKER_MODEL_ID" => Some("stale-model".into()),
+            "APP_WORKER_MODEL_SECRET_NAME" => Some("stale-secret".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_job_takes_the_tool_call_mode_from_the_deployment_not_from_the_controllers_environment() {
+        for (profile, want) in [("ollama-json-content-v1", "ollama-json-content"), ("openai-chat-completions-v1", "standard")] {
+            let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test(profile), &stale_env).unwrap();
+            assert_eq!(config.model_tool_call_mode, want, "{profile}");
+        }
+        // The same environment, a different deployment: the environment's `standard` must not win.
+        let mut env_json = |name: &str| if name == "APP_WORKER_MODEL_TOOL_CALL_MODE" { Some("ollama-json-content".to_owned()) } else { stale_env(name) };
+        let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("openai-chat-completions-v1"), &mut env_json).unwrap();
+        assert_eq!(config.model_tool_call_mode, "standard");
+    }
+
+    #[test]
+    fn an_unknown_compatibility_profile_is_refused_not_guessed() {
+        let error = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("magic-v9"), &stale_env).unwrap_err();
+        assert!(error.to_string().contains("magic-v9"), "{error}");
+    }
+
+    #[test]
+    fn what_the_deployment_states_is_not_asked_of_the_environment() {
+        // No model variables at all: everything model-related comes from the deployment version.
+        let env = |name: &str| match name {
+            "APP_WORKER_REPOSITORY_URL" => Some("https://platform/repo.git".to_owned()),
+            "APP_WORKER_CHECK_COMMAND" => Some("git diff --check".to_owned()),
+            _ => None,
+        };
+        let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("ollama-json-content-v1"), &env).unwrap();
+        assert_eq!((config.model_id.as_str(), config.model_url.as_str(), config.model_secret_name.as_str()), ("qwen2.5-coder:7b-instruct", "http://qwen-ollama:11434/v1", "model-key"));
+        assert_eq!(config.deployment_trace.as_deref(), Some("qwen@3"));
+        assert!(config.skills.as_deref().is_some_and(|s| s.contains("json-call")));
+        // ...while a coding worker without a deployment still needs them.
+        assert!(ManagedWorkerConfig::build("https://p", Some("do it"), &env, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_repositorys_organization_is_looked_up_so_organization_rules_can_match() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let (status, body) = match path.as_str() {
+                        "/repos/in-org" => ("200 OK", r#"{"id":"in-org","org_id":"org-7"}"#),
+                        "/repos/loose" => ("200 OK", r#"{"id":"loose","org_id":null}"#),
+                        _ => ("404 Not Found", "{}"),
+                    };
+                    let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        assert_eq!(client.repository_org_id("in-org").await.unwrap().as_deref(), Some("org-7"));
+        assert_eq!(client.repository_org_id("loose").await.unwrap(), None, "a repository outside any organization");
+        assert!(client.repository_org_id("nope").await.is_err(), "an unknown repository is an error, not a silent None");
+    }
+
+    /// The controller's dispatch, given the organization the lookup returns,
+    /// honours an organization-scoped rule; given `None` it never could.
+    #[test]
+    fn an_organization_scoped_allow_matches_only_when_the_organization_is_known() {
+        let catalog: agent_controller_core::DispatchCatalog = serde_json::from_value(serde_json::json!({
+            "profiles": [{"id": "p", "version": 1, "ready": true, "capabilities": ["explore"], "isolation": "standard", "image_digest": "i", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60}],
+            "deployments": [{"id": "d", "version": 1, "provider": "openai-compatible", "model_id": "m", "base_url": "http://x/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "kubernetes", "name": "k"}, "ready": true, "max_concurrency": 1}],
+            "runtimes": [{"profile_id": "p", "profile_version": 1, "role": "explore", "deployment_id": "d", "deployment_version": 1, "priority": 1, "max_concurrency": 1}],
+            "assignments": [{"profile_id": "p", "profile_version": 1, "scope": {"kind": "organization", "organization_id": "org-7"}, "effect": "allow"}]
+        })).unwrap();
+        let request = |organization_id: Option<&str>| agent_controller_core::DispatchRequest {
+            repo_id: "r".into(),
+            organization_id: organization_id.map(str::to_owned),
+            role: agent_controller_core::ProfileRole::Explore,
+            requirements: agent_controller_core::TaskRequirements { required_capabilities: vec!["explore".into()], optional_capabilities: vec![], minimum_isolation: agent_controller_core::IsolationClass::Standard },
+            in_flight: std::collections::BTreeMap::new(),
+        };
+        assert!(catalog.dispatch(&request(Some("org-7"))).is_ok());
+        assert!(catalog.dispatch(&request(None)).is_err(), "with the organization unknown the rule cannot match: this was the bug");
+        assert!(catalog.dispatch(&request(Some("org-8"))).is_err());
+    }
 
     #[test]
     fn explore_tag_selects_explore_worker_and_defaults_to_coding() {
