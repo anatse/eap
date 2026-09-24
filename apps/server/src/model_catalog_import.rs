@@ -181,6 +181,7 @@ pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMa
             Some(_) => summary.diverged.push(label),
             None => {
                 crate::model_catalog::require_platform_secret(&state, org_id, kind, &body).await?;
+                crate::model_catalog::require_known_skill_tools(kind, &body)?;
                 let entity = state.model_catalog.create(org_id, kind, &slug, &body, &claims.subject).await.map_err(crate::model_catalog::error_response)?;
                 crate::model_catalog::record(&state, org_id, Some(&entity), "created", &claims.subject).await;
                 accept_bootstrap(&state, &entity, &claims.subject).await;
