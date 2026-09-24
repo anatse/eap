@@ -32,6 +32,7 @@ Job или mock не закрывает её. Каждая проверка ис
 - [ ] 3.3 Реализовать минимальный агентный explore loop с поиском кода/архитектуры/spec и явным provenance источников (Sonnet; зависит от 2.3 и 3.2; REQ-AIP-001,010,011; доказательство: реальный model/tool trace и ответ, меняющийся при удалении источника; ловушка: статический шаблон выдаётся за работу агента).
 - [ ] 3.4 Генерировать из согласованной сессии `intent.md`, proposal/design/tasks/spec на ветке и draft MR (Opus → Sonnet; зависит от 3.3 и `intent-traceability` 2.1–2.3; REQ-AIP-001; доказательство: точные SHA, goal IDs, validation и MR; ловушка: обычная queue task называется OpenSpec change).
 - [ ] 3.5 Добавить human approval точной пары intent/spec SHA и инвалидировать approval после правки (Sonnet; зависит от 3.4 и `intent-traceability` 2.2; REQ-AIP-001,002,010; доказательство: изменённый байт блокирует queue; ловушка: merge любого proposal MR автоматически согласует новую версию).
+- [ ] 3.6 Сделать запрос explore отдельной доступной через UI/REST/MCP операцией с общей идемпотентной связью session → question → task и восстановлением после сбоя (Sonnet; зависит от 3.3; REQ-AIP-001,010; доказательство: запрос через каждый интерфейс приводит к одному связанному task/run и ответу в исходной session, повтор и crash между шагами не создают дубль; ловушка: обычный append message или вручную созданный Agent Run принимается за dispatch).
 
 ## 4. От принятой постановки к verify и rework
 
@@ -39,6 +40,7 @@ Job или mock не закрывает её. Каждая проверка ис
 - [ ] 4.2 Реализовать минимальный `.platform/tasks.yaml` graph для build/test/lint и выполнять его по точному commit (Sonnet; зависит от 4.1 и `repository-native-build-tasks` 1.1–2.1; REQ-AIP-006; доказательство: структурированные checks/artifacts и наблюдавшийся fail при поломке реальной команды; ловушка: server знает Cargo/npm или тестирует копию конфигурации).
 - [ ] 4.3 Включить architecture-driven Dev deployment/test в execution plan и сверять actual versions (Sonnet; зависит от 4.2 и `architecture-driven-dev-verification`; REQ-AIP-006; доказательство: lease, Jenkins operation, deployed SHA/config и evidence; ловушка: зелёный build желаемого SHA выдаётся за проверку стенда).
 - [ ] 4.4 Превращать failed check/deploy/test в дедуплицированный rework task с ограниченным evidence и новой попыткой (Sonnet; зависит от 4.3; REQ-AIP-004,006; доказательство: агент читает реальный лог, исправляет код или тест и повторяет только безопасную операцию; ловушка: blind retry внешнего side effect или бесконечный loop).
+- [ ] 4.5 Автоматически передавать слитый proposal MR точной одобренной версии в execution plan, adoption DAG и managed dispatcher с восстановлением потерянного события (Sonnet; зависит от 3.5 и 4.1; REQ-AIP-002,003; доказательство: merge единожды запускает реальный coding Job с trace от session до run, redelivery/restart не создают второй plan/task/Job; ловушка: отдельный ручной adopt_spec_change, create_task или запуск Job скрывает разрыв).
 
 ## 5. Уточнение постановки и review loop
 
@@ -54,7 +56,7 @@ Job или mock не закрывает её. Каждая проверка ис
 
 ## 7. Финальное доказательство
 
-- [ ] 7.1 Провести полный dogfood от нового explore диалога до archive с внутренним OpenAI-compatible endpoint, реальным coding Job, одним намеренным clarification и одним blocking review item (Sonnet; зависит от 1.2 и 6.3; REQ-AIP-001…011; доказательство: durable conversation/timeline и ссылки на все артефакты; ловушка: человек вручную запускает агент, переносит prompt или исправляет ветку).
+- [ ] 7.1 Провести полный dogfood от нового запроса explore до archive с внутренним OpenAI-compatible endpoint, реальным coding Job, одним намеренным clarification и одним blocking review item (Sonnet; зависит от 1.2, 3.6, 4.5 и 6.3; REQ-AIP-001…011; доказательство: durable trace session → question → explore task/run → approved proposal SHA → plan → coding task/run/Job → MR/checks → Dev → review → acceptance → archive; ловушка: обычное message, несвязанный run, ручной adoption/Job или перенос prompt выдают за полный цикл).
 - [ ] 7.2 Повторить red/green fault suite для отключённого harness, несовместимого model endpoint, redelivery, неверного deployed SHA и открытого blocking review item (Sonnet; зависит от 7.1; REQ-AIP-009,011; доказательство: пять наблюдавшихся отказов, затем зелёный прогон тех же артефактов; ловушка: fault injection ломает копию механизма).
 - [ ] 7.3 После человеческой приёмки синхронизировать capability, архитектурную карту и статусы зависимых change, затем архивировать `mvp-ai-programming-path` (Sonnet; зависит от 7.2; доказательство: `openspec validate --strict`, принятые REQ-AIP и ссылки на evidence; ловушка: архивирование по checklist без принятого работающего продукта).
 

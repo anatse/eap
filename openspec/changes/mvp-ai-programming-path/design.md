@@ -122,6 +122,19 @@ thread приходят typed requests `clarification`, `approval`, `risk_approv
 команды и проверки полномочий. Долгое ожидание человека завершает attempt и не
 держит Pod.
 
+Команда «спросить explorer» является отдельным действием. Уже существующий
+REST-маршрут `POST /repos/{id}/conversations/{session_id}/explore` создаёт
+вопрос и связанную задачу; `append_conversation_event` только пишет историю.
+MCP должен предоставлять эквивалентную команду с тем же idempotency key и
+проверкой владельца session. Сервер записывает вопрос, связь
+`session → explore_request → agent_task` и объявление задачи как один
+восстанавливаемый переход: сбой до объявления устраняется reconciliation,
+повтор по `client_event_id` возвращает прежний task. Dispatcher выбирает
+explore-профиль по skill tags; Agent Run наследует task id, а публикация ответа
+разрешается только в session, найденную по этой связи. Это объясняет отказ
+`publish_explore_result` для вручную созданного run задачи 7.1: у неё нет
+`conversation_explore_request`; наличие общего `agent_task_id` недостаточно.
+
 ### 5.2 Change coordinator
 
 Coordinator — оркестратор уровня System change. Он не исполняет модель и не
@@ -136,6 +149,17 @@ Coordinator — оркестратор уровня System change. Он не и�
 Managed controller остаётся оркестратором попыток: профиль → run → Job →
 checkpoint/outcome. Разделение не даёт одному callback ошибочно завершить весь
 change.
+
+После человеческого согласования точной версии и слияния proposal MR
+coordinator находит связь с session, проверяет commit и SHA, идемпотентно
+создаёт execution plan и адоптирует DAG. Он публикует claimable coding tasks в
+существующий task-status outbox; managed dispatcher резервирует intent,
+выбирает профиль и создаёт Agent Run/Job. Прямой MCP-вызов «запустить Job из
+session» не требуется: основанием coding-попытки служит задача принятого
+плана. Событие merge только будит coordinator; периодическая сверка по
+durable состоянию устраняет потерю события. Повтор не создаёт новый plan,
+task или Job. Трасса хранит явные ID на каждом переходе и причину ожидания,
+если диспетчер не смог выбрать профиль.
 
 ### 5.3 Внутренний пул агентов и model gateway
 
