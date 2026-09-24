@@ -555,6 +555,45 @@ pub async fn submit_action(
         return Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())));
     }
 
+    if matches!(request.action, ConversationAction::Acceptance) {
+        let object = request.payload.as_object().ok_or_else(|| {
+            (StatusCode::BAD_REQUEST, "acceptance payload must be an object").into_response()
+        })?;
+        let repository_change_id = object
+            .get("repository_change_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "acceptance requires repository_change_id").into_response())?
+            .parse::<Uuid>()
+            .map_err(|_| (StatusCode::BAD_REQUEST, "repository_change_id must be a UUID").into_response())?;
+        let commit_sha = object
+            .get("commit_sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "acceptance requires commit_sha").into_response())?
+            .to_owned();
+        let target = crate::mvp_acceptance::HumanAcceptanceRequest {
+            conversation_session_id: session_id,
+            intent_sha: request.intent_sha.clone(),
+            spec_sha: request.spec_sha.clone(),
+            commit_sha,
+            client_event_id: request.client_event_id.clone(),
+        };
+        let verdict = crate::mvp_acceptance::evaluate_human_acceptance(
+            &state,
+            RepoId::new(repo_id),
+            repository_change_id,
+            &target,
+        ).await.map_err(error_response)?;
+        if !verdict.accepted() {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "accepted": false,
+                    "missing": verdict.missing.iter().map(|item| item.as_str()).collect::<Vec<_>>()
+                })),
+            ).into_response());
+        }
+    }
+
     let payload = serde_json::json!({
         "action": request.action.as_str(),
         "intent_sha": request.intent_sha,
