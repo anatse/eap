@@ -187,10 +187,21 @@ export function OrgModelsPage() {
             {of("deployment").map((e) => (
               <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
-                extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
+                extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
                 verification={<VerificationBadge verification={verifications[e.id] ?? null} />}
                 onVerify={() => void runVerify(e)} verifying={verifying === e.id} />
             ))}
+          </Section>
+          <Section title={t("org_models.skillsets")} onAdd={() => setDialog({ kind: "skillset" })}>
+            {of("skillset").map((e) => {
+              const tools = (e.body.tools as string[] | null | undefined) ?? [];
+              const users = of("deployment").filter((d) => (d.body.skills as { set?: string } | null)?.set === e.slug).length;
+              return (
+                <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "skillset", entity: e })}
+                  detail={<><span>{text(e.body, "display_name")}</span><span className="ml-2 text-muted-foreground">{t("org_models.set_summary", { tools: tools.length, users })}</span></>}
+                  extra={text(e.body, "notes") ? t("org_models.notes_on") : undefined} />
+              );
+            })}
           </Section>
           <Section title={t("org_models.runtimes")} onAdd={() => setDialog({ kind: "runtime" })} disabled={of("deployment").length === 0 || of("profile").length === 0} hint={of("profile").length === 0 ? t("org_models.need_profile") : of("deployment").length === 0 ? t("org_models.need_deployment") : undefined}>
             {of("runtime").map((e) => (
@@ -312,7 +323,7 @@ function Section({ title, onAdd, disabled, hint, children }: { title: string; on
   );
 }
 
-function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, verifying }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean }) {
+function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, verifying }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean }) {
   const { t } = useTranslation();
   const enabled = flag(entity.body, "enabled");
   return (
@@ -320,7 +331,7 @@ function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, 
       <div className="min-w-0">
         <div className="flex items-center gap-2">
           <span className="font-mono font-medium">{entity.slug}</span>
-          <Badge variant={enabled ? "default" : "secondary"}>{enabled ? t("org_models.enabled") : t("org_models.disabled")}</Badge>
+          {onToggle && <Badge variant={enabled ? "default" : "secondary"}>{enabled ? t("org_models.enabled") : t("org_models.disabled")}</Badge>}
           <span className="text-xs text-muted-foreground">v{entity.version}</span>
         </div>
         <div className="truncate text-xs">{detail}</div>
@@ -334,7 +345,7 @@ function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, 
             {verifying ? t("org_models.verifying") : t("org_models.verify")}
           </Button>
         )}
-        <Button size="sm" variant="ghost" onClick={onToggle}>{enabled ? t("org_models.disable") : t("org_models.enable")}</Button>
+        {onToggle && <Button size="sm" variant="ghost" onClick={onToggle}>{enabled ? t("org_models.disable") : t("org_models.enable")}</Button>}
         <Button size="sm" variant="outline" onClick={onEdit}><Pencil className="size-3.5" />{t("org_models.edit")}</Button>
       </div>
     </li>
@@ -505,6 +516,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const editing = !!entity;
   const providers = useMemo(() => entities.filter((e) => e.kind === "provider"), [entities]);
   const deployments = useMemo(() => entities.filter((e) => e.kind === "deployment"), [entities]);
+  const skillSets = useMemo(() => entities.filter((e) => e.kind === "skillset"), [entities]);
   const profiles = useMemo(() => entities.filter((e) => e.kind === "profile"), [entities]);
 
   const [slug, setSlug] = useState(entity?.slug ?? "");
@@ -522,13 +534,15 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [providerSlug, setProviderSlug] = useState(text(body, "provider") || providers[0]?.slug || "");
   const [modelId, setModelId] = useState(text(body, "model_id"));
   const [compat, setCompat] = useState(text(body, "compatibility_profile") || COMPATIBILITY[0]);
-  const skills = body.skills as { max_chars?: number; form?: string; notes?: string | null; tools?: string[] | null } | null | undefined;
+  const skills = body.skills as { max_chars?: number; form?: string; notes?: string | null; tools?: string[] | null; set?: string | null } | null | undefined;
   const [skillForm, setSkillForm] = useState<string>(skills?.form ?? "json-call");
   const [skillChars, setSkillChars] = useState(String(skills?.max_chars ?? 4000));
   // Notes for this model and the tools it is shown (one per line, in order): the
   // administrator's binding of skills to the model.
-  const [skillNotes, setSkillNotes] = useState(skills?.notes ?? "");
-  const [skillTools, setSkillTools] = useState((skills?.tools ?? []).join("\n"));
+  const [skillNotes, setSkillNotes] = useState(kind === "skillset" ? text(body, "notes") : skills?.notes ?? "");
+  const [skillTools, setSkillTools] = useState(((kind === "skillset" ? (body.tools as string[] | null | undefined) : skills?.tools) ?? []).join("\n"));
+  // A deployment uses a skill set of its organization, or its own notes and tools.
+  const [skillSet, setSkillSet] = useState(skills?.set ?? "");
   const history = body.history as { max_chars?: number } | null | undefined;
   const [historyChars, setHistoryChars] = useState(history?.max_chars ? String(history.max_chars) : "");
   const [capabilities, setCapabilities] = useState(list(body, "capabilities").join(",") || "tool_calling,streaming");
@@ -573,12 +587,14 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           provider: providerSlug,
           model_id: modelId,
           compatibility_profile: compat,
-          skills: skillForm === "none" ? null : buildSkills(skills, Number(skillChars), skillForm, skillNotes, skillTools),
+          skills: skillForm === "none" ? null : buildSkills(skills, Number(skillChars), skillForm, skillNotes, skillTools, skillSet),
           history: historyChars.trim() === "" ? null : { max_chars: Number(historyChars) },
           capabilities: csv(capabilities),
           max_concurrency: Number(concurrency),
           enabled,
         };
+      } else if (kind === "skillset") {
+        next = buildSkillset(displayName, skillNotes, skillTools);
       } else {
         const profile = profiles.find((p) => p.slug === profileId);
         next = { profile_id: profileId, profile_version: profile?.version ?? num(body, "profile_version", 1), role, deployment: deploymentSlug, priority: Number(priority), max_concurrency: Number(concurrency), allowed_networks: csv(networks), enabled };
@@ -593,7 +609,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
     }
   }
 
-  const canSave = !busy && (editing || slug.trim() !== "") && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || slug.trim() !== "") && (kind !== "skillset" || displayName.trim() !== "") && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -630,6 +646,18 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
             </>
           )}
 
+          {kind === "skillset" && (
+            <>
+              <Field label={t("org_models.set_name")}><Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} /></Field>
+              <Field label={t("org_models.skills_notes")}>
+                <Textarea rows={4} value={skillNotes} maxLength={1500} placeholder={t("org_models.skills_notes_hint")} onChange={(e) => setSkillNotes(e.target.value)} />
+              </Field>
+              <Field label={t("org_models.skills_tools")}>
+                <Textarea rows={4} className="font-mono" value={skillTools} placeholder={t("org_models.skills_tools_hint")} onChange={(e) => setSkillTools(e.target.value)} />
+              </Field>
+            </>
+          )}
+
           {kind === "deployment" && (
             <>
               <Field label={t("org_models.provider")}>
@@ -653,11 +681,17 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 </Field>
                 <Field label={t("org_models.skills_chars")}><Input type="number" value={skillChars} disabled={skillForm === "none"} onChange={(e) => setSkillChars(e.target.value)} /></Field>
               </div>
+              <Field label={t("org_models.skills_set")} hint={t("org_models.skills_set_hint")}>
+                <select className={SELECT_CLASS} value={skillSet} disabled={skillForm === "none"} onChange={(e) => setSkillSet(e.target.value)}>
+                  <option value="">{t("org_models.skills_set_none")}</option>
+                  {skillSets.map((s) => <option key={s.id} value={s.slug}>{s.slug} · {text(s.body, "display_name")}</option>)}
+                </select>
+              </Field>
               <Field label={t("org_models.skills_notes")}>
-                <Textarea rows={3} value={skillNotes} disabled={skillForm === "none"} maxLength={1500} placeholder={t("org_models.skills_notes_hint")} onChange={(e) => setSkillNotes(e.target.value)} />
+                <Textarea rows={3} value={skillNotes} disabled={skillForm === "none" || skillSet !== ""} maxLength={1500} placeholder={t("org_models.skills_notes_hint")} onChange={(e) => setSkillNotes(e.target.value)} />
               </Field>
               <Field label={t("org_models.skills_tools")}>
-                <Textarea rows={3} className="font-mono" value={skillTools} disabled={skillForm === "none"} placeholder={t("org_models.skills_tools_hint")} onChange={(e) => setSkillTools(e.target.value)} />
+                <Textarea rows={3} className="font-mono" value={skillTools} disabled={skillForm === "none" || skillSet !== ""} placeholder={t("org_models.skills_tools_hint")} onChange={(e) => setSkillTools(e.target.value)} />
               </Field>
               <Field label={t("org_models.history_chars")}>
                 <Input type="number" min={1} value={historyChars} placeholder={t("org_models.history_off")} onChange={(e) => setHistoryChars(e.target.value)} />
@@ -693,7 +727,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
             </>
           )}
 
-          {kind === "deployment" && !editing ? (
+          {kind === "skillset" ? null : kind === "deployment" && !editing ? (
             <p className="text-xs text-muted-foreground">{t("org_models.starts_disabled")}</p>
           ) : (
             <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />{t("org_models.enabled")}</label>
@@ -721,13 +755,31 @@ export function buildSkills(
   form: string,
   notes: string,
   tools: string,
+  set: string,
 ): Record<string, unknown> {
   const next: Record<string, unknown> = { ...(existing ?? {}), max_chars: maxChars, form };
+  // A skill set stands in for the deployment's own notes and tools: never both.
+  if (set) {
+    next.set = set;
+    delete next.notes;
+    delete next.tools;
+    return next;
+  }
+  delete next.set;
   const trimmedNotes = notes.trim();
   if (trimmedNotes) next.notes = trimmedNotes;
   else delete next.notes;
   const names = tools.split("\n").map((line) => line.trim()).filter(Boolean);
   if (names.length > 0) next.tools = names;
   else delete next.tools;
+  return next;
+}
+
+/// The body of a skill set: a name, and notes and tools when filled in.
+export function buildSkillset(displayName: string, notes: string, tools: string): Record<string, unknown> {
+  const next: Record<string, unknown> = { display_name: displayName.trim() };
+  if (notes.trim()) next.notes = notes.trim();
+  const names = tools.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (names.length > 0) next.tools = names;
   return next;
 }

@@ -3071,7 +3071,7 @@ export async function askExplorer(repoId: string, sessionId: string, clientEvent
 
 // ---- model-provider-admin: providers, model deployments, runtimes ----------
 
-export type CatalogKind = "provider" | "deployment" | "runtime" | "profile" | "assignment";
+export type CatalogKind = "provider" | "deployment" | "runtime" | "profile" | "assignment" | "skillset";
 
 export interface CatalogEntity {
   id: string;
