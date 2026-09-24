@@ -1757,6 +1757,17 @@ mod tests {
     }
 
     #[test]
+    fn ollama_content_mode_takes_the_call_the_stand_coder_wrote_after_a_sentence_of_prose() {
+        let call = parse_ollama_json_tool_call(
+            "Sure, I'll search Google for the `ConversationRepository` trait. Here's the information I found:\n\n```json\n{\n  \"name\": \"mcp__semantic_search_architecture\",\n  \"arguments\": {\n    \"limit\": 5,\n    \"query\": \"ConversationRepository\"\n  }\n}\n```",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(call.name, "mcp__semantic_search_architecture");
+        assert_eq!(call.arguments["query"], "ConversationRepository");
+    }
+
+    #[test]
     fn ollama_content_mode_accepts_qwen_function_call_envelope() {
         let call = parse_ollama_json_tool_call(
             "<function_call>\n{\"function\":\"mcp__transition_agent_run\",\"arguments\":{\"status\":\"waiting_human\"}}\n</function_call>",
