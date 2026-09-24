@@ -84,7 +84,7 @@ impl AcceptanceItem {
     }
 }
 
-pub const ALL_ITEMS: [AcceptanceItem; 8] = [
+pub const ALL_ITEMS: [AcceptanceItem; 9] = [
     AcceptanceItem::DurableChat,
     AcceptanceItem::IntentVersion,
     AcceptanceItem::GeneratedProposal,
@@ -285,7 +285,7 @@ pub async fn evaluate_human_acceptance(
         }
     };
 
-    let session = state.conversations.get_session(target.conversation_session_id).await.ok().flatten();
+    let session = state.conversations.get_session(target.conversation_session_id).await.ok();
     if session.as_ref().is_none_or(|s| s.repo_id != repo_id) {
         add_missing(AcceptanceItem::DurableChat);
     } else if session.as_ref().is_none_or(|s| s.intent_sha.as_deref() != Some(target.intent_sha.as_str())) {
@@ -396,7 +396,7 @@ pub async fn accept_change(
     if !verdict.accepted() {
         return (StatusCode::CONFLICT, Json(HumanAcceptanceResponse {
             accepted: false,
-            missing: verdict.missing.iter().map(AcceptanceItem::as_str).collect(),
+            missing: verdict.missing.iter().map(|item| item.as_str().to_string()).collect(),
             event_id: None,
         })).into_response();
     }
