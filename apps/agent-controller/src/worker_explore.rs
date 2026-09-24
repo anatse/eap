@@ -158,20 +158,21 @@ fn explore_mcp_tool_allowed(name: &str) -> bool {
     )
 }
 
+const EXPLORE_TOOLS: [&str; 5] = [
+    "mcp__semantic_search_files",
+    "mcp__semantic_search_specifications",
+    "mcp__semantic_search_architecture",
+    "mcp__find_code_references",
+    "mcp__get_file_content",
+];
+
 /// Maps a model-written tool name that differs from an allowlisted one only in
 /// letter case (or a missing `mcp__` prefix) to the real name. Anything else
 /// stays as written and is refused by the allowlist.
 fn canonical_explore_tool_name(name: &str) -> Option<&'static str> {
-    const TOOLS: [&str; 5] = [
-        "mcp__semantic_search_files",
-        "mcp__semantic_search_specifications",
-        "mcp__semantic_search_architecture",
-        "mcp__find_code_references",
-        "mcp__get_file_content",
-    ];
     let bare = name.trim();
     let bare = bare.strip_prefix("mcp__").or_else(|| bare.strip_prefix("MCP__")).unwrap_or(bare);
-    TOOLS.into_iter().find(|tool| tool["mcp__".len()..].eq_ignore_ascii_case(bare))
+    EXPLORE_TOOLS.into_iter().find(|tool| tool["mcp__".len()..].eq_ignore_ascii_case(bare))
 }
 
 /// Cut on a character boundary. The existing `truncate` slices bytes and
@@ -420,7 +421,11 @@ impl Worker {
                     _ => Ok(call.arguments.clone()),
                 };
                 let result = if !explore_mcp_tool_allowed(&call.name) {
-                    Err(anyhow!("tool {} is outside the read-only explore allowlist", call.name))
+                    Err(anyhow!(
+                        "tool {} does not exist or is outside the read-only explore allowlist; the only tools you can call are: {}",
+                        call.name,
+                        EXPLORE_TOOLS.join(", ")
+                    ))
                 } else {
                     match prepared {
                         Err(hint) => Err(anyhow!(hint)),
@@ -721,6 +726,20 @@ mod tests {
         assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_ungrounded");
         let finished = events.iter().find(|e| e["event"] == "finished").unwrap();
         assert_eq!(finished["outcome"], "explore_ungrounded", "the finished event must not claim a grounded answer the platform was told was ungrounded");
+    }
+
+    /// A small model invents tool names (`mcp__semantic_search_requirements`).
+    /// The refusal it reads back must name the tools that do exist, or it has
+    /// nothing to correct itself with.
+    #[tokio::test]
+    async fn a_refused_tool_call_tells_the_model_which_tools_exist() {
+        let (mcp, _) = mock_mcp(json!([])).await;
+        let (model, requests) = mock_model(vec![Err(("mcp__semantic_search_requirements", json!({"query": "x"}))), Ok("no")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        let second = requests.lock().unwrap()[1]["messages"].clone();
+        let refusal = second.as_array().unwrap().iter().find(|m| m["role"] == "tool").expect("a tool message")["content"].to_string();
+        assert!(refusal.contains("mcp__semantic_search_files") && refusal.contains("mcp__semantic_search_specifications"), "{refusal}");
     }
 
     #[tokio::test]
