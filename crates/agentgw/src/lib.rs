@@ -2646,7 +2646,7 @@ impl AgentGateway {
         pat_token: &str,
         sha: &str,
         image: &str,
-        command: &[String],
+        commands: &[ValidationCommand],
         sandbox_profile: &str,
     ) -> Result<ValidateProposedChangeOutput, McpError> {
         let client = kube::Client::try_default()
@@ -2683,7 +2683,7 @@ impl AgentGateway {
         // virtually every base image), but `/tmp` is conventionally
         // world-writable (mode 1777) everywhere.
         let checkout_script = validation_checkout_script(&authenticated_clone_url, sha);
-        let command_script = validation_command_script(command);
+        let command_script = validation_commands_script(commands);
 
         // The validation image is intentionally a preloaded, offline toolchain.
         // Do not overwrite its rustup PATH with the generic cargo path: the
@@ -2919,19 +2919,125 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
     )
 }
 
-fn validation_command_script(command: &[String]) -> String {
+#[derive(Debug, Deserialize)]
+struct ValidationTaskFile {
+    tasks: Vec<ValidationTask>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ValidationTask {
+    id: String,
+    #[serde(rename = "type")]
+    task_type: String,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    command: Vec<String>,
+    #[serde(default)]
+    runner: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ValidationCommand {
+    id: String,
+    task_type: String,
+    command: Vec<String>,
+}
+
+/// Parse and topologically order the repository-owned task graph. The gateway
+/// only validates the stable platform contract; command meaning remains in
+/// the repository and is executed by the isolated runner.
+fn parse_validation_task_graph(bytes: &[u8]) -> Result<Vec<ValidationCommand>, String> {
+    let file: ValidationTaskFile = serde_yaml::from_slice(bytes).map_err(|e| e.to_string())?;
+    if file.tasks.is_empty() {
+        return Err("tasks must not be empty".into());
+    }
+    let mut by_id = std::collections::BTreeMap::new();
+    for task in file.tasks {
+        if task.id.is_empty() || !task.id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+            return Err(format!("task id {:?} is invalid", task.id));
+        }
+        if !matches!(task.task_type.as_str(), "build" | "test" | "lint" | "package") {
+            return Err(format!("task {} has unknown type {:?}", task.id, task.task_type));
+        }
+        if task.runner.as_deref().is_some_and(|runner| runner != "local") {
+            return Err(format!("task {} uses unsupported runner {:?}", task.id, task.runner));
+        }
+        if task.command.is_empty() || task.command[0].is_empty() {
+            return Err(format!("task {} command must not be empty", task.id));
+        }
+        if by_id.insert(task.id.clone(), task).is_some() {
+            return Err("duplicate task id".into());
+        }
+    }
+
+    fn visit(
+        id: &str,
+        by_id: &std::collections::BTreeMap<String, ValidationTask>,
+        states: &mut std::collections::BTreeMap<String, u8>,
+        ordered: &mut Vec<String>,
+    ) -> Result<(), String> {
+        match states.get(id).copied().unwrap_or(0) {
+            1 => return Err(format!("dependency cycle includes task {id}")),
+            2 => return Ok(()),
+            _ => {}
+        }
+        let task = by_id.get(id).ok_or_else(|| format!("unknown dependency {id:?}"))?;
+        states.insert(id.to_owned(), 1);
+        for dependency in &task.depends_on {
+            if !by_id.contains_key(dependency) {
+                return Err(format!("task {} depends on unknown task {dependency:?}", task.id));
+            }
+            visit(dependency, by_id, states, ordered)?;
+        }
+        states.insert(id.to_owned(), 2);
+        ordered.push(id.to_owned());
+        Ok(())
+    }
+
+    let mut states = std::collections::BTreeMap::new();
+    let mut ordered = Vec::new();
+    for id in by_id.keys() {
+        visit(id, &by_id, &mut states, &mut ordered)?;
+    }
+    Ok(ordered
+        .into_iter()
+        .map(|id| {
+            let task = &by_id[&id];
+            ValidationCommand { id: task.id.clone(), task_type: task.task_type.clone(), command: task.command.clone() }
+        })
+        .collect())
+}
+
+fn validation_commands_script(commands: &[ValidationCommand]) -> String {
+    if commands.is_empty() {
+        return "set -eu; echo 'TASK_RESULT error no tasks declared' >&2; exit 2".into();
+    }
+    let mut script = String::from("set -eu; export PATH=/usr/local/cargo/bin:$PATH; export GIT_CONFIG_GLOBAL=/tmp/gitconfig; if command -v git >/dev/null 2>&1; then git config --global --add safe.directory /tmp/workspace; fi; cd /tmp/workspace; ");
+    for task in commands {
+        let task_id = shell_quote(&task.id);
+        let task_type = shell_quote(&task.task_type);
+        let rendered = validation_shell_command(&task.command);
+        script.push_str(&format!("printf 'TASK_RESULT id=%s type=%s status=started\\n' {task_id} {task_type}; if {rendered}; then printf 'TASK_RESULT id=%s type=%s status=success\\n' {task_id} {task_type}; else status=$?; printf 'TASK_RESULT id=%s type=%s status=failure exit_code=%s\\n' {task_id} {task_type} $status; exit $status; fi; "));
+    }
+    script
+}
+
+fn validation_shell_command(command: &[String]) -> String {
     let login_shell = command.first().map(String::as_str) == Some("sh")
         && command.get(1).is_some_and(|flags| flags.starts_with('-') && flags.contains('l'));
-    let rendered_command = if login_shell {
-        let mut command = command.to_vec();
-        if let Some(script) = command.last_mut() {
-            *script = format!("export PATH=/usr/local/cargo/bin:$PATH; {script}");
-        }
-        shell_join(&command)
-    } else {
-        shell_join(command)
-    };
-    format!("set -eu; export PATH=/usr/local/cargo/bin:$PATH; export GIT_CONFIG_GLOBAL=/tmp/gitconfig; if command -v git >/dev/null 2>&1; then git config --global --add safe.directory /tmp/workspace; fi; cd /tmp/workspace; {rendered_command}")
+    if !login_shell {
+        return shell_join(command);
+    }
+    let mut command = command.to_vec();
+    if let Some(script) = command.last_mut() {
+        *script = format!("export PATH=/usr/local/cargo/bin:$PATH; {script}");
+    }
+    shell_join(&command)
+}
+
+#[cfg(test)]
+fn validation_command_script(command: &[String]) -> String {
+    validation_commands_script(&[ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: command.to_vec() }])
 }
 
 /// Stable UI destination for a validation result after its Kubernetes Job is
@@ -3027,6 +3133,59 @@ mod validation_outcome_to_check_tests {
         assert!(command_script.contains("'git' 'diff' '--check' 'HEAD^' 'HEAD'"));
         let login_command = validation_command_script(&["sh".to_string(), "-lc".to_string(), "cargo check".to_string()]);
         assert!(login_command.contains("'export PATH=/usr/local/cargo/bin:$PATH; cargo check'"));
+    }
+
+    #[test]
+    fn repository_task_graph_is_topologically_ordered_and_emits_task_identity() {
+        let yaml = br#"
+tasks:
+  - id: test
+    type: test
+    depends_on: [build]
+    command: ["make", "test-ci"]
+  - id: build
+    type: build
+    command: ["make", "build-ci"]
+"#;
+        let commands = parse_validation_task_graph(yaml).expect("valid graph");
+        assert_eq!(commands.iter().map(|task| task.id.as_str()).collect::<Vec<_>>(), vec!["build", "test"]);
+        let script = validation_commands_script(&commands);
+        assert!(script.contains("TASK_RESULT id=%s type=%s status=started"));
+        assert!(script.contains("'build' 'build'"));
+        assert!(script.contains("'test' 'test'"));
+    }
+
+    #[test]
+    fn repository_task_graph_rejects_duplicate_unknown_and_cyclic_tasks() {
+        let duplicate = br#"tasks:
+  - id: build
+    type: build
+    command: ["make"]
+  - id: build
+    type: test
+    command: ["make"]
+"#;
+        assert!(parse_validation_task_graph(duplicate).is_err());
+
+        let unknown = br#"tasks:
+  - id: test
+    type: test
+    depends_on: [missing]
+    command: ["make"]
+"#;
+        assert!(parse_validation_task_graph(unknown).unwrap_err().contains("unknown task"));
+
+        let cyclic = br#"tasks:
+  - id: a
+    type: build
+    depends_on: [b]
+    command: ["make"]
+  - id: b
+    type: test
+    depends_on: [a]
+    command: ["make"]
+"#;
+        assert!(parse_validation_task_graph(cyclic).unwrap_err().contains("cycle"));
     }
 
     #[test]
@@ -7057,6 +7216,26 @@ impl AgentGateway {
         self.run_validation(repo_id, sha, &params.image, &params.command, params.timeout_seconds, &claims.subject, kind, "validate_proposed_change", &meta).await.map(Json)
     }
 
+    async fn resolve_validation_commands(
+        &self,
+        repo_id: RepoId,
+        sha: &common::Oid,
+        legacy_command: &[String],
+    ) -> Result<Vec<ValidationCommand>, McpError> {
+        let tasks_path = ".platform/tasks.yaml";
+        let declared = self
+            .git_backend
+            .read_blob_at_path(repo_id, sha.clone(), tasks_path)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read {tasks_path}: {e}"), None))?;
+        match declared {
+            Some(bytes) => parse_validation_task_graph(&bytes)
+                .map_err(|e| McpError::invalid_request(format!("invalid {tasks_path}: {e}"), None)),
+            None if legacy_command.is_empty() => Err(McpError::invalid_request("command must not be empty", None)),
+            None => Ok(vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: legacy_command.to_vec() }]),
+        }
+    }
+
     /// NF-24: the real allowlist-enforcement + job-running +
     /// outcome-recording logic `validate_proposed_change` itself uses,
     /// factored out so `apps/server`'s own automatic-trigger consumer
@@ -7082,9 +7261,6 @@ impl AgentGateway {
         action: &str,
         meta: &ProvenanceMeta,
     ) -> Result<ValidateProposedChangeOutput, McpError> {
-        if command.is_empty() {
-            return Err(McpError::invalid_request("command must not be empty", None));
-        }
         if !image_is_allowed(image, &self.image_allowlist) {
             return Err(McpError::invalid_request(format!("image {image:?} is not on the configured validation image allowlist"), None));
         }
@@ -7108,6 +7284,9 @@ impl AgentGateway {
         let _validation_slot = try_acquire_validation_slot(&self.validation_in_flight, subject)
             .ok_or_else(|| McpError::invalid_request("a validation is already running for this principal; wait for it to finish before starting another", None))?;
         let clone_url = self.git_clone_url(repo_id).await?;
+        let commands = self
+            .resolve_validation_commands(repo_id, &sha, command)
+            .await?;
 
         // A fresh, minutes-lived credential for this one job -- never
         // the caller's own longer-lived PAT, which would otherwise sit
@@ -7128,7 +7307,7 @@ impl AgentGateway {
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
 
-        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), image, command, &sandbox_profile).await;
+        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), image, &commands, &sandbox_profile).await;
 
         if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id, subject).await {
             tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
