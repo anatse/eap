@@ -18,6 +18,7 @@ pub enum CatalogKind {
     Provider,
     Deployment,
     Runtime,
+    Profile,
 }
 
 impl CatalogKind {
@@ -26,6 +27,7 @@ impl CatalogKind {
             Self::Provider => "provider",
             Self::Deployment => "deployment",
             Self::Runtime => "runtime",
+            Self::Profile => "profile",
         }
     }
 
@@ -34,6 +36,7 @@ impl CatalogKind {
             "provider" => Ok(Self::Provider),
             "deployment" => Ok(Self::Deployment),
             "runtime" => Ok(Self::Runtime),
+            "profile" => Ok(Self::Profile),
             other => Err(Error::InvalidInput(format!("unknown catalog kind {other}"))),
         }
     }
@@ -76,6 +79,7 @@ pub trait ModelCatalogRepository: Send + Sync {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SecretRefBody {
+    store: String,
     name: String,
     #[serde(default)]
     version: Option<u32>,
@@ -91,8 +95,7 @@ struct ProviderBody {
     base_url: String,
     #[serde(default)]
     ca_pem: Option<String>,
-    #[serde(default)]
-    secret_ref: Option<SecretRefBody>,
+    secret_ref: SecretRefBody,
     external: bool,
     enabled: bool,
 }
@@ -113,6 +116,24 @@ struct DeploymentBody {
     enabled: bool,
     #[serde(default)]
     verification: Option<Value>,
+}
+
+/// A worker profile: what runs (image), with what limits and isolation. Its id
+/// and version are the entity's slug and version.
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileBody {
+    ready: bool,
+    capabilities: Vec<String>,
+    #[serde(default)]
+    allowed_tools: Vec<String>,
+    isolation: String,
+    image_digest: String,
+    service_account: String,
+    cpu_limit: String,
+    memory_limit: String,
+    deadline_seconds: u64,
 }
 
 /// Shape-only: the fields are read by serde into a validated type, not by callers.
@@ -163,9 +184,8 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind,
             if !(body.base_url.starts_with("http://") || body.base_url.starts_with("https://")) {
                 return Err(invalid("provider base_url must be an http(s) URL"));
             }
-            if let Some(secret) = &body.secret_ref {
-                non_empty("secret_ref.name", &secret.name)?;
-            }
+            non_empty("secret_ref.store", &body.secret_ref.store)?;
+            non_empty("secret_ref.name", &body.secret_ref.name)?;
             Ok(None)
         }
         CatalogKind::Deployment => {
@@ -188,6 +208,18 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind,
                 return Err(invalid("deployment.provider must be a provider slug"));
             }
             Ok(Some((CatalogKind::Provider, body.provider)))
+        }
+        CatalogKind::Profile => {
+            let body: ProfileBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid profile: {e}")))?;
+            non_empty("image_digest", &body.image_digest)?;
+            non_empty("service_account", &body.service_account)?;
+            if !matches!(body.isolation.as_str(), "standard" | "kata") {
+                return Err(invalid(format!("isolation must be standard or kata, got {}", body.isolation)));
+            }
+            if body.deadline_seconds == 0 {
+                return Err(invalid("deadline_seconds must be greater than 0"));
+            }
+            Ok(None)
         }
         CatalogKind::Runtime => {
             let body: RuntimeBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid runtime: {e}")))?;
@@ -401,6 +433,12 @@ mod tests {
     /// revision assertions are about their own writes.
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// Slugs are global, so a test starts from an empty catalog. Safe because
+    /// tests here run one at a time and the database is this binary's own.
+    async fn reset(pool: &PgPool) {
+        sqlx::query("TRUNCATE catalog_entity_version, catalog_entity").execute(pool).await.unwrap();
+    }
+
     async fn org(pool: &PgPool) -> Uuid {
         let id = Uuid::new_v4();
         let slug = format!("org_{}", id.simple());
@@ -416,7 +454,7 @@ mod tests {
     }
 
     fn provider(url: &str) -> Value {
-        json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": url, "external": false, "enabled": true})
+        json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": url, "secret_ref": {"store": "kubernetes", "name": "model-credentials", "version": 1}, "external": false, "enabled": true})
     }
 
     fn deployment(provider: &str, model: &str) -> Value {
@@ -427,6 +465,7 @@ mod tests {
     async fn an_edit_is_a_new_version_and_the_old_one_stays_readable() -> Result<()> {
         let _turn = SERIAL.lock().await;
         let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
         let org = org(&pool).await;
         let repo = PostgresModelCatalogRepository::new(pool.clone());
         let created = repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
@@ -449,6 +488,7 @@ mod tests {
     async fn a_stale_edit_is_refused_instead_of_overwriting_a_concurrent_one() -> Result<()> {
         let _turn = SERIAL.lock().await;
         let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
         let org = org(&pool).await;
         let repo = PostgresModelCatalogRepository::new(pool.clone());
         let created = repo.create(org, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
@@ -460,14 +500,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slug_is_unique_per_organization_and_kind_only() -> Result<()> {
+    async fn a_slug_is_unique_per_kind_across_organizations() -> Result<()> {
         let _turn = SERIAL.lock().await;
         let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
         let (one, two) = (org(&pool).await, org(&pool).await);
         let repo = PostgresModelCatalogRepository::new(pool.clone());
         repo.create(one, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        // The controller sees one document; two "ollama" providers would be indistinguishable in it.
         assert!(matches!(repo.create(one, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await, Err(Error::Conflict(_))));
-        repo.create(two, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        assert!(matches!(repo.create(two, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await, Err(Error::Conflict(_))), "another organization must not reuse the slug");
         repo.create(one, CatalogKind::Deployment, "ollama", &deployment("ollama", "m"), "alice").await?;
         Ok(())
     }
@@ -476,13 +518,14 @@ mod tests {
     async fn a_reference_to_something_that_does_not_exist_is_refused() -> Result<()> {
         let _turn = SERIAL.lock().await;
         let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
         let (one, two) = (org(&pool).await, org(&pool).await);
         let repo = PostgresModelCatalogRepository::new(pool.clone());
         assert!(matches!(repo.create(one, CatalogKind::Deployment, "qwen", &deployment("ollama", "m"), "alice").await, Err(Error::InvalidInput(_))), "no provider yet");
         repo.create(two, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
         assert!(matches!(repo.create(one, CatalogKind::Deployment, "qwen", &deployment("ollama", "m"), "alice").await, Err(Error::InvalidInput(_))), "another organization's provider is not visible");
-        repo.create(one, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
-        let deployment_entity = repo.create(one, CatalogKind::Deployment, "qwen", &deployment("ollama", "m"), "alice").await?;
+        repo.create(one, CatalogKind::Provider, "ollama-one", &provider("http://a/v1"), "alice").await?;
+        let deployment_entity = repo.create(one, CatalogKind::Deployment, "qwen", &deployment("ollama-one", "m"), "alice").await?;
         let runtime = json!({"profile_id": "explore-worker", "profile_version": 1, "role": "explore", "deployment": "qwen", "priority": 100, "max_concurrency": 1, "enabled": true});
         repo.create(one, CatalogKind::Runtime, "explore", &runtime, "alice").await?;
         // An edit that points at a missing provider is refused too, and changes nothing.
@@ -496,13 +539,14 @@ mod tests {
     async fn a_malformed_body_is_refused() -> Result<()> {
         let _turn = SERIAL.lock().await;
         let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
         let org = org(&pool).await;
         let repo = PostgresModelCatalogRepository::new(pool.clone());
         repo.create(org, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
         for (label, body) in [
-            ("a URL that is not http(s)", json!({"display_name": "x", "kind": "openai-compatible", "base_url": "ftp://x", "external": false, "enabled": true})),
-            ("an unknown field", json!({"display_name": "x", "kind": "openai-compatible", "base_url": "http://x", "external": false, "enabled": true, "apikey": "sk-secret"})),
-            ("an unknown kind", json!({"display_name": "x", "kind": "carrier-pigeon", "base_url": "http://x", "external": false, "enabled": true})),
+            ("a URL that is not http(s)", json!({"display_name": "x", "kind": "openai-compatible", "base_url": "ftp://x", "secret_ref": {"store": "k", "name": "n"}, "external": false, "enabled": true})),
+            ("an unknown field", json!({"display_name": "x", "kind": "openai-compatible", "base_url": "http://x", "secret_ref": {"store": "k", "name": "n"}, "external": false, "enabled": true, "apikey": "sk-secret"})),
+            ("an unknown kind", json!({"display_name": "x", "kind": "carrier-pigeon", "base_url": "http://x", "secret_ref": {"store": "k", "name": "n"}, "external": false, "enabled": true})),
         ] {
             assert!(matches!(repo.create(org, CatalogKind::Provider, "bad", &body, "alice").await, Err(Error::InvalidInput(_))), "{label}");
         }
@@ -524,6 +568,7 @@ mod tests {
     async fn the_revision_moves_on_every_write_and_only_on_writes() -> Result<()> {
         let _turn = SERIAL.lock().await;
         let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
         let org = org(&pool).await;
         let repo = PostgresModelCatalogRepository::new(pool.clone());
         let start = repo.revision().await?;
@@ -542,6 +587,7 @@ mod tests {
     async fn listing_returns_the_current_version_of_each_entity_narrowed_by_org_and_kind() -> Result<()> {
         let _turn = SERIAL.lock().await;
         let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
         let (one, two) = (org(&pool).await, org(&pool).await);
         let repo = PostgresModelCatalogRepository::new(pool.clone());
         let p = repo.create(one, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;

@@ -141,4 +141,5 @@
     <include file="0127-conversation-explore-request.sql" relativeToChangelogFile="true"/>
     <include file="0128-conversation-version-approval.sql" relativeToChangelogFile="true"/>
     <include file="0129-model-catalog.sql" relativeToChangelogFile="true"/>
+    <include file="0130-model-catalog-global-slugs.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
