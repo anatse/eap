@@ -20,6 +20,8 @@ use tokio::{
 // with the coding path below.
 #[path = "worker_explore.rs"]
 mod explore;
+#[path = "worker_history.rs"]
+mod history;
 #[path = "worker_skills.rs"]
 mod skills;
 
@@ -68,6 +70,9 @@ pub struct WorkerConfig {
     /// The model deployment's skills profile (`AGENT_WORKER_SKILLS`); `None`
     /// means the deployment declares none.
     pub skills: Option<skills::SkillsProfile>,
+    /// The deployment's history budget in characters
+    /// (`AGENT_WORKER_HISTORY_MAX_CHARS`); `None` means it declares none.
+    pub history_max_chars: Option<usize>,
 }
 
 impl WorkerConfig {
@@ -137,6 +142,7 @@ impl WorkerConfig {
                 .context("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")?,
             tls_insecure: env::var("AGENT_WORKER_TLS_INSECURE").is_ok_and(|value| value == "true"),
             skills: skills::parse_skills_profile(&env::var("AGENT_WORKER_SKILLS").unwrap_or_default())?,
+            history_max_chars: history::parse_history_budget(&env::var("AGENT_WORKER_HISTORY_MAX_CHARS").unwrap_or_default())?,
         })
     }
 }
@@ -222,6 +228,14 @@ pub enum HarnessEvent {
     /// The deployment declares skills but the platform could not produce them;
     /// the run continues without.
     SkillsUnavailable { error: String },
+    /// Earlier turns of the conversation went into the prompt: how many, which
+    /// older ones did not fit the budget (their questions), and the size.
+    HistoryInjected { turns: usize, dropped: Vec<String>, chars: usize },
+    /// The deployment declares no history, so the question is answered alone.
+    HistorySkipped { reason: String },
+    /// The deployment declares history but the platform could not supply it;
+    /// the run continues without.
+    HistoryUnavailable { error: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -1628,6 +1642,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
+            history_max_chars: None,
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
@@ -1673,6 +1688,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
+            history_max_chars: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[]).await.unwrap();
@@ -1720,6 +1736,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
+            history_max_chars: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[]).await.unwrap();
