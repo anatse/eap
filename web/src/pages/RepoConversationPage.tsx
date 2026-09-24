@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, ArrowUp, FileCode, ShieldCheck, Wrench } from "lucide-react";
+import { AlertCircle, ArrowUp, Bot, FileCode, ShieldCheck, Telescope, Wrench } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import {
@@ -8,6 +8,7 @@ import {
   type ConversationSessionInfo,
   ConversationStreamFatalError,
   appendConversationMessage,
+  askExplorer,
   getConversationSession,
   getCurrentUser,
   streamConversationEvents,
@@ -53,6 +54,7 @@ export function RepoConversationPage() {
   const [reconnecting, setReconnecting] = useState(false);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [explorerQueued, setExplorerQueued] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -105,6 +107,27 @@ export function RepoConversationPage() {
       const event = await appendConversationMessage(repoId, sessionId, clientEventId, text);
       setEvents((prev) => mergeEvent(prev ?? [], event));
       setDraft("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  // Ask an explorer the drafted question. The question is an ordinary message
+  // and one task is queued for it; the answer arrives here as agent events on
+  // the same stream. Nothing picks the task up yet unless an explore run is
+  // started for it, so the page says "queued", not "answering".
+  async function ask() {
+    const question = draft.trim();
+    if (!question) return;
+    setSending(true);
+    setError(null);
+    try {
+      const { event } = await askExplorer(repoId, sessionId, crypto.randomUUID(), question);
+      setEvents((prev) => mergeEvent(prev ?? [], event));
+      setDraft("");
+      setExplorerQueued(true);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -201,10 +224,14 @@ export function RepoConversationPage() {
           className="min-h-11 flex-1 resize-none"
           disabled={sending}
         />
+        <Button size="icon" variant="outline" disabled={sending || !draft.trim()} onClick={() => void ask()} aria-label={t("repo_conversation_page.ask_explorer")} title={t("repo_conversation_page.ask_explorer_hint")}>
+          <Telescope className="size-4" />
+        </Button>
         <Button size="icon" disabled={sending || !draft.trim()} onClick={() => void send()} aria-label={t("repo_conversation_page.send")}>
           <ArrowUp className="size-4" />
         </Button>
       </div>
+      {explorerQueued && <p className="mt-1 text-xs text-muted-foreground">{t("repo_conversation_page.explorer_queued")}</p>}
     </div>
   );
 }
@@ -298,8 +325,79 @@ function ConversationEventRow({ event, isMine, actorName, locale }: { event: Con
   const { t } = useTranslation();
   const time = new Date(event.created_at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
 
+  const payload = (typeof event.payload === "object" && event.payload !== null ? event.payload : {}) as Record<string, unknown>;
+  const writtenByAgentRun = typeof payload.agent_run_id === "string";
+
+  // What an explore run published. The platform sets `agent_run_id` only
+  // after checking the run is the one answering a question asked in this
+  // conversation, so the marker can be trusted (a plain event cannot carry it).
+  if (writtenByAgentRun && event.kind === "tool") {
+    const name = String(payload.name ?? "").replace(/^mcp__/, "");
+    const args = payload.arguments && typeof payload.arguments === "object" ? Object.entries(payload.arguments as Record<string, unknown>).filter(([key]) => key !== "repo_id").map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`).join(" ") : "";
+    return (
+      <li className="flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
+        <Wrench className="size-3.5 shrink-0" />
+        <span className="font-mono font-medium">{name}</span>
+        <span className="min-w-0 truncate font-mono">{args}</span>
+        <span className={`shrink-0 ${payload.ok === true ? "text-green-700 dark:text-green-500" : "text-destructive"}`}>
+          {payload.ok === true ? t("repo_conversation_page.explore.tool_ok", { count: Number(payload.sources_found ?? 0) }) : t("repo_conversation_page.explore.tool_failed")}
+        </span>
+        <span className="ml-auto shrink-0">{time}</span>
+      </li>
+    );
+  }
+  if (writtenByAgentRun && event.kind === "provenance") {
+    const sources = Array.isArray(payload.sources) ? (payload.sources as Array<Record<string, unknown>>) : [];
+    return (
+      <li className="rounded-md border bg-muted/30 px-3 py-2 text-xs">
+        <div className="flex items-center gap-2">
+          <FileCode className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="font-medium">{t("repo_conversation_page.explore.sources")}</span>
+          <span className={payload.grounded === true ? "text-green-700 dark:text-green-500" : "text-amber-700 dark:text-amber-500"}>
+            {payload.grounded === true ? t("repo_conversation_page.explore.grounded", { count: sources.length }) : t("repo_conversation_page.explore.ungrounded")}
+          </span>
+        </div>
+        {sources.length > 0 && (
+          <ul className="mt-1.5 flex flex-col gap-0.5 font-mono">
+            {sources.map((source, index) => (
+              <li key={index} className="truncate">
+                <span className="text-muted-foreground">{String(source.kind)} </span>
+                {String(source.reference)}
+                {typeof source.revision === "string" && source.revision ? <span className="text-muted-foreground"> @{shortSha(source.revision)}</span> : null}
+              </li>
+            ))}
+          </ul>
+        )}
+      </li>
+    );
+  }
+  if (writtenByAgentRun && event.kind === "message" && payload.role === "agent") {
+    const answer = typeof payload.text === "string" ? payload.text : "";
+    const unverified = typeof payload.unverified_model_text === "string" && payload.unverified_model_text ? payload.unverified_model_text : null;
+    return (
+      <li className="flex justify-start">
+        <div className={`max-w-[85%] rounded-lg border px-3 py-2 ${payload.grounded === true ? "border-green-600/40 bg-green-50 dark:bg-green-950/30" : "border-amber-600/40 bg-amber-50 dark:bg-amber-950/30"}`}>
+          <p className="mb-0.5 flex items-center gap-1 text-xs font-medium opacity-80">
+            <Bot className="size-3.5" />
+            {t("repo_conversation_page.explore.explorer")}
+            <span className={payload.grounded === true ? "text-green-700 dark:text-green-500" : "text-amber-700 dark:text-amber-500"}>
+              · {payload.grounded === true ? t("repo_conversation_page.explore.answer_grounded") : t("repo_conversation_page.explore.answer_ungrounded")}
+            </span>
+          </p>
+          <p className="whitespace-pre-wrap text-sm">{answer}</p>
+          {unverified && (
+            <details className="mt-2 text-xs">
+              <summary className="cursor-pointer text-muted-foreground">{t("repo_conversation_page.explore.unverified_summary")}</summary>
+              <p className="mt-1 whitespace-pre-wrap text-muted-foreground">{unverified}</p>
+            </details>
+          )}
+          <p className="mt-0.5 text-right text-[10px] text-muted-foreground">{time}</p>
+        </div>
+      </li>
+    );
+  }
+
   if (event.kind !== "message") {
-    const payload = (typeof event.payload === "object" && event.payload !== null ? event.payload : {}) as Record<string, unknown>;
     // A typed action lands as `kind: "request"` with an `action` key --
     // shown as what it is, with the exact version it was accepted for.
     if (event.kind === "request" && typeof payload.action === "string") {

@@ -9,7 +9,7 @@ use axum::{
     Json,
 };
 use common::{Error, RepoId};
-use metadata::{ConversationEvent, ConversationRepository, ConversationSession, NewConversationEvent, NewConversationSession};
+use metadata::{AgentTaskPriority, ConversationEvent, ConversationRepository, ConversationSession, NewConversationEvent, NewConversationSession};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::VecDeque, convert::Infallible, time::Duration};
@@ -141,7 +141,7 @@ pub async fn append_event(State(state): State<AppState>, Path((repo_id, session_
     if !matches!(request.kind.as_str(), "message" | "tool" | "provenance" | "request") {
         return Err((StatusCode::BAD_REQUEST, "unsupported conversation event kind").into_response());
     }
-    metadata::refuse_typed_action_on_plain_append(&request.kind, &request.payload).map_err(error_response)?;
+    metadata::refuse_reserved_shapes_on_plain_append(&request.kind, &request.payload).map_err(error_response)?;
     let (event, inserted) = state.conversations.append_event(NewConversationEvent { session_id, client_event_id: request.client_event_id, kind: request.kind, actor_subject: claims.subject, payload: request.payload }).await.map_err(error_response)?;
     Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())))
 }
@@ -231,6 +231,91 @@ pub async fn stream_events(
             .interval(Duration::from_secs(15))
             .text("keepalive"),
     ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExploreRequestBody {
+    pub client_event_id: String,
+    pub question: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExploreRequestResponse {
+    pub event: EventResponse,
+    pub task_id: Uuid,
+}
+
+/// `POST /repos/{id}/conversations/{session_id}/explore` -- a human asks an
+/// explorer a question inside this conversation.
+///
+/// The question is recorded as an ordinary message; one agent task carries it
+/// to whatever answers it; and the task is linked to this session and to the
+/// repository's `operations` change. The link is what later lets the run
+/// publish into *this* session and no other, and the change is what lets that
+/// run carry a write trace at all.
+///
+/// Deliberately **not** published as a "task created" event: the controller
+/// turns those into Jobs, and until an explore profile exists it could start a
+/// *coding* worker on a question. The task stays open until dispatch is wired.
+pub async fn ask_explorer(
+    State(state): State<AppState>,
+    Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(request): Json<ExploreRequestBody>,
+) -> Result<(StatusCode, Json<ExploreRequestResponse>), Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
+    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    if session.subject != claims.subject {
+        return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
+    }
+    let question = request.question.trim().to_owned();
+    if question.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "question must not be empty").into_response());
+    }
+    if request.client_event_id.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "client_event_id must not be empty").into_response());
+    }
+
+    let (event, inserted) = state
+        .conversations
+        .append_event(NewConversationEvent {
+            session_id,
+            client_event_id: request.client_event_id.clone(),
+            kind: "message".to_string(),
+            actor_subject: claims.subject.clone(),
+            payload: serde_json::json!({ "text": question }),
+        })
+        .await
+        .map_err(error_response)?;
+
+    // A retry: the question was already asked, so return its task.
+    if let Some(existing) = state.conversations.find_explore_request(session_id, &request.client_event_id).await.map_err(error_response)? {
+        return Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(ExploreRequestResponse { event: event.into(), task_id: existing.agent_task_id })));
+    }
+
+    let operations = state.spec.ensure_operations_change(RepoId::new(repo_id)).await.map_err(error_response)?;
+    let title = format!("Explore: {}", question.chars().take(80).collect::<String>());
+    let task = state
+        .agent_tasks
+        .create(
+            Uuid::new_v4(),
+            RepoId::new(repo_id),
+            &title,
+            &question,
+            AgentTaskPriority::Normal,
+            &claims.subject,
+            None,
+            Some(operations.id),
+            &["explore".to_string()],
+        )
+        .await
+        .map_err(error_response)?;
+    let (link, _) = state
+        .conversations
+        .create_explore_request(session_id, task.id, &request.client_event_id, &claims.subject, &question)
+        .await
+        .map_err(error_response)?;
+    Ok((StatusCode::CREATED, Json(ExploreRequestResponse { event: event.into(), task_id: link.agent_task_id })))
 }
 
 pub async fn submit_action(

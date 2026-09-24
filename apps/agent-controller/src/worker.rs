@@ -206,6 +206,10 @@ pub enum HarnessEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         unverified_model_text: Option<String>,
     },
+    /// Publishing the result into the conversation failed. The run still
+    /// completes: a manual run that answers no conversation question has
+    /// nowhere to publish, and the answer is in the events regardless.
+    ExplorePublishFailed { error: String },
 }
 
 #[derive(Debug, Deserialize)]

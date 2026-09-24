@@ -27,6 +27,17 @@ pub struct ExploreSource {
     pub revision: Option<String>,
 }
 
+/// One tool call as published to the conversation.
+#[derive(Clone, Debug, Serialize)]
+struct ExploreTrace {
+    round: usize,
+    name: String,
+    arguments: Value,
+    ok: bool,
+    error: Option<String>,
+    sources: usize,
+}
+
 /// What one explore tool declares, after compaction: the argument names it
 /// takes and the ones it cannot run without.
 struct ExploreToolSpec {
@@ -218,6 +229,34 @@ fn extract_explore_sources(tool: &str, arguments: &Value, result: &Value) -> Vec
 }
 
 impl Worker {
+    /// Puts the trace, the sources and the answer into the conversation this
+    /// run was asked in. Always before the run reports completion: completing
+    /// revokes the run's grant, and with it the right to publish.
+    ///
+    /// A failure is reported, not fatal. A manual run answers no conversation
+    /// question and has nowhere to publish; the answer is in the events
+    /// either way.
+    async fn publish_explore(&mut self, answer: &str, grounded: bool, sources: &[ExploreSource], trace: &[ExploreTrace], unverified_model_text: Option<&str>) {
+        let published = self
+            .mcp
+            .call(
+                "mcp__publish_explore_result",
+                json!({
+                    "repo_id": self.config.repository_id,
+                    "agent_run_id": self.config.agent_run_id,
+                    "answer": answer,
+                    "grounded": grounded,
+                    "sources": sources,
+                    "tool_calls": trace,
+                    "unverified_model_text": unverified_model_text,
+                }),
+            )
+            .await;
+        if let Err(error) = published {
+            self.emit(HarnessEvent::ExplorePublishFailed { error: truncate_chars(&error.to_string(), 500) });
+        }
+    }
+
     /// A read-only investigation: search and read through the platform's own
     /// MCP tools, then answer with the sources those tools returned. No
     /// checkout, no local tools, no commit, no merge request -- the worker
@@ -269,9 +308,16 @@ impl Worker {
         let mut sources: Vec<ExploreSource> = Vec::new();
         let mut tool_calls = 0usize;
         let mut nudged = false;
+        let mut trace: Vec<ExploreTrace> = Vec::new();
         for round in 1..=EXPLORE_MAX_ROUNDS {
             self.emit(HarnessEvent::ModelTurnStarted { round });
-            let turn = self.model.stream_chat(&messages, &tools).await?;
+            let turn = match self.model.stream_chat(&messages, &tools).await {
+                Ok(turn) => turn,
+                Err(error) => {
+                    self.publish_explore("No answer: the model endpoint failed before an answer was produced.", false, &sources, &trace, None).await;
+                    return Err(error);
+                }
+            };
             let assistant_tool_calls = turn
                 .tool_calls
                 .iter()
@@ -310,13 +356,14 @@ impl Worker {
                     (answer, None)
                 };
                 self.emit(HarnessEvent::ExploreAnswer {
-                    text,
+                    text: text.clone(),
                     grounded: !sources.is_empty(),
                     sources: sources.clone(),
                     tool_calls,
                     rounds: round,
-                    unverified_model_text: unverified,
+                    unverified_model_text: unverified.clone(),
                 });
+                self.publish_explore(&text, !sources.is_empty(), &sources, &trace, unverified.as_deref()).await;
                 let outcome = if sources.is_empty() { "explore_ungrounded" } else { "explore_answered" };
                 self.report_terminal(
                     "completed",
@@ -369,6 +416,14 @@ impl Worker {
                     error: result.as_ref().err().map(|error| truncate_chars(&error.to_string(), 500)),
                     sources: found.len(),
                 });
+                trace.push(ExploreTrace {
+                    round,
+                    name: call.name.clone(),
+                    arguments: arguments.clone(),
+                    ok: result.is_ok(),
+                    error: result.as_ref().err().map(|error| truncate_chars(&error.to_string(), 500)),
+                    sources: found.len(),
+                });
                 for source in found {
                     if !sources.contains(&source) {
                         sources.push(source);
@@ -385,7 +440,16 @@ impl Worker {
                 }));
             }
         }
-        // No answer within the bound: fail, do not invent one.
+        // No answer within the bound: fail, do not invent one -- but say so to
+        // the conversation, where a human is waiting for it.
+        self.publish_explore(
+            &format!("No answer: the explorer did not finish within {EXPLORE_MAX_ROUNDS} rounds."),
+            false,
+            &sources,
+            &trace,
+            None,
+        )
+        .await;
         self.report_terminal(
             "failed",
             &format!("explore produced no answer within {EXPLORE_MAX_ROUNDS} rounds"),
@@ -472,6 +536,13 @@ mod tests {
     /// returns. It advertises a write tool too, to prove the worker never
     /// hands it to the model.
     async fn mock_mcp(search_hits: Value) -> (SocketAddr, McpCalls) {
+        mock_mcp_with(search_hits, false).await
+    }
+
+    /// `publish_fails`: the platform answers `publish_explore_result` with an
+    /// application error, as it does for a run that is not answering a
+    /// conversation question.
+    async fn mock_mcp_with(search_hits: Value, publish_fails: bool) -> (SocketAddr, McpCalls) {
         let calls: McpCalls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
         let address = serve(move |_path, body| {
@@ -490,6 +561,7 @@ mod tests {
                     seen.lock().unwrap().push((name.clone(), body["params"]["arguments"].clone()));
                     match name.as_str() {
                         "semantic_search_files" => json!({"structuredContent": {"hits": search_hits.clone()}}),
+                        "publish_explore_result" if publish_fails => json!({"isError": true, "content": [{"type": "text", "text": "this run is not answering a conversation question"}]}),
                         _ => json!({"structuredContent": {}}),
                     }
                 }
@@ -781,6 +853,82 @@ mod tests {
         assert!(third.contains("not a schema") && third.contains("ConversationRepository"), "{third}");
         let answer = events.iter().find(|e| e["event"] == "explore_answer").unwrap();
         assert_eq!(answer["grounded"], true);
+    }
+
+
+    fn call_names(calls: &McpCalls) -> Vec<String> {
+        calls.lock().unwrap().iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    fn publish_args(calls: &McpCalls) -> Option<Value> {
+        calls.lock().unwrap().iter().find(|(name, _)| name == "publish_explore_result").map(|(_, args)| args.clone())
+    }
+
+    #[tokio::test]
+    async fn explore_publishes_trace_sources_and_answer_before_it_reports_completion() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "crates/metadata/src/conversation.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, _) = mock_model(vec![
+            Err(("mcp__semantic_search_files", json!({"query": "ConversationRepository"}))),
+            Ok("It is defined in crates/metadata/src/conversation.rs."),
+        ])
+        .await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+
+        let order = call_names(&calls);
+        let publish_at = order.iter().position(|n| n == "publish_explore_result").expect("the result must be published");
+        let transition_at = order.iter().position(|n| n == "transition_agent_run").expect("the run must be completed");
+        assert!(publish_at < transition_at, "publishing must precede completion, because completing revokes the grant: {order:?}");
+
+        let args = publish_args(&calls).unwrap();
+        assert_eq!(args["agent_run_id"], "run-1");
+        assert_eq!(args["repo_id"], "repo-1");
+        assert_eq!(args["grounded"], true);
+        assert_eq!(args["answer"], "It is defined in crates/metadata/src/conversation.rs.");
+        assert_eq!(args["sources"][0]["reference"], "crates/metadata/src/conversation.rs");
+        assert_eq!(args["tool_calls"][0]["name"], "mcp__semantic_search_files");
+        assert_eq!(args["tool_calls"][0]["ok"], true);
+        assert_eq!(args["tool_calls"][0]["sources"], 1);
+        assert_eq!(args["tool_calls"][0]["round"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_publish_does_not_turn_a_good_answer_into_a_failed_run() {
+        // e.g. a manual run that is not answering any conversation question
+        let (mcp, calls) = mock_mcp_with(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}]), true).await;
+        let (model, _) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "x"}))), Ok("It is in a.rs.")]).await;
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        result.expect("a publish failure must not fail the run");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_answered");
+        let failed = events.iter().find(|e| e["event"] == "explore_publish_failed").expect("the failure must be visible in the events");
+        assert!(failed["error"].as_str().unwrap().contains("not answering a conversation question"), "{failed}");
+    }
+
+    #[tokio::test]
+    async fn explore_that_gives_up_tells_the_conversation_instead_of_leaving_it_waiting() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, _) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "again"})))]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        assert!(result.is_err());
+        let args = publish_args(&calls).expect("a human is waiting for an answer: publish the refusal");
+        assert_eq!(args["grounded"], false);
+        assert!(args["answer"].as_str().unwrap().starts_with("No answer"), "{args}");
+        assert_eq!(args["tool_calls"].as_array().unwrap().len(), 12);
+        let order = call_names(&calls);
+        assert!(order.iter().position(|n| n == "publish_explore_result").unwrap() < order.iter().rposition(|n| n == "transition_agent_run").unwrap(), "{order:?}");
+    }
+
+    #[tokio::test]
+    async fn a_model_that_never_consulted_a_tool_is_published_as_a_refusal_with_its_words_kept_apart() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, _) = mock_model(vec![Ok("It is in core/conversation_repository.hh (I scanned the repository).")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        let args = publish_args(&calls).unwrap();
+        assert_eq!(args["grounded"], false);
+        let shown = args["answer"].as_str().unwrap();
+        assert!(!shown.contains(".hh") && shown.starts_with("No answer"), "an invention must not be published as the answer: {shown}");
+        assert!(args["unverified_model_text"].as_str().unwrap().contains(".hh"));
     }
 
     #[test]

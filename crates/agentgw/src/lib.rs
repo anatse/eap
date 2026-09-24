@@ -4363,6 +4363,62 @@ pub struct ProposeFileChangeOutput {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExploreSourceParam {
+    pub tool: String,
+    /// `file`, `specification`, `architecture` or `reference`.
+    pub kind: String,
+    pub reference: String,
+    #[serde(default)]
+    pub revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExploreToolTraceParam {
+    pub round: u32,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// How many sources this call actually returned.
+    #[serde(default)]
+    pub sources: u32,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PublishExploreResultParams {
+    pub repo_id: Uuid,
+    /// The run publishing. It proves nothing by naming a conversation: the
+    /// conversation is looked up from the task this run is answering.
+    pub agent_run_id: Uuid,
+    pub answer: String,
+    /// False when no tool returned any source: the answer is then not backed
+    /// by anything and is shown as such.
+    pub grounded: bool,
+    #[serde(default)]
+    pub sources: Vec<ExploreSourceParam>,
+    #[serde(default)]
+    pub tool_calls: Vec<ExploreToolTraceParam>,
+    /// What the model said when it never consulted a tool -- kept for a human
+    /// to see, never presented as the answer.
+    #[serde(default)]
+    pub unverified_model_text: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct PublishExploreResultOutput {
+    pub session_id: Uuid,
+    /// Sequences of the events this call is responsible for (a retry returns
+    /// the same ones).
+    pub sequences: Vec<i64>,
+}
+
+const EXPLORE_PUBLISH_MAX_ANSWER_BYTES: usize = 64 * 1024;
+const EXPLORE_PUBLISH_MAX_TOOL_CALLS: usize = 100;
+const EXPLORE_PUBLISH_MAX_SOURCES: usize = 500;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DeleteBranchParams {
     pub repo_id: Uuid,
     /// The branch's short name (`"agent/claude/some-topic"`, never
@@ -5907,6 +5963,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "index_repository", "find_code_references", "explain_commit", "record_decision",
     "semantic_search_commits", "semantic_search_files", "semantic_search_specifications",
     "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
+    "publish_explore_result",
     "validate_proposed_change", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
     "submit_review", "get_diff", "list_comments", "list_review_task_history", "transition_review_task", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
@@ -8129,7 +8186,7 @@ impl AgentGateway {
         if !matches!(params.kind.as_str(), "message" | "tool" | "provenance" | "request") {
             return Err(McpError::invalid_request("kind must be message, tool, provenance, or request", None));
         }
-        metadata::refuse_typed_action_on_plain_append(&params.kind, &params.payload).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        metadata::refuse_reserved_shapes_on_plain_append(&params.kind, &params.payload).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
         let (event, _) = conversations
             .append_event(metadata::NewConversationEvent { session_id: params.session_id, client_event_id: params.client_event_id, kind: params.kind, actor_subject: claims.subject, payload: params.payload })
@@ -8138,6 +8195,98 @@ impl AgentGateway {
         Ok(Json(event.into()))
     }
 
+
+    /// The run that answers a question asked in a conversation publishes its
+    /// tool trace, its sources and its answer back into that conversation.
+    ///
+    /// The conversation is found through the task the question created, never
+    /// through anything the caller states: a run with no linked question cannot
+    /// write into any conversation, and a run grant may only be used with its
+    /// own `agent_run_id`. Every event has a client event id derived from the
+    /// run, so a retried publish is a no-op and a *different* payload under the
+    /// same id is a conflict, not a silent overwrite.
+    #[tool(
+        name = "publish_explore_result",
+        description = "Publish an explore run's tool trace, sources and answer into the conversation whose question this run is answering. The conversation is derived from the run's own task, not from arguments."
+    )]
+    async fn publish_explore_result(&self, Parameters(params): Parameters<PublishExploreResultParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<PublishExploreResultOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "publish_explore_result", None).await?;
+        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
+
+        if params.answer.trim().is_empty() {
+            return Err(McpError::invalid_request("answer must not be empty", None));
+        }
+        if params.answer.len() > EXPLORE_PUBLISH_MAX_ANSWER_BYTES || params.tool_calls.len() > EXPLORE_PUBLISH_MAX_TOOL_CALLS || params.sources.len() > EXPLORE_PUBLISH_MAX_SOURCES {
+            return Err(McpError::invalid_request("the explore result is larger than the platform accepts", None));
+        }
+
+        let run = self.agent_runs.get(params.agent_run_id).await.map_err(|e| McpError::invalid_request(format!("agent_run_id is not readable: {e}"), None))?;
+        let task_id = run.agent_task_id.ok_or_else(|| McpError::invalid_request("this run is not answering a conversation question", None))?;
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let link = conversations
+            .explore_request_for_task(task_id)
+            .await
+            .map_err(Self::map_conversation_error)?
+            .ok_or_else(|| McpError::invalid_request("this run is not answering a conversation question", None))?;
+        let session = conversations.get_session(link.session_id).await.map_err(Self::map_conversation_error)?;
+        if session.repo_id != repo_id {
+            return Err(McpError::invalid_request("this run's question belongs to a conversation in another repository", None));
+        }
+        let trace_policy_source = self
+            .enforce_agent_write_trace(repo_id, kind, Some(params.agent_run_id), run.repository_change_id, Some(task_id))
+            .await?;
+
+        let run_marker = params.agent_run_id.to_string();
+        let mut planned: Vec<(String, &'static str, serde_json::Value)> = Vec::new();
+        for (index, call) in params.tool_calls.iter().enumerate() {
+            planned.push((
+                format!("explore:{run_marker}:tool:{index}"),
+                "tool",
+                serde_json::json!({
+                    "role": "agent", "agent_run_id": run_marker, "round": call.round, "name": call.name,
+                    "arguments": call.arguments, "ok": call.ok, "error": call.error, "sources_found": call.sources,
+                }),
+            ));
+        }
+        planned.push((
+            format!("explore:{run_marker}:provenance"),
+            "provenance",
+            serde_json::json!({
+                "role": "agent", "agent_run_id": run_marker, "grounded": params.grounded,
+                "sources": params.sources.iter().map(|s| serde_json::json!({"tool": s.tool, "kind": s.kind, "reference": s.reference, "revision": s.revision})).collect::<Vec<_>>(),
+            }),
+        ));
+        planned.push((
+            format!("explore:{run_marker}:answer"),
+            "message",
+            serde_json::json!({
+                "role": "agent", "agent_run_id": run_marker, "text": params.answer, "grounded": params.grounded,
+                "unverified_model_text": params.unverified_model_text,
+            }),
+        ));
+
+        let mut sequences = Vec::with_capacity(planned.len());
+        for (client_event_id, event_kind, payload) in planned {
+            let (event, _) = conversations
+                .append_event(NewConversationEvent { session_id: link.session_id, client_event_id, kind: event_kind.to_string(), actor_subject: claims.subject.clone(), payload })
+                .await
+                .map_err(Self::map_conversation_error)?;
+            sequences.push(event.sequence);
+        }
+
+        let meta = ProvenanceMeta {
+            session_id: Self::session_id_header(&parts),
+            repository_change_id: run.repository_change_id,
+            agent_task_id: Some(task_id),
+            agent_run_id: Some(params.agent_run_id),
+            trace_policy_source,
+            ..Default::default()
+        };
+        self.record_provenance(repo_id, &claims.subject, kind, "publish_explore_result", &link.session_id.to_string(), None, &meta).await;
+        Ok(Json(PublishExploreResultOutput { session_id: link.session_id, sequences }))
+    }
 
     #[tool(name = "submit_conversation_action", description = "Submit a typed clarification, approval, risk approval, or acceptance action for an exact conversation version")]
     async fn submit_conversation_action(
