@@ -137,6 +137,52 @@ async fn start_observability_server(metrics: Arc<ControllerMetrics>) -> anyhow::
     Ok(tokio::spawn(async move { let _ = axum::serve(listener, app).await; }))
 }
 
+/// The platform refused to reserve an intent because the profile already runs as
+/// many Jobs as it may (`409 ... at capacity`). It is a "not yet", not a failure:
+/// the slot frees when a running Job ends.
+#[derive(Debug)]
+pub struct ProfileAtCapacity;
+
+impl std::fmt::Display for ProfileAtCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the profile is at capacity")
+    }
+}
+
+impl std::error::Error for ProfileAtCapacity {}
+
+/// Retries `attempt` while it fails with [`ProfileAtCapacity`], every `interval`, for
+/// at most `max_wait`. Any other failure returns at once, and so does the last
+/// capacity failure once the bound is reached, so the caller still knows why. The
+/// bound is what keeps this from being an unbounded queue.
+pub async fn wait_for_capacity<T, F, Fut>(mut attempt: F, interval: Duration, max_wait: Duration) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let mut waited = Duration::ZERO;
+    loop {
+        match attempt().await {
+            Err(error) if error.downcast_ref::<ProfileAtCapacity>().is_some() && waited + interval <= max_wait => {
+                tokio::time::sleep(interval).await;
+                waited += interval;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// How long a dispatch of this role waits for a free slot. Only explore waits: a
+/// question is asked by a person who is looking at the page, and its Job lasts
+/// seconds. Coding dispatch is left exactly as it was. `0` switches the wait off.
+fn capacity_wait_for(role: agent_controller_core::ProfileRole, env: &dyn Fn(&str) -> Option<String>) -> Duration {
+    if role != agent_controller_core::ProfileRole::Explore {
+        return Duration::ZERO;
+    }
+    let seconds = env("APP_AGENT_CONTROLLER_EXPLORE_CAPACITY_WAIT_SECS").and_then(|v| v.parse::<u64>().ok()).unwrap_or(120);
+    Duration::from_secs(seconds)
+}
+
 /// The only queue mutation a controller may request. The server remains the
 /// owner of the atomic CAS and returns conflict when another worker won.
 #[derive(Clone, Debug)]
@@ -1324,6 +1370,15 @@ impl PlatformTaskClient {
             }))
             .send().await?;
         let status = response.status();
+        if status == reqwest::StatusCode::CONFLICT {
+            // The platform's own words for a profile with no free slot; any other
+            // conflict is a different problem and must not be waited on.
+            let body = response.text().await.unwrap_or_default();
+            if body.contains("at capacity") {
+                return Err(anyhow::Error::new(ProfileAtCapacity));
+            }
+            anyhow::bail!("platform managed Job intent reserve returned HTTP {status}: {body}");
+        }
         if !status.is_success() { anyhow::bail!("platform managed Job intent reserve returned HTTP {status}"); }
         Ok(response.json().await?)
     }
@@ -2386,9 +2441,16 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             .runtime
                             .max_concurrency
                             .min(selection.deployment.max_concurrency);
-                        let intent = match client
-                            .reserve_managed_intent(&plan, &selection.profile, max_concurrency)
-                            .await
+                        let capacity_wait = capacity_wait_for(role, &|name| std::env::var(name).ok());
+                        if capacity_wait > Duration::ZERO {
+                            tracing::debug!(task_id = %plan.task_id, wait_secs = capacity_wait.as_secs(), "an explore dispatch waits up to this long for a free slot");
+                        }
+                        let intent = match wait_for_capacity(
+                            || client.reserve_managed_intent(&plan, &selection.profile, max_concurrency),
+                            Duration::from_secs(5),
+                            capacity_wait,
+                        )
+                        .await
                         {
                             Ok(intent) => intent,
                             Err(error) => {
@@ -2677,6 +2739,75 @@ mod tests {
         assert!(config.skills.as_deref().is_some_and(|s| s.contains("json-call")));
         // ...while a coding worker without a deployment still needs them.
         assert!(ManagedWorkerConfig::build("https://p", Some("do it"), &env, None).is_err());
+    }
+
+    /// A question asked while another explore Job runs used to be dropped: the
+    /// platform answers 409 "at capacity" and the controller gave the event up, so
+    /// the task stayed open for good. The controller now recognises exactly that
+    /// answer, and waits a bounded time for a free slot (explore only).
+    #[tokio::test]
+    async fn a_reserve_that_is_refused_for_capacity_is_told_apart_from_any_other_refusal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (status, body) = if head.contains("/repos/full/") {
+                        ("409 Conflict", r#"{"error":"profile p@1 is at capacity (1/1)"}"#)
+                    } else if head.contains("/repos/other/") {
+                        ("409 Conflict", r#"{"error":"the dedup key belongs to another task"}"#)
+                    } else {
+                        ("200 OK", r#"{"id":"i","repo_id":"ok","task_id":"t","dedup_key":"d","operation_key":"o","profile_id":"p","profile_version":1,"attempt":1,"run_id":null,"state":"pending","last_error":null}"#)
+                    };
+                    let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let plan = |repo: &str| agent_controller_core::DispatchPlan { repo_id: repo.into(), task_id: "t".into(), operation_key: "k".into(), decision: agent_controller_core::DispatchDecision::ManagedWorker, skill_tags: vec!["explore".into()] };
+        let profile: agent_controller_core::AgentProfile = serde_json::from_value(serde_json::json!({"id": "p", "version": 1, "ready": true, "capabilities": ["explore"], "isolation": "standard", "image_digest": "i", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).unwrap();
+        let full = client.reserve_managed_intent(&plan("full"), &profile, 1).await.unwrap_err();
+        assert!(full.downcast_ref::<ProfileAtCapacity>().is_some(), "a 409 that says the profile is at capacity: {full}");
+        let other = client.reserve_managed_intent(&plan("other"), &profile, 1).await.unwrap_err();
+        assert!(other.downcast_ref::<ProfileAtCapacity>().is_none(), "another 409 must not be waited on: {other}");
+        assert!(client.reserve_managed_intent(&plan("ok"), &profile, 1).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_capacity_retries_until_a_slot_frees_and_gives_up_after_the_bound() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = AtomicUsize::new(0);
+        let freed_on_third = wait_for_capacity(|| async {
+            if attempts.fetch_add(1, Ordering::SeqCst) < 2 { Err(anyhow::Error::new(ProfileAtCapacity)) } else { Ok("reserved") }
+        }, Duration::from_millis(10), Duration::from_secs(5)).await;
+        assert_eq!(freed_on_third.unwrap(), "reserved");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        let started = std::time::Instant::now();
+        let never = AtomicUsize::new(0);
+        let gave_up: anyhow::Result<()> = wait_for_capacity(|| async { never.fetch_add(1, Ordering::SeqCst); Err(anyhow::Error::new(ProfileAtCapacity)) }, Duration::from_millis(10), Duration::from_millis(100)).await;
+        assert!(gave_up.unwrap_err().downcast_ref::<ProfileAtCapacity>().is_some(), "after the bound the caller still sees why");
+        assert!(started.elapsed() <= Duration::from_secs(2), "the wait is bounded: {:?}", started.elapsed());
+        assert!(never.load(Ordering::SeqCst) >= 2, "it did retry");
+
+        let other_calls = AtomicUsize::new(0);
+        let failed: anyhow::Result<()> = wait_for_capacity(|| async { other_calls.fetch_add(1, Ordering::SeqCst); Err(anyhow::anyhow!("HTTP 500")) }, Duration::from_millis(10), Duration::from_secs(5)).await;
+        assert!(failed.is_err());
+        assert_eq!(other_calls.load(Ordering::SeqCst), 1, "any other failure returns at once");
+    }
+
+    #[test]
+    fn only_explore_waits_for_capacity_and_coding_is_dispatched_as_before() {
+        assert_eq!(capacity_wait_for(agent_controller_core::ProfileRole::Coding, &|_| None), Duration::ZERO);
+        assert!(capacity_wait_for(agent_controller_core::ProfileRole::Explore, &|_| None) > Duration::ZERO);
+        assert_eq!(capacity_wait_for(agent_controller_core::ProfileRole::Explore, &|name| (name == "APP_AGENT_CONTROLLER_EXPLORE_CAPACITY_WAIT_SECS").then(|| "45".to_owned())), Duration::from_secs(45));
+        assert_eq!(capacity_wait_for(agent_controller_core::ProfileRole::Explore, &|name| (name == "APP_AGENT_CONTROLLER_EXPLORE_CAPACITY_WAIT_SECS").then(|| "0".to_owned())), Duration::ZERO, "0 switches the wait off");
     }
 
     #[tokio::test]
