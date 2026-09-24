@@ -485,9 +485,12 @@ impl Worker {
 
         let mut sources: Vec<ExploreSource> = Vec::new();
         let mut tool_calls = 0usize;
+        let mut successful_tool_calls = 0usize;
+        let mut argument_validation_failures = 0usize;
         let mut nudged = false;
         let mut asked_to_conclude = false;
         let mut repaired = false;
+        let mut corrected_tool_call = false;
         let mut trace: Vec<ExploreTrace> = Vec::new();
         for round in 1..=EXPLORE_MAX_ROUNDS {
             self.emit(HarnessEvent::ModelTurnStarted { round });
@@ -535,6 +538,33 @@ impl Worker {
                         "content": "You answered without using any tool. Call one of the search tools now, then answer only from what it returns."
                     }));
                     continue;
+                }
+                // A model can echo a tool-validation error as if it were its
+                // final answer (observed with small OpenAI-compatible models).
+                // Give it one explicit chance to correct the call. If it still
+                // has not completed even one tool call, fail the run below;
+                // never mark a tool invocation error as a completed exploration.
+                if argument_validation_failures > 0 && successful_tool_calls == 0 && !corrected_tool_call {
+                    corrected_tool_call = true;
+                    messages.push(json!({ "role": "assistant", "content": answer }));
+                    messages.push(json!({
+                        "role": "user",
+                        "content": "Your previous tool call did not succeed. Do not repeat its error as an answer. Correct the arguments using the tool schema and call a read-only search tool now. If you cannot make a valid call, say that you could not inspect the repository."
+                    }));
+                    continue;
+                }
+                if argument_validation_failures > 0 && successful_tool_calls == 0 {
+                    let text = "No answer: the explorer could not complete a repository search, so it has no evidence to answer from.";
+                    self.emit(HarnessEvent::ExploreAnswer {
+                        text: text.into(), grounded: false, sources: sources.clone(), tool_calls,
+                        rounds: round, unverified_model_text: Some(answer),
+                    });
+                    self.publish_explore(text, false, &sources, &trace, Some("The model did not produce a successful read-only tool call."))
+                        .await;
+                    self.report_terminal("failed", "explore could not complete a read-only tool call", "explore_tool_call_failed")
+                        .await?;
+                    self.emit(HarnessEvent::Finished { outcome: "explore_tool_call_failed".into() });
+                    bail!("explore could not complete a read-only tool call");
                 }
                 // A requirement key the reply names but no tool returned this turn was
                 // invented. Say so once and let the model rewrite from what it found;
@@ -616,6 +646,9 @@ impl Worker {
                     Some(spec) if explore_mcp_tool_allowed(&call.name) => prepare_explore_arguments(spec, &call.arguments),
                     _ => Ok(call.arguments.clone()),
                 };
+                if prepared.is_err() {
+                    argument_validation_failures += 1;
+                }
                 let result = if !explore_mcp_tool_allowed(&call.name) {
                     Err(anyhow!(
                         "tool {} does not exist or is outside the read-only explore allowlist; the only tools you can call are: {}",
@@ -640,6 +673,9 @@ impl Worker {
                         }
                     }
                 };
+                if result.is_ok() {
+                    successful_tool_calls += 1;
+                }
                 let found = result
                     .as_ref()
                     .map(|value| extract_explore_sources(&call.name, &arguments, value))
@@ -1206,6 +1242,43 @@ mod tests {
         assert_eq!(answer["grounded"], true);
     }
 
+
+    #[tokio::test]
+    async fn a_model_echoing_a_bad_tool_argument_error_is_prompted_to_correct_and_retry() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "app.py", "blob_oid": "abc123", "distance": 0.1}])).await;
+        let (model, requests) = mock_model(vec![
+            // This reproduces the live Qwen call: `path` is not the required
+            // `query` argument of semantic_search_files.
+            Err(("mcp__semantic_search_files", json!({"path": "/app.py", "ref": null}))),
+            Ok("{\"error\":\"The call has no real value for query\"}"),
+            Err(("mcp__semantic_search_files", json!({"query": "app.py catalog service"}))),
+            Ok("The catalog is an in-memory product list; see app.py."),
+        ]).await;
+
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        let asks = requests.lock().unwrap();
+        assert!(asks[2]["messages"].to_string().contains("Correct the arguments"));
+        let answer = events.iter().find(|event| event["event"] == "explore_answer").unwrap();
+        assert_eq!(answer["grounded"], true);
+        assert_eq!(answer["sources"][0]["reference"], "app.py");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_answered");
+    }
+
+    #[tokio::test]
+    async fn an_explorer_that_cannot_recover_from_a_bad_tool_call_fails_instead_of_completing() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, _) = mock_model(vec![
+            Err(("mcp__semantic_search_files", json!({"path": "/app.py"}))),
+            Ok("{\"error\":\"missing query\"}"),
+            Ok("{\"error\":\"missing query\"}"),
+        ]).await;
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        assert!(result.is_err());
+        assert_eq!(terminal(&calls).unwrap()["status"], "failed");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_tool_call_failed");
+        assert!(events.iter().all(|event| event["event"] != "finished" || event["outcome"] == "explore_tool_call_failed"));
+    }
 
     fn call_names(calls: &McpCalls) -> Vec<String> {
         calls.lock().unwrap().iter().map(|(name, _)| name.clone()).collect()
