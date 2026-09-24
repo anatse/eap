@@ -100,6 +100,7 @@ mod secrets_audit;
 mod server_tls;
 mod ssh_keys;
 mod spec_api;
+mod proposal_adoption;
 mod spec_import;
 mod ssh_server;
 mod state;
@@ -841,6 +842,9 @@ async fn async_main(cfg: AppConfig) {
         max_idle_interval_ms: cfg.outbox_max_idle_interval_ms,
         max_delivery_delay_ms: cfg.outbox_max_delivery_delay_ms,
     });
+    // Durable state reconciliation repairs a process crash between persisting
+    // an MR merge and adopting its approved proposal into the managed queue.
+    proposal_adoption::spawn(state.clone());
     // P1-6: the other end of `notify_policy_changed` — every other node's
     // binding/move/rename writes land here as `Authorizer::invalidate`
     // calls on this process's own cache. One consumer per process, same
@@ -2020,6 +2024,43 @@ mod tests {
             .set_deployment(false, Some("test-harness"))
             .await
             .expect("failed to seed the test-harness agent-write trace policy");
+    }
+
+    #[tokio::test]
+    async fn repeated_initial_task_dispatch_publication_is_deduplicated() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let repo_name = format!("initial-task-dispatch-{}", Uuid::new_v4());
+        let (repo_id, _) = create_test_repo(&state, &repo_name).await;
+        let task = state
+            .agent_tasks
+            .create(
+                Uuid::new_v4(),
+                repo_id,
+                "initial dispatch",
+                "exercise the durable first-dispatch event",
+                metadata::AgentTaskPriority::Normal,
+                "alice",
+                None,
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+
+        agent_tasks::publish_task_status_changed(&state, &task, "created").await;
+        agent_tasks::publish_task_status_changed(&state, &task, "created").await;
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM outbox WHERE repo_id = $1 AND topic = $2 AND event_key = $3 AND payload->>'old_status' = 'created' AND payload->>'new_status' = 'open'",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(events::TASK_STATUS_CHANGED_TOPIC)
+        .bind(task.id.to_string())
+        .fetch_one(&state.db_pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1, "reconciliation must leave one durable initial dispatch event");
     }
 
     /// Mints a real PAT for `subject` straight into the test's ephemeral

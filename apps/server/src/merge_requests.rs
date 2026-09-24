@@ -1362,6 +1362,9 @@ pub(crate) async fn merge_one(state: &AppState, claims: &auth::Claims, target_re
             record_provenance_outcome(&state.db_pool, mr_id, "merged").await;
             reconcile_agent_runs_waiting_on(state, mr_id).await;
             publish_mr_updated(state, &merged).await;
+            if let Err(error) = crate::proposal_adoption::reconcile_merged_proposal(state, mr_id).await {
+                tracing::warn!(%error, mr_id = %mr_id, "merge succeeded but approved proposal adoption is pending reconciliation");
+            }
             // Stacking: telescope every open child stacked on this MR
             // onto its own real target. Log-and-continue on failure, same
             // posture as the outbox/refs-mirror side effects above this
