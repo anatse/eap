@@ -6004,6 +6004,45 @@ rules:
     /// reads what the platform's tools actually returned (the last `tool`
     /// message) and builds its answer from that -- so the answer can only be as
     /// good as the source. First move: read `seed.txt`.
+    /// `agent-tool-skills` (REQ-ATS-001/003): a run-scoped grant can fetch
+    /// skill cards over the real MCP surface; they come from the live registry
+    /// (a tool the platform lacks gets none) and honour `omit_params`.
+    #[tokio::test]
+    async fn a_run_scoped_grant_gets_tool_skills_generated_from_the_registry() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Skills Org", common::OrgSlug::new(format!("skills_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("skills-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "skills-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let agent_token = auth::pat::create_agent(&pool, "skills-agent", "skills agent", None).await.unwrap();
+        let agent = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "skills-test" })).await;
+        let grant = format!("Bearer {}", created["result"]["structuredContent"]["grant_token"].as_str().unwrap_or_else(|| panic!("create_agent_run failed: {created}")));
+
+        let session = mcp_initialize(&app).await;
+        let reply = mcp_call_tool(&app, &session, Some(&grant), "get_tool_skills", serde_json::json!({
+            "repo_id": repo_id.as_uuid(),
+            "tools": ["semantic_search_specifications", "no_such_tool", "get_file_content"],
+            "omit_params": ["repo_id"],
+        })).await;
+        let skills = reply["result"]["structuredContent"]["skills"].as_array().unwrap_or_else(|| panic!("get_tool_skills failed: {reply}"));
+        let names: Vec<&str> = skills.iter().map(|s| s["tool"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["semantic_search_specifications", "get_file_content"], "an unknown tool must get no card: {reply}");
+        assert!(skills[0]["required"].as_array().unwrap().iter().any(|p| p == "query"), "{reply}");
+        assert!(!skills[0]["required"].as_array().unwrap().iter().any(|p| p == "repo_id"), "omit_params must be honoured: {reply}");
+        assert!(skills[0]["example_arguments"].get("query").is_some(), "{reply}");
+        assert!(!skills[0]["summary"].as_str().unwrap().is_empty(), "{reply}");
+    }
+
     async fn stub_explore_model() -> std::net::SocketAddr {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
