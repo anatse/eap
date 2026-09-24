@@ -251,8 +251,8 @@ pub struct AppConfig {
     /// hatch, kept available but never the default).
     pub mcp_allowed_hosts: String,
     /// NF-21: maximum MCP calls a subject may make before the sustained
-    /// refill rate applies. Production keeps a conservative default; demo
-    /// stands may raise it explicitly with `APP_MCP_RATE_LIMIT_BURST`.
+    /// refill rate applies. The default (300) fits several agent runs in one
+    /// session; `APP_MCP_RATE_LIMIT_BURST` raises or lowers it per stand.
     pub mcp_rate_limit_burst: f64,
     /// NF-21: tokens added to a subject's MCP bucket per second. This is an
     /// operator setting rather than a compile-time constant so production,
@@ -481,8 +481,8 @@ impl Default for AppConfig {
             git_clone_base_url: "http://127.0.0.1:8080".to_string(),
             kata_runtime_class: None,
             validation_image_allowlist: String::new(),
-            mcp_rate_limit_burst: 30.0,
-            mcp_rate_limit_refill_per_sec: 0.02,
+            mcp_rate_limit_burst: 300.0,
+            mcp_rate_limit_refill_per_sec: 1.0,
             agent_run_budget_low_actions: 100,
             agent_run_budget_medium_actions: 50,
             agent_run_budget_high_actions: 10,
@@ -600,8 +600,8 @@ mod tests {
         assert_eq!(cfg.kata_runtime_class, None);
         assert_eq!(cfg.validation_image_allowlist, "", "fail-open default -- empty means no restriction on validation image");
         assert_eq!(cfg.mcp_allowed_hosts, "localhost,127.0.0.1,::1", "matches rmcp's own StreamableHttpServerConfig default");
-        assert_eq!(cfg.mcp_rate_limit_burst, 30.0);
-        assert_eq!(cfg.mcp_rate_limit_refill_per_sec, 0.02);
+        assert_eq!(cfg.mcp_rate_limit_burst, 300.0);
+        assert_eq!(cfg.mcp_rate_limit_refill_per_sec, 1.0);
         assert_eq!(cfg.agent_run_budget_low_actions, 100);
         assert_eq!(cfg.agent_run_budget_medium_actions, 50);
         assert_eq!(cfg.agent_run_budget_high_actions, 10);

@@ -527,11 +527,10 @@ mod path_glob_scope_tests {
 
 /// NF-21 (`tasks/new_features_plan.md` §3.1, closing 7A's own "full
 /// audit, rate-limit, kill-switch" exit clause, `DELIVERY_PLAN.md:209`):
-/// a real, if deliberately simple, per-subject token bucket — 30 calls of
-/// burst headroom (generous enough for an ordinary agent session:
-/// browsing a tree, reading a handful of files, opening an MR), then a
-/// deliberately slow sustained trickle (one call per ~50 seconds) once
-/// that burst is spent — the point of a rate limit here is catching a
+/// a real, if deliberately simple, per-subject token bucket — 300 calls of
+/// burst headroom (the original 30 was exhausted by three explore runs; an
+/// ordinary agent session browses a tree, reads files, opens an MR), then a
+/// sustained one call per second once that burst is spent — the point of a rate limit here is catching a
 /// runaway or broken agent loop, not comfortably serving sustained
 /// high-frequency traffic no real workflow in this codebase generates
 /// yet. Both numbers are a judgment call, not measured against real
@@ -563,8 +562,11 @@ impl RateLimitConfig {
 
 impl Default for RateLimitConfig {
     fn default() -> Self {
-        // Safe production defaults: 30-call burst, then one call per ~50s.
-        Self { burst: 30.0, refill_per_sec: 0.02 }
+        // 300-call burst, then one call per second per subject. One explore run
+        // makes about ten calls and a coding run a few dozen, so a person can
+        // work with several agents in a session; a looping agent still hits the
+        // limit within minutes. Operators set both with APP_MCP_RATE_LIMIT_*.
+        Self { burst: 300.0, refill_per_sec: 1.0 }
     }
 }
 
@@ -670,7 +672,7 @@ mod rate_limit_tests {
         let mut bucket = TokenBucket::with_config(RateLimitConfig::default());
         bucket.tokens = 0.0;
         let retry_after = bucket.try_consume().expect_err("an empty bucket must refuse immediately");
-        assert!(retry_after >= 49, "one token should take roughly 50 seconds to refill, got {retry_after}");
+        assert_eq!(retry_after, 1, "at the default refill of one call per second the next token is one second away, got {retry_after}");
     }
 
     #[test]
@@ -680,7 +682,7 @@ mod rate_limit_tests {
         assert!(bucket.try_consume().is_ok());
         assert!(bucket.try_consume().is_ok());
         assert_eq!(bucket.try_consume().unwrap_err(), 1);
-        assert_eq!(RateLimitConfig::default(), RateLimitConfig { burst: 30.0, refill_per_sec: 0.02 });
+        assert_eq!(RateLimitConfig::default(), RateLimitConfig { burst: 300.0, refill_per_sec: 1.0 });
     }
 
     #[test]
