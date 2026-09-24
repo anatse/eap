@@ -91,6 +91,7 @@ mod semantic_architecture_indexer;
 mod semantic_decision_indexer;
 mod verify_trigger;
 mod verification_lease;
+mod rework;
 mod dev_verification;
 mod secrets_audit;
 mod server_tls;

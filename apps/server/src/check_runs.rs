@@ -186,6 +186,9 @@ pub async fn report_check_run(
             // must not turn a successfully-recorded check into a 500.
             if check.status == CheckStatus::Completed && check.conclusion == Some(CheckConclusion::Failure) {
                 crate::failure_summary::post_failure_summary(&state, repo_id, &sha, &check).await;
+                if let Err(error) = crate::rework::ensure_for_check(&state, repo_id, &sha, &check).await {
+                    tracing::error!(%error, %repo_id, %sha, context = %check.context, "failed to create verification rework task");
+                }
             }
             // NF-18: only on the terminal status -- see
             // `CHECK_RUN_COMPLETED_TOPIC`'s own doc for why `queued`/
