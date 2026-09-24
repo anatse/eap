@@ -1321,6 +1321,50 @@ mod tests {
         assert_eq!(events.iter().find(|e| e["event"] == "finished").unwrap()["outcome"], "explore_ungrounded");
     }
 
+    /// REQ-CDM-004: whether an answer rests on sources is decided by what the
+    /// tools returned in *this* turn. A follow-up that repeats the earlier answer
+    /// from the quoted history, naming the earlier source, is not grounded by it.
+    #[tokio::test]
+    async fn repeating_the_previous_answer_without_a_new_lookup_is_not_grounded_by_the_history() {
+        let history = json!([past("Where is ConversationRepository defined?", "It is defined in crates/a.rs.")]);
+        let (mcp, calls) = mock_mcp_all(json!([]), false, false, Ok(history)).await;
+        let (model, _) = mock_model(vec![Ok("It is defined in crates/a.rs."), Ok("It is defined in crates/a.rs.")]).await;
+        let (result, events) = run_explore(with_history(explore_config(model, mcp), 4000)).await;
+        result.unwrap();
+        let args = publish_args(&calls).unwrap();
+        assert_eq!(args["grounded"], false, "an answer from memory must not be shown as based on sources: {args}");
+        assert_eq!(args["sources"], json!([]), "the history's sources are not this turn's sources: {args}");
+        assert_eq!(args["unverified_model_text"], "It is defined in crates/a.rs.");
+        assert!(!args["answer"].as_str().unwrap().contains("crates/a.rs"), "{args}");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_ungrounded");
+        assert_eq!(events.iter().find(|e| e["event"] == "explore_answer").unwrap()["grounded"], false);
+    }
+
+    #[tokio::test]
+    async fn naming_only_a_source_of_the_history_after_finding_something_else_is_not_grounded() {
+        let history = json!([past("Where is ConversationRepository defined?", "It is defined in crates/a.rs.")]);
+        let (mcp, calls) = mock_mcp_all(json!([{"path": "crates/b.rs", "blob_oid": "abc", "distance": 0.1}]), false, false, Ok(history)).await;
+        let (model, _) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "callers"}))), Ok("As before, it lives in crates/a.rs.")]).await;
+        let (result, _) = run_explore(with_history(explore_config(model, mcp), 4000)).await;
+        result.unwrap();
+        let args = publish_args(&calls).unwrap();
+        assert_eq!(args["grounded"], false, "{args}");
+        let references: Vec<&str> = args["sources"].as_array().unwrap().iter().map(|s| s["reference"].as_str().unwrap()).collect();
+        assert_eq!(references, vec!["crates/b.rs"], "only what this turn's tool returned: {args}");
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_that_searches_again_and_cites_what_it_found_is_grounded_as_before() {
+        let history = json!([past("Where is ConversationRepository defined?", "It is defined in crates/a.rs.")]);
+        let (mcp, calls) = mock_mcp_all(json!([{"path": "crates/b.rs", "blob_oid": "abc", "distance": 0.1}]), false, false, Ok(history)).await;
+        let (model, _) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "callers"}))), Ok("It is called from crates/b.rs.")]).await;
+        let (result, _) = run_explore(with_history(explore_config(model, mcp), 4000)).await;
+        result.unwrap();
+        let args = publish_args(&calls).unwrap();
+        assert_eq!(args["grounded"], true, "{args}");
+        assert_eq!(args["sources"].as_array().unwrap().len(), 1, "{args}");
+    }
+
     #[test]
     fn citing_a_source_means_naming_its_path_file_name_or_requirement_key() {
         let source = |reference: &str| ExploreSource { tool: "t".into(), kind: "k".into(), reference: reference.into(), revision: None };
