@@ -2077,6 +2077,33 @@ export async function listAgentRuns(repoId: string, limit?: number): Promise<Age
   return (await res.json()) as AgentRunInfo[];
 }
 
+export interface ChangeViewInfo {
+  id: string;
+  repo_id: string;
+  spec_change_id: string | null;
+  kind: string;
+  status: string;
+  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string }>;
+  task_dependencies: Array<{ blocked_task_id: string; blocking_task_id: string; blocking_status: string }>;
+  runs: Array<{ id: string; agent_task_id: string | null; parent_run_id: string | null; status: string; harness: string; model_id: string | null; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; usage_source: string | null }>;
+  artifacts: Array<{ id: string; agent_task_id: string | null; commit_sha: string | null; merge_request_id: string | null; action: string }>;
+  merge_requests: Array<{ id: string; title: string; status: string; target_branch: string; source_branch: string; merge_commit_oid: string | null }>;
+  checkpoints: Array<{ id: string; run_id: string; task_id: string; state: string; manifest_hash: string; created_at: string }>;
+  conversations: Array<{ id: string; title: string | null; status: string; updated_at: string }>;
+  blockers: Array<{ kind: string; id: string; reason: string }>;
+  usage: { attempts: number; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; input_tokens_reported: boolean; output_tokens_reported: boolean; cost_reported: boolean };
+  checks: Array<{ id: string; sha: string; context: string; status: string; conclusion: string | null }>;
+  dev_evidence: Array<{ id: string; execution_plan_id: string; environment: string; status: string; desired_versions: unknown; actual_versions: unknown; desired_parameters: unknown; evidence: unknown }>;
+}
+
+/// AIP-008: one stable-ID keyed read that joins the lifecycle without
+/// guessing from display names. Null usage means the linked attempts did not
+/// all report that metric; callers must not render it as zero.
+export async function getChangeView(repoId: string, changeId: string): Promise<ChangeViewInfo> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/changes/${changeId}/view`), "GET change view");
+  return (await res.json()) as ChangeViewInfo;
+}
+
 /// Evidence endpoints used to render one human-readable Agent Run timeline.
 /// They are read-only and repository-scoped by the server, just like the run
 /// list itself.
