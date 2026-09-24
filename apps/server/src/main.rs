@@ -5875,6 +5875,14 @@ rules:
         let (status, again) = post_json_as(&app, Some(&alice), &explore_uri, serde_json::json!({ "client_event_id": "q1", "question": "Where is the ConversationRepository trait defined?" })).await;
         assert_eq!(status, StatusCode::OK, "a retry must not be a new 201, got {again}");
         assert_eq!(again["task_id"], first["task_id"]);
+        // The controller turns this event into a Job; a retry must not start a second one.
+        let announced: (i64,) = sqlx::query_as("SELECT count(*) FROM outbox WHERE topic = $1 AND event_key = $2 AND payload->>'new_status' = 'open' AND payload->'skill_tags' ? 'explore'")
+            .bind(events::TASK_STATUS_CHANGED_TOPIC)
+            .bind(task_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(announced.0, 1, "the explore task must be announced to the controller exactly once, retries included");
         let (_, events) = get_json_as(&app, Some(&alice), &events_uri).await;
         assert_eq!(events.as_array().unwrap().len(), 1, "a retried question must not duplicate the message, got {events}");
         let tasks: (i64,) = sqlx::query_as("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title LIKE 'Explore:%'").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();

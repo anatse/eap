@@ -254,9 +254,10 @@ pub struct ExploreRequestResponse {
 /// publish into *this* session and no other, and the change is what lets that
 /// run carry a write trace at all.
 ///
-/// Deliberately **not** published as a "task created" event: the controller
-/// turns those into Jobs, and until an explore profile exists it could start a
-/// *coding* worker on a question. The task stays open until dispatch is wired.
+/// The task is announced like any created task; its `explore` tag makes the
+/// controller pick the read-only explore profile instead of a coding one. It is
+/// announced only once the link exists, and a retry returns early above, so a
+/// question starts at most one worker.
 pub async fn ask_explorer(
     State(state): State<AppState>,
     Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
@@ -315,6 +316,7 @@ pub async fn ask_explorer(
         .create_explore_request(session_id, task.id, &request.client_event_id, &claims.subject, &question)
         .await
         .map_err(error_response)?;
+    crate::agent_tasks::publish_task_status_changed(&state, &task, "created").await;
     Ok((StatusCode::CREATED, Json(ExploreRequestResponse { event: event.into(), task_id: link.agent_task_id })))
 }
 

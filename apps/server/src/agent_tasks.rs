@@ -70,7 +70,7 @@ async fn get_owned(state: &AppState, repo_id: RepoId, task_id: Uuid) -> Result<A
 /// outbox after a real transition has already committed -- best-effort,
 /// same convention every other outbox publisher in this codebase follows
 /// (the transition itself must not fail just because this write does).
-async fn publish_task_status_changed(state: &AppState, task: &AgentTask, old_status: &str) {
+pub(crate) async fn publish_task_status_changed(state: &AppState, task: &AgentTask, old_status: &str) {
     let openspec = match task.spec_change_task_id {
         Some(sct_id) => resolve_openspec_linkage(&state.db_pool, sct_id).await,
         None => None,
