@@ -3063,6 +3063,25 @@ export async function createConversationProposal(repoId: string, sessionId: stri
 /// it lands as an ordinary message and puts one linked task on the queue.
 /// `clientEventId` is the idempotency key: a retried question is neither a
 /// second message nor a second task.
+/// What is happening to a question asked of an explorer (`question-status`).
+/// Derived by the platform from the question's task and run, never stored.
+export type QuestionStatus = "queued" | "stuck" | "answering" | "answered" | "failed";
+
+export interface QuestionInfo {
+  client_event_id: string;
+  task_id: string;
+  status: QuestionStatus;
+  asked_at: string;
+  waiting_seconds: number;
+}
+
+/// `GET /repos/{id}/conversations/{session}/questions` -- owner only.
+export async function listQuestions(repoId: string, sessionId: string): Promise<QuestionInfo[]> {
+  const res = await apiFetch(`/repos/${repoId}/conversations/${sessionId}/questions`);
+  await expectOk(res, "GET conversation questions");
+  return (await res.json()) as QuestionInfo[];
+}
+
 export async function askExplorer(repoId: string, sessionId: string, clientEventId: string, question: string): Promise<ExploreRequestResult> {
   const res = await apiMutate(`/repos/${repoId}/conversations/${sessionId}/explore`, "POST", { client_event_id: clientEventId, question });
   await expectOk(res, "POST explore request");

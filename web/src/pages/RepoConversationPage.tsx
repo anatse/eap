@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, ArrowUp, Bot, FileCode, ShieldCheck, Wrench } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
@@ -7,10 +7,12 @@ import {
   type ConversationEventInfo,
   type ConversationSessionInfo,
   ConversationStreamFatalError,
+  type QuestionInfo,
   askExplorer,
   createConversationProposal,
   getConversationSession,
   getCurrentUser,
+  listQuestions,
   streamConversationEvents,
   submitConversationAction,
 } from "@/api";
@@ -54,7 +56,8 @@ export function RepoConversationPage() {
   const [reconnecting, setReconnecting] = useState(false);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
-  const [explorerQueued, setExplorerQueued] = useState(false);
+  // What is happening to each question asked of an explorer, from the platform.
+  const [questions, setQuestions] = useState<QuestionInfo[]>([]);
   const [proposalPending, setProposalPending] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -82,6 +85,28 @@ export function RepoConversationPage() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [events]);
 
+  const refreshQuestions = useCallback(async () => {
+    try {
+      setQuestions(await listQuestions(repoId, sessionId));
+    } catch {
+      // A status is a hint for the person; failing to read one must not break the page.
+    }
+  }, [repoId, sessionId]);
+
+  useEffect(() => {
+    setQuestions([]);
+    void refreshQuestions();
+  }, [refreshQuestions]);
+
+  // Poll while something is still unanswered, and only then: an answered or
+  // failed question needs no further asking of the platform.
+  const waitingForAnswer = questions.some((q) => q.status === "queued" || q.status === "answering" || q.status === "stuck");
+  useEffect(() => {
+    if (!waitingForAnswer) return;
+    const timer = setInterval(() => void refreshQuestions(), QUESTION_POLL_MS);
+    return () => clearInterval(timer);
+  }, [waitingForAnswer, refreshQuestions]);
+
   useEffect(() => {
     getCurrentUser()
       .then((user) => setMySubject(user.subject))
@@ -94,6 +119,18 @@ export function RepoConversationPage() {
       .then(setSession)
       .catch(() => setSession(null));
   }, [repoId, sessionId]);
+
+  // Asking again is a new question with its own id: the old one stays as it was.
+  async function askAgain(question: string) {
+    setError(null);
+    try {
+      const { event } = await askExplorer(repoId, sessionId, crypto.randomUUID(), question);
+      setEvents((prev) => mergeEvent(prev ?? [], event));
+      void refreshQuestions();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
 
   // Sending is asking: the message is an ordinary conversation message and one
   // explorer task is queued for it; the trace, sources and answer arrive here as
@@ -108,7 +145,7 @@ export function RepoConversationPage() {
       const { event } = await askExplorer(repoId, sessionId, crypto.randomUUID(), question);
       setEvents((prev) => mergeEvent(prev ?? [], event));
       setDraft("");
-      setExplorerQueued(true);
+      void refreshQuestions();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -190,6 +227,8 @@ export function RepoConversationPage() {
                 isMine={event.actor_subject === mySubject}
                 actorName={resolveDisplayName(usersBySub, event.actor_subject)}
                 locale={i18n.language}
+                question={questions.find((q) => q.client_event_id === event.client_event_id)}
+                onAskAgain={(text) => void askAgain(text)}
               />
             ))}
           </ul>
@@ -231,7 +270,6 @@ export function RepoConversationPage() {
           <ArrowUp className="size-4" />
         </Button>
       </div>
-      {explorerQueued && <p className="mt-1 text-xs text-muted-foreground">{t("repo_conversation_page.explorer_queued")}</p>}
     </div>
   );
 }
@@ -321,7 +359,7 @@ function ActionBar({ repoId, session, enabled, onSubmitted }: { repoId: string; 
   );
 }
 
-function ConversationEventRow({ event, isMine, actorName, locale }: { event: ConversationEventInfo; isMine: boolean; actorName: string; locale: string }) {
+function ConversationEventRow({ event, isMine, actorName, locale, question, onAskAgain }: { event: ConversationEventInfo; isMine: boolean; actorName: string; locale: string; question?: QuestionInfo; onAskAgain?: (text: string) => void }) {
   const { t } = useTranslation();
   const time = new Date(event.created_at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
 
@@ -438,7 +476,31 @@ function ConversationEventRow({ event, isMine, actorName, locale }: { event: Con
         {!isMine && <p className="mb-0.5 text-xs font-medium opacity-70">{actorName}</p>}
         <p className="whitespace-pre-wrap text-sm">{text}</p>
         <p className={`mt-0.5 text-right text-[10px] ${isMine ? "opacity-70" : "text-muted-foreground"}`}>{time}</p>
+        {question && question.status !== "answered" && (
+          <QuestionStatusLine question={question} onAskAgain={onAskAgain ? () => onAskAgain(text) : undefined} />
+        )}
       </div>
     </li>
+  );
+}
+
+/// How often the page asks the platform what is happening to unanswered questions.
+const QUESTION_POLL_MS = 3000;
+
+/// Under a question that has no answer yet: what is happening to it. A question
+/// nobody picked up (`stuck`) says so instead of looking "sent", and can be asked
+/// again as a new question.
+function QuestionStatusLine({ question, onAskAgain }: { question: QuestionInfo; onAskAgain?: () => void }) {
+  const { t } = useTranslation();
+  const canAskAgain = (question.status === "stuck" || question.status === "failed") && onAskAgain;
+  return (
+    <p className="mt-1 flex flex-wrap items-center gap-2 border-t border-current/20 pt-1 text-xs opacity-90" role="status" data-question-status={question.status}>
+      <span>{t(`repo_conversation_page.question.${question.status}`, { seconds: question.waiting_seconds })}</span>
+      {canAskAgain && (
+        <button type="button" className="underline underline-offset-2" onClick={onAskAgain}>
+          {t("repo_conversation_page.question.ask_again")}
+        </button>
+      )}
+    </p>
   );
 }
