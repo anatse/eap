@@ -101,6 +101,12 @@ pub const TASK_STATUS_CHANGED_TOPIC: &str = "task-status-changed";
 /// no grant token or workspace contents are carried over Kafka.
 pub const AGENT_CHECKPOINT_RECOVERY_TOPIC: &str = "agent-checkpoint-recovery";
 
+/// `model-provider-admin` (REQ-MPA-002). One provider, deployment or runtime
+/// created, versioned or refused (`denied`) for an administrator. Keyed and
+/// partitioned by organization: the catalog is organization-scoped, and the
+/// outbox's first column is only a partition key, not a repository foreign key.
+pub const MODEL_CATALOG_CHANGED_TOPIC: &str = "model-catalog-changed";
+
 /// `NF-37`. Published once a repository's `repository` row (and every
 /// row that cascades from it via `ON DELETE CASCADE`) is gone from
 /// Postgres — the signal `search_indexer`/`code_search_indexer` need to
@@ -149,6 +155,7 @@ pub const ALL_DOMAIN_EVENT_TOPICS: &[&str] = &[
     REPOSITORY_DELETED_TOPIC,
     COMMENT_POSTED_TOPIC,
     AGENT_CHECKPOINT_RECOVERY_TOPIC,
+    MODEL_CATALOG_CHANGED_TOPIC,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -359,6 +366,22 @@ pub struct McpToolCall {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepositoryDeleted {
     pub repo: String,
+}
+
+/// `model-provider-admin` (REQ-MPA-002): who did what to the model catalog,
+/// where and when. Never carries a secret value or a request body: a body could
+/// hold a key someone pasted into the wrong field.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelCatalogChanged {
+    pub org_id: String,
+    pub entity_id: Option<String>,
+    pub kind: Option<String>,
+    pub slug: Option<String>,
+    pub version: Option<i32>,
+    /// `created`, `versioned` or `denied`.
+    pub action: String,
+    pub actor: String,
+    pub occurred_at: String,
 }
 
 /// task-webhooks (REQ-TWH-002/003). One real status transition of one

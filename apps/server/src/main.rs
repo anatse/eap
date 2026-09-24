@@ -35,6 +35,7 @@ mod branches;
 mod browse;
 mod commit_comments;
 mod conversations;
+mod model_catalog;
 mod config;
 mod dlq;
 mod events;
@@ -256,6 +257,7 @@ async fn build_state(
     let agent_tasks: Arc<dyn AgentTaskRepository> = Arc::new(PostgresAgentTaskRepository::new(db_pool.clone()));
     let agent_runs: Arc<dyn AgentRunRepository> = Arc::new(PostgresAgentRunRepository::new(db_pool.clone()));
     let conversations: Arc<dyn ConversationRepository> = Arc::new(PostgresConversationRepository::new(db_pool.clone()));
+    let model_catalog: Arc<dyn metadata::ModelCatalogRepository> = Arc::new(metadata::PostgresModelCatalogRepository::new(db_pool.clone()));
     let agent_run_feedback: Arc<dyn AgentRunFeedbackRepository> = Arc::new(PostgresAgentRunFeedbackRepository::new(db_pool.clone()));
     let context_packs: Arc<dyn ContextPackRepository> = Arc::new(PostgresContextPackRepository::new(db_pool.clone()));
     let checkpoints: Arc<dyn CheckpointRepository> = Arc::new(PostgresCheckpointRepository::new(db_pool.clone()));
@@ -444,6 +446,7 @@ async fn build_state(
         agent_tasks,
         agent_runs,
         conversations,
+        model_catalog,
         agent_run_feedback,
         context_packs,
         checkpoints,
@@ -1387,6 +1390,9 @@ fn build_app(state: AppState) -> Router {
         )
         .route("/repos/{id}/tasks/{task_id}/blocked", get(agent_tasks::list_task_blocked))
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
+        .route("/orgs/{id}/model-catalog", get(model_catalog::list).post(model_catalog::create))
+        .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version))
+        .route("/model-catalog/{id}/history", get(model_catalog::history))
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
         .route("/repos/{id}/conversations/{session_id}", get(conversations::get_session))
         .route(
@@ -2039,6 +2045,18 @@ mod tests {
         (status, json)
     }
 
+    async fn put_json_as(app: &Router, auth: Option<&str>, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method("PUT").uri(uri).header("content-type", "application/json");
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
     async fn get_json_as(app: &Router, auth: Option<&str>, uri: &str) -> (StatusCode, serde_json::Value) {
         let mut builder = Request::builder().uri(uri);
         if let Some(auth) = auth {
@@ -2255,6 +2273,11 @@ mod tests {
         RouteSpec { method: "POST", path: "/ssh-keys", body: Some(r#"{"name":"x","public_key_openssh":"ssh-ed25519 AAAA x"}"#) },
         RouteSpec { method: "DELETE", path: "/ssh-keys/{id}", body: None },
         RouteSpec { method: "GET", path: "/orgs", body: None },
+        RouteSpec { method: "GET", path: "/orgs/{id}/model-catalog", body: None },
+        RouteSpec { method: "POST", path: "/orgs/{id}/model-catalog", body: Some(r#"{"kind":"provider","slug":"x","body":{}}"#) },
+        RouteSpec { method: "GET", path: "/model-catalog/{id}", body: None },
+        RouteSpec { method: "PUT", path: "/model-catalog/{id}", body: Some(r#"{"expected_version":1,"body":{}}"#) },
+        RouteSpec { method: "GET", path: "/model-catalog/{id}/history", body: None },
         RouteSpec { method: "POST", path: "/orgs", body: Some(r#"{"name":"x","slug":"x"}"#) },
         RouteSpec { method: "GET", path: "/orgs/{id}", body: None },
         RouteSpec { method: "PATCH", path: "/orgs/{id}", body: Some(r#"{"slug":"x"}"#) },
@@ -6242,6 +6265,86 @@ rules:
             eprintln!("EXPLORE_E2E_READY port={port} repo={} session={session_id} token={pat}", repo_id.as_uuid());
             tokio::time::sleep(std::time::Duration::from_secs(seconds.parse().unwrap_or(600))).await;
         }
+    }
+
+    /// `model-provider-admin` (REQ-MPA-001/002): the administrator REST over
+    /// the versioned catalog -- role-gated, versioned, and audited, including
+    /// the attempts that were refused.
+    #[tokio::test]
+    async fn model_catalog_rest_is_admin_only_versioned_and_audited() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (org_a, org_b) = (common::OrgId::generate(), common::OrgId::generate());
+        for (org, name) in [(org_a, "Catalog A"), (org_b, "Catalog B")] {
+            state.organizations.create_organization(org, None, name, common::OrgSlug::new(format!("catalog_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        }
+        bind_and_invalidate(&state, org_a, "admin-a", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_a, "dev-a", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_b, "admin-b", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-a").await;
+        let developer = authenticated_as(&pool, "dev-a").await;
+        let other_admin = authenticated_as(&pool, "admin-b").await;
+        let app = build_app(state);
+        let list_uri = format!("/orgs/{}/model-catalog", org_a.as_uuid());
+        let provider = |url: &str| serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": url, "external": false, "enabled": true});
+
+        // A developer cannot create; the refusal is on record, with who asked.
+        let (status, _) = post_json_as(&app, Some(&developer), &list_uri, serde_json::json!({"kind": "provider", "slug": "ollama", "body": provider("http://a/v1")})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = get_json_as(&app, Some(&developer), &list_uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "even reading the catalog is an administrator's");
+
+        // An administrator can.
+        let (status, created) = post_json_as(&app, Some(&admin), &list_uri, serde_json::json!({"kind": "provider", "slug": "ollama", "body": provider("http://a/v1")})).await;
+        assert_eq!(status, StatusCode::CREATED, "got {created}");
+        assert_eq!((created["version"].as_i64(), created["created_by"].as_str()), (Some(1), Some("admin-a")));
+        let id = created["id"].as_str().unwrap().to_owned();
+        let entity_uri = format!("/model-catalog/{id}");
+
+        // An edit is a new version; a stale edit is a conflict, not an overwrite.
+        let (status, edited) = put_json_as(&app, Some(&admin), &entity_uri, serde_json::json!({"expected_version": 1, "body": provider("http://b/v1")})).await;
+        assert_eq!(status, StatusCode::OK, "got {edited}");
+        assert_eq!(edited["version"], 2);
+        let (status, _) = put_json_as(&app, Some(&admin), &entity_uri, serde_json::json!({"expected_version": 1, "body": provider("http://c/v1")})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (_, history) = get_json_as(&app, Some(&admin), &format!("{entity_uri}/history")).await;
+        let history = history.as_array().unwrap();
+        assert_eq!(history.iter().map(|v| v["version"].as_i64().unwrap()).collect::<Vec<_>>(), vec![2, 1]);
+        assert_eq!(history[1]["body"]["base_url"], "http://a/v1", "the first version is unchanged");
+
+        // Another organization's administrator, and a developer, cannot reach it by id.
+        for who in [&other_admin, &developer] {
+            let (status, _) = get_json_as(&app, Some(who), &entity_uri).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let (status, _) = put_json_as(&app, Some(who), &entity_uri, serde_json::json!({"expected_version": 2, "body": provider("http://evil/v1")})).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(get_json_as(&app, Some(&admin), &entity_uri).await.1["body"]["base_url"], "http://b/v1", "a refused edit changed nothing");
+
+        // A key pasted into the body is refused and never echoed back.
+        let secret = "sk-live-do-not-echo-0123456789";
+        let (status, refused) = post_json_as(&app, Some(&admin), &list_uri, serde_json::json!({"kind": "provider", "slug": "leaky", "body": {"display_name": "x", "kind": "openai-compatible", "base_url": "http://x", "external": true, "enabled": true, "api_key": secret}})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "got {refused}");
+        assert!(!refused.to_string().contains(secret), "the response must not echo the value: {refused}");
+
+        // The audit trail: who did what, and the refusals; and no body, so no secret.
+        let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY id")
+            .bind(events::MODEL_CATALOG_CHANGED_TOPIC)
+            .bind(org_a.as_uuid())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let trail: Vec<(String, String)> = rows.iter().map(|(p,)| (p["action"].as_str().unwrap().to_owned(), p["actor"].as_str().unwrap().to_owned())).collect();
+        assert_eq!(trail.first(), Some(&("denied".to_owned(), "dev-a".to_owned())), "{trail:?}");
+        assert!(trail.contains(&("created".to_owned(), "admin-a".to_owned())), "{trail:?}");
+        assert!(trail.contains(&("versioned".to_owned(), "admin-a".to_owned())), "{trail:?}");
+        assert!(trail.iter().filter(|(a, _)| a == "denied").count() >= 4, "every refused attempt is on record: {trail:?}");
+        assert!(!serde_json::to_string(&rows).unwrap().contains(secret));
+        let versioned = rows.iter().map(|(p,)| p).find(|p| p["action"] == "versioned").unwrap();
+        assert_eq!((versioned["kind"].as_str(), versioned["slug"].as_str(), versioned["version"].as_i64()), (Some("provider"), Some("ollama"), Some(2)));
     }
 
     /// Task 3.3's proof on a REAL model: the same explore path as the test
