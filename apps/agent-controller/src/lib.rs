@@ -158,6 +158,7 @@ struct ManagedWorkerConfig {
     allowed_commands: String,
     command_timeout_seconds: String,
     tls_insecure: String,
+    worker_mode: String,
 }
 
 struct ManagedCreateRequest<'a> {
@@ -170,6 +171,7 @@ struct ManagedCreateRequest<'a> {
     grant_token: Option<&'a str>,
     task_prompt: Option<&'a str>,
     worker_platform_base_url: &'a str,
+    role: agent_controller_core::ProfileRole,
 }
 
 impl ManagedWorkerConfig {
@@ -216,6 +218,7 @@ impl ManagedWorkerConfig {
             command_timeout_seconds,
             tls_insecure: std::env::var("APP_WORKER_TLS_INSECURE")
                 .unwrap_or_else(|_| "false".into()),
+            worker_mode: "coding".into(),
         })
     }
 
@@ -552,6 +555,7 @@ impl KubernetesJobClient {
             grant_token,
             task_prompt,
             worker_platform_base_url,
+            role,
         } = request;
         if task_id.trim().is_empty() {
             anyhow::bail!("managed task id is empty");
@@ -562,11 +566,12 @@ impl KubernetesJobClient {
         if worker_platform_base_url.trim().is_empty() {
             anyhow::bail!("worker-visible platform base URL is empty");
         }
-        let worker_config = ManagedWorkerConfig::from_env_for_deployment(
+        let mut worker_config = ManagedWorkerConfig::from_env_for_deployment(
             worker_platform_base_url,
             task_prompt,
             deployment,
         )?;
+        worker_config.worker_mode = worker_mode_for(role).into();
         let observed = self.list_by_operation_key(&spec.operation_key).await?;
         if observed.len() > 1 {
             anyhow::bail!("refusing to reconcile multiple Jobs for operation key {}", spec.operation_key);
@@ -847,6 +852,27 @@ fn label_value(operation_key: &str) -> String {
     agent_controller_core::kubernetes_label_value(operation_key)
 }
 
+/// The task event is the only untrusted role hint.  It is translated into a
+/// catalog role before profile selection and then into an explicit worker
+/// mode in the Job manifest.  Every other task remains coding by default.
+fn dispatch_role(skill_tags: &[String]) -> agent_controller_core::ProfileRole {
+    if skill_tags
+        .iter()
+        .any(|tag| tag.trim().eq_ignore_ascii_case("explore"))
+    {
+        agent_controller_core::ProfileRole::Explore
+    } else {
+        agent_controller_core::ProfileRole::Coding
+    }
+}
+
+fn worker_mode_for(role: agent_controller_core::ProfileRole) -> &'static str {
+    match role {
+        agent_controller_core::ProfileRole::Coding => "coding",
+        agent_controller_core::ProfileRole::Explore => "explore",
+    }
+}
+
 fn job_manifest(spec: &agent_controller_core::ManagedJobSpec) -> DynamicObject {
     job_manifest_with_secret(spec, "")
 }
@@ -892,6 +918,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_MODEL_URL", "value": worker_config.model_url},
             {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
             {"name": "AGENT_WORKER_MODEL_TOOL_CALL_MODE", "value": worker_config.model_tool_call_mode},
+            {"name": "AGENT_WORKER_MODE", "value": worker_config.worker_mode},
             {
                 "name": "AGENT_WORKER_MODEL_API_KEY",
                 "valueFrom": {
@@ -1865,6 +1892,7 @@ async fn reconcile_managed_intents(
                     grant_token: grant_token.as_deref(),
                     task_prompt: task_prompt.as_deref(),
                     worker_platform_base_url,
+                    role: selection.runtime.role,
                 },
             )
             .await
@@ -2154,10 +2182,11 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             optional_capabilities: Vec::new(),
                             minimum_isolation: agent_controller_core::IsolationClass::Standard,
                         };
+                        let role = dispatch_role(&plan.skill_tags);
                         let selection = match catalog.dispatch(&agent_controller_core::DispatchRequest {
                             repo_id: plan.repo_id.clone(),
                             organization_id: None,
-                            role: agent_controller_core::ProfileRole::Coding,
+                            role,
                             requirements: requirements.clone(),
                             in_flight: std::collections::BTreeMap::new(),
                         }) {
@@ -2319,6 +2348,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                         grant_token: grant_token.as_deref(),
                                         task_prompt: task_prompt.as_deref(),
                                         worker_platform_base_url: &worker_url,
+                                        role: dispatch_role(&plan.skill_tags),
                                     },
                                 )
                                 .await,
@@ -2406,6 +2436,29 @@ impl std::error::Error for ConfigError {}
 mod tests {
     use super::*;
 
+    #[test]
+    fn explore_tag_selects_explore_worker_and_defaults_to_coding() {
+        assert_eq!(
+            dispatch_role(&["explore".into(), "rust".into()]),
+            agent_controller_core::ProfileRole::Explore
+        );
+        assert_eq!(
+            dispatch_role(&[" Explore ".into()]),
+            agent_controller_core::ProfileRole::Explore
+        );
+        assert_eq!(
+            dispatch_role(&["coding".into()]),
+            agent_controller_core::ProfileRole::Coding
+        );
+    }
+
+    #[test]
+    fn explore_role_puts_explore_mode_in_the_job_env() {
+        use agent_controller_core::ProfileRole;
+        assert_eq!(worker_mode_for(ProfileRole::Explore), "explore");
+        assert_eq!(worker_mode_for(ProfileRole::Coding), "coding");
+    }
+
     fn recovery_worker_config(recovery: &ResumedAgentRun) -> ManagedWorkerConfig {
         ManagedWorkerConfig {
             platform_url: "https://platform.internal:8080".into(),
@@ -2421,6 +2474,7 @@ mod tests {
             command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(),
+            worker_mode: "coding".into(),
         }
     }
     use agent_controller_core::{DispatchDecision, DispatchMode};
@@ -2525,6 +2579,7 @@ mod tests {
             command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(),
+            worker_mode: "coding".into(),
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
             &spec,
@@ -2576,6 +2631,9 @@ mod tests {
         }));
         assert!(env.iter().any(|entry| {
             entry["name"] == "AGENT_WORKER_TASK_PROMPT" && entry["value"] == "Implement the task"
+        }));
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "AGENT_WORKER_MODE" && entry["value"] == "coding"
         }));
     }
 
