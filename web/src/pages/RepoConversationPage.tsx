@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, ArrowUp, Bot, FileCode, ShieldCheck, Telescope, Wrench } from "lucide-react";
+import { AlertCircle, ArrowUp, Bot, FileCode, ShieldCheck, Wrench } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import {
@@ -7,7 +7,6 @@ import {
   type ConversationEventInfo,
   type ConversationSessionInfo,
   ConversationStreamFatalError,
-  appendConversationMessage,
   askExplorer,
   createConversationProposal,
   getConversationSession,
@@ -96,30 +95,10 @@ export function RepoConversationPage() {
       .catch(() => setSession(null));
   }, [repoId, sessionId]);
 
-  async function send() {
-    const text = draft.trim();
-    if (!text) return;
-    setSending(true);
-    setError(null);
-    // The idempotency key a retried request reuses -- task 3.1's own
-    // "duplicate client id не дублирует сообщение" is what makes this
-    // safe rather than merely optimistic.
-    const clientEventId = crypto.randomUUID();
-    try {
-      const event = await appendConversationMessage(repoId, sessionId, clientEventId, text);
-      setEvents((prev) => mergeEvent(prev ?? [], event));
-      setDraft("");
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setSending(false);
-    }
-  }
-
-  // Ask an explorer the drafted question. The question is an ordinary message
-  // and one task is queued for it; the answer arrives here as agent events on
-  // the same stream. Nothing picks the task up yet unless an explore run is
-  // started for it, so the page says "queued", not "answering".
+  // Sending is asking: the message is an ordinary conversation message and one
+  // explorer task is queued for it; the trace, sources and answer arrive here as
+  // agent events on the same stream. (A plain message nobody answers was a
+  // second button that went nowhere, so there is no such button.)
   async function ask() {
     const question = draft.trim();
     if (!question) return;
@@ -241,17 +220,14 @@ export function RepoConversationPage() {
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
-              void send();
+              if (!sending && draft.trim()) void ask();
             }
           }}
           placeholder={t("repo_conversation_page.message_placeholder")}
           className="min-h-11 flex-1 resize-none"
           disabled={sending}
         />
-        <Button size="icon" variant="outline" disabled={sending || !draft.trim()} onClick={() => void ask()} aria-label={t("repo_conversation_page.ask_explorer")} title={t("repo_conversation_page.ask_explorer_hint")}>
-          <Telescope className="size-4" />
-        </Button>
-        <Button size="icon" disabled={sending || !draft.trim()} onClick={() => void send()} aria-label={t("repo_conversation_page.send")}>
+        <Button size="icon" disabled={sending || !draft.trim()} onClick={() => void ask()} aria-label={t("repo_conversation_page.send")} title={t("repo_conversation_page.send_hint")}>
           <ArrowUp className="size-4" />
         </Button>
       </div>

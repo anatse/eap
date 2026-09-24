@@ -96,7 +96,7 @@
   "repo_conversation_page": {
     "loading": "Loading...",
     "empty": "No messages yet. Say hello.",
-    "message_placeholder": "Message... (Enter to send, Shift+Enter for a new line)",
+    "message_placeholder": "Ask a question about the repository... (Enter to send, Shift+Enter for a new line)",
     "send": "Send",
     "event_kind": {
       "tool": "Tool call",
@@ -117,9 +117,10 @@
       "cancel": "Cancel",
       "owner_only": "Only the conversation's owner can submit actions, and only for the version it was opened on."
     },
+    "send_hint": "Sends the question to an explorer: it searches the repository and answers here with its sources",
     "ask_explorer": "Ask explorer",
     "ask_explorer_hint": "Ask an explorer this question: it searches the repository and answers here with its sources",
-    "explorer_queued": "Question queued for an explorer run. Its trace, sources and answer will appear here.",
+    "explorer_queued": "Sent to an explorer. Its trace, sources and answer will appear here.",
     "explore": {
       "explorer": "Explorer",
       "tool_ok": "{{count}} source(s)",
