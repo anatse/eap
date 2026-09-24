@@ -10,7 +10,7 @@ use axum::{
 };
 use common::{Error, Oid, RepoId};
 use git::{FileMode, FileOp, Signature};
-use metadata::{AgentTaskPriority, ConversationEvent, ConversationSession, NewConversationEvent, NewConversationSession};
+use metadata::{ConversationEvent, ConversationSession, NewConversationEvent, NewConversationSession};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::VecDeque, convert::Infallible, time::Duration};
@@ -311,54 +311,23 @@ pub async fn ask_explorer(
         return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
     }
     let question = request.question.trim().to_owned();
-    if question.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "question must not be empty").into_response());
+    if question.is_empty() || request.client_event_id.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "question and client_event_id must not be empty").into_response());
     }
-    if request.client_event_id.trim().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "client_event_id must not be empty").into_response());
-    }
-
-    let (event, inserted) = state
-        .conversations
-        .append_event(NewConversationEvent {
-            session_id,
-            client_event_id: request.client_event_id.clone(),
-            kind: "message".to_string(),
-            actor_subject: claims.subject.clone(),
-            payload: serde_json::json!({ "text": question }),
-        })
-        .await
-        .map_err(error_response)?;
-
-    // A retry: the question was already asked, so return its task.
-    if let Some(existing) = state.conversations.find_explore_request(session_id, &request.client_event_id).await.map_err(error_response)? {
-        return Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(ExploreRequestResponse { event: event.into(), task_id: existing.agent_task_id })));
-    }
-
     let operations = state.spec.ensure_operations_change(RepoId::new(repo_id)).await.map_err(error_response)?;
-    let title = format!("Explore: {}", question.chars().take(80).collect::<String>());
-    let task = state
-        .agent_tasks
-        .create(
-            Uuid::new_v4(),
-            RepoId::new(repo_id),
-            &title,
-            &question,
-            AgentTaskPriority::Normal,
-            &claims.subject,
-            None,
-            Some(operations.id),
-            &["explore".to_string()],
-        )
-        .await
-        .map_err(error_response)?;
-    let (link, _) = state
-        .conversations
-        .create_explore_request(session_id, task.id, &request.client_event_id, &claims.subject, &question)
-        .await
-        .map_err(error_response)?;
-    crate::agent_tasks::publish_task_status_changed(&state, &task, "created").await;
-    Ok((StatusCode::CREATED, Json(ExploreRequestResponse { event: event.into(), task_id: link.agent_task_id })))
+    let (event, task, created) = metadata::conversation::request_explore(
+        &state.db_pool,
+        state.conversations.as_ref(),
+        state.agent_tasks.as_ref(),
+        RepoId::new(repo_id),
+        session_id,
+        &request.client_event_id,
+        &claims.subject,
+        &question,
+        operations.id,
+    ).await.map_err(error_response)?;
+    let status = if created { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, Json(ExploreRequestResponse { event: event.into(), task_id: task.id })))
 }
 
 /// `POST /repos/{id}/conversations/{session_id}/proposal` -- materialise an

@@ -5890,15 +5890,36 @@ rules:
         let alice = authenticated_as(&pool, "alice").await;
         let carol = authenticated_as(&pool, "carol").await;
         let bob = authenticated_as(&pool, "bob").await;
-        let app = build_app(state);
+        let app = build_app(state.clone());
 
         let (_, session) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({})).await;
         let session_id = session["id"].as_str().unwrap();
+        let session_uuid = Uuid::parse_str(session_id).unwrap();
         let explore_uri = format!("/repos/{}/conversations/{session_id}/explore", repo_id.as_uuid());
         let events_uri = format!("/repos/{}/conversations/{session_id}/events", repo_id.as_uuid());
 
-        let (status, first) = post_json_as(&app, Some(&alice), &explore_uri, serde_json::json!({ "client_event_id": "q1", "question": "Where is the ConversationRepository trait defined?" })).await;
+        // Simulate a process crash after the question and deterministic task
+        // persisted, but before conversation_explore_request linked them.
+        let question = "Where is the ConversationRepository trait defined?";
+        state.conversations.append_event(metadata::NewConversationEvent {
+            session_id: session_uuid,
+            client_event_id: "q1".to_string(),
+            kind: "message".to_string(),
+            actor_subject: "alice".to_string(),
+            payload: serde_json::json!({ "text": question }),
+        }).await.unwrap();
+        let operations = state.spec.ensure_operations_change(repo_id).await.unwrap();
+        let orphan_task_id: Uuid = sqlx::query_scalar(
+            "SELECT md5('enterprise-git-platform:explore-task:v1:' || $1::text || ':' || $2)::uuid",
+        ).bind(session_uuid).bind("q1").fetch_one(&pool).await.unwrap();
+        state.agent_tasks.create(
+            orphan_task_id, repo_id, "Explore: Where is the ConversationRepository trait defined?",
+            question, metadata::AgentTaskPriority::Normal, "alice", None, Some(operations.id), &["explore".to_string()],
+        ).await.unwrap();
+
+        let (status, first) = post_json_as(&app, Some(&alice), &explore_uri, serde_json::json!({ "client_event_id": "q1", "question": question })).await;
         assert_eq!(status, StatusCode::CREATED, "got {first}");
+        assert_eq!(first["task_id"], orphan_task_id.to_string(), "retry must recover the task from before the simulated crash");
         let task_id: Uuid = first["task_id"].as_str().unwrap().parse().unwrap();
         assert_eq!(first["event"]["kind"], "message");
         assert_eq!(first["event"]["payload"]["text"], "Where is the ConversationRepository trait defined?");
@@ -5924,6 +5945,21 @@ rules:
         let (status, again) = post_json_as(&app, Some(&alice), &explore_uri, serde_json::json!({ "client_event_id": "q1", "question": "Where is the ConversationRepository trait defined?" })).await;
         assert_eq!(status, StatusCode::OK, "a retry must not be a new 201, got {again}");
         assert_eq!(again["task_id"], first["task_id"]);
+        let alice_mcp = format!("Bearer {}", auth::pat::create(&pool, "alice", "explore-mcp", None).await.unwrap().token);
+        let mcp_session = mcp_initialize(&app).await;
+        let via_mcp = mcp_call_tool(
+            &app,
+            &mcp_session,
+            Some(&alice_mcp),
+            "ask_explorer",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "session_id": session_uuid,
+                "client_event_id": "q1", "question": question,
+            }),
+        )
+        .await;
+        assert_eq!(via_mcp["result"]["structuredContent"]["task_id"], first["task_id"], "MCP retry must reuse the REST task: {via_mcp}");
+        assert_eq!(via_mcp["result"]["structuredContent"]["created"], false, "MCP retry must not create another task: {via_mcp}");
         // The controller turns this event into a Job; a retry must not start a second one.
         let announced: (i64,) = sqlx::query_as("SELECT count(*) FROM outbox WHERE topic = $1 AND event_key = $2 AND payload->>'new_status' = 'open' AND payload->'skill_tags' ? 'explore'")
             .bind(events::TASK_STATUS_CHANGED_TOPIC)

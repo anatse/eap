@@ -6,6 +6,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
+use crate::agent_task::{AgentTask, AgentTaskPriority, AgentTaskRepository};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -62,6 +63,76 @@ pub struct ExploreRequest {
     pub requested_by: String,
     pub question: String,
     pub created_at: DateTime<Utc>,
+}
+
+/// Idempotently records an explore question and its queue task. The task id is
+/// derived from the session and client event key, so retries recover a task
+/// created immediately before a process crash instead of creating another one.
+pub async fn request_explore(
+    pool: &PgPool,
+    conversations: &dyn ConversationRepository,
+    tasks: &dyn AgentTaskRepository,
+    repo_id: RepoId,
+    session_id: Uuid,
+    client_event_id: &str,
+    actor_subject: &str,
+    question: &str,
+    repository_change_id: Uuid,
+) -> Result<(ConversationEvent, AgentTask, bool)> {
+    let question = question.trim();
+    if question.is_empty() || client_event_id.trim().is_empty() {
+        return Err(Error::InvalidInput("question and client_event_id must not be empty".to_string()));
+    }
+    let (event, _) = conversations.append_event(NewConversationEvent {
+        session_id,
+        client_event_id: client_event_id.to_string(),
+        kind: "message".to_string(),
+        actor_subject: actor_subject.to_string(),
+        payload: serde_json::json!({ "text": question }),
+    }).await?;
+
+    let task_id: Uuid = sqlx::query_scalar(
+        "SELECT md5('enterprise-git-platform:explore-task:v1:' || $1::text || ':' || $2)::uuid",
+    )
+    .bind(session_id)
+    .bind(client_event_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| Error::Other(format!("failed to derive explore task id: {e}")))?;
+    if let Some(existing) = conversations.find_explore_request(session_id, client_event_id).await? {
+        if existing.question != question || existing.requested_by != actor_subject {
+            return Err(Error::Conflict("client_event_id was already used for a different explore request".to_string()));
+        }
+        let task = tasks.get(existing.agent_task_id).await?;
+        return Ok((event, task, false));
+    }
+
+    let title = format!("Explore: {}", question.chars().take(80).collect::<String>());
+    let tags = vec!["explore".to_string()];
+    let task = match tasks.get(task_id).await {
+        Ok(task) => task,
+        Err(Error::NotFound(_)) => match tasks.create(
+            task_id, repo_id, &title, question, AgentTaskPriority::Normal,
+            actor_subject, None, Some(repository_change_id), &tags,
+        ).await {
+            Ok(task) => task,
+            Err(create_error) => tasks.get(task_id).await.map_err(|_| create_error)?,
+        },
+        Err(error) => return Err(error),
+    };
+    if task.repo_id != repo_id || task.author_subject != actor_subject || task.title != title ||
+        task.description != question || task.repository_change_id != Some(repository_change_id) ||
+        task.skill_tags != tags {
+        return Err(Error::Conflict("deterministic explore task id is already bound to different task data".to_string()));
+    }
+
+    let (link, inserted) = conversations.create_explore_request(
+        session_id, task_id, client_event_id, actor_subject, question,
+    ).await?;
+    if link.agent_task_id != task_id {
+        return Err(Error::Conflict("explore request is linked to a different task".to_string()));
+    }
+    Ok((event, task, inserted))
 }
 
 /// One finished question of a conversation and the answer an explorer gave.
@@ -535,6 +606,7 @@ impl ConversationRepository for PostgresConversationRepository {
             .map_err(|e| Error::Other(format!("failed to check conversation version approval: {e}")))
     }
     async fn create_explore_request(&self, session_id: Uuid, agent_task_id: Uuid, client_event_id: &str, requested_by: &str, question: &str) -> Result<(ExploreRequest, bool)> {
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(format!("failed to start explore request transaction: {e}")))?;
         let inserted: Option<ExploreRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO conversation_explore_request (session_id, agent_task_id, client_event_id, requested_by, question) VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (session_id, client_event_id) DO NOTHING RETURNING {EXPLORE_COLUMNS}"
@@ -544,17 +616,39 @@ impl ConversationRepository for PostgresConversationRepository {
         .bind(client_event_id)
         .bind(requested_by)
         .bind(question)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| Error::Other(format!("failed to record the explore request: {e}")))?;
         if let Some(row) = inserted {
+            // The durable link and its dispatch event commit together. A crash
+            // cannot leave a linked task that the controller was never told about.
+            sqlx::query(
+                "INSERT INTO outbox (repo_id, topic, event_key, payload) \
+                 SELECT repo_id, 'task-status-changed', id::text, \
+                        jsonb_build_object('task_id', id::text, 'repo_id', repo_id::text, 'title', title, \
+                          'old_status', 'created', 'new_status', status, 'claimed_by', claimed_by, \
+                          'skill_tags', to_jsonb(skill_tags), 'occurred_at', updated_at::text, 'openspec', NULL) \
+                 FROM agent_task WHERE id = $1",
+            )
+            .bind(agent_task_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to enqueue explore task dispatch: {e}")))?;
+            tx.commit().await.map_err(|e| Error::Other(format!("failed to commit explore request: {e}")))?;
             return Ok((explore(row), true));
         }
-        let existing = self
-            .find_explore_request(session_id, client_event_id)
-            .await?
-            .ok_or_else(|| Error::Other("explore request vanished after a conflicting insert".to_string()))?;
-        Ok((existing, false))
+
+        let row: ExploreRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {EXPLORE_COLUMNS} FROM conversation_explore_request WHERE session_id = $1 AND client_event_id = $2"
+        )))
+        .bind(session_id)
+        .bind(client_event_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read duplicate explore request: {e}")))?
+        .ok_or_else(|| Error::Other("explore request vanished after a conflicting insert".to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit duplicate explore request read: {e}")))?;
+        Ok((explore(row), false))
     }
 
     async fn find_explore_request(&self, session_id: Uuid, client_event_id: &str) -> Result<Option<ExploreRequest>> {

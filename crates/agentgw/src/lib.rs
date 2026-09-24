@@ -854,6 +854,15 @@ pub struct AppendConversationEventParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AskExplorerParams {
+    pub repo_id: Uuid,
+    pub session_id: Uuid,
+    /// Stable idempotency key reused by the caller when retrying this request.
+    pub client_event_id: String,
+    pub question: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConversationActionParams {
     pub repo_id: Uuid,
     pub session_id: Uuid,
@@ -917,6 +926,13 @@ pub struct ConversationEventOutput {
     pub actor_subject: String,
     pub payload: serde_json::Value,
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AskExplorerOutput {
+    pub event: ConversationEventOutput,
+    pub task_id: Uuid,
+    pub created: bool,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -6186,7 +6202,7 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     // Writes into the review/conversation/dependency graph: a profile that
     // needs one asks for it explicitly.
     "post_comment", "open_change_set", "add_task_dependency", "remove_task_dependency",
-    "allocate_requirement_ids", "create_conversation_session", "append_conversation_event",
+    "allocate_requirement_ids", "create_conversation_session", "append_conversation_event", "ask_explorer",
     // Read-only, not needed by any run yet. Add to `AGENT_RUN_TOOLS` when a
     // profile actually needs one.
     "get_blame", "list_replies", "list_tasks", "list_task_blocked", "list_task_blockers",
@@ -8455,6 +8471,28 @@ impl AgentGateway {
             .await
             .map_err(Self::map_conversation_error)?;
         Ok(Json(event.into()))
+    }
+
+    #[tool(name = "ask_explorer", description = "Ask an explorer a question in a conversation; creates one idempotently linked explore task that answers in this session")]
+    async fn ask_explorer(&self, Parameters(params): Parameters<AskExplorerParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AskExplorerOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "ask_explorer", path: None, resource_ref: "" }).await?;
+        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        if session.subject != claims.subject {
+            return Err(McpError::invalid_request("conversation session belongs to another subject", None));
+        }
+        if params.question.trim().is_empty() || params.client_event_id.trim().is_empty() {
+            return Err(McpError::invalid_request("question and client_event_id must not be empty", None));
+        }
+        let operations = self.spec.ensure_operations_change(repo_id).await
+            .map_err(|e| McpError::internal_error(format!("failed to ensure operations change: {e}"), None))?;
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let (event, task, created) = metadata::conversation::request_explore(
+            &self.db_pool, &conversations, self.agent_tasks.as_ref(), repo_id, params.session_id,
+            &params.client_event_id, &claims.subject, &params.question, operations.id,
+        ).await.map_err(Self::map_conversation_error)?;
+        Ok(Json(AskExplorerOutput { event: event.into(), task_id: task.id, created }))
     }
 
 
