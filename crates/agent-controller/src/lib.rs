@@ -295,6 +295,46 @@ pub struct SecretRef {
     pub version: Option<u32>,
 }
 
+/// Model-specific presentation settings for platform-generated tool skills.
+/// The profile is optional so older deployments keep the explicit no-skills
+/// behavior while the catalog remains forward-compatible only through fields
+/// declared here.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillProfile {
+    pub max_chars: usize,
+    pub form: SkillForm,
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+}
+
+impl SkillProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_chars == 0 {
+            return Err("skills.max_chars must be greater than zero".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SkillForm {
+    JsonCall,
+    Native,
+}
+
+fn deserialize_skill_profile<'de, D>(deserializer: D) -> Result<Option<SkillProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let profile = Option::<SkillProfile>::deserialize(deserializer)?;
+    if let Some(profile) = &profile {
+        profile.validate().map_err(serde::de::Error::custom)?;
+    }
+    Ok(profile)
+}
+
 impl SecretRef {
     pub fn validate(&self) -> Result<(), String> {
         if self.store.trim().is_empty() || self.name.trim().is_empty() {
@@ -319,6 +359,8 @@ pub struct ModelDeployment {
     pub base_url: String,
     pub compatibility_profile: String,
     pub credential_ref: SecretRef,
+    #[serde(default, deserialize_with = "deserialize_skill_profile")]
+    pub skills: Option<SkillProfile>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     pub ready: bool,
@@ -1228,6 +1270,7 @@ mod tests {
                     name: "models/coding".into(),
                     version: Some(3),
                 },
+                skills: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1281,6 +1324,7 @@ mod tests {
                     name: "models/coding".into(),
                     version: None,
                 },
+                skills: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1349,6 +1393,7 @@ mod tests {
             model_id: model_id.into(), base_url: "http://model.internal/v1".into(),
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
+            skills: None,
             capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
         };
         let catalog = DispatchCatalog {
@@ -1389,6 +1434,7 @@ mod tests {
                 name: "model/token".into(),
                 version: Some(9),
             },
+            skills: None,
             capabilities: vec!["tool_calling".into()],
             ready: true,
             max_concurrency: 2,
@@ -1398,6 +1444,52 @@ mod tests {
         assert!(!encoded.contains("Bearer "));
         assert!(!encoded.contains("sk-"));
         assert!(deployment.credential_ref.validate().is_ok());
+    }
+
+    #[test]
+    fn model_deployment_accepts_and_validates_the_optional_skill_profile() {
+        let payload = br#"{
+            "id":"qwen-explorer",
+            "version":2,
+            "provider":"openai-compatible",
+            "model_id":"qwen2.5-coder:1.5b-instruct",
+            "base_url":"http://ollama:11434/v1",
+            "compatibility_profile":"openai-chat-completions-v1",
+            "credential_ref":{"store":"kubernetes","name":"model-credentials"},
+            "skills":{"max_chars":4000,"form":"json-call","tools":["get_diff"]},
+            "capabilities":[],
+            "ready":true,
+            "max_concurrency":1
+        }"#;
+        let deployment: ModelDeployment = serde_json::from_slice(payload).unwrap();
+        let skills = deployment.skills.unwrap();
+        assert_eq!(skills.max_chars, 4000);
+        assert_eq!(skills.form, SkillForm::JsonCall);
+        assert_eq!(skills.tools, Some(vec!["get_diff".to_owned()]));
+    }
+
+    #[test]
+    fn model_deployment_rejects_invalid_skill_profiles_and_defaults_to_none() {
+        let base = r#"{
+            "id":"model","version":1,"provider":"internal","model_id":"model",
+            "base_url":"http://model/v1","compatibility_profile":"openai-chat-completions-v1",
+            "credential_ref":{"store":"kubernetes","name":"model-credentials"},
+            "capabilities":[],"ready":true,"max_concurrency":1
+        }"#;
+        let deployment: ModelDeployment = serde_json::from_str(base).unwrap();
+        assert_eq!(deployment.skills, None);
+
+        let zero = base.replace(
+            "\"capabilities\":[]",
+            "\"skills\":{\"max_chars\":0,\"form\":\"native\"},\"capabilities\":[]",
+        );
+        assert!(serde_json::from_str::<ModelDeployment>(&zero).is_err());
+
+        let unknown_form = base.replace(
+            "\"capabilities\":[]",
+            "\"skills\":{\"max_chars\":1,\"form\":\"prompt-xml\"},\"capabilities\":[]",
+        );
+        assert!(serde_json::from_str::<ModelDeployment>(&unknown_form).is_err());
     }
 
     #[test]
