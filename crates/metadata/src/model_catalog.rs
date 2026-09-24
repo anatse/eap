@@ -228,6 +228,18 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind,
                 if max_chars == 0 || !matches!(form, "json-call" | "native") {
                     return Err(invalid("skills needs max_chars > 0 and form json-call or native"));
                 }
+                if let Some(notes) = skills.get("notes").filter(|value| !value.is_null()) {
+                    let Some(notes) = notes.as_str() else {
+                        return Err(invalid("skills.notes must be text"));
+                    };
+                    let length = notes.chars().count() as u64;
+                    if length > 1500 {
+                        return Err(invalid("skills.notes is longer than 1500 characters"));
+                    }
+                    if length * 2 > max_chars {
+                        return Err(invalid("skills.notes is longer than half of skills.max_chars; raise the budget or shorten the notes"));
+                    }
+                }
             }
             if let Some(history) = &body.history {
                 let max_chars = history.get("max_chars").and_then(Value::as_u64).unwrap_or(0);
@@ -603,6 +615,9 @@ mod tests {
             ("skills with no budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 0, "form": "json-call"}, "max_concurrency": 1, "enabled": true})),
             ("history with no budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "history": {"max_chars": 0}, "max_concurrency": 1, "enabled": true})),
             ("history with a field it does not have", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "history": {"max_chars": 10, "turns": 3}, "max_concurrency": 1, "enabled": true})),
+            ("skills notes that are not text", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call", "notes": 5}, "max_concurrency": 1, "enabled": true})),
+            ("skills notes longer than 1500 characters", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 9000, "form": "json-call", "notes": "x".repeat(1501)}, "max_concurrency": 1, "enabled": true})),
+            ("skills notes longer than half the budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 1000, "form": "json-call", "notes": "x".repeat(501)}, "max_concurrency": 1, "enabled": true})),
             ("skills with an unknown form", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 10, "form": "pretty"}, "max_concurrency": 1, "enabled": true})),
         ] {
             assert!(matches!(repo.create(org, CatalogKind::Deployment, "bad", &body, "alice").await, Err(Error::InvalidInput(_))), "{label}");

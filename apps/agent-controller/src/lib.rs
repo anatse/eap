@@ -3056,6 +3056,30 @@ mod tests {
         );
     }
 
+    /// REQ-MSB-001: the notes of a deployment's skills profile reach the Job inside
+    /// `AGENT_WORKER_SKILLS`, the variable the worker parses.
+    #[test]
+    fn a_job_gets_the_notes_of_its_deployments_skills_profile() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "managed-job-notes".into(),
+            operation_key: "managed:repo:notes".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: None,
+            cpu_limit: "100m".into(),
+            memory_limit: "256Mi".into(),
+            deadline_seconds: 60,
+        };
+        let mut deployment = deployment_for_test("ollama-json-content-v1");
+        deployment.skills = Some(agent_controller_core::SkillProfile { max_chars: 4000, form: agent_controller_core::SkillForm::JsonCall, tools: None, notes: Some("For requirements use the requirement search.".into()) });
+        let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment, &stale_env).unwrap();
+        let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
+        let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
+        let skills = env.iter().find(|e| e["name"] == "AGENT_WORKER_SKILLS").expect("the skills profile must reach the Job")["value"].as_str().unwrap().to_owned();
+        let parsed: serde_json::Value = serde_json::from_str(&skills).unwrap();
+        assert_eq!(parsed["notes"], "For requirements use the requirement search.", "{skills}");
+    }
+
     #[test]
     fn a_job_gets_the_history_budget_of_its_deployment_and_none_without_one() {
         let spec = agent_controller_core::ManagedJobSpec {
