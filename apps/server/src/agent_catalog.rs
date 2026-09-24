@@ -40,6 +40,32 @@ fn strings(body: &Value, key: &str) -> Vec<String> {
     body.get(key).and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
 
+/// The skills profile the controller is given for a deployment, and whether the
+/// skill set it names is missing from the feed (`skill-sets` REQ-SKS-003). The set
+/// supplies `notes` and `tools`; the form and the budget stay the deployment's own
+/// because they depend on the model's window. The `set` key never leaves this
+/// function.
+fn resolve_skill_set(skills: Option<&Value>, sets: &BTreeMap<&str, &CatalogEntity>) -> (Option<Value>, bool) {
+    let Some(skills) = skills.filter(|v| !v.is_null()) else {
+        return (None, false);
+    };
+    let mut profile = skills.clone();
+    let Some(name) = profile.as_object_mut().and_then(|map| map.remove("set")).and_then(|v| v.as_str().map(str::to_owned)) else {
+        return (Some(profile), false);
+    };
+    let Some(set) = sets.get(name.as_str()) else {
+        return (Some(profile), true);
+    };
+    if let Some(map) = profile.as_object_mut() {
+        for key in ["notes", "tools"] {
+            if let Some(value) = set.body.get(key).filter(|v| !v.is_null()) {
+                map.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    (Some(profile), false)
+}
+
 /// Projects catalog entities into the controller's document. Pure: the same
 /// entities always give the same document.
 ///
@@ -50,6 +76,8 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
     let of = |kind: CatalogKind| entities.iter().filter(move |e| e.kind == kind);
     let providers: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Provider).map(|e| (e.slug.as_str(), e)).collect();
     let deployments_by_slug: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Deployment).map(|e| (e.slug.as_str(), e)).collect();
+    // Skill sets a deployment may name (`skills.set`). Slugs are unique per kind.
+    let skillsets: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Skillset).map(|e| (e.slug.as_str(), e)).collect();
     // A runtime or a rule names a profile by slug. Its stored `profile_version` is
     // the version current when it was written, and every edit of the profile is a
     // new version, so following the stored number would leave it pointing at a
@@ -77,7 +105,11 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
         .filter_map(|e| {
             let provider = providers.get(text(&e.body, "provider").as_str())?;
             let secret = provider.body.get("secret_ref")?;
-            let skills = e.body.get("skills").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value::<SkillProfile>(v.clone()).ok());
+            // A deployment may name a skill set instead of carrying its own notes and
+            // tools. The controller denies unknown fields, so the reference is resolved
+            // here and it is given an ordinary profile.
+            let (skills_body, set_missing) = resolve_skill_set(e.body.get("skills"), &skillsets);
+            let skills = skills_body.and_then(|v| serde_json::from_value::<SkillProfile>(v).ok());
             let history = e.body.get("history").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value::<HistoryProfile>(v.clone()).ok());
             Some(ModelDeployment {
                 id: e.slug.clone(),
@@ -92,7 +124,9 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
                 skills,
                 history,
                 capabilities: strings(&e.body, "capabilities"),
-                ready: flag(&e.body, "enabled") && flag(&provider.body, "enabled"),
+                // A deployment whose set is not in the feed must be seen not to run, not
+                // run quietly without the words it was given.
+                ready: flag(&e.body, "enabled") && flag(&provider.body, "enabled") && !set_missing,
                 max_concurrency: number(&e.body, "max_concurrency") as u32,
             })
         })
@@ -229,6 +263,71 @@ mod tests {
             })
             .expect("an explore question must still be dispatchable after the profile was edited");
         assert_eq!(selection.profile.image_digest, "img@sha256:new", "the Job must get the edited profile's image");
+    }
+
+    fn with_a_set(notes: &str, set_version: i32) -> Vec<CatalogEntity> {
+        vec![
+            entity(CatalogKind::Provider, "ollama", 1, json!({"display_name": "o", "kind": "openai-compatible", "base_url": "http://x/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})),
+            entity(CatalogKind::Skillset, "rules", set_version, json!({"display_name": "Rules", "notes": notes, "tools": ["mcp__semantic_search_specifications", "mcp__get_requirement"]})),
+            entity(CatalogKind::Deployment, "qwen", 3, json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call", "set": "rules"}, "capabilities": [], "max_concurrency": 1, "enabled": true})),
+        ]
+    }
+
+    /// `skill-sets` REQ-SKS-003: the controller is given a plain skills profile. The
+    /// reference is resolved here, so what the controller parses (and it denies
+    /// unknown fields) never sees a `set`.
+    #[test]
+    fn a_deployment_that_uses_a_set_reaches_the_controller_with_the_sets_notes_and_tools() {
+        let catalog = build_catalog(&with_a_set("For requirements call the requirement search first.", 1));
+        let skills = catalog.deployments[0].skills.as_ref().expect("the deployment keeps a skills profile");
+        assert_eq!(skills.notes.as_deref(), Some("For requirements call the requirement search first."));
+        assert_eq!(skills.tools.as_deref(), Some(&["mcp__semantic_search_specifications".to_owned(), "mcp__get_requirement".to_owned()][..]));
+        assert_eq!((skills.max_chars, skills.form), (4000, agent_controller_core::SkillForm::JsonCall), "the budget and form stay the deployment's own");
+        assert!(catalog.deployments[0].ready);
+        // The document parses in the controller exactly as before.
+        let document = serde_json::to_vec(&catalog).unwrap();
+        assert!(DispatchCatalog::from_json(&document).is_ok());
+    }
+
+    /// Editing the set is a new version of the set and nothing else: the feed's
+    /// validator moves, the deployment's own version does not, and the next Job
+    /// gets the new words.
+    #[test]
+    fn editing_a_set_changes_what_the_deployment_gets_and_the_feeds_etag_but_not_the_deployments_version() {
+        let before = with_a_set("Old words.", 1);
+        let mut after = with_a_set("New words.", 2);
+        // The same entities, edited: identical ids, one version up.
+        for (old, new) in before.iter().zip(after.iter_mut()) {
+            new.id = old.id;
+        }
+        let (a, b) = (build_catalog(&before), build_catalog(&after));
+        assert_eq!(a.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("Old words."));
+        assert_eq!(b.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("New words."));
+        assert_eq!(a.deployments[0].version, b.deployments[0].version, "the deployment itself was not edited");
+        assert_ne!(etag(&before), etag(&after), "a controller polling with the old validator must fetch again");
+    }
+
+    /// A reference to a set the feed does not contain must be visible, not a
+    /// deployment that quietly runs without the words it was given.
+    #[test]
+    fn a_deployment_whose_set_is_missing_from_the_feed_is_not_ready_rather_than_silently_without_notes() {
+        let mut entities = with_a_set("Words.", 1);
+        entities.retain(|e| e.kind != CatalogKind::Skillset);
+        let catalog = build_catalog(&entities);
+        assert!(!catalog.deployments[0].ready, "it must not be dispatched");
+        assert_eq!(catalog.deployments[0].skills.as_ref().and_then(|s| s.notes.clone()), None);
+    }
+
+    #[test]
+    fn a_deployment_with_its_own_notes_and_no_set_is_unchanged() {
+        let mut entities = with_a_set("Set words.", 1);
+        entities.retain(|e| e.kind != CatalogKind::Skillset);
+        for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
+            e.body["skills"] = json!({"max_chars": 4000, "form": "json-call", "notes": "Own words."});
+        }
+        let catalog = build_catalog(&entities);
+        assert_eq!(catalog.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("Own words."));
+        assert!(catalog.deployments[0].ready);
     }
 
     #[test]
