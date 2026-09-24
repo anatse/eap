@@ -305,6 +305,43 @@ fn render_explore_result(tool: &str, arguments: &Value, result: &Value) -> Strin
     format!("{}\n({} result(s). If you use one, name the reference at the start of its line.)", lines.join("\n"), items.len())
 }
 
+/// Requirement keys named in prose (`REQ-AWA-010`, `REQ-AGENT-SDD-030`), in order
+/// of first appearance. The form is unambiguous -- `REQ-`, upper-case or digit
+/// segments joined by `-`, the last one a number -- which is why this is done for
+/// keys and not for file names.
+fn requirement_keys(text: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut from = 0;
+    while let Some(found) = text[from..].find("REQ-") {
+        let start = from + found;
+        let boundary_before = text[..start].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric());
+        let candidate: String = text[start..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '-').collect();
+        from = start + candidate.len().max(4);
+        if !boundary_before {
+            continue;
+        }
+        let trimmed = candidate.trim_end_matches('-');
+        let segments: Vec<&str> = trimmed.split('-').collect();
+        let last_is_number = segments.last().is_some_and(|last| !last.is_empty() && last.chars().all(|c| c.is_ascii_digit()));
+        if segments.len() >= 3 && segments[1..].iter().all(|segment| !segment.is_empty()) && last_is_number && !keys.iter().any(|known| known == trimmed) {
+            keys.push(trimmed.to_owned());
+        }
+    }
+    keys
+}
+
+/// The keys of the requirements this turn's tools returned.
+fn found_requirement_keys(sources: &[ExploreSource]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for source in sources.iter().filter(|source| source.kind == "specification") {
+        let key = source.reference.rsplit('/').next().unwrap_or(&source.reference).to_owned();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
 /// One requirement read in full: its reference, its statement and its scenarios,
 /// as plain lines. The model already has the start of it from the search; this
 /// is the rest.
@@ -421,6 +458,7 @@ impl Worker {
         let mut tool_calls = 0usize;
         let mut nudged = false;
         let mut asked_to_conclude = false;
+        let mut repaired = false;
         let mut trace: Vec<ExploreTrace> = Vec::new();
         for round in 1..=EXPLORE_MAX_ROUNDS {
             self.emit(HarnessEvent::ModelTurnStarted { round });
@@ -469,6 +507,25 @@ impl Worker {
                     }));
                     continue;
                 }
+                // A requirement key the reply names but no tool returned this turn was
+                // invented. Say so once and let the model rewrite from what it found;
+                // a second failure is reported as it is, never looped on.
+                let found_keys = found_requirement_keys(&sources);
+                let invented: Vec<String> = requirement_keys(&answer).into_iter().filter(|key| !found_keys.contains(key)).collect();
+                if tool_calls > 0 && !repaired && !invented.is_empty() {
+                    repaired = true;
+                    self.emit(HarnessEvent::ExploreRepair { invented: invented.clone(), found: found_keys.clone(), text: truncate_chars(&answer, 300) });
+                    let found = if found_keys.is_empty() { "nothing".to_owned() } else { found_keys.join(", ") };
+                    messages.push(json!({ "role": "assistant", "content": answer }));
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "Your answer names requirement key(s) that no tool returned: {}. The tools returned only: {found}. Rewrite the answer using only what the tools returned and name the reference of each result you use; if that does not answer the question, say so plainly.",
+                            invented.join(", ")
+                        )
+                    }));
+                    continue;
+                }
                 let consulted_nothing = tool_calls == 0;
                 let cites = answer_cites_a_source(&answer, &sources);
                 let (text, unverified) = if consulted_nothing {
@@ -484,10 +541,18 @@ impl Worker {
                         ),
                         Some(answer),
                     )
+                } else if !invented.is_empty() {
+                    (
+                        format!(
+                            "No verified answer: the reply still names requirement key(s) no tool returned ({}), so it is not shown as based on sources.",
+                            invented.join(", ")
+                        ),
+                        Some(answer),
+                    )
                 } else {
                     (answer, None)
                 };
-                let grounded = !sources.is_empty() && cites;
+                let grounded = !sources.is_empty() && cites && invented.is_empty();
                 self.emit(HarnessEvent::ExploreAnswer {
                     text: text.clone(),
                     grounded,
@@ -1198,6 +1263,81 @@ mod tests {
         for write in ["mcp__propose_file_change", "mcp__transition_agent_run", "mcp__adopt_spec_change", "mcp__record_decision", "mcp__create_task", "mcp__approve_agent_run_policy"] {
             assert!(!explore_mcp_tool_allowed(write), "{write} must stay outside the explore allowlist");
         }
+    }
+
+    fn spec_hit() -> Value {
+        json!([{"capability_key": "agent-working-agreement", "requirement_key": "REQ-AWA-010", "text": "The platform MUST return the workin", "source_sha": "abc"}])
+    }
+
+    fn last_user_message(requests: &Arc<Mutex<Vec<Value>>>, request_index: usize) -> String {
+        let requests = requests.lock().unwrap();
+        requests[request_index]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_owned()
+    }
+
+    /// REQ-EAQ-002: a reply that names a requirement key no tool returned gets one
+    /// chance to be rewritten from what the tools did return -- and the first text
+    /// is never what the conversation shows.
+    #[tokio::test]
+    async fn an_invented_requirement_key_is_sent_back_once_with_what_was_really_found() {
+        let (mcp, calls) = mock_mcp(spec_hit()).await;
+        let (model, requests) = mock_model(vec![
+            Err(("mcp__semantic_search_specifications", json!({"query": "agreement"}))),
+            Ok("REQ-AGENT-RA-025 and agent-working-agreement/REQ-AWA-010 describe it."),
+            Ok("Per agent-working-agreement/REQ-AWA-010 the platform MUST return the declared agreement."),
+        ])
+        .await;
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 3, "search, first answer, rewritten answer");
+        let repair = last_user_message(&requests, 2);
+        assert!(repair.contains("REQ-AGENT-RA-025"), "the message must name the invented key: {repair}");
+        assert!(repair.contains("REQ-AWA-010"), "and what was found: {repair}");
+        let args = publish_args(&calls).unwrap();
+        assert_eq!(args["grounded"], true, "{args}");
+        assert!(args["answer"].as_str().unwrap().starts_with("Per agent-working-agreement/REQ-AWA-010"), "the rewritten answer is the answer: {args}");
+        assert!(!serde_json::to_string(&args).unwrap().contains("REQ-AGENT-RA-025"), "the invented key must not reach the conversation: {args}");
+        let repair_event = events.iter().find(|e| e["event"] == "explore_repair").expect("the repair must be visible in the events");
+        assert_eq!(repair_event["invented"], json!(["REQ-AGENT-RA-025"]), "{repair_event}");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_answered");
+    }
+
+    #[tokio::test]
+    async fn a_second_answer_that_still_invents_a_key_is_not_grounded_and_gets_no_third_turn() {
+        let (mcp, calls) = mock_mcp(spec_hit()).await;
+        let (model, requests) = mock_model(vec![
+            Err(("mcp__semantic_search_specifications", json!({"query": "agreement"}))),
+            Ok("REQ-AGENT-RA-025 describes it."),
+            Ok("Well, REQ-AGENT-RA-025 and REQ-AWA-010 describe it."),
+        ])
+        .await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 3, "exactly one repair turn, never a loop");
+        let args = publish_args(&calls).unwrap();
+        assert_eq!(args["grounded"], false, "an answer that still names an invented key is not based on sources, even if it also names a real one: {args}");
+        assert!(args["unverified_model_text"].as_str().unwrap().contains("REQ-AGENT-RA-025"), "the words are kept apart for a human: {args}");
+        assert!(args["answer"].as_str().unwrap().starts_with("No verified answer"), "the answer is the platform's refusal, not the model's words: {args}");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_ungrounded");
+    }
+
+    #[tokio::test]
+    async fn an_answer_naming_only_found_keys_is_not_sent_back() {
+        let (mcp, _) = mock_mcp(spec_hit()).await;
+        let (model, requests) = mock_model(vec![
+            Err(("mcp__semantic_search_specifications", json!({"query": "agreement"}))),
+            Ok("agent-working-agreement/REQ-AWA-010 says the platform MUST return the declared agreement."),
+        ])
+        .await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 2, "no repair turn when nothing was invented");
+    }
+
+    #[test]
+    fn requirement_keys_are_read_from_prose_by_their_form() {
+        assert_eq!(requirement_keys("See REQ-AWA-010, and (REQ-AGENT-SDD-030). Also REQ-AWA-010 again."), vec!["REQ-AWA-010", "REQ-AGENT-SDD-030"]);
+        assert_eq!(requirement_keys("agent-native-sdd/REQ-AGENT-RA-025:"), vec!["REQ-AGENT-RA-025"]);
+        assert!(requirement_keys("REQ- alone, REQ-AWA (no number), req-awa-001 lowercase").is_empty());
     }
 
     fn with_history(mut config: WorkerConfig, max_chars: usize) -> WorkerConfig {

@@ -218,6 +218,9 @@ pub enum HarnessEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         unverified_model_text: Option<String>,
     },
+    /// The reply named requirement keys no tool returned in this turn, so it was
+    /// sent back once with what was really found instead of being shown.
+    ExploreRepair { invented: Vec<String>, found: Vec<String>, text: String },
     /// Publishing the result into the conversation failed. The run still
     /// completes: a manual run that answers no conversation question has
     /// nowhere to publish, and the answer is in the events regardless.
