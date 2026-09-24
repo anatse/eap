@@ -330,6 +330,46 @@ pub async fn ask_explorer(
     Ok((status, Json(ExploreRequestResponse { event: event.into(), task_id: task.id })))
 }
 
+#[derive(Debug, Serialize)]
+pub struct QuestionStatusResponse {
+    pub client_event_id: String,
+    pub task_id: Uuid,
+    pub status: metadata::QuestionStatus,
+    pub asked_at: chrono::DateTime<chrono::Utc>,
+    pub waiting_seconds: i64,
+}
+
+/// `GET /repos/{id}/conversations/{session_id}/questions` -- what is happening to
+/// each question this session asked of an explorer (`question-status`). Owner
+/// only, like asking: it says nothing about a session that is not the caller's.
+pub async fn list_questions(
+    State(state): State<AppState>,
+    Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<QuestionStatusResponse>>, Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
+    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    if session.subject != claims.subject {
+        return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
+    }
+    let now = chrono::Utc::now();
+    let rows = state.conversations.explore_questions(session_id).await.map_err(error_response)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| {
+                let waiting_seconds = (now - row.asked_at).num_seconds().max(0);
+                QuestionStatusResponse {
+                    status: metadata::question_status(&row.task_status, row.run_status.as_deref(), row.answered, waiting_seconds),
+                    client_event_id: row.client_event_id,
+                    task_id: row.agent_task_id,
+                    asked_at: row.asked_at,
+                    waiting_seconds,
+                }
+            })
+            .collect(),
+    ))
+}
+
 /// `POST /repos/{id}/conversations/{session_id}/proposal` -- materialise an
 /// explicitly approved conversation as one real OpenSpec commit and a draft
 /// MR. There is intentionally no queue-task shortcut here: the approval event
