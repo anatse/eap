@@ -82,6 +82,7 @@ mod repo_stats;
 mod repo_role_bindings;
 mod role_bindings;
 mod code_search_indexer;
+mod change_view;
 mod search_api;
 mod search_indexer;
 mod semantic_indexer;
@@ -1402,6 +1403,7 @@ fn build_app(state: AppState) -> Router {
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version))
         .route("/model-catalog/{id}/history", get(model_catalog::history))
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
+        .route("/repos/{id}/changes/{change_id}/view", get(change_view::get_change_view))
         .route("/repos/{id}/conversations/{session_id}", get(conversations::get_session))
         .route(
             "/repos/{id}/conversations/{session_id}/events",
