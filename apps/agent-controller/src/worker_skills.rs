@@ -71,6 +71,8 @@ pub struct RenderedSkills {
     pub included: Vec<String>,
     /// Those that did not fit under `max_chars`; named so a cut is never silent.
     pub omitted: Vec<String>,
+    /// Characters the administrator's notes took (0 when there are none).
+    pub notes_chars: usize,
 }
 
 fn model_name(tool: &str) -> String {
@@ -98,6 +100,12 @@ pub fn render_skills(cards: &[SkillCard], profile: &SkillsProfile) -> RenderedSk
         SkillsForm::JsonCall => "Tools you can call. To call one, reply with only one JSON object and nothing else, shaped like its Call example:",
         SkillsForm::Native => "Tools you can call:",
     };
+    // The notes were written for this model, so they are reserved first: a tight
+    // budget costs cards, never the notes (`model-skill-binding` MB2).
+    let notes = notes_block(profile);
+    // The block plus the line break before it comes off the cards' budget.
+    let reserved = notes.as_deref().map_or(0, |block| block.chars().count() + 1);
+    let card_budget = profile.max_chars.saturating_sub(reserved);
     let mut text = header.to_owned();
     let mut included = Vec::new();
     let mut omitted = Vec::new();
@@ -105,7 +113,7 @@ pub fn render_skills(cards: &[SkillCard], profile: &SkillsProfile) -> RenderedSk
         let line = card_line(card, profile.form);
         // Once one card does not fit, the rest are dropped too: the profile's
         // order is the priority order.
-        if omitted.is_empty() && text.chars().count() + 1 + line.chars().count() <= profile.max_chars {
+        if omitted.is_empty() && text.chars().count() + 1 + line.chars().count() <= card_budget {
             text.push('\n');
             text.push_str(&line);
             included.push(model_name(&card.tool));
@@ -113,7 +121,25 @@ pub fn render_skills(cards: &[SkillCard], profile: &SkillsProfile) -> RenderedSk
             omitted.push(model_name(&card.tool));
         }
     }
-    RenderedSkills { text, included, omitted }
+    if let Some(block) = notes {
+        text.push('\n');
+        text.push_str(&block);
+    }
+    let notes_chars = profile.notes.as_deref().map(str::trim).filter(|notes| !notes.is_empty()).map_or(0, |notes| notes.chars().count());
+    RenderedSkills { text, included, omitted, notes_chars }
+}
+
+/// The notes as they go into the system message, or `None` when the profile has
+/// none (or only blank ones).
+fn notes_block(profile: &SkillsProfile) -> Option<String> {
+    let notes = profile.notes.as_deref()?.trim();
+    (!notes.is_empty()).then(|| format!("Notes from the administrator for this model:\n{notes}"))
+}
+
+/// What a deployment's notes alone add to the system message: used when the
+/// platform could not produce the cards, since the notes need no platform call.
+fn notes_only(profile: &SkillsProfile) -> Option<String> {
+    notes_block(profile)
 }
 
 impl Worker {
@@ -141,12 +167,12 @@ impl Worker {
                 Ok(cards) => cards,
                 Err(error) => {
                     self.emit(HarnessEvent::SkillsUnavailable { error: format!("unreadable skills: {error}") });
-                    return None;
+                    return notes_only(&profile);
                 }
             },
             Err(error) => {
                 self.emit(HarnessEvent::SkillsUnavailable { error: error.to_string() });
-                return None;
+                return notes_only(&profile);
             }
         };
         let rendered = render_skills(&cards, &profile);
@@ -154,6 +180,7 @@ impl Worker {
             tools: rendered.included.clone(),
             omitted: rendered.omitted.clone(),
             chars: rendered.text.chars().count(),
+            notes_chars: rendered.notes_chars,
         });
         Some(rendered.text)
     }
@@ -171,6 +198,39 @@ mod tests {
     /// card the platform wrote; a card without guidance reads exactly as before.
     /// The Job environment carries the whole profile, so a worker that rejected
     /// `notes` would fail every run of a deployment that has them.
+    fn profile_with_notes(max_chars: usize, notes: Option<&str>) -> SkillsProfile {
+        SkillsProfile { max_chars, form: SkillsForm::Native, tools: None, notes: notes.map(str::to_owned) }
+    }
+
+    /// REQ-MSB-002: the notes come after the cards, are marked as the
+    /// administrator's for this model, and are never what a tight budget cuts.
+    #[test]
+    fn notes_follow_the_cards_and_a_tight_budget_cuts_cards_not_notes() {
+        let cards = [card("a"), card("b"), card("c")];
+        let notes = "For requirements use the requirement search.";
+        let roomy = render_skills(&cards, &profile_with_notes(4000, Some(notes)));
+        assert!(roomy.text.ends_with(notes), "{}", roomy.text);
+        assert!(roomy.text.find("- mcp__c:").unwrap() < roomy.text.find(notes).unwrap(), "the notes are after the last card");
+        assert!(roomy.text.contains("Notes from the administrator for this model"), "{}", roomy.text);
+        assert_eq!((roomy.included.len(), roomy.omitted.len()), (3, 0));
+        assert_eq!(roomy.notes_chars, notes.chars().count());
+
+        let one_card = render_skills(&cards, &profile_with_notes(4000, None)).text.lines().take(2).map(|l| l.chars().count() + 1).sum::<usize>();
+        let tight = render_skills(&cards, &profile_with_notes(one_card + notes.chars().count() + 60, Some(notes)));
+        assert!(tight.text.contains(notes), "the notes survive a tight budget: {}", tight.text);
+        assert!(!tight.omitted.is_empty(), "the cards are what gives way: {tight:?}");
+        assert!(tight.text.chars().count() <= one_card + notes.chars().count() + 60, "and the whole stays inside the budget");
+    }
+
+    #[test]
+    fn without_notes_the_rendered_skills_are_exactly_what_they_were() {
+        let cards = [card("a"), card("b")];
+        let before = render_skills(&cards, &profile_with_notes(4000, None));
+        assert_eq!(before.notes_chars, 0);
+        assert!(!before.text.contains("Notes from the administrator"), "{}", before.text);
+        assert_eq!(before.text, "Tools you can call:\n- mcp__a: Does a. Arguments: query (required), limit (optional).\n- mcp__b: Does b. Arguments: query (required), limit (optional).");
+    }
+
     #[test]
     fn a_profile_with_notes_parses_in_the_worker_and_one_without_still_does() {
         let with = parse_skills_profile(r#"{"max_chars":4000,"form":"json-call","tools":null,"notes":"Use the requirement search for requirements."}"#).unwrap().unwrap();

@@ -227,7 +227,7 @@ pub enum HarnessEvent {
     ExplorePublishFailed { error: String },
     /// Tool skills went into the model's context: which tools, which did not
     /// fit the profile's budget, and how many characters they took.
-    SkillsInjected { tools: Vec<String>, omitted: Vec<String>, chars: usize },
+    SkillsInjected { tools: Vec<String>, omitted: Vec<String>, chars: usize, notes_chars: usize },
     /// The deployment declares skills but the platform could not produce them;
     /// the run continues without.
     SkillsUnavailable { error: String },
