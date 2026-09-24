@@ -3082,15 +3082,28 @@ export async function listCatalog(orgId: string, kind?: CatalogKind): Promise<Ca
   return (await res.json()) as CatalogEntity[];
 }
 
-export async function createCatalogEntity(orgId: string, kind: CatalogKind, slug: string, body: Record<string, unknown>): Promise<CatalogEntity> {
-  const res = await expectOk(await apiMutate(`/orgs/${orgId}/model-catalog`, "POST", { kind, slug, body }), "POST model catalog");
+/// A deployment is enabled only after it passed verification; `acceptUnverified`
+/// is the administrator's own, recorded decision to enable it anyway.
+export interface AcceptRisk {
+  acceptUnverified: boolean;
+  reason: string;
+}
+
+export async function createCatalogEntity(orgId: string, kind: CatalogKind, slug: string, body: Record<string, unknown>, risk?: AcceptRisk): Promise<CatalogEntity> {
+  const res = await expectOk(
+    await apiMutate(`/orgs/${orgId}/model-catalog`, "POST", { kind, slug, body, ...(risk ? { accept_unverified: risk.acceptUnverified, reason: risk.reason } : {}) }),
+    "POST model catalog",
+  );
   return (await res.json()) as CatalogEntity;
 }
 
 /// `expectedVersion` is the version the form was loaded from: a stale edit is
 /// a conflict (HTTP 409), never a silent overwrite.
-export async function updateCatalogEntity(id: string, expectedVersion: number, body: Record<string, unknown>): Promise<CatalogEntity> {
-  const res = await expectOk(await apiMutate(`/model-catalog/${id}`, "PUT", { expected_version: expectedVersion, body }), "PUT model catalog");
+export async function updateCatalogEntity(id: string, expectedVersion: number, body: Record<string, unknown>, risk?: AcceptRisk): Promise<CatalogEntity> {
+  const res = await expectOk(
+    await apiMutate(`/model-catalog/${id}`, "PUT", { expected_version: expectedVersion, body, ...(risk ? { accept_unverified: risk.acceptUnverified, reason: risk.reason } : {}) }),
+    "PUT model catalog",
+  );
   return (await res.json()) as CatalogEntity;
 }
 
@@ -3113,4 +3126,34 @@ export async function putCatalogSecret(orgId: string, name: string, value: strin
 
 export async function deleteCatalogSecret(orgId: string, name: string): Promise<void> {
   await expectOk(await apiMutate(`/orgs/${orgId}/model-catalog-secrets/${encodeURIComponent(name)}`, "DELETE"), "DELETE model catalog secret");
+}
+
+export interface VerificationCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface Verification {
+  ok: boolean;
+  checks: VerificationCheck[];
+  checked_at: string;
+  checked_by: string;
+  accepted_by: string | null;
+  accepted_reason: string | null;
+  note: string | null;
+}
+
+/// Asks the real endpoint to list its models, stream a reply and call a tool.
+/// Can take minutes on a slow model.
+export async function verifyDeployment(id: string): Promise<Verification> {
+  const res = await expectOk(await apiMutate(`/model-catalog/${id}/verify`, "POST", {}), "POST verify deployment");
+  return (await res.json()) as Verification;
+}
+
+/// The verification standing for the deployment's current configuration, or
+/// `null` when none does (never checked, or edited since).
+export async function getDeploymentVerification(id: string): Promise<Verification | null> {
+  const res = await expectOk(await apiFetch(`/model-catalog/${id}/verification`), "GET deployment verification");
+  return (await res.json()) as Verification | null;
 }

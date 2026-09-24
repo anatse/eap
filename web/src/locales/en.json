@@ -1263,6 +1263,27 @@
     "priority": "Priority",
     "networks": "Allowed networks (comma-separated)",
     "cancel": "Cancel",
-    "save": "Save"
+    "save": "Save",
+    "verify": "Verify",
+    "verifying": "Checking…",
+    "verified": "verified",
+    "not_verified": "not verified",
+    "verification_failed": "check failed",
+    "accepted_by": "accepted by {{who}}",
+    "verification_of": "Verification of {{slug}}",
+    "verification_passed": "Passed: the model listed, streamed and called the tool.",
+    "verification_not_passed": "Not passed: this model cannot drive an agent as configured.",
+    "check_model_listed": "The server lists the model",
+    "check_streaming": "The reply streams",
+    "check_tool_call": "The model calls a tool",
+    "close": "Close",
+    "enable_needs_verification": "{{slug}} has not been verified",
+    "enable_needs_verification_hint": "A deployment is enabled only after its configuration passes a check: the model is listed, streams, and calls a tool. The check can take a few minutes on a slow model.",
+    "verify_and_enable": "Verify, then enable",
+    "accept_risk": "Enable without a passing check (recorded, with my name)",
+    "accept_reason": "Why",
+    "enable_anyway": "Enable anyway",
+    "starts_disabled": "A new deployment starts disabled: verify it, then enable it.",
+    "reverify_needed": "The settings changed, so this deployment has to be verified again. Save it disabled, verify it, then enable it."
   }
 }
