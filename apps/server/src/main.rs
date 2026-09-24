@@ -6400,7 +6400,7 @@ rules:
         let events_uri = format!("/repos/{}/conversations/{session_id}/events", repo_id.as_uuid());
 
         // Ask a question, run an explore worker for the task it created, wait.
-        let ask_and_explore = |client_event_id: &'static str, question: &'static str| {
+        let ask_and_explore = |client_event_id: &'static str, question: &'static str, skills_profile: String| {
             let (app, alice, agent, worker, pool) = (app.clone(), alice.clone(), agent.clone(), worker.clone(), pool.clone());
             let session_id = session_id.clone();
             async move {
@@ -6427,7 +6427,7 @@ rules:
                     .env("AGENT_WORKER_MODEL_ID", "scripted-stub")
                     .env("AGENT_WORKER_MODEL_API_KEY", "not-a-secret")
                     .env("AGENT_WORKER_MODEL_TOOL_CALL_MODE", "standard")
-                    .env("AGENT_WORKER_SKILLS", r#"{"max_chars":6000,"form":"json-call"}"#)
+                    .env("AGENT_WORKER_SKILLS", &skills_profile)
                     .env("AGENT_WORKER_TASK_PROMPT", question)
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
@@ -6438,13 +6438,14 @@ rules:
                 // The cards came from the real platform over real MCP, under the run's own grant.
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let injected = stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|e| e["event"] == "skills_injected").unwrap_or_else(|| panic!("no skills_injected event: {stdout}"));
-                assert!(injected["tools"].as_array().unwrap().iter().any(|t| t == "mcp__get_file_content"), "{injected}");
+                assert!(!injected["tools"].as_array().unwrap().is_empty(), "the platform produced cards: {injected}");
                 run_id
             }
         };
 
         // 1. The source exists: the answer is built from it and cites it.
-        let first_run = ask_and_explore("q1", "What does seed.txt say?").await;
+        const DEFAULT_PROFILE: &str = r#"{"max_chars":6000,"form":"json-call"}"#;
+        let first_run = ask_and_explore("q1", "What does seed.txt say?", DEFAULT_PROFILE.to_owned()).await;
 
         // `explore-answer-quality` task 3.1 (REQ-EAQ-003..005): what the model was
         // actually sent. The stub kept the request the real worker made, whose cards
@@ -6500,7 +6501,7 @@ rules:
         run_git(&["push", "origin", "HEAD:main"], dir).await;
 
         // 3. The same kind of question: a different answer, and no sources.
-        let second_run = ask_and_explore("q2", "What does seed.txt say now?").await;
+        let second_run = ask_and_explore("q2", "What does seed.txt say now?", DEFAULT_PROFILE.to_owned()).await;
         let (_, events) = get_json_as(&app, Some(&alice), &events_uri).await;
         let events = events.as_array().unwrap().clone();
         assert_eq!(events.len(), 8, "four more events for the second question, got {events:?}");
@@ -6516,6 +6517,32 @@ rules:
         assert_ne!(answer, events[3]["payload"]["text"].as_str().unwrap(), "the answer must change when the source is deleted");
         let (status2, outcome2): (String, Option<String>) = sqlx::query_as("SELECT status::text, outcome FROM agent_run WHERE id = $1").bind(Uuid::parse_str(&second_run).unwrap()).fetch_one(&pool).await.unwrap();
         assert_eq!((status2.as_str(), outcome2.as_deref()), ("completed", Some("explore_ungrounded")));
+
+        // `model-skill-binding` task 5.1 (REQ-MSB-004): a deployment whose skills
+        // profile carries notes and a tool list. The request the real worker sends
+        // shows both; a deployment without them (the two runs above) sent neither.
+        let notes = "For requirement questions call the requirement search first.";
+        let bound_profile = format!(r#"{{"max_chars":6000,"form":"json-call","tools":["mcp__get_requirement","mcp__semantic_search_specifications"],"notes":"{notes}"}}"#);
+        ask_and_explore("q3", "Which requirement covers a working agreement?", bound_profile).await;
+        {
+            let requests = model_requests.lock().unwrap().clone();
+            let system_of = |request: &serde_json::Value| request["messages"][0]["content"].as_str().unwrap_or("").to_owned();
+            let bound = requests.iter().find(|r| system_of(r).contains(notes)).expect("the notes must reach the model in the request the worker sent");
+            let system = system_of(bound);
+            let offered: Vec<String> = bound["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_owned()).collect();
+            assert_eq!(
+                offered,
+                ["get_requirement", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_files", "get_file_content", "find_code_references"].map(|n| format!("mcp__{n}")),
+                "the profile's tools first in its order, then the rest general to narrow"
+            );
+            let card_names: Vec<&str> = system.lines().filter(|l| l.starts_with("- mcp__")).map(|l| &l[2..l.find(':').unwrap()]).collect();
+            assert_eq!(card_names, ["mcp__get_requirement", "mcp__semantic_search_specifications"], "cards only for the named tools, in the profile's order:\n{system}");
+            assert!(system.contains("Notes from the administrator for this model"), "{system}");
+            assert!(system.rfind("- mcp__").unwrap() < system.find(notes).unwrap(), "the notes come after the last card:\n{system}");
+            // A deployment without notes or tools sent neither.
+            let plain = requests.iter().find(|r| !system_of(r).contains(notes)).unwrap();
+            assert!(!system_of(plain).contains("Notes from the administrator"), "{}", system_of(plain));
+        }
 
         // Optional, for looking at the result in a browser: keep this real
         // server (ephemeral database, no shared Kafka/Postgres) alive.
