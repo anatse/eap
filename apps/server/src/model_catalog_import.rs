@@ -161,15 +161,30 @@ pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMa
                 crate::model_catalog::require_platform_secret(&state, org_id, kind, &body).await?;
                 let entity = state.model_catalog.new_version(found.id, found.version, &body, &claims.subject).await.map_err(crate::model_catalog::error_response)?;
                 crate::model_catalog::record(&state, org_id, Some(&entity), "versioned", &claims.subject).await;
+                accept_bootstrap(&state, &entity, &claims.subject).await;
                 summary.updated.push(label);
             }
             None => {
                 crate::model_catalog::require_platform_secret(&state, org_id, kind, &body).await?;
                 let entity = state.model_catalog.create(org_id, kind, &slug, &body, &claims.subject).await.map_err(crate::model_catalog::error_response)?;
                 crate::model_catalog::record(&state, org_id, Some(&entity), "created", &claims.subject).await;
+                accept_bootstrap(&state, &entity, &claims.subject).await;
                 summary.created.push(label);
             }
         }
     }
     Ok(Json(summary))
+}
+
+/// The catalog being loaded describes deployments that already run. Loading it
+/// is the administrator's decision to enable them as they are, so an enabled
+/// deployment gets a recorded acceptance instead of being blocked on a check
+/// nobody has run yet. It is still a deployment that should be verified.
+async fn accept_bootstrap(state: &AppState, entity: &metadata::CatalogEntity, actor: &str) {
+    if entity.kind != CatalogKind::Deployment || entity.body["enabled"].as_bool() != Some(true) {
+        return;
+    }
+    let Ok(provider) = crate::model_catalog::provider_body_for_import(state, entity).await else { return };
+    let hash = crate::model_catalog::hash_for(&entity.body, &provider);
+    crate::model_catalog::accept_unverified(state, entity, &hash, actor, "loaded from the controller catalog (already running); not verified").await;
 }
