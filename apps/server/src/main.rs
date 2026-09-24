@@ -37,6 +37,7 @@ mod commit_comments;
 mod conversations;
 mod model_catalog;
 mod model_catalog_import;
+mod model_verify;
 mod agent_catalog;
 mod config;
 mod dlq;
@@ -1401,6 +1402,8 @@ fn build_app(state: AppState) -> Router {
         .route("/orgs/{id}/model-catalog-secrets/{name}", put(model_catalog::put_secret).delete(model_catalog::delete_secret))
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version))
         .route("/model-catalog/{id}/history", get(model_catalog::history))
+        .route("/model-catalog/{id}/verify", post(model_catalog::verify))
+        .route("/model-catalog/{id}/verification", get(model_catalog::verification))
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
         .route("/repos/{id}/conversations/{session_id}", get(conversations::get_session))
         .route(
@@ -6391,23 +6394,26 @@ rules:
         let uri_a = format!("/orgs/{}/model-catalog", org_a.as_uuid());
         let uri_b = format!("/orgs/{}/model-catalog", org_b.as_uuid());
 
-        let make = |kind: &'static str, slug: &'static str, body: serde_json::Value| (kind, slug, body);
+        // Slugs are global, and other tests in this binary use similar names.
+        let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
+        let (profile_slug, provider_slug, deployment_slug, runtime_slug) = (format!("explore-worker-{s}"), format!("local-ollama-{s}"), format!("qwen-explorer-{s}"), format!("explore-{s}"));
+        let make = |kind: &'static str, slug: &str, body: serde_json::Value| (kind, slug.to_owned(), body);
         let entities = [
-            make("profile", "explore-worker", serde_json::json!({"ready": true, "capabilities": ["explore", "read-only", "mvp"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900})),
-            make("provider", "local-ollama", serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": "http://qwen-ollama:11434/v1", "secret_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "external": false, "enabled": true})),
-            make("deployment", "qwen-explorer", serde_json::json!({"provider": "local-ollama", "model_id": "qwen2.5-coder:1.5b-instruct", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})),
-            make("runtime", "explore", serde_json::json!({"profile_id": "explore-worker", "profile_version": 1, "role": "explore", "deployment": "qwen-explorer", "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"], "enabled": true})),
+            make("profile", &profile_slug, serde_json::json!({"ready": true, "capabilities": ["explore", "read-only", "mvp"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900})),
+            make("provider", &provider_slug, serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": "http://qwen-ollama:11434/v1", "secret_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "external": false, "enabled": true})),
+            make("deployment", &deployment_slug, serde_json::json!({"provider": provider_slug, "model_id": "qwen2.5-coder:1.5b-instruct", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})),
+            make("runtime", &runtime_slug, serde_json::json!({"profile_id": profile_slug, "profile_version": 1, "role": "explore", "deployment": deployment_slug, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"], "enabled": true})),
         ];
         let mut deployment_id = String::new();
         for (kind, slug, body) in &entities {
-            let (status, created) = post_json_as(&app, Some(&controller), &uri_a, serde_json::json!({"kind": kind, "slug": slug, "body": body})).await;
+            let (status, created) = post_json_as(&app, Some(&controller), &uri_a, serde_json::json!({"kind": kind, "slug": slug, "body": body, "accept_unverified": true})).await;
             assert_eq!(status, StatusCode::CREATED, "{kind} {slug}: {created}");
             if *kind == "deployment" {
                 deployment_id = created["id"].as_str().unwrap().to_owned();
             }
         }
         // Organization B publishes something the first controller must never see.
-        let (status, _) = post_json_as(&app, Some(&controller_b), &uri_b, serde_json::json!({"kind": "provider", "slug": "b-private", "body": entities[1].2.clone()})).await;
+        let (status, _) = post_json_as(&app, Some(&controller_b), &uri_b, serde_json::json!({"kind": "provider", "slug": format!("b-private-{s}"), "body": entities[1].2.clone()})).await;
         assert_eq!(status, StatusCode::CREATED);
 
         let fetch = |auth: String, etag: Option<String>| {
@@ -6446,7 +6452,7 @@ rules:
         assert_eq!((selection.deployment.credential_ref.store.as_str(), selection.deployment.credential_ref.name.as_str()), ("kubernetes", "agent-worker-model-credentials"));
         assert_eq!(selection.deployment.skills.as_ref().map(|s| s.max_chars), Some(4000), "the skills profile travels with the deployment version");
         assert_eq!((selection.deployment.version, selection.runtime.deployment_version), (1, 1));
-        assert!(catalog.deployments.iter().all(|d| d.id != "b-private") && catalog.deployments.len() == 1, "another organization's entities are not in this feed");
+        assert!(catalog.deployments.iter().all(|d| !d.id.starts_with("b-private")) && catalog.deployments.len() == 1, "another organization's entities are not in this feed");
 
         // 2. Nothing changed: not modified. A caller with another scope has another validator.
         let (status, _, _) = fetch(controller.clone(), Some(etag.clone())).await;
@@ -6454,14 +6460,14 @@ rules:
         let (_, other_etag, _) = fetch(controller_b.clone(), None).await;
         assert_ne!(other_etag, Some(etag.clone()), "a different scope must not share a validator");
         // A write in an organization this caller cannot see does not change its validator.
-        let (status, _) = post_json_as(&app, Some(&controller_b), &uri_b, serde_json::json!({"kind": "provider", "slug": "b-second", "body": entities[1].2.clone()})).await;
+        let (status, _) = post_json_as(&app, Some(&controller_b), &uri_b, serde_json::json!({"kind": "provider", "slug": format!("b-second-{s}"), "body": entities[1].2.clone()})).await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(fetch(controller.clone(), Some(etag.clone())).await.0, StatusCode::NOT_MODIFIED, "an unrelated write must not invalidate this poll");
 
         // 3. An edit through the REST is a new version, seen by the next poll.
         let mut edited = entities[2].2.clone();
         edited["model_id"] = serde_json::json!("qwen2.5-coder:7b-instruct");
-        let (status, _) = put_json_as(&app, Some(&controller), &format!("/model-catalog/{deployment_id}"), serde_json::json!({"expected_version": 1, "body": edited})).await;
+        let (status, _) = put_json_as(&app, Some(&controller), &format!("/model-catalog/{deployment_id}"), serde_json::json!({"expected_version": 1, "body": edited, "accept_unverified": true})).await;
         assert_eq!(status, StatusCode::OK);
         let (status, new_etag, bytes) = fetch(controller.clone(), Some(etag.clone())).await;
         assert_eq!(status, StatusCode::OK, "the old validator must no longer match");
@@ -6701,6 +6707,120 @@ rules:
         // Another organization cannot import over these entities.
         let (status, body) = post_raw(other_admin, format!("/orgs/{}/model-catalog/import", other.as_uuid()), stand.to_string()).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
+    /// `model-provider-admin` task 5.1 (REQ-MPA-005): a deployment is enabled only
+    /// after its configuration has passed a real probe (list, stream, call a
+    /// tool); a model that merely chats does not pass; editing the model resets
+    /// the check; and accepting the risk is a recorded decision.
+    #[tokio::test]
+    async fn a_deployment_is_enabled_only_after_it_passes_verification_or_the_risk_is_accepted_on_record() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        // A model server that can be told to behave (call the tool) or only chat.
+        let can_call = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let model_app = {
+            let (can_call, hits) = (can_call.clone(), hits.clone());
+            let (hits_models, hits_chat) = (hits.clone(), hits);
+            Router::new()
+                .route("/v1/models", axum::routing::get(move || { let h = hits_models.clone(); async move { h.fetch_add(1, Ordering::SeqCst); axum::Json(serde_json::json!({"data": [{"id": "qwen-a"}, {"id": "qwen-b"}]})) } }))
+                .route("/v1/chat/completions", axum::routing::post(move || {
+                    let (call, h) = (can_call.clone(), hits_chat.clone());
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let delta = if call.load(Ordering::SeqCst) { serde_json::json!({"tool_calls": [{"index": 0, "function": {"name": "echo", "arguments": "{\"text\":\"ping\"}"}}]}) } else { serde_json::json!({"content": "Sure! ping"}) };
+                        ([("content-type", "text/event-stream")], format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices": [{"delta": delta}]})))
+                    }
+                }))
+        };
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://127.0.0.1:{}/v1", model_listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(model_listener, model_app).await.unwrap() });
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Verify Org", common::OrgSlug::new(format!("verify_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-v", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "dev-v", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-v").await;
+        let developer = authenticated_as(&pool, "dev-v").await;
+        let app = build_app(state);
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let provider = serde_json::json!({"display_name": "Mock", "kind": "openai-compatible", "base_url": model_url, "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true});
+        let deployment = |model: &str, enabled: bool| serde_json::json!({"provider": "verify-provider", "model_id": model, "compatibility_profile": "openai-chat-completions-v1", "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": enabled});
+
+        let (status, _) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "provider", "slug": "verify-provider", "body": provider})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        // A new deployment cannot be created already enabled: nothing has checked it.
+        let (status, refused) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "deployment", "slug": "verify-dep", "body": deployment("qwen-a", true)})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        let (status, created) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "deployment", "slug": "verify-dep", "body": deployment("qwen-a", false)})).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().unwrap().to_owned();
+        let entity_uri = format!("/model-catalog/{id}");
+        let verify_uri = format!("{entity_uri}/verify");
+        let enable = |version: i64, model: &str, accept: bool| serde_json::json!({"expected_version": version, "body": deployment(model, true), "accept_unverified": accept, "reason": "the stand is a test bench"});
+
+        // Enabling without a check is refused.
+        let (status, _) = put_json_as(&app, Some(&admin), &entity_uri, enable(1, "qwen-a", false)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // A developer cannot make the server call out, and no call is made.
+        let before = hits.load(Ordering::SeqCst);
+        let (status, _) = post_json_as(&app, Some(&developer), &verify_uri, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(hits.load(Ordering::SeqCst), before, "a refused request must not reach the provider");
+
+        // A model that only chats: listed and streaming, but it does not call the tool.
+        let (status, result) = post_json_as(&app, Some(&admin), &verify_uri, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["ok"], false, "{result}");
+        let tool = result["checks"].as_array().unwrap().iter().find(|c| c["name"] == "tool_call").unwrap();
+        assert_eq!(tool["ok"], false, "{tool}");
+        let (status, _) = put_json_as(&app, Some(&admin), &entity_uri, enable(1, "qwen-a", false)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a failed check does not allow enabling");
+
+        // The model now calls the tool: verified, and enabling works.
+        can_call.store(true, Ordering::SeqCst);
+        let (_, result) = post_json_as(&app, Some(&admin), &verify_uri, serde_json::json!({})).await;
+        assert_eq!(result["ok"], true, "{result}");
+        let (status, enabled) = put_json_as(&app, Some(&admin), &entity_uri, enable(1, "qwen-a", false)).await;
+        assert_eq!(status, StatusCode::OK, "{enabled}");
+        assert_eq!(enabled["version"], 2);
+        let (_, standing) = get_json_as(&app, Some(&admin), &format!("{entity_uri}/verification")).await;
+        assert_eq!(standing["ok"], true);
+
+        // Disabling is always allowed, and enabling again needs no new check: the configuration is what was verified.
+        let (status, disabled) = put_json_as(&app, Some(&admin), &entity_uri, serde_json::json!({"expected_version": 2, "body": deployment("qwen-a", false)})).await;
+        assert_eq!(status, StatusCode::OK, "{disabled}");
+        let (status, _) = put_json_as(&app, Some(&admin), &entity_uri, enable(3, "qwen-a", false)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Editing the model resets the check: the old result no longer applies.
+        let (status, _) = put_json_as(&app, Some(&admin), &entity_uri, enable(4, "qwen-b", false)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a new model needs a new verification");
+        let (status, retargeted) = put_json_as(&app, Some(&admin), &entity_uri, serde_json::json!({"expected_version": 4, "body": deployment("qwen-b", false)})).await;
+        assert_eq!(status, StatusCode::OK, "{retargeted}");
+        let (_, standing) = get_json_as(&app, Some(&admin), &format!("{entity_uri}/verification")).await;
+        assert!(standing.is_null(), "no verification stands for the new model: {standing}");
+
+        // Accepting the risk is allowed, recorded, and visible.
+        let (status, accepted) = put_json_as(&app, Some(&admin), &entity_uri, enable(5, "qwen-b", true)).await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        let (_, standing) = get_json_as(&app, Some(&admin), &format!("{entity_uri}/verification")).await;
+        assert_eq!((standing["accepted_by"].as_str(), standing["accepted_reason"].as_str()), (Some("admin-v"), Some("the stand is a test bench")));
+
+        // The trail: the failed and the passing check, the override.
+        let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY created_at, id").bind(events::MODEL_CATALOG_CHANGED_TOPIC).bind(org.as_uuid()).fetch_all(&pool).await.unwrap();
+        let actions: Vec<&str> = rows.iter().filter_map(|(p,)| p["action"].as_str()).collect();
+        for wanted in ["verification_failed", "verified", "verification_overridden"] {
+            assert!(actions.contains(&wanted), "{wanted} missing from {actions:?}");
+        }
     }
 
     /// Not a test: serves a real server (ephemeral database, no Kafka) with one

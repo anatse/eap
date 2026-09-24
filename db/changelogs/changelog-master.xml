@@ -146,4 +146,5 @@
     <include file="0131-model-catalog-secret.sql" relativeToChangelogFile="true"/>
     <include file="0131-dev-verification-session.sql" relativeToChangelogFile="true"/>
     <include file="0132-agent-rework-task.sql" relativeToChangelogFile="true"/>
+    <include file="0133-model-catalog-verification.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

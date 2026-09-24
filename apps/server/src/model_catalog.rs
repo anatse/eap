@@ -55,12 +55,22 @@ pub struct CreateRequest {
     pub kind: String,
     pub slug: String,
     pub body: Value,
+    /// Enable a deployment that has not passed its verification, on the
+    /// administrator's own responsibility. Recorded, with the reason.
+    #[serde(default)]
+    pub accept_unverified: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct NewVersionRequest {
     pub expected_version: i32,
     pub body: Value,
+    #[serde(default)]
+    pub accept_unverified: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,7 +136,11 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
     let claims = require_admin(&state, claims, org_id, None).await?;
     let kind = CatalogKind::parse(&request.kind).map_err(error_response)?;
     require_platform_secret(&state, org_id, kind, &request.body).await?;
+    let gate = verification_gate(&state, org_id, kind, None, &request.body, request.accept_unverified).await?;
     let entity = state.model_catalog.create(org_id, kind, &request.slug, &request.body, &claims.subject).await.map_err(error_response)?;
+    if let Gate::Override(hash) = gate {
+        accept_unverified(&state, &entity, &hash, &claims.subject, request.reason.as_deref().unwrap_or("accepted by the administrator")).await;
+    }
     record(&state, org_id, Some(&entity), "created", &claims.subject).await;
     Ok((StatusCode::CREATED, Json(entity.into())))
 }
@@ -143,7 +157,11 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     let current = state.model_catalog.get(id).await.map_err(error_response)?;
     let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
     require_platform_secret(&state, current.org_id, current.kind, &request.body).await?;
+    let gate = verification_gate(&state, current.org_id, current.kind, Some(&current), &request.body, request.accept_unverified).await?;
     let entity = state.model_catalog.new_version(id, request.expected_version, &request.body, &claims.subject).await.map_err(error_response)?;
+    if let Gate::Override(hash) = gate {
+        accept_unverified(&state, &entity, &hash, &claims.subject, request.reason.as_deref().unwrap_or("accepted by the administrator")).await;
+    }
     record(&state, entity.org_id, Some(&entity), "versioned", &claims.subject).await;
     Ok(Json(entity.into()))
 }
@@ -309,4 +327,194 @@ pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind
         return Err(error_response(Error::InvalidInput(format!("secret {name} does not exist in this organization: enter the key first"))));
     }
     Ok(())
+}
+
+// ---- verification before enabling (REQ-MPA-005) -----------------------------
+
+/// What the probe depends on. Enabling or disabling does not change it; editing
+/// the model, the compatibility profile, or the provider's URL or key does.
+fn verification_hash(deployment: &Value, provider: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let subject = serde_json::json!({
+        "model_id": deployment["model_id"],
+        "compatibility_profile": deployment["compatibility_profile"],
+        "base_url": provider["base_url"],
+        "secret_ref": provider["secret_ref"],
+    });
+    let digest = Sha256::digest(subject.to_string().as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn provider_body(state: &AppState, org_id: Uuid, deployment: &Value) -> Result<Value, Response> {
+    let slug = deployment["provider"].as_str().unwrap_or_default();
+    let providers = state.model_catalog.list(Some(org_id), Some(CatalogKind::Provider)).await.map_err(error_response)?;
+    providers
+        .into_iter()
+        .find(|p| p.slug == slug)
+        .map(|p| p.body)
+        .ok_or_else(|| error_response(Error::InvalidInput(format!("provider {slug} does not exist in this organization"))))
+}
+
+pub(crate) enum Gate {
+    /// Nothing to check: not an enabled deployment, or the check already stands.
+    Open,
+    /// The administrator chose to enable without a passing check.
+    Override(String),
+}
+
+/// A deployment may be enabled only when its current configuration has passed
+/// verification, or an administrator has recorded a decision to accept it.
+pub(crate) async fn verification_gate(state: &AppState, org_id: Uuid, kind: CatalogKind, previous: Option<&CatalogEntity>, body: &Value, accept: bool) -> Result<Gate, Response> {
+    if kind != CatalogKind::Deployment || body["enabled"].as_bool() != Some(true) {
+        return Ok(Gate::Open);
+    }
+    let provider = provider_body(state, org_id, body).await?;
+    let hash = verification_hash(body, &provider);
+    // Already enabled and the verified configuration did not change.
+    if let Some(prev) = previous {
+        if prev.body["enabled"].as_bool() == Some(true) {
+            let prev_provider = provider_body(state, org_id, &prev.body).await?;
+            if verification_hash(&prev.body, &prev_provider) == hash {
+                return Ok(Gate::Open);
+            }
+        }
+    }
+    if let Some(prev) = previous {
+        let standing: Option<(bool, Option<String>)> = sqlx::query_as("SELECT ok, accepted_by FROM catalog_verification WHERE entity_id = $1 AND config_hash = $2")
+            .bind(prev.id)
+            .bind(&hash)
+            .fetch_optional(&state.db_pool)
+            .await
+            .map_err(|e| error_response(Error::Other(e.to_string())))?;
+        if let Some((ok, accepted_by)) = standing {
+            if ok || accepted_by.is_some() {
+                return Ok(Gate::Open);
+            }
+        }
+    }
+    if accept {
+        return Ok(Gate::Override(hash));
+    }
+    Err(error_response(Error::InvalidInput(
+        "a deployment is enabled only after its configuration has passed verification: verify it (POST /model-catalog/{id}/verify), or accept the risk explicitly".into(),
+    )))
+}
+
+pub(crate) async fn accept_unverified(state: &AppState, entity: &CatalogEntity, hash: &str, actor: &str, reason: &str) {
+    let result = sqlx::query(
+        "INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by, accepted_by, accepted_reason) VALUES ($1, $2, false, '[]'::jsonb, $3, $3, $4) \
+         ON CONFLICT (entity_id, config_hash) DO UPDATE SET accepted_by = EXCLUDED.accepted_by, accepted_reason = EXCLUDED.accepted_reason",
+    )
+    .bind(entity.id)
+    .bind(hash)
+    .bind(actor)
+    .bind(reason)
+    .execute(&state.db_pool)
+    .await;
+    if let Err(error) = result {
+        tracing::error!(%error, "failed to record an accepted unverified deployment");
+    }
+    record(state, entity.org_id, Some(entity), "verification_overridden", actor).await;
+}
+
+#[derive(Debug, Serialize)]
+pub struct VerificationResponse {
+    pub ok: bool,
+    pub checks: Value,
+    pub checked_at: chrono::DateTime<chrono::Utc>,
+    pub checked_by: String,
+    pub accepted_by: Option<String>,
+    pub accepted_reason: Option<String>,
+    /// Set when the probe ran without the provider's key (it is held outside the platform).
+    pub note: Option<String>,
+}
+
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Asks the real endpoint to do what an agent needs (list, stream, call a tool)
+/// and stores the answer against the current configuration.
+pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<VerificationResponse>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let entity = state.model_catalog.get(id).await.map_err(error_response)?;
+    let claims = require_admin(&state, claims, entity.org_id, Some(&entity)).await?;
+    if entity.kind != CatalogKind::Deployment {
+        return Err(error_response(Error::InvalidInput("only a deployment can be verified".into())));
+    }
+    let provider = provider_body(&state, entity.org_id, &entity.body).await?;
+    let hash = verification_hash(&entity.body, &provider);
+
+    // The key, when the platform holds it. One held elsewhere cannot be read here.
+    let secret = &provider["secret_ref"];
+    let (api_key, note) = if secret["store"].as_str() == Some("platform") {
+        let name = secret["name"].as_str().unwrap_or_default();
+        let row: Option<(Uuid,)> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2")
+            .bind(entity.org_id)
+            .bind(name)
+            .fetch_optional(&state.db_pool)
+            .await
+            .map_err(|e| error_response(Error::Other(e.to_string())))?;
+        match row {
+            Some((secret_id,)) => match state.secret_store.resolve(SecretId::new(secret_id)).await {
+                Ok(value) => (String::from_utf8(value.as_bytes().to_vec()).ok(), None),
+                Err(_) => (None, Some("the key could not be read from the SecretStore; the probe ran without it".to_owned())),
+            },
+            None => (None, Some(format!("the key {name} does not exist; the probe ran without it"))),
+        }
+    } else {
+        (None, Some("the key is held outside the platform, so the probe ran without it".to_owned()))
+    };
+
+    let result = crate::model_verify::probe(
+        provider["base_url"].as_str().unwrap_or_default(),
+        api_key.as_deref(),
+        entity.body["model_id"].as_str().unwrap_or_default(),
+        entity.body["compatibility_profile"].as_str().unwrap_or_default(),
+        PROBE_TIMEOUT,
+    )
+    .await;
+    let checks = serde_json::to_value(&result.checks).map_err(|e| error_response(Error::Other(e.to_string())))?;
+    let row = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, Option<String>, Option<String>)>(
+        "INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (entity_id, config_hash) DO UPDATE SET ok = EXCLUDED.ok, checks = EXCLUDED.checks, checked_by = EXCLUDED.checked_by, checked_at = now() \
+         RETURNING checked_at, accepted_by, accepted_reason",
+    )
+    .bind(entity.id)
+    .bind(&hash)
+    .bind(result.ok)
+    .bind(&checks)
+    .bind(&claims.subject)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|e| error_response(Error::Other(e.to_string())))?;
+    record(&state, entity.org_id, Some(&entity), if result.ok { "verified" } else { "verification_failed" }, &claims.subject).await;
+    Ok(Json(VerificationResponse { ok: result.ok, checks, checked_at: row.0, checked_by: claims.subject, accepted_by: row.1, accepted_reason: row.2, note }))
+}
+
+/// The standing verification of a deployment's current configuration, if any.
+pub async fn verification(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Option<VerificationResponse>>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let entity = state.model_catalog.get(id).await.map_err(error_response)?;
+    require_admin(&state, claims, entity.org_id, Some(&entity)).await?;
+    if entity.kind != CatalogKind::Deployment {
+        return Ok(Json(None));
+    }
+    let provider = provider_body(&state, entity.org_id, &entity.body).await?;
+    let hash = verification_hash(&entity.body, &provider);
+    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT ok, checks, checked_at, checked_by, accepted_by, accepted_reason FROM catalog_verification WHERE entity_id = $1 AND config_hash = $2",
+    )
+    .bind(entity.id)
+    .bind(&hash)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|e| error_response(Error::Other(e.to_string())))?;
+    Ok(Json(row.map(|(ok, checks, checked_at, checked_by, accepted_by, accepted_reason)| VerificationResponse { ok, checks, checked_at, checked_by, accepted_by, accepted_reason, note: None })))
+}
+
+pub(crate) async fn provider_body_for_import(state: &AppState, entity: &CatalogEntity) -> Result<Value, Response> {
+    provider_body(state, entity.org_id, &entity.body).await
+}
+
+pub(crate) fn hash_for(deployment: &Value, provider: &Value) -> String {
+    verification_hash(deployment, provider)
 }
