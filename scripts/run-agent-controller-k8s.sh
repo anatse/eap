@@ -118,6 +118,7 @@ up() {
             compatibility_profile:"ollama-json-content-v1",
             credential_ref:{store:"kubernetes",name:"agent-worker-model-credentials",version:1},
             capabilities:["tool_calling", "streaming"],
+            skills:{max_chars:4000, form:"json-call"},
             ready:true,
             max_concurrency:1
           }],

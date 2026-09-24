@@ -159,6 +159,10 @@ struct ManagedWorkerConfig {
     command_timeout_seconds: String,
     tls_insecure: String,
     worker_mode: String,
+    /// Serialized profile selected from the immutable ModelDeployment entry.
+    /// None deliberately means that the worker receives no skills variable.
+    skills: Option<String>,
+    deployment_trace: Option<String>,
 }
 
 struct ManagedCreateRequest<'a> {
@@ -219,6 +223,8 @@ impl ManagedWorkerConfig {
             tls_insecure: std::env::var("APP_WORKER_TLS_INSECURE")
                 .unwrap_or_else(|_| "false".into()),
             worker_mode: "coding".into(),
+            skills: None,
+            deployment_trace: None,
         })
     }
 
@@ -238,6 +244,12 @@ impl ManagedWorkerConfig {
         config.model_url = deployment.base_url.clone();
         config.model_id = deployment.model_id.clone();
         config.model_secret_name = deployment.credential_ref.name.clone();
+        config.skills = deployment
+            .skills
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        config.deployment_trace = Some(format!("{}@{}", deployment.id, deployment.version));
         config
             .model_url
             .parse::<reqwest::Url>()
@@ -918,6 +930,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_MODEL_URL", "value": worker_config.model_url},
             {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
             {"name": "AGENT_WORKER_MODEL_TOOL_CALL_MODE", "value": worker_config.model_tool_call_mode},
+            {"name": "AGENT_WORKER_SKILLS", "value": worker_config.skills},
             {"name": "AGENT_WORKER_MODE", "value": worker_config.worker_mode},
             {
                 "name": "AGENT_WORKER_MODEL_API_KEY",
@@ -937,6 +950,25 @@ fn job_manifest_for_run(
             },
             {"name": "AGENT_WORKER_TLS_INSECURE", "value": worker_config.tls_insecure}
         ]);
+    if worker_config.skills.is_none() {
+        let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array");
+        env.retain(|entry| entry["name"] != "AGENT_WORKER_SKILLS");
+    }
+    if let Some(deployment) = &worker_config.deployment_trace {
+        body.metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert("platform.example/model-deployment".into(), deployment.clone());
+    }
+    body.metadata
+        .annotations
+        .get_or_insert_with(Default::default)
+        .insert(
+            "platform.example/skills-profile".into(),
+            worker_config.skills.clone().unwrap_or_else(|| "none".into()),
+        );
     body
 }
 
@@ -2475,6 +2507,8 @@ mod tests {
             tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(),
             worker_mode: "coding".into(),
+            skills: None,
+            deployment_trace: None,
         }
     }
     use agent_controller_core::{DispatchDecision, DispatchMode};
@@ -2580,6 +2614,8 @@ mod tests {
             tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(),
             worker_mode: "coding".into(),
+            skills: None,
+            deployment_trace: None,
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
             &spec,
@@ -2635,6 +2671,68 @@ mod tests {
         assert!(env.iter().any(|entry| {
             entry["name"] == "AGENT_WORKER_MODE" && entry["value"] == "coding"
         }));
+        assert!(!env.iter().any(|entry| entry["name"] == "AGENT_WORKER_SKILLS"));
+        assert_eq!(
+            manifest["metadata"]["annotations"]["platform.example/skills-profile"],
+            "none"
+        );
+    }
+
+    #[test]
+    fn managed_job_manifest_uses_the_selected_deployment_skill_profile() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "managed-job-skills".into(),
+            operation_key: "managed:repo:skills".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: None,
+            cpu_limit: "100m".into(),
+            memory_limit: "256Mi".into(),
+            deadline_seconds: 60,
+        };
+        let worker_config = ManagedWorkerConfig {
+            platform_url: "https://platform.internal:8080".into(),
+            repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
+            base_ref: "master".into(),
+            model_url: "https://model.internal/v1".into(),
+            model_id: "internal-model".into(),
+            model_secret_name: "model-credentials".into(),
+            model_secret_key: "api_key".into(),
+            task_prompt: "Explain the task".into(),
+            check_command: "cargo test".into(),
+            allowed_commands: "cargo,git".into(),
+            command_timeout_seconds: "300".into(),
+            tls_insecure: "false".into(),
+            model_tool_call_mode: "standard".into(),
+            worker_mode: "explore".into(),
+            skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
+            deployment_trace: Some("qwen-explorer@1".into()),
+        };
+        let manifest = serde_json::to_value(job_manifest_for_run(
+            &spec,
+            "agent-managed-run-skills",
+            "repo-1",
+            "run-skills",
+            "task-skills",
+            "change-skills",
+            &worker_config,
+        ))
+        .unwrap();
+        let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap();
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "AGENT_WORKER_SKILLS"
+                && entry["value"] == r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#
+        }));
+        assert_eq!(
+            manifest["metadata"]["annotations"]["platform.example/model-deployment"],
+            "qwen-explorer@1"
+        );
+        assert_eq!(
+            manifest["metadata"]["annotations"]["platform.example/skills-profile"],
+            r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#
+        );
     }
 
     #[test]
@@ -2852,6 +2950,7 @@ mod tests {
                 capabilities: vec!["streaming".into(), "tool_calling".into()],
                 ready: true,
                 max_concurrency: 1,
+                skills: None,
             }],
             runtimes: vec![agent_controller_core::ProfileRuntime {
                 profile_id: "rust".into(),
