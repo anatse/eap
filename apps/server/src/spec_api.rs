@@ -1418,10 +1418,11 @@ pub async fn adopt_spec_change(
         Err(error) => return error_response(error),
     };
     let proposal_branch = format!("agent/proposal/{{session_id}}/{slug}");
-    let proposal: Option<(Uuid, String, String, String, String)> = match sqlx::query_as(
-        "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha' \
+    let proposal: Option<(Uuid, String, String, String, String, String, Uuid)> = match sqlx::query_as(
+        "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id \
          FROM conversation_event ce \
          JOIN conversation_session cs ON cs.id = ce.session_id \
+         JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
          WHERE cs.repo_id = $1 AND ce.kind = 'provenance' \
            AND ce.payload->>'action' = 'proposal_created' \
            AND ce.payload->>'branch' = replace($2, '{session_id}', ce.session_id::text) \
@@ -1435,7 +1436,10 @@ pub async fn adopt_spec_change(
         Ok(row) => row,
         Err(error) => return error_response(Error::Other(format!("failed to inspect proposal approval fence: {error}"))),
     };
-    if let Some((session_id, branch, approved_commit, intent_sha, spec_sha)) = proposal {
+    if let Some((session_id, branch, approved_commit, intent_sha, spec_sha, mr_status, proposal_merge_request_id)) = proposal {
+        if mr_status != "merged" {
+            return (StatusCode::CONFLICT, "proposal queue is blocked: the approved proposal merge request is not merged").into_response();
+        }
         let session = match state.conversations.get_session(session_id).await {
             Ok(session) => session,
             Err(error) => return error_response(error),
@@ -1453,6 +1457,9 @@ pub async fn adopt_spec_change(
         };
         if branch_tip.as_str() != approved_commit {
             return (StatusCode::CONFLICT, format!("proposal queue is blocked: branch {branch:?} changed after approval; approve the new proposal version")).into_response();
+        }
+        if let Err(error) = state.spec.ensure_execution_plan(repository_change.spec_change_id, proposal_merge_request_id, &intent_sha, &spec_sha, &approved_commit).await {
+            return error_response(error);
         }
     }
 

@@ -55,6 +55,5 @@ pub use parser::{
 pub use render::render;
 pub use store::{
     validate_allocation_count, validate_allocation_prefix, ChangeSnapshotInput, OperationsChange, ParsedChangeInput, RepositoryChangeProgress, RepositoryChangeStatus, SpecScope, SpecStore,
-    StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredRepositoryChange, StoredSpecs, DEFAULT_ALLOCATION_COUNT, MAX_ALLOCATION_COUNT, MAX_ALLOCATION_PREFIX_LEN,
+    StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredExecutionPlan, StoredRepositoryChange, StoredSpecs, DEFAULT_ALLOCATION_COUNT, MAX_ALLOCATION_COUNT, MAX_ALLOCATION_PREFIX_LEN,
 };
-
