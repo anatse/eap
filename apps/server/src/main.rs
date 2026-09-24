@@ -7772,6 +7772,53 @@ rules:
         assert_eq!(unchanged["version"], 1, "a refused edit writes nothing: {unchanged}");
     }
 
+    /// `skill-sets` task 2.1 (REQ-SKS-001), through the real REST and registry: a
+    /// set is created and edited by an administrator only, its tools are checked
+    /// against the platform's own, and the audit says that it changed without
+    /// carrying what the notes say.
+    #[tokio::test]
+    async fn a_skill_set_is_an_admin_only_versioned_entity_with_registered_tools_and_a_content_free_audit() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Sets Org", common::OrgSlug::new(format!("sets_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "sets-admin", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "sets-dev", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "sets-admin").await;
+        let developer = authenticated_as(&pool, "sets-dev").await;
+        let app = build_app(state);
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
+        let secret_words = format!("PRIVATE-NOTE-{s}");
+        let set = |notes: &str, tools: serde_json::Value| serde_json::json!({"display_name": "Requirements first", "notes": notes, "tools": tools});
+
+        let (status, _) = post_json_as(&app, Some(&developer), &uri, serde_json::json!({"kind": "skillset", "slug": format!("set-{s}"), "body": set(&secret_words, serde_json::json!(["mcp__get_requirement"]))})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "only an administrator writes a skill set");
+
+        let (status, refused) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "skillset", "slug": format!("bad-{s}"), "body": set(&secret_words, serde_json::json!(["mcp__no_such_tool"]))})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(refused.to_string().contains("mcp__no_such_tool"), "the unknown tool is named: {refused}");
+
+        let (status, created) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "skillset", "slug": format!("set-{s}"), "body": set(&secret_words, serde_json::json!(["mcp__semantic_search_specifications", "mcp__get_requirement"]))})).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!((created["kind"].as_str(), created["version"].as_i64()), (Some("skillset"), Some(1)));
+        let entity_uri = format!("/model-catalog/{}", created["id"].as_str().unwrap());
+        let (status, edited) = put_json_as(&app, Some(&admin), &entity_uri, serde_json::json!({"expected_version": 1, "body": set("Edited words.", serde_json::json!(["mcp__get_requirement"]))})).await;
+        assert_eq!(status, StatusCode::OK, "{edited}");
+        assert_eq!(edited["version"], 2);
+        let (status, refused) = put_json_as(&app, Some(&admin), &entity_uri, serde_json::json!({"expected_version": 2, "body": set("x", serde_json::json!(["get_requirement"]))})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an edit is held to the registry too: {refused}");
+
+        // The audit records that the set was created and versioned, never what it says.
+        let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY created_at, id").bind(events::MODEL_CATALOG_CHANGED_TOPIC).bind(org.as_uuid()).fetch_all(&pool).await.unwrap();
+        let actions: Vec<(&str, &str)> = rows.iter().filter(|(p,)| p["kind"] == "skillset").map(|(p,)| (p["action"].as_str().unwrap(), p["slug"].as_str().unwrap())).collect();
+        assert!(actions.contains(&("created", format!("set-{s}").as_str())) && actions.iter().any(|(action, _)| *action == "versioned"), "{actions:?}");
+        assert!(!serde_json::to_string(&rows).unwrap().contains(&secret_words), "the audit must not carry the notes");
+    }
+
     /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):
     /// the "два агента одного владельца" scenario, exercised for real
     /// over both REST and MCP -- two different agent grants owned by the

@@ -20,6 +20,8 @@ pub enum CatalogKind {
     Runtime,
     Profile,
     Assignment,
+    /// A named set of notes and tools for a model (`skill-sets`).
+    Skillset,
 }
 
 impl CatalogKind {
@@ -30,6 +32,7 @@ impl CatalogKind {
             Self::Runtime => "runtime",
             Self::Profile => "profile",
             Self::Assignment => "assignment",
+            Self::Skillset => "skillset",
         }
     }
 
@@ -40,6 +43,7 @@ impl CatalogKind {
             "runtime" => Ok(Self::Runtime),
             "profile" => Ok(Self::Profile),
             "assignment" => Ok(Self::Assignment),
+            "skillset" => Ok(Self::Skillset),
             other => Err(Error::InvalidInput(format!("unknown catalog kind {other}"))),
         }
     }
@@ -123,6 +127,20 @@ struct DeploymentBody {
     verification: Option<Value>,
 }
 
+/// A named set of notes and tools for a model (`skill-sets`, REQ-SKS-001). The
+/// tools are checked against the platform's registry by the server, which owns
+/// the registry; the shape and the length are checked here.
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillsetBody {
+    display_name: String,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+}
+
 /// Who may use a worker profile: an organization or one repository, allow or deny.
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
@@ -200,6 +218,14 @@ fn valid_slug(slug: &str) -> bool {
 /// against the database by the repository.
 fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind, String)>> {
     match kind {
+        CatalogKind::Skillset => {
+            let body: SkillsetBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid skill set: {e}")))?;
+            non_empty("display_name", &body.display_name)?;
+            if body.notes.as_deref().is_some_and(|notes| notes.chars().count() > 1500) {
+                return Err(invalid("skill set notes are longer than 1500 characters"));
+            }
+            Ok(None)
+        }
         CatalogKind::Provider => {
             let body: ProviderBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid provider: {e}")))?;
             non_empty("display_name", &body.display_name)?;
@@ -591,6 +617,40 @@ mod tests {
         let broken = deployment("gone", "m");
         assert!(matches!(repo.new_version(deployment_entity.id, 1, &broken, "alice").await, Err(Error::InvalidInput(_))));
         assert_eq!(repo.get(deployment_entity.id).await?.version, 1);
+        Ok(())
+    }
+
+    /// `skill-sets` REQ-SKS-001: a named set of notes and tools is a kind of catalog
+    /// entity of its own, so it is versioned like the others. (This also proves the
+    /// migration: the table refuses a kind its constraint does not list.)
+    #[tokio::test]
+    async fn a_skill_set_is_a_versioned_entity_and_its_body_is_held_to_a_shape() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let good = json!({"display_name": "Requirements first", "notes": "For requirements call the requirement search first.", "tools": ["mcp__semantic_search_specifications", "mcp__get_requirement"]});
+        let created = repo.create(org, CatalogKind::Skillset, "requirements-first", &good, "alice").await?;
+        assert_eq!((created.kind, created.version), (CatalogKind::Skillset, 1));
+        assert_eq!(CatalogKind::parse("skillset")?, CatalogKind::Skillset);
+        let edited = repo.new_version(created.id, 1, &json!({"display_name": "Requirements first", "notes": "Changed."}), "alice").await?;
+        assert_eq!(edited.version, 2);
+        assert_eq!(repo.get_version(created.id, 1).await?.body, good, "the old version stays readable");
+        assert!(repo.list(Some(org), Some(CatalogKind::Skillset)).await?.iter().any(|e| e.slug == "requirements-first"));
+        // Notes and tools are optional: a set may carry only one of them.
+        repo.create(org, CatalogKind::Skillset, "tools-only", &json!({"display_name": "Tools only", "tools": ["mcp__get_requirement"]}), "alice").await?;
+        for (label, body) in [
+            ("an unknown field", json!({"display_name": "x", "form": "json-call"})),
+            ("no name", json!({"notes": "n"})),
+            ("an empty name", json!({"display_name": "  "})),
+            ("notes that are not text", json!({"display_name": "x", "notes": 5})),
+            ("notes longer than 1500 characters", json!({"display_name": "x", "notes": "x".repeat(1501)})),
+            ("tools that are not a list of names", json!({"display_name": "x", "tools": "mcp__get_requirement"})),
+            ("a tool name that is not text", json!({"display_name": "x", "tools": [5]})),
+        ] {
+            assert!(matches!(repo.create(org, CatalogKind::Skillset, "bad", &body, "alice").await, Err(Error::InvalidInput(_))), "{label} must be refused");
+        }
         Ok(())
     }
 
