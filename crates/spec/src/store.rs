@@ -1056,6 +1056,30 @@ impl SpecStore {
         Ok(StoredExecutionPlan { id: row.0, spec_change_id, proposal_merge_request_id: row.1, approved_intent_sha: row.2, approved_spec_sha: row.3, approved_proposal_commit_sha: row.4, created_at: row.5 })
     }
 
+    /// Reads the immutable execution-plan fence without creating one. Dev
+    /// verification may only consume a plan that was established by the
+    /// approved-proposal path; a missing row is therefore a hard blocker,
+    /// never an invitation to recreate the adoption boundary.
+    pub async fn get_execution_plan(&self, spec_change_id: Uuid) -> Result<Option<StoredExecutionPlan>> {
+        let row: Option<(Uuid, Uuid, Uuid, String, String, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha, created_at
+             FROM spec_execution_plan WHERE spec_change_id = $1",
+        )
+        .bind(spec_change_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read execution plan: {e}")))?;
+        Ok(row.map(|(id, spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha, created_at)| StoredExecutionPlan {
+            id,
+            spec_change_id,
+            proposal_merge_request_id,
+            approved_intent_sha,
+            approved_spec_sha,
+            approved_proposal_commit_sha,
+            created_at,
+        }))
+    }
+
     /// Returns the SPEC repository plus every repository declared in the
     /// change scope. `UNION` intentionally de-duplicates the SPEC repository
     /// if a scope file mentions it; D16 stores one baseline per repository.

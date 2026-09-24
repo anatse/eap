@@ -4,7 +4,7 @@ use async_trait::async_trait;
 pub use common::{Error, Result};
 
 mod deployment;
-pub use deployment::{DeploymentAdapter, DeploymentCapabilities, DeploymentOperation, DeploymentOperationRef, DeploymentRequest, DeploymentState};
+pub use deployment::{verify_deployed_versions, DeploymentAdapter, DeploymentCapabilities, DeploymentOperation, DeploymentOperationRef, DeploymentRequest, DeploymentState, DeploymentVerification, VersionDifference};
 mod observability;
 pub use observability::{redact_sensitive, ObservabilityAdapter, ObservabilityEvidence, ObservabilityEvent, ObservabilityQuery, ObservabilitySnapshot};
 mod openai_compatible;
