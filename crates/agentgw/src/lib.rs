@@ -166,6 +166,7 @@
 //! attempted in this one). All named as follow-up in
 //! `tasks/phase-7-context.md`, not claimed done here.
 
+pub mod tool_skills;
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
 use base64::Engine;
@@ -3112,6 +3113,32 @@ pub struct ListRepositoriesOutput {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetToolSkillsParams {
+    pub repo_id: Uuid,
+    /// The tools to describe, in the order the card list should come back.
+    /// Names the platform does not have are skipped.
+    pub tools: Vec<String>,
+    /// Parameters the caller fills in itself (for example `repo_id`); they are
+    /// left out of every card.
+    #[serde(default)]
+    pub omit_params: Vec<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ToolSkillCard {
+    pub tool: String,
+    pub summary: String,
+    pub required: Vec<String>,
+    pub optional: Vec<String>,
+    pub example_arguments: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetToolSkillsOutput {
+    pub skills: Vec<ToolSkillCard>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListCapabilitiesParams {
     pub repo_id: Uuid,
 }
@@ -5986,7 +6013,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "index_repository", "find_code_references", "explain_commit", "record_decision",
     "semantic_search_commits", "semantic_search_files", "semantic_search_specifications",
     "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
-    "publish_explore_result",
+    "publish_explore_result", "get_tool_skills",
     "request_clarification",
     "validate_proposed_change", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
@@ -9860,6 +9887,27 @@ impl AgentGateway {
         }
 
         Ok(Json(ListRepositoriesOutput { repositories }))
+    }
+
+    /// `agent-tool-skills` (REQ-ATS-001): model-facing cards for platform tools,
+    /// generated from the tool registry -- the same one `tools/list` answers
+    /// from -- so there is no second list of tools to keep in step. A card only
+    /// re-describes a tool; asking for one grants nothing.
+    #[tool(name = "get_tool_skills", description = "Describe platform tools for a model: what each does, its required and optional parameters, and an example call. Generated from the tool registry")]
+    async fn get_tool_skills(
+        &self,
+        Parameters(params): Parameters<GetToolSkillsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetToolSkillsOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_tool_skills", path: None, resource_ref: "" }).await?;
+        let registry = Self::registered_tool_names();
+        let skills = tool_skills::skills_for(&registry, &params.tools, &params.omit_params)
+            .into_iter()
+            .map(|skill| ToolSkillCard { tool: skill.tool, summary: skill.summary, required: skill.required, optional: skill.optional, example_arguments: skill.example_arguments })
+            .collect();
+        Ok(Json(GetToolSkillsOutput { skills }))
     }
 
     /// Phase 9/9c-1: list the current projected capabilities of a
