@@ -3305,6 +3305,12 @@ pub struct GetToolSkillsParams {
 pub struct ToolSkillCard {
     pub tool: String,
     pub summary: String,
+    /// When to call the tool; absent when the platform has written none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_when: Option<String>,
+    /// When not to call it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_for: Option<String>,
     pub required: Vec<String>,
     pub optional: Vec<String>,
     pub example_arguments: serde_json::Value,
@@ -10207,7 +10213,7 @@ impl AgentGateway {
         let registry = Self::registered_tool_names();
         let skills = tool_skills::skills_for(&registry, &params.tools, &params.omit_params)
             .into_iter()
-            .map(|skill| ToolSkillCard { tool: skill.tool, summary: skill.summary, required: skill.required, optional: skill.optional, example_arguments: skill.example_arguments })
+            .map(|skill| ToolSkillCard { tool: skill.tool, summary: skill.summary, use_when: skill.use_when, not_for: skill.not_for, required: skill.required, optional: skill.optional, example_arguments: skill.example_arguments })
             .collect();
         Ok(Json(GetToolSkillsOutput { skills }))
     }
