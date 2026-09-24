@@ -245,6 +245,43 @@ fn extract_explore_sources(tool: &str, arguments: &Value, result: &Value) -> Vec
     sources
 }
 
+/// Longest snippet shown per hit. A small model reads a few short lines far
+/// better than ten records with ids, scores and paragraphs.
+const EXPLORE_HIT_SNIPPET_CHARS: usize = 240;
+
+/// What the model reads back for one tool call. A search result (`hits` or
+/// `occurrences`) becomes one labelled line per hit -- the same reference the
+/// worker will list as a source, then the first bit of the hit's own text --
+/// without ids, scores and revisions. Anything that is not a search result is
+/// passed through unchanged. Only what the tool returned is shown; nothing is
+/// added to it, and the worker's source list is built from the raw result.
+fn render_explore_result(tool: &str, arguments: &Value, result: &Value) -> String {
+    let structured = structured_result(result);
+    let Some((key, items)) = ["hits", "occurrences"].into_iter().find_map(|key| structured.get(key).and_then(Value::as_array).map(|items| (key, items))) else {
+        return structured.to_string();
+    };
+    if items.is_empty() {
+        return "No results.".to_owned();
+    }
+    let mut lines = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let single = json!({ key: [item] });
+        let label = extract_explore_sources(tool, arguments, &single).into_iter().next().map(|source| source.reference);
+        let snippet = ["text", "name", "summary", "snippet", "description"]
+            .into_iter()
+            .find_map(|field| item.get(field).and_then(Value::as_str))
+            .map(|text| truncate_chars(&text.split_whitespace().collect::<Vec<_>>().join(" "), EXPLORE_HIT_SNIPPET_CHARS));
+        let line = match (label, snippet) {
+            (Some(label), Some(snippet)) if snippet != label => format!("{}. {label} - {snippet}", index + 1),
+            (Some(label), _) => format!("{}. {label}", index + 1),
+            (None, Some(snippet)) => format!("{}. {snippet}", index + 1),
+            (None, None) => format!("{}. {item}", index + 1),
+        };
+        lines.push(line);
+    }
+    format!("{}\n({} result(s). If you use one, name the reference at the start of its line.)", lines.join("\n"), items.len())
+}
+
 impl Worker {
     /// Puts the trace, the sources and the answer into the conversation this
     /// run was asked in. Always before the run reports completion: completing
@@ -333,6 +370,7 @@ impl Worker {
         let mut sources: Vec<ExploreSource> = Vec::new();
         let mut tool_calls = 0usize;
         let mut nudged = false;
+        let mut asked_to_conclude = false;
         let mut trace: Vec<ExploreTrace> = Vec::new();
         for round in 1..=EXPLORE_MAX_ROUNDS {
             self.emit(HarnessEvent::ModelTurnStarted { round });
@@ -357,6 +395,16 @@ impl Worker {
             if turn.tool_calls.is_empty() {
                 let answer = turn.text.trim().to_owned();
                 if answer.is_empty() {
+                    // Having searched, an empty turn is one more chance, once:
+                    // the results are already in the conversation.
+                    if tool_calls > 0 && !asked_to_conclude {
+                        asked_to_conclude = true;
+                        messages.push(json!({
+                            "role": "user",
+                            "content": "Write the final answer now, using only the search results above, and name the reference of each result you use."
+                        }));
+                        continue;
+                    }
                     bail!("the model ended round {round} with neither a tool call nor an answer");
                 }
                 // A small model's usual failure is answering from imagination
@@ -472,7 +520,7 @@ impl Worker {
                     }
                 }
                 let content = match &result {
-                    Ok(value) => structured_result(value).to_string(),
+                    Ok(value) => render_explore_result(&call.name, &arguments, value),
                     Err(error) => json!({ "error": error.to_string() }).to_string(),
                 };
                 messages.push(json!({
@@ -878,6 +926,49 @@ mod tests {
         assert!(system.contains("reply with only one JSON object"), "{system}");
     }
 
+    /// Live stand: after several searches the 1.5B model sometimes returns an
+    /// empty turn. That is not a failure of the question; it is asked, once, to
+    /// write the answer from what it already has.
+    #[tokio::test]
+    async fn an_empty_turn_after_searching_is_asked_once_to_conclude_instead_of_failing_the_run() {
+        let (mcp, _) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, requests) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "x"}))), Ok(""), Ok("It is in a.rs.")]).await;
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(events.iter().find(|e| e["event"] == "explore_answer").unwrap()["grounded"], true);
+        let last = requests.lock().unwrap().last().unwrap()["messages"].to_string();
+        assert!(last.contains("Write the final answer now"), "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_second_empty_turn_still_fails_the_run_rather_than_looping() {
+        let (mcp, _) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, _) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "x"}))), Ok(""), Ok("")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        assert!(result.is_err(), "an endless empty model must not be turned into an answer");
+    }
+
+    #[test]
+    fn a_search_result_is_shown_to_the_model_as_labelled_lines_not_raw_json() {
+        let hit = |key: &str, text: &str| json!({"capability_key": "agent-native-sdd", "requirement_key": key, "name": "grant", "distance": 0.13, "requirement_id": "0117f131-6a20-4826-a9cb-c44b6b46bee4", "source_sha": "284c6a6c", "text": text});
+        let long = "x".repeat(600);
+        let result = json!({"structuredContent": {"hits": [hit("REQ-AGENT-SDD-010", "The platform MUST derive a short-lived run grant."), hit("REQ-AGENT-SDD-011", &long)]}});
+        let shown = render_explore_result("mcp__semantic_search_specifications", &json!({}), &result);
+        assert!(shown.contains("1. agent-native-sdd/REQ-AGENT-SDD-010 - The platform MUST derive a short-lived run grant."), "{shown}");
+        assert!(shown.contains("2. agent-native-sdd/REQ-AGENT-SDD-011 - xxx"), "{shown}");
+        assert!(!shown.contains("requirement_id") && !shown.contains("distance") && !shown.contains("0117f131"), "ids and scores are noise to a small model: {shown}");
+        assert!(shown.chars().count() < 900, "long text must be cut: {}", shown.chars().count());
+        assert!(shown.contains("2 result(s)") && shown.contains("name the reference"), "{shown}");
+    }
+
+    #[test]
+    fn an_empty_search_says_so_and_a_non_search_result_is_left_as_it_is() {
+        let empty = render_explore_result("mcp__semantic_search_files", &json!({}), &json!({"structuredContent": {"hits": []}}));
+        assert!(empty.contains("No results"), "{empty}");
+        let file = render_explore_result("mcp__get_file_content", &json!({"path": "a.txt"}), &json!({"structuredContent": {"path": "a.txt", "content": "seed"}}));
+        assert!(file.contains(r#""content":"seed""#), "{file}");
+    }
+
     #[test]
     fn schema_echo_arguments_are_dropped_and_undeclared_keys_removed() {
         use super::{prepare_explore_arguments, ExploreToolSpec};
@@ -905,7 +996,7 @@ mod tests {
         assert!(hint.contains("not a schema"), "{hint}");
         assert!(hint.contains(r#"{"query":"<query>"}"#), "the model needs a worked example: {hint}");
         let missing = prepare_explore_arguments(&ExploreToolSpec { properties: ["path".to_owned()].into(), required: vec!["path".to_owned()] }, &json!({})).unwrap_err();
-        assert!(missing.contains("path") && missing.contains("returned by a search"), "{missing}");
+        assert!(missing.contains("path") && missing.contains("<path>"), "{missing}");
     }
 
     #[tokio::test]
