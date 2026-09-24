@@ -137,6 +137,7 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
     let claims = require_admin(&state, claims, org_id, None).await?;
     let kind = CatalogKind::parse(&request.kind).map_err(error_response)?;
     require_platform_secret(&state, org_id, kind, &request.body).await?;
+    require_known_skill_tools(kind, &request.body)?;
     check_assignment(&state, org_id, kind, &request.body).await?;
     let gate = verification_gate(&state, org_id, kind, None, &request.body, request.accept_unverified).await?;
     // An assignment has no name of its own worth typing: it is named by what it says.
@@ -161,6 +162,7 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     let current = state.model_catalog.get(id).await.map_err(error_response)?;
     let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
     require_platform_secret(&state, current.org_id, current.kind, &request.body).await?;
+    require_known_skill_tools(current.kind, &request.body)?;
     check_assignment(&state, current.org_id, current.kind, &request.body).await?;
     let gate = verification_gate(&state, current.org_id, current.kind, Some(&current), &request.body, request.accept_unverified).await?;
     let entity = state.model_catalog.new_version(id, request.expected_version, &request.body, &claims.subject).await.map_err(error_response)?;
@@ -310,6 +312,42 @@ pub async fn delete_secret(State(state): State<AppState>, headers: HeaderMap, Pa
     state.secret_store.delete_secret(SecretId::new(secret_id)).await.map_err(error_response)?;
     record_secret(&state, org_id, &name, Some(version), "secret_revoked", &claims.subject).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The tools a deployment's skills profile chooses, checked against the tools the
+/// platform really has (`model-skill-binding` REQ-MSB-003). Names are written the
+/// way the worker matches them, `mcp__<registered name>`: a bare or misspelt name
+/// would match nothing and leave the model without that tool and without an error.
+/// Returns the reason the list is refused, or `None` when it is acceptable.
+pub(crate) fn skill_tool_problem(body: &Value, registered: &[String]) -> Option<String> {
+    let tools = body.get("skills")?.get("tools")?.as_array()?;
+    let mut seen: Vec<&str> = Vec::new();
+    for tool in tools {
+        let Some(name) = tool.as_str() else {
+            return Some("skills.tools must be a list of tool names (text)".to_owned());
+        };
+        let known = name.strip_prefix("mcp__").is_some_and(|bare| registered.iter().any(|r| r == bare));
+        if !known {
+            return Some(format!("skills.tools names {name}, which is not a tool of this platform (write tools as mcp__<name>, for example mcp__get_requirement)"));
+        }
+        if seen.contains(&name) {
+            return Some(format!("skills.tools names {name} twice"));
+        }
+        seen.push(name);
+    }
+    None
+}
+
+/// Applies [`skill_tool_problem`] to a deployment about to be written.
+pub(crate) fn require_known_skill_tools(kind: CatalogKind, body: &Value) -> Result<(), Response> {
+    if kind != CatalogKind::Deployment {
+        return Ok(());
+    }
+    let registered: Vec<String> = agentgw::AgentGateway::registered_tool_names().into_iter().map(|tool| tool.name).collect();
+    match skill_tool_problem(body, &registered) {
+        Some(problem) => Err(error_response(Error::InvalidInput(problem))),
+        None => Ok(()),
+    }
 }
 
 /// A provider that points at a platform-held key must point at one that exists
@@ -649,4 +687,36 @@ pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap,
     let mut response = Json(ModelCredentialResponse { name, version, value }).into_response();
     response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
     Ok(response)
+}
+
+#[cfg(test)]
+mod skill_tool_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn registered() -> Vec<String> {
+        ["semantic_search_specifications", "get_requirement", "find_code_references"].map(str::to_owned).to_vec()
+    }
+
+    /// `model-skill-binding` REQ-MSB-003: the tools a model is shown are written the
+    /// way the worker matches them (`mcp__<registered name>`). A name that matches
+    /// nothing would leave the model without that tool and without any error.
+    #[test]
+    fn only_registered_tools_written_in_the_workers_form_are_accepted() {
+        let ok = json!({"skills": {"max_chars": 4000, "form": "json-call", "tools": ["mcp__semantic_search_specifications", "mcp__get_requirement"]}});
+        assert!(skill_tool_problem(&ok, &registered()).is_none());
+        for (label, tools, needle) in [
+            ("an unknown tool", json!(["mcp__semantic_search_requirements"]), "mcp__semantic_search_requirements"),
+            ("a bare registry name", json!(["get_requirement"]), "get_requirement"),
+            ("a duplicate", json!(["mcp__get_requirement", "mcp__get_requirement"]), "twice"),
+            ("something that is not a name", json!([5]), "text"),
+        ] {
+            let body = json!({"skills": {"max_chars": 4000, "form": "json-call", "tools": tools}});
+            let problem = skill_tool_problem(&body, &registered()).unwrap_or_else(|| panic!("{label} must be refused"));
+            assert!(problem.contains(needle), "{label}: {problem}");
+        }
+        assert!(skill_tool_problem(&json!({"skills": {"max_chars": 4000, "form": "json-call", "tools": null}}), &registered()).is_none(), "no list is fine");
+        assert!(skill_tool_problem(&json!({"skills": null}), &registered()).is_none());
+        assert!(skill_tool_problem(&json!({"model_id": "m"}), &registered()).is_none());
+    }
 }
