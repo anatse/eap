@@ -7367,6 +7367,54 @@ rules:
         assert!(read_and_refused, "no attempt after the deletion tried to read the file: the model never looked, so the deletion was not tested");
     }
 
+    /// Regression: the MCP `adopt_spec_change` read `source_repo_id` from
+    /// `spec_change`, a column that table does not have (it is `repo_id`), so the
+    /// tool failed for every change. No test went through the MCP surface, which
+    /// is why it shipped. This one adopts a real change over MCP.
+    #[tokio::test]
+    async fn adopt_spec_change_over_mcp_turns_the_checklist_into_claimable_tasks() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Adopt Org", common::OrgSlug::new(format!("adopt_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("adopt-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+
+        let system_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id)
+            .bind(format!("adopt-system-{system_id}"))
+            .bind(format!("adopt_sys_{}", &system_id.simple().to_string()[..16]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(repo_id.as_uuid()).bind(system_id).bind("a".repeat(40)).execute(&pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'adopt-over-mcp', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind("a".repeat(40)).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Worker', '2.1', 'Do the thing', false, 0)").bind(Uuid::new_v4()).bind(spec_change_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(Uuid::new_v4()).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+
+        bind_and_invalidate(&state, org_id, "adopter", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, common::OrgId::new(system_id), "adopter", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let agent = format!("Bearer {}", auth::pat::create_agent(&pool, "adopter", "adopting agent", None).await.unwrap().token);
+        let app = build_app(state);
+
+        let session = mcp_initialize(&app).await;
+        let adopted = mcp_call_tool(&app, &session, Some(&agent), "adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "adopt-over-mcp", "repo_id": repo_id.as_uuid()})).await;
+        let out = &adopted["result"]["structuredContent"];
+        assert!(out.is_object(), "adopting over MCP failed: {adopted}");
+        let tasks = out["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1, "{adopted}");
+        assert_eq!(out["repository_change_status"], "IN_PROGRESS", "{adopted}");
+        // The adopted task is really in the repository's queue, linked to its checklist line.
+        let (linked,): (i64,) = sqlx::query_as("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND spec_change_task_id IS NOT NULL").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        assert_eq!(linked, 1);
+    }
+
     /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):
     /// the "два агента одного владельца" scenario, exercised for real
     /// over both REST and MCP -- two different agent grants owned by the
