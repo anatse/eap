@@ -186,7 +186,12 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap, Path((id,
         .bind(session_id).bind(actual.clone().map(|value| serde_json::json!(value))).bind(status).bind(&observed.reference.external_id).bind(&evidence).execute(&state.db_pool).await.ok();
     if matches!(status, "succeeded" | "failed" | "contaminated" | "unknown") { let _ = verification_lease::release(&state.db_pool, lease_id, status).await; }
     if let Ok(sha) = common::Oid::new(desired.get("code_sha").cloned().unwrap_or_default()) {
-        let _ = state.check_runs.upsert_check_run(repo_id, &sha, &format!("dev-verification/{environment}"), CheckStatus::Completed, conclusion, serde_json::json!({"session_id": session_id, "desired_versions": desired, "actual_versions": actual, "evidence": evidence}), observed.status_url.as_deref(), &[]).await;
+        let context = format!("dev-verification/{environment}");
+        if let Ok(check) = state.check_runs.upsert_check_run(repo_id, &sha, &context, CheckStatus::Completed, conclusion, serde_json::json!({"session_id": session_id, "desired_versions": desired, "actual_versions": actual, "evidence": evidence}), observed.status_url.as_deref(), &[]).await {
+            if let Err(error) = crate::rework::ensure_for_check(&state, repo_id, &sha, &check).await {
+                tracing::error!(%error, %repo_id, %sha, context = %context, "failed to create Dev verification rework task");
+            }
+        }
     }
     (StatusCode::OK, Json(StatusResponse { plan_id, environment, operation_id, status: status.into(), desired_versions: desired, actual_versions: actual, evidence })).into_response()
 }
