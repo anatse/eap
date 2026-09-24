@@ -6245,6 +6245,9 @@ rules:
         assert!(!skills[0]["required"].as_array().unwrap().iter().any(|p| p == "repo_id"), "omit_params must be honoured: {reply}");
         assert!(skills[0]["example_arguments"].get("query").is_some(), "{reply}");
         assert!(!skills[0]["summary"].as_str().unwrap().is_empty(), "{reply}");
+        // REQ-EAQ-004: over the real MCP surface the card also says when to call the tool and when not.
+        assert!(skills[0]["use_when"].as_str().unwrap().to_lowercase().contains("requirement"), "the requirement search must say it is for requirements: {reply}");
+        assert!(skills[0]["not_for"].as_str().is_some_and(|t| !t.is_empty()), "{reply}");
     }
 
     async fn stub_explore_model() -> std::net::SocketAddr {

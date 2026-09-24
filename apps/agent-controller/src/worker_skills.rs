@@ -47,6 +47,12 @@ pub fn parse_skills_profile(raw: &str) -> Result<Option<SkillsProfile>> {
 pub struct SkillCard {
     pub tool: String,
     pub summary: String,
+    /// When to call the tool and when not, written by the platform; absent for a
+    /// tool it has written none for.
+    #[serde(default)]
+    pub use_when: Option<String>,
+    #[serde(default)]
+    pub not_for: Option<String>,
     #[serde(default)]
     pub required: Vec<String>,
     #[serde(default)]
@@ -73,7 +79,8 @@ fn card_line(card: &SkillCard, form: SkillsForm) -> String {
     let mut arguments: Vec<String> = card.required.iter().map(|p| format!("{p} (required)")).collect();
     arguments.extend(card.optional.iter().map(|p| format!("{p} (optional)")));
     let arguments = if arguments.is_empty() { "none".to_owned() } else { arguments.join(", ") };
-    let mut line = format!("- {name}: {}. Arguments: {arguments}.", card.summary.trim_end_matches('.'));
+    let guidance: String = [card.use_when.as_deref(), card.not_for.as_deref()].into_iter().flatten().map(|text| format!(" {}", text.trim())).collect();
+    let mut line = format!("- {name}: {}.{guidance} Arguments: {arguments}.", card.summary.trim_end_matches('.'));
     if form == SkillsForm::JsonCall {
         // Built by hand: a JSON map would sort `arguments` before `name`,
         // and the model imitates the order it is shown.
@@ -154,7 +161,23 @@ mod tests {
     use super::*;
 
     fn card(tool: &str) -> SkillCard {
-        SkillCard { tool: tool.into(), summary: format!("Does {tool}."), required: vec!["query".into()], optional: vec!["limit".into()], example_arguments: json!({"query": "<query>"}) }
+        SkillCard { tool: tool.into(), summary: format!("Does {tool}."), use_when: None, not_for: None, required: vec!["query".into()], optional: vec!["limit".into()], example_arguments: json!({"query": "<query>"}) }
+    }
+
+    /// REQ-EAQ-004: the model reads when to call a tool and when not, from the
+    /// card the platform wrote; a card without guidance reads exactly as before.
+    #[test]
+    fn a_card_shows_when_to_call_the_tool_and_when_not_and_one_without_guidance_is_unchanged() {
+        let mut guided = card("semantic_search_specifications");
+        guided.use_when = Some("Use it for questions about requirements.".into());
+        guided.not_for = Some("Do not use it to look for code.".into());
+        let line = card_line(&guided, SkillsForm::JsonCall);
+        assert!(line.contains("Use it for questions about requirements."), "{line}");
+        assert!(line.contains("Do not use it to look for code."), "{line}");
+        assert!(line.find("Use it for questions").unwrap() < line.find("Arguments:").unwrap(), "the guidance comes before the arguments: {line}");
+        let plain = card_line(&card("x"), SkillsForm::JsonCall);
+        assert!(!plain.contains("Use it") && !plain.contains("Do not"), "{plain}");
+        assert_eq!(plain, r#"- mcp__x: Does x. Arguments: query (required), limit (optional). Call: {"name":"mcp__x","arguments":{"query":"<query>"}}"#);
     }
 
     fn profile(form: SkillsForm, max_chars: usize) -> SkillsProfile {
