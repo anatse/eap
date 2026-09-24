@@ -23,7 +23,10 @@
 #![allow(dead_code)]
 
 use crate::state::AppState;
+use auth::authz::{Action, Resource};
+use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
 use common::{Oid, RepoId, Result};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// One fact REQ-AIP-009's own acceptance scenario requires. Each variant
@@ -59,8 +62,9 @@ pub enum AcceptanceItem {
     /// structurally an independent resolve already -- this check does not
     /// re-verify that separately.
     ReviewResolved,
-    /// The spec_change this repository_change belongs to has been
-    /// archived.
+    /// The repository scope has reached the merged state.
+    MergedScope,
+    /// The spec_change this repository_change belongs to has been archived.
     Archived,
 }
 
@@ -74,6 +78,7 @@ impl AcceptanceItem {
             Self::ChecksGreen => "checks_green",
             Self::DevEvidence => "dev_evidence",
             Self::ReviewResolved => "review_resolved",
+            Self::MergedScope => "merged_scope",
             Self::Archived => "archived",
         }
     }
@@ -87,6 +92,7 @@ pub const ALL_ITEMS: [AcceptanceItem; 8] = [
     AcceptanceItem::ChecksGreen,
     AcceptanceItem::DevEvidence,
     AcceptanceItem::ReviewResolved,
+    AcceptanceItem::MergedScope,
     AcceptanceItem::Archived,
 ];
 
@@ -139,6 +145,17 @@ pub async fn evaluate(state: &AppState, repo_id: RepoId, repository_change_id: U
         Some((system_id, slug)) => state.spec.get_change(*system_id, slug).await.unwrap_or(None),
         None => None,
     };
+    let merged_scope = sqlx::query_scalar::<_, bool>("SELECT status = 'MERGED' FROM repository_change WHERE id = $1 AND repo_id = $2")
+        .bind(repository_change_id)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|e| common::Error::Other(e.to_string()))?
+        .unwrap_or(false);
+    if !merged_scope {
+        missing.push(AcceptanceItem::MergedScope);
+    }
+
     let has_real_proposal_body = stored_change.as_ref().is_some_and(|c| c.proposal.as_deref().is_some_and(|p| !p.trim().is_empty()) && !c.deltas.is_empty());
     if spec_commit.is_none() || !has_real_proposal_body {
         missing.push(AcceptanceItem::GeneratedProposal);
@@ -232,6 +249,175 @@ pub async fn evaluate(state: &AppState, repo_id: RepoId, repository_change_id: U
     }
 
     Ok(AcceptanceVerdict { missing })
+}
+
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HumanAcceptanceRequest {
+    pub conversation_session_id: Uuid,
+    pub intent_sha: String,
+    pub spec_sha: String,
+    pub commit_sha: String,
+    pub client_event_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HumanAcceptanceResponse {
+    pub accepted: bool,
+    pub missing: Vec<String>,
+    pub event_id: Option<Uuid>,
+}
+
+pub async fn evaluate_human_acceptance(
+    state: &AppState,
+    repo_id: RepoId,
+    repository_change_id: Uuid,
+    target: &HumanAcceptanceRequest,
+) -> Result<AcceptanceVerdict> {
+    let mut verdict = evaluate(state, repo_id, repository_change_id, Some(target.conversation_session_id)).await?;
+    verdict.missing.retain(|item| !matches!(
+        item,
+        AcceptanceItem::Archived | AcceptanceItem::DevEvidence | AcceptanceItem::ChecksGreen | AcceptanceItem::ReviewResolved
+    ));
+    let mut add_missing = |item| {
+        if !verdict.missing.contains(&item) {
+            verdict.missing.push(item);
+        }
+    };
+
+    let session = state.conversations.get_session(target.conversation_session_id).await.ok().flatten();
+    if session.as_ref().is_none_or(|s| s.repo_id != repo_id) {
+        add_missing(AcceptanceItem::DurableChat);
+    } else if session.as_ref().is_none_or(|s| s.intent_sha.as_deref() != Some(target.intent_sha.as_str())) {
+        add_missing(AcceptanceItem::IntentVersion);
+    } else if session.as_ref().is_none_or(|s| s.spec_sha.as_deref() != Some(target.spec_sha.as_str())) {
+        add_missing(AcceptanceItem::GeneratedProposal);
+    }
+
+    let exact_provenance: Option<String> = sqlx::query_scalar(
+        "SELECT commit_sha FROM agent_provenance
+         WHERE repository_change_id = $1 AND commit_sha = $2 AND merge_request_id IS NOT NULL
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(repository_change_id)
+    .bind(target.commit_sha.trim())
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|e| common::Error::Other(e.to_string()))?;
+    if exact_provenance.is_none() {
+        add_missing(AcceptanceItem::RealCodeDiff);
+    }
+
+    let checks_green = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM mr_status_check WHERE repo_id = $1 AND sha = $2 AND conclusion = 'success'",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(target.commit_sha.trim())
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|e| common::Error::Other(e.to_string()))? > 0
+        && sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM mr_status_check
+             WHERE repo_id = $1 AND sha = $2 AND (conclusion IS NULL OR conclusion <> 'success')",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(target.commit_sha.trim())
+        .fetch_one(&state.db_pool)
+        .await
+        .map_err(|e| common::Error::Other(e.to_string()))? == 0;
+    if !checks_green {
+        add_missing(AcceptanceItem::ChecksGreen);
+    }
+
+    let dev_verified = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM dev_verification_session d
+         JOIN spec_execution_plan p ON p.id = d.execution_plan_id
+         WHERE p.spec_change_id = (SELECT spec_change_id FROM repository_change WHERE id = $1 AND repo_id = $2)
+           AND d.repo_id = $2 AND d.status = 'succeeded'
+           AND d.actual_versions IS NOT NULL AND d.actual_versions = d.desired_versions
+           AND d.actual_versions::text LIKE '%' || $3 || '%'",
+    )
+    .bind(repository_change_id)
+    .bind(repo_id.as_uuid())
+    .bind(target.commit_sha.trim())
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|e| common::Error::Other(e.to_string()))? > 0;
+    if !dev_verified {
+        add_missing(AcceptanceItem::DevEvidence);
+    }
+
+    let unresolved_blocking = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM commit_comment c
+         WHERE c.category = 'issue' AND c.severity = 'blocking' AND c.review_state <> 'resolved'
+           AND c.mr_id IN (SELECT merge_request_id FROM agent_provenance WHERE repository_change_id = $1 AND merge_request_id IS NOT NULL)",
+    )
+    .bind(repository_change_id)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|e| common::Error::Other(e.to_string()))? > 0;
+    if unresolved_blocking {
+        add_missing(AcceptanceItem::ReviewResolved);
+    }
+
+    Ok(verdict)
+}
+
+pub async fn accept_change(
+    State(state): State<AppState>,
+    Path((repo_uuid, change_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(request): Json<HumanAcceptanceRequest>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match crate::authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await {
+        return crate::authn::forbidden(error);
+    }
+    if request.client_event_id.trim().is_empty()
+        || request.intent_sha.trim().is_empty()
+        || request.spec_sha.trim().is_empty()
+        || request.commit_sha.trim().is_empty()
+    {
+        return (StatusCode::BAD_REQUEST, "acceptance requires client_event_id, intent_sha, spec_sha and commit_sha").into_response();
+    }
+    if let Ok(events) = state.conversations.list_events(request.conversation_session_id, 0, 500).await {
+        if let Some(existing) = events.into_iter().find(|event| event.client_event_id == request.client_event_id) {
+            return (StatusCode::OK, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(existing.id) })).into_response();
+        }
+    }
+    let verdict = match evaluate_human_acceptance(&state, repo_id, change_id, &request).await {
+        Ok(verdict) => verdict,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    };
+    if !verdict.accepted() {
+        return (StatusCode::CONFLICT, Json(HumanAcceptanceResponse {
+            accepted: false,
+            missing: verdict.missing.iter().map(AcceptanceItem::as_str).collect(),
+            event_id: None,
+        })).into_response();
+    }
+    let payload = serde_json::json!({
+        "action": "acceptance",
+        "repository_change_id": change_id,
+        "intent_sha": request.intent_sha,
+        "spec_sha": request.spec_sha,
+        "commit_sha": request.commit_sha,
+    });
+    let (event, _) = match state.conversations.append_event(metadata::NewConversationEvent {
+        session_id: request.conversation_session_id,
+        client_event_id: request.client_event_id,
+        kind: "request".to_string(),
+        actor_subject: claims.subject,
+        payload,
+    }).await {
+        Ok(result) => result,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    };
+    (StatusCode::CREATED, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(event.id) })).into_response()
 }
 
 /// `sha` names a commit that really resolves in `repo_id`'s own history --
