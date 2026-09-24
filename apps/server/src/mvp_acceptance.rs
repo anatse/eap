@@ -25,7 +25,9 @@
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
-use common::{Oid, RepoId, Result};
+use chrono::Utc;
+use common::{Error, Oid, RepoId, Result};
+use git::{FileMode, FileOp, Signature};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -400,6 +402,11 @@ pub async fn accept_change(
             event_id: None,
         })).into_response();
     }
+    // Archive before recording acceptance so a crash cannot leave a durable
+    // acceptance event whose OpenSpec change was never synchronized.
+    if let Err(error) = sync_and_archive_spec_change(&state, change_id, repo_id).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    }
     let payload = serde_json::json!({
         "action": "acceptance",
         "repository_change_id": change_id,
@@ -418,6 +425,117 @@ pub async fn accept_change(
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     };
     (StatusCode::CREATED, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(event.id) })).into_response()
+}
+
+/// Move an accepted OpenSpec change into the archive on the SPEC repository.
+async fn sync_and_archive_spec_change(state: &AppState, repository_change_id: Uuid, implementation_repo_id: RepoId) -> Result<Oid> {
+    let row: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT sc.repo_id, sc.slug
+         FROM repository_change rc
+         JOIN spec_change sc ON sc.id = rc.spec_change_id
+         WHERE rc.id = $1 AND rc.repo_id = $2",
+    )
+    .bind(repository_change_id)
+    .bind(implementation_repo_id.as_uuid())
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|e| Error::Other(format!("failed to resolve the accepted OpenSpec change: {e}")))?;
+
+    let Some((spec_repo_uuid, slug)) = row else {
+        return Err(Error::Other("accepted repository change not found".to_string()));
+    };
+    let spec_repo_id = RepoId::new(spec_repo_uuid);
+    let branch = state
+        .git_backend
+        .resolve_head(spec_repo_id)
+        .await?
+        .ok_or_else(|| Error::Other("OpenSpec repository has no default branch".to_string()))?;
+    let tip = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), spec_repo_id, &branch)
+        .await?;
+
+    let active_prefix = format!("openspec/changes/{slug}");
+    let active_prefix_with_slash = format!("{active_prefix}/");
+    let active_files: Vec<String> = state
+        .git_backend
+        .list_files_with_sizes(spec_repo_id, tip.clone())
+        .await?
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| path.starts_with(&active_prefix_with_slash))
+        .collect();
+
+    let archive_parent = "openspec/changes/archive";
+    let archive_entries = state.git_backend.list_tree(spec_repo_id, tip.clone(), archive_parent).await?.unwrap_or_default();
+    let archived_dir = archive_entries.iter().find(|entry| {
+        entry.is_dir
+            && spec::parse_archived_dir_name(&entry.name).is_some_and(|(_, archived_slug)| archived_slug == slug)
+    }).map(|entry| format!("{archive_parent}/{}", entry.name));
+
+    if active_files.is_empty() {
+        let Some(archived_dir) = archived_dir else {
+            return Err(Error::Other(format!("accepted OpenSpec change {slug:?} has neither active nor archived files")));
+        };
+        let commit = state.git_backend.commit_log_page(spec_repo_id, tip.clone(), 1).await?
+            .into_iter().next().ok_or_else(|| Error::Other("archived OpenSpec tip is not a real commit".to_string()))?;
+        let old = commit.parents.first().cloned().unwrap_or_else(|| Oid::new("0".repeat(40)).expect("zero oid is valid"));
+        let payload = serde_json::json!(events::RepositoryUpdated {
+            repo: spec_repo_id.to_string(),
+            r#ref: format!("refs/heads/{branch}"),
+            old: old.to_string(),
+            new: tip.to_string(),
+        });
+        outbox::record_event(&state.db_pool, spec_repo_uuid, events::REPOSITORY_UPDATED_TOPIC, &spec_repo_uuid.to_string(), &payload)
+            .await
+            .map_err(|e| Error::Other(format!("failed to enqueue idempotent OpenSpec sync: {e}")))?;
+        tracing::info!(repository_change_id = %repository_change_id, slug = %slug, archive = %archived_dir, "OpenSpec archive already present; sync re-enqueued");
+        return Ok(tip);
+    }
+
+    if archived_dir.is_some() {
+        return Err(Error::Other(format!("OpenSpec change {slug:?} exists both active and archived")));
+    }
+
+    let archive_dir = format!("{archive_parent}/{}-{slug}", Utc::now().date_naive().format("%Y-%m-%d"));
+    let mut operations = Vec::with_capacity(active_files.len() * 2);
+    for path in active_files {
+        let content = state.git_backend.read_blob_at_path(spec_repo_id, tip.clone(), &path).await?
+            .ok_or_else(|| Error::Other(format!("OpenSpec file disappeared while archiving: {path}")))?;
+        let relative = path.strip_prefix(&active_prefix_with_slash)
+            .ok_or_else(|| Error::Other(format!("invalid OpenSpec active path: {path}")))?;
+        operations.push(FileOp::Write {
+            path: format!("{archive_dir}/{relative}"),
+            mode: FileMode::Regular,
+            content,
+        });
+        operations.push(FileOp::Delete { path });
+    }
+
+    let archive_tree = state.git_backend.write_tree_with_files(spec_repo_id, tip.clone(), &operations).await?;
+    let archive_commit = state.git_backend.create_commit(
+        spec_repo_id,
+        archive_tree,
+        std::slice::from_ref(&tip),
+        Signature { name: "Platform".to_string(), email: "platform@platform.invalid".to_string() },
+        &format!("archive OpenSpec change {slug}"),
+    ).await?;
+    state.git_backend.update_ref(
+        spec_repo_id,
+        &format!("refs/heads/{branch}"),
+        tip.clone(),
+        archive_commit.clone(),
+    ).await?;
+
+    let payload = serde_json::json!(events::RepositoryUpdated {
+        repo: spec_repo_id.to_string(),
+        r#ref: format!("refs/heads/{branch}"),
+        old: tip.to_string(),
+        new: archive_commit.to_string(),
+    });
+    outbox::record_event(&state.db_pool, spec_repo_uuid, events::REPOSITORY_UPDATED_TOPIC, &spec_repo_uuid.to_string(), &payload)
+        .await
+        .map_err(|e| Error::Other(format!("failed to enqueue OpenSpec archive sync: {e}")))?;
+    tracing::info!(repository_change_id = %repository_change_id, slug = %slug, commit = %archive_commit, "OpenSpec change archived");
+    Ok(archive_commit)
 }
 
 /// `sha` names a commit that really resolves in `repo_id`'s own history --
