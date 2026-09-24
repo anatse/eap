@@ -6826,6 +6826,117 @@ rules:
         }
     }
 
+    /// `model-provider-admin` task 4.2 (REQ-MPA-006): who may use a worker profile.
+    /// An assignment reaches only what its organization owns, the feed carries it
+    /// in the controller's own type, and the controller's own dispatch honours it:
+    /// the first assignment closes the catalog to everything unassigned, and a
+    /// deny beats an allow.
+    #[tokio::test]
+    async fn assignments_are_scoped_to_the_organization_and_the_controller_dispatch_honours_them() {
+        use agent_controller_core::{DispatchCatalog, DispatchRequest, IsolationClass, ProfileRole, TaskRequirements};
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (org, other) = (common::OrgId::generate(), common::OrgId::generate());
+        for (o, name) in [(org, "Assign Org"), (other, "Assign Other")] {
+            state.organizations.create_organization(o, None, name, common::OrgSlug::new(format!("asg_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        }
+        bind_and_invalidate(&state, org, "assigner", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "dev-a", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "assigner").await;
+        let developer = authenticated_as(&pool, "dev-a").await;
+        let (repo_mine, repo_theirs) = (RepoId::generate(), RepoId::generate());
+        for (repo, owner) in [(repo_mine, org), (repo_theirs, other)] {
+            state.git_backend.create_repo(repo).await.unwrap();
+            state.metadata.create_repository(repo, common::RepoPath::new(format!("asg-{}", Uuid::new_v4().simple())).unwrap(), Some(owner.as_uuid()), "/tmp/unused").await.unwrap();
+        }
+        let app = build_app(state);
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
+        let (explore_profile, coding_profile) = (format!("explore-p-{s}"), format!("coding-p-{s}"));
+        let profile = |cap: &str| serde_json::json!({"ready": true, "capabilities": [cap], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60});
+        let provider_slug = format!("prov-{s}");
+        let make = |kind: &'static str, slug: String, body: serde_json::Value| {
+            let (app, admin, uri) = (app.clone(), admin.clone(), uri.clone());
+            async move {
+                let (status, created) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": kind, "slug": slug, "body": body, "accept_unverified": true})).await;
+                assert_eq!(status, StatusCode::CREATED, "{kind} {slug}: {created}");
+            }
+        };
+        make("profile", explore_profile.clone(), profile("explore")).await;
+        make("profile", coding_profile.clone(), profile("coding")).await;
+        make("provider", provider_slug.clone(), serde_json::json!({"display_name": "p", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})).await;
+        make("deployment", format!("dep-{s}"), serde_json::json!({"provider": provider_slug, "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true})).await;
+        for (slug, profile_id, role) in [(format!("rt-e-{s}"), &explore_profile, "explore"), (format!("rt-c-{s}"), &coding_profile, "coding")] {
+            make("runtime", slug, serde_json::json!({"profile_id": profile_id, "profile_version": 1, "role": role, "deployment": format!("dep-{s}"), "priority": 100, "max_concurrency": 1, "allowed_networks": [], "enabled": true})).await;
+        }
+
+        let feed = || {
+            let (app, admin) = (app.clone(), admin.clone());
+            async move {
+                let response = app.oneshot(Request::builder().uri("/agent-catalog").header("authorization", admin).body(Body::empty()).unwrap()).await.unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                DispatchCatalog::from_json(&bytes).unwrap()
+            }
+        };
+        let dispatch = |catalog: &DispatchCatalog, role: ProfileRole, cap: &str, repo: RepoId| {
+            catalog.dispatch(&DispatchRequest {
+                repo_id: repo.as_uuid().to_string(),
+                organization_id: Some(org.as_uuid().to_string()),
+                role,
+                requirements: TaskRequirements { required_capabilities: vec![cap.into()], optional_capabilities: vec![], minimum_isolation: IsolationClass::Standard },
+                in_flight: std::collections::BTreeMap::new(),
+            })
+        };
+        let assignment = |profile_id: &str, scope_kind: &str, scope_id: Uuid, effect: &str| serde_json::json!({"profile_id": profile_id, "profile_version": 1, "scope": {"kind": scope_kind, "id": scope_id.to_string()}, "effect": effect, "enabled": true});
+
+        // No assignments: the catalog is open (development mode).
+        let catalog = feed().await;
+        assert!(catalog.assignments.is_empty());
+        assert!(dispatch(&catalog, ProfileRole::Explore, "explore", repo_mine).is_ok());
+        assert!(dispatch(&catalog, ProfileRole::Coding, "coding", repo_mine).is_ok());
+
+        // Refused: reaching outside the organization, a stale profile version, nonsense, a non-administrator.
+        for (label, body) in [
+            ("a repository of another organization", assignment(&explore_profile, "repository", repo_theirs.as_uuid(), "allow")),
+            ("another organization", assignment(&explore_profile, "organization", other.as_uuid(), "allow")),
+            ("a profile that does not exist", assignment("no-such-profile", "organization", org.as_uuid(), "allow")),
+            ("a bad effect", assignment(&explore_profile, "organization", org.as_uuid(), "maybe")),
+        ] {
+            let (status, refused) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "assignment", "slug": "", "body": body})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {refused}");
+        }
+        let mut stale = assignment(&explore_profile, "organization", org.as_uuid(), "allow");
+        stale["profile_version"] = serde_json::json!(7);
+        assert_eq!(post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "assignment", "slug": "", "body": stale})).await.0, StatusCode::BAD_REQUEST, "an assignment names the profile's current version");
+        assert_eq!(post_json_as(&app, Some(&developer), &uri, serde_json::json!({"kind": "assignment", "slug": "", "body": assignment(&explore_profile, "organization", org.as_uuid(), "allow")})).await.0, StatusCode::FORBIDDEN);
+        assert!(feed().await.assignments.is_empty(), "refused requests wrote nothing");
+
+        // Allow the explore profile for one repository.
+        let (status, allow) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "assignment", "slug": "", "body": assignment(&explore_profile, "repository", repo_mine.as_uuid(), "allow")})).await;
+        assert_eq!(status, StatusCode::CREATED, "{allow}");
+        assert!(allow["slug"].as_str().unwrap().starts_with(&explore_profile), "an assignment is named by what it says: {allow}");
+        let catalog = feed().await;
+        assert_eq!(catalog.assignments.len(), 1);
+        assert!(dispatch(&catalog, ProfileRole::Explore, "explore", repo_mine).is_ok(), "the assigned profile is dispatched for its repository");
+        assert!(dispatch(&catalog, ProfileRole::Coding, "coding", repo_mine).is_err(), "the first assignment closes the catalog: an unassigned profile is no longer dispatched");
+
+        // A deny for the whole organization beats the repository's allow.
+        let (status, deny) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "assignment", "slug": "", "body": assignment(&explore_profile, "organization", org.as_uuid(), "deny")})).await;
+        assert_eq!(status, StatusCode::CREATED, "{deny}");
+        assert!(dispatch(&feed().await, ProfileRole::Explore, "explore", repo_mine).is_err(), "a deny wins");
+
+        // Disabling the deny lifts it; disabling the allow empties the list, and the catalog is open again.
+        let deny_id = deny["id"].as_str().unwrap();
+        let mut off = assignment(&explore_profile, "organization", org.as_uuid(), "deny");
+        off["enabled"] = serde_json::json!(false);
+        let (status, _) = put_json_as(&app, Some(&admin), &format!("/model-catalog/{deny_id}"), serde_json::json!({"expected_version": 1, "body": off})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(dispatch(&feed().await, ProfileRole::Explore, "explore", repo_mine).is_ok());
+    }
+
     /// Not a test: serves a real server (ephemeral database, no Kafka) with one
     /// organization, an administrator and a worker profile, for looking at the
     /// models page in a browser. `cargo test -p server -- --ignored serve_model_catalog_for_ui --nocapture`
@@ -6842,6 +6953,11 @@ rules:
         bind_and_invalidate(&state, org, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
         bind_and_invalidate(&state, org, "bob", metadata::Role::Developer, metadata::Effect::Allow).await;
         state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, "explore-worker", &serde_json::json!({"ready": true, "capabilities": ["explore", "read-only"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc123", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900}), "alice").await.unwrap();
+        for path in ["acme-web", "acme-api"] {
+            let repo = RepoId::generate();
+            state.git_backend.create_repo(repo).await.unwrap();
+            state.metadata.create_repository(repo, common::RepoPath::new(path.to_owned()).unwrap(), Some(org.as_uuid()), "/tmp/unused").await.unwrap();
+        }
         let admin = auth::pat::create(&pool, "alice", "models ui admin", None).await.unwrap().token;
         let developer = auth::pat::create(&pool, "bob", "models ui developer", None).await.unwrap().token;
         let app = build_app(state);

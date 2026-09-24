@@ -8,7 +8,7 @@
 
 use crate::{authn, state::AppState};
 use agent_controller_core::{
-    AgentProfile, DispatchCatalog, IsolationClass, ModelDeployment, ProfileRole, ProfileRuntime, SecretRef, SkillProfile,
+    AgentProfile, DispatchCatalog, IsolationClass, ModelDeployment, ProfileAssignment, ProfileAssignmentEffect, ProfileAssignmentScope, ProfileRole, ProfileRuntime, SecretRef, SkillProfile,
 };
 use auth::authz::{Action, Resource};
 use axum::{
@@ -107,7 +107,23 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
         })
         .collect();
 
-    DispatchCatalog { profiles, deployments, runtimes, assignments: Vec::new() }
+    // Once one assignment exists the controller treats the list as closed by
+    // default: only assigned profiles are dispatched. Disabled ones are absent.
+    let assignments = of(CatalogKind::Assignment)
+        .filter(|e| flag(&e.body, "enabled"))
+        .filter_map(|e| {
+            let scope = e.body.get("scope")?;
+            let id = text(scope, "id");
+            Some(ProfileAssignment {
+                profile_id: text(&e.body, "profile_id"),
+                profile_version: number(&e.body, "profile_version") as u32,
+                scope: if text(scope, "kind") == "repository" { ProfileAssignmentScope::Repository { repo_id: id } } else { ProfileAssignmentScope::Organization { organization_id: id } },
+                effect: if text(&e.body, "effect") == "deny" { ProfileAssignmentEffect::Deny } else { ProfileAssignmentEffect::Allow },
+            })
+        })
+        .collect();
+
+    DispatchCatalog { profiles, deployments, runtimes, assignments }
 }
 
 /// The ETag: a digest of exactly what this caller would be served -- the
