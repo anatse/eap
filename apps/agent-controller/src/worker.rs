@@ -544,7 +544,7 @@ fn normalize_tool_schema(schema: Value) -> Value {
 }
 
 fn worker_mcp_tool_allowed(name: &str) -> bool {
-    matches!(name, "mcp__get_working_agreement" | "mcp__transition_agent_run")
+    matches!(name, "mcp__get_working_agreement" | "mcp__transition_agent_run" | "mcp__request_clarification")
 }
 
 fn mcp_application_error(result: &Value) -> Option<String> {
@@ -587,6 +587,13 @@ fn bind_working_agreement_identity(arguments: &mut Value, repo_id: &str, base_re
     // Both values belong to the runtime and must not be model-controlled.
     arguments.insert("repo_id".into(), Value::String(repo_id.to_owned()));
     arguments.insert("ref".into(), Value::String(base_ref.to_owned()));
+}
+
+fn bind_clarification_checkpoint(arguments: &mut Value, checkpoint_id: &str) {
+    let Value::Object(arguments) = arguments else {
+        return;
+    };
+    arguments.insert("checkpoint_id".into(), Value::String(checkpoint_id.to_owned()));
 }
 
 struct McpBridge {
@@ -793,7 +800,7 @@ impl Worker {
         let mut messages = vec![
             json!({
                 "role": "system",
-                "content": format!("You are a coding agent inside an ephemeral, sandboxed Kubernetes Job. The task prompt may be written in Russian or another language; understand and execute it, and never refuse solely because of its language. First call mcp__get_working_agreement with repo_id {} and follow the returned rules. Use only tool names and identifiers actually provided; never invent them. Runtime identifiers: repo_id={}, agent_run_id={}, task_id={}. Use workspace tools to inspect and modify files. Every workspace path must be relative to /workspace: pass `app.py`, never `/workspace/app.py` or any absolute path. Use MCP tools for platform context and traceability. If the task requires waiting for a human, the transition is mandatory: before any final text or verification call mcp__transition_agent_run with exactly {{\"repo_id\":\"{}\",\"run_id\":\"{}\",\"status\":\"waiting_human\",\"summary\":\"<concise reason>\"}}. The worker checkpoints and exits automatically after that call; do not mark the task completed and do not replace this call with explanatory prose. Never claim success without making or verifying the requested artifact.", self.config.repository_id, self.config.repository_id, self.config.agent_run_id, self.config.agent_task_id, self.config.repository_id, self.config.agent_run_id)
+                "content": format!("You are a coding agent inside an ephemeral, sandboxed Kubernetes Job. The task prompt may be written in Russian or another language; understand and execute it, and never refuse solely because of its language. First call mcp__get_working_agreement with repo_id {} and follow the returned rules. Use only tool names and identifiers actually provided; never invent them. Runtime identifiers: repo_id={}, agent_run_id={}, task_id={}. Use workspace tools to inspect and modify files. Every workspace path must be relative to /workspace: pass `app.py`, never `/workspace/app.py` or any absolute path. Use MCP tools for platform context and traceability. If the approved intent or specification is missing or contradictory, do not silently reinterpret it: first create a checkpoint, then call mcp__request_clarification with the exact session/version and a concrete question plus proposed diff. The platform blocks the task, records the proposal, revokes this run grant and stops the Job. For ordinary human waiting, before any final text or verification call mcp__transition_agent_run with exactly {{\"repo_id\":\"{}\",\"run_id\":\"{}\",\"status\":\"waiting_human\",\"summary\":\"<concise reason>\"}}. The worker checkpoints and exits automatically after either call; do not mark the task completed and do not replace these calls with explanatory prose. Never claim success without making or verifying the requested artifact.", self.config.repository_id, self.config.repository_id, self.config.agent_run_id, self.config.agent_task_id, self.config.repository_id, self.config.agent_run_id)
             }),
             json!({ "role": "user", "content": self.config.task_prompt }),
         ];
@@ -844,6 +851,7 @@ impl Worker {
                 let waiting_for_human = call.name == "mcp__transition_agent_run"
                     && arguments.get("status").and_then(Value::as_str)
                         == Some("waiting_human");
+                let requesting_clarification = call.name == "mcp__request_clarification";
                 if waiting_for_human {
                     bind_wait_transition_identity(
                         &mut arguments,
@@ -851,6 +859,14 @@ impl Worker {
                         &self.config.agent_run_id,
                     );
                     self.checkpoint_workspace("waiting for human feedback").await?;
+                }
+                let clarification_checkpoint = if requesting_clarification {
+                    Some(self.checkpoint_workspace("clarification requested").await?)
+                } else {
+                    None
+                };
+                if let Some(checkpoint_id) = clarification_checkpoint.as_deref() {
+                    bind_clarification_checkpoint(&mut arguments, checkpoint_id);
                 }
                 let result = if call.name.starts_with("mcp__")
                     && !worker_mcp_tool_allowed(&call.name)
@@ -876,6 +892,12 @@ impl Worker {
                     .err()
                     .map(|error| truncate(&error.to_string()));
                 let value = result.unwrap_or_else(|error| json!({ "error": error.to_string() }));
+                if requesting_clarification && ok {
+                    self.emit(HarnessEvent::WaitingForHuman {
+                        summary: "clarification request recorded; task is blocked until the approved intent is updated".to_owned(),
+                    });
+                    return Ok(());
+                }
                 if waiting_for_human && ok {
                     self.emit(HarnessEvent::WaitingForHuman {
                         summary: value["summary"]
@@ -1044,7 +1066,7 @@ impl Worker {
     /// Persists the filesystem state required to recreate this checkout after
     /// a Pod loss. Untracked files are included because a coding task normally
     /// creates new files before the final Git commit.
-    async fn checkpoint_workspace(&mut self, reason: &str) -> Result<()> {
+    async fn checkpoint_workspace(&mut self, reason: &str) -> Result<String> {
         let base = self.run_sandbox_command(&["git".into(), "rev-parse".into(), "HEAD".into()]).await?;
         if base["exit_code"].as_i64() != Some(0) {
             bail!("cannot determine checkpoint base: {}", base["output"]);
@@ -1097,7 +1119,7 @@ impl Worker {
         let id = structured_result(&checkpoint).get("id").and_then(Value::as_str)
             .ok_or_else(|| anyhow!("create_checkpoint returned no id"))?;
         self.emit(HarnessEvent::CheckpointPublished { id: id.to_owned(), reason: reason.to_owned() });
-        Ok(())
+        Ok(id.to_owned())
     }
 
     async fn report_terminal(&mut self, status: &str, summary: &str, outcome: &str) -> Result<()> {
@@ -1471,6 +1493,7 @@ mod tests {
     fn managed_worker_exposes_only_working_agreement_and_wait_transition_mcp_tools() {
         assert!(worker_mcp_tool_allowed("mcp__get_working_agreement"));
         assert!(worker_mcp_tool_allowed("mcp__transition_agent_run"));
+        assert!(worker_mcp_tool_allowed("mcp__request_clarification"));
         assert!(!worker_mcp_tool_allowed("mcp__submit_review"));
         assert!(!worker_mcp_tool_allowed("mcp__submit_conversation_action"));
         assert!(!worker_mcp_tool_allowed("mcp__complete_task"));

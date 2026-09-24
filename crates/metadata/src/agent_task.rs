@@ -202,6 +202,11 @@ pub trait AgentTaskRepository: Send + Sync {
     /// specifically-worded case).
     async fn claim(&self, id: Uuid, claimant: &str) -> Result<AgentTask>;
 
+    /// `in_progress -> blocked`, clearing the active claim. This is used when
+    /// an execution cannot safely continue until a human clarifies the
+    /// approved intent; it is idempotent for an already-blocked task.
+    async fn block(&self, id: Uuid, claimant: &str) -> Result<AgentTask>;
+
     /// `in_progress -> open`, clearing `claimed_by`/`claimed_at`.
     /// `Conflict` if not `in_progress`, or if `claimed_by` isn't
     /// `claimant` (only the current claimant may release their own
@@ -598,6 +603,17 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         }
     }
 
+    async fn block(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
+        let query = format!("UPDATE agent_task SET status = 'blocked', claimed_by = NULL, claimed_at = NULL, updated_at = now() \
+             WHERE id = $1 AND ((status = 'in_progress' AND claimed_by = $2) OR status = 'blocked') \
+             RETURNING {TASK_COLUMNS}");
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_task(row),
+            None => Err(claim_conflict_reason(&self.pool, id, claimant, "be blocked").await),
+        }
+    }
+
     async fn release(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
         let query = format!("UPDATE agent_task SET status = 'open', claimed_by = NULL, claimed_at = NULL, updated_at = now() \
              WHERE id = $1 AND status = 'in_progress' AND claimed_by = $2 \
@@ -961,6 +977,23 @@ mod tests {
             Error::Conflict(msg) => assert!(msg.contains("claimed by someone else"), "got {msg:?}"),
             other => panic!("expected Conflict, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn block_releases_the_claim_and_is_idempotent_for_the_blocked_task() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        tasks.claim(t.id, "agent-a").await.unwrap();
+
+        let blocked = tasks.block(t.id, "agent-a").await.unwrap();
+        assert_eq!(blocked.status, AgentTaskStatus::Blocked);
+        assert!(blocked.claimed_by.is_none());
+        assert!(blocked.claimed_at.is_none());
+
+        let repeated = tasks.block(t.id, "agent-a").await.unwrap();
+        assert_eq!(repeated.status, AgentTaskStatus::Blocked);
     }
 
     #[tokio::test]
