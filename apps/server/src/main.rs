@@ -10348,4 +10348,122 @@ rules:
             assert_eq!(child_count, 1, "concurrent resume must create exactly one child run");
         }
     }
+
+    #[tokio::test]
+    async fn merged_approved_proposal_reconciles_once_after_repeated_delivery() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let system_id = common::OrgId::generate();
+        state.organizations.create_organization(
+            system_id, None, "Proposal adoption test system",
+            common::OrgSlug::new(format!("proposal_test_{}", Uuid::new_v4().simple())).unwrap(),
+        ).await.unwrap();
+        state.organizations.update_project_fields(system_id, metadata::OrgKind::System, None).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        let bare_path = state.storage.repo_dir(repo_id);
+        state.metadata.create_repository(
+            repo_id,
+            common::RepoPath::new(format!("proposal-adoption-{}", Uuid::new_v4().simple())).unwrap(),
+            Some(system_id.as_uuid()),
+            &bare_path.to_string_lossy(),
+        ).await.unwrap();
+        bind_and_invalidate(&state, system_id, "human-reviewer", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let checkout = tempfile::tempdir().unwrap();
+        let checkout_path = checkout.path().to_string_lossy().into_owned();
+        run_git(&["init", "-b", "main"], &checkout_path).await;
+        run_git(&["config", "user.name", "Integration Test"], &checkout_path).await;
+        run_git(&["config", "user.email", "integration@example.invalid"], &checkout_path).await;
+        run_git(&["commit", "--allow-empty", "-m", "initial"], &checkout_path).await;
+        let bare_url = bare_path.to_string_lossy().into_owned();
+        run_git(&["remote", "add", "origin", &bare_url], &checkout_path).await;
+        run_git(&["push", "origin", "HEAD:refs/heads/main"], &checkout_path).await;
+        let base_sha = rev_parse(&checkout_path, "HEAD").await;
+
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+            .bind(repo_id.as_uuid()).bind(system_id.as_uuid()).bind("fixture-spec-sha")
+            .execute(&pool).await.unwrap();
+        let slug = format!("approved-change-{}", Uuid::new_v4().simple());
+        state.spec.replace_changes(repo_id, system_id.as_uuid(), &[spec::ParsedChangeInput {
+            slug: slug.clone(),
+            title: Some("Approved implementation".to_string()),
+            proposal: Some("Implement one real task".to_string()),
+            created_from_sha: base_sha.clone(),
+            archived_at: None,
+            repository_ids: vec![repo_id.as_uuid()],
+            deltas: vec![],
+            tasks: vec![spec::ChangeTask {
+                section: Some("Implementation".to_string()), number: Some("1.1".to_string()),
+                text: "Implement the accepted behavior".to_string(), done: false, id: None,
+            }],
+        }]).await.unwrap();
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+            .bind(system_id.as_uuid()).bind(&slug).fetch_one(&pool).await.unwrap();
+
+        let intent_sha = "intent-version-1";
+        let spec_sha = "spec-version-1";
+        let session = state.conversations.create_session(metadata::NewConversationSession {
+            repo_id, subject: "human-reviewer".to_string(), title: Some("Approve implementation".to_string()),
+            intent_sha: Some(intent_sha.to_string()), spec_sha: Some(spec_sha.to_string()),
+        }).await.unwrap();
+        state.conversations.approve_version(
+            session.id, intent_sha, spec_sha, intent_sha, spec_sha, "human-reviewer", "approval-1", None,
+            &serde_json::json!({}), &[],
+        ).await.unwrap();
+
+        let branch = format!("agent/proposal/{}/{}", session.id, slug);
+        let base_oid = common::Oid::new(base_sha).unwrap();
+        let tree = state.git_backend.write_tree_with_files(repo_id, base_oid.clone(), &[git::FileOp::Write {
+            path: "openspec/changes/accepted/proposal.md".to_string(), mode: git::FileMode::Regular,
+            content: b"approved proposal
+".to_vec(),
+        }]).await.unwrap();
+        let approved_commit = state.git_backend.create_commit(
+            repo_id, tree, &[base_oid.clone()],
+            git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
+            "approved proposal",
+        ).await.unwrap();
+        state.git_backend.update_ref(
+            repo_id, &format!("refs/heads/{branch}"), common::Oid::new("0".repeat(40)).unwrap(), approved_commit.clone(),
+        ).await.unwrap();
+
+        let mr_id = Uuid::new_v4();
+        state.merge_requests.create(
+            mr_id, repo_id, "main", repo_id, &branch, "Approved implementation", "", "human-reviewer", false, None,
+        ).await.unwrap();
+        state.conversations.append_event(metadata::NewConversationEvent {
+            session_id: session.id, client_event_id: "proposal-created".to_string(), kind: "provenance".to_string(),
+            actor_subject: "human-reviewer".to_string(), payload: serde_json::json!({
+                "action": "proposal_created", "session_id": session.id, "branch": branch,
+                "commit": approved_commit.to_string(), "merge_request_id": mr_id,
+                "intent_sha": intent_sha, "spec_sha": spec_sha
+            }),
+        }).await.unwrap();
+        let human = authenticated_as(&pool, "human-reviewer").await;
+        let app = build_app(state.clone());
+        let (merge_status, merge_response) = post_json_as(
+            &app,
+            Some(&human),
+            &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge"),
+            serde_json::json!({}),
+        ).await;
+        assert_eq!(merge_status, StatusCode::OK, "the normal Merge Gate and merge route must perform this proposal merge: {merge_response}");
+        assert_eq!(merge_response["status"], "merged");
+
+        // Re-delivery (or restart recovery) must be safe after any prior partial progress.
+        crate::proposal_adoption::reconcile_merged_proposal(&state, mr_id).await.unwrap();
+        crate::proposal_adoption::reconcile_merged_proposal(&state, mr_id).await.unwrap();
+
+        let plan_count: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1")
+            .bind(spec_change_id).fetch_one(&pool).await.unwrap();
+        let task_count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1)")
+            .bind(spec_change_id).fetch_one(&pool).await.unwrap();
+        let dispatch_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM outbox WHERE topic = $1 AND event_key = (SELECT id::text FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $2) LIMIT 1) AND payload->>'old_status' = 'created' AND payload->>'new_status' = 'open'",
+        ).bind(events::TASK_STATUS_CHANGED_TOPIC).bind(spec_change_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(plan_count, 1, "reconciliation must create one immutable execution plan");
+        assert_eq!(task_count, 1, "reconciliation must adopt the checklist item once");
+        assert_eq!(dispatch_count, 1, "reconciliation must publish one claimable-task dispatch event");
+    }
 }
