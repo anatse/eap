@@ -267,6 +267,20 @@ impl Worker {
             workspace: "(none: explore is read-only)".into(),
         });
         self.mcp.initialize().await?;
+        // Best effort: a run already `running` (the controller got there
+        // first) refuses the transition, which is exactly as good.
+        let _ = self
+            .mcp
+            .call(
+                "mcp__transition_agent_run",
+                json!({
+                    "repo_id": self.config.repository_id,
+                    "run_id": self.config.agent_run_id,
+                    "status": "running",
+                    "summary": "explore worker started"
+                }),
+            )
+            .await;
         let tools = self
             .mcp
             .tools()
@@ -877,7 +891,7 @@ mod tests {
 
         let order = call_names(&calls);
         let publish_at = order.iter().position(|n| n == "publish_explore_result").expect("the result must be published");
-        let transition_at = order.iter().position(|n| n == "transition_agent_run").expect("the run must be completed");
+        let transition_at = order.iter().rposition(|n| n == "transition_agent_run").expect("the run must be completed");
         assert!(publish_at < transition_at, "publishing must precede completion, because completing revokes the grant: {order:?}");
 
         let args = publish_args(&calls).unwrap();
@@ -890,6 +904,22 @@ mod tests {
         assert_eq!(args["tool_calls"][0]["ok"], true);
         assert_eq!(args["tool_calls"][0]["sources"], 1);
         assert_eq!(args["tool_calls"][0]["round"], 1);
+    }
+
+    /// An explore Job can finish before the controller ever observes it
+    /// running, and a run that is still `created` cannot be completed. The
+    /// worker therefore moves its own run to `running` before doing anything.
+    #[tokio::test]
+    async fn explore_moves_its_own_run_to_running_before_it_searches() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, _) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "x"}))), Ok("It is in a.rs.")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        let calls = calls.lock().unwrap();
+        let first_transition = calls.iter().position(|(n, _)| n == "transition_agent_run").expect("a transition");
+        assert_eq!(calls[first_transition].1["status"], "running");
+        let first_search = calls.iter().position(|(n, _)| n == "semantic_search_files").expect("a search");
+        assert!(first_transition < first_search);
     }
 
     #[tokio::test]
