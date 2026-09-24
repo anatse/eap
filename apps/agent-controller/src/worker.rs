@@ -20,6 +20,8 @@ use tokio::{
 // with the coding path below.
 #[path = "worker_explore.rs"]
 mod explore;
+#[path = "worker_skills.rs"]
+mod skills;
 
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
 const MAX_MODEL_ROUNDS: usize = 32;
@@ -63,6 +65,9 @@ pub struct WorkerConfig {
     pub allowed_commands: Vec<String>,
     pub max_command_seconds: u64,
     pub tls_insecure: bool,
+    /// The model deployment's skills profile (`AGENT_WORKER_SKILLS`); `None`
+    /// means the deployment declares none.
+    pub skills: Option<skills::SkillsProfile>,
 }
 
 impl WorkerConfig {
@@ -131,6 +136,7 @@ impl WorkerConfig {
                 .parse()
                 .context("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")?,
             tls_insecure: env::var("AGENT_WORKER_TLS_INSECURE").is_ok_and(|value| value == "true"),
+            skills: skills::parse_skills_profile(&env::var("AGENT_WORKER_SKILLS").unwrap_or_default())?,
         })
     }
 }
@@ -210,6 +216,12 @@ pub enum HarnessEvent {
     /// completes: a manual run that answers no conversation question has
     /// nowhere to publish, and the answer is in the events regardless.
     ExplorePublishFailed { error: String },
+    /// Tool skills went into the model's context: which tools, which did not
+    /// fit the profile's budget, and how many characters they took.
+    SkillsInjected { tools: Vec<String>, omitted: Vec<String>, chars: usize },
+    /// The deployment declares skills but the platform could not produce them;
+    /// the run continues without.
+    SkillsUnavailable { error: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -1615,6 +1627,7 @@ mod tests {
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
             tls_insecure: false,
+            skills: None,
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
@@ -1659,6 +1672,7 @@ mod tests {
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
             tls_insecure: false,
+            skills: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[]).await.unwrap();
@@ -1705,6 +1719,7 @@ mod tests {
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
             tls_insecure: false,
+            skills: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[]).await.unwrap();

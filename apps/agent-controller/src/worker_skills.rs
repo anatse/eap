@@ -1,0 +1,210 @@
+//! Model-facing tool skills for the managed worker (`agent-tool-skills`,
+//! REQ-ATS-002..004).
+//!
+//! The platform generates the cards (`get_tool_skills`, from its tool registry);
+//! the deployment's profile (`AGENT_WORKER_SKILLS`, design.md §5) decides how
+//! much of them this model gets and in what form. The worker names no tool
+//! itself: it describes exactly the tools it is offering the model.
+
+use super::*;
+
+/// How the model is shown a tool.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SkillsForm {
+    /// Description, arguments and a ready-to-copy call object, for a model that
+    /// writes tool calls as JSON in its text.
+    JsonCall,
+    /// Description and arguments only, for a model with native tool calling.
+    Native,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SkillsProfile {
+    pub max_chars: usize,
+    pub form: SkillsForm,
+    /// Tools to describe, in this order. Absent: every tool the worker offers.
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+}
+
+/// Empty means "this deployment declares no skills". Anything else must parse:
+/// a profile that is silently ignored is a profile applied only on paper.
+pub fn parse_skills_profile(raw: &str) -> Result<Option<SkillsProfile>> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let profile: SkillsProfile = serde_json::from_str(raw).context("AGENT_WORKER_SKILLS is not a valid skills profile")?;
+    if profile.max_chars == 0 {
+        bail!("AGENT_WORKER_SKILLS max_chars must be greater than 0");
+    }
+    Ok(Some(profile))
+}
+
+/// One card as `get_tool_skills` returns it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SkillCard {
+    pub tool: String,
+    pub summary: String,
+    #[serde(default)]
+    pub required: Vec<String>,
+    #[serde(default)]
+    pub optional: Vec<String>,
+    #[serde(default)]
+    pub example_arguments: Value,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct RenderedSkills {
+    pub text: String,
+    /// Model-facing names (`mcp__…`) that fit.
+    pub included: Vec<String>,
+    /// Those that did not fit under `max_chars`; named so a cut is never silent.
+    pub omitted: Vec<String>,
+}
+
+fn model_name(tool: &str) -> String {
+    format!("mcp__{tool}")
+}
+
+fn card_line(card: &SkillCard, form: SkillsForm) -> String {
+    let name = model_name(&card.tool);
+    let mut arguments: Vec<String> = card.required.iter().map(|p| format!("{p} (required)")).collect();
+    arguments.extend(card.optional.iter().map(|p| format!("{p} (optional)")));
+    let arguments = if arguments.is_empty() { "none".to_owned() } else { arguments.join(", ") };
+    let mut line = format!("- {name}: {}. Arguments: {arguments}.", card.summary.trim_end_matches('.'));
+    if form == SkillsForm::JsonCall {
+        // Built by hand: a JSON map would sort `arguments` before `name`,
+        // and the model imitates the order it is shown.
+        line.push_str(&format!(r#" Call: {{"name":"{name}","arguments":{}}}"#, card.example_arguments));
+    }
+    line
+}
+
+/// The text for the system message, cut at `max_chars` between cards.
+pub fn render_skills(cards: &[SkillCard], profile: &SkillsProfile) -> RenderedSkills {
+    let header = match profile.form {
+        SkillsForm::JsonCall => "Tools you can call. To call one, reply with only one JSON object and nothing else, shaped like its Call example:",
+        SkillsForm::Native => "Tools you can call:",
+    };
+    let mut text = header.to_owned();
+    let mut included = Vec::new();
+    let mut omitted = Vec::new();
+    for card in cards {
+        let line = card_line(card, profile.form);
+        // Once one card does not fit, the rest are dropped too: the profile's
+        // order is the priority order.
+        if omitted.is_empty() && text.chars().count() + 1 + line.chars().count() <= profile.max_chars {
+            text.push('\n');
+            text.push_str(&line);
+            included.push(model_name(&card.tool));
+        } else {
+            omitted.push(model_name(&card.tool));
+        }
+    }
+    RenderedSkills { text, included, omitted }
+}
+
+impl Worker {
+    /// The skills section for this deployment's model, or `None` when the
+    /// deployment declares none or the platform could not produce cards. Asking
+    /// only for `offered` tools keeps a card from teaching the model to call
+    /// something this run does not have. Failure never stops the run: the model
+    /// still has the tool definitions themselves.
+    pub(super) async fn skills_section(&mut self, offered: &[String]) -> Option<String> {
+        let profile = self.config.skills.clone()?;
+        let wanted: Vec<String> = match &profile.tools {
+            Some(chosen) => chosen.iter().filter(|name| offered.contains(name)).cloned().collect(),
+            None => offered.to_vec(),
+        };
+        let bare: Vec<&str> = wanted.iter().map(|name| name.strip_prefix("mcp__").unwrap_or(name)).collect();
+        let fetched = self
+            .mcp
+            .call(
+                "mcp__get_tool_skills",
+                json!({ "repo_id": self.config.repository_id, "tools": bare, "omit_params": ["repo_id"] }),
+            )
+            .await;
+        let cards: Vec<SkillCard> = match fetched {
+            Ok(result) => match serde_json::from_value(result["structuredContent"]["skills"].clone()) {
+                Ok(cards) => cards,
+                Err(error) => {
+                    self.emit(HarnessEvent::SkillsUnavailable { error: format!("unreadable skills: {error}") });
+                    return None;
+                }
+            },
+            Err(error) => {
+                self.emit(HarnessEvent::SkillsUnavailable { error: error.to_string() });
+                return None;
+            }
+        };
+        let rendered = render_skills(&cards, &profile);
+        self.emit(HarnessEvent::SkillsInjected {
+            tools: rendered.included.clone(),
+            omitted: rendered.omitted.clone(),
+            chars: rendered.text.chars().count(),
+        });
+        Some(rendered.text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(tool: &str) -> SkillCard {
+        SkillCard { tool: tool.into(), summary: format!("Does {tool}."), required: vec!["query".into()], optional: vec!["limit".into()], example_arguments: json!({"query": "<query>"}) }
+    }
+
+    fn profile(form: SkillsForm, max_chars: usize) -> SkillsProfile {
+        SkillsProfile { max_chars, form, tools: None }
+    }
+
+    #[test]
+    fn a_profile_parses_and_a_missing_one_means_no_skills() {
+        assert_eq!(parse_skills_profile("").unwrap(), None);
+        assert_eq!(parse_skills_profile("  ").unwrap(), None);
+        let parsed = parse_skills_profile(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__a"]}"#).unwrap().unwrap();
+        assert_eq!(parsed, SkillsProfile { max_chars: 4000, form: SkillsForm::JsonCall, tools: Some(vec!["mcp__a".into()]) });
+    }
+
+    #[test]
+    fn a_profile_that_would_be_applied_only_on_paper_is_refused() {
+        assert!(parse_skills_profile(r#"{"max_chars":4000,"form":"pretty"}"#).is_err(), "unknown form");
+        assert!(parse_skills_profile(r#"{"max_chars":0,"form":"native"}"#).is_err(), "zero budget");
+        assert!(parse_skills_profile(r#"{"max_chars":10,"form":"native","toosl":[]}"#).is_err(), "a misspelled field must not be ignored");
+        assert!(parse_skills_profile("not json").is_err());
+    }
+
+    #[test]
+    fn json_call_form_shows_a_ready_call_and_native_form_does_not() {
+        let cards = [card("semantic_search_files")];
+        let json_call = render_skills(&cards, &profile(SkillsForm::JsonCall, 4000));
+        assert!(json_call.text.contains(r#"Call: {"name":"mcp__semantic_search_files","arguments":{"query":"<query>"}}"#), "{}", json_call.text);
+        assert!(json_call.text.contains("query (required), limit (optional)"));
+        let native = render_skills(&cards, &profile(SkillsForm::Native, 4000));
+        assert!(!native.text.contains("Call:"), "{}", native.text);
+        assert_eq!(native.included, vec!["mcp__semantic_search_files"]);
+    }
+
+    #[test]
+    fn the_budget_cuts_between_cards_and_names_what_was_dropped() {
+        let cards = [card("a"), card("b"), card("c")];
+        let one = render_skills(&cards[..1], &profile(SkillsForm::Native, 4000));
+        let cut = render_skills(&cards, &profile(SkillsForm::Native, one.text.chars().count() + 5));
+        assert_eq!(cut.included, vec!["mcp__a"]);
+        assert_eq!(cut.omitted, vec!["mcp__b", "mcp__c"]);
+        assert!(cut.text.chars().count() <= one.text.chars().count() + 5);
+    }
+
+    #[test]
+    fn once_a_card_does_not_fit_the_lower_priority_ones_are_dropped_even_if_small() {
+        let mut big = card("b");
+        big.summary = "x".repeat(500);
+        let cards = [card("a"), big, card("c")];
+        let cut = render_skills(&cards, &profile(SkillsForm::Native, 400));
+        assert_eq!(cut.included, vec!["mcp__a"]);
+        assert_eq!(cut.omitted, vec!["mcp__b", "mcp__c"], "profile order is priority order");
+    }
+}
