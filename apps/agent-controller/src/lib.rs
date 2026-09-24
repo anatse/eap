@@ -189,6 +189,31 @@ struct ManagedCreateRequest<'a> {
     task_prompt: Option<&'a str>,
     worker_platform_base_url: &'a str,
     role: agent_controller_core::ProfileRole,
+    /// Where a key held in the platform's SecretStore is fetched from.
+    platform: &'a PlatformTaskClient,
+}
+
+/// Key of the model API key inside the per-run Secret (the grant is under `token`).
+const MODEL_KEY_IN_RUN_SECRET: &str = "model_api_key";
+
+/// The immutable per-run Secret: the run's grant and, when the deployment's key
+/// lives in the platform SecretStore, that key. Both go away with the run.
+fn managed_run_secret(name: &str, run_id: &str, grant_token: &str, model_api_key: Option<&str>) -> serde_json::Value {
+    let mut data = serde_json::json!({"token": grant_token});
+    if let Some(key) = model_api_key {
+        data[MODEL_KEY_IN_RUN_SECRET] = key.into();
+    }
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": name, "labels": {
+            "app.kubernetes.io/name": "managed-agent",
+            "platform.example/managed-run": label_value(run_id),
+        }},
+        "type": "Opaque",
+        "immutable": true,
+        "stringData": data,
+    })
 }
 
 /// How the model returns tool calls, from the deployment's own compatibility
@@ -298,7 +323,7 @@ impl ManagedWorkerConfig {
         deployment: &agent_controller_core::ModelDeployment,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
-        if deployment.credential_ref.store != "kubernetes" {
+        if !matches!(deployment.credential_ref.store.as_str(), "kubernetes" | "platform") {
             anyhow::bail!(
                 "managed worker deployment {} uses unsupported credential store {}",
                 deployment.id,
@@ -616,6 +641,7 @@ impl KubernetesJobClient {
             task_prompt,
             worker_platform_base_url,
             role,
+            platform,
         } = request;
         if task_id.trim().is_empty() {
             anyhow::bail!("managed task id is empty");
@@ -632,6 +658,7 @@ impl KubernetesJobClient {
             deployment,
         )?;
         worker_config.worker_mode = worker_mode_for(role).into();
+        let key_in_platform = deployment.credential_ref.store == "platform";
         let observed = self.list_by_operation_key(&spec.operation_key).await?;
         if observed.len() > 1 {
             anyhow::bail!("refusing to reconcile multiple Jobs for operation key {}", spec.operation_key);
@@ -640,9 +667,19 @@ impl KubernetesJobClient {
             return Ok(());
         }
         let secret_name = format!("agent-managed-run-{}", label_value(run_id));
+        if key_in_platform {
+            worker_config.model_secret_name = secret_name.clone();
+            worker_config.model_secret_key = MODEL_KEY_IN_RUN_SECRET.into();
+        }
         let mut created_secret = false;
         match self.secrets.get(&secret_name).await {
-            Ok(_) => {}
+            Ok(existing) => {
+                // An immutable Secret cannot be topped up: one made without the
+                // key would start a Job that fails at the model, far from the cause.
+                if key_in_platform && existing.data.get("data").and_then(|d| d.get(MODEL_KEY_IN_RUN_SECRET)).is_none() {
+                    anyhow::bail!("run Secret {secret_name} exists without the model key for deployment {}", deployment.id);
+                }
+            }
             Err(error) if is_not_found(&error) => {
                 let grant_token = grant_token.ok_or_else(|| anyhow::anyhow!(
                     "managed Agent Run grant Secret is missing after controller restart"
@@ -650,17 +687,12 @@ impl KubernetesJobClient {
                 if grant_token.trim().is_empty() {
                     anyhow::bail!("managed Agent Run did not return a grant token");
                 }
-                let secret = serde_json::json!({
-                    "apiVersion": "v1",
-                    "kind": "Secret",
-                    "metadata": {"name": secret_name, "labels": {
-                        "app.kubernetes.io/name": "managed-agent",
-                        "platform.example/managed-run": label_value(run_id),
-                    }},
-                    "type": "Opaque",
-                    "immutable": true,
-                    "stringData": {"token": grant_token},
-                });
+                let model_key = if key_in_platform {
+                    Some(platform.model_credential(repo_id, run_id, &deployment.id).await?)
+                } else {
+                    None
+                };
+                let secret = managed_run_secret(&secret_name, run_id, grant_token, model_key.as_deref());
                 self.secrets
                     .create(&PostParams::default(), &serde_json::from_value(secret)?)
                     .await?;
@@ -1201,6 +1233,25 @@ impl PlatformTaskClient {
         }
         let body: serde_json::Value = response.json().await?;
         Ok(body.get("org_id").and_then(serde_json::Value::as_str).map(str::to_owned))
+    }
+
+    /// The plaintext of the deployment's key, for one live run. The platform
+    /// records each issue with the run; the value is not logged here, and an
+    /// error carries the status only.
+    pub async fn model_credential(&self, repo_id: &str, run_id: &str, deployment_id: &str) -> anyhow::Result<String> {
+        let response = self
+            .http
+            .post(format!("{}/repos/{repo_id}/agent-runs/{run_id}/model-credential", self.base_url))
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({"deployment_id": deployment_id}))
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform refused the model credential for deployment {deployment_id}: HTTP {status}");
+        }
+        let body: serde_json::Value = response.json().await?;
+        body.get("value").and_then(serde_json::Value::as_str).map(str::to_owned).ok_or_else(|| anyhow::anyhow!("platform model credential response has no value"))
     }
 
     /// Uses the platform's atomic claim endpoint; a conflict is a normal
@@ -1994,6 +2045,7 @@ async fn reconcile_managed_intents(
                     task_prompt: task_prompt.as_deref(),
                     worker_platform_base_url,
                     role: selection.runtime.role,
+                    platform: &client,
                 },
             )
             .await
@@ -2469,6 +2521,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                         task_prompt: task_prompt.as_deref(),
                                         worker_platform_base_url: &worker_url,
                                         role: dispatch_role(&plan.skill_tags),
+                                        platform: &client,
                                     },
                                 )
                                 .await,
@@ -2641,6 +2694,62 @@ mod tests {
         assert_eq!(client.repository_org_id("in-org").await.unwrap().as_deref(), Some("org-7"));
         assert_eq!(client.repository_org_id("loose").await.unwrap(), None, "a repository outside any organization");
         assert!(client.repository_org_id("nope").await.is_err(), "an unknown repository is an error, not a silent None");
+    }
+
+    #[tokio::test]
+    async fn the_model_key_is_fetched_for_the_run_and_a_refusal_carries_no_value() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    log.lock().unwrap().push(head.clone());
+                    let (status, body) = if head.starts_with("POST /repos/r1/agent-runs/live/model-credential ") {
+                        ("200 OK", r#"{"name":"k","version":1,"value":"sk-fetched"}"#)
+                    } else {
+                        ("409 Conflict", r#"{"error":"the run is not live"}"#)
+                    };
+                    let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        assert_eq!(client.model_credential("r1", "live", "dep-a").await.unwrap(), "sk-fetched");
+        let request = seen.lock().unwrap()[0].clone();
+        let lowered = request.to_lowercase();
+        assert!(lowered.contains("authorization: basic") && request.contains(r#"{"deployment_id":"dep-a"}"#), "{request}");
+        let error = client.model_credential("r1", "ended", "dep-a").await.unwrap_err().to_string();
+        assert!(error.contains("409") && error.contains("dep-a"), "{error}");
+    }
+
+    #[test]
+    fn the_run_secret_carries_the_model_key_only_for_a_platform_held_key() {
+        let plain = managed_run_secret("agent-managed-run-r", "r", "grant", None);
+        assert_eq!(plain["stringData"], serde_json::json!({"token": "grant"}), "a cluster-held key adds nothing");
+        let held = managed_run_secret("agent-managed-run-r", "r", "grant", Some("sk-1"));
+        assert_eq!(held["stringData"], serde_json::json!({"token": "grant", "model_api_key": "sk-1"}));
+        assert_eq!(held["immutable"], true);
+        // The cleanup selects the Secret by this label; the key must go with it.
+        assert_eq!(held["metadata"]["labels"]["platform.example/managed-run"], "r");
+    }
+
+    #[test]
+    fn a_platform_held_key_is_accepted_and_an_unknown_store_is_still_refused() {
+        let mut deployment = deployment_for_test("openai-chat-completions-v1");
+        deployment.credential_ref.store = "platform".into();
+        assert!(ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment, &stale_env).is_ok());
+        deployment.credential_ref.store = "vault".into();
+        let error = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment, &stale_env).unwrap_err().to_string();
+        assert!(error.contains("unsupported credential store vault"), "{error}");
     }
 
     /// The controller's dispatch, given the organization the lookup returns,

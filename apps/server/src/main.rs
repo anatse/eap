@@ -1404,6 +1404,7 @@ fn build_app(state: AppState) -> Router {
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version))
         .route("/model-catalog/{id}/history", get(model_catalog::history))
         .route("/model-catalog/{id}/verify", post(model_catalog::verify))
+        .route("/repos/{id}/agent-runs/{run_id}/model-credential", post(model_catalog::model_credential))
         .route("/model-catalog/{id}/verification", get(model_catalog::verification))
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
         .route("/repos/{id}/changes/{change_id}/view", get(change_view::get_change_view))
@@ -6935,6 +6936,101 @@ rules:
         let (status, _) = put_json_as(&app, Some(&admin), &format!("/model-catalog/{deny_id}"), serde_json::json!({"expected_version": 1, "body": off})).await;
         assert_eq!(status, StatusCode::OK);
         assert!(dispatch(&feed().await, ProfileRole::Explore, "explore", repo_mine).is_ok());
+    }
+
+    /// `model-provider-admin` task 2.2 (REQ-MPA-003, REQ-APA-006): the plaintext of
+    /// a provider key leaves the SecretStore only for a live run of a repository
+    /// of the deployment's own organization, only to an administrator of it, and
+    /// every resolution is on record -- with the run, never with the value.
+    #[tokio::test]
+    async fn a_deployments_key_is_issued_only_to_a_live_run_in_its_organization_and_every_issue_is_audited() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (org, other) = (common::OrgId::generate(), common::OrgId::generate());
+        for (o, name) in [(org, "Cred Org"), (other, "Cred Other")] {
+            state.organizations.create_organization(o, None, name, common::OrgSlug::new(format!("cred_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        }
+        bind_and_invalidate(&state, org, "ctl", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "dev-c", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "run-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let controller = authenticated_as(&pool, "ctl").await;
+        let developer = authenticated_as(&pool, "dev-c").await;
+        let agent_token = auth::pat::create_agent(&pool, "run-agent", "credential test agent", None).await.unwrap();
+        let agent = format!("Bearer {}", agent_token.token);
+        let mut repos = Vec::new();
+        for (owner, label) in [(org, "one"), (org, "two"), (other, "foreign")] {
+            let repo = RepoId::generate();
+            state.git_backend.create_repo(repo).await.unwrap();
+            state.metadata.create_repository(repo, common::RepoPath::new(format!("cred-{label}-{}", Uuid::new_v4().simple())).unwrap(), Some(owner.as_uuid()), "/tmp/unused").await.unwrap();
+            repos.push(repo);
+        }
+        let app = build_app(state);
+        let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let key = "sk-run-scoped-secret-value-7788";
+        let (status, _) = put_json_as(&app, Some(&controller), &format!("/orgs/{}/model-catalog-secrets/key-{s}", org.as_uuid()), serde_json::json!({"value": key})).await;
+        assert_eq!(status, StatusCode::OK);
+        let provider = |store: &str, name: String| serde_json::json!({"display_name": "p", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1", "secret_ref": {"store": store, "name": name}, "external": false, "enabled": true});
+        let deployment = |provider: &str| serde_json::json!({"provider": provider, "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false});
+        for (kind, slug, body) in [
+            ("provider", format!("held-{s}"), provider("platform", format!("key-{s}"))),
+            ("provider", format!("outside-{s}"), provider("kubernetes", "elsewhere".into())),
+            ("deployment", format!("dep-held-{s}"), deployment(&format!("held-{s}"))),
+            ("deployment", format!("dep-outside-{s}"), deployment(&format!("outside-{s}"))),
+        ] {
+            let (status, created) = post_json_as(&app, Some(&controller), &uri, serde_json::json!({"kind": kind, "slug": slug, "body": body})).await;
+            assert_eq!(status, StatusCode::CREATED, "{kind} {slug}: {created}");
+        }
+
+        // A live run of the first repository.
+        let session = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repos[0].as_uuid(), "harness": "cred-test" })).await;
+        let run_id = created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("create_agent_run failed: {created}")).to_owned();
+        let issue = |auth: String, repo: RepoId, run: String, dep: String| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder().method("POST").uri(format!("/repos/{}/agent-runs/{run}/model-credential", repo.as_uuid())).header("authorization", auth).header("content-type", "application/json").body(Body::from(serde_json::json!({"deployment_id": dep}).to_string())).unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let cache = response.headers().get("cache-control").map(|v| v.to_str().unwrap().to_owned());
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, cache, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+            }
+        };
+
+        // The controller (an administrator) gets it for the live run; not cacheable.
+        let (status, cache, issued) = issue(controller.clone(), repos[0], run_id.clone(), format!("dep-held-{s}")).await;
+        assert_eq!(status, StatusCode::OK, "{issued}");
+        assert_eq!(issued["value"], key);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+
+        // Everyone and everything else is refused, and no plaintext is in the refusal.
+        let refusals = [
+            ("a developer", issue(developer.clone(), repos[0], run_id.clone(), format!("dep-held-{s}")).await, StatusCode::FORBIDDEN),
+            ("a repository of another organization", issue(controller.clone(), repos[2], run_id.clone(), format!("dep-held-{s}")).await, StatusCode::FORBIDDEN),
+            ("a run of a different repository", issue(controller.clone(), repos[1], run_id.clone(), format!("dep-held-{s}")).await, StatusCode::NOT_FOUND),
+            ("a deployment whose key is held elsewhere", issue(controller.clone(), repos[0], run_id.clone(), format!("dep-outside-{s}")).await, StatusCode::BAD_REQUEST),
+            ("an unknown deployment", issue(controller.clone(), repos[0], run_id.clone(), "no-such".into()).await, StatusCode::NOT_FOUND),
+        ];
+        for (label, (status, _, body), want) in &refusals {
+            assert_eq!(status, want, "{label}: {body}");
+            assert!(!body.to_string().contains(key), "{label}: a refusal must not carry the key");
+        }
+
+        // A run that has ended gets nothing.
+        sqlx::query("UPDATE agent_run SET status = 'completed' WHERE id = $1").bind(Uuid::parse_str(&run_id).unwrap()).execute(&pool).await.unwrap();
+        let (status, _, body) = issue(controller.clone(), repos[0], run_id.clone(), format!("dep-held-{s}")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // The audit: one resolution, with the run and the actor, and no value anywhere.
+        let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY created_at, id").bind(events::MODEL_CATALOG_CHANGED_TOPIC).bind(org.as_uuid()).fetch_all(&pool).await.unwrap();
+        let resolved: Vec<&serde_json::Value> = rows.iter().map(|(p,)| p).filter(|p| p["action"] == "secret_resolved").collect();
+        assert_eq!(resolved.len(), 1, "only the successful issue is a resolution: {rows:?}");
+        assert_eq!((resolved[0]["run_id"].as_str(), resolved[0]["actor"].as_str()), (Some(run_id.as_str()), Some("ctl")));
+        assert!(!serde_json::to_string(&rows).unwrap().contains(key));
     }
 
     /// Not a test: serves a real server (ephemeral database, no Kafka) with one
