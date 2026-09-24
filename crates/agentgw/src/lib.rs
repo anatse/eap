@@ -861,6 +861,18 @@ pub struct ConversationActionParams {
     pub payload: serde_json::Value,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RequestClarificationParams {
+    pub repo_id: Uuid,
+    pub agent_run_id: Uuid,
+    pub session_id: Uuid,
+    pub checkpoint_id: Uuid,
+    pub intent_sha: String,
+    pub spec_sha: String,
+    pub question: String,
+    pub proposed_diff: String,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ConversationSessionOutput {
     pub id: Uuid,
@@ -902,6 +914,17 @@ pub struct ConversationEventOutput {
     pub actor_subject: String,
     pub payload: serde_json::Value,
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct RequestClarificationOutput {
+    pub event: ConversationEventOutput,
+    pub agent_run_id: Uuid,
+    pub agent_task_id: Uuid,
+    pub checkpoint_id: Uuid,
+    pub task_status: String,
+    pub run_status: String,
+    pub grant_revoked: bool,
 }
 
 impl From<ConversationEvent> for ConversationEventOutput {
@@ -5964,6 +5987,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "semantic_search_commits", "semantic_search_files", "semantic_search_specifications",
     "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
     "publish_explore_result",
+    "request_clarification",
     "validate_proposed_change", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
     "submit_review", "get_diff", "list_comments", "list_review_task_history", "transition_review_task", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
@@ -8333,6 +8357,113 @@ impl AgentGateway {
             payload,
         }).await.map_err(Self::map_conversation_error)?;
         Ok(Json(event.into()))
+    }
+
+    #[tool(
+        name = "request_clarification",
+        description = "Stop the current managed run after a published checkpoint and create a typed clarification proposal in its original conversation"
+    )]
+    async fn request_clarification(
+        &self,
+        Parameters(params): Parameters<RequestClarificationParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<RequestClarificationOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall {
+            repo_id,
+            action: Action::Write,
+            tool: "request_clarification",
+            path: None,
+            resource_ref: &params.session_id.to_string(),
+        }).await?;
+        let run = self.agent_runs.get(params.agent_run_id).await.map_err(Self::map_agent_run_error)?;
+        if run.repo_id != repo_id || run.subject != claims.subject {
+            return Err(McpError::invalid_request("agent run is not owned by this subject in this repository", None));
+        }
+        Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
+        if run.status != AgentRunStatus::Running {
+            return Err(McpError::invalid_request("clarification can only be requested by a running Agent Run", None));
+        }
+        if run.grant_id.is_none() {
+            return Err(McpError::invalid_request("the running Agent Run has no revocable grant", None));
+        }
+        let task_id = run.agent_task_id.ok_or_else(|| McpError::invalid_request("this run is not bound to an agent task", None))?;
+        let task = self.owned_task(repo_id, task_id).await?;
+        if task.status != AgentTaskStatus::InProgress {
+            return Err(McpError::invalid_request("the run's task is not active", None));
+        }
+        if params.question.trim().is_empty() || params.proposed_diff.trim().is_empty() {
+            return Err(McpError::invalid_request("question and proposed_diff must not be empty", None));
+        }
+        if params.question.len() > 16 * 1024 || params.proposed_diff.len() > 64 * 1024 {
+            return Err(McpError::invalid_request("clarification request is too large", None));
+        }
+        let checkpoint = self.checkpoints.get(params.checkpoint_id).await.map_err(|error| McpError::invalid_request(format!("checkpoint is not readable: {error}"), None))?;
+        if checkpoint.run_id != run.id || checkpoint.task_id != task_id || checkpoint.state != CheckpointState::Published {
+            return Err(McpError::invalid_request("checkpoint must be a published checkpoint of this run and task", None));
+        }
+        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        if session.intent_sha.as_deref() != Some(params.intent_sha.as_str())
+            || session.spec_sha.as_deref() != Some(params.spec_sha.as_str())
+        {
+            return Err(McpError::invalid_request("clarification version does not match the conversation's approved intent/spec pair", None));
+        }
+
+        let task = self.agent_tasks.block(task_id, &claims.subject).await.map_err(Self::map_task_error)?;
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let event_payload = serde_json::json!({
+            "action": "clarification",
+            "intent_sha": params.intent_sha,
+            "spec_sha": params.spec_sha,
+            "payload": {
+                "version": "clarification-v1",
+                "question": params.question,
+                "proposed_diff": params.proposed_diff,
+                "agent_run_id": run.id,
+                "agent_task_id": task_id,
+                "checkpoint_id": checkpoint.id,
+            },
+        });
+        let (event, _) = conversations.append_event(NewConversationEvent {
+            session_id: session.id,
+            client_event_id: format!("clarification:{}:{}", run.id, checkpoint.id),
+            kind: "request".to_string(),
+            actor_subject: claims.subject.clone(),
+            payload: event_payload,
+        }).await.map_err(Self::map_conversation_error)?;
+        let transitioned = self.agent_runs.transition(
+            run.id,
+            &claims.subject,
+            AgentRunStatus::WaitingFeedback,
+            Some("Waiting for an explicit clarification of the approved intent"),
+            Some("clarification_requested"),
+            &metadata::AgentRunUsageReport::default(),
+        ).await.map_err(Self::map_agent_run_error)?;
+        let mut grant_revoked = false;
+        if let Some(grant_id) = transitioned.grant_id {
+            auth::pat::revoke(&self.db_pool, grant_id, &claims.subject).await
+                .map_err(|error| McpError::internal_error(format!("clarification was recorded but the run grant could not be revoked: {error}"), None))?;
+            grant_revoked = true;
+            self.record_provenance(
+                repo_id,
+                &claims.subject,
+                kind,
+                "revoke_agent_run_grant",
+                &grant_id.to_string(),
+                None,
+                &ProvenanceMeta { agent_run_id: Some(run.id), ..Default::default() },
+            ).await;
+        }
+        Ok(Json(RequestClarificationOutput {
+            event: event.into(),
+            agent_run_id: run.id,
+            agent_task_id: task.id,
+            checkpoint_id: checkpoint.id,
+            task_status: task.status.as_str().to_string(),
+            run_status: transitioned.status.as_str().to_string(),
+            grant_revoked,
+        }))
     }
 
     /// `review-work-items` task 2.2: one discussion's own next page of
