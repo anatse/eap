@@ -381,12 +381,11 @@ pub async fn create_proposal(
         return Err((StatusCode::BAD_REQUEST, "client_event_id, slug and title must not be empty").into_response());
     }
     let events = state.conversations.list_events(session_id, 0, 500).await.map_err(error_response)?;
-    let approved = events.iter().rev().find(|event| {
-        event.kind == "request" && event.payload.get("action").and_then(Value::as_str) == Some("approval")
-            && event.payload.get("intent_sha").and_then(Value::as_str) == session.intent_sha.as_deref()
-            && event.payload.get("spec_sha").and_then(Value::as_str) == session.spec_sha.as_deref()
-    });
-    if approved.is_none() || session.intent_sha.is_none() || session.spec_sha.is_none() {
+    let approved = match (session.intent_sha.as_deref(), session.spec_sha.as_deref()) {
+        (Some(intent_sha), Some(spec_sha)) => state.conversations.has_version_approval(session_id, intent_sha, spec_sha).await.map_err(error_response)?,
+        _ => false,
+    };
+    if !approved {
         return Err((StatusCode::CONFLICT, "proposal requires an explicit approval of the session's exact intent/spec version").into_response());
     }
     if let Some(existing) = events.iter().find(|event| event.client_event_id == request.client_event_id) {
@@ -540,6 +539,22 @@ pub async fn submit_action(
         }
         return Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())));
     }
+    if matches!(request.action, ConversationAction::Approval) {
+        let (event, _, inserted) = state.conversations.approve_version(
+            session_id,
+            &request.intent_sha,
+            &request.spec_sha,
+            &request.intent_sha,
+            &request.spec_sha,
+            &claims.subject,
+            &request.client_event_id,
+            None,
+            &serde_json::json!({}),
+            &[],
+        ).await.map_err(error_response)?;
+        return Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())));
+    }
+
     let payload = serde_json::json!({
         "action": request.action.as_str(),
         "intent_sha": request.intent_sha,

@@ -138,6 +138,8 @@ pub trait ConversationRepository: Send + Sync {
         impact: &Value,
         applicable_task_ids: &[Uuid],
     ) -> Result<(ConversationEvent, ConversationVersionApproval, bool)>;
+    /// Returns whether immutable human approval exists for this exact pair.
+    async fn has_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<bool>;
     async fn list_events(&self, session_id: Uuid, after_sequence: i64, limit: i64) -> Result<Vec<ConversationEvent>>;
     /// Links a session to the agent task that answers a question asked in it.
     /// Idempotent per `(session_id, client_event_id)`: the same question asked
@@ -505,6 +507,15 @@ impl ConversationRepository for PostgresConversationRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to list conversation events: {e}")))?;
         Ok(rows.into_iter().map(event).collect())
+    }
+    async fn has_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3)")
+            .bind(session_id)
+            .bind(intent_sha)
+            .bind(spec_sha)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to check conversation version approval: {e}")))
     }
     async fn create_explore_request(&self, session_id: Uuid, agent_task_id: Uuid, client_event_id: &str, requested_by: &str, question: &str) -> Result<(ExploreRequest, bool)> {
         let inserted: Option<ExploreRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(

@@ -1404,6 +1404,58 @@ pub async fn adopt_spec_change(
         },
         Err(error) => return error_response(error),
     };
+
+    // A proposal generated from a conversation carries a durable approval
+    // fence in its provenance event.  Before materialising queue rows, prove
+    // that the exact approved proposal commit is still the tip of its source
+    // branch.  A later byte edit therefore blocks adoption until a fresh
+    // proposal/approval is produced; merging an edited MR cannot silently
+    // inherit the old approval.  Changes created outside the conversation
+    // path have no such event and retain the legacy adoption behaviour.
+    let proposal_source = match state.spec.get_change(system_id.as_uuid(), &slug).await {
+        Ok(Some(change)) => change.source_repo_id,
+        Ok(None) => return (StatusCode::NOT_FOUND, format!("spec change {slug:?} is not available")).into_response(),
+        Err(error) => return error_response(error),
+    };
+    let proposal_branch = format!("agent/proposal/{{session_id}}/{slug}");
+    let proposal: Option<(Uuid, String, String, String, String)> = match sqlx::query_as(
+        "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha' \
+         FROM conversation_event ce \
+         JOIN conversation_session cs ON cs.id = ce.session_id \
+         WHERE cs.repo_id = $1 AND ce.kind = 'provenance' \
+           AND ce.payload->>'action' = 'proposal_created' \
+           AND ce.payload->>'branch' = replace($2, '{session_id}', ce.session_id::text) \
+         ORDER BY ce.created_at DESC LIMIT 1",
+    )
+    .bind(proposal_source.as_uuid())
+    .bind(&proposal_branch)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(row) => row,
+        Err(error) => return error_response(Error::Other(format!("failed to inspect proposal approval fence: {error}"))),
+    };
+    if let Some((session_id, branch, approved_commit, intent_sha, spec_sha)) = proposal {
+        let session = match state.conversations.get_session(session_id).await {
+            Ok(session) => session,
+            Err(error) => return error_response(error),
+        };
+        let has_approval = match state.conversations.has_version_approval(session_id, &intent_sha, &spec_sha).await {
+            Ok(value) => value,
+            Err(error) => return error_response(error),
+        };
+        if session.intent_sha.as_deref() != Some(intent_sha.as_str()) || session.spec_sha.as_deref() != Some(spec_sha.as_str()) || !has_approval {
+            return (StatusCode::CONFLICT, "proposal queue is blocked: the exact intent/spec pair has no current human approval").into_response();
+        }
+        let branch_tip = match crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), proposal_source, &branch).await {
+            Ok(tip) => tip,
+            Err(error) => return error_response(error),
+        };
+        if branch_tip.as_str() != approved_commit {
+            return (StatusCode::CONFLICT, format!("proposal queue is blocked: branch {branch:?} changed after approval; approve the new proposal version")).into_response();
+        }
+    }
+
     let tasks = match state
         .agent_tasks
         .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &slug, &claims.subject)
