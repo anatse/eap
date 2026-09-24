@@ -121,6 +121,14 @@
     "ask_explorer": "Спросить explorer",
     "ask_explorer_hint": "Задать этот вопрос explorer'у: он ищет по репозиторию и отвечает здесь с источниками",
     "explorer_queued": "Отправлено explorer'у. Его трейс, источники и ответ появятся здесь.",
+    "question": {
+      "queued": "Ждёт, пока explorer возьмётся за вопрос…",
+      "answering": "Explorer отвечает… ({{seconds}} с)",
+      "stuck": "Не взят в работу уже {{seconds}} с: explorer занят или недоступен.",
+      "failed": "Explorer не смог ответить на этот вопрос.",
+      "answered": "Есть ответ",
+      "ask_again": "Задать заново"
+    },
     "explore": {
       "explorer": "Explorer",
       "tool_ok": "источников: {{count}}",

@@ -121,6 +121,14 @@
     "ask_explorer": "Ask explorer",
     "ask_explorer_hint": "Ask an explorer this question: it searches the repository and answers here with its sources",
     "explorer_queued": "Sent to an explorer. Its trace, sources and answer will appear here.",
+    "question": {
+      "queued": "Waiting for an explorer to start on this…",
+      "answering": "An explorer is answering… ({{seconds}} s)",
+      "stuck": "Not picked up for {{seconds}} s: the explorer may be busy or unavailable.",
+      "failed": "The explorer could not answer this question.",
+      "answered": "Answered",
+      "ask_again": "Ask again"
+    },
     "explore": {
       "explorer": "Explorer",
       "tool_ok": "{{count}} source(s)",
