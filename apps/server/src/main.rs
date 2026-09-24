@@ -1421,6 +1421,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/conversations/{session_id}/stream", get(conversations::stream_events))
         .route("/repos/{id}/conversations/{session_id}/actions", post(conversations::submit_action))
         .route("/repos/{id}/conversations/{session_id}/explore", post(conversations::ask_explorer))
+        .route("/repos/{id}/conversations/{session_id}/questions", get(conversations::list_questions))
         .route("/repos/{id}/conversations/{session_id}/proposal", post(conversations::create_proposal))
         .route("/repos/{id}/managed-job-intents", post(managed_job_intents::reserve))
         .route("/repos/{id}/managed-job-intents/{intent_id}", post(managed_job_intents::update))
@@ -7914,6 +7915,90 @@ rules:
         let after = read(&bytes);
         assert_eq!(after.skills.as_ref().and_then(|s| s.notes.as_deref()), Some("New words."), "the next Job gets the new words");
         assert_eq!(after.version, before.version, "and the deployment was not edited");
+    }
+
+    /// `question-status` task 2.1 (REQ-QST-001), through the real REST and a real
+    /// database: the status of a question follows its task and run from "waiting" to
+    /// "answered", a question nobody took for too long says so, a run that failed
+    /// says so, and only the owner of the session can ask.
+    #[tokio::test]
+    async fn the_status_of_a_question_follows_its_task_and_run_and_belongs_to_the_session_owner() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Status Org", common::OrgSlug::new(format!("status_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("status-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        for who in ["alice", "bob", "status-agent"] {
+            bind_and_invalidate(&state, org_id, who, metadata::Role::Developer, metadata::Effect::Allow).await;
+        }
+        let alice = authenticated_as(&pool, "alice").await;
+        let bob = authenticated_as(&pool, "bob").await;
+        let agent = format!("Bearer {}", auth::pat::create_agent(&pool, "status-agent", "status agent", None).await.unwrap().token);
+        let app = build_app(state);
+        let base = format!("/repos/{}", repo_id.as_uuid());
+        let (_, session) = post_json_as(&app, Some(&alice), &format!("{base}/conversations"), serde_json::json!({})).await;
+        let session_id = session["id"].as_str().unwrap().to_owned();
+        let questions_uri = format!("{base}/conversations/{session_id}/questions");
+
+        // Two questions: one that will be answered, one nobody ever takes.
+        let ask = |event: &'static str, text: &'static str| {
+            let (app, alice, base, session_id) = (app.clone(), alice.clone(), base.clone(), session_id.clone());
+            async move {
+                let (status, asked) = post_json_as(&app, Some(&alice), &format!("{base}/conversations/{session_id}/explore"), serde_json::json!({"client_event_id": event, "question": text})).await;
+                assert_eq!(status, StatusCode::CREATED, "{asked}");
+                asked["task_id"].as_str().unwrap().parse::<Uuid>().unwrap()
+            }
+        };
+        let answered_task = ask("q-answered", "Where is it?").await;
+        let lost_task = ask("q-lost", "Anyone there?").await;
+        let status_of = |list: &serde_json::Value, event: &str| list.as_array().unwrap().iter().find(|q| q["client_event_id"] == event).unwrap_or_else(|| panic!("no {event} in {list}"))["status"].as_str().unwrap().to_owned();
+
+        let (code, list) = get_json_as(&app, Some(&alice), &questions_uri).await;
+        assert_eq!(code, StatusCode::OK, "{list}");
+        assert_eq!((status_of(&list, "q-answered"), status_of(&list, "q-lost")), ("queued".into(), "queued".into()), "both are waiting, and nothing is stored: {list}");
+        assert!(list[0]["waiting_seconds"].as_i64().unwrap() >= 0 && list[0]["task_id"].is_string());
+
+        // Left alone past the bound, a question with no run is reported as not taken.
+        sqlx::query("UPDATE conversation_explore_request SET created_at = now() - interval '200 seconds' WHERE agent_task_id = $1").bind(lost_task).execute(&pool).await.unwrap();
+        let (_, list) = get_json_as(&app, Some(&alice), &questions_uri).await;
+        assert_eq!(status_of(&list, "q-lost"), "stuck", "{list}");
+        assert_eq!(status_of(&list, "q-answered"), "queued");
+
+        // A run answers the other one.
+        let (change_id,): (Uuid,) = sqlx::query_as("SELECT repository_change_id FROM agent_task WHERE id = $1").bind(answered_task).fetch_one(&pool).await.unwrap();
+        let session = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "status-test", "agent_task_id": answered_task, "repository_change_id": change_id})).await;
+        let run_id = Uuid::parse_str(created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("{created}"))).unwrap();
+        let grant = format!("Bearer {}", created["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+        let (_, list) = get_json_as(&app, Some(&alice), &questions_uri).await;
+        assert_eq!(status_of(&list, "q-answered"), "answering", "a run exists and has not finished: {list}");
+
+        let session = mcp_initialize(&app).await;
+        let published = mcp_call_tool(&app, &session, Some(&grant), "publish_explore_result", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "answer": "Here.", "grounded": true, "sources": [], "tool_calls": []})).await;
+        assert!(published["result"]["structuredContent"].is_object(), "{published}");
+        let (_, list) = get_json_as(&app, Some(&alice), &questions_uri).await;
+        assert_eq!(status_of(&list, "q-answered"), "answered", "the answer is in the conversation: {list}");
+
+        // A run that failed without an answer.
+        let failed_task = ask("q-failed", "Will this fail?").await;
+        let (change_id,): (Uuid,) = sqlx::query_as("SELECT repository_change_id FROM agent_task WHERE id = $1").bind(failed_task).fetch_one(&pool).await.unwrap();
+        let session = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "status-test-2", "agent_task_id": failed_task, "repository_change_id": change_id})).await;
+        let failed_run = Uuid::parse_str(created["result"]["structuredContent"]["id"].as_str().unwrap()).unwrap();
+        sqlx::query("UPDATE agent_run SET status = 'failed' WHERE id = $1").bind(failed_run).execute(&pool).await.unwrap();
+        let (_, list) = get_json_as(&app, Some(&alice), &questions_uri).await;
+        assert_eq!(status_of(&list, "q-failed"), "failed", "{list}");
+
+        // The status is the owner's: another member of the repository is refused, and it
+        // reveals nothing about the session's questions.
+        let (code, refused) = get_json_as(&app, Some(&bob), &questions_uri).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{refused}");
+        assert!(!refused.to_string().contains("Where is it?"), "the refusal must not carry a question: {refused}");
     }
 
     /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):

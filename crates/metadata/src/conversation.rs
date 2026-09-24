@@ -148,6 +148,57 @@ pub struct ExploreTurn {
     pub sources: Value,
 }
 
+/// What a person sees for a question asked of an explorer. Derived, never stored
+/// (`question-status` QS1): a stored copy would go stale exactly when the
+/// controller loses an event, which is the case this exists to show.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionStatus {
+    /// Waiting for a worker to be started.
+    Queued,
+    /// Not taken within [`QUESTION_STUCK_AFTER_SECS`]: nobody is working on it.
+    Stuck,
+    /// A run is working on it.
+    Answering,
+    /// The answer is in the conversation.
+    Answered,
+    /// The run ended without an answer, or the task was closed without one.
+    Failed,
+}
+
+/// The longest a question may wait for a run before it is shown as not taken. It
+/// matches the longest the controller waits for a free slot.
+pub const QUESTION_STUCK_AFTER_SECS: i64 = 120;
+
+/// The status of one question from its task's status, its latest run's status,
+/// whether an answer was published, and how long it has been waiting.
+pub fn question_status(task_status: &str, run_status: Option<&str>, answered: bool, age_seconds: i64) -> QuestionStatus {
+    if answered {
+        return QuestionStatus::Answered;
+    }
+    match run_status {
+        Some("created" | "running" | "waiting_feedback" | "waiting_human" | "waiting_external") => QuestionStatus::Answering,
+        Some(_) => QuestionStatus::Failed,
+        None => match task_status {
+            "open" | "blocked" if age_seconds >= QUESTION_STUCK_AFTER_SECS => QuestionStatus::Stuck,
+            "open" | "blocked" => QuestionStatus::Queued,
+            "in_progress" => QuestionStatus::Answering,
+            _ => QuestionStatus::Failed,
+        },
+    }
+}
+
+/// One question with the facts its status is read from.
+#[derive(Clone, Debug)]
+pub struct QuestionRow {
+    pub client_event_id: String,
+    pub agent_task_id: Uuid,
+    pub asked_at: DateTime<Utc>,
+    pub task_status: String,
+    pub run_status: Option<String>,
+    pub answered: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewConversationSession {
     pub repo_id: RepoId,
@@ -237,6 +288,10 @@ pub trait ConversationRepository: Send + Sync {
     /// task answers, oldest first, at most `limit` (the newest ones). The
     /// session comes from the task's own request, never from a caller.
     async fn explore_history_before_task(&self, agent_task_id: Uuid, limit: i64) -> Result<Vec<ExploreTurn>>;
+    /// Every question this session asked of an explorer, oldest first, with what the
+    /// platform already knows about it: its task, the latest run, whether an answer
+    /// was published (`question-status`).
+    async fn explore_questions(&self, session_id: Uuid) -> Result<Vec<QuestionRow>>;
 }
 
 pub struct PostgresConversationRepository {
@@ -674,6 +729,29 @@ impl ConversationRepository for PostgresConversationRepository {
         Ok(row.map(explore))
     }
 
+    async fn explore_questions(&self, session_id: Uuid) -> Result<Vec<QuestionRow>> {
+        let rows: Vec<(String, Uuid, DateTime<Utc>, String, Option<String>, bool)> = sqlx::query_as(
+            "SELECT r.client_event_id, r.agent_task_id, r.created_at, t.status::text, \
+                    (SELECT ar.status::text FROM agent_run ar WHERE ar.agent_task_id = r.agent_task_id ORDER BY ar.created_at DESC LIMIT 1), \
+                    EXISTS ( \
+                        SELECT 1 FROM agent_run ar \
+                        JOIN conversation_event a ON a.session_id = r.session_id AND a.client_event_id = 'explore:' || ar.id::text || ':answer' \
+                        WHERE ar.agent_task_id = r.agent_task_id) \
+             FROM conversation_explore_request r \
+             JOIN agent_task t ON t.id = r.agent_task_id \
+             WHERE r.session_id = $1 \
+             ORDER BY r.created_at, r.id",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the questions of a session: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(client_event_id, agent_task_id, asked_at, task_status, run_status, answered)| QuestionRow { client_event_id, agent_task_id, asked_at, task_status, run_status, answered })
+            .collect())
+    }
+
     async fn explore_history_before_task(&self, agent_task_id: Uuid, limit: i64) -> Result<Vec<ExploreTurn>> {
         // An answer is the `message` published under the run's own client event
         // id; a question with no such message is not finished and is not history.
@@ -786,5 +864,40 @@ mod tests {
             .unwrap();
         assert_eq!(approvals, 1);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod question_status_tests {
+    use super::*;
+
+    /// `question-status` REQ-QST-001: what a person sees for a question, from the
+    /// question's task, its latest run, whether an answer was published and how long
+    /// the question has been waiting. Nothing is stored; every row of this table is a
+    /// state the stand has really been in.
+    #[test]
+    fn a_question_status_is_read_from_its_task_and_run_and_age() {
+        use QuestionStatus::*;
+        let cases: &[(&str, Option<&str>, bool, i64, QuestionStatus, &str)] = &[
+            ("open", None, false, 5, Queued, "asked a moment ago, nobody has taken it"),
+            ("open", None, false, QUESTION_STUCK_AFTER_SECS - 1, Queued, "still inside the bound"),
+            ("open", None, false, QUESTION_STUCK_AFTER_SECS, Stuck, "not taken within the bound: the dispatcher dropped it (409 at capacity)"),
+            ("blocked", None, false, 600, Stuck, "a blocked task never started either"),
+            ("in_progress", None, false, 30, Answering, "claimed, its run about to exist"),
+            ("in_progress", Some("created"), false, 30, Answering, "run created, worker starting"),
+            ("in_progress", Some("running"), false, 90, Answering, "the model is working"),
+            ("in_progress", Some("waiting_human"), false, 90, Answering, "still not finished"),
+            ("done", Some("completed"), true, 100, Answered, "the answer is in the conversation"),
+            ("in_progress", Some("running"), true, 100, Answered, "an answer wins over a status that lags behind it"),
+            ("done", Some("completed"), false, 100, Failed, "completed but nothing was published"),
+            ("in_progress", Some("failed"), false, 100, Failed, "the run failed"),
+            ("in_progress", Some("timed_out"), false, 100, Failed, "the run timed out"),
+            ("in_progress", Some("cancelled"), false, 100, Failed, "the run was cancelled"),
+            ("done", None, false, 100, Failed, "closed without ever having a run"),
+            ("cancelled", None, false, 100, Failed, "the task was cancelled"),
+        ];
+        for (task, run, answered, age, want, why) in cases {
+            assert_eq!(question_status(task, *run, *answered, *age), *want, "{task}/{run:?}/answered={answered}/age={age}: {why}");
+        }
     }
 }
