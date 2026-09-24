@@ -7851,6 +7851,71 @@ rules:
         }
     }
 
+    /// `skill-sets` task 3.1 (REQ-SKS-003), through the real REST and the real feed,
+    /// read the way the controller reads it: a deployment that names a set is given
+    /// the set's notes and tools, editing the set reaches it without editing the
+    /// deployment, and the feed's validator moves.
+    #[tokio::test]
+    async fn the_feed_gives_a_deployment_its_sets_words_and_an_edit_of_the_set_reaches_it_without_touching_the_deployment() {
+        use agent_controller_core::DispatchCatalog;
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Feed Sets Org", common::OrgSlug::new(format!("feedsets_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "feed-admin", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "feed-admin").await;
+        let app = build_app(state);
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
+        let (set_slug, dep_slug) = (format!("set-{s}"), format!("dep-{s}"));
+        let (status, _) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "provider", "slug": format!("p-{s}"), "body": {"display_name": "p", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true}})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let set_body = |notes: &str| serde_json::json!({"display_name": "Rules", "notes": notes, "tools": ["mcp__semantic_search_specifications", "mcp__get_requirement"]});
+        let (status, set) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "skillset", "slug": set_slug, "body": set_body("Old words.")})).await;
+        assert_eq!(status, StatusCode::CREATED, "{set}");
+        let (status, made) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "deployment", "slug": dep_slug, "body": {"provider": format!("p-{s}"), "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call", "set": set_slug}, "capabilities": [], "max_concurrency": 1, "enabled": false}})).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+
+        let feed = |etag: Option<String>| {
+            let (app, admin) = (app.clone(), admin.clone());
+            async move {
+                let mut request = Request::builder().uri("/agent-catalog").header("authorization", admin);
+                if let Some(etag) = etag {
+                    request = request.header("if-none-match", etag);
+                }
+                let response = app.oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+                let status = response.status();
+                let etag = response.headers().get("etag").map(|v| v.to_str().unwrap().to_owned());
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, etag, bytes)
+            }
+        };
+        let (status, etag, bytes) = feed(None).await;
+        assert_eq!(status, StatusCode::OK);
+        let read = |bytes: &[u8]| {
+            let catalog = DispatchCatalog::from_json(bytes).expect("the controller's own parser must accept the feed");
+            catalog.deployments.into_iter().find(|d| d.id == dep_slug).expect("the deployment is in the feed")
+        };
+        let before = read(&bytes);
+        let skills = before.skills.as_ref().expect("the deployment has a skills profile");
+        assert_eq!(skills.notes.as_deref(), Some("Old words."));
+        assert_eq!(skills.tools.as_ref().map(|t| t.len()), Some(2));
+        assert_eq!(skills.max_chars, 4000, "the budget stays the deployment's own");
+
+        // Edit only the set.
+        let (status, edited) = put_json_as(&app, Some(&admin), &format!("/model-catalog/{}", set["id"].as_str().unwrap()), serde_json::json!({"expected_version": 1, "body": set_body("New words.")})).await;
+        assert_eq!(status, StatusCode::OK, "{edited}");
+        let (status, new_etag, bytes) = feed(etag.clone()).await;
+        assert_eq!(status, StatusCode::OK, "a poll with the old validator must fetch again after the set changed");
+        assert_ne!(new_etag, etag);
+        let after = read(&bytes);
+        assert_eq!(after.skills.as_ref().and_then(|s| s.notes.as_deref()), Some("New words."), "the next Job gets the new words");
+        assert_eq!(after.version, before.version, "and the deployment was not edited");
+    }
+
     /// `review-work-items` task 2.6 (design.md "Атрибуция", REQ-CR-012):
     /// the "два агента одного владельца" scenario, exercised for real
     /// over both REST and MCP -- two different agent grants owned by the
