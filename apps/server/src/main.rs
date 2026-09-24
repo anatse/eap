@@ -6172,6 +6172,7 @@ rules:
                     .env("AGENT_WORKER_MODEL_ID", "scripted-stub")
                     .env("AGENT_WORKER_MODEL_API_KEY", "not-a-secret")
                     .env("AGENT_WORKER_MODEL_TOOL_CALL_MODE", "standard")
+                    .env("AGENT_WORKER_SKILLS", r#"{"max_chars":6000,"form":"json-call"}"#)
                     .env("AGENT_WORKER_TASK_PROMPT", question)
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
@@ -6179,6 +6180,10 @@ rules:
                     .expect("failed to start the worker");
                 let output = tokio::time::timeout(std::time::Duration::from_secs(120), child.wait_with_output()).await.expect("the worker must finish").unwrap();
                 assert!(output.status.success(), "worker failed: stdout={} stderr={}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                // The cards came from the real platform over real MCP, under the run's own grant.
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let injected = stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|e| e["event"] == "skills_injected").unwrap_or_else(|| panic!("no skills_injected event: {stdout}"));
+                assert!(injected["tools"].as_array().unwrap().iter().any(|t| t == "mcp__get_file_content"), "{injected}");
                 run_id
             }
         };
