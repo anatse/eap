@@ -11,7 +11,9 @@ import {
   getOrg,
   listCatalog,
   listCatalogSecrets,
+  listRepos,
   type OrgSummary,
+  type RepoSummary,
   putCatalogSecret,
   updateCatalogEntity,
   type Verification,
@@ -74,6 +76,8 @@ export function OrgModelsPage() {
   const [verifying, setVerifying] = useState<string | null>(null);
   const [result, setResult] = useState<{ slug: string; verification: Verification } | null>(null);
   const [enableFor, setEnableFor] = useState<CatalogEntity | null>(null);
+  const [repos, setRepos] = useState<RepoSummary[]>([]);
+  const [assignOpen, setAssignOpen] = useState(false);
 
   async function load() {
     try {
@@ -93,6 +97,7 @@ export function OrgModelsPage() {
 
   useEffect(() => {
     getOrg(orgId).then(setOrg).catch(() => undefined);
+    listRepos(orgId).then(setRepos).catch(() => setRepos([]));
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orgId]);
@@ -192,6 +197,31 @@ export function OrgModelsPage() {
                 detail={<><Badge variant="outline">{text(e.body, "role")}</Badge><span className="ml-2 text-muted-foreground">{text(e.body, "profile_id")} → {text(e.body, "deployment")}</span></>} />
             ))}
           </Section>
+          <Section title={t("org_models.availability")} onAdd={() => setAssignOpen(true)} disabled={of("profile").length === 0} hint={of("profile").length === 0 ? t("org_models.need_profile") : undefined}>
+            {of("assignment").map((e) => {
+              const scope = e.body.scope as { kind?: string; id?: string } | undefined;
+              const repo = scope?.kind === "repository" ? repos.find((r) => r.id === scope.id) : undefined;
+              const where = scope?.kind === "organization" ? t("org_models.scope_org") : repo?.path ?? `${scope?.id ?? ""}`;
+              const allow = text(e.body, "effect") === "allow";
+              return (
+                <li key={e.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-sm">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <Badge variant={allow ? "default" : "destructive"}>{allow ? t("org_models.allow") : t("org_models.deny")}</Badge>
+                      <span className="font-mono">{text(e.body, "profile_id")}</span>
+                      <span className="text-muted-foreground">→ {where}</span>
+                      {!flag(e.body, "enabled") && <Badge variant="secondary">{t("org_models.disabled")}</Badge>}
+                    </div>
+                    <div className="text-xs text-muted-foreground">{t("org_models.changed_by", { who: e.changed_by })}</div>
+                  </div>
+                  <Button size="sm" variant="ghost" onClick={() => void toggle(e)}>{flag(e.body, "enabled") ? t("org_models.disable") : t("org_models.enable")}</Button>
+                </li>
+              );
+            })}
+          </Section>
+          {of("assignment").some((a) => flag(a.body, "enabled")) && (
+            <p className="-mt-3 text-xs text-muted-foreground">{t("org_models.closed_by_default")}</p>
+          )}
           {of("profile").length > 0 && (
             <Section title={t("org_models.profiles")}>
               {of("profile").map((e) => (
@@ -205,6 +235,9 @@ export function OrgModelsPage() {
         </div>
       )}
 
+      {assignOpen && entities && (
+        <AssignmentDialog orgId={orgId} org={org} profiles={entities.filter((e) => e.kind === "profile")} repos={repos} hasAssignments={entities.some((e) => e.kind === "assignment" && flag(e.body, "enabled"))} onClose={() => setAssignOpen(false)} onSaved={() => { setAssignOpen(false); void load(); }} />
+      )}
       {result && <VerificationResultDialog slug={result.slug} verification={result.verification} onClose={() => setResult(null)} />}
       {enableFor && (
         <EnableAnywayDialog
@@ -383,6 +416,71 @@ function EnableAnywayDialog({ entity, verifying, onClose, onVerify, onAccept }: 
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>{t("org_models.cancel")}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/// Who may use a worker profile. The first assignment changes what every other
+/// profile can do (the controller treats the list as closed by default), so the
+/// dialog says so before it is saved.
+function AssignmentDialog({ orgId, org, profiles, repos, hasAssignments, onClose, onSaved }: { orgId: string; org: OrgSummary | null; profiles: CatalogEntity[]; repos: RepoSummary[]; hasAssignments: boolean; onClose: () => void; onSaved: () => void }) {
+  const { t } = useTranslation();
+  const [profileSlug, setProfileSlug] = useState(profiles[0]?.slug ?? "");
+  const [scope, setScope] = useState<string>("organization");
+  const [effect, setEffect] = useState("allow");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save() {
+    const profile = profiles.find((p) => p.slug === profileSlug);
+    if (!profile) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const scopeBody = scope === "organization" ? { kind: "organization", id: orgId } : { kind: "repository", id: scope };
+      await createCatalogEntity(orgId, "assignment", "", { profile_id: profile.slug, profile_version: profile.version, scope: scopeBody, effect, enabled: true });
+      onSaved();
+    } catch (e) {
+      setError(String(e));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{t("org_models.new_assignment")}</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          <Field label={t("org_models.worker_profile")}>
+            <select className={SELECT_CLASS} value={profileSlug} onChange={(e) => setProfileSlug(e.target.value)}>
+              {profiles.map((p) => <option key={p.id} value={p.slug}>{p.slug} (v{p.version})</option>)}
+            </select>
+          </Field>
+          <Field label={t("org_models.scope")}>
+            <select className={SELECT_CLASS} value={scope} onChange={(e) => setScope(e.target.value)}>
+              <option value="organization">{t("org_models.scope_org_named", { name: org?.name ?? "" })}</option>
+              {repos.map((r) => <option key={r.id} value={r.id}>{r.path}</option>)}
+            </select>
+          </Field>
+          <Field label={t("org_models.effect")}>
+            <select className={SELECT_CLASS} value={effect} onChange={(e) => setEffect(e.target.value)}>
+              <option value="allow">{t("org_models.allow")}</option>
+              <option value="deny">{t("org_models.deny")}</option>
+            </select>
+          </Field>
+          <Alert variant={hasAssignments ? "default" : "destructive"}>
+            <AlertCircle />
+            <AlertDescription>{hasAssignments ? t("org_models.deny_wins") : t("org_models.first_assignment_warning")}</AlertDescription>
+          </Alert>
+          {error && <Alert variant="destructive"><AlertCircle /><AlertDescription>{error}</AlertDescription></Alert>}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>{t("org_models.cancel")}</Button>
+          <Button onClick={() => void save()} disabled={busy || !profileSlug}>{t("org_models.save")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -19,6 +19,7 @@ pub enum CatalogKind {
     Deployment,
     Runtime,
     Profile,
+    Assignment,
 }
 
 impl CatalogKind {
@@ -28,6 +29,7 @@ impl CatalogKind {
             Self::Deployment => "deployment",
             Self::Runtime => "runtime",
             Self::Profile => "profile",
+            Self::Assignment => "assignment",
         }
     }
 
@@ -37,6 +39,7 @@ impl CatalogKind {
             "deployment" => Ok(Self::Deployment),
             "runtime" => Ok(Self::Runtime),
             "profile" => Ok(Self::Profile),
+            "assignment" => Ok(Self::Assignment),
             other => Err(Error::InvalidInput(format!("unknown catalog kind {other}"))),
         }
     }
@@ -116,6 +119,26 @@ struct DeploymentBody {
     enabled: bool,
     #[serde(default)]
     verification: Option<Value>,
+}
+
+/// Who may use a worker profile: an organization or one repository, allow or deny.
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssignmentBody {
+    profile_id: String,
+    profile_version: u32,
+    scope: AssignmentScope,
+    effect: String,
+    enabled: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssignmentScope {
+    kind: String,
+    id: String,
 }
 
 /// A worker profile: what runs (image), with what limits and isolation. Its id
@@ -220,6 +243,22 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind,
                 return Err(invalid("deadline_seconds must be greater than 0"));
             }
             Ok(None)
+        }
+        CatalogKind::Assignment => {
+            let body: AssignmentBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid assignment: {e}")))?;
+            if !matches!(body.effect.as_str(), "allow" | "deny") {
+                return Err(invalid(format!("assignment effect must be allow or deny, got {}", body.effect)));
+            }
+            if !matches!(body.scope.kind.as_str(), "organization" | "repository") {
+                return Err(invalid(format!("assignment scope must be organization or repository, got {}", body.scope.kind)));
+            }
+            if uuid::Uuid::parse_str(&body.scope.id).is_err() {
+                return Err(invalid("assignment scope id must be a UUID"));
+            }
+            if !valid_slug(&body.profile_id) {
+                return Err(invalid("assignment.profile_id must be a profile slug"));
+            }
+            Ok(Some((CatalogKind::Profile, body.profile_id)))
         }
         CatalogKind::Runtime => {
             let body: RuntimeBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid runtime: {e}")))?;

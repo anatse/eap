@@ -1285,6 +1285,17 @@
     "accept_reason": "Why",
     "enable_anyway": "Enable anyway",
     "starts_disabled": "A new deployment starts disabled: verify it, then enable it.",
-    "reverify_needed": "The settings changed, so this deployment has to be verified again. Save it disabled, verify it, then enable it."
+    "reverify_needed": "The settings changed, so this deployment has to be verified again. Save it disabled, verify it, then enable it.",
+    "availability": "Availability of worker profiles",
+    "allow": "Allow",
+    "deny": "Deny",
+    "scope": "For",
+    "scope_org": "the whole organization",
+    "scope_org_named": "The whole organization {{name}}",
+    "effect": "Effect",
+    "new_assignment": "New availability rule",
+    "first_assignment_warning": "Until now every profile is dispatched for every repository. Once a rule exists, ONLY the profiles that a rule allows are dispatched; all others stop.",
+    "deny_wins": "A deny overrides any allow for the same profile.",
+    "closed_by_default": "Rules are in force: a profile that no rule allows is not dispatched, and a deny beats an allow."
   }
 }

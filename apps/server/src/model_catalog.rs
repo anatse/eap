@@ -136,8 +136,11 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
     let claims = require_admin(&state, claims, org_id, None).await?;
     let kind = CatalogKind::parse(&request.kind).map_err(error_response)?;
     require_platform_secret(&state, org_id, kind, &request.body).await?;
+    check_assignment(&state, org_id, kind, &request.body).await?;
     let gate = verification_gate(&state, org_id, kind, None, &request.body, request.accept_unverified).await?;
-    let entity = state.model_catalog.create(org_id, kind, &request.slug, &request.body, &claims.subject).await.map_err(error_response)?;
+    // An assignment has no name of its own worth typing: it is named by what it says.
+    let slug = if kind == CatalogKind::Assignment && request.slug.trim().is_empty() { assignment_slug(&request.body) } else { request.slug.clone() };
+    let entity = state.model_catalog.create(org_id, kind, &slug, &request.body, &claims.subject).await.map_err(error_response)?;
     if let Gate::Override(hash) = gate {
         accept_unverified(&state, &entity, &hash, &claims.subject, request.reason.as_deref().unwrap_or("accepted by the administrator")).await;
     }
@@ -157,6 +160,7 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     let current = state.model_catalog.get(id).await.map_err(error_response)?;
     let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
     require_platform_secret(&state, current.org_id, current.kind, &request.body).await?;
+    check_assignment(&state, current.org_id, current.kind, &request.body).await?;
     let gate = verification_gate(&state, current.org_id, current.kind, Some(&current), &request.body, request.accept_unverified).await?;
     let entity = state.model_catalog.new_version(id, request.expected_version, &request.body, &claims.subject).await.map_err(error_response)?;
     if let Gate::Override(hash) = gate {
@@ -517,4 +521,58 @@ pub(crate) async fn provider_body_for_import(state: &AppState, entity: &CatalogE
 
 pub(crate) fn hash_for(deployment: &Value, provider: &Value) -> String {
     verification_hash(deployment, provider)
+}
+
+// ---- who may use a profile (REQ-MPA-006) ------------------------------------
+
+fn assignment_slug(body: &Value) -> String {
+    let scope = &body["scope"];
+    let kind = scope["kind"].as_str().unwrap_or("scope");
+    let id = scope["id"].as_str().unwrap_or_default();
+    let raw = format!("{}-v{}-{}-{}-{}", body["profile_id"].as_str().unwrap_or("profile"), body["profile_version"], body["effect"].as_str().unwrap_or("allow"), kind, id.chars().take(8).collect::<String>());
+    let mut out = String::new();
+    for c in raw.to_lowercase().chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').chars().take(63).collect::<String>().trim_end_matches('-').to_owned()
+}
+
+/// An assignment reaches only what its organization owns: itself, or one of its
+/// repositories; and it names the profile's current version, so it cannot
+/// silently point at a version that has been replaced.
+async fn check_assignment(state: &AppState, org_id: Uuid, kind: CatalogKind, body: &Value) -> Result<(), Response> {
+    if kind != CatalogKind::Assignment {
+        return Ok(());
+    }
+    let scope = &body["scope"];
+    let scope_id = scope["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).unwrap_or_default();
+    match scope["kind"].as_str() {
+        Some("organization") if scope_id != org_id => {
+            return Err(error_response(Error::InvalidInput("an assignment can name only its own organization".into())));
+        }
+        Some("repository") => {
+            let owner: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1")
+                .bind(scope_id)
+                .fetch_optional(&state.db_pool)
+                .await
+                .map_err(|e| error_response(Error::Other(e.to_string())))?;
+            if owner.and_then(|o| o.0) != Some(org_id) {
+                return Err(error_response(Error::InvalidInput("the repository does not belong to this organization".into())));
+            }
+        }
+        _ => {}
+    }
+    let profile_id = body["profile_id"].as_str().unwrap_or_default();
+    let profiles = state.model_catalog.list(Some(org_id), Some(CatalogKind::Profile)).await.map_err(error_response)?;
+    let Some(profile) = profiles.iter().find(|p| p.slug == profile_id) else {
+        return Err(error_response(Error::InvalidInput(format!("profile {profile_id} does not exist in this organization"))));
+    };
+    if body["profile_version"].as_i64() != Some(i64::from(profile.version)) {
+        return Err(error_response(Error::InvalidInput(format!("profile {profile_id} is at version {}; an assignment names its current version", profile.version))));
+    }
+    Ok(())
 }
