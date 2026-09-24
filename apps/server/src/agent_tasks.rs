@@ -23,6 +23,7 @@
 
 use crate::authn;
 use crate::events;
+use crate::outbox;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
@@ -93,16 +94,38 @@ pub(crate) async fn publish_task_status_changed(state: &AppState, task: &AgentTa
             return;
         }
     };
-    if let Err(e) = sqlx::query("INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)")
-        .bind(task.repo_id.as_uuid())
-        .bind(events::TASK_STATUS_CHANGED_TOPIC)
-        .bind(task.id.to_string())
-        .bind(payload)
-        .execute(&state.db_pool)
-        .await
-    {
+    let result = if old_status == "created" {
+        publish_initial_task_status_once(state, task, &payload).await
+    } else {
+        outbox::record_event(&state.db_pool, task.repo_id.as_uuid(), events::TASK_STATUS_CHANGED_TOPIC, &task.id.to_string(), &payload).await
+    };
+    if let Err(e) = result {
         tracing::error!(error = %e, task_id = %task.id, "failed to record task_status_changed event in the outbox");
     }
+}
+
+/// The first `created -> open` notification is the durable dispatch trigger
+/// for a newly materialized task. Reconciliation may rediscover the same task
+/// after a crash, so serialize by task id and retain at most one initial row.
+async fn publish_initial_task_status_once(state: &AppState, task: &AgentTask, payload: &serde_json::Value) -> sqlx::Result<()> {
+    let mut tx = state.db_pool.begin().await?;
+    let lock_key = format!("initial-task-dispatch:{}:{}", task.repo_id, task.id);
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock_key)
+        .execute(&mut *tx)
+        .await?;
+    let already_recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM outbox WHERE repo_id = $1 AND topic = $2 AND event_key = $3 AND payload->>'old_status' = 'created' AND payload->>'new_status' = 'open')",
+    )
+    .bind(task.repo_id.as_uuid())
+    .bind(events::TASK_STATUS_CHANGED_TOPIC)
+    .bind(task.id.to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    if !already_recorded {
+        outbox::record_event(&mut *tx, task.repo_id.as_uuid(), events::TASK_STATUS_CHANGED_TOPIC, &task.id.to_string(), payload).await?;
+    }
+    tx.commit().await
 }
 
 /// Creates and announces the one active follow-up task for MR feedback.
