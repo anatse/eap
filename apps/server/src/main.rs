@@ -1407,6 +1407,7 @@ fn build_app(state: AppState) -> Router {
         .route("/model-catalog/{id}/verification", get(model_catalog::verification))
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
         .route("/repos/{id}/changes/{change_id}/view", get(change_view::get_change_view))
+        .route("/repos/{id}/changes/{change_id}/acceptance", post(mvp_acceptance::accept_change))
         .route("/repos/{id}/conversations/{session_id}", get(conversations::get_session))
         .route(
             "/repos/{id}/conversations/{session_id}/events",

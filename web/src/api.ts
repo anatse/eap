@@ -2099,6 +2099,22 @@ export interface ChangeViewInfo {
 /// AIP-008: one stable-ID keyed read that joins the lifecycle without
 /// guessing from display names. Null usage means the linked attempts did not
 /// all report that metric; callers must not render it as zero.
+export interface HumanAcceptanceResponse {
+  accepted: boolean;
+  missing: string[];
+  event_id: string | null;
+}
+
+export async function acceptChange(
+  repoId: string,
+  changeId: string,
+  request: { conversation_session_id: string; intent_sha: string; spec_sha: string; commit_sha: string; client_event_id: string },
+): Promise<HumanAcceptanceResponse> {
+  const res = await apiMutate(`/repos/${repoId}/changes/${changeId}/acceptance`, "POST", request);
+  if (res.status !== 409) await expectOk(res, "POST change acceptance");
+  return (await res.json()) as HumanAcceptanceResponse;
+}
+
 export async function getChangeView(repoId: string, changeId: string): Promise<ChangeViewInfo> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/changes/${changeId}/view`), "GET change view");
   return (await res.json()) as ChangeViewInfo;

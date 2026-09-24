@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useParams } from "react-router";
-import { getChangeView, type ChangeViewInfo } from "@/api";
+import { acceptChange, getChangeView, getConversationSession, type ChangeViewInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -17,6 +17,8 @@ export function RepoChangeViewPage() {
   const { repoId = "", changeId = "" } = useParams<{ repoId: string; changeId: string }>();
   const [view, setView] = useState<ChangeViewInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [acceptanceMessage, setAcceptanceMessage] = useState<string | null>(null);
+  const [accepting, setAccepting] = useState(false);
 
   useEffect(() => {
     setView(null);
@@ -29,9 +31,42 @@ export function RepoChangeViewPage() {
   }
   if (!view) return <main className="mx-auto max-w-5xl space-y-4 p-6"><Skeleton className="h-8 w-64" /><Skeleton className="h-48 w-full" /></main>;
 
+  const accept = async () => {
+    const session = view.conversations[0];
+    const artifact = view.artifacts.find((item) => item.commit_sha);
+    if (!session || !artifact?.commit_sha) {
+      setAcceptanceMessage("Нужны conversation session и commit из provenance.");
+      return;
+    }
+    setAccepting(true);
+    setAcceptanceMessage(null);
+    try {
+      const conversation = await getConversationSession(repoId, session.id);
+      const result = await acceptChange(repoId, changeId, {
+        conversation_session_id: session.id,
+        intent_sha: conversation.intent_sha ?? "",
+        spec_sha: conversation.spec_sha ?? "",
+        commit_sha: artifact.commit_sha,
+        client_event_id: crypto.randomUUID(),
+      });
+      setAcceptanceMessage(result.accepted ? "Acceptance зафиксирован." : `Acceptance заблокирован: ${result.missing.join(", ")}`);
+    } catch (reason) {
+      setAcceptanceMessage(String(reason));
+    } finally {
+      setAccepting(false);
+    }
+  };
+
   return (
     <main className="mx-auto max-w-5xl space-y-4 p-6">
       <div><h1 className="text-2xl font-semibold">Change {view.id}</h1><p className="text-sm text-muted-foreground">{view.kind} · {view.status}</p></div>
+      <Card><CardHeader><CardTitle>Human acceptance</CardTitle></CardHeader><CardContent className="space-y-2">
+        <p className="text-sm text-muted-foreground">Кнопка вызывает тот же backend gate, что и прямой REST-запрос.</p>
+        <button type="button" className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50" disabled={accepting} onClick={() => void accept()}>
+          {accepting ? "Проверяем…" : "Принять точную версию"}
+        </button>
+        {acceptanceMessage && <p className="text-sm">{acceptanceMessage}</p>}
+      </CardContent></Card>
       {view.blockers.length > 0 && <Alert variant="destructive"><AlertTitle>Текущие блокеры</AlertTitle><AlertDescription><ul className="list-disc pl-5">{view.blockers.map((blocker) => <li key={`${blocker.kind}-${blocker.id}`}>{blocker.reason} ({blocker.id})</li>)}</ul></AlertDescription></Alert>}
       <Card><CardHeader><CardTitle>Usage и стоимость</CardTitle></CardHeader><CardContent className="flex flex-wrap gap-2"><Badge variant="secondary">attempts: {view.usage.attempts}</Badge><Badge variant="secondary">{metric(view.usage.input_tokens, "input")}</Badge><Badge variant="secondary">{metric(view.usage.output_tokens, "output")}</Badge><Badge variant="secondary">{metric(view.usage.reported_cost_micros, "cost micros")}</Badge></CardContent></Card>
       <div className="grid gap-4 md:grid-cols-2">
