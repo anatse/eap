@@ -36,6 +36,7 @@ mod browse;
 mod commit_comments;
 mod conversations;
 mod model_catalog;
+mod model_catalog_import;
 mod agent_catalog;
 mod config;
 mod dlq;
@@ -1394,6 +1395,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
         .route("/agent-catalog", get(agent_catalog::get))
         .route("/orgs/{id}/model-catalog", get(model_catalog::list).post(model_catalog::create))
+        .route("/orgs/{id}/model-catalog/import", post(model_catalog_import::import))
         .route("/orgs/{id}/model-catalog-secrets", get(model_catalog::list_secrets))
         .route("/orgs/{id}/model-catalog-secrets/{name}", put(model_catalog::put_secret).delete(model_catalog::delete_secret))
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version))
@@ -6574,6 +6576,130 @@ rules:
         assert!(trail.iter().all(|(_, actor)| actor == "admin-k"));
         let everything = serde_json::to_string(&rows).unwrap();
         assert!(!everything.contains(first) && !everything.contains(second), "the audit trail must not hold a key");
+    }
+
+    /// `model-provider-admin` task 1.3: the catalog `scripts/run-agent-controller-k8s.sh`
+    /// generates is loaded into the platform in one call, and what the controller
+    /// then reads back is the same catalog -- compared with the controller's own
+    /// `PartialEq`, not by eye. Re-running the load changes nothing.
+    #[tokio::test]
+    async fn importing_the_stand_catalog_round_trips_through_the_feed_and_is_idempotent() {
+        use agent_controller_core::DispatchCatalog;
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (org, other) = (common::OrgId::generate(), common::OrgId::generate());
+        for (o, name) in [(org, "Import Org"), (other, "Import Other")] {
+            state.organizations.create_organization(o, None, name, common::OrgSlug::new(format!("imp_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        }
+        bind_and_invalidate(&state, org, "importer", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "dev-i", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, other, "other-i", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "importer").await;
+        let developer = authenticated_as(&pool, "dev-i").await;
+        let other_admin = authenticated_as(&pool, "other-i").await;
+        let app = build_app(state);
+        let import_uri = format!("/orgs/{}/model-catalog/import", org.as_uuid());
+
+        // The shape scripts/run-agent-controller-k8s.sh writes into the ConfigMap.
+        let stand = serde_json::json!({
+            "profiles": [
+                {"id": "openai-compatible-coding-worker", "version": 1, "ready": true, "capabilities": ["mvp", "managed-agent-execution"], "allowed_tools": [], "isolation": "standard", "image_digest": "localhost/registry/worker@sha256:aaa", "service_account": "managed-agent-worker", "cpu_limit": "2", "memory_limit": "8Gi", "deadline_seconds": 1800},
+                {"id": "openai-compatible-explore-worker", "version": 1, "ready": true, "capabilities": ["explore", "managed-agent-execution", "mvp", "read-only"], "allowed_tools": [], "isolation": "standard", "image_digest": "localhost/registry/worker@sha256:aaa", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900}
+            ],
+            "deployments": [
+                {"id": "qwen-coder", "version": 1, "provider": "openai-compatible", "model_id": "qwen2.5-coder:1.5b-instruct", "base_url": "http://qwen-ollama.platform-dev.svc:11434/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "capabilities": ["tool_calling", "streaming"], "ready": true, "max_concurrency": 1},
+                {"id": "qwen-explorer", "version": 1, "provider": "openai-compatible", "model_id": "qwen2.5-coder:1.5b-instruct", "base_url": "http://qwen-ollama.platform-dev.svc:11434/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling", "streaming"], "ready": true, "max_concurrency": 1}
+            ],
+            "runtimes": [
+                {"profile_id": "openai-compatible-coding-worker", "profile_version": 1, "role": "coding", "deployment_id": "qwen-coder", "deployment_version": 1, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"]},
+                {"profile_id": "openai-compatible-explore-worker", "profile_version": 1, "role": "explore", "deployment_id": "qwen-explorer", "deployment_version": 1, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"]}
+            ],
+            "assignments": []
+        });
+        let post_raw = |auth: String, uri: String, body: String| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder().method("POST").uri(uri).header("authorization", auth).header("content-type", "application/json").body(Body::from(body)).unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+            }
+        };
+        let feed = |auth: String, etag: Option<String>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder().uri("/agent-catalog").header("authorization", auth);
+                if let Some(etag) = etag {
+                    request = request.header("if-none-match", etag);
+                }
+                let response = app.oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+                let status = response.status();
+                let etag = response.headers().get("etag").map(|v| v.to_str().unwrap().to_owned());
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, etag, bytes)
+            }
+        };
+
+        // Refused: a developer, a document the controller itself would reject, and one that would lose data.
+        assert_eq!(post_raw(developer.clone(), import_uri.clone(), stand.to_string()).await.0, StatusCode::FORBIDDEN);
+        let mut extra = stand.clone();
+        extra["revision"] = serde_json::json!(7);
+        let (status, body) = post_raw(admin.clone(), import_uri.clone(), extra.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let mut with_assignment = stand.clone();
+        with_assignment["assignments"] = serde_json::json!([{"profile_id": "openai-compatible-coding-worker", "profile_version": 1, "scope": {"kind": "organization", "organization_id": "o"}, "effect": "allow"}]);
+        let (status, body) = post_raw(admin.clone(), import_uri.clone(), with_assignment.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(feed(admin.clone(), None).await.2.len() > 0, true);
+        assert!(DispatchCatalog::from_json(&feed(admin.clone(), None).await.2).unwrap().deployments.is_empty(), "a refused import writes nothing");
+
+        // The load.
+        let (status, summary) = post_raw(admin.clone(), import_uri.clone(), stand.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["created"].as_array().unwrap().len(), 7, "1 provider + 2 profiles + 2 deployments + 2 runtimes: {summary}");
+        assert!(summary["updated"].as_array().unwrap().is_empty() && summary["unchanged"].as_array().unwrap().is_empty());
+
+        // What the controller reads back is the same catalog.
+        let (_, etag, bytes) = feed(admin.clone(), None).await;
+        let original = DispatchCatalog::from_json(stand.to_string().as_bytes()).unwrap();
+        let mut back = DispatchCatalog::from_json(&bytes).unwrap();
+        let mut want = original.clone();
+        for c in [&mut want, &mut back] {
+            c.profiles.sort_by(|a, b| a.id.cmp(&b.id));
+            c.deployments.sort_by(|a, b| a.id.cmp(&b.id));
+            c.runtimes.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+        }
+        assert_eq!(back.profiles, want.profiles);
+        assert_eq!(back.deployments, want.deployments, "deployments (URL, credential, skills, provider kind) must survive the round trip");
+        assert_eq!(back.runtimes, want.runtimes);
+        assert_eq!(back.assignments, want.assignments);
+
+        // Idempotent: the same load again changes nothing, and the controller's validator does not move.
+        let (status, again) = post_raw(admin.clone(), import_uri.clone(), stand.to_string()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again["unchanged"].as_array().unwrap().len(), 7, "{again}");
+        assert!(again["created"].as_array().unwrap().is_empty() && again["updated"].as_array().unwrap().is_empty());
+        assert_eq!(feed(admin.clone(), etag.clone()).await.0, StatusCode::NOT_MODIFIED);
+
+        // A changed field is a new version of just that entity.
+        let mut changed = stand.clone();
+        changed["deployments"][1]["model_id"] = serde_json::json!("qwen2.5-coder:7b-instruct");
+        let (_, updated) = post_raw(admin.clone(), import_uri.clone(), changed.to_string()).await;
+        assert_eq!(updated["updated"], serde_json::json!(["deployment/qwen-explorer"]), "{updated}");
+        let (status, new_etag, bytes) = feed(admin.clone(), etag).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(new_etag, None);
+        let catalog = DispatchCatalog::from_json(&bytes).unwrap();
+        let explorer = catalog.deployments.iter().find(|d| d.id == "qwen-explorer").unwrap();
+        assert_eq!((explorer.model_id.as_str(), explorer.version), ("qwen2.5-coder:7b-instruct", 2));
+
+        // Another organization cannot import over these entities.
+        let (status, body) = post_raw(other_admin, format!("/orgs/{}/model-catalog/import", other.as_uuid()), stand.to_string()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
     }
 
     /// Not a test: serves a real server (ephemeral database, no Kafka) with one

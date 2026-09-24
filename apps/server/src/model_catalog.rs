@@ -69,7 +69,7 @@ pub struct ListQuery {
     pub kind: Option<String>,
 }
 
-fn error_response(error: Error) -> Response {
+pub(crate) fn error_response(error: Error) -> Response {
     match error {
         Error::NotFound(message) => (StatusCode::NOT_FOUND, message).into_response(),
         Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message).into_response(),
@@ -84,7 +84,7 @@ fn error_response(error: Error) -> Response {
 
 /// Best effort, like every other outbox publisher here: the change itself has
 /// already committed and must not fail because this write did.
-async fn record(state: &AppState, org_id: Uuid, entity: Option<&CatalogEntity>, action: &str, actor: &str) {
+pub(crate) async fn record(state: &AppState, org_id: Uuid, entity: Option<&CatalogEntity>, action: &str, actor: &str) {
     let event = events::ModelCatalogChanged {
         org_id: org_id.to_string(),
         entity_id: entity.map(|e| e.id.to_string()),
@@ -105,7 +105,7 @@ async fn record(state: &AppState, org_id: Uuid, entity: Option<&CatalogEntity>, 
 /// Requires `Admin` on the organization. A refusal is audited before it is
 /// returned. Callers authenticate first, so that an anonymous request learns
 /// nothing -- not even whether an id exists.
-async fn require_admin(state: &AppState, claims: auth::Claims, org_id: Uuid, entity: Option<&CatalogEntity>) -> Result<auth::Claims, Response> {
+pub(crate) async fn require_admin(state: &AppState, claims: auth::Claims, org_id: Uuid, entity: Option<&CatalogEntity>) -> Result<auth::Claims, Response> {
     if let Err(error) = state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Admin).await {
         record(state, org_id, entity, "denied", &claims.subject).await;
         return Err(authn::forbidden(error));
@@ -290,7 +290,7 @@ pub async fn delete_secret(State(state): State<AppState>, headers: HeaderMap, Pa
 
 /// A provider that points at a platform-held key must point at one that exists
 /// in its own organization: a typo would otherwise surface only when a Job starts.
-async fn require_platform_secret(state: &AppState, org_id: Uuid, kind: CatalogKind, body: &Value) -> Result<(), Response> {
+pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind: CatalogKind, body: &Value) -> Result<(), Response> {
     if kind != CatalogKind::Provider {
         return Ok(());
     }
