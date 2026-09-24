@@ -306,6 +306,11 @@ pub struct SkillProfile {
     pub form: SkillForm,
     #[serde(default)]
     pub tools: Option<Vec<String>>,
+    /// The administrator's notes for this model, put after the tool cards
+    /// (`model-skill-binding`). Left out of the serialized profile when absent, so
+    /// a deployment without notes gives the Job exactly what it gave before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
 }
 
 impl SkillProfile {
@@ -1502,6 +1507,21 @@ mod tests {
         assert_eq!(skills.max_chars, 4000);
         assert_eq!(skills.form, SkillForm::JsonCall);
         assert_eq!(skills.tools, Some(vec!["get_diff".to_owned()]));
+    }
+
+    /// `model-skill-binding` REQ-MSB-001: the catalog denies unknown fields, so
+    /// `notes` has to be declared here or a deployment that has them would be
+    /// unparseable (or, worse, silently read without them).
+    #[test]
+    fn a_skill_profile_carries_notes_and_a_profile_without_them_serializes_as_before() {
+        let with = r#"{"max_chars":4000,"form":"json-call","notes":"For requirements use the requirement search."}"#;
+        let profile: SkillProfile = serde_json::from_str(with).unwrap();
+        assert_eq!(profile.notes.as_deref(), Some("For requirements use the requirement search."));
+        assert_eq!(serde_json::to_string(&profile).unwrap(), r#"{"max_chars":4000,"form":"json-call","tools":null,"notes":"For requirements use the requirement search."}"#);
+        let without: SkillProfile = serde_json::from_str(r#"{"max_chars":4000,"form":"json-call"}"#).unwrap();
+        assert_eq!(without.notes, None);
+        assert!(!serde_json::to_string(&without).unwrap().contains("notes"), "no notes must not add a key to what the Job receives");
+        assert!(serde_json::from_str::<SkillProfile>(r#"{"max_chars":4000,"form":"json-call","note":"typo"}"#).is_err(), "an unknown key still fails");
     }
 
     #[test]

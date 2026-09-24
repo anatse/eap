@@ -27,6 +27,9 @@ pub struct SkillsProfile {
     /// Tools to describe, in this order. Absent: every tool the worker offers.
     #[serde(default)]
     pub tools: Option<Vec<String>>,
+    /// The administrator's notes for this model (`model-skill-binding`).
+    #[serde(default)]
+    pub notes: Option<String>,
 }
 
 /// Empty means "this deployment declares no skills". Anything else must parse:
@@ -166,6 +169,16 @@ mod tests {
 
     /// REQ-EAQ-004: the model reads when to call a tool and when not, from the
     /// card the platform wrote; a card without guidance reads exactly as before.
+    /// The Job environment carries the whole profile, so a worker that rejected
+    /// `notes` would fail every run of a deployment that has them.
+    #[test]
+    fn a_profile_with_notes_parses_in_the_worker_and_one_without_still_does() {
+        let with = parse_skills_profile(r#"{"max_chars":4000,"form":"json-call","tools":null,"notes":"Use the requirement search for requirements."}"#).unwrap().unwrap();
+        assert_eq!(with.notes.as_deref(), Some("Use the requirement search for requirements."));
+        assert_eq!(parse_skills_profile(r#"{"max_chars":4000,"form":"native"}"#).unwrap().unwrap().notes, None);
+        assert!(parse_skills_profile(r#"{"max_chars":4000,"form":"native","nots":"typo"}"#).is_err());
+    }
+
     #[test]
     fn a_card_shows_when_to_call_the_tool_and_when_not_and_one_without_guidance_is_unchanged() {
         let mut guided = card("semantic_search_specifications");
@@ -181,7 +194,7 @@ mod tests {
     }
 
     fn profile(form: SkillsForm, max_chars: usize) -> SkillsProfile {
-        SkillsProfile { max_chars, form, tools: None }
+        SkillsProfile { max_chars, form, tools: None, notes: None }
     }
 
     #[test]
@@ -189,7 +202,7 @@ mod tests {
         assert_eq!(parse_skills_profile("").unwrap(), None);
         assert_eq!(parse_skills_profile("  ").unwrap(), None);
         let parsed = parse_skills_profile(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__a"]}"#).unwrap().unwrap();
-        assert_eq!(parsed, SkillsProfile { max_chars: 4000, form: SkillsForm::JsonCall, tools: Some(vec!["mcp__a".into()]) });
+        assert_eq!(parsed, SkillsProfile { max_chars: 4000, form: SkillsForm::JsonCall, tools: Some(vec!["mcp__a".into()]), notes: None });
     }
 
     #[test]
