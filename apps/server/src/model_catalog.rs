@@ -340,11 +340,14 @@ pub(crate) fn skill_tool_problem(body: &Value, registered: &[String]) -> Option<
 
 /// Applies [`skill_tool_problem`] to a deployment about to be written.
 pub(crate) fn require_known_skill_tools(kind: CatalogKind, body: &Value) -> Result<(), Response> {
-    if kind != CatalogKind::Deployment {
-        return Ok(());
-    }
+    // A deployment names its tools under `skills.tools`; a skill set names them at the top.
+    let subject = match kind {
+        CatalogKind::Deployment => body.clone(),
+        CatalogKind::Skillset => serde_json::json!({ "skills": { "tools": body.get("tools").cloned().unwrap_or(Value::Null) } }),
+        _ => return Ok(()),
+    };
     let registered: Vec<String> = agentgw::AgentGateway::registered_tool_names().into_iter().map(|tool| tool.name).collect();
-    match skill_tool_problem(body, &registered) {
+    match skill_tool_problem(&subject, &registered) {
         Some(problem) => Err(error_response(Error::InvalidInput(problem))),
         None => Ok(()),
     }
