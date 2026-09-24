@@ -1,0 +1,550 @@
+//! Providers, model deployments and runtimes as versioned platform entities
+//! (`model-provider-admin`, REQ-MPA-001).
+//!
+//! An entity is a stable identity (`org + kind + slug`); each change to it,
+//! enabling and disabling included, is a new immutable version. A run pins the
+//! version it started on, and history is never rewritten by an edit.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use common::{Error, Result};
+use serde::Deserialize;
+use serde_json::Value;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CatalogKind {
+    Provider,
+    Deployment,
+    Runtime,
+}
+
+impl CatalogKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::Deployment => "deployment",
+            Self::Runtime => "runtime",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "provider" => Ok(Self::Provider),
+            "deployment" => Ok(Self::Deployment),
+            "runtime" => Ok(Self::Runtime),
+            other => Err(Error::InvalidInput(format!("unknown catalog kind {other}"))),
+        }
+    }
+}
+
+/// One version of one entity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatalogEntity {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub kind: CatalogKind,
+    pub slug: String,
+    pub version: i32,
+    pub body: Value,
+    pub created_by: String,
+    pub changed_by: String,
+    pub changed_at: DateTime<Utc>,
+}
+
+#[async_trait]
+pub trait ModelCatalogRepository: Send + Sync {
+    /// Creates version 1. A second entity with the same `(org, kind, slug)` is a conflict.
+    async fn create(&self, org_id: Uuid, kind: CatalogKind, slug: &str, body: &Value, actor: &str) -> Result<CatalogEntity>;
+    /// Appends a version. `expected_version` must be the current one: two
+    /// administrators editing the same entity do not silently overwrite each other.
+    async fn new_version(&self, id: Uuid, expected_version: i32, body: &Value, actor: &str) -> Result<CatalogEntity>;
+    /// The current version.
+    async fn get(&self, id: Uuid) -> Result<CatalogEntity>;
+    async fn get_version(&self, id: Uuid, version: i32) -> Result<CatalogEntity>;
+    /// Every version, newest first.
+    async fn history(&self, id: Uuid) -> Result<Vec<CatalogEntity>>;
+    /// The current version of each entity, optionally narrowed.
+    async fn list(&self, org_id: Option<Uuid>, kind: Option<CatalogKind>) -> Result<Vec<CatalogEntity>>;
+    /// The catalog-wide revision (the controller's ETag).
+    async fn revision(&self) -> Result<i64>;
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRefBody {
+    name: String,
+    #[serde(default)]
+    version: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderBody {
+    display_name: String,
+    kind: String,
+    base_url: String,
+    #[serde(default)]
+    ca_pem: Option<String>,
+    #[serde(default)]
+    secret_ref: Option<SecretRefBody>,
+    external: bool,
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeploymentBody {
+    provider: String,
+    model_id: String,
+    compatibility_profile: String,
+    #[serde(default)]
+    skills: Option<Value>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    max_concurrency: u32,
+    enabled: bool,
+    #[serde(default)]
+    verification: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeBody {
+    profile_id: String,
+    profile_version: u32,
+    role: String,
+    deployment: String,
+    priority: i32,
+    max_concurrency: u32,
+    #[serde(default)]
+    allowed_networks: Vec<String>,
+    enabled: bool,
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::InvalidInput(message.into())
+}
+
+fn non_empty(field: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(invalid(format!("{field} must not be empty")));
+    }
+    Ok(())
+}
+
+fn valid_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// A shape check that needs no other rows. What the body refers to is checked
+/// against the database by the repository.
+fn validate_body(kind: CatalogKind, body: &Value) -> Result<Option<(CatalogKind, String)>> {
+    match kind {
+        CatalogKind::Provider => {
+            let body: ProviderBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid provider: {e}")))?;
+            non_empty("display_name", &body.display_name)?;
+            if body.kind != "openai-compatible" {
+                return Err(invalid(format!("provider kind must be openai-compatible, got {}", body.kind)));
+            }
+            if !(body.base_url.starts_with("http://") || body.base_url.starts_with("https://")) {
+                return Err(invalid("provider base_url must be an http(s) URL"));
+            }
+            if let Some(secret) = &body.secret_ref {
+                non_empty("secret_ref.name", &secret.name)?;
+            }
+            Ok(None)
+        }
+        CatalogKind::Deployment => {
+            let body: DeploymentBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid deployment: {e}")))?;
+            non_empty("model_id", &body.model_id)?;
+            if !matches!(body.compatibility_profile.as_str(), "openai-chat-completions-v1" | "ollama-json-content-v1") {
+                return Err(invalid(format!("unknown compatibility_profile {}", body.compatibility_profile)));
+            }
+            if body.max_concurrency == 0 {
+                return Err(invalid("max_concurrency must be greater than 0"));
+            }
+            if let Some(skills) = &body.skills {
+                let max_chars = skills.get("max_chars").and_then(Value::as_u64).unwrap_or(0);
+                let form = skills.get("form").and_then(Value::as_str).unwrap_or("");
+                if max_chars == 0 || !matches!(form, "json-call" | "native") {
+                    return Err(invalid("skills needs max_chars > 0 and form json-call or native"));
+                }
+            }
+            if !valid_slug(&body.provider) {
+                return Err(invalid("deployment.provider must be a provider slug"));
+            }
+            Ok(Some((CatalogKind::Provider, body.provider)))
+        }
+        CatalogKind::Runtime => {
+            let body: RuntimeBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid runtime: {e}")))?;
+            non_empty("profile_id", &body.profile_id)?;
+            if !matches!(body.role.as_str(), "explore" | "coding") {
+                return Err(invalid(format!("runtime role must be explore or coding, got {}", body.role)));
+            }
+            if body.max_concurrency == 0 {
+                return Err(invalid("max_concurrency must be greater than 0"));
+            }
+            if !valid_slug(&body.deployment) {
+                return Err(invalid("runtime.deployment must be a deployment slug"));
+            }
+            Ok(Some((CatalogKind::Deployment, body.deployment)))
+        }
+    }
+}
+
+pub struct PostgresModelCatalogRepository {
+    pool: PgPool,
+}
+
+impl PostgresModelCatalogRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    org_id: Uuid,
+    kind: String,
+    slug: String,
+    version: i32,
+    body: Value,
+    created_by: String,
+    changed_by: String,
+    changed_at: DateTime<Utc>,
+}
+
+impl Row {
+    fn into_entity(self) -> Result<CatalogEntity> {
+        Ok(CatalogEntity {
+            id: self.id,
+            org_id: self.org_id,
+            kind: CatalogKind::parse(&self.kind)?,
+            slug: self.slug,
+            version: self.version,
+            body: self.body,
+            created_by: self.created_by,
+            changed_by: self.changed_by,
+            changed_at: self.changed_at,
+        })
+    }
+}
+
+/// The one projection every read shares. A macro, not a runtime `format!`,
+/// so each query stays a literal string the compiler can vet.
+macro_rules! select_version {
+    ($tail:literal) => {
+        concat!(
+            "SELECT e.id, e.org_id, e.kind, e.slug, v.version, v.body, e.created_by, v.changed_by, v.changed_at \
+             FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id ",
+            $tail
+        )
+    };
+}
+
+fn db_error(error: sqlx::Error) -> Error {
+    Error::Other(error.to_string())
+}
+
+impl PostgresModelCatalogRepository {
+    async fn require_reference(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, org_id: Uuid, reference: Option<(CatalogKind, String)>) -> Result<()> {
+        let Some((kind, slug)) = reference else { return Ok(()) };
+        let found: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM catalog_entity WHERE org_id = $1 AND kind = $2 AND slug = $3")
+            .bind(org_id)
+            .bind(kind.as_str())
+            .bind(&slug)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        if found.is_none() {
+            return Err(invalid(format!("{} {slug} does not exist in this organization", kind.as_str())));
+        }
+        Ok(())
+    }
+
+    async fn bump_revision(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
+        sqlx::query("UPDATE catalog_revision SET revision = revision + 1 WHERE id = 1").execute(&mut **tx).await.map_err(db_error)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ModelCatalogRepository for PostgresModelCatalogRepository {
+    async fn create(&self, org_id: Uuid, kind: CatalogKind, slug: &str, body: &Value, actor: &str) -> Result<CatalogEntity> {
+        if !valid_slug(slug) {
+            return Err(invalid("slug must be 1-63 characters of lowercase letters, digits and dashes, not starting with a dash"));
+        }
+        let reference = validate_body(kind, body)?;
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        self.require_reference(&mut tx, org_id, reference).await?;
+        let inserted: std::result::Result<(Uuid,), sqlx::Error> =
+            sqlx::query_as("INSERT INTO catalog_entity (org_id, kind, slug, current_version, created_by) VALUES ($1, $2, $3, 1, $4) RETURNING id")
+                .bind(org_id)
+                .bind(kind.as_str())
+                .bind(slug)
+                .bind(actor)
+                .fetch_one(&mut *tx)
+                .await;
+        let (id,) = match inserted {
+            Ok(row) => row,
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return Err(Error::Conflict(format!("{} {slug} already exists in this organization", kind.as_str()))),
+            Err(e) => return Err(db_error(e)),
+        };
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, $2, $3)")
+            .bind(id)
+            .bind(body)
+            .bind(actor)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await.map_err(db_error)?;
+        self.get(id).await
+    }
+
+    async fn new_version(&self, id: Uuid, expected_version: i32, body: &Value, actor: &str) -> Result<CatalogEntity> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let head: Option<(Uuid, String, i32)> = sqlx::query_as("SELECT org_id, kind, current_version FROM catalog_entity WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let (org_id, kind, current) = head.ok_or_else(|| Error::NotFound(format!("catalog entity {id}")))?;
+        let kind = CatalogKind::parse(&kind)?;
+        if current != expected_version {
+            return Err(Error::Conflict(format!("the entity is at version {current}, not {expected_version}: reload and retry")));
+        }
+        let reference = validate_body(kind, body)?;
+        self.require_reference(&mut tx, org_id, reference).await?;
+        let next = current + 1;
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, $4)")
+            .bind(id)
+            .bind(next)
+            .bind(body)
+            .bind(actor)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        sqlx::query("UPDATE catalog_entity SET current_version = $2 WHERE id = $1").bind(id).bind(next).execute(&mut *tx).await.map_err(db_error)?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await.map_err(db_error)?;
+        self.get(id).await
+    }
+
+    async fn get(&self, id: Uuid) -> Result<CatalogEntity> {
+        let row: Option<Row> = sqlx::query_as(select_version!("WHERE e.id = $1 AND v.version = e.current_version"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?;
+        row.ok_or_else(|| Error::NotFound(format!("catalog entity {id}")))?.into_entity()
+    }
+
+    async fn get_version(&self, id: Uuid, version: i32) -> Result<CatalogEntity> {
+        let row: Option<Row> = sqlx::query_as(select_version!("WHERE e.id = $1 AND v.version = $2"))
+            .bind(id)
+            .bind(version)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?;
+        row.ok_or_else(|| Error::NotFound(format!("catalog entity {id} version {version}")))?.into_entity()
+    }
+
+    async fn history(&self, id: Uuid) -> Result<Vec<CatalogEntity>> {
+        let rows: Vec<Row> = sqlx::query_as(select_version!("WHERE e.id = $1 ORDER BY v.version DESC")).bind(id).fetch_all(&self.pool).await.map_err(db_error)?;
+        if rows.is_empty() {
+            return Err(Error::NotFound(format!("catalog entity {id}")));
+        }
+        rows.into_iter().map(Row::into_entity).collect()
+    }
+
+    async fn list(&self, org_id: Option<Uuid>, kind: Option<CatalogKind>) -> Result<Vec<CatalogEntity>> {
+        let rows: Vec<Row> = sqlx::query_as(select_version!(
+            "WHERE v.version = e.current_version AND ($1::uuid IS NULL OR e.org_id = $1) AND ($2::text IS NULL OR e.kind = $2) ORDER BY e.kind, e.slug"
+        ))
+        .bind(org_id)
+        .bind(kind.map(CatalogKind::as_str))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+        rows.into_iter().map(Row::into_entity).collect()
+    }
+
+    async fn revision(&self) -> Result<i64> {
+        let (revision,): (i64,) = sqlx::query_as("SELECT revision FROM catalog_revision WHERE id = 1").fetch_one(&self.pool).await.map_err(db_error)?;
+        Ok(revision)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The revision is one row for the whole catalog, and every test in this
+    /// binary shares one database; tests that write take turns so the
+    /// revision assertions are about their own writes.
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn org(pool: &PgPool) -> Uuid {
+        let id = Uuid::new_v4();
+        let slug = format!("org_{}", id.simple());
+        sqlx::query("INSERT INTO organization (id, parent_id, name, slug, path) VALUES ($1, NULL, $2, $3, $4::ltree)")
+            .bind(id)
+            .bind(&slug)
+            .bind(&slug)
+            .bind(&slug)
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    fn provider(url: &str) -> Value {
+        json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": url, "external": false, "enabled": true})
+    }
+
+    fn deployment(provider: &str, model: &str) -> Value {
+        json!({"provider": provider, "model_id": model, "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})
+    }
+
+    #[tokio::test]
+    async fn an_edit_is_a_new_version_and_the_old_one_stays_readable() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let created = repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+        assert_eq!(created.version, 1);
+        let edited = repo.new_version(created.id, 1, &provider("http://other:11434/v1"), "bob").await?;
+        assert_eq!(edited.version, 2);
+        assert_eq!(repo.get(created.id).await?.body["base_url"], "http://other:11434/v1");
+        // History is not rewritten: version 1 still says what it said, and who wrote it.
+        let first = repo.get_version(created.id, 1).await?;
+        assert_eq!(first.body["base_url"], "http://ollama:11434/v1");
+        assert_eq!(first.changed_by, "alice");
+        let history = repo.history(created.id).await?;
+        assert_eq!(history.iter().map(|v| v.version).collect::<Vec<_>>(), vec![2, 1]);
+        assert_eq!(history[0].changed_by, "bob");
+        assert_eq!(history[0].created_by, "alice", "the entity's creator does not change");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stale_edit_is_refused_instead_of_overwriting_a_concurrent_one() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let created = repo.create(org, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        repo.new_version(created.id, 1, &provider("http://b/v1"), "alice").await?;
+        let stale = repo.new_version(created.id, 1, &provider("http://c/v1"), "bob").await.unwrap_err();
+        assert!(matches!(stale, Error::Conflict(_)), "{stale:?}");
+        assert_eq!(repo.get(created.id).await?.body["base_url"], "http://b/v1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_slug_is_unique_per_organization_and_kind_only() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        let (one, two) = (org(&pool).await, org(&pool).await);
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        repo.create(one, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        assert!(matches!(repo.create(one, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await, Err(Error::Conflict(_))));
+        repo.create(two, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        repo.create(one, CatalogKind::Deployment, "ollama", &deployment("ollama", "m"), "alice").await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reference_to_something_that_does_not_exist_is_refused() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        let (one, two) = (org(&pool).await, org(&pool).await);
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        assert!(matches!(repo.create(one, CatalogKind::Deployment, "qwen", &deployment("ollama", "m"), "alice").await, Err(Error::InvalidInput(_))), "no provider yet");
+        repo.create(two, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        assert!(matches!(repo.create(one, CatalogKind::Deployment, "qwen", &deployment("ollama", "m"), "alice").await, Err(Error::InvalidInput(_))), "another organization's provider is not visible");
+        repo.create(one, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        let deployment_entity = repo.create(one, CatalogKind::Deployment, "qwen", &deployment("ollama", "m"), "alice").await?;
+        let runtime = json!({"profile_id": "explore-worker", "profile_version": 1, "role": "explore", "deployment": "qwen", "priority": 100, "max_concurrency": 1, "enabled": true});
+        repo.create(one, CatalogKind::Runtime, "explore", &runtime, "alice").await?;
+        // An edit that points at a missing provider is refused too, and changes nothing.
+        let broken = deployment("gone", "m");
+        assert!(matches!(repo.new_version(deployment_entity.id, 1, &broken, "alice").await, Err(Error::InvalidInput(_))));
+        assert_eq!(repo.get(deployment_entity.id).await?.version, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_malformed_body_is_refused() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        for (label, body) in [
+            ("a URL that is not http(s)", json!({"display_name": "x", "kind": "openai-compatible", "base_url": "ftp://x", "external": false, "enabled": true})),
+            ("an unknown field", json!({"display_name": "x", "kind": "openai-compatible", "base_url": "http://x", "external": false, "enabled": true, "apikey": "sk-secret"})),
+            ("an unknown kind", json!({"display_name": "x", "kind": "carrier-pigeon", "base_url": "http://x", "external": false, "enabled": true})),
+        ] {
+            assert!(matches!(repo.create(org, CatalogKind::Provider, "bad", &body, "alice").await, Err(Error::InvalidInput(_))), "{label}");
+        }
+        for (label, body) in [
+            ("an unknown compatibility profile", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "magic", "max_concurrency": 1, "enabled": true})),
+            ("zero concurrency", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "max_concurrency": 0, "enabled": true})),
+            ("skills with no budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 0, "form": "json-call"}, "max_concurrency": 1, "enabled": true})),
+            ("skills with an unknown form", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 10, "form": "pretty"}, "max_concurrency": 1, "enabled": true})),
+        ] {
+            assert!(matches!(repo.create(org, CatalogKind::Deployment, "bad", &body, "alice").await, Err(Error::InvalidInput(_))), "{label}");
+        }
+        for slug in ["Bad", "-x", "a b", ""] {
+            assert!(matches!(repo.create(org, CatalogKind::Provider, slug, &provider("http://a/v1"), "alice").await, Err(Error::InvalidInput(_))), "slug {slug:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_revision_moves_on_every_write_and_only_on_writes() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let start = repo.revision().await?;
+        let created = repo.create(org, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        assert_eq!(repo.revision().await?, start + 1);
+        repo.list(Some(org), None).await?;
+        assert_eq!(repo.revision().await?, start + 1, "a read must not move the revision");
+        repo.new_version(created.id, 1, &provider("http://b/v1"), "alice").await?;
+        assert_eq!(repo.revision().await?, start + 2);
+        assert!(repo.create(org, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await.is_err());
+        assert_eq!(repo.revision().await?, start + 2, "a refused write must not move the revision");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listing_returns_the_current_version_of_each_entity_narrowed_by_org_and_kind() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        let (one, two) = (org(&pool).await, org(&pool).await);
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let p = repo.create(one, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        repo.new_version(p.id, 1, &provider("http://b/v1"), "alice").await?;
+        repo.create(one, CatalogKind::Deployment, "qwen", &deployment("ollama", "m"), "alice").await?;
+        repo.create(two, CatalogKind::Provider, "other", &provider("http://c/v1"), "alice").await?;
+        let providers = repo.list(Some(one), Some(CatalogKind::Provider)).await?;
+        assert_eq!(providers.len(), 1);
+        assert_eq!((providers[0].version, providers[0].body["base_url"].as_str()), (2, Some("http://b/v1")));
+        assert_eq!(repo.list(Some(one), None).await?.len(), 2);
+        assert_eq!(repo.list(Some(two), None).await?.len(), 1);
+        Ok(())
+    }
+}

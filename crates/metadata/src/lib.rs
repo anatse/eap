@@ -34,6 +34,7 @@ pub mod checkpoint;
 pub mod commit_comment;
 pub mod commit_index;
 pub mod conversation;
+pub mod model_catalog;
 pub mod external_issue;
 pub mod external_operation;
 pub mod lfs;
@@ -83,6 +84,7 @@ pub use commit_comment::{
     CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository, ReplyTo, ReviewTaskHistory, ReviewTaskState, is_unresolved_blocking_review_task, validate_review_task_transition,
 };
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
+pub use model_catalog::{CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository};
 pub use conversation::{ConversationEvent, ConversationRepository, ConversationSession, ConversationVersionApproval, ExploreRequest, NewConversationEvent, NewConversationSession, PostgresConversationRepository, refuse_reserved_shapes_on_plain_append};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};
 pub use external_operation::{ExternalOperation, ExternalOperationRepository, ExternalOperationStatus, PostgresExternalOperationRepository};
