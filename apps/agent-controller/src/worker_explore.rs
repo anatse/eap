@@ -189,7 +189,7 @@ fn explore_tool_rank(name: &str) -> u8 {
 /// (`search_specifications` for `semantic_search_specifications`). Anything
 /// else stays as written and is refused. The candidates are the tools this run
 /// was actually offered, not a list kept here.
-fn canonical_offered_tool_name<'a>(name: &str, offered: &'a [String]) -> Option<&'a str> {
+pub(super) fn canonical_offered_tool_name<'a>(name: &str, offered: &'a [String]) -> Option<&'a str> {
     let bare = name.trim();
     let bare = bare.strip_prefix("mcp__").or_else(|| bare.strip_prefix("MCP__")).unwrap_or(bare);
     if bare.is_empty() {
