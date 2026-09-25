@@ -16,7 +16,7 @@ use axum::{
 };
 use base64::Engine;
 use common::{Error, Oid, RepoId};
-use metadata::{AgentRun, AgentRunFeedbackEvent, AgentRunStatus, NewAgentRun, RiskFacts};
+use metadata::{AgentRun, AgentRunFeedbackEvent, AgentRunStatus, CatalogKind, NewAgentRun, RiskFacts};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -260,6 +260,106 @@ pub struct CreateAgentRunRequest {
     pub profile_id: Option<String>,
     #[serde(default)]
     pub profile_version: Option<i32>,
+    /// Present only for a managed run. These fields pin the deployment and
+    /// SecretStore reference selected by the controller before it creates a Job.
+    #[serde(default)]
+    pub deployment_id: Option<String>,
+    #[serde(default)]
+    pub deployment_version: Option<i32>,
+    #[serde(default)]
+    pub model_secret_store: Option<String>,
+    #[serde(default)]
+    pub model_secret_name: Option<String>,
+    #[serde(default)]
+    pub model_secret_version: Option<i32>,
+}
+
+async fn model_credential_binding(
+    state: &AppState,
+    repo_id: RepoId,
+    request: &CreateAgentRunRequest,
+) -> Result<Option<(String, i32, String, String, Option<i32>)>, Error> {
+    let values = [
+        request.deployment_id.is_some(),
+        request.deployment_version.is_some(),
+        request.model_secret_store.is_some(),
+        request.model_secret_name.is_some(),
+    ];
+    if values.iter().all(|present| !present) {
+        return Ok(None);
+    }
+    if values.iter().any(|present| !present)
+        || request.profile_id.is_none()
+        || request.profile_version.is_none()
+    {
+        return Err(Error::InvalidInput("managed model credential binding requires profile, deployment, and secret reference fields".into()));
+    }
+    let deployment_id = request.deployment_id.as_deref().unwrap_or_default();
+    let deployment_version = request.deployment_version.unwrap_or_default();
+    let profile_id = request.profile_id.as_deref().unwrap_or_default();
+    let profile_version = request.profile_version.unwrap_or_default();
+    let store = request.model_secret_store.as_deref().unwrap_or_default();
+    let name = request.model_secret_name.as_deref().unwrap_or_default();
+    if deployment_id.trim().is_empty() || deployment_version <= 0 || store.trim().is_empty() || name.trim().is_empty() {
+        return Err(Error::InvalidInput("managed model credential binding contains an empty or invalid reference".into()));
+    }
+    let org: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1")
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to resolve the managed run repository organization: {e}")))?;
+    let Some((Some(org_id),)) = org else {
+        return Err(Error::InvalidInput("managed model credentials require an organization-owned repository".into()));
+    };
+    let deployments = state.model_catalog.list(Some(org_id), Some(CatalogKind::Deployment)).await?;
+    let deployment = deployments.iter().find(|entity| entity.slug == deployment_id)
+        .ok_or_else(|| Error::NotFound(format!("model deployment {deployment_id}")))?;
+    if deployment.version != deployment_version || deployment.body["enabled"] != true {
+        return Err(Error::Conflict("the selected model deployment changed or is disabled; redispatch the task".into()));
+    }
+    let profiles = state.model_catalog.list(Some(org_id), Some(CatalogKind::Profile)).await?;
+    let profile = profiles.iter().find(|entity| entity.slug == profile_id)
+        .ok_or_else(|| Error::NotFound(format!("agent profile {profile_id}")))?;
+    if profile.version != profile_version || profile.body["ready"] != true {
+        return Err(Error::Conflict("the selected agent profile changed or is not ready; redispatch the task".into()));
+    }
+    let runtimes = state.model_catalog.list(Some(org_id), Some(CatalogKind::Runtime)).await?;
+    if !runtimes.iter().any(|runtime| {
+        runtime.body["enabled"] == true
+            && runtime.body["profile_id"] == profile_id
+            && runtime.body["profile_version"].as_i64() == Some(i64::from(profile_version))
+            && runtime.body["deployment"] == deployment_id
+    }) {
+        return Err(Error::Forbidden("the selected deployment is not an enabled runtime of this profile".into()));
+    }
+    let provider_id = deployment.body["provider"].as_str().unwrap_or_default();
+    let providers = state.model_catalog.list(Some(org_id), Some(CatalogKind::Provider)).await?;
+    let provider = providers.iter().find(|entity| entity.slug == provider_id)
+        .ok_or_else(|| Error::NotFound(format!("model provider {provider_id}")))?;
+    if provider.body["enabled"] != true {
+        return Err(Error::Conflict("the selected model provider is disabled; redispatch the task".into()));
+    }
+    let reference = &provider.body["secret_ref"];
+    if reference["store"].as_str() != Some(store)
+        || reference["name"].as_str() != Some(name)
+        || reference["version"].as_i64() != request.model_secret_version.map(i64::from)
+    {
+        return Err(Error::Conflict("the provider credential reference changed; redispatch the task".into()));
+    }
+    if store == "platform" {
+        let version = request.model_secret_version.ok_or_else(|| Error::InvalidInput("platform credentials require an explicit secret version".into()))?;
+        let exists: Option<(Uuid,)> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2 AND version = $3")
+            .bind(org_id)
+            .bind(name)
+            .bind(version)
+            .fetch_optional(&state.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to validate the selected SecretStore reference: {e}")))?;
+        if exists.is_none() {
+            return Err(Error::Conflict("the selected SecretStore credential was rotated or revoked; redispatch the task".into()));
+        }
+    }
+    Ok(Some((deployment_id.to_owned(), deployment_version, store.to_owned(), name.to_owned(), request.model_secret_version)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -520,6 +620,10 @@ pub async fn create_agent_run(
     if let Err(error) = validate_links(&state, repo_id, &request, &claims.subject).await {
         return error_response(error);
     }
+    let credential_binding = match model_credential_binding(&state, repo_id, &request).await {
+        Ok(binding) => binding,
+        Err(error) => return error_response(error),
+    };
     let kind = token_kind(&state, &headers).await;
     let subject = claims.subject.clone();
     let task_tags = match request.agent_task_id {
@@ -603,6 +707,11 @@ pub async fn create_agent_run(
         model_id: request.model_id,
         profile_id: request.profile_id,
         profile_version: request.profile_version,
+        deployment_id: credential_binding.as_ref().map(|binding| binding.0.clone()),
+        deployment_version: credential_binding.as_ref().map(|binding| binding.1),
+        model_secret_store: credential_binding.as_ref().map(|binding| binding.2.clone()),
+        model_secret_name: credential_binding.as_ref().map(|binding| binding.3.clone()),
+        model_secret_version: credential_binding.and_then(|binding| binding.4),
     };
     let run = match state.agent_runs.create(run).await {
         Ok(run) => run,

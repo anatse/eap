@@ -10101,6 +10101,8 @@ impl AgentGateway {
             subject: claims.subject.clone(), token_kind: match kind { auth::pat::TokenKind::Human => "human", auth::pat::TokenKind::Agent => "agent" }.to_string(), harness: params.harness.clone(),
             provider: params.provider, model_id: params.model_id,
             profile_id: params.profile_id, profile_version: params.profile_version,
+            deployment_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
         };
         let run = match self.agent_runs.create(new_run).await {
             Ok(run) => run,
