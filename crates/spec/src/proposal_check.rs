@@ -51,6 +51,13 @@ fn problem(code: &'static str, subject: impl Into<String>, detail: impl Into<Str
     ProposalProblem { code, subject: subject.into(), detail: detail.into() }
 }
 
+/// Every requirement id (`REQ-…-NNN`) mentioned in `text`, once each. The caller looks
+/// these up with the platform before [`check_proposal`], which is synchronous.
+pub fn requirement_ids_in(text: &str) -> BTreeSet<String> {
+    static ANY_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"REQ-[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)*-\d+").expect("static regex"));
+    ANY_ID.find_iter(text).map(|m| m.as_str().to_owned()).collect()
+}
+
 /// Every reason `files` is not a proposal a person should be asked to approve; empty when
 /// it is. `id_issued` says whether the platform issued (or already stores) a requirement
 /// id for this System.
