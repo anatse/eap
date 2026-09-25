@@ -151,6 +151,34 @@ impl std::fmt::Display for ProfileAtCapacity {
 
 impl std::error::Error for ProfileAtCapacity {}
 
+/// Another executor had already taken the task, so this controller's dispatch of it
+/// is over (`claim_conflict`). It is not a "not yet": retrying only creates another
+/// cancelled Agent Run every cycle.
+#[derive(Debug)]
+pub struct ClaimConflict;
+
+impl std::fmt::Display for ClaimConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the task is already claimed by another executor")
+    }
+}
+
+impl std::error::Error for ClaimConflict {}
+
+/// Ends the dispatch intent of a task somebody else claimed first, so it is neither
+/// retried every cycle nor counted against the profile's capacity. `true` when the
+/// error was a claim conflict (handled); any other error is left to the caller.
+async fn block_intent_on_claim_conflict(client: &PlatformTaskClient, repo_id: &str, intent_id: &str, error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<ClaimConflict>().is_none() {
+        return false;
+    }
+    let reason = "the task was claimed by another executor before this controller could claim it (claim_conflict)";
+    if let Err(update_error) = client.update_managed_intent(repo_id, intent_id, "blocked", None, Some(reason)).await {
+        tracing::warn!(%intent_id, %update_error, "could not end the intent of a task claimed by another executor");
+    }
+    true
+}
+
 /// Retries `attempt` while it fails with [`ProfileAtCapacity`], every `interval`, for
 /// at most `max_wait`. Any other failure returns at once, and so does the last
 /// capacity failure once the bound is reached, so the caller still knows why. The
@@ -1342,6 +1370,9 @@ impl PlatformTaskClient {
             .send()
             .await?;
         let status = response.status();
+        if status == reqwest::StatusCode::CONFLICT {
+            return Err(anyhow::Error::new(ClaimConflict));
+        }
         if !status.is_success() {
             anyhow::bail!("platform claim returned HTTP {status}");
         }
@@ -1692,6 +1723,11 @@ impl PlatformTaskClient {
         // run traceable from its first persisted record and therefore cold
         // recoverable after a waiting checkpoint.
         let task = self.task_details(repo_id, task_id).await?;
+        // Somebody else holds it (an agent claimed it through MCP): no run is created
+        // for a dispatch that cannot succeed.
+        if task.status != "open" {
+            return Err(anyhow::Error::new(ClaimConflict));
+        }
         let repository_change_id = task.repository_change_id.as_deref().ok_or_else(|| {
             anyhow::anyhow!("managed task has no repository change trace")
         })?;
@@ -2053,6 +2089,10 @@ async fn reconcile_managed_intents(
             {
                 Ok(result) => result,
                 Err(error) => {
+                    if block_intent_on_claim_conflict(client, &intent.repo_id, &intent.id, &error).await {
+                        tracing::info!(intent_id = %intent.id, task_id = %intent.task_id, "the task was claimed by another executor; its dispatch intent is ended");
+                        continue;
+                    }
                     metrics.set_state(ControllerState::Waiting);
                     metrics.blocked();
                     tracing::warn!(
@@ -2534,6 +2574,10 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             {
                                 Ok(result) => result,
                                 Err(error) => {
+                                    if block_intent_on_claim_conflict(client, &plan.repo_id, &intent.id, &error).await {
+                                        tracing::info!(task_id = %plan.task_id, "the task was claimed by another executor; its dispatch intent is ended");
+                                        continue;
+                                    }
                                     tracing::warn!(task_id = %plan.task_id, %error, "managed controller could not create and claim task");
                                     continue;
                                 }
@@ -2698,6 +2742,96 @@ impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A platform stand-in that answers by "METHOD path" and records what it was asked.
+    async fn recording_platform(routes: Vec<(&'static str, &'static str, &'static str)>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let routes = routes.clone();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let mut words = head.split_whitespace();
+                    let request = format!("{} {}", words.next().unwrap_or(""), words.next().unwrap_or(""));
+                    log.lock().unwrap().push(request.clone());
+                    let (status, body) = routes.iter().find(|(key, _, _)| request == *key).map(|(_, status, body)| (*status, *body)).unwrap_or(("404 Not Found", "{}"));
+                    let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    const TASK_OPEN: &str = r#"{"id":"t","status":"open","claimed_by":null,"repository_change_id":"c","description":"d"}"#;
+    const TASK_TAKEN: &str = r#"{"id":"t","status":"in_progress","claimed_by":"somebody","repository_change_id":"c","description":"d"}"#;
+    const RUN: &str = r#"{"id":"run-1","status":"created","grant_id":"g","grant_token":"tok"}"#;
+
+    /// Live stand 2026-09-25: 176 of the last 200 Agent Runs were `managed`,
+    /// `cancelled`, `claim_conflict`. A task another executor (an agent through MCP)
+    /// had claimed was dispatched again every cycle: a run was created, the claim
+    /// lost, the run cancelled, the intent left pending. A task that is not open is
+    /// not dispatched, and no run is created for it.
+    #[tokio::test]
+    async fn a_task_that_is_already_taken_gets_no_run_and_is_reported_as_a_claim_conflict() {
+        let (base, seen) = recording_platform(vec![("GET /repos/r/tasks/t", "200 OK", TASK_TAKEN), ("POST /repos/r/agent-runs", "201 Created", RUN)]).await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let error = client.prepare_managed_run("r", "t", "p", 1).await.unwrap_err();
+        assert!(error.downcast_ref::<ClaimConflict>().is_some(), "{error}");
+        assert!(!seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/agent-runs"), "no run for a task somebody else holds: {:?}", seen.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn losing_the_claim_race_cancels_the_created_run_and_is_a_claim_conflict() {
+        let (base, seen) = recording_platform(vec![
+            ("GET /repos/r/tasks/t", "200 OK", TASK_OPEN),
+            ("POST /repos/r/agent-runs", "201 Created", RUN),
+            ("POST /repos/r/tasks/t/claim", "409 Conflict", "{}"),
+            ("POST /repos/r/agent-runs/run-1/transition", "200 OK", "{}"),
+        ])
+        .await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let error = client.prepare_managed_run("r", "t", "p", 1).await.unwrap_err();
+        assert!(error.downcast_ref::<ClaimConflict>().is_some(), "a 409 on the claim is a claim conflict: {error}");
+        assert!(seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/agent-runs/run-1/transition"), "the run created for the lost race is cancelled: {:?}", seen.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_fails_for_another_reason_is_not_a_claim_conflict() {
+        let (base, _) = recording_platform(vec![
+            ("GET /repos/r/tasks/t", "200 OK", TASK_OPEN),
+            ("POST /repos/r/agent-runs", "201 Created", RUN),
+            ("POST /repos/r/tasks/t/claim", "500 Internal Server Error", "{}"),
+            ("POST /repos/r/agent-runs/run-1/transition", "200 OK", "{}"),
+        ])
+        .await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let error = client.prepare_managed_run("r", "t", "p", 1).await.unwrap_err();
+        assert!(error.downcast_ref::<ClaimConflict>().is_none(), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_claim_conflict_ends_the_intent_and_any_other_error_leaves_it_alone() {
+        let (base, seen) = recording_platform(vec![(
+            "POST /repos/r/managed-job-intents/i",
+            "200 OK",
+            r#"{"id":"i","repo_id":"r","task_id":"t","dedup_key":"d","operation_key":"o","profile_id":"p","profile_version":1,"attempt":1,"run_id":null,"state":"blocked","last_error":"x"}"#,
+        )])
+        .await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        assert!(block_intent_on_claim_conflict(&client, "r", "i", &anyhow::Error::new(ClaimConflict)).await);
+        assert_eq!(seen.lock().unwrap().iter().filter(|r| *r == "POST /repos/r/managed-job-intents/i").count(), 1, "the intent is moved to blocked");
+        assert!(!block_intent_on_claim_conflict(&client, "r", "i", &anyhow::anyhow!("HTTP 500")).await, "another error is not handled here");
+        assert_eq!(seen.lock().unwrap().len(), 1, "and asks the platform for nothing");
+    }
 
     fn deployment_for_test(compatibility_profile: &str) -> agent_controller_core::ModelDeployment {
         serde_json::from_value(serde_json::json!({
