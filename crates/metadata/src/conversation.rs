@@ -11,12 +11,39 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// What a conversation is for. Chosen when it is created; an exploration asks an explorer about the
+/// repository, an intent is a dialogue an agent writes a proposal from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConversationMode {
+    Explore,
+    Intent,
+}
+
+impl ConversationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Explore => "explore",
+            Self::Intent => "intent",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "explore" => Ok(Self::Explore),
+            "intent" => Ok(Self::Intent),
+            other => Err(Error::InvalidInput(format!("conversation mode must be \"explore\" or \"intent\", got {other:?}"))),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConversationSession {
     pub id: Uuid,
     pub repo_id: RepoId,
     pub subject: String,
     pub title: Option<String>,
+    pub mode: ConversationMode,
     pub intent_sha: Option<String>,
     pub spec_sha: Option<String>,
     pub status: String,
@@ -178,6 +205,9 @@ pub async fn request_proposal(
     if session.repo_id != repo_id {
         return Err(Error::NotFound("conversation session does not belong to this repository".to_string()));
     }
+    if session.mode != ConversationMode::Intent {
+        return Err(Error::Conflict("a proposal is written from an intent conversation; this conversation explores the repository".to_string()));
+    }
     // No approval is asked for here: the person approves what the agent wrote, the exact version, before
     // anything is adopted (`agent-authored-proposal`).
     let task_id: Uuid = sqlx::query_scalar("SELECT md5('enterprise-git-platform:proposal-task:v1:' || $1::text || ':' || $2)::uuid")
@@ -324,6 +354,7 @@ pub struct NewConversationSession {
     pub repo_id: RepoId,
     pub subject: String,
     pub title: Option<String>,
+    pub mode: ConversationMode,
     pub intent_sha: Option<String>,
     pub spec_sha: Option<String>,
 }
@@ -369,6 +400,9 @@ pub fn refuse_reserved_shapes_on_plain_append(kind: &str, payload: &Value) -> Re
 pub trait ConversationRepository: Send + Sync {
     async fn create_session(&self, input: NewConversationSession) -> Result<ConversationSession>;
     async fn get_session(&self, session_id: Uuid) -> Result<ConversationSession>;
+    /// Gives a conversation its name (a person could not, and every conversation stayed untitled).
+    /// A blank name clears it. The caller decides who may rename.
+    async fn rename_session(&self, session_id: Uuid, title: Option<&str>) -> Result<ConversationSession>;
     /// Newest-first, for the UI's own "your conversations" list -- a
     /// durable store a human can never navigate back to is durable in
     /// name only.
@@ -435,6 +469,7 @@ struct SessionRow {
     repo_id: Uuid,
     subject: String,
     title: Option<String>,
+    mode: String,
     intent_sha: Option<String>,
     spec_sha: Option<String>,
     status: String,
@@ -476,6 +511,7 @@ fn session(row: SessionRow) -> ConversationSession {
         repo_id: RepoId::new(row.repo_id),
         subject: row.subject,
         title: row.title,
+        mode: ConversationMode::parse(&row.mode).unwrap_or(ConversationMode::Explore),
         intent_sha: row.intent_sha,
         spec_sha: row.spec_sha,
         status: row.status,
@@ -539,18 +575,19 @@ fn explore(row: ExploreRow) -> ExploreRequest {
 
 const EXPLORE_COLUMNS: &str = "id, session_id, agent_task_id, client_event_id, requested_by, question, created_at";
 
-const SESSION_COLUMNS: &str = "id, repo_id, subject, title, intent_sha, spec_sha, status, next_sequence, created_at, updated_at";
+const SESSION_COLUMNS: &str = "id, repo_id, subject, title, mode, intent_sha, spec_sha, status, next_sequence, created_at, updated_at";
 const EVENT_COLUMNS: &str = "id, session_id, sequence, client_event_id, kind, actor_subject, payload, created_at";
 
 #[async_trait]
 impl ConversationRepository for PostgresConversationRepository {
     async fn create_session(&self, input: NewConversationSession) -> Result<ConversationSession> {
         let row: SessionRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO conversation_session (repo_id, subject, title, intent_sha, spec_sha) VALUES ($1, $2, $3, $4, $5) RETURNING {SESSION_COLUMNS}"
+            "INSERT INTO conversation_session (repo_id, subject, title, mode, intent_sha, spec_sha) VALUES ($1, $2, $3, $4, $5, $6) RETURNING {SESSION_COLUMNS}"
         )))
         .bind(input.repo_id.as_uuid())
         .bind(input.subject)
         .bind(input.title)
+        .bind(input.mode.as_str())
         .bind(input.intent_sha)
         .bind(input.spec_sha)
         .fetch_one(&self.pool)
@@ -567,6 +604,23 @@ impl ConversationRepository for PostgresConversationRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read conversation session: {e}")))?
+        .ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
+        Ok(session(row))
+    }
+
+    async fn rename_session(&self, session_id: Uuid, title: Option<&str>) -> Result<ConversationSession> {
+        let title = title.map(str::trim).filter(|t| !t.is_empty());
+        if title.is_some_and(|t| t.chars().count() > 120) {
+            return Err(Error::InvalidInput("a conversation name is at most 120 characters".to_string()));
+        }
+        let row: SessionRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "UPDATE conversation_session SET title = $2, updated_at = now() WHERE id = $1 RETURNING {SESSION_COLUMNS}"
+        )))
+        .bind(session_id)
+        .bind(title)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to rename conversation session: {e}")))?
         .ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
         Ok(session(row))
     }
@@ -947,6 +1001,7 @@ mod tests {
                 repo_id,
                 subject: "human".to_string(),
                 title: None,
+                mode: crate::ConversationMode::Intent,
                 intent_sha: Some("intent-v1".to_string()),
                 spec_sha: Some("spec-v1".to_string()),
             })

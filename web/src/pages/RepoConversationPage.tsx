@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, ArrowUp, Bot, FileCode, ShieldCheck, Wrench } from "lucide-react";
+import { AlertCircle, ArrowUp, Bot, FileCode, Pencil, ShieldCheck, Wrench } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import {
@@ -13,7 +13,9 @@ import {
   createConversationProposal,
   getConversationSession,
   getCurrentUser,
+  appendConversationMessage,
   listQuestions,
+  renameConversationSession,
   streamConversationEvents,
   submitConversationAction,
 } from "@/api";
@@ -21,6 +23,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
@@ -60,6 +63,9 @@ export function RepoConversationPage() {
   // What is happening to each question asked of an explorer, from the platform.
   const [questions, setQuestions] = useState<QuestionInfo[]>([]);
   const [proposalPending, setProposalPending] = useState(false);
+  // Renaming: the name is edited in place; Enter saves, Escape cancels.
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
   const [agentProposal, setAgentProposal] = useState<{ pending: boolean; taskId: string | null }>({ pending: false, taskId: null });
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -153,10 +159,17 @@ export function RepoConversationPage() {
     setSending(true);
     setError(null);
     try {
-      const { event } = await askExplorer(repoId, sessionId, crypto.randomUUID(), question);
-      setEvents((prev) => mergeEvent(prev ?? [], event));
-      setDraft("");
-      void refreshQuestions();
+      if (session?.mode === "intent") {
+        // An intent conversation is a dialogue: what is written is a message, and no explorer is asked.
+        const event = await appendConversationMessage(repoId, sessionId, crypto.randomUUID(), question);
+        setEvents((prev) => mergeEvent(prev ?? [], event));
+        setDraft("");
+      } else {
+        const { event } = await askExplorer(repoId, sessionId, crypto.randomUUID(), question);
+        setEvents((prev) => mergeEvent(prev ?? [], event));
+        setDraft("");
+        void refreshQuestions();
+      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -181,13 +194,34 @@ export function RepoConversationPage() {
     }
   }
 
+  const isOwner = !!session && mySubject !== null && session.subject === mySubject;
+  const isIntent = session?.mode === "intent";
+
+  async function saveTitle() {
+    if (!session) return;
+    setEditingTitle(false);
+    if (titleDraft.trim() === (session.title ?? "")) return;
+    try {
+      setSession(await renameConversationSession(repoId, sessionId, titleDraft));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
   // One request per click of the button; the id makes a repeated delivery of the same click harmless.
   async function askAgentForProposal() {
     if (!session || mySubject === null || session.subject !== mySubject) return;
     setAgentProposal({ pending: true, taskId: null });
     setError(null);
     try {
-      const result = await requestProposal(repoId, sessionId, crypto.randomUUID(), t("repo_conversation_page.agent_proposal.instruction"));
+      // What is typed in the box goes into the dialogue first, so one action says it and asks for the proposal.
+      const typed = draft.trim();
+      if (typed) {
+        const event = await appendConversationMessage(repoId, sessionId, crypto.randomUUID(), typed);
+        setEvents((prev) => mergeEvent(prev ?? [], event));
+        setDraft("");
+      }
+      const result = await requestProposal(repoId, sessionId, crypto.randomUUID(), typed || t("repo_conversation_page.agent_proposal.instruction"));
       setAgentProposal({ pending: false, taskId: result.task_id });
     } catch (e) {
       setAgentProposal({ pending: false, taskId: null });
@@ -232,6 +266,34 @@ export function RepoConversationPage() {
         )}
       </div>
 
+      {session && (
+        <div className="mb-3 flex items-center gap-2" data-testid="conversation-heading">
+          {editingTitle ? (
+            <Input
+              autoFocus
+              value={titleDraft}
+              maxLength={120}
+              className="h-8 max-w-md"
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={() => void saveTitle()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void saveTitle();
+                if (e.key === "Escape") setEditingTitle(false);
+              }}
+              aria-label={t("repo_conversation_page.rename")}
+            />
+          ) : (
+            <h1 className="truncate text-lg font-semibold">{session.title || t("repo_conversations_page.untitled")}</h1>
+          )}
+          <Badge variant="outline" className="shrink-0" title={t(`repo_conversations_page.mode_${session.mode}_hint`)}>{t(`repo_conversations_page.mode_${session.mode}`)}</Badge>
+          {isOwner && !editingTitle && (
+            <Button variant="ghost" size="icon" className="size-7 shrink-0" aria-label={t("repo_conversation_page.rename")} title={t("repo_conversation_page.rename")} onClick={() => { setTitleDraft(session.title ?? ""); setEditingTitle(true); }}>
+              <Pencil className="size-3.5" />
+            </Button>
+          )}
+        </div>
+      )}
+
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
@@ -261,7 +323,7 @@ export function RepoConversationPage() {
         <div ref={bottomRef} />
       </div>
 
-      {session?.intent_sha && session.spec_sha && (
+      {isIntent && session?.intent_sha && session.spec_sha && (
         <ActionBar
           repoId={repoId}
           session={session}
@@ -269,7 +331,7 @@ export function RepoConversationPage() {
           onSubmitted={(event) => setEvents((prev) => mergeEvent(prev ?? [], event))}
         />
       )}
-      {session?.intent_sha && session.spec_sha && (
+      {isIntent && session?.intent_sha && session.spec_sha && (
         <div className="mt-2 flex justify-end">
           <Button variant="secondary" size="sm" disabled={!canAct || proposalPending} onClick={() => void createProposal()}>
             {proposalPending ? "Создание draft MR…" : "Создать OpenSpec draft MR"}
@@ -279,7 +341,7 @@ export function RepoConversationPage() {
 
       {/* The agent writes the intent and the spec itself, so a plain conversation is enough: the only
           condition is that it is the caller's own. */}
-      {session && mySubject !== null && session.subject === mySubject && (
+      {isIntent && isOwner && (
         <div className="mt-2 flex items-center justify-end gap-2">
           {agentProposal.taskId && (
             <span className="text-xs text-muted-foreground" role="status" data-testid="agent-proposal-requested">
@@ -302,11 +364,11 @@ export function RepoConversationPage() {
               if (!sending && draft.trim()) void ask();
             }
           }}
-          placeholder={t("repo_conversation_page.message_placeholder")}
+          placeholder={isIntent ? t("repo_conversation_page.message_placeholder_intent") : t("repo_conversation_page.message_placeholder")}
           className="min-h-11 flex-1 resize-none"
           disabled={sending}
         />
-        <Button size="icon" disabled={sending || !draft.trim()} onClick={() => void ask()} aria-label={t("repo_conversation_page.send")} title={t("repo_conversation_page.send_hint")}>
+        <Button size="icon" disabled={sending || !draft.trim()} onClick={() => void ask()} aria-label={t("repo_conversation_page.send")} title={isIntent ? t("repo_conversation_page.send_hint_intent") : t("repo_conversation_page.send_hint")}>
           <ArrowUp className="size-4" />
         </Button>
       </div>
