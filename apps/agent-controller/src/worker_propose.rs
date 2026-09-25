@@ -159,6 +159,11 @@ impl Worker {
                 add(&mut total.completion_tokens, reported.completion_tokens);
                 add(&mut total.total_tokens, reported.total_tokens);
             }
+            // What the model wrote is kept, cut to a readable length: a run that ends without a proposal
+            // must be able to say what it wrote instead.
+            if !turn.text.trim().is_empty() {
+                self.emit(HarnessEvent::ModelText { text: truncate_chars(turn.text.trim(), 600) });
+            }
             if turn.tool_calls.is_empty() {
                 // Prose is not a proposal. Say so; a model whose last call failed gets one more chance,
                 // with the error named, because a small model often falls silent after an error.
@@ -598,6 +603,20 @@ mod tests {
         assert!(result.is_err());
         assert!(arguments_of(&calls, "push_to_master").is_empty());
         assert!(events.iter().any(|e| e["event"] == "propose_tool" && e["ok"] == false));
+    }
+
+    /// Live stand 2026-09-25: a run ended `no_proposal` and nothing said what the model had written
+    /// instead. What it wrote is now in the events, cut to a readable length.
+    #[tokio::test]
+    async fn what_the_model_wrote_instead_of_a_proposal_is_in_the_events() {
+        let (mcp, _) = platform(vec![]).await;
+        let long = format!("I will now write the proposal. {}", "x".repeat(2000));
+        let (model, _) = scripted_model(vec![Ok("First: here is my plan."), Ok(Box::leak(long.clone().into_boxed_str()))], None).await;
+        let (_, events) = run(config(model, mcp)).await;
+        let texts: Vec<&str> = events.iter().filter(|e| e["event"] == "model_text").filter_map(|e| e["text"].as_str()).collect();
+        assert_eq!(texts.len(), 2, "{events:?}");
+        assert_eq!(texts[0], "First: here is my plan.");
+        assert!(texts[1].starts_with("I will now write the proposal.") && texts[1].chars().count() < 800, "cut, not the whole answer: {}", texts[1].len());
     }
 
     /// Prose is never a proposal, and a model that keeps writing prose ends the run failed.
