@@ -339,6 +339,17 @@ fn render_explore_result(tool: &str, arguments: &Value, result: &Value) -> Strin
 /// of first appearance. The form is unambiguous -- `REQ-`, upper-case or digit
 /// segments joined by `-`, the last one a number -- which is why this is done for
 /// keys and not for file names.
+/// What to tell a model whose `get_requirement` found nothing: the key is not
+/// guessed, it is searched for. Only for that miss, and only naming a tool this run
+/// was offered. It goes to the model, never into the trace or the events, which
+/// keep what the platform said.
+fn requirement_miss_hint(error: &str, offered: &[String]) -> Option<String> {
+    let search = offered.iter().find(|tool| tool.strip_prefix("mcp__").unwrap_or(tool) == "semantic_search_specifications")?;
+    error
+        .contains("no requirement")
+        .then(|| format!("Do not guess a requirement key. Find the real key with {search} first, then read it with get_requirement."))
+}
+
 fn requirement_keys(text: &str) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     let mut from = 0;
@@ -720,7 +731,15 @@ impl Worker {
                 }
                 let content = match &result {
                     Ok(value) => render_explore_result(&call.name, &arguments, value),
-                    Err(error) => json!({ "error": error.to_string() }).to_string(),
+                    Err(error) => {
+                        let mut body = json!({ "error": error.to_string() });
+                        if call.name.ends_with("get_requirement") {
+                            if let Some(hint) = requirement_miss_hint(&error.to_string(), &offered) {
+                                body["hint"] = json!(hint);
+                            }
+                        }
+                        body.to_string()
+                    }
                 };
                 messages.push(json!({
                     "role": "tool",
@@ -872,7 +891,7 @@ mod tests {
                         }
                         "get_requirement" => match body["params"]["arguments"]["requirement_key"].as_str() {
                             Some("REQ-AWA-010") => json!({"structuredContent": {"requirement": {"id": "REQ-AWA-010", "is_stable": true, "name": "Working agreement is per repository", "text": "The platform MUST return the working agreement declared for the repository being acted on.", "scenarios": [{"name": "No agreement declared", "text": "WHEN a repository declares none THEN it says so explicitly"}], "capability_key": "agent-working-agreement"}}}),
-                            _ => json!({"isError": true, "content": [{"type": "text", "text": "requirement not found"}]}),
+                            _ => json!({"isError": true, "content": [{"type": "text", "text": "no requirement \"unknown\" exists in the current projection"}]}),
                         },
                         "get_conversation_history" => match &history {
                             Ok(turns) => json!({"structuredContent": {"turns": turns.clone()}}),
@@ -1373,6 +1392,33 @@ mod tests {
         let args = publish_args(&calls).unwrap();
         assert_eq!(args["sources"], json!([]), "a failed read must not become a citation: {args}");
         assert_eq!(args["grounded"], false);
+    }
+
+    /// Live stand 2026-09-25: the model invented `AGENT_RUN__TBD__CLARIFYED_RIGHTS`;
+    /// the platform's answer was right but did not say where a real key comes from.
+    /// The model is told; the trace keeps only what the platform said.
+    #[tokio::test]
+    async fn a_requirement_that_does_not_exist_points_the_model_at_the_specification_search_but_not_the_trace() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, requests) = mock_model(vec![Err(("mcp__get_requirement", json!({"requirement_key": "REQ-NOPE-001"}))), Ok("no such requirement")]).await;
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        let second = requests.lock().unwrap()[1]["messages"].clone();
+        let told = second.as_array().unwrap().iter().find(|m| m["role"] == "tool").expect("a tool message")["content"].to_string();
+        assert!(told.contains("mcp__semantic_search_specifications"), "{told}");
+        let traced = publish_args(&calls).unwrap()["tool_calls"].to_string();
+        assert!(traced != "null" && traced.contains("no requirement") && !traced.contains("semantic_search_specifications"), "the trace must hold the platform's own error: {traced}");
+        let event = events.iter().find(|e| e["event"] == "explore_tool").unwrap()["error"].to_string();
+        assert!(!event.contains("semantic_search_specifications"), "{event}");
+    }
+
+    #[test]
+    fn the_specification_search_is_suggested_only_for_a_missing_requirement_and_only_when_it_is_offered() {
+        let offered: Vec<String> = ["mcp__semantic_search_specifications", "mcp__get_requirement"].map(str::to_owned).to_vec();
+        let missing = r#"MCP request tools/call failed: {"code":-32600,"message":"no requirement \"X\" exists in the current projection"}"#;
+        assert!(requirement_miss_hint(missing, &offered).unwrap().contains("mcp__semantic_search_specifications"));
+        assert_eq!(requirement_miss_hint(missing, &offered[1..]), None, "a tool this run was not offered must not be advertised");
+        assert_eq!(requirement_miss_hint("connection reset", &offered), None);
     }
 
     #[test]
