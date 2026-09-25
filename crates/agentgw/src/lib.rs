@@ -845,12 +845,36 @@ pub struct ConversationEventsParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum ConversationEventPayload {
+    /// Some MCP clients JSON-encode structured arguments a second time and
+    /// send the payload as a string. Decode that representation at the edge.
+    Encoded(String),
+    /// Normal MCP shape: a JSON value passed as structured data.
+    Structured(serde_json::Value),
+}
+
+impl ConversationEventPayload {
+    fn into_value(self) -> Result<serde_json::Value, McpError> {
+        match self {
+            Self::Structured(value) => Ok(value),
+            Self::Encoded(encoded) => serde_json::from_str(&encoded).map_err(|error| {
+                McpError::invalid_request(
+                    format!("payload string must contain valid JSON: {error}"),
+                    None,
+                )
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AppendConversationEventParams {
     pub repo_id: Uuid,
     pub session_id: Uuid,
     pub client_event_id: String,
     pub kind: String,
-    pub payload: serde_json::Value,
+    pub payload: ConversationEventPayload,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -8501,10 +8525,11 @@ impl AgentGateway {
         if !matches!(params.kind.as_str(), "message" | "tool" | "provenance" | "request") {
             return Err(McpError::invalid_request("kind must be message, tool, provenance, or request", None));
         }
-        metadata::refuse_reserved_shapes_on_plain_append(&params.kind, &params.payload).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+        let payload = params.payload.into_value()?;
+        metadata::refuse_reserved_shapes_on_plain_append(&params.kind, &payload).map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
         let (event, _) = conversations
-            .append_event(metadata::NewConversationEvent { session_id: params.session_id, client_event_id: params.client_event_id, kind: params.kind, actor_subject: claims.subject, payload: params.payload })
+            .append_event(metadata::NewConversationEvent { session_id: params.session_id, client_event_id: params.client_event_id, kind: params.kind, actor_subject: claims.subject, payload })
             .await
             .map_err(Self::map_conversation_error)?;
         Ok(Json(event.into()))
