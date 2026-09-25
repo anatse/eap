@@ -45,6 +45,8 @@ struct ExploreTrace {
 pub(super) struct ExploreToolSpec {
     properties: std::collections::BTreeSet<String>,
     required: Vec<String>,
+    /// Arguments the tool declares as numbers: a small model writes `"1"` for `1`.
+    numeric: std::collections::BTreeSet<String>,
 }
 
 impl ExploreToolSpec {
@@ -60,6 +62,11 @@ impl ExploreToolSpec {
                 .get("required")
                 .and_then(Value::as_array)
                 .map(|items| items.iter().filter_map(|item| item.as_str().map(ToOwned::to_owned)).collect())
+                .unwrap_or_default(),
+            numeric: schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|map| map.iter().filter(|(_, spec)| matches!(spec.get("type").and_then(Value::as_str), Some("integer" | "number"))).map(|(key, _)| key.clone()).collect())
                 .unwrap_or_default(),
         }
     }
@@ -102,6 +109,12 @@ pub(super) fn prepare_explore_arguments(spec: &ExploreToolSpec, raw: &Value) -> 
             if spec.properties.contains(key) && !is_schema_fragment(value) && !placeholder_for_optional {
                 cleaned.insert(key.clone(), value.clone());
             }
+        }
+    }
+    // A number written as text is that number (`"1"` for `1`), for the arguments the tool declares numeric.
+    for key in &spec.numeric {
+        if let Some(number) = cleaned.get(key).and_then(Value::as_str).and_then(|text| text.trim().parse::<i64>().ok()) {
+            cleaned.insert(key.clone(), json!(number));
         }
     }
     let missing: Vec<&String> = spec.required.iter().filter(|key| !cleaned.contains_key(*key)).collect();
@@ -1411,7 +1424,7 @@ pub(super) mod tests {
     #[test]
     fn an_optional_argument_that_is_only_a_placeholder_is_dropped_but_a_real_one_is_kept() {
         use super::{prepare_explore_arguments, ExploreToolSpec};
-        let spec = ExploreToolSpec { properties: ["path".to_owned(), "ref".to_owned(), "limit".to_owned()].into(), required: vec!["path".to_owned()] };
+        let spec = ExploreToolSpec { properties: ["path".to_owned(), "ref".to_owned(), "limit".to_owned()].into(), required: vec!["path".to_owned()], numeric: Default::default() };
         for placeholder in ["default", "Default", "none", "null", "", "string", "<branch>", "N/A"] {
             let cleaned = prepare_explore_arguments(&spec, &json!({"path": "probe.txt", "ref": placeholder})).unwrap();
             assert_eq!(cleaned, json!({"path": "probe.txt"}), "{placeholder:?} must not reach the tool");
@@ -1445,7 +1458,7 @@ pub(super) mod tests {
     #[test]
     fn schema_echo_arguments_are_dropped_and_undeclared_keys_removed() {
         use super::{prepare_explore_arguments, ExploreToolSpec};
-        let spec = ExploreToolSpec { properties: ["query".to_owned(), "limit".to_owned()].into(), required: vec!["query".to_owned()] };
+        let spec = ExploreToolSpec { properties: ["query".to_owned(), "limit".to_owned()].into(), required: vec!["query".to_owned()], numeric: Default::default() };
         let cleaned = prepare_explore_arguments(
             &spec,
             &json!({"query": "ConversationRepository", "limit": {"type": "integer"}, "path": {"type": "string"}, "ref": "abc"}),
@@ -1463,12 +1476,12 @@ pub(super) mod tests {
     #[test]
     fn a_required_argument_given_as_a_schema_is_refused_with_a_worked_example() {
         use super::{prepare_explore_arguments, ExploreToolSpec};
-        let spec = ExploreToolSpec { properties: ["query".to_owned()].into(), required: vec!["query".to_owned()] };
+        let spec = ExploreToolSpec { properties: ["query".to_owned()].into(), required: vec!["query".to_owned()], numeric: Default::default() };
         let hint = prepare_explore_arguments(&spec, &json!({"query": {"type": "string"}})).unwrap_err();
         assert!(hint.contains("query"), "{hint}");
         assert!(hint.contains("not a schema"), "{hint}");
         assert!(hint.contains(r#"{"query":"<query>"}"#), "the model needs a worked example: {hint}");
-        let missing = prepare_explore_arguments(&ExploreToolSpec { properties: ["path".to_owned()].into(), required: vec!["path".to_owned()] }, &json!({})).unwrap_err();
+        let missing = prepare_explore_arguments(&ExploreToolSpec { properties: ["path".to_owned()].into(), required: vec!["path".to_owned()], numeric: Default::default() }, &json!({})).unwrap_err();
         assert!(missing.contains("path") && missing.contains("<path>"), "{missing}");
     }
 
