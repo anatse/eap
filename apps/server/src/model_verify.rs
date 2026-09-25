@@ -162,8 +162,139 @@ pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compat
     Probe { ok: checks.iter().all(|c| c.ok), checks }
 }
 
+/// Can this deployment write a proposal? (`agent-authored-proposal`, REQ-AAP-008.)
+///
+/// A model that lists, streams and calls a toy tool is not thereby a model that can write an
+/// OpenSpec change. So it is given a fixed conversation, ids the platform would have issued and
+/// one file it would have read, and asked for one `submit_proposal` call; what it sends is held
+/// to exactly what a real submission is held to (`spec::check_proposal` and `check_sources`).
+/// Nothing is written anywhere: the probe is a question to the endpoint and a check of the answer.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ProposalProbe {
+    pub ok: bool,
+    /// Why it is not ok: the platform's own problem codes, or `no_submit_call` with what the model said.
+    pub problems: Vec<Value>,
+}
+
+const FIXTURE_IDS: [&str; 2] = ["REQ-FIX-001", "REQ-FIX-002"];
+const FIXTURE_FILE: &str = "fixture/notes.md";
+const FIXTURE_REQUEST: &str = "Хочу, чтобы под каждым ответом explorer'а на странице разговора было видно, какая модель его дала. Модель должна браться из самого запуска, а не подставляться вручную.";
+
+fn fixture_prompt() -> String {
+    format!(
+        "Write the OpenSpec change for this request by calling submit_proposal once.\n\nmessage:1 human: {FIXTURE_REQUEST}\n\nYou have read the file {FIXTURE_FILE}: the answer page shows the sources of an answer and whether it is grounded, and nothing about the model.\n\nThe platform issued these requirement ids; use them and no others: {}. \
+         Every requirement is `### Requirement: <name>`, then `<!-- id: REQ-… -->`, then a sentence with MUST, then a line `Источник: message:1, file:{FIXTURE_FILE}`, then `#### Scenario: <name>` with `- **WHEN** …` and `- **THEN** …`. \
+         tasks has `## 1. <section>` and lines `- [ ] 1.1 <what is done> (<model>; REQ-…; доказательство: <proof>; ловушка: <trap>)`. \
+         Arguments: slug, title, intent, proposal, design, tasks, specs (a list of {{capability, content}}).",
+        FIXTURE_IDS.join(", ")
+    )
+}
+
+/// The `submit_proposal` call in a streamed reply: native, or (for the JSON profile) as an object in the text.
+fn submitted_arguments(body: &str, json_mode: bool) -> (Option<Value>, String) {
+    let mut content = String::new();
+    let mut arguments = String::new();
+    let mut named = false;
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
+        for choice in chunk["choices"].as_array().into_iter().flatten() {
+            let delta = &choice["delta"];
+            if let Some(text) = delta["content"].as_str() {
+                content.push_str(text);
+            }
+            for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                if call["function"]["name"].as_str() == Some("submit_proposal") {
+                    named = true;
+                }
+                if let Some(fragment) = call["function"]["arguments"].as_str() {
+                    arguments.push_str(fragment);
+                }
+            }
+        }
+    }
+    if !json_mode && named {
+        return (serde_json::from_str(&arguments).ok(), content);
+    }
+    if json_mode {
+        for (start, _) in content.match_indices('{') {
+            let Some(Ok(value)) = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Value>().next() else { continue };
+            let name = value.get("name").or_else(|| value.get("function")).and_then(Value::as_str);
+            if name == Some("submit_proposal") {
+                return (value.get("arguments").cloned().map(|args| if let Some(text) = args.as_str() { serde_json::from_str(text).unwrap_or(Value::Null) } else { args }), content);
+            }
+        }
+    }
+    (None, content)
+}
+
+/// What a proposal the model wrote is held to: the same checks as a real submission, against the fixture.
+fn hold_to_the_fixture(arguments: &Value) -> Vec<Value> {
+    let text = |key: &str| arguments[key].as_str().unwrap_or("").to_owned();
+    let specs: Vec<(String, String)> = arguments["specs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|file| (file["capability"].as_str().unwrap_or("").to_owned(), file["content"].as_str().unwrap_or("").to_owned()))
+        .collect();
+    let spec_refs: Vec<(&str, &str)> = specs.iter().map(|(capability, content)| (capability.as_str(), content.as_str())).collect();
+    let (intent, proposal, design, tasks) = (text("intent"), text("proposal"), text("design"), text("tasks"));
+    let files = spec::ProposalFiles { intent: &intent, proposal: &proposal, design: &design, tasks: &tasks, specs: &spec_refs };
+    let ledger = spec::SourceLedger { message_sequences: [1].into_iter().collect(), seen: [format!("file:{FIXTURE_FILE}")].into_iter().collect() };
+    let mut problems = spec::check_proposal(&files, &|id| FIXTURE_IDS.contains(&id));
+    problems.extend(spec::check_sources(&files, &ledger));
+    problems.into_iter().map(|p| json!({"code": p.code, "subject": p.subject, "detail": p.detail})).collect()
+}
+
+pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> ProposalProbe {
+    let not_admitted = |code: &str, detail: String| ProposalProbe { ok: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})] };
+    let client = match reqwest::Client::builder().timeout(timeout).build() {
+        Ok(client) => client,
+        Err(error) => return not_admitted("endpoint_unreachable", clip(&error.to_string())),
+    };
+    let json_mode = compatibility_profile == "ollama-json-content-v1";
+    let system = if json_mode {
+        "You write OpenSpec changes. To submit one, reply with only one JSON object and nothing else, shaped like {\"name\":\"submit_proposal\",\"arguments\":{...}}."
+    } else {
+        "You write OpenSpec changes and submit them by calling the tool submit_proposal."
+    };
+    let request = json!({
+        "model": model_id,
+        "stream": true,
+        "temperature": 0,
+        "max_tokens": 3000,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": fixture_prompt()}],
+        "tools": [{"type": "function", "function": {"name": "submit_proposal", "description": "Submit the OpenSpec change.", "parameters": {"type": "object", "properties": {
+            "slug": {"type": "string"}, "title": {"type": "string"}, "intent": {"type": "string"}, "proposal": {"type": "string"}, "design": {"type": "string"}, "tasks": {"type": "string"},
+            "specs": {"type": "array", "items": {"type": "object", "properties": {"capability": {"type": "string"}, "content": {"type": "string"}}}}
+        }, "required": ["slug", "title", "intent", "proposal", "design", "tasks", "specs"]}}}]
+    });
+    let mut builder = client.post(format!("{}/chat/completions", base_url.trim_end_matches('/'))).json(&request);
+    if let Some(key) = api_key {
+        builder = builder.bearer_auth(key);
+    }
+    let response = match builder.send().await {
+        Ok(response) => response,
+        Err(error) => return not_admitted("endpoint_unreachable", format!("the endpoint could not be reached: {}", clip(&error.to_string()))),
+    };
+    if !response.status().is_success() {
+        return not_admitted("endpoint_refused", format!("POST /chat/completions answered HTTP {}", response.status().as_u16()));
+    }
+    let body = response.text().await.unwrap_or_default();
+    let (arguments, said) = submitted_arguments(&body, json_mode);
+    let Some(arguments) = arguments.filter(Value::is_object) else {
+        return not_admitted("no_submit_call", format!("the model did not call submit_proposal with arguments; it said: {}", clip(&said)));
+    };
+    let problems = hold_to_the_fixture(&arguments);
+    ProposalProbe { ok: problems.is_empty(), problems }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::{get, post}, Router};
     use std::sync::{Arc, Mutex};
@@ -285,5 +416,78 @@ mod tests {
         let result = probe(&url, Some("sk-verify-secret"), "m", "openai-chat-completions-v1", T).await;
         assert_eq!(seen.lock().unwrap().as_slice(), ["Bearer sk-verify-secret"]);
         assert!(!serde_json::to_string(&result).unwrap().contains("sk-verify-secret"));
+    }
+
+    // ---- proposal probe ----------------------------------------------------
+
+    pub(crate) fn valid_arguments() -> Value {
+        let spec = format!("## ADDED Requirements\n\n### Requirement: Модель видна под ответом\n<!-- id: REQ-FIX-001 -->\nСтраница разговора MUST показывать модель, которой дан ответ.\nИсточник: message:1, file:{FIXTURE_FILE}\n\n#### Scenario: Ответ с моделью\n- **WHEN** explorer ответил\n- **THEN** под ответом видна модель\n");
+        let tasks = "## 1. Реализация\n\n- [ ] 1.1 Показать модель под ответом explorer'а на странице разговора (Sonnet; REQ-FIX-001; доказательство: живой прогон показывает модель ответа; ловушка: страница берёт модель из настроек, а не из запуска)\n";
+        json!({"slug": "show-model", "title": "Показывать модель ответа", "intent": "# Модель ответа\nЧеловек просит видеть модель.\n", "proposal": "# Почему\nНе видно, какая модель ответила.\n", "design": "# Дизайн\nСобытие ответа несёт модель.\n", "tasks": tasks, "specs": [{"capability": "model-display", "content": spec}]})
+    }
+
+    pub(crate) fn native_call(arguments: &Value) -> String {
+        sse(&[json!({"tool_calls": [{"index": 0, "function": {"name": "submit_proposal", "arguments": arguments.to_string()}}]})])
+    }
+
+    fn codes(probe: &ProposalProbe) -> Vec<String> {
+        probe.problems.iter().filter_map(|p| p["code"].as_str().map(str::to_owned)).collect()
+    }
+
+    #[tokio::test]
+    async fn a_model_that_writes_a_valid_proposal_for_the_fixture_is_admitted() {
+        let url = serve(behaviour(&["m"], Some(native_call(&valid_arguments())))).await;
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await;
+        assert!(result.ok, "{result:?}");
+        assert!(result.problems.is_empty());
+    }
+
+    /// The trap of task 3.2: a model that lists and chats is not a model that can write a proposal.
+    #[tokio::test]
+    async fn a_model_that_lists_and_chats_but_writes_no_proposal_is_not_admitted_and_its_words_are_shown() {
+        let url = serve(behaviour(&["m"], Some(sse(&[json!({"content": "Sure! Here is a plan: first, add a field."})])))).await;
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await;
+        assert!(!result.ok);
+        assert_eq!(codes(&result), vec!["no_submit_call".to_string()]);
+        assert!(result.problems[0]["detail"].as_str().unwrap().contains("Here is a plan"), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn an_id_the_model_invented_a_task_without_proof_and_a_file_it_never_read_each_keep_it_out() {
+        let mut invented = valid_arguments();
+        invented["specs"][0]["content"] = json!(invented["specs"][0]["content"].as_str().unwrap().replace("REQ-FIX-001", "REQ-FIX-777"));
+        let url = serve(behaviour(&["m"], Some(native_call(&invented)))).await;
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await;
+        assert!(!result.ok && codes(&result).contains(&"requirement_id_not_issued".to_string()), "{result:?}");
+
+        let mut no_proof = valid_arguments();
+        no_proof["tasks"] = json!(no_proof["tasks"].as_str().unwrap().replace("доказательство: живой прогон показывает модель ответа; ", ""));
+        let url = serve(behaviour(&["m"], Some(native_call(&no_proof)))).await;
+        assert!(codes(&probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await).contains(&"task_without_evidence".to_string()));
+
+        let mut unread = valid_arguments();
+        unread["specs"][0]["content"] = json!(unread["specs"][0]["content"].as_str().unwrap().replace(FIXTURE_FILE, "somewhere/else.md"));
+        let url = serve(behaviour(&["m"], Some(native_call(&unread)))).await;
+        assert!(codes(&probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await).contains(&"source_not_seen".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_json_call_in_the_text_is_admitted_in_json_mode_and_is_not_a_native_call() {
+        let text = json!({"name": "submit_proposal", "arguments": valid_arguments()}).to_string();
+        let url = serve(behaviour(&["m"], Some(sse(&[json!({"content": text})])))).await;
+        assert!(probe_proposal(&url, None, "m", "ollama-json-content-v1", T).await.ok);
+        let native = probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await;
+        assert!(!native.ok && codes(&native) == vec!["no_submit_call".to_string()], "{native:?}");
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_cannot_be_reached_or_refuses_is_not_admitted_with_a_reason() {
+        let gone = probe_proposal("http://127.0.0.1:1/v1", None, "m", "openai-chat-completions-v1", T).await;
+        assert!(!gone.ok && codes(&gone) == vec!["endpoint_unreachable".to_string()], "{gone:?}");
+        let mut refusing = behaviour(&["m"], None);
+        refusing.chat_status = 401;
+        let url = serve(refusing).await;
+        let refused = probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await;
+        assert!(!refused.ok && refused.problems[0]["detail"].as_str().unwrap().contains("401"), "{refused:?}");
     }
 }

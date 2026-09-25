@@ -1410,6 +1410,8 @@ fn build_app(state: AppState) -> Router {
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version))
         .route("/model-catalog/{id}/history", get(model_catalog::history))
         .route("/model-catalog/{id}/verify", post(model_catalog::verify))
+        .route("/model-catalog/{id}/verify-propose", post(model_catalog::verify_propose))
+        .route("/model-catalog/{id}/propose-admission", get(model_catalog::propose_admission))
         .route("/repos/{id}/agent-runs/{run_id}/model-credential", post(model_catalog::model_credential))
         .route("/model-catalog/{id}/verification", get(model_catalog::verification))
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
@@ -7766,6 +7768,109 @@ rules:
         for wanted in ["verification_failed", "verified", "verification_overridden"] {
             assert!(actions.contains(&wanted), "{wanted} missing from {actions:?}");
         }
+    }
+
+    /// `agent-authored-proposal` task 3.2 (REQ-AAP-008): a deployment is admitted to
+    /// the `propose` role by writing a valid proposal for the fixture conversation,
+    /// not by answering `GET /models`. The admission stands for one configuration,
+    /// and the feed carries a `propose` runtime only while it stands.
+    #[tokio::test]
+    async fn a_deployment_is_admitted_to_propose_by_its_own_proposal_and_the_feed_follows() {
+        use agent_controller_core::{DispatchCatalog, ProfileRole};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let writes = Arc::new(AtomicBool::new(false));
+        let chats = Arc::new(AtomicUsize::new(0));
+        let model_app = {
+            let (writes, chats) = (writes.clone(), chats.clone());
+            Router::new()
+                .route("/v1/models", axum::routing::get(|| async { axum::Json(serde_json::json!({"data": [{"id": "qwen-a"}, {"id": "qwen-b"}]})) }))
+                .route("/v1/chat/completions", axum::routing::post(move || {
+                    let (writes, chats) = (writes.clone(), chats.clone());
+                    async move {
+                        chats.fetch_add(1, Ordering::SeqCst);
+                        let body = if writes.load(Ordering::SeqCst) { crate::model_verify::tests::native_call(&crate::model_verify::tests::valid_arguments()) } else { format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices": [{"delta": {"content": "Sure, here is a plan."}}]})) };
+                        ([("content-type", "text/event-stream")], body)
+                    }
+                }))
+        };
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://127.0.0.1:{}/v1", model_listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(model_listener, model_app).await.unwrap() });
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Admit Org", common::OrgSlug::new(format!("adm_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-p", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "dev-p", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-p").await;
+        let developer = authenticated_as(&pool, "dev-p").await;
+        let app = build_app(state);
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let s = Uuid::new_v4().simple().to_string();
+        let deployment = |model: &str| serde_json::json!({"provider": "adm-provider", "model_id": model, "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false});
+        let make = |kind: &'static str, slug: String, body: serde_json::Value| {
+            let (app, admin, uri) = (app.clone(), admin.clone(), uri.clone());
+            async move {
+                let (status, created) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": kind, "slug": slug, "body": body})).await;
+                assert_eq!(status, StatusCode::CREATED, "{kind} {slug}: {created}");
+                created
+            }
+        };
+        make("provider", "adm-provider".into(), serde_json::json!({"display_name": "Mock", "kind": "openai-compatible", "base_url": model_url, "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})).await;
+        make("profile", format!("prop-p-{s}"), serde_json::json!({"ready": true, "capabilities": ["propose"], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        let created = make("deployment", "adm-dep".into(), deployment("qwen-a")).await;
+        let entity_uri = format!("/model-catalog/{}", created["id"].as_str().unwrap());
+        make("runtime", format!("rt-p-{s}"), serde_json::json!({"profile_id": format!("prop-p-{s}"), "profile_version": 1, "role": "propose", "deployment": "adm-dep", "priority": 100, "max_concurrency": 1, "allowed_networks": [], "enabled": true})).await;
+        let admit_uri = format!("{entity_uri}/verify-propose");
+        let standing_uri = format!("{entity_uri}/propose-admission");
+
+        let feed = || {
+            let (app, admin) = (app.clone(), admin.clone());
+            async move {
+                let response = app.oneshot(Request::builder().uri("/agent-catalog").header("authorization", admin).body(Body::empty()).unwrap()).await.unwrap();
+                let etag = response.headers().get("etag").unwrap().to_str().unwrap().to_owned();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (DispatchCatalog::from_json(&bytes).unwrap(), etag)
+            }
+        };
+        let propose_runtimes = |catalog: &DispatchCatalog| catalog.runtimes.iter().filter(|r| r.role == ProfileRole::Propose).count();
+
+        // Not checked yet: no propose runtime in the feed, and none of another role in its place.
+        let (catalog, etag_before) = feed().await;
+        assert_eq!((propose_runtimes(&catalog), catalog.runtimes.len()), (0, 0));
+
+        // A developer cannot make the server call the model.
+        let (status, _) = post_json_as(&app, Some(&developer), &admit_uri, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(chats.load(Ordering::SeqCst), 0, "a refused request must not reach the model");
+
+        // A model that answers and chats, but writes no proposal, is not admitted; its words are shown.
+        let (status, refused) = post_json_as(&app, Some(&admin), &admit_uri, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{refused}");
+        assert_eq!(refused["admitted"], false, "{refused}");
+        assert!(refused["problems"].to_string().contains("here is a plan"), "{refused}");
+        assert_eq!(feed().await.0.runtimes.len(), 0, "a failed check admits nothing");
+
+        // A model that writes a valid proposal is admitted, and the feed carries the runtime under a new tag.
+        writes.store(true, Ordering::SeqCst);
+        let (_, admitted) = post_json_as(&app, Some(&admin), &admit_uri, serde_json::json!({})).await;
+        assert_eq!(admitted["admitted"], true, "{admitted}");
+        let (_, standing) = get_json_as(&app, Some(&admin), &standing_uri).await;
+        assert_eq!(standing["admitted"], true, "{standing}");
+        let (catalog, etag_after) = feed().await;
+        assert_eq!(propose_runtimes(&catalog), 1);
+        assert_ne!(etag_before, etag_after, "an admission changes what is served, so it changes the tag");
+
+        // Editing the deployment withdraws the admission: the old result was for another configuration.
+        let (status, edited) = put_json_as(&app, Some(&admin), &entity_uri, serde_json::json!({"expected_version": 1, "body": deployment("qwen-b")})).await;
+        assert_eq!(status, StatusCode::OK, "{edited}");
+        let (_, standing) = get_json_as(&app, Some(&admin), &standing_uri).await;
+        assert!(standing.is_null(), "no admission stands for the edited deployment: {standing}");
+        assert_eq!(feed().await.0.runtimes.len(), 0);
     }
 
     /// `model-provider-admin` task 4.2 (REQ-MPA-006): who may use a worker profile.
