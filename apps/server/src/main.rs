@@ -5902,14 +5902,14 @@ rules:
     }
 
     /// `agent-authored-proposal` REQ-AAP-010: a person asks for a proposal; the platform records
-    /// the request and its task (tag `propose`), tells the controller once, and only for a
-    /// conversation whose exact version a person approved.
+    /// the request and its task (tag `propose`) and tells the controller once. No approval comes
+    /// first: the person approves what the agent wrote, not the request for it.
     #[tokio::test]
-    async fn asking_for_a_proposal_creates_one_linked_propose_task_once_and_only_after_an_approval() {
+    async fn asking_for_a_proposal_creates_one_linked_propose_task_once_and_needs_no_prior_approval() {
         let unapproved = proposal_fixture(false).await;
         let operations = unapproved.state.spec.ensure_operations_change(unapproved.repo_id).await.unwrap();
-        let refused = metadata::conversation::request_proposal(&unapproved.pool, unapproved.state.conversations.as_ref(), unapproved.state.agent_tasks.as_ref(), unapproved.repo_id, unapproved.session_id, "ask-1", &unapproved.subject, "Write the proposal", operations.id).await;
-        assert!(matches!(refused, Err(common::Error::Conflict(_))), "{refused:?}");
+        let (_, _, created) = metadata::conversation::request_proposal(&unapproved.pool, unapproved.state.conversations.as_ref(), unapproved.state.agent_tasks.as_ref(), unapproved.repo_id, unapproved.session_id, "ask-1", &unapproved.subject, "Write the proposal", operations.id).await.expect("a session nobody approved can be asked");
+        assert!(created);
 
         let fixture = proposal_fixture(true).await;
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
@@ -6163,12 +6163,38 @@ rules:
         assert_eq!(tasks, 1);
     }
 
+    /// The person approves what the agent wrote, and exactly that: the session names the version the
+    /// proposal put forward, unapproved; approving it is a separate human act; an edited proposal
+    /// is another version and the old approval no longer matches it.
     #[tokio::test]
-    async fn a_proposal_for_a_version_no_person_approved_is_refused() {
+    async fn a_proposal_puts_forward_a_version_that_is_unapproved_until_a_person_approves_exactly_it() {
         let fixture = proposal_fixture(false).await;
-        let refused = submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await;
-        assert!(refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true), "{refused}");
-        assert_eq!(proposal_merge_requests(&fixture).await, 0);
+        the_run_reads_seed_txt(&fixture).await;
+        let created = submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await;
+        assert_eq!(output(&created)["outcome"], "created", "{created}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 1);
+
+        let session = fixture.state.conversations.get_session(fixture.session_id).await.unwrap();
+        let (intent, spec) = (session.intent_sha.clone().unwrap(), session.spec_sha.clone().unwrap());
+        assert_ne!(intent, "intent-v1", "the session now names the agent's version");
+        assert!(!fixture.state.conversations.has_version_approval(fixture.session_id, &intent, &spec).await.unwrap(), "nobody approved it yet");
+        // What adoption will look for is the provenance pair, and it is the session's.
+        let events = fixture.state.conversations.list_events(fixture.session_id, 0, 500).await.unwrap();
+        let provenance = events.iter().find(|e| e.payload["action"] == "proposal_created").unwrap();
+        assert_eq!((provenance.payload["intent_sha"].as_str(), provenance.payload["spec_sha"].as_str()), (Some(intent.as_str()), Some(spec.as_str())));
+
+        fixture.state.conversations.approve_version(fixture.session_id, &intent, &spec, &intent, &spec, "human-reviewer", "approval-agent-1", None, &serde_json::json!({}), &[]).await.unwrap();
+        assert!(fixture.state.conversations.has_version_approval(fixture.session_id, &intent, &spec).await.unwrap());
+
+        // A different proposal is a different version: the approval given does not carry over.
+        let mut edited = a_real_proposal(&fixture.ids);
+        edited["intent"] = serde_json::json!("# Another intent\n");
+        edited["slug"] = serde_json::json!("show-model-again");
+        let again = submit(&fixture, "proposal-2", edited).await;
+        assert_eq!(output(&again)["outcome"], "created", "{again}");
+        let after = fixture.state.conversations.get_session(fixture.session_id).await.unwrap();
+        assert_ne!(after.intent_sha.as_deref(), Some(intent.as_str()));
+        assert!(!fixture.state.conversations.has_version_approval(fixture.session_id, after.intent_sha.as_deref().unwrap(), after.spec_sha.as_deref().unwrap()).await.unwrap());
     }
 
     /// REQ-AAP-007: the template path is still there for a person, and says what it is.
