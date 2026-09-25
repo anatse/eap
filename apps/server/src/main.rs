@@ -10681,8 +10681,8 @@ rules:
         assert_eq!(merge_response["status"], "merged");
 
         // Re-delivery (or restart recovery) must be safe after any prior partial progress.
-        crate::proposal_adoption::reconcile_merged_proposal(&state, mr_id).await.unwrap();
-        crate::proposal_adoption::reconcile_merged_proposal(&state, mr_id).await.unwrap();
+        crate::proposal_adoption::reconcile_all_merged_proposals(&state).await.unwrap();
+        crate::proposal_adoption::reconcile_all_merged_proposals(&state).await.unwrap();
 
         let plan_count: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1")
             .bind(spec_change_id).fetch_one(&pool).await.unwrap();

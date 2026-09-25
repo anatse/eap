@@ -219,7 +219,7 @@ pub(crate) fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
-async fn reconcile_all_merged_proposals(state: &AppState) -> Result<(), Error> {
+pub(crate) async fn reconcile_all_merged_proposals(state: &AppState) -> Result<(), Error> {
     let merge_requests: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT mr.id FROM merge_request mr \
          JOIN conversation_event ce ON ce.payload->>'merge_request_id' = mr.id::text \
