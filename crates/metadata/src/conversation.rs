@@ -178,13 +178,8 @@ pub async fn request_proposal(
     if session.repo_id != repo_id {
         return Err(Error::NotFound("conversation session does not belong to this repository".to_string()));
     }
-    let approved = match (session.intent_sha.as_deref(), session.spec_sha.as_deref()) {
-        (Some(intent_sha), Some(spec_sha)) => conversations.has_version_approval(session_id, intent_sha, spec_sha).await?,
-        _ => false,
-    };
-    if !approved {
-        return Err(Error::Conflict("a proposal is written only for an explicit approval of the session's exact intent/spec version".to_string()));
-    }
+    // No approval is asked for here: the person approves what the agent wrote, the exact version, before
+    // anything is adopted (`agent-authored-proposal`).
     let task_id: Uuid = sqlx::query_scalar("SELECT md5('enterprise-git-platform:proposal-task:v1:' || $1::text || ':' || $2)::uuid")
         .bind(session_id)
         .bind(client_event_id)
@@ -400,6 +395,11 @@ pub trait ConversationRepository: Send + Sync {
     ) -> Result<(ConversationEvent, ConversationVersionApproval, bool)>;
     /// Returns whether immutable human approval exists for this exact pair.
     async fn has_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<bool>;
+    /// Names the version an agent's proposal put forward as the session's current one, without
+    /// approving it (`agent-authored-proposal`): a person approves that exact pair afterwards, or
+    /// nothing downstream (adoption) accepts it. A pair that differs from an approved one leaves the
+    /// old approval standing but no longer matching, which is what makes an edit invalidate it.
+    async fn propose_version(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<()>;
     async fn list_events(&self, session_id: Uuid, after_sequence: i64, limit: i64) -> Result<Vec<ConversationEvent>>;
     /// Links a session to the agent task that answers a question asked in it.
     /// Idempotent per `(session_id, client_event_id)`: the same question asked
@@ -776,6 +776,20 @@ impl ConversationRepository for PostgresConversationRepository {
         .map_err(|e| Error::Other(format!("failed to list conversation events: {e}")))?;
         Ok(rows.into_iter().map(event).collect())
     }
+    async fn propose_version(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<()> {
+        let updated = sqlx::query("UPDATE conversation_session SET intent_sha = $2, spec_sha = $3, updated_at = now() WHERE id = $1")
+            .bind(session_id)
+            .bind(intent_sha)
+            .bind(spec_sha)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to record the proposed conversation version: {e}")))?;
+        if updated.rows_affected() == 0 {
+            return Err(Error::NotFound(format!("conversation session {session_id} not found")));
+        }
+        Ok(())
+    }
+
     async fn has_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<bool> {
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3)")
             .bind(session_id)

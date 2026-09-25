@@ -122,6 +122,15 @@ export function RepoConversationPage() {
       .catch(() => setSession(null));
   }, [repoId, sessionId]);
 
+  // An agent's proposal puts a new version on the session; the approval buttons belong to that
+  // version, so the session is read again when the proposal's event arrives.
+  useEffect(() => {
+    const proposed = (events ?? []).filter((e) => e.kind === "provenance" && (e.payload as { action?: string }).action === "proposal_created").pop();
+    const intentSha = (proposed?.payload as { intent_sha?: string } | undefined)?.intent_sha;
+    if (!intentSha || session?.intent_sha === intentSha) return;
+    getConversationSession(repoId, sessionId).then(setSession).catch(() => undefined);
+  }, [events, session?.intent_sha, repoId, sessionId]);
+
   // Asking again is a new question with its own id: the old one stays as it was.
   async function askAgain(question: string) {
     setError(null);

@@ -8975,12 +8975,23 @@ impl AgentGateway {
             }
         }
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
-        let (Some(intent_sha), Some(spec_sha)) = (session.intent_sha.clone(), session.spec_sha.clone()) else {
-            return Err(McpError::invalid_request("proposal requires an explicit approval of the session's exact intent/spec version", None));
+        // The version this proposal puts forward: hashes of what the agent wrote. A person approves
+        // exactly this pair afterwards; adoption accepts nothing else.
+        let (intent_sha, spec_sha) = {
+            use sha2::{Digest, Sha256};
+            let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let intent_sha = hex(&Sha256::digest(params.intent.as_bytes()));
+            let mut specs: Vec<&ProposalSpecFileParam> = params.specs.iter().collect();
+            specs.sort_by(|a, b| a.capability.cmp(&b.capability));
+            let mut hasher = Sha256::new();
+            for file in specs {
+                hasher.update(file.capability.as_bytes());
+                hasher.update([0]);
+                hasher.update(file.content.as_bytes());
+                hasher.update([0]);
+            }
+            (intent_sha, hex(&hasher.finalize()))
         };
-        if !conversations.has_version_approval(params.session_id, &intent_sha, &spec_sha).await.map_err(Self::map_conversation_error)? {
-            return Err(McpError::invalid_request("proposal requires an explicit approval of the session's exact intent/spec version", None));
-        }
         let events = conversations.list_events(params.session_id, 0, 500).await.map_err(Self::map_conversation_error)?;
         let run = params.agent_run_id.to_string();
         let action_of = |event: &metadata::ConversationEvent| event.payload.get("action").and_then(serde_json::Value::as_str).map(str::to_owned);
@@ -9119,6 +9130,8 @@ impl AgentGateway {
                 meta,
             )
             .await?;
+        // The session now names the version this proposal put forward, unapproved.
+        conversations.propose_version(params.session_id, &intent_sha, &spec_sha).await.map_err(Self::map_conversation_error)?;
         record(
             params.client_event_id.clone(),
             serde_json::json!({
