@@ -252,6 +252,9 @@ pub enum IsolationClass {
 pub struct AgentProfile {
     pub id: String,
     pub version: u32,
+    /// Operator readiness gate for this worker image/runtime configuration.
+    /// It is independent from `ModelDeployment::ready`, which reflects the
+    /// deployment's current provider/model verification.
     pub ready: bool,
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -394,6 +397,7 @@ pub struct ModelDeployment {
     pub provider: String,
     pub model_id: String,
     pub base_url: String,
+    /// Names the harness adapter/protocol contract used by the worker.
     pub compatibility_profile: String,
     pub credential_ref: SecretRef,
     #[serde(default, deserialize_with = "deserialize_skill_profile")]
@@ -402,6 +406,8 @@ pub struct ModelDeployment {
     pub history: Option<HistoryProfile>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// True only when enabled and the current provider/model configuration has
+    /// a successful verification or an explicit administrator acceptance.
     pub ready: bool,
     pub max_concurrency: u32,
 }
@@ -1600,7 +1606,10 @@ mod tests {
     fn unknown_optional_capability_is_visible_but_not_a_deny() {
         let requirements = TaskRequirements {
             required_capabilities: vec!["rust".into()],
-            optional_capabilities: vec!["semantic-search".into()],
+            optional_capabilities: vec![
+                "semantic-search".into(),
+                "privileged-secret-reader".into(),
+            ],
             minimum_isolation: IsolationClass::Standard,
         };
         let selection = select_profile(
@@ -1610,7 +1619,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             selection.unmatched_optional_capabilities,
-            vec!["semantic-search"]
+            vec!["semantic-search", "privileged-secret-reader"]
+        );
+        assert_eq!(
+            selection.profile.allowed_tools,
+            vec!["read_repo", "write_repo"],
+            "an unknown hint never adds tools to the selected profile",
         );
     }
 

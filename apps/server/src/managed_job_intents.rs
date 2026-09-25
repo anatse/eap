@@ -48,14 +48,35 @@ async fn authorize(
     Ok(claims)
 }
 
+#[allow(clippy::result_large_err)]
+async fn authorize_read(
+    state: &AppState,
+    headers: &HeaderMap,
+    repo_id: RepoId,
+) -> Result<auth::Claims, Response> {
+    let claims = authn::authenticate(state, headers).await?;
+    state
+        .authorizer
+        .enforce(&claims, Resource::Repository(repo_id), Action::Read)
+        .await
+        .map_err(authn::forbidden)?;
+    Ok(claims)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ReserveIntentRequest {
     pub dedup_key: String,
     pub task_id: Uuid,
     pub profile_id: String,
     pub profile_version: u32,
+    #[serde(default = "empty_explanation")]
+    pub selection_explanation: serde_json::Value,
     #[serde(default)]
     pub max_concurrency: Option<u32>,
+}
+
+fn empty_explanation() -> serde_json::Value {
+    serde_json::json!({})
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +86,13 @@ pub struct UpdateIntentRequest {
     pub run_id: Option<Uuid>,
     #[serde(default)]
     pub last_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DispatchEvaluationRequest {
+    pub dedup_key: String,
+    pub state: String,
+    pub explanation: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -80,6 +108,7 @@ pub struct ManagedJobIntentResponse {
     pub run_id: Option<Uuid>,
     pub state: String,
     pub last_error: Option<String>,
+    pub selection_explanation: serde_json::Value,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -95,6 +124,7 @@ struct IntentRow {
     run_id: Option<Uuid>,
     state: String,
     last_error: Option<String>,
+    selection_explanation: serde_json::Value,
 }
 
 impl From<IntentRow> for ManagedJobIntentResponse {
@@ -111,6 +141,7 @@ impl From<IntentRow> for ManagedJobIntentResponse {
             run_id: row.run_id,
             state: row.state,
             last_error: row.last_error,
+            selection_explanation: row.selection_explanation,
         }
     }
 }
@@ -131,6 +162,31 @@ pub async fn reserve(
     {
         return error_response(Error::InvalidInput(
             "dedup_key, profile_id and positive profile_version are required".into(),
+        ));
+    }
+    let selection_explanation = if request.selection_explanation.as_object().is_some_and(|value| value.is_empty()) {
+        // Rolling-upgrade compatibility for a controller replica that predates
+        // the explanation field; the reserved identity still remains explicit.
+        serde_json::json!({
+            "selected": { "profile_id": request.profile_id, "profile_version": request.profile_version },
+            "excluded_candidates": [],
+            "unmatched_optional_hints": [],
+        })
+    } else {
+        request.selection_explanation.clone()
+    };
+    if !selection_explanation.is_object() || selection_explanation.to_string().len() > 16_384
+    {
+        return error_response(Error::InvalidInput(
+            "selection_explanation must be an object no larger than 16 KiB".into(),
+        ));
+    }
+    let selected = &selection_explanation["selected"];
+    if selected["profile_id"].as_str() != Some(request.profile_id.trim())
+        || selected["profile_version"].as_u64() != Some(u64::from(request.profile_version))
+    {
+        return error_response(Error::InvalidInput(
+            "selection_explanation must identify the reserved profile and version".into(),
         ));
     }
     let task_repo: Option<Uuid> = match sqlx::query_scalar(
@@ -221,17 +277,18 @@ pub async fn reserve(
     // row under the same transaction lock below.
     let inserted = match sqlx::query_as::<_, IntentRow>(
         "INSERT INTO managed_job_intent
-            (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version)
-         VALUES ($1, $2, $3, $3, $4, $5)
+            (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation)
+         VALUES ($1, $2, $3, $3, $4, $5, $6)
          ON CONFLICT (repo_id, dedup_key) DO NOTHING
          RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                   profile_version, attempt, run_id, state, last_error",
+                   profile_version, attempt, run_id, state, last_error, selection_explanation",
     )
     .bind(repo_id.as_uuid())
     .bind(request.task_id)
     .bind(request.dedup_key.trim())
     .bind(request.profile_id.trim())
     .bind(request.profile_version as i32)
+    .bind(&selection_explanation)
     .fetch_optional(&mut *transaction)
     .await
     {
@@ -242,7 +299,7 @@ pub async fn reserve(
         Some(row) => Some(row),
         None => match sqlx::query_as::<_, IntentRow>(
             "SELECT id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                    profile_version, attempt, run_id, state, last_error
+                    profile_version, attempt, run_id, state, last_error, selection_explanation
                FROM managed_job_intent
               WHERE repo_id = $1 AND dedup_key = $2
               FOR UPDATE",
@@ -290,16 +347,17 @@ pub async fn reserve(
                 "UPDATE managed_job_intent
                     SET operation_key = $2, profile_id = $3, profile_version = $4,
                         attempt = $5, run_id = NULL, state = 'pending',
-                        last_error = NULL, updated_at = now()
+                        last_error = NULL, selection_explanation = $6, updated_at = now()
                   WHERE id = $1
               RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                        profile_version, attempt, run_id, state, last_error",
+                        profile_version, attempt, run_id, state, last_error, selection_explanation",
             )
             .bind(row.id)
             .bind(operation_key)
             .bind(request.profile_id.trim())
             .bind(request.profile_version as i32)
             .bind(attempt)
+            .bind(&selection_explanation)
             .fetch_one(&mut *transaction)
             .await
             {
@@ -353,7 +411,7 @@ pub async fn update(
                 updated_at = now()
           WHERE id = $1 AND repo_id = $2
       RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                profile_version, attempt, run_id, state, last_error",
+                        profile_version, attempt, run_id, state, last_error, selection_explanation",
     )
     .bind(intent_id)
     .bind(repo_id.as_uuid())
@@ -376,7 +434,7 @@ pub async fn list_due(State(state): State<AppState>, headers: HeaderMap) -> Resp
     }
     match sqlx::query_as::<_, IntentRow>(
         "SELECT id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                profile_version, attempt, run_id, state, last_error
+                profile_version, attempt, run_id, state, last_error, selection_explanation
            FROM managed_job_intent
           WHERE state IN ('pending', 'run_created')
              OR (
@@ -400,6 +458,72 @@ pub async fn list_due(State(state): State<AppState>, headers: HeaderMap) -> Resp
                 .collect::<Vec<_>>(),
         )
         .into_response(),
+        Err(error) => error_response(Error::Other(error.to_string())),
+    }
+}
+
+pub async fn record_dispatch_evaluation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_uuid, task_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<DispatchEvaluationRequest>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+    if request.dedup_key.trim().is_empty()
+        || !matches!(request.state.as_str(), "selected" | "waiting")
+        || !request.explanation.is_object()
+        || request.explanation.to_string().len() > 16_384
+    {
+        return error_response(Error::InvalidInput(
+            "dispatch evaluation requires a dedup key, selected/waiting state, and an object explanation no larger than 16 KiB".into(),
+        ));
+    }
+    let result = sqlx::query(
+        "INSERT INTO managed_dispatch_evaluation (repo_id, task_id, dedup_key, state, explanation)
+         SELECT $1, $2, $3, $4, $5
+          WHERE EXISTS (SELECT 1 FROM agent_task WHERE id = $2 AND repo_id = $1)
+         ON CONFLICT (repo_id, task_id, dedup_key) DO UPDATE
+             SET state = EXCLUDED.state, explanation = EXCLUDED.explanation, updated_at = now()",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(task_id)
+    .bind(request.dedup_key.trim())
+    .bind(request.state)
+    .bind(request.explanation)
+    .execute(&state.db_pool)
+    .await;
+    match result {
+        Ok(result) if result.rows_affected() == 1 => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => error_response(Error::NotFound("task not found in repository".into())),
+        Err(error) => error_response(Error::Other(error.to_string())),
+    }
+}
+
+pub async fn get_dispatch_evaluation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_uuid, task_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    if let Err(response) = authorize_read(&state, &headers, repo_id).await {
+        return response;
+    }
+    match sqlx::query_as::<_, (String, serde_json::Value, chrono::DateTime<chrono::Utc>)>(
+        "SELECT state, explanation, updated_at FROM managed_dispatch_evaluation
+          WHERE repo_id = $1 AND task_id = $2",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(task_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(Some((state, explanation, updated_at))) => {
+            Json(serde_json::json!({ "state": state, "explanation": explanation, "updated_at": updated_at })).into_response()
+        }
+        Ok(None) => error_response(Error::NotFound("dispatch evaluation not found".into())),
         Err(error) => error_response(Error::Other(error.to_string())),
     }
 }

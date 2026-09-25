@@ -665,6 +665,34 @@ pub(crate) async fn admitted_for_propose(state: &AppState, entities: &[CatalogEn
     Ok(admitted)
 }
 
+/// Deployments whose current provider/model configuration has passed its
+/// readiness probe, or has an explicit administrator acceptance. A verification
+/// for an older configuration hash never makes the current deployment ready.
+pub(crate) async fn ready_deployments(state: &AppState, entities: &[CatalogEntity]) -> Result<std::collections::HashSet<Uuid>, sqlx::Error> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT entity_id, config_hash FROM catalog_verification
+          WHERE ok OR accepted_by IS NOT NULL",
+    )
+    .fetch_all(&state.db_pool)
+    .await?;
+    let mut ready = std::collections::HashSet::new();
+    for deployment in entities.iter().filter(|e| e.kind == CatalogKind::Deployment) {
+        let slug = deployment.body["provider"].as_str().unwrap_or_default();
+        let Some(provider) = entities.iter().find(|p| {
+            p.kind == CatalogKind::Provider
+                && p.org_id == deployment.org_id
+                && p.slug == slug
+        }) else {
+            continue;
+        };
+        let hash = verification_hash(&deployment.body, &provider.body);
+        if rows.iter().any(|(id, stored_hash)| *id == deployment.id && *stored_hash == hash) {
+            ready.insert(deployment.id);
+        }
+    }
+    Ok(ready)
+}
+
 /// The standing verification of a deployment's current configuration, if any.
 pub async fn verification(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Option<VerificationResponse>>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;

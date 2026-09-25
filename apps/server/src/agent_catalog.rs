@@ -76,7 +76,11 @@ fn resolve_skill_set(skills: Option<&Value>, sets: &BTreeMap<&str, &CatalogEntit
 /// A runtime for the `propose` role is emitted only when its deployment stands
 /// admitted (`admitted_for_propose`): a model that has not written a valid
 /// proposal for the fixture conversation is not given real ones (REQ-AAP-008).
-pub fn build_catalog(entities: &[CatalogEntity], admitted_for_propose: &HashSet<Uuid>) -> DispatchCatalog {
+pub fn build_catalog(
+    entities: &[CatalogEntity],
+    admitted_for_propose: &HashSet<Uuid>,
+    ready_deployments: &HashSet<Uuid>,
+) -> DispatchCatalog {
     let of = |kind: CatalogKind| entities.iter().filter(move |e| e.kind == kind);
     let providers: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Provider).map(|e| (e.slug.as_str(), e)).collect();
     let deployments_by_slug: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Deployment).map(|e| (e.slug.as_str(), e)).collect();
@@ -130,7 +134,10 @@ pub fn build_catalog(entities: &[CatalogEntity], admitted_for_propose: &HashSet<
                 capabilities: strings(&e.body, "capabilities"),
                 // A deployment whose set is not in the feed must be seen not to run, not
                 // run quietly without the words it was given.
-                ready: flag(&e.body, "enabled") && flag(&provider.body, "enabled") && !set_missing,
+                ready: flag(&e.body, "enabled")
+                    && flag(&provider.body, "enabled")
+                    && !set_missing
+                    && ready_deployments.contains(&e.id),
                 max_concurrency: number(&e.body, "max_concurrency") as u32,
             })
         })
@@ -187,9 +194,13 @@ pub fn build_catalog(entities: &[CatalogEntity], admitted_for_propose: &HashSet<
 /// counter is not used: it moves on every write anywhere, which would make a
 /// poll refetch for changes that are none of the caller's business.)
 ///
-/// The deployments admitted to `propose` are part of what is served, so they are
-/// part of the tag: an admission moves it although no entity changed.
-fn etag(scoped: &[CatalogEntity], admitted_for_propose: &HashSet<Uuid>) -> String {
+/// Role admission and current deployment verification are part of what is
+/// served, so either status changing moves the tag although no entity changed.
+fn etag(
+    scoped: &[CatalogEntity],
+    admitted_for_propose: &HashSet<Uuid>,
+    ready_deployments: &HashSet<Uuid>,
+) -> String {
     let mut admitted: Vec<Uuid> = scoped.iter().map(|e| e.id).filter(|id| admitted_for_propose.contains(id)).collect();
     admitted.sort();
     let mut keys: Vec<(Uuid, i32, String)> = scoped.iter().map(|e| (e.id, e.version, e.body.to_string())).collect();
@@ -202,6 +213,16 @@ fn etag(scoped: &[CatalogEntity], admitted_for_propose: &HashSet<Uuid>) -> Strin
     }
     for id in admitted {
         hasher.update(b"propose");
+        hasher.update(id.as_bytes());
+    }
+    let mut ready: Vec<Uuid> = scoped
+        .iter()
+        .filter(|e| e.kind == CatalogKind::Deployment && ready_deployments.contains(&e.id))
+        .map(|e| e.id)
+        .collect();
+    ready.sort();
+    for id in ready {
+        hasher.update(b"ready-deployment");
         hasher.update(id.as_bytes());
     }
     let digest = hasher.finalize();
@@ -225,9 +246,10 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
     let scoped: Vec<CatalogEntity> = all.into_iter().filter(|e| visible.contains(&e.org_id)).collect();
     let expanded = expand_subtree_assignments(&state, scoped).await?;
     let admitted = crate::model_catalog::admitted_for_propose(&state, &expanded).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
-    let tag = etag(&expanded, &admitted);
+    let ready = crate::model_catalog::ready_deployments(&state, &expanded).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    let tag = etag(&expanded, &admitted, &ready);
     let matches = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v == tag);
-    let mut response = if matches { StatusCode::NOT_MODIFIED.into_response() } else { Json(build_catalog(&expanded, &admitted)).into_response() };
+    let mut response = if matches { StatusCode::NOT_MODIFIED.into_response() } else { Json(build_catalog(&expanded, &admitted, &ready)).into_response() };
     response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&tag).expect("an ETag is ASCII"));
     Ok(response)
 }
@@ -283,6 +305,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn build_test_catalog(entities: &[CatalogEntity], admitted: &HashSet<Uuid>) -> DispatchCatalog {
+        let ready = entities
+            .iter()
+            .filter(|entity| entity.kind == CatalogKind::Deployment)
+            .map(|entity| entity.id)
+            .collect();
+        build_catalog(entities, admitted, &ready)
+    }
+
     fn entity(kind: CatalogKind, slug: &str, version: i32, body: Value) -> CatalogEntity {
         CatalogEntity {
             id: Uuid::new_v4(),
@@ -312,7 +343,7 @@ mod tests {
             changed_at: chrono::Utc::now(),
         };
         let no_admissions = HashSet::new();
-        assert_ne!(etag(&[make(Uuid::new_v4())], &no_admissions), etag(&[make(Uuid::new_v4())], &no_admissions));
+        assert_ne!(etag(&[make(Uuid::new_v4())], &no_admissions, &no_admissions), etag(&[make(Uuid::new_v4())], &no_admissions, &no_admissions));
     }
 
     fn catalog_after_a_profile_edit() -> Vec<CatalogEntity> {
@@ -335,7 +366,7 @@ mod tests {
     /// the profile undispatchable.
     #[test]
     fn a_runtime_and_a_rule_follow_the_profile_edited_since_they_were_written() {
-        let catalog = build_catalog(&catalog_after_a_profile_edit(), &HashSet::new());
+        let catalog = build_test_catalog(&catalog_after_a_profile_edit(), &HashSet::new());
         assert_eq!(catalog.profiles[0].version, 2);
         assert_eq!(catalog.runtimes[0].profile_version, 2, "the runtime must point at the profile version in the feed");
         assert_eq!(catalog.assignments[0].profile_version, 2, "and so must the rule");
@@ -364,7 +395,7 @@ mod tests {
     /// unknown fields) never sees a `set`.
     #[test]
     fn a_deployment_that_uses_a_set_reaches_the_controller_with_the_sets_notes_and_tools() {
-        let catalog = build_catalog(&with_a_set("For requirements call the requirement search first.", 1), &HashSet::new());
+        let catalog = build_test_catalog(&with_a_set("For requirements call the requirement search first.", 1), &HashSet::new());
         let skills = catalog.deployments[0].skills.as_ref().expect("the deployment keeps a skills profile");
         assert_eq!(skills.notes.as_deref(), Some("For requirements call the requirement search first."));
         assert_eq!(skills.tools.as_deref(), Some(&["mcp__semantic_search_specifications".to_owned(), "mcp__get_requirement".to_owned()][..]));
@@ -373,6 +404,21 @@ mod tests {
         // The document parses in the controller exactly as before.
         let document = serde_json::to_vec(&catalog).unwrap();
         assert!(DispatchCatalog::from_json(&document).is_ok());
+    }
+
+    #[test]
+    fn only_a_deployment_verified_for_its_current_configuration_is_dispatch_ready() {
+        let entities = catalog_after_a_profile_edit();
+        let deployment_id = entities.iter().find(|entity| entity.kind == CatalogKind::Deployment).unwrap().id;
+        let not_verified = build_catalog(&entities, &HashSet::new(), &HashSet::new());
+        assert!(!not_verified.deployments[0].ready);
+        let verified = build_catalog(&entities, &HashSet::new(), &HashSet::from([deployment_id]));
+        assert!(verified.deployments[0].ready);
+        assert_ne!(
+            etag(&entities, &HashSet::new(), &HashSet::new()),
+            etag(&entities, &HashSet::new(), &HashSet::from([deployment_id])),
+            "verification changes the controller feed even when no catalog entity changed",
+        );
     }
 
     /// Editing the set is a new version of the set and nothing else: the feed's
@@ -386,11 +432,11 @@ mod tests {
         for (old, new) in before.iter().zip(after.iter_mut()) {
             new.id = old.id;
         }
-        let (a, b) = (build_catalog(&before, &HashSet::new()), build_catalog(&after, &HashSet::new()));
+        let (a, b) = (build_test_catalog(&before, &HashSet::new()), build_test_catalog(&after, &HashSet::new()));
         assert_eq!(a.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("Old words."));
         assert_eq!(b.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("New words."));
         assert_eq!(a.deployments[0].version, b.deployments[0].version, "the deployment itself was not edited");
-        assert_ne!(etag(&before, &HashSet::new()), etag(&after, &HashSet::new()), "a controller polling with the old validator must fetch again");
+        assert_ne!(etag(&before, &HashSet::new(), &HashSet::new()), etag(&after, &HashSet::new(), &HashSet::new()), "a controller polling with the old validator must fetch again");
     }
 
     /// A reference to a set the feed does not contain must be visible, not a
@@ -399,7 +445,7 @@ mod tests {
     fn a_deployment_whose_set_is_missing_from_the_feed_is_not_ready_rather_than_silently_without_notes() {
         let mut entities = with_a_set("Words.", 1);
         entities.retain(|e| e.kind != CatalogKind::Skillset);
-        let catalog = build_catalog(&entities, &HashSet::new());
+        let catalog = build_test_catalog(&entities, &HashSet::new());
         assert!(!catalog.deployments[0].ready, "it must not be dispatched");
         assert_eq!(catalog.deployments[0].skills.as_ref().and_then(|s| s.notes.clone()), None);
     }
@@ -411,7 +457,7 @@ mod tests {
         for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
             e.body["skills"] = json!({"max_chars": 4000, "form": "json-call", "notes": "Own words."});
         }
-        let catalog = build_catalog(&entities, &HashSet::new());
+        let catalog = build_test_catalog(&entities, &HashSet::new());
         assert_eq!(catalog.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("Own words."));
         assert!(catalog.deployments[0].ready);
     }
@@ -420,7 +466,7 @@ mod tests {
     fn a_runtime_or_rule_of_a_profile_that_no_longer_exists_is_left_out() {
         let mut entities = catalog_after_a_profile_edit();
         entities.retain(|e| e.kind != CatalogKind::Profile);
-        let catalog = build_catalog(&entities, &HashSet::new());
+        let catalog = build_test_catalog(&entities, &HashSet::new());
         assert!(catalog.runtimes.is_empty() && catalog.assignments.is_empty(), "nothing may refer to a profile the feed does not contain");
     }
 
@@ -435,7 +481,7 @@ mod tests {
     #[test]
     fn a_propose_runtime_reaches_the_feed_only_for_an_admitted_deployment_and_as_propose() {
         let entities = propose_catalog();
-        let roles = |admitted: &HashSet<Uuid>| build_catalog(&entities, admitted).runtimes.iter().map(|r| r.role).collect::<Vec<_>>();
+        let roles = |admitted: &HashSet<Uuid>| build_test_catalog(&entities, admitted).runtimes.iter().map(|r| r.role).collect::<Vec<_>>();
         assert_eq!(roles(&HashSet::new()), vec![ProfileRole::Explore], "not admitted: no propose runtime, and never a coding one");
         let deployment = entities.iter().find(|e| e.kind == CatalogKind::Deployment).unwrap().id;
         assert_eq!(roles(&HashSet::from([deployment])), vec![ProfileRole::Explore, ProfileRole::Propose]);
@@ -445,6 +491,6 @@ mod tests {
     fn an_admission_moves_the_etag_although_no_entity_changed() {
         let entities = propose_catalog();
         let deployment = entities.iter().find(|e| e.kind == CatalogKind::Deployment).unwrap().id;
-        assert_ne!(etag(&entities, &HashSet::new()), etag(&entities, &HashSet::from([deployment])));
+        assert_ne!(etag(&entities, &HashSet::new(), &HashSet::new()), etag(&entities, &HashSet::from([deployment]), &HashSet::new()));
     }
 }
