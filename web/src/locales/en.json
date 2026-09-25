@@ -139,6 +139,13 @@
       "answer_grounded": "based on sources",
       "answer_ungrounded": "NOT based on any source",
       "unverified_summary": "What the model said without consulting a source (unverified)"
+    },
+    "agent_proposal": {
+      "ask": "Ask the agent to write the proposal",
+      "asking": "Sending…",
+      "hint": "The agent reads this conversation and writes an OpenSpec proposal (a draft merge request, or a question in the conversation)",
+      "requested": "Request sent, task {{task}}",
+      "instruction": "Write the OpenSpec proposal for this conversation."
     }
   },
   "repo_branch_protection_page": {
@@ -1353,6 +1360,15 @@
     "new_assignment": "New availability rule",
     "first_assignment_warning": "Until now every profile is dispatched for every repository. Once a rule exists, ONLY the profiles that a rule allows are dispatched; all others stop.",
     "deny_wins": "A deny overrides any allow for the same profile.",
-    "closed_by_default": "Rules are in force: a profile that no rule allows is not dispatched, and a deny beats an allow."
+    "closed_by_default": "Rules are in force: a profile that no rule allows is not dispatched, and a deny beats an allow.",
+    "admit_propose": "Admit to propose",
+    "admitting": "Checking…",
+    "admit_propose_hint": "The model writes a proposal for a fixture conversation; admitted only for a valid result",
+    "propose_admitted": "propose: admitted",
+    "propose_not_admitted_yet": "propose: not checked",
+    "propose_refused": "propose: refused",
+    "admission_of": "Admission of {{slug}} to the propose role",
+    "admission_passed": "Admitted: the model wrote a proposal that passed the platform's check.",
+    "admission_not_passed": "Not admitted: the model did not write a valid proposal."
   }
 }

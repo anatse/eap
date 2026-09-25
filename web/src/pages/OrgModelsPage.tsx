@@ -19,6 +19,9 @@ import {
   updateCatalogEntity,
   type Verification,
   verifyDeployment,
+  admitToPropose,
+  getProposeAdmission,
+  type ProposeAdmission,
 } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -78,6 +81,10 @@ export function OrgModelsPage() {
   const [verifying, setVerifying] = useState<string | null>(null);
   const [result, setResult] = useState<{ slug: string; verification: Verification } | null>(null);
   const [enableFor, setEnableFor] = useState<CatalogEntity | null>(null);
+  // Which deployments may write proposals (null: none stands for the current configuration).
+  const [admissions, setAdmissions] = useState<Record<string, ProposeAdmission | null>>({});
+  const [admitting, setAdmitting] = useState<string | null>(null);
+  const [admissionResult, setAdmissionResult] = useState<{ slug: string; admission: ProposeAdmission } | null>(null);
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [orgDescendants, setOrgDescendants] = useState<OrgSummary[]>([]);
   const [assignOpen, setAssignOpen] = useState(false);
@@ -90,6 +97,10 @@ export function OrgModelsPage() {
       );
       // Together, so a row never shows a new state with the previous verdict.
       setVerifications(Object.fromEntries(standing));
+      const admitted = await Promise.all(
+        loaded.filter((e) => e.kind === "deployment").map(async (e) => [e.id, await getProposeAdmission(e.id).catch(() => null)] as const),
+      );
+      setAdmissions(Object.fromEntries(admitted));
       setEntities(loaded);
       // The key registry is a separate endpoint; the page still works without it.
       setSecrets(await listCatalogSecrets(orgId).catch(() => []));
@@ -133,6 +144,20 @@ export function OrgModelsPage() {
       return null;
     } finally {
       setVerifying(null);
+    }
+  }
+
+  async function runAdmit(entity: CatalogEntity) {
+    setError(null);
+    setAdmitting(entity.id);
+    try {
+      const admission = await admitToPropose(entity.id);
+      setAdmissions((a) => ({ ...a, [entity.id]: admission }));
+      setAdmissionResult({ slug: entity.slug, admission });
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setAdmitting(null);
     }
   }
 
@@ -191,8 +216,9 @@ export function OrgModelsPage() {
               <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
                 extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
-                verification={<VerificationBadge verification={verifications[e.id] ?? null} />}
-                onVerify={() => void runVerify(e)} verifying={verifying === e.id} />
+                verification={<><VerificationBadge verification={verifications[e.id] ?? null} /><AdmissionBadge admission={admissions[e.id] ?? null} /></>}
+                onVerify={() => void runVerify(e)} verifying={verifying === e.id}
+                onAdmit={() => void runAdmit(e)} admitting={admitting === e.id} />
             ))}
           </Section>
           <Section title={t("org_models.skillsets")} onAdd={() => setDialog({ kind: "skillset" })}>
@@ -251,6 +277,7 @@ export function OrgModelsPage() {
       {assignOpen && entities && (
         <AssignmentDialog orgId={orgId} org={org} orgDescendants={orgDescendants} profiles={entities.filter((e) => e.kind === "profile")} repos={repos} hasAssignments={entities.some((e) => e.kind === "assignment" && flag(e.body, "enabled"))} onClose={() => setAssignOpen(false)} onSaved={() => { setAssignOpen(false); void load(); }} />
       )}
+      {admissionResult && <AdmissionResultDialog slug={admissionResult.slug} admission={admissionResult.admission} onClose={() => setAdmissionResult(null)} />}
       {result && <VerificationResultDialog slug={result.slug} verification={result.verification} onClose={() => setResult(null)} />}
       {enableFor && (
         <EnableAnywayDialog
@@ -324,7 +351,7 @@ function Section({ title, onAdd, disabled, hint, children }: { title: string; on
   );
 }
 
-function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, verifying }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean }) {
+function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, verifying, onAdmit, admitting }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean; onAdmit?: () => void; admitting?: boolean }) {
   const { t } = useTranslation();
   const enabled = entity.kind === "profile" ? flag(entity.body, "ready") : flag(entity.body, "enabled");
   return (
@@ -344,6 +371,11 @@ function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, 
         {onVerify && (
           <Button size="sm" variant="outline" onClick={onVerify} disabled={verifying}>
             {verifying ? t("org_models.verifying") : t("org_models.verify")}
+          </Button>
+        )}
+        {onAdmit && (
+          <Button size="sm" variant="outline" onClick={onAdmit} disabled={admitting} title={t("org_models.admit_propose_hint")}>
+            {admitting ? t("org_models.admitting") : t("org_models.admit_propose")}
           </Button>
         )}
         {onToggle && <Button size="sm" variant="ghost" onClick={onToggle}>{enabled ? t("org_models.disable") : t("org_models.enable")}</Button>}
@@ -370,6 +402,44 @@ function VerificationBadge({ verification }: { verification: Verification | null
 
 /// Every check with its reason. A passing verdict must show the tool call passed,
 /// not just that the server answered.
+function AdmissionBadge({ admission }: { admission: ProposeAdmission | null }) {
+  const { t } = useTranslation();
+  if (!admission) return <Badge variant="secondary" className="ml-1">{t("org_models.propose_not_admitted_yet")}</Badge>;
+  return admission.admitted ? <Badge className="ml-1">{t("org_models.propose_admitted")}</Badge> : <Badge variant="destructive" className="ml-1">{t("org_models.propose_refused")}</Badge>;
+}
+
+function AdmissionResultDialog({ slug, admission, onClose }: { slug: string; admission: ProposeAdmission; onClose: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{t("org_models.admission_of", { slug })}</DialogTitle>
+        </DialogHeader>
+        <Alert variant={admission.admitted ? "default" : "destructive"}>
+          <AlertCircle />
+          <AlertTitle>{admission.admitted ? t("org_models.admission_passed") : t("org_models.admission_not_passed")}</AlertTitle>
+        </Alert>
+        <ul className="flex flex-col gap-2 text-sm" data-testid="admission-problems">
+          {admission.problems.map((problem, index) => (
+            <li key={`${problem.code}-${index}`} className="flex gap-2">
+              <span className="text-destructive" aria-label="failed">✗</span>
+              <div>
+                <div className="font-medium">{problem.code}{problem.subject ? ` · ${problem.subject}` : ""}</div>
+                <div className="break-words text-xs text-muted-foreground">{problem.detail}</div>
+              </div>
+            </li>
+          ))}
+        </ul>
+        {admission.note && <p className="text-xs text-muted-foreground">{admission.note}</p>}
+        <DialogFooter>
+          <Button onClick={onClose}>{t("org_models.close")}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function VerificationResultDialog({ slug, verification, onClose }: { slug: string; verification: Verification; onClose: () => void }) {
   const { t } = useTranslation();
   return (
