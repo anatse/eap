@@ -1417,7 +1417,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
         .route("/repos/{id}/changes/{change_id}/view", get(change_view::get_change_view))
         .route("/repos/{id}/changes/{change_id}/acceptance", post(mvp_acceptance::accept_change))
-        .route("/repos/{id}/conversations/{session_id}", get(conversations::get_session).patch(conversations::rename_session))
+        .route("/repos/{id}/conversations/{session_id}", get(conversations::get_session).patch(conversations::rename_session).delete(conversations::delete_session))
         .route(
             "/repos/{id}/conversations/{session_id}/events",
             get(conversations::list_events).post(conversations::append_event),
@@ -6216,6 +6216,62 @@ rules:
         assert_eq!(status, StatusCode::CREATED, "{body}");
         let (status, body) = ask_explorer(&explore_id).await;
         assert!(status.is_success(), "an exploration asks its explorer: {status} {body}");
+    }
+
+    /// A person may delete their conversations. Not while an agent works on one, and not one whose version
+    /// a person approved (that record outlives the dialogue); what it had queued is cancelled.
+    #[tokio::test]
+    async fn a_conversation_can_be_deleted_by_its_owner_unless_an_agent_works_on_it_or_a_version_was_approved() {
+        let fixture = proposal_fixture(false).await;
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let repo = fixture.repo_id;
+        let uri = format!("/repos/{repo}/conversations/{}", fixture.session_id);
+        let delete_with = |app: Router, auth: String, uri: String| {
+            async move {
+                let response = app.oneshot(Request::builder().method("DELETE").uri(uri).header("authorization", auth).body(Body::empty()).unwrap()).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+        let delete = |auth: String, uri: String| delete_with(fixture.app.clone(), auth, uri);
+        // The conversation asked for a proposal: one task is queued for it.
+        let (status, asked) = post_json_as(&fixture.app, Some(&human), &format!("{uri}/proposal-request"), serde_json::json!({"client_event_id": "ask-1", "instruction": "Write the proposal"})).await;
+        assert_eq!(status, StatusCode::CREATED, "{asked}");
+        let task_id: Uuid = asked["task_id"].as_str().unwrap().parse().unwrap();
+
+        // Not another person's.
+        let other = format!("other-{}", Uuid::new_v4().simple());
+        let org: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1").bind(repo.as_uuid()).fetch_one(&fixture.pool).await.unwrap();
+        bind_and_invalidate(&fixture.state, common::OrgId::new(org), &other, metadata::Role::Developer, metadata::Effect::Allow).await;
+        let stranger = authenticated_as(&fixture.pool, &other).await;
+        assert_eq!(delete(stranger, uri.clone()).await.0, StatusCode::FORBIDDEN);
+
+        // Not while an agent works on it: a run linked to the queued task is still going.
+        sqlx::query("UPDATE agent_run SET agent_task_id = $2, status = 'running' WHERE id = $1").bind(fixture.run_id).bind(task_id).execute(&fixture.pool).await.unwrap();
+        let (status, body) = delete(human.clone(), uri.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("still working"), "{body}");
+
+        // Once the agent is done it may be deleted, and what it had queued is cancelled.
+        sqlx::query("UPDATE agent_run SET status = 'failed' WHERE id = $1").bind(fixture.run_id).execute(&fixture.pool).await.unwrap();
+        let (status, body) = delete(human.clone(), uri.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (gone,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_session WHERE id = $1").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
+        let (events,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_event WHERE session_id = $1").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!((gone, events), (0, 0), "the conversation and its events are gone");
+        let (task_status,): (String,) = sqlx::query_as("SELECT status FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(task_status, "cancelled", "no agent starts on a conversation that is gone");
+        assert_eq!(delete(human, uri).await.0, StatusCode::NOT_FOUND);
+
+        // A version a person approved is a record that stays.
+        let approved = proposal_fixture(true).await;
+        let approver = authenticated_as(&approved.pool, &approved.subject).await;
+        let (status, body) = delete_with(approved.app.clone(), approver, format!("/repos/{}/conversations/{}", approved.repo_id, approved.session_id)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("approved"), "{body}");
+        let (kept,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_session WHERE id = $1").bind(approved.session_id).fetch_one(&approved.pool).await.unwrap();
+        assert_eq!(kept, 1);
     }
 
     /// Conversations that already worked as intents (a version was named) become intents when the kind

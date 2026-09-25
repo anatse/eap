@@ -129,6 +129,18 @@ pub async fn rename_session(State(state): State<AppState>, Path((repo_id, sessio
     Ok(Json(renamed.into()))
 }
 
+/// `DELETE /repos/{id}/conversations/{session}`: only its owner may. Refused (409) while an agent works
+/// on it and while a person's approval of a version of it exists; its queued requests are cancelled.
+pub async fn delete_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap) -> Result<StatusCode, Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
+    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    if session.subject != claims.subject {
+        return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
+    }
+    state.conversations.delete_session(session_id).await.map_err(error_response)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// The caller's own conversations in this repository, newest first -- a
 /// durable store the UI can navigate back into, not only one a caller
 /// can read given a session id it already had.
