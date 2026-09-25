@@ -183,6 +183,18 @@ fn capacity_wait_for(role: agent_controller_core::ProfileRole, env: &dyn Fn(&str
     Duration::from_secs(seconds)
 }
 
+/// How long a finished Job (and its Pod) is kept.
+/// Three days by default: long enough to read why a run failed, short enough that
+/// finished Pods do not pile up. `APP_AGENT_CONTROLLER_JOB_TTL_SECS=0` keeps them.
+fn job_ttl_from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
+    const DEFAULT_SECS: u64 = 3 * 24 * 60 * 60;
+    match env("APP_AGENT_CONTROLLER_JOB_TTL_SECS").and_then(|v| v.parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(seconds) => Some(seconds),
+        None => Some(DEFAULT_SECS),
+    }
+}
+
 /// The only queue mutation a controller may request. The server remains the
 /// owner of the atomic CAS and returns conflict when another worker won.
 #[derive(Clone, Debug)]
@@ -1192,7 +1204,7 @@ fn job_manifest_with_recovery_context(
         labels["platform.example/recovery-repo"] =
             serde_json::json!(label_value(&recovery.repo_id));
     }
-    serde_json::from_value(serde_json::json!({
+    let mut job = serde_json::json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
@@ -1207,7 +1219,11 @@ fn job_manifest_with_recovery_context(
             "activeDeadlineSeconds": spec.deadline_seconds,
             "template": {"metadata": {"labels": {"app.kubernetes.io/name": "managed-agent"}}, "spec": pod_spec}
         }
-    })).expect("job manifest is constructed from a valid typed spec")
+    });
+    if let Some(ttl) = job_ttl_from_env(&|name| std::env::var(name).ok()) {
+        job["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(ttl);
+    }
+    serde_json::from_value(job).expect("job manifest is constructed from a valid typed spec")
 }
 
 fn is_terminal_agent_run(status: &str) -> bool {
@@ -2975,6 +2991,20 @@ mod tests {
         assert_eq!(config.controller.decision(), DispatchDecision::Disabled);
     }
 
+    /// Live stand 2026-09-25: 127 finished `agent-managed-*` Pods (96 Completed, 31 Error)
+    /// and 7 recovery Pods, none ever removed, because no Job carried
+    /// `ttlSecondsAfterFinished`. Kept three days by default so a failure can still be
+    /// read; `0` keeps them (the old behaviour) for someone who wants it.
+    #[test]
+    fn a_finished_job_is_kept_three_days_unless_the_operator_says_otherwise() {
+        let none = |_: &str| None;
+        assert_eq!(job_ttl_from_env(&none), Some(259_200));
+        let with = |value: &'static str| move |name: &str| (name == "APP_AGENT_CONTROLLER_JOB_TTL_SECS").then(|| value.to_owned());
+        assert_eq!(job_ttl_from_env(&with("3600")), Some(3_600));
+        assert_eq!(job_ttl_from_env(&with("0")), None, "0 keeps finished Jobs");
+        assert_eq!(job_ttl_from_env(&with("soon")), Some(259_200), "a value that is not a number is not a way to keep everything");
+    }
+
     #[test]
     fn job_manifest_contains_isolation_and_resource_guards() {
         let profile = agent_controller_core::AgentProfile {
@@ -3002,6 +3032,7 @@ mod tests {
         assert_eq!(pod["automountServiceAccountToken"], false);
         assert_eq!(pod["securityContext"]["runAsNonRoot"], true);
         assert_eq!(manifest["spec"]["backoffLimit"], 0);
+        assert_eq!(manifest["spec"]["ttlSecondsAfterFinished"], 259_200, "a finished Job must not stay in the cluster for ever");
         assert_eq!(pod["containers"][0]["resources"]["requests"]["cpu"], "1");
         assert_eq!(
             pod["containers"][0]["resources"]["limits"]["memory"],
