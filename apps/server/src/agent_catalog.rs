@@ -45,7 +45,7 @@ fn strings(body: &Value, key: &str) -> Vec<String> {
 /// supplies `notes` and `tools`; the form and the budget stay the deployment's own
 /// because they depend on the model's window. The `set` key never leaves this
 /// function.
-fn resolve_skill_set(skills: Option<&Value>, sets: &BTreeMap<&str, &CatalogEntity>) -> (Option<Value>, bool) {
+pub(crate) fn resolve_skill_set(skills: Option<&Value>, sets: &BTreeMap<&str, &CatalogEntity>) -> (Option<Value>, bool) {
     let Some(skills) = skills.filter(|v| !v.is_null()) else {
         return (None, false);
     };

@@ -184,7 +184,7 @@ fn fixture_prompt() -> String {
     format!(
         "Write the OpenSpec change for this request by calling submit_proposal once.\n\nmessage:1 human: {FIXTURE_REQUEST}\n\nYou have read the file {FIXTURE_FILE}: the answer page shows the sources of an answer and whether it is grounded, and nothing about the model.\n\nThe platform issued these requirement ids; use them and no others: {}. \
          Every requirement is `### Requirement: <name>`, then `<!-- id: REQ-… -->`, then a sentence with MUST, then a line `Источник: message:1, file:{FIXTURE_FILE}`, then `#### Scenario: <name>` with `- **WHEN** …` and `- **THEN** …`. \
-         tasks has `## 1. <section>` and lines `- [ ] 1.1 <what is done> (<model>; REQ-…; доказательство: <proof>; ловушка: <trap>)`. \
+         tasks has `## 1. <section>` and lines like `- [ ] 1.1 Показать модель под ответом (Sonnet; REQ-FIX-001; доказательство: живой прогон показывает модель; ловушка: модель подставлена вручную)`: every task names its requirement, its proof and its trap. \
          Arguments: slug, title, intent, proposal, design, tasks, specs (a list of {{capability, content}}). \
          `slug` and every `capability` are directory names: lowercase latin letters, digits and `-` only, no spaces (for example `model-display`). ",
         FIXTURE_IDS.join(", ")
@@ -251,7 +251,9 @@ fn hold_to_the_fixture(arguments: &Value) -> Vec<Value> {
     problems.into_iter().map(|p| json!({"code": p.code, "subject": p.subject, "detail": p.detail})).collect()
 }
 
-pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> ProposalProbe {
+/// `notes` are the administrator's notes for this deployment (`skills.notes`), given to the model
+/// exactly as the propose worker gives them: how a model is coaxed is a setting, not a build.
+pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, timeout: Duration) -> ProposalProbe {
     let not_admitted = |code: &str, detail: String| ProposalProbe { ok: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})] };
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(client) => client,
@@ -262,6 +264,10 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
         "You write OpenSpec changes. To submit one, reply with only one JSON object and nothing else, shaped like {\"name\":\"submit_proposal\",\"arguments\":{...}}."
     } else {
         "You write OpenSpec changes and submit them by calling the tool submit_proposal."
+    };
+    let system = match notes.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(notes) => format!("{system}\n\nNotes for this model from its administrator:\n{notes}"),
+        None => system.to_owned(),
     };
     let request = json!({
         "model": model_id,
@@ -307,6 +313,8 @@ pub(crate) mod tests {
         sse: Option<String>,
         chat_status: u16,
         seen_auth: Arc<Mutex<Vec<String>>>,
+        /// The bodies the chat endpoint received.
+        seen_bodies: Arc<Mutex<Vec<Value>>>,
     }
 
     fn chunk(delta: Value) -> String {
@@ -324,7 +332,8 @@ pub(crate) mod tests {
             b.seen_auth.lock().unwrap().push(headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned());
             axum::Json(b.models.clone())
         }
-        async fn chat(State(b): State<Behaviour>) -> impl IntoResponse {
+        async fn chat(State(b): State<Behaviour>, axum::Json(body): axum::Json<Value>) -> impl IntoResponse {
+            b.seen_bodies.lock().unwrap().push(body);
             if b.chat_status != 200 {
                 return (StatusCode::from_u16(b.chat_status).unwrap(), "no thanks").into_response();
             }
@@ -341,7 +350,7 @@ pub(crate) mod tests {
     }
 
     fn behaviour(models: &[&str], sse_body: Option<String>) -> Behaviour {
-        Behaviour { models: json!({"data": models.iter().map(|m| json!({"id": m})).collect::<Vec<_>>()}), sse: sse_body, chat_status: 200, seen_auth: Arc::new(Mutex::new(Vec::new())) }
+        Behaviour { models: json!({"data": models.iter().map(|m| json!({"id": m})).collect::<Vec<_>>()}), sse: sse_body, chat_status: 200, seen_auth: Arc::new(Mutex::new(Vec::new())), seen_bodies: Arc::new(Mutex::new(Vec::new())) }
     }
 
     fn failed(probe: &Probe, name: &str) -> bool {
@@ -443,10 +452,24 @@ pub(crate) mod tests {
         assert!(prompt.contains("lowercase") && prompt.contains("no spaces") && prompt.contains("model-display"), "{prompt}");
     }
 
+    /// Tuning a model is editing the deployment's notes: they reach the probe's system message,
+    /// and without notes nothing is added.
+    #[tokio::test]
+    async fn the_deployments_notes_reach_the_model_in_the_check_and_nothing_is_added_without_them() {
+        let behaviour = behaviour(&["m"], Some(native_call(&valid_arguments())));
+        let bodies = behaviour.seen_bodies.clone();
+        let url = serve(behaviour).await;
+        probe_proposal(&url, None, "m", "openai-chat-completions-v1", Some("End every task with a trap."), T).await;
+        probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
+        let systems: Vec<String> = bodies.lock().unwrap().iter().map(|b| b["messages"][0]["content"].as_str().unwrap().to_owned()).collect();
+        assert!(systems[0].ends_with("Notes for this model from its administrator:\nEnd every task with a trap."), "{}", systems[0]);
+        assert!(!systems[1].contains("Notes for this model"), "{}", systems[1]);
+    }
+
     #[tokio::test]
     async fn a_model_that_writes_a_valid_proposal_for_the_fixture_is_admitted() {
         let url = serve(behaviour(&["m"], Some(native_call(&valid_arguments())))).await;
-        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await;
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
         assert!(result.ok, "{result:?}");
         assert!(result.problems.is_empty());
     }
@@ -455,7 +478,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_model_that_lists_and_chats_but_writes_no_proposal_is_not_admitted_and_its_words_are_shown() {
         let url = serve(behaviour(&["m"], Some(sse(&[json!({"content": "Sure! Here is a plan: first, add a field."})])))).await;
-        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await;
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
         assert!(!result.ok);
         assert_eq!(codes(&result), vec!["no_submit_call".to_string()]);
         assert!(result.problems[0]["detail"].as_str().unwrap().contains("Here is a plan"), "{result:?}");
@@ -466,37 +489,37 @@ pub(crate) mod tests {
         let mut invented = valid_arguments();
         invented["specs"][0]["content"] = json!(invented["specs"][0]["content"].as_str().unwrap().replace("REQ-FIX-001", "REQ-FIX-777"));
         let url = serve(behaviour(&["m"], Some(native_call(&invented)))).await;
-        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await;
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
         assert!(!result.ok && codes(&result).contains(&"requirement_id_not_issued".to_string()), "{result:?}");
 
         let mut no_proof = valid_arguments();
         no_proof["tasks"] = json!(no_proof["tasks"].as_str().unwrap().replace("доказательство: живой прогон показывает модель ответа; ", ""));
         let url = serve(behaviour(&["m"], Some(native_call(&no_proof)))).await;
-        assert!(codes(&probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await).contains(&"task_without_evidence".to_string()));
+        assert!(codes(&probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await).contains(&"task_without_evidence".to_string()));
 
         let mut unread = valid_arguments();
         unread["specs"][0]["content"] = json!(unread["specs"][0]["content"].as_str().unwrap().replace(FIXTURE_FILE, "somewhere/else.md"));
         let url = serve(behaviour(&["m"], Some(native_call(&unread)))).await;
-        assert!(codes(&probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await).contains(&"source_not_seen".to_string()));
+        assert!(codes(&probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await).contains(&"source_not_seen".to_string()));
     }
 
     #[tokio::test]
     async fn a_json_call_in_the_text_is_admitted_in_json_mode_and_is_not_a_native_call() {
         let text = json!({"name": "submit_proposal", "arguments": valid_arguments()}).to_string();
         let url = serve(behaviour(&["m"], Some(sse(&[json!({"content": text})])))).await;
-        assert!(probe_proposal(&url, None, "m", "ollama-json-content-v1", T).await.ok);
-        let native = probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await;
+        assert!(probe_proposal(&url, None, "m", "ollama-json-content-v1", None, T).await.ok);
+        let native = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
         assert!(!native.ok && codes(&native) == vec!["no_submit_call".to_string()], "{native:?}");
     }
 
     #[tokio::test]
     async fn an_endpoint_that_cannot_be_reached_or_refuses_is_not_admitted_with_a_reason() {
-        let gone = probe_proposal("http://127.0.0.1:1/v1", None, "m", "openai-chat-completions-v1", T).await;
+        let gone = probe_proposal("http://127.0.0.1:1/v1", None, "m", "openai-chat-completions-v1", None, T).await;
         assert!(!gone.ok && codes(&gone) == vec!["endpoint_unreachable".to_string()], "{gone:?}");
         let mut refusing = behaviour(&["m"], None);
         refusing.chat_status = 401;
         let url = serve(refusing).await;
-        let refused = probe_proposal(&url, None, "m", "openai-chat-completions-v1", T).await;
+        let refused = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
         assert!(!refused.ok && refused.problems[0]["detail"].as_str().unwrap().contains("401"), "{refused:?}");
     }
 }
