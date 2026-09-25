@@ -463,10 +463,39 @@ function ActionBar({ repoId, session, enabled, onSubmitted }: { repoId: string; 
 
 function ConversationEventRow({ event, isMine, actorName, locale, question, onAskAgain }: { event: ConversationEventInfo; isMine: boolean; actorName: string; locale: string; question?: QuestionInfo; onAskAgain?: (text: string) => void }) {
   const { t } = useTranslation();
+  const { repoId = "" } = useParams<{ repoId: string }>();
   const time = new Date(event.created_at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
 
   const payload = (typeof event.payload === "object" && event.payload !== null ? event.payload : {}) as Record<string, unknown>;
   const writtenByAgentRun = typeof payload.agent_run_id === "string";
+
+  // What an agent writing a proposal did. These are not answers of an explorer and carry no sources:
+  // drawn as sources they read as "no source used", and the questions the agent asked stayed hidden.
+  const proposalAction = (event.kind === "provenance" || event.kind === "request") && typeof payload.action === "string" && payload.action.startsWith("proposal_") ? payload.action : null;
+  if (proposalAction === "proposal_input_needed" && event.kind === "request") {
+    const questions = Array.isArray(payload.questions) ? (payload.questions as unknown[]).map(String) : [];
+    return (
+      <li className="rounded-md border border-amber-600/40 bg-amber-50 px-3 py-2 text-sm dark:bg-amber-950/30" data-testid="proposal-input-needed">
+        <p className="mb-1 flex items-center gap-1 text-xs font-medium"><Bot className="size-3.5" />{t("repo_conversation_page.agent_proposal.input_needed")}<span className="ml-auto text-muted-foreground">{time}</span></p>
+        <ul className="list-disc pl-5">
+          {questions.map((question, index) => <li key={index} className="whitespace-pre-wrap">{question}</li>)}
+        </ul>
+        <p className="mt-1.5 text-xs text-muted-foreground">{t("repo_conversation_page.agent_proposal.input_needed_hint")}</p>
+      </li>
+    );
+  }
+  if (proposalAction && event.kind === "provenance") {
+    const run = typeof payload.agent_run_id === "string" ? payload.agent_run_id.slice(0, 8) : "";
+    const mergeRequestId = typeof payload.merge_request_id === "string" ? payload.merge_request_id : null;
+    return (
+      <li className="flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground" data-testid={`proposal-event-${proposalAction}`}>
+        <FileCode className="size-3.5 shrink-0" />
+        <span>{t(`repo_conversation_page.agent_proposal.event_${proposalAction}`, { defaultValue: proposalAction, run })}</span>
+        {mergeRequestId && <Link className="underline" to={`/repos/${repoId}/merge-requests/${mergeRequestId}`}>{t("repo_conversation_page.agent_proposal.open_merge_request")}</Link>}
+        <span className="ml-auto shrink-0">{time}</span>
+      </li>
+    );
+  }
 
   // What an explore run published. The platform sets `agent_run_id` only
   // after checking the run is the one answering a question asked in this
