@@ -420,7 +420,7 @@ pub async fn create_proposal(
     let zero = Oid::new("0".repeat(40)).expect("zero oid is valid");
     state.git_backend.update_ref(RepoId::new(repo_id), &format!("refs/heads/{branch}"), zero, commit.clone()).await.map_err(error_response)?;
     let mr = state.merge_requests.create(Uuid::new_v4(), RepoId::new(repo_id), &default_branch, RepoId::new(repo_id), &branch, request.title.trim(), &format!("Generated from conversation session {session_id}.\n\nIntent SHA: {}\nSpec SHA: {}", session.intent_sha.as_deref().unwrap_or_default(), session.spec_sha.as_deref().unwrap_or_default()), &claims.subject, true, None).await.map_err(error_response)?;
-    let payload = serde_json::json!({ "action": "proposal_created", "session_id": session_id, "branch": branch, "commit": commit.to_string(), "merge_request_id": mr.id, "intent_sha": session.intent_sha, "spec_sha": session.spec_sha, "artifact_paths": files.iter().map(|(path, _)| path).collect::<Vec<_>>() });
+    let payload = serde_json::json!({ "action": "proposal_created", "authored": "skeleton", "session_id": session_id, "branch": branch, "commit": commit.to_string(), "merge_request_id": mr.id, "intent_sha": session.intent_sha, "spec_sha": session.spec_sha, "artifact_paths": files.iter().map(|(path, _)| path).collect::<Vec<_>>() });
     let (event, _) = state.conversations.append_event(NewConversationEvent { session_id, client_event_id: request.client_event_id, kind: "provenance".to_string(), actor_subject: claims.subject, payload }).await.map_err(error_response)?;
     Ok((StatusCode::CREATED, Json(CreateProposalResponse { event: event.into(), branch, commit: commit.to_string(), merge_request_id: mr.id, artifact_paths: files.into_iter().map(|(path, _)| path).collect() })))
 }

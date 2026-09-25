@@ -632,6 +632,37 @@ impl SpecStore {
         Ok((1..=count).map(|i| format!("REQ-{prefix}-{:03}", start + i)).collect())
     }
 
+    /// Whether the platform stands behind this requirement id for this System: it was
+    /// handed out by [`Self::allocate_requirement_ids`] (its number is at most the
+    /// prefix's counter) or it is already in the System's projection. The proposal
+    /// check (`agent-authored-proposal`, REQ-AAP-002) uses it to refuse an id a model
+    /// made up.
+    pub async fn requirement_id_issued(&self, system_id: Uuid, id: &str) -> Result<bool> {
+        static FLAT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^REQ-([A-Z][A-Z0-9]*)-([0-9]+)$").expect("static regex"));
+        let in_projection: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM spec_requirement r JOIN spec_source s ON s.repo_id = r.repo_id \
+             WHERE s.system_id = $1 AND r.requirement_key = $2)",
+        )
+        .bind(system_id)
+        .bind(id)
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to look up requirement id {id:?}: {e}")))?;
+        if in_projection {
+            return Ok(true);
+        }
+        // The counter stores the highest number handed out (see `allocate_requirement_ids`).
+        let Some(caps) = FLAT_ID.captures(id) else { return Ok(false) };
+        let Ok(number) = caps[2].parse::<i64>() else { return Ok(false) };
+        let counter: Option<i64> = sqlx::query_scalar("SELECT next_number FROM spec_requirement_id_allocation WHERE system_id = $1 AND prefix = $2")
+            .bind(system_id)
+            .bind(&caps[1])
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to read the allocation counter for {id:?}: {e}")))?;
+        Ok(counter.is_some_and(|highest| number >= 1 && number <= highest))
+    }
+
     /// Reads back the stored projection for `repo_id`, or `None` if this
     /// repo has never declared a spec tree at all. Returns `Some` even
     /// when `parse_error` is set: a first-ever import that failed to
@@ -1879,6 +1910,40 @@ mod tests {
         // The next call, of any size, continues right after the batch.
         let next = store.allocate_requirement_ids(system_id, "REL", 1).await.unwrap();
         assert_eq!(next, vec!["REQ-REL-006".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn an_id_is_issued_only_up_to_what_was_allocated_for_its_own_prefix_and_system() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+        let other_system = make_system(&pool).await;
+        let store = SpecStore::new(pool);
+        store.allocate_requirement_ids(system_id, "ABC", 3).await.unwrap();
+
+        for issued in ["REQ-ABC-001", "REQ-ABC-002", "REQ-ABC-003"] {
+            assert!(store.requirement_id_issued(system_id, issued).await.unwrap(), "{issued} was handed out");
+        }
+        assert!(!store.requirement_id_issued(system_id, "REQ-ABC-004").await.unwrap(), "one past the counter was never handed out");
+        assert!(!store.requirement_id_issued(system_id, "REQ-XYZ-001").await.unwrap(), "another prefix");
+        assert!(!store.requirement_id_issued(other_system, "REQ-ABC-001").await.unwrap(), "another System");
+        assert!(!store.requirement_id_issued(system_id, "not-an-id").await.unwrap());
+        assert!(!store.requirement_id_issued(system_id, "REQ-ABC-999").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_id_already_in_the_systems_projection_counts_as_issued_even_with_no_allocation() {
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        let capability = Capability {
+            id: "old".to_string(),
+            title: None,
+            purpose: None,
+            requirements: vec![Requirement { id: stable("REQ-OLD-007"), name: "Hand written".to_string(), text: "text".to_string(), scenarios: vec![] }],
+            findings: vec![],
+        };
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha1", &[capability]).await.unwrap();
+        assert!(store.requirement_id_issued(system_id, "REQ-OLD-007").await.unwrap());
+        assert!(!store.requirement_id_issued(system_id, "REQ-OLD-008").await.unwrap());
     }
 
     #[tokio::test]

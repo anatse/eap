@@ -5617,6 +5617,171 @@ rules:
         let _ = session_id;
     }
 
+    /// `agent-authored-proposal` (REQ-AAP-001/002/004/006/007): a conversation whose
+    /// exact intent/spec version a person approved, in a repository that is a System's
+    /// spec repository with three requirement ids allocated through the platform, and
+    /// an agent run that may submit a proposal for it.
+    struct ProposalFixture {
+        app: Router,
+        grant: String,
+        run_id: Uuid,
+        repo_id: RepoId,
+        session_id: Uuid,
+        ids: Vec<String>,
+        pool: sqlx::PgPool,
+        git_backend: std::sync::Arc<dyn git::GitBackend>,
+        _guard: tempfile::TempDir,
+    }
+
+    async fn proposal_fixture(approve: bool) -> ProposalFixture {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        let suffix = Uuid::new_v4().simple().to_string();
+        state.organizations.create_organization(org_id, None, "Proposal Org", common::OrgSlug::new(format!("proposal_{suffix}")).unwrap()).await.unwrap();
+        let subject = format!("proposal-agent-{suffix}");
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Owner, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("proposal-{suffix}")).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let agent_token = auth::pat::create_agent(&pool, &subject, "proposal agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let git_backend = state.git_backend.clone();
+        let conversations = state.conversations.clone();
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let system = mcp_call_tool(&app, &session_id, Some(&bearer), "ensure_system_for_repository", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let system_id = system["result"]["structuredContent"]["system_id"].as_str().unwrap_or_else(|| panic!("the repository must become a System: {system}")).to_owned();
+        let session_id = mcp_initialize(&app).await;
+        let allocated = mcp_call_tool(&app, &session_id, Some(&bearer), "allocate_requirement_ids", serde_json::json!({ "system_id": system_id, "prefix": "TST", "count": 3 })).await;
+        let ids: Vec<String> = allocated["result"]["structuredContent"]["ids"].as_array().unwrap_or_else(|| panic!("ids must be allocated: {allocated}")).iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+
+        let session = conversations
+            .create_session(metadata::NewConversationSession {
+                repo_id, subject: subject.clone(), title: Some("Show the model".to_string()), intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()),
+            })
+            .await
+            .unwrap();
+        if approve {
+            conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-1", None, &serde_json::json!({}), &[]).await.unwrap();
+        }
+        let sid = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &sid, Some(&bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "propose-test" })).await;
+        let run = created["result"]["structuredContent"].clone();
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("run must be created: {created}")));
+        ProposalFixture { app, grant, run_id: Uuid::parse_str(run["id"].as_str().unwrap()).unwrap(), repo_id, session_id: session.id, ids, pool, git_backend, _guard: repo_root }
+    }
+
+    fn a_real_proposal(ids: &[String]) -> serde_json::Value {
+        let spec = format!("## ADDED Requirements\n\n### Requirement: Модель видна под ответом\n<!-- id: {} -->\nСтраница разговора MUST показывать модель, которой дан ответ.\n\n#### Scenario: Ответ с моделью\n- **WHEN** explorer ответил\n- **THEN** под ответом видна модель\n", ids[0]);
+        let tasks = format!("## 1. Реализация\n\n- [ ] 1.1 Показать модель под ответом explorer'а на странице разговора (Sonnet; {}; доказательство: живой прогон показывает модель ответа; ловушка: страница берёт модель из настроек, а не из запуска)\n", ids[0]);
+        serde_json::json!({ "slug": "show-model", "title": "Показывать модель ответа", "intent": "# Модель ответа\n\nЧеловек просит видеть модель под ответом.\n", "proposal": "# Почему\nНе видно, какая модель ответила.\n", "design": "# Дизайн\nСобытие ответа несёт модель запуска.\n", "tasks": tasks, "specs": [{ "capability": "model-display", "content": spec }] })
+    }
+
+    async fn submit(fixture: &ProposalFixture, client_event_id: &str, mut proposal: serde_json::Value) -> serde_json::Value {
+        proposal["repo_id"] = serde_json::json!(fixture.repo_id.as_uuid());
+        proposal["session_id"] = serde_json::json!(fixture.session_id);
+        proposal["agent_run_id"] = serde_json::json!(fixture.run_id);
+        proposal["client_event_id"] = serde_json::json!(client_event_id);
+        let session_id = mcp_initialize(&fixture.app).await;
+        mcp_call_tool(&fixture.app, &session_id, Some(&fixture.grant), "submit_proposal", proposal).await
+    }
+
+    async fn proposal_merge_requests(fixture: &ProposalFixture) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM merge_request WHERE source_branch LIKE $1").bind(format!("agent/proposal/{}/%", fixture.session_id)).fetch_one(&fixture.pool).await.unwrap()
+    }
+
+    fn output(answer: &serde_json::Value) -> serde_json::Value {
+        assert!(answer["result"]["structuredContent"].is_object(), "the tool answered no structured result: {answer}");
+        answer["result"]["structuredContent"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_valid_proposal_becomes_one_branch_and_one_draft_merge_request_marked_as_written_by_the_agent() {
+        let fixture = proposal_fixture(true).await;
+        let first = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(first["outcome"], "created", "{first}");
+        let branch = first["branch"].as_str().unwrap().to_owned();
+        assert_eq!(branch, format!("agent/proposal/{}/show-model", fixture.session_id));
+        assert!(fixture.git_backend.list_refs(fixture.repo_id).await.unwrap().iter().any(|r| r.name == format!("refs/heads/{branch}")));
+        assert_eq!(proposal_merge_requests(&fixture).await, 1);
+        let (draft,): (bool,) = sqlx::query_as("SELECT is_draft FROM merge_request WHERE id = $1").bind(Uuid::parse_str(first["merge_request_id"].as_str().unwrap()).unwrap()).fetch_one(&fixture.pool).await.unwrap();
+        assert!(draft, "the proposal MR is a draft a person must promote");
+        let (authored,): (Option<String>,) = sqlx::query_as("SELECT payload->>'authored' FROM conversation_event WHERE session_id = $1 AND client_event_id = 'proposal-1'").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(authored.as_deref(), Some("agent-authored"));
+
+        let again = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(again["outcome"], "created");
+        assert_eq!(again["merge_request_id"], first["merge_request_id"], "a retry returns the proposal already made");
+        assert_eq!(proposal_merge_requests(&fixture).await, 1, "and creates no second one");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_proposal_is_returned_once_for_repair_and_the_repaired_one_becomes_the_merge_request() {
+        let fixture = proposal_fixture(true).await;
+        let mut bad = a_real_proposal(&fixture.ids);
+        bad["specs"][0]["content"] = serde_json::json!(bad["specs"][0]["content"].as_str().unwrap().replace(&fixture.ids[0], "REQ-TST-777"));
+        bad["tasks"] = serde_json::json!(bad["tasks"].as_str().unwrap().replace(&fixture.ids[0], "REQ-TST-777"));
+        let first = output(&submit(&fixture, "attempt-1", bad).await);
+        assert_eq!(first["outcome"], "repair", "{first}");
+        assert!(first["problems"].as_array().unwrap().iter().any(|p| p["code"] == "requirement_id_not_issued" && p["subject"] == "REQ-TST-777"), "{first}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 0, "nothing is offered to a person yet");
+
+        let second = output(&submit(&fixture, "attempt-2", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(second["outcome"], "created", "{second}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_invalid_proposal_ends_the_run_as_proposal_invalid_with_no_merge_request_and_no_template() {
+        let fixture = proposal_fixture(true).await;
+        let mut template = a_real_proposal(&fixture.ids);
+        template["tasks"] = serde_json::json!("## 1. Работа\n\n- [ ] Реализовать вертикальный срез GOAL-001\n");
+        let first = output(&submit(&fixture, "attempt-1", template.clone()).await);
+        assert_eq!(first["outcome"], "repair", "{first}");
+        let second = output(&submit(&fixture, "attempt-2", template.clone()).await);
+        assert_eq!(second["outcome"], "proposal_invalid", "{second}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 0, "no proposal exists");
+        assert!(!fixture.git_backend.list_refs(fixture.repo_id).await.unwrap().iter().any(|r| r.name.contains("agent/proposal/")), "and no branch");
+        let (status, outcome): (String, Option<String>) = sqlx::query_as("SELECT status, outcome FROM agent_run WHERE id = $1").bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!((status.as_str(), outcome.as_deref()), ("failed", Some("proposal_invalid")));
+        let (invalid_events,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_event WHERE session_id = $1 AND payload->>'action' = 'proposal_invalid'").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(invalid_events, 1, "the reason is in the conversation");
+        let third = submit(&fixture, "attempt-3", a_real_proposal(&fixture.ids)).await;
+        assert!(third["error"].is_object() || third["result"]["isError"] == serde_json::json!(true), "a run that ended writes no more: {third}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_proposal_for_a_version_no_person_approved_is_refused() {
+        let fixture = proposal_fixture(false).await;
+        let refused = submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await;
+        assert!(refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true), "{refused}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 0);
+    }
+
+    /// REQ-AAP-007: the template path is still there for a person, and says what it is.
+    #[tokio::test]
+    async fn the_template_path_marks_its_result_as_a_skeleton() {
+        let fixture = proposal_fixture(true).await;
+        let human = authenticated_as(&fixture.pool, &sqlx::query_scalar::<_, String>("SELECT subject FROM conversation_session WHERE id = $1").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap()).await;
+        let (status, response) = post_json_as(
+            &fixture.app,
+            Some(&human),
+            &format!("/repos/{}/conversations/{}/proposal", fixture.repo_id, fixture.session_id),
+            serde_json::json!({ "client_event_id": "skeleton-1", "slug": "skeleton-change", "title": "Skeleton" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{response}");
+        let (authored,): (Option<String>,) = sqlx::query_as("SELECT payload->>'authored' FROM conversation_event WHERE session_id = $1 AND client_event_id = 'skeleton-1'").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(authored.as_deref(), Some("skeleton"));
+    }
+
     /// `mvp-ai-programming-path` task 3.1's own restart claim ("restart
     /// browser/server не теряет сессию") demands a *second* `AppState` built
     /// fresh from the same durable pool -- a second `authz_test_state` call

@@ -959,6 +959,55 @@ pub struct AskExplorerOutput {
     pub created: bool,
 }
 
+/// One `specs/<capability>/spec.md` of a proposal.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProposalSpecFileParam {
+    /// The capability key, a safe path segment (`model-display`).
+    pub capability: String,
+    pub content: String,
+}
+
+/// What an agent submits as the proposal for a conversation
+/// (`agent-authored-proposal`, REQ-AAP-001).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SubmitProposalParams {
+    pub repo_id: Uuid,
+    pub session_id: Uuid,
+    /// The submitting run; a run grant may only be used with its own id.
+    pub agent_run_id: Uuid,
+    /// Idempotency key: a retry with the same key returns the proposal already made.
+    pub client_event_id: String,
+    pub slug: String,
+    pub title: String,
+    pub intent: String,
+    pub proposal: String,
+    pub design: String,
+    pub tasks: String,
+    pub specs: Vec<ProposalSpecFileParam>,
+    #[serde(default)]
+    pub repository_change_id: Option<Uuid>,
+    #[serde(default)]
+    pub agent_task_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ProposalProblemOutput {
+    pub code: String,
+    pub subject: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SubmitProposalOutput {
+    /// `created`, `repair` (one more submission is allowed) or `proposal_invalid` (the run is over).
+    pub outcome: String,
+    pub attempt: i64,
+    pub problems: Vec<ProposalProblemOutput>,
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    pub merge_request_id: Option<Uuid>,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct RequestClarificationOutput {
     pub event: ConversationEventOutput,
@@ -6280,7 +6329,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "semantic_search_commits", "semantic_search_files", "semantic_search_specifications",
     "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
     "publish_explore_result", "get_tool_skills", "get_conversation_history",
-    "request_clarification",
+    "request_clarification", "submit_proposal",
     "validate_proposed_change", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
     "submit_review", "get_diff", "list_comments", "list_review_task_history", "transition_review_task", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
@@ -8555,6 +8604,185 @@ impl AgentGateway {
             &params.client_event_id, &claims.subject, &params.question, operations.id,
         ).await.map_err(Self::map_conversation_error)?;
         Ok(Json(AskExplorerOutput { event: event.into(), task_id: task.id, created }))
+    }
+
+    /// The one way an agent turns what it learned in a conversation into a
+    /// proposal (`agent-authored-proposal`). The platform checks the result
+    /// before a person is asked to look at it: ids it issued, scenarios, tasks
+    /// that can be adopted. A first failed check is returned for one repair; a
+    /// second ends the run as `proposal_invalid` and no merge request exists.
+    /// The template is never substituted, and the agent writes no git itself.
+    #[tool(
+        name = "submit_proposal",
+        description = "Submit the OpenSpec change (intent, proposal, design, tasks, spec deltas) that answers a conversation. The platform validates it (requirement ids from allocate_requirement_ids, scenarios with WHEN/THEN, tasks with requirement, proof, trap and acyclic dependencies); a valid result becomes a branch and a draft merge request, an invalid one is returned once for repair, and a second invalid one ends the run as proposal_invalid"
+    )]
+    async fn submit_proposal(&self, Parameters(params): Parameters<SubmitProposalParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<SubmitProposalOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "submit_proposal", path: None, resource_ref: "" }).await?;
+        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
+        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        if session.subject != claims.subject {
+            return Err(McpError::invalid_request("conversation session belongs to another subject", None));
+        }
+        if params.client_event_id.trim().is_empty() || params.title.trim().is_empty() {
+            return Err(McpError::invalid_request("client_event_id and title must not be empty", None));
+        }
+        if !spec::is_valid_slug(params.slug.trim()) || params.slug.trim().len() > 64 {
+            return Err(McpError::invalid_request("slug must be a safe change name of 1..64 characters", None));
+        }
+        let slug = params.slug.trim().to_owned();
+        for file in &params.specs {
+            if !spec::is_valid_slug(&file.capability) {
+                return Err(McpError::invalid_request(format!("capability {:?} is not a safe path segment", file.capability), None));
+            }
+        }
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let (Some(intent_sha), Some(spec_sha)) = (session.intent_sha.clone(), session.spec_sha.clone()) else {
+            return Err(McpError::invalid_request("proposal requires an explicit approval of the session's exact intent/spec version", None));
+        };
+        if !conversations.has_version_approval(params.session_id, &intent_sha, &spec_sha).await.map_err(Self::map_conversation_error)? {
+            return Err(McpError::invalid_request("proposal requires an explicit approval of the session's exact intent/spec version", None));
+        }
+        let events = conversations.list_events(params.session_id, 0, 500).await.map_err(Self::map_conversation_error)?;
+        let run = params.agent_run_id.to_string();
+        let action_of = |event: &metadata::ConversationEvent| event.payload.get("action").and_then(serde_json::Value::as_str).map(str::to_owned);
+        if let Some(existing) = events.iter().find(|event| event.client_event_id == params.client_event_id) {
+            if action_of(existing).as_deref() == Some("proposal_created") {
+                let text = |key: &str| existing.payload.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+                return Ok(Json(SubmitProposalOutput {
+                    outcome: "created".into(),
+                    attempt: 0,
+                    problems: Vec::new(),
+                    branch: text("branch"),
+                    commit: text("commit"),
+                    merge_request_id: text("merge_request_id").and_then(|v| v.parse().ok()),
+                }));
+            }
+            return Err(McpError::invalid_request("client_event_id was already used for another event", None));
+        }
+        let of_this_run = |event: &&metadata::ConversationEvent| event.kind == "provenance" && event.payload.get("agent_run_id").and_then(serde_json::Value::as_str) == Some(run.as_str());
+        if events.iter().filter(of_this_run).any(|event| action_of(event).as_deref() == Some("proposal_invalid")) {
+            return Err(McpError::invalid_request("this run already ended as proposal_invalid; a new run must write the proposal", None));
+        }
+        let attempt = events.iter().filter(of_this_run).filter(|event| action_of(event).as_deref() == Some("proposal_attempt")).count() as i64 + 1;
+
+        // Ids the platform stands behind, looked up before the synchronous check.
+        let specs: Vec<(&str, &str)> = params.specs.iter().map(|file| (file.capability.as_str(), file.content.as_str())).collect();
+        let everything = [params.intent.as_str(), params.proposal.as_str(), params.design.as_str(), params.tasks.as_str()].into_iter().chain(specs.iter().map(|(_, content)| *content)).collect::<Vec<_>>().join("\n");
+        let system_id = self
+            .system_repositories
+            .list_for_repo(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve the repository's System: {e}"), None))?
+            .into_iter()
+            .next()
+            .map(|membership| membership.system_id.as_uuid());
+        let mut issued: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if let Some(system_id) = system_id {
+            let candidates = spec::requirement_ids_in(&everything);
+            for candidate in candidates.iter().take(200) {
+                if self.spec.requirement_id_issued(system_id, candidate).await.map_err(|e| McpError::internal_error(format!("failed to check requirement id {candidate}: {e}"), None))? {
+                    issued.insert(candidate.clone());
+                }
+            }
+        }
+        let problems = spec::check_proposal(
+            &spec::ProposalFiles { intent: &params.intent, proposal: &params.proposal, design: &params.design, tasks: &params.tasks, specs: &specs },
+            &|id| issued.contains(id),
+        );
+
+        let actor = claims.subject.clone();
+        let record = |client_event_id: String, payload: serde_json::Value| {
+            let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+            let actor = actor.clone();
+            let session_id = params.session_id;
+            async move {
+                conversations
+                    .append_event(metadata::NewConversationEvent { session_id, client_event_id, kind: "provenance".to_string(), actor_subject: actor, payload })
+                    .await
+                    .map_err(Self::map_conversation_error)
+            }
+        };
+        if !problems.is_empty() {
+            let listed: Vec<serde_json::Value> = problems.iter().map(|p| serde_json::json!({ "code": p.code, "subject": p.subject, "detail": p.detail })).collect();
+            record(
+                format!("propose:{run}:attempt:{attempt}"),
+                serde_json::json!({ "action": "proposal_attempt", "agent_run_id": run, "attempt": attempt, "problems": listed }),
+            )
+            .await?;
+            let out = |outcome: &str| SubmitProposalOutput {
+                outcome: outcome.to_owned(),
+                attempt,
+                problems: problems.iter().map(|p| ProposalProblemOutput { code: p.code.to_owned(), subject: p.subject.clone(), detail: p.detail.clone() }).collect(),
+                branch: None,
+                commit: None,
+                merge_request_id: None,
+            };
+            if attempt < 2 {
+                return Ok(Json(out("repair")));
+            }
+            record(
+                format!("propose:{run}:invalid"),
+                serde_json::json!({ "action": "proposal_invalid", "agent_run_id": run, "attempts": attempt, "problems": listed, "summary": "no proposal was written: the repaired result still failed the platform's check" }),
+            )
+            .await?;
+            if let Err(error) = self
+                .agent_runs
+                .transition(params.agent_run_id, &claims.subject, AgentRunStatus::Failed, Some("the repaired proposal still failed the platform's check"), Some("proposal_invalid"), &metadata::AgentRunUsageReport::default())
+                .await
+            {
+                tracing::warn!(%error, run_id = %params.agent_run_id, "could not end the run that submitted an invalid proposal");
+            }
+            return Ok(Json(out("proposal_invalid")));
+        }
+
+        // Valid: the platform, not the agent, writes the branch and opens the draft MR.
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let trace = format!("\n\n## Трассировка\nsession: {}\nintent_version: {intent_sha}\nspec_version: {spec_sha}\nauthored: agent-authored\nagent_run: {run}\n", params.session_id);
+        files.push((format!("openspec/changes/{slug}/intent.md"), format!("{}{trace}", params.intent.trim_end()).into_bytes()));
+        files.push((format!("openspec/changes/{slug}/proposal.md"), params.proposal.clone().into_bytes()));
+        files.push((format!("openspec/changes/{slug}/design.md"), params.design.clone().into_bytes()));
+        files.push((format!("openspec/changes/{slug}/tasks.md"), params.tasks.clone().into_bytes()));
+        for file in &params.specs {
+            files.push((format!("openspec/changes/{slug}/specs/{}/spec.md", file.capability), file.content.clone().into_bytes()));
+        }
+        let operations: Vec<git::FileOp> = files.iter().map(|(path, content)| git::FileOp::Write { path: path.clone(), mode: git::FileMode::Regular, content: content.clone() }).collect();
+        let base = self.resolve_ref(repo_id, "").await?;
+        let tree = self.git_backend.write_tree_with_files(repo_id, base.clone(), &operations).await.map_err(|e| McpError::invalid_request(format!("failed to build the proposal tree: {e}"), None))?;
+        let signature = git::Signature { name: claims.subject.clone(), email: format!("{}@platform.invalid", claims.subject) };
+        let commit = self.git_backend.create_commit(repo_id, tree, &[base], signature, &format!("proposal: {}", params.title.trim())).await.map_err(|e| McpError::internal_error(format!("failed to create the proposal commit: {e}"), None))?;
+        let branch = format!("agent/proposal/{}/{slug}", params.session_id);
+        let zero = common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex");
+        self.git_backend.update_ref(repo_id, &format!("refs/heads/{branch}"), zero, commit.clone()).await.map_err(|e| McpError::invalid_request(format!("failed to create branch {branch:?} (a proposal with this slug may already exist): {e}"), None))?;
+        let description = format!("Written by agent run {run} from conversation session {}.\n\nIntent SHA: {intent_sha}\nSpec SHA: {spec_sha}", params.session_id);
+        let meta = ProvenanceMeta {
+            session_id: Self::session_id_header(&parts),
+            repository_change_id: params.repository_change_id,
+            agent_task_id: params.agent_task_id,
+            agent_run_id: Some(params.agent_run_id),
+            commit_sha: Some(commit.to_string()),
+            ..Default::default()
+        };
+        let mr = self
+            .open_one_merge_request(
+                &claims,
+                kind,
+                "submit_proposal",
+                OpenMergeRequestSpec { repo_id, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: params.title.trim(), description: &description, is_draft: true },
+                meta,
+            )
+            .await?;
+        record(
+            params.client_event_id.clone(),
+            serde_json::json!({
+                "action": "proposal_created", "authored": "agent-authored", "agent_run_id": run, "session_id": params.session_id,
+                "branch": branch, "commit": commit.to_string(), "merge_request_id": mr.id, "intent_sha": intent_sha, "spec_sha": spec_sha,
+                "artifact_paths": files.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+            }),
+        )
+        .await?;
+        Ok(Json(SubmitProposalOutput { outcome: "created".into(), attempt, problems: Vec::new(), branch: Some(branch), commit: Some(commit.to_string()), merge_request_id: Some(mr.id) }))
     }
 
 
