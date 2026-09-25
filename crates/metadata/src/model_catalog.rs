@@ -335,8 +335,8 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
         CatalogKind::Runtime => {
             let body: RuntimeBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid runtime: {e}")))?;
             non_empty("profile_id", &body.profile_id)?;
-            if !matches!(body.role.as_str(), "explore" | "coding") {
-                return Err(invalid(format!("runtime role must be explore or coding, got {}", body.role)));
+            if !matches!(body.role.as_str(), "explore" | "coding" | "propose") {
+                return Err(invalid(format!("runtime role must be explore, coding or propose, got {}", body.role)));
             }
             if body.max_concurrency == 0 {
                 return Err(invalid("max_concurrency must be greater than 0"));
@@ -789,5 +789,25 @@ mod tests {
         assert_eq!(repo.list(Some(one), None).await?.len(), 2);
         assert_eq!(repo.list(Some(two), None).await?.len(), 1);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn runtime(role: &str) -> Value {
+        json!({"profile_id": "worker", "profile_version": 1, "role": role, "deployment": "qwen", "priority": 10, "max_concurrency": 1, "allowed_networks": [], "enabled": true})
+    }
+
+    /// `agent-authored-proposal`: the catalog can say which deployment writes proposals.
+    #[test]
+    fn a_runtime_may_take_the_propose_role_and_no_role_that_does_not_exist() {
+        for role in ["explore", "coding", "propose"] {
+            assert!(validate_body(CatalogKind::Runtime, &runtime(role)).is_ok(), "{role}");
+        }
+        let error = validate_body(CatalogKind::Runtime, &runtime("reviewer")).unwrap_err().to_string();
+        assert!(error.contains("propose"), "the message lists the roles there are: {error}");
     }
 }

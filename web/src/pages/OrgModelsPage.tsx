@@ -707,6 +707,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <select className={SELECT_CLASS} value={role} onChange={(e) => setRole(e.target.value)}>
                   <option value="explore">explore</option>
                   <option value="coding">coding</option>
+                  <option value="propose">propose</option>
                 </select>
               </Field>
               <Field label={t("org_models.worker_profile")}>

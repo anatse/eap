@@ -2223,6 +2223,7 @@ mod tests {
         assert_eq!(parse_worker_mode("").unwrap(), WorkerMode::Coding);
         assert_eq!(parse_worker_mode("coding").unwrap(), WorkerMode::Coding);
         assert_eq!(parse_worker_mode("explore").unwrap(), WorkerMode::Explore);
+        assert_eq!(parse_worker_mode("propose").unwrap(), WorkerMode::Propose);
         assert!(parse_worker_mode("explore-and-write").is_err());
     }
 }

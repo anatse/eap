@@ -5983,6 +5983,47 @@ rules:
         assert_eq!(author, fixture.subject, "the merge request is the agent's, in the person's conversation");
     }
 
+    /// REQ-AAP-001: the grant of the run that carries out a proposal request cannot write git,
+    /// whichever way the run was made; an ordinary run keeps what it had.
+    #[tokio::test]
+    async fn the_grant_of_a_proposal_run_cannot_write_git_and_can_take_ids_from_the_platform_by_repository() {
+        let fixture = proposal_fixture(true).await;
+        let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
+        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id).await.unwrap();
+        let write_git = |repo: RepoId| serde_json::json!({ "repo_id": repo.as_uuid(), "new_branch": "agent/x", "files": [{"path": "src/x.rs", "content": "x\n"}], "message": "m", "author_name": "a", "author_email": "a@example.com" });
+
+        // Over MCP.
+        let sid = mcp_initialize(&fixture.app).await;
+        let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
+        let grant = format!("Bearer {}", made["result"]["structuredContent"]["grant_token"].as_str().unwrap_or_else(|| panic!("{made}")));
+        let sid = mcp_initialize(&fixture.app).await;
+        let refused = mcp_call_tool(&fixture.app, &sid, Some(&grant), "propose_file_change", write_git(fixture.repo_id)).await;
+        assert!(refused["error"]["message"].as_str().is_some_and(|m| m.contains("tool allowlist")), "{refused}");
+        let sid = mcp_initialize(&fixture.app).await;
+        let ids = mcp_call_tool(&fixture.app, &sid, Some(&grant), "allocate_requirement_ids", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "prefix": "TST", "count": 2 })).await;
+        assert_eq!(output(&ids)["ids"].as_array().unwrap().len(), 2, "{ids}");
+        let sid = mcp_initialize(&fixture.app).await;
+        let neither = mcp_call_tool(&fixture.app, &sid, Some(&grant), "allocate_requirement_ids", serde_json::json!({ "prefix": "TST" })).await;
+        assert!(neither["error"].is_object() || neither["result"]["isError"] == serde_json::json!(true), "{neither}");
+        let sid = mcp_initialize(&fixture.app).await;
+        let events = mcp_call_tool(&fixture.app, &sid, Some(&grant), "list_conversation_events", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id })).await;
+        assert!(events["result"].is_object() && events["error"].is_null(), "the run can read the conversation it writes for: {events}");
+
+        // Over REST, the way the controller makes runs.
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let (status, run) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{}/agent-runs", fixture.repo_id), serde_json::json!({ "harness": "managed", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
+        assert_eq!(status, StatusCode::CREATED, "{run}");
+        let rest_grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("{run}")));
+        let sid = mcp_initialize(&fixture.app).await;
+        let refused = mcp_call_tool(&fixture.app, &sid, Some(&rest_grant), "propose_file_change", write_git(fixture.repo_id)).await;
+        assert!(refused["error"]["message"].as_str().is_some_and(|m| m.contains("tool allowlist")), "{refused}");
+
+        // The run of a task that is not a proposal keeps its ordinary scope.
+        let sid = mcp_initialize(&fixture.app).await;
+        let other = mcp_call_tool(&fixture.app, &sid, Some(&fixture.grant), "propose_file_change", write_git(fixture.repo_id)).await;
+        assert!(!other["error"]["message"].as_str().is_some_and(|m| m.contains("tool allowlist")), "an ordinary run may still call it: {other}");
+    }
+
     #[tokio::test]
     async fn a_proposal_is_asked_for_through_rest_and_mcp_as_one_and_the_same_request() {
         let fixture = proposal_fixture(true).await;
