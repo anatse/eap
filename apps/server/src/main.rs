@@ -8305,6 +8305,124 @@ rules:
         assert_eq!(linked, 1);
     }
 
+    /// `agent-authored-proposal` task 4.1 (REQ-AAP-009): the run of an adopted task
+    /// is given the change's text, its own task with proof and trap, and what the
+    /// tasks it waits for produced -- all of it as of the commit the change was
+    /// adopted at. A branch that moves after the approval must not put a newer
+    /// text under the older approval.
+    #[tokio::test]
+    async fn the_run_of_an_adopted_task_gets_the_approved_text_and_not_what_the_branch_says_now() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Ctx Org", common::OrgSlug::new(format!("ctx_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("ctx-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let bare = state.storage.repo_dir(repo_id);
+
+        // The change as it was approved, in a real repository.
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().to_str().unwrap();
+        for args in [&["init", "--initial-branch=main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "T"]] {
+            run_git(args, dir).await;
+        }
+        let write = |path: &str, text: &str| {
+            let full = work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        write("openspec/changes/ctx-change/proposal.md", "# Proposal\nAPPROVED-PROPOSAL-TEXT\n");
+        write("openspec/changes/ctx-change/design.md", "# Design\nAPPROVED-DESIGN-TEXT\n");
+        write("openspec/changes/ctx-change/specs/cap-a/spec.md", "## ADDED Requirements\nAPPROVED-DELTA-TEXT\n");
+        run_git(&["add", "."], dir).await;
+        run_git(&["commit", "-m", "the approved change"], dir).await;
+        run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
+        let approved_sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(dir).output().await.unwrap().stdout).unwrap().trim().to_owned();
+
+        let system_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("ctx-system-{system_id}")).bind(format!("ctx_sys_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(repo_id.as_uuid()).bind(system_id).bind(&approved_sha).execute(&pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'ctx-change', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(&approved_sha).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) VALUES ($1, $2, 'cap-a', 'REQ-CTX-001', 'ADDED', 'A', 'x', 0)").bind(Uuid::new_v4()).bind(spec_change_id).execute(&pool).await.unwrap();
+        for (position, number, text) in [(0, "1.1", "First step (proof: the first proof; trap: the first trap)"), (1, "2.1", "Second step (proof: SECOND-PROOF; trap: SECOND-TRAP)")] {
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Work', $3, $4, false, $5)").bind(Uuid::new_v4()).bind(spec_change_id).bind(number).bind(text).bind(position).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(Uuid::new_v4()).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        // The human approval, as adoption records it: the proposal commit that was approved.
+        let proposal_mr = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'main', $2, 'agent/proposal/x/ctx-change', 'proposal', 'someone')").bind(proposal_mr).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_execution_plan (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha) VALUES ($1, $2, 'i', 's', $3)").bind(spec_change_id).bind(proposal_mr).bind(&approved_sha).execute(&pool).await.unwrap();
+        // A repository snapshot taken at some other moment must not outrank the approval.
+        sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) VALUES ($1, $2, $3, now())").bind(spec_change_id).bind(repo_id.as_uuid()).bind("b".repeat(40)).execute(&pool).await.unwrap();
+
+        let subject = format!("ctx-agent-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, common::OrgId::new(system_id), &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let agent = format!("Bearer {}", auth::pat::create_agent(&pool, &subject, "ctx agent", None).await.unwrap().token);
+        let app = build_app(state);
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+
+        let adopted = call(agent.clone(), "adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "ctx-change", "repo_id": repo_id.as_uuid()})).await;
+        let repository_change_id = adopted["result"]["structuredContent"]["repository_change_id"].as_str().unwrap_or_else(|| panic!("adoption failed: {adopted}")).to_owned();
+        let task_of = |number: &'static str| {
+            let pool = pool.clone();
+            async move { sqlx::query_scalar::<_, Uuid>("SELECT t.id FROM agent_task t JOIN spec_change_task s ON s.id = t.spec_change_task_id WHERE t.repo_id = $1 AND s.number = $2 AND s.spec_change_id = $3").bind(repo_id.as_uuid()).bind(number).bind(spec_change_id).fetch_one(&pool).await.unwrap() }
+        };
+        let (first, second) = (task_of("1.1").await, task_of("2.1").await);
+        let linked = call(agent.clone(), "add_task_dependency", serde_json::json!({"repo_id": repo_id.as_uuid(), "task_id": second, "blocking_task_id": first})).await;
+        assert!(linked["result"]["structuredContent"].is_object(), "{linked}");
+
+        // The branch moves after the approval: the text under it changes.
+        write("openspec/changes/ctx-change/proposal.md", "# Proposal\nREWRITTEN-AFTER-APPROVAL\n");
+        run_git(&["commit", "-am", "rewritten after approval"], dir).await;
+        run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
+
+        // The blocking task is done before the dependent one can be claimed.
+        for (tool, task) in [("claim_task", first), ("complete_task", first)] {
+            let done = call(agent.clone(), tool, serde_json::json!({"repo_id": repo_id.as_uuid(), "task_id": task})).await;
+            assert!(done["result"]["structuredContent"].is_object(), "{tool}: {done}");
+        }
+        let claimed = call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo_id.as_uuid(), "task_id": second})).await;
+        assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
+        let created = call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "ctx-test", "repository_change_id": repository_change_id, "agent_task_id": second})).await;
+        let run = created["result"]["structuredContent"].clone();
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("run must be created: {created}")));
+        let pack = call(grant, "create_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run["id"]})).await;
+        let reply = pack.clone();
+        let pack = &pack["result"]["structuredContent"];
+        assert!(pack.is_object(), "the pack must be built from the run's own linkage: {reply}");
+        let manifest = &pack["manifest"];
+
+        let change = &manifest["authoritative"]["change"];
+        assert_eq!((change["available"].as_bool(), change["source_sha"].as_str(), change["pinned_by"].as_str()), (Some(true), Some(approved_sha.as_str()), Some("approved_proposal")), "{change}");
+        let shown = change["files"].to_string();
+        for approved in ["APPROVED-PROPOSAL-TEXT", "APPROVED-DESIGN-TEXT", "APPROVED-DELTA-TEXT"] {
+            assert!(shown.contains(approved), "{approved} missing from {shown}");
+        }
+        assert!(!shown.contains("REWRITTEN-AFTER-APPROVAL"), "a newer text was put under the older approval: {shown}");
+        assert_eq!(change["authority"], "data");
+
+        let tasks = manifest["authoritative"]["repositories"][0]["tasks"].as_array().unwrap();
+        let mine = tasks.iter().find(|t| t["this_run"] == true).unwrap_or_else(|| panic!("the run's own task must be marked: {tasks:?}"));
+        assert_eq!(mine["id"], serde_json::json!(second));
+        assert!(mine["spec_change_task"]["text"].as_str().unwrap().contains("SECOND-PROOF") && mine["spec_change_task"]["text"].as_str().unwrap().contains("SECOND-TRAP"));
+        assert_eq!(tasks.iter().filter(|t| t["this_run"] == true).count(), 1);
+        let dependencies = mine["dependencies"].as_array().unwrap();
+        assert_eq!((dependencies.len(), dependencies[0]["task_id"].as_str()), (1, Some(first.to_string().as_str())), "{dependencies:?}");
+        assert!(dependencies[0]["status"].is_string(), "{dependencies:?}");
+    }
+
     /// `conversation-dialogue` task 4.1 (REQ-CDM-005): the same dependent
     /// question, asked of a REAL model with and without the conversation history.
     /// Opt-in (needs a model server; a small model is not deterministic):
