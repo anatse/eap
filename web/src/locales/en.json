@@ -155,7 +155,7 @@
       "unverified_summary": "What the model said without consulting a source (unverified)"
     },
     "agent_proposal": {
-      "ask": "Ask the agent to write the proposal",
+      "ask": "Ask the agent again",
       "asking": "Sending…",
       "hint": "The agent reads this conversation and writes an OpenSpec proposal (a draft merge request, or a question in the conversation)",
       "requested": "Request sent, task {{task}}",
@@ -172,11 +172,12 @@
       "status_done": "the agent has finished, the result is in the conversation",
       "status_cancelled": "the request was cancelled",
       "status_unknown": "state unknown",
-      "status_waiting": "not taken up for {{seconds}} s: the agent is busy with another request, or the role has no free profile in Models"
+      "status_waiting": "not taken up for {{seconds}} s: the agent is busy with another request, or the role has no free profile in Models",
+      "busy_notice": "The message was added to the dialogue. The agent is still on the previous request: write to it again when it has finished."
     },
     "rename": "Rename the conversation",
-    "message_placeholder_intent": "Say what should be done… (Enter to send, Shift+Enter for a new line)",
-    "send_hint_intent": "Add a message to the dialogue"
+    "message_placeholder_intent": "Say what should be done, or answer the agent… (Enter to send to the agent, Shift+Enter for a new line)",
+    "send_hint_intent": "Send to the agent"
   },
   "repo_branch_protection_page": {
     "description": "Rules that gate merges into matching branches -- required approvals, required human approvals, required CI checks, and who may push directly. This is the Merge Gate's own real configuration."

@@ -265,26 +265,41 @@ export function RepoConversationPage() {
     };
   }, [agentProposal.taskId, repoId]);
 
-  // One request per click of the button; the id makes a repeated delivery of the same click harmless.
+  // The agent is still on an earlier request: a message written now is added to the dialogue and read at the
+  // next request, not asked for again (two runs over one conversation would only race).
+  const agentBusy = agentProposal.taskId !== null && !(requestStatus && (requestStatus.status === "done" || requestStatus.status === "cancelled"));
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // In an intent conversation an answer is a turn of the dialogue with the agent: what is typed goes into the
+  // conversation and the agent is asked in the same action. One request per action; the ids make a repeated
+  // delivery of the same click harmless.
   async function askAgentForProposal() {
     if (!session || mySubject === null || session.subject !== mySubject) return;
-    setAgentProposal({ pending: true, taskId: null });
+    setAgentProposal((current) => ({ ...current, pending: true }));
     setError(null);
+    setNotice(null);
     try {
-      // What is typed in the box goes into the dialogue first, so one action says it and asks for the proposal.
       const typed = draft.trim();
       if (typed) {
         const event = await appendConversationMessage(repoId, sessionId, crypto.randomUUID(), typed);
         setEvents((prev) => mergeEvent(prev ?? [], event));
         setDraft("");
       }
+      if (agentBusy) {
+        if (typed) setNotice(t("repo_conversation_page.agent_proposal.busy_notice"));
+        setAgentProposal((current) => ({ ...current, pending: false }));
+        return;
+      }
       const result = await requestProposal(repoId, sessionId, crypto.randomUUID(), typed || t("repo_conversation_page.agent_proposal.instruction"));
       setAgentProposal({ pending: false, taskId: result.task_id });
     } catch (e) {
-      setAgentProposal({ pending: false, taskId: null });
+      setAgentProposal((current) => ({ ...current, pending: false }));
       setError(String(e));
     }
   }
+
+  // The box's own action: to the agent in an intent conversation, to the explorer in an exploration.
+  const submitDraft = () => (isIntent ? askAgentForProposal() : ask());
 
   return (
     <div className="mx-auto flex h-[calc(100vh-2rem)] max-w-3xl flex-col px-4 py-8">
@@ -411,7 +426,8 @@ export function RepoConversationPage() {
               {requestStatus && ` · ${requestStatusText(t, requestStatus.status, requestStatus.sinceMs)}`}
             </span>
           )}
-          <Button variant="secondary" size="sm" disabled={agentProposal.pending} onClick={() => void askAgentForProposal()} title={t("repo_conversation_page.agent_proposal.hint")}>
+          {notice && <span className="text-xs text-amber-700 dark:text-amber-500" role="status">{notice}</span>}
+          <Button variant="secondary" size="sm" disabled={agentProposal.pending || agentBusy} onClick={() => void askAgentForProposal()} title={t("repo_conversation_page.agent_proposal.hint")}>
             {agentProposal.pending ? t("repo_conversation_page.agent_proposal.asking") : t("repo_conversation_page.agent_proposal.ask")}
           </Button>
         </div>
@@ -424,14 +440,14 @@ export function RepoConversationPage() {
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
-              if (!sending && draft.trim()) void ask();
+              if (!sending && !agentProposal.pending && draft.trim()) void submitDraft();
             }
           }}
           placeholder={isIntent ? t("repo_conversation_page.message_placeholder_intent") : t("repo_conversation_page.message_placeholder")}
           className="min-h-11 flex-1 resize-none"
-          disabled={sending}
+          disabled={sending || agentProposal.pending}
         />
-        <Button size="icon" disabled={sending || !draft.trim()} onClick={() => void ask()} aria-label={t("repo_conversation_page.send")} title={isIntent ? t("repo_conversation_page.send_hint_intent") : t("repo_conversation_page.send_hint")}>
+        <Button size="icon" disabled={sending || agentProposal.pending || !draft.trim()} onClick={() => void submitDraft()} aria-label={t("repo_conversation_page.send")} title={isIntent ? t("repo_conversation_page.send_hint_intent") : t("repo_conversation_page.send_hint")}>
           <ArrowUp className="size-4" />
         </Button>
       </div>
