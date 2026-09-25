@@ -182,13 +182,27 @@ fn explore_tool_rank(name: &str) -> u8 {
 }
 
 /// Maps a model-written tool name that differs from an offered one only in
-/// letter case (or a missing `mcp__` prefix) to the real name. Anything else
-/// stays as written and is refused. The candidates are the tools this run was
-/// actually offered, not a list kept here.
+/// letter case (or a missing `mcp__` prefix) to the real name. A name that is
+/// the end of exactly one offered tool, on a word boundary, is that tool too
+/// (`search_specifications` for `semantic_search_specifications`). Anything
+/// else stays as written and is refused. The candidates are the tools this run
+/// was actually offered, not a list kept here.
 fn canonical_offered_tool_name<'a>(name: &str, offered: &'a [String]) -> Option<&'a str> {
     let bare = name.trim();
     let bare = bare.strip_prefix("mcp__").or_else(|| bare.strip_prefix("MCP__")).unwrap_or(bare);
-    offered.iter().map(String::as_str).find(|tool| tool.strip_prefix("mcp__").unwrap_or(tool).eq_ignore_ascii_case(bare))
+    if bare.is_empty() {
+        return None;
+    }
+    let bare_of = |tool: &'a str| tool.strip_prefix("mcp__").unwrap_or(tool);
+    if let Some(exact) = offered.iter().map(String::as_str).find(|tool| bare_of(tool).eq_ignore_ascii_case(bare)) {
+        return Some(exact);
+    }
+    let suffix = format!("_{}", bare.to_ascii_lowercase());
+    let mut ending = offered.iter().map(String::as_str).filter(|tool| bare_of(tool).to_ascii_lowercase().ends_with(&suffix));
+    match (ending.next(), ending.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 /// An answer is "based on" the sources only if it names at least one of them:
@@ -1724,6 +1738,45 @@ mod tests {
         let (result, _) = run_explore(explore_config(model, mcp)).await;
         result.unwrap();
         assert!(!call_names(&calls).iter().any(|n| n == "propose_file_change"));
+    }
+
+    /// Live stand 2026-09-25, a 1.5B model: it wrote `mcp__search_specifications`
+    /// for `semantic_search_specifications`, was refused, and answered with the
+    /// refusal. A name that is the end of exactly one *offered* tool is that tool.
+    #[tokio::test]
+    async fn a_tool_name_missing_its_leading_words_reaches_the_one_offered_tool_it_ends() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, _) = mock_model(vec![Err(("mcp__search_files", json!({"query": "x"}))), Ok("It is in a.rs.")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert!(call_names(&calls).iter().any(|n| n == "semantic_search_files"), "{:?}", call_names(&calls));
+        assert_eq!(publish_args(&calls).unwrap()["grounded"], true);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_write_tools_name_is_still_refused_because_that_tool_was_never_offered() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, requests) = mock_model(vec![Err(("mcp__file_change", json!({"new_branch": "x", "files": []}))), Ok("done")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert!(!call_names(&calls).iter().any(|n| n == "propose_file_change"));
+        let second = requests.lock().unwrap()[1]["messages"].clone();
+        let refusal = second.as_array().unwrap().iter().find(|m| m["role"] == "tool").expect("a tool message")["content"].to_string();
+        assert!(refusal.contains("does not exist or is outside"), "{refusal}");
+    }
+
+    #[test]
+    fn a_shortened_name_is_mapped_only_when_exactly_one_offered_tool_ends_with_it() {
+        let offered: Vec<String> = ["mcp__semantic_search_files", "mcp__semantic_search_specifications", "mcp__get_requirement", "mcp__x_search", "mcp__y_search"].map(str::to_owned).to_vec();
+        assert_eq!(canonical_offered_tool_name("search_specifications", &offered), Some("mcp__semantic_search_specifications"));
+        assert_eq!(canonical_offered_tool_name("mcp__Search_Files", &offered), Some("mcp__semantic_search_files"));
+        assert_eq!(canonical_offered_tool_name("requirement", &offered), Some("mcp__get_requirement"));
+        assert_eq!(canonical_offered_tool_name("search", &offered), None, "two tools end with it");
+        assert_eq!(canonical_offered_tool_name("files", &offered), Some("mcp__semantic_search_files"));
+        assert_eq!(canonical_offered_tool_name("ecification", &offered), None, "only whole words count");
+        assert_eq!(canonical_offered_tool_name("", &offered), None);
+        assert_eq!(canonical_offered_tool_name("mcp__", &offered), None);
+        assert_eq!(canonical_offered_tool_name("propose_file_change", &offered), None);
     }
 
     /// Live stand: the model searched, got five specifications, then wrote
