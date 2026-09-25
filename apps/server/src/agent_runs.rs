@@ -497,12 +497,16 @@ pub async fn create_agent_run(
     }
     let kind = token_kind(&state, &headers).await;
     let subject = claims.subject.clone();
+    let task_tags = match request.agent_task_id {
+        Some(task_id) => state.agent_tasks.get(task_id).await.map(|task| task.skill_tags).unwrap_or_default(),
+        None => Vec::new(),
+    };
     let grant = match auth::pat::create_agent_scoped(
         &state.db_pool,
         &subject,
         &format!("agent-run-{}", request.harness),
         Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-        agentgw::pilot_agent_run_scope(repo_id, &claims.agent_scope),
+        agentgw::run_scope_for_task(repo_id, &claims.agent_scope, &task_tags),
     )
     .await
     {

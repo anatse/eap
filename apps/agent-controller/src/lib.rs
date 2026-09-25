@@ -1039,11 +1039,11 @@ fn label_value(operation_key: &str) -> String {
 /// catalog role before profile selection and then into an explicit worker
 /// mode in the Job manifest.  Every other task remains coding by default.
 fn dispatch_role(skill_tags: &[String]) -> agent_controller_core::ProfileRole {
-    if skill_tags
-        .iter()
-        .any(|tag| tag.trim().eq_ignore_ascii_case("explore"))
-    {
+    let tagged = |name: &str| skill_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case(name));
+    if tagged("explore") {
         agent_controller_core::ProfileRole::Explore
+    } else if tagged("propose") {
+        agent_controller_core::ProfileRole::Propose
     } else {
         agent_controller_core::ProfileRole::Coding
     }
@@ -1053,6 +1053,7 @@ fn worker_mode_for(role: agent_controller_core::ProfileRole) -> &'static str {
     match role {
         agent_controller_core::ProfileRole::Coding => "coding",
         agent_controller_core::ProfileRole::Explore => "explore",
+        agent_controller_core::ProfileRole::Propose => "propose",
     }
 }
 
@@ -3137,6 +3138,15 @@ mod tests {
         assert_eq!(job_ttl_from_env(&with("3600")), Some(3_600));
         assert_eq!(job_ttl_from_env(&with("0")), None, "0 keeps finished Jobs");
         assert_eq!(job_ttl_from_env(&with("soon")), Some(259_200), "a value that is not a number is not a way to keep everything");
+    }
+
+    #[test]
+    fn a_task_tagged_propose_is_a_proposal_and_runs_in_its_own_worker_mode() {
+        assert_eq!(dispatch_role(&["propose".into()]), agent_controller_core::ProfileRole::Propose);
+        assert_eq!(dispatch_role(&[" Propose ".into(), "rust".into()]), agent_controller_core::ProfileRole::Propose);
+        assert_eq!(dispatch_role(&["coding".into()]), agent_controller_core::ProfileRole::Coding, "every other task stays coding");
+        assert_eq!(worker_mode_for(agent_controller_core::ProfileRole::Propose), "propose");
+        assert_eq!(capacity_wait_for(agent_controller_core::ProfileRole::Propose, &|_| None), Duration::ZERO, "a proposal does not wait for a slot the way a question does");
     }
 
     #[test]

@@ -282,6 +282,8 @@ pub enum ProfileRole {
     Explore,
     #[default]
     Coding,
+    /// Writes the OpenSpec proposal for an approved conversation (`agent-authored-proposal`).
+    Propose,
 }
 
 /// A reference to a secret in the platform SecretStore. It intentionally has
@@ -1458,6 +1460,35 @@ mod tests {
         assert_eq!(explore.deployment.model_id, "explore-model");
         let coding_only = DispatchCatalog { runtimes: catalog.runtimes.iter().filter(|runtime| runtime.role == ProfileRole::Coding).cloned().collect(), ..catalog };
         assert_eq!(coding_only.dispatch(&request(ProfileRole::Explore)).unwrap_err(), DispatchError::NoEligibleProfile { excluded: vec!["coding@1:role_mismatch".into()] });
+    }
+
+    /// `agent-authored-proposal`: a proposal is written by its own role, never by whichever
+    /// profile happens to be ready.
+    #[test]
+    fn the_propose_role_is_dispatched_to_a_propose_runtime_and_to_no_other() {
+        let deployment = |id: &str| ModelDeployment {
+            id: id.into(), version: 1, provider: "openai-compatible".into(), model_id: format!("{id}-model"), base_url: "http://model.internal/v1".into(),
+            compatibility_profile: "openai-chat-completions-v1".into(),
+            credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
+            skills: None, history: None, capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
+        };
+        let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
+        let catalog = DispatchCatalog {
+            profiles: vec![profile("coding", 1, true, IsolationClass::Standard), profile("explore", 1, true, IsolationClass::Standard), profile("propose", 1, true, IsolationClass::Standard)],
+            deployments: vec![deployment("coding"), deployment("explore"), deployment("propose")],
+            runtimes: vec![runtime("coding", ProfileRole::Coding, "coding"), runtime("explore", ProfileRole::Explore, "explore"), runtime("propose", ProfileRole::Propose, "propose")],
+            assignments: Vec::new(),
+        };
+        let request = |role| DispatchRequest {
+            repo_id: "repo-1".into(), organization_id: None, role,
+            requirements: TaskRequirements { required_capabilities: vec!["rust".into()], optional_capabilities: vec![], minimum_isolation: IsolationClass::Standard },
+            in_flight: std::collections::BTreeMap::new(),
+        };
+        let chosen = catalog.dispatch(&request(ProfileRole::Propose)).unwrap();
+        assert_eq!((chosen.profile.id.as_str(), chosen.deployment.model_id.as_str()), ("propose", "propose-model"));
+        let without = DispatchCatalog { runtimes: catalog.runtimes.iter().filter(|r| r.role != ProfileRole::Propose).cloned().collect(), ..catalog };
+        assert!(without.dispatch(&request(ProfileRole::Propose)).is_err(), "no propose runtime, no proposal: an explore or coding profile does not stand in");
+        assert_eq!(serde_json::to_string(&ProfileRole::Propose).unwrap(), "\"propose\"");
     }
 
     #[test]

@@ -5002,7 +5002,13 @@ pub struct EnsureSystemForRepositoryOutput {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AllocateRequirementIdsParams {
-    pub system_id: Uuid,
+    /// The System to allocate in. Either this or `repo_id`.
+    #[serde(default)]
+    pub system_id: Option<Uuid>,
+    /// Alternatively the repository you work in: its System is looked up, so a run that does
+    /// not know the System's id can still take ids from the platform.
+    #[serde(default)]
+    pub repo_id: Option<Uuid>,
     /// Flat, upper-case, no hyphens (e.g. `REL`) -- see this tool's own
     /// doc for why a multi-segment id's prefix isn't accepted here.
     pub prefix: String,
@@ -5950,6 +5956,37 @@ pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope)
     auth::pat::AgentScope { tool_allowlist, ..base }
 }
 
+/// What a proposal-writing run may call (`agent-authored-proposal`, REQ-AAP-001): read the
+/// conversation and the repository, take requirement ids from the platform, and hand the result
+/// over through `submit_proposal`. It writes no git, opens no merge request, claims and creates
+/// no task, and cannot approve anything.
+const PROPOSE_RUN_TOOLS: &[&str] = &[
+    "get_repo_tree", "get_file_content", "get_working_agreement", "list_capabilities", "get_requirement", "get_change_trace",
+    "find_code_references", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
+    "get_tool_skills", "get_conversation_history", "list_conversation_events", "allocate_requirement_ids",
+    "submit_proposal", "request_proposal_input", "transition_agent_run", "get_agent_run",
+];
+
+pub fn pilot_proposal_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
+    let tool_allowlist = PROPOSE_RUN_TOOLS
+        .iter()
+        .filter(|tool| caller.tool_allowlist.as_ref().is_none_or(|requested| requested.iter().any(|item| item == **tool)))
+        .map(|tool| (*tool).to_string())
+        .collect();
+    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist: Some(tool_allowlist), agent_run_id: None }
+}
+
+/// The scope of a run's grant follows what its task is, decided by the platform from the task's
+/// own tags and never from a request of the caller: a task that asks for a proposal gets the
+/// proposal scope, anything else the ordinary run scope.
+pub fn run_scope_for_task(repo_id: RepoId, caller: &auth::pat::AgentScope, task_tags: &[String]) -> auth::pat::AgentScope {
+    if task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose")) {
+        pilot_proposal_scope(repo_id, caller)
+    } else {
+        pilot_agent_run_scope(repo_id, caller)
+    }
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct IndexRepositoryParams {
     pub repo_id: Uuid,
@@ -6379,7 +6416,7 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     // Writes into the review/conversation/dependency graph: a profile that
     // needs one asks for it explicitly.
     "post_comment", "open_change_set", "add_task_dependency", "remove_task_dependency",
-    "allocate_requirement_ids", "create_conversation_session", "append_conversation_event", "ask_explorer",
+    "allocate_requirement_ids", "create_conversation_session", "append_conversation_event", "ask_explorer", "request_proposal",
     // Read-only, not needed by any run yet. Add to `AGENT_RUN_TOOLS` when a
     // profile actually needs one.
     "get_blame", "list_replies", "list_tasks", "list_task_blocked", "list_task_blockers",
@@ -6673,7 +6710,18 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<AllocateRequirementIdsOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let system_id = OrgId::new(params.system_id);
+        let system_id = match (params.system_id, params.repo_id) {
+            (Some(system_id), _) => OrgId::new(system_id),
+            (None, Some(repo_id)) => {
+                let memberships = self
+                    .system_repositories
+                    .list_for_repo(RepoId::new(repo_id))
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to resolve the repository's System: {e}"), None))?;
+                memberships.into_iter().next().map(|membership| membership.system_id).ok_or_else(|| McpError::invalid_request("this repository belongs to no System: call ensure_system_for_repository first", None))?
+            }
+            (None, None) => return Err(McpError::invalid_request("give system_id, or repo_id to have its System looked up", None)),
+        };
 
         let org = self
             .organizations
@@ -9810,12 +9858,16 @@ impl AgentGateway {
             Ok(run) => run,
             Err(error) => return Err(Self::map_agent_run_error(error)),
         };
+        let task_tags = match params.agent_task_id {
+            Some(task_id) => self.agent_tasks.get(task_id).await.map(|task| task.skill_tags).unwrap_or_default(),
+            None => Vec::new(),
+        };
         let grant = match auth::pat::create_agent_scoped_for_run(
             &self.db_pool,
             &claims.subject,
             &format!("agent-run-{}", params.harness),
             Some(chrono::Utc::now() + chrono::Duration::seconds(AGENT_RUN_GRANT_TTL_SECONDS)),
-            pilot_agent_run_scope(repo_id, &claims.agent_scope),
+            run_scope_for_task(repo_id, &claims.agent_scope, &task_tags),
             run.id,
         ).await {
             Ok(grant) => grant,
@@ -11595,7 +11647,7 @@ pub fn service(gateway: AgentGateway, allowed_hosts: Vec<String>) -> StreamableH
 
 #[cfg(test)]
 mod merge_tool_surface_tests {
-    use super::{pilot_agent_run_scope, AgentGateway};
+    use super::{pilot_agent_run_scope, pilot_proposal_scope, run_scope_for_task, AgentGateway};
     use auth::pat::AgentScope;
     use common::RepoId;
 
@@ -11640,6 +11692,30 @@ mod merge_tool_surface_tests {
         for tool in ["approve_agent_run_policy", "submit_conversation_action", "delete_branch", "create_agent_run"] {
             assert!(!allowed.iter().any(|t| t == tool), "{tool} must not be in the default run scope");
         }
+    }
+
+    /// `agent-authored-proposal` REQ-AAP-001: the run that writes a proposal reads, takes ids from
+    /// the platform and submits; it writes no git and touches no task or approval.
+    #[test]
+    fn a_proposal_run_can_read_and_submit_and_can_write_nothing_else() {
+        let scope = pilot_proposal_scope(RepoId::generate(), &AgentScope::default()).tool_allowlist.unwrap();
+        for tool in ["submit_proposal", "request_proposal_input", "get_file_content", "semantic_search_files", "get_requirement", "allocate_requirement_ids", "list_conversation_events", "transition_agent_run"] {
+            assert!(scope.iter().any(|t| t == tool), "{tool} is what a proposal run works with");
+        }
+        for tool in ["propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "create_task", "claim_task", "complete_task", "adopt_spec_change", "record_decision", "post_check_run", "submit_review", "submit_conversation_action", "approve_agent_run_policy", "delete_branch", "create_agent_run", "request_proposal", "ask_explorer"] {
+            assert!(!scope.iter().any(|t| t == tool), "{tool} must not be callable from a proposal run");
+        }
+        let narrowed = pilot_proposal_scope(RepoId::generate(), &AgentScope { tool_allowlist: Some(vec!["get_file_content".to_string(), "propose_file_change".to_string()]), ..AgentScope::default() }).tool_allowlist.unwrap();
+        assert_eq!(narrowed, vec!["get_file_content".to_string()], "a caller can only narrow it, never widen it");
+    }
+
+    #[test]
+    fn the_scope_of_a_run_follows_its_tasks_tags_and_nothing_the_caller_asks_for() {
+        let repo = RepoId::generate();
+        let plain = run_scope_for_task(repo, &AgentScope::default(), &["explore".to_string()]).tool_allowlist.unwrap();
+        assert!(plain.iter().any(|t| t == "propose_file_change"), "an ordinary run keeps its ordinary scope");
+        let proposal = run_scope_for_task(repo, &AgentScope::default(), &[" Propose ".to_string()]).tool_allowlist.unwrap();
+        assert!(!proposal.iter().any(|t| t == "propose_file_change") && proposal.iter().any(|t| t == "submit_proposal"));
     }
 
     #[test]

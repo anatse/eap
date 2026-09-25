@@ -24,6 +24,8 @@ mod explore;
 mod history;
 #[path = "worker_skills.rs"]
 mod skills;
+#[path = "worker_propose.rs"]
+mod propose;
 
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
 const MAX_MODEL_ROUNDS: usize = 32;
@@ -36,13 +38,23 @@ const MAX_MODEL_ROUNDS: usize = 32;
 pub enum WorkerMode {
     Coding,
     Explore,
+    /// Writes the proposal of an approved conversation (`agent-authored-proposal`).
+    Propose,
+}
+
+impl WorkerMode {
+    /// Explore and propose never check out, edit, commit or run a command.
+    pub fn is_read_only(self) -> bool {
+        matches!(self, WorkerMode::Explore | WorkerMode::Propose)
+    }
 }
 
 fn parse_worker_mode(value: &str) -> Result<WorkerMode> {
     match value.trim() {
         "" | "coding" => Ok(WorkerMode::Coding),
         "explore" => Ok(WorkerMode::Explore),
-        other => bail!("AGENT_WORKER_MODE must be coding or explore, got {other}"),
+        "propose" => Ok(WorkerMode::Propose),
+        other => bail!("AGENT_WORKER_MODE must be coding, explore or propose, got {other}"),
     }
 }
 
@@ -83,7 +95,7 @@ impl WorkerConfig {
         let mode = parse_worker_mode(&env::var("AGENT_WORKER_MODE").unwrap_or_default())?;
         // An explore run has no checkout and runs no commands, so the
         // coding-only settings are neither required nor read there.
-        let (check_command, allowed_commands) = if mode == WorkerMode::Explore {
+        let (check_command, allowed_commands) = if mode.is_read_only() {
             (Vec::new(), Vec::new())
         } else {
             let check_command = parse_command(&required("AGENT_WORKER_CHECK_COMMAND")?)?;
@@ -103,7 +115,7 @@ impl WorkerConfig {
             (check_command, allowed_commands)
         };
         let coding_only = |name: &str| -> Result<String> {
-            if mode == WorkerMode::Explore {
+            if mode.is_read_only() {
                 Ok(env::var(name).unwrap_or_default())
             } else {
                 required(name)
@@ -804,6 +816,9 @@ impl Worker {
     pub async fn run(mut self) -> Result<()> {
         if self.config.mode == WorkerMode::Explore {
             return self.run_explore().await;
+        }
+        if self.config.mode == WorkerMode::Propose {
+            return self.run_propose().await;
         }
         self.emit(HarnessEvent::Started {
             model: self.config.model_id.clone(),

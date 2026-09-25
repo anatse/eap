@@ -141,6 +141,7 @@ pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
         let role = match r.role {
             ProfileRole::Explore => "explore",
             ProfileRole::Coding => "coding",
+            ProfileRole::Propose => "propose",
         };
         let slug = slugify(&format!("{}-{}-{}", r.profile_id, role, r.deployment_id));
         planned.push((
