@@ -5501,6 +5501,122 @@ rules:
         assert!(refs.iter().any(|r| r.name == "refs/heads/release/v1"), "the protected branch must still be there after the refusal, got {refs:?}");
     }
 
+    /// A repository whose default branch `main` is protected (with a required check),
+    /// plus `extra_rules` (patterns protected against direct pushes), and an agent that
+    /// opens one Agent Run. Returns the app, the run's own grant bearer, its id and the
+    /// repository; the run's risk class is the `create_agent_run` answer's.
+    async fn protected_repo_with_a_run(extra_rules: &[&str]) -> (Router, String, Uuid, RepoId, serde_json::Value, tempfile::TempDir) {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        let suffix = Uuid::new_v4().simple().to_string();
+        state.organizations.create_organization(org_id, None, "Action Protection Org", common::OrgSlug::new(format!("action_protection_{suffix}")).unwrap()).await.unwrap();
+        let subject = format!("action-protection-agent-{suffix}");
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("action-protection-{suffix}")).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &["ci".to_string()], &[]).await.unwrap();
+        for pattern in extra_rules {
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, pattern, true, true, 0, 0, &[], &[]).await.unwrap();
+        }
+        let agent_token = auth::pat::create_agent(&pool, &subject, "action protection agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &session_id, Some(&bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "action-protection-test" })).await;
+        let run = created["result"]["structuredContent"].clone();
+        assert!(run["id"].is_string(), "the run must be created: {created}");
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap());
+        let run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+        (app, grant, run_id, repo_id, run, repo_root)
+    }
+
+    fn is_refusal(answer: &serde_json::Value) -> bool {
+        answer["error"].is_object() || answer["result"]["isError"] == serde_json::json!(true)
+    }
+
+    fn refusal_text(answer: &serde_json::Value) -> String {
+        answer["error"]["message"].as_str().map(str::to_owned).unwrap_or_else(|| answer.to_string())
+    }
+
+    async fn propose_in_run(app: &Router, grant: &str, repo_id: RepoId, run_id: Uuid, branch: &str, path: &str) -> serde_json::Value {
+        let session_id = mcp_initialize(app).await;
+        mcp_call_tool(
+            app,
+            &session_id,
+            Some(grant),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": branch, "files": [{"path": path, "content": "x\n"}],
+                "message": "change", "author_name": "Agent", "author_email": "agent@example.com",
+            }),
+        )
+        .await
+    }
+
+    /// `agent-run-action-scoped-protection` REQ-AEP-010: a protected default branch used
+    /// to make every run HIGH, so every write and every draft MR waited for a human even
+    /// though the run only ever writes a new branch. The run is MEDIUM (the branch's
+    /// required check still counts), and a write to a new branch that no rule covers, and
+    /// the draft MR for it, go through.
+    #[tokio::test]
+    async fn a_run_in_a_repository_with_only_the_default_branch_protected_is_not_high_and_its_new_branch_and_draft_mr_need_no_human() {
+        let (app, grant, run_id, repo_id, run, _guard) = protected_repo_with_a_run(&[]).await;
+        assert_eq!(run["risk_class"], "MEDIUM", "{run}");
+        let proposed = propose_in_run(&app, &grant, repo_id, run_id, "agent/free", "app/src/lib.rs").await;
+        assert!(proposed["result"]["structuredContent"]["commit"].is_string(), "a write to a new unprotected branch must not wait for a human: {proposed}");
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&grant),
+            "open_merge_request",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "source_branch": "agent/free", "title": "draft" }),
+        )
+        .await;
+        assert!(opened["result"]["structuredContent"]["id"].is_string(), "a draft MR must not wait for a human: {opened}");
+        assert_eq!(opened["result"]["structuredContent"]["is_draft"], true, "{opened}");
+    }
+
+    /// The other half of REQ-AEP-010: a branch a rule covers is still a human decision,
+    /// and a name that merely looks like an agent branch does not get around the rule.
+    #[tokio::test]
+    async fn a_write_to_a_branch_that_a_protection_rule_covers_still_needs_a_human_whatever_its_name() {
+        let (app, grant, run_id, repo_id, _run, _guard) = protected_repo_with_a_run(&["release/*", "agent/locked-*"]).await;
+        for branch in ["release/v2", "agent/locked-1"] {
+            let refused = propose_in_run(&app, &grant, repo_id, run_id, branch, "app/src/lib.rs").await;
+            assert!(is_refusal(&refused), "{branch} is covered by a rule and must be held for a human: {refused}");
+            let text = refusal_text(&refused);
+            assert!(text.contains("human_gate") || text.contains("human approval") || text.contains("escalate"), "{branch}: {text}");
+        }
+    }
+
+    /// REQ-AEP-011: lowering the class gives the run no more authority. A path outside
+    /// the allowlist is still refused, and marking a merge request ready is not an
+    /// action a MEDIUM run has.
+    #[tokio::test]
+    async fn a_run_that_needs_no_human_still_cannot_write_outside_the_allowlist_or_mark_a_merge_request_ready() {
+        let (app, grant, run_id, repo_id, _run, _guard) = protected_repo_with_a_run(&[]).await;
+        let outside = propose_in_run(&app, &grant, repo_id, run_id, "agent/outside", "docs/notes.md").await;
+        assert!(is_refusal(&outside), "a path outside the allowlist must be refused: {outside}");
+        assert!(refusal_text(&outside).contains("outside the run risk policy") || refusal_text(&outside).contains("not allowed"), "{}", refusal_text(&outside));
+
+        let proposed = propose_in_run(&app, &grant, repo_id, run_id, "agent/ready", "app/src/lib.rs").await;
+        assert!(proposed["result"]["structuredContent"]["commit"].is_string(), "{proposed}");
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(&app, &session_id, Some(&grant), "open_merge_request", serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "source_branch": "agent/ready", "title": "draft" })).await;
+        let mr_id = opened["result"]["structuredContent"]["id"].as_str().expect("the draft MR must open").to_owned();
+        let session_id2 = mcp_initialize(&app).await;
+        let ready = mcp_call_tool(&app, &session_id2, Some(&grant), "mark_ready", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id, "agent_run_id": run_id })).await;
+        assert!(is_refusal(&ready), "a run must not mark a merge request ready: {ready}");
+        let _ = session_id;
+    }
+
     /// `mvp-ai-programming-path` task 3.1's own restart claim ("restart
     /// browser/server не теряет сессию") demands a *second* `AppState` built
     /// fresh from the same durable pool -- a second `authz_test_state` call
