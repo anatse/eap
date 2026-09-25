@@ -482,6 +482,8 @@ pub struct ManagedJobIntent {
     pub run_id: Option<String>,
     pub state: String,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub selection_explanation: Option<serde_json::Value>,
 }
 
 /// `agent-work-continuity` task 2.6. Only the fields the adapter's own
@@ -1049,6 +1051,39 @@ fn dispatch_role(skill_tags: &[String]) -> agent_controller_core::ProfileRole {
     }
 }
 
+/// Task tags are operator-authored matching hints, not claims that the worker
+/// must implement a capability. Role routing remains an explicit dispatch
+/// mode; tags are passed to the catalog only as optional hints.
+fn task_requirements_from_tags(skill_tags: &[String]) -> agent_controller_core::TaskRequirements {
+    agent_controller_core::TaskRequirements {
+        required_capabilities: Vec::new(),
+        optional_capabilities: skill_tags
+            .iter()
+            .map(|tag| tag.trim().to_owned())
+            .filter(|tag| !tag.is_empty())
+            .collect(),
+        minimum_isolation: agent_controller_core::IsolationClass::Standard,
+    }
+}
+
+fn dispatch_explanation(
+    selection: &agent_controller_core::DispatchSelection,
+    role: agent_controller_core::ProfileRole,
+) -> serde_json::Value {
+    serde_json::json!({
+        "role": role,
+        "selected": {
+            "profile_id": selection.profile.id,
+            "profile_version": selection.profile.version,
+            "deployment_id": selection.deployment.id,
+            "deployment_version": selection.deployment.version,
+            "model_id": selection.deployment.model_id,
+        },
+        "excluded_candidates": selection.excluded,
+        "unmatched_optional_hints": selection.unmatched_optional_capabilities,
+    })
+}
+
 fn worker_mode_for(role: agent_controller_core::ProfileRole) -> &'static str {
     match role {
         agent_controller_core::ProfileRole::Coding => "coding",
@@ -1405,6 +1440,7 @@ impl PlatformTaskClient {
         plan: &agent_controller_core::DispatchPlan,
         profile: &agent_controller_core::AgentProfile,
         max_concurrency: u32,
+        selection_explanation: &serde_json::Value,
     ) -> anyhow::Result<ManagedJobIntent> {
         let url = format!("{}/repos/{}/managed-job-intents", self.base_url, plan.repo_id);
         let response = self.http.post(url)
@@ -1415,6 +1451,7 @@ impl PlatformTaskClient {
                 "profile_id": profile.id,
                 "profile_version": profile.version,
                 "max_concurrency": max_concurrency,
+                "selection_explanation": selection_explanation,
             }))
             .send().await?;
         let status = response.status();
@@ -1429,6 +1466,30 @@ impl PlatformTaskClient {
         }
         if !status.is_success() { anyhow::bail!("platform managed Job intent reserve returned HTTP {status}"); }
         Ok(response.json().await?)
+    }
+
+    pub async fn record_dispatch_evaluation(
+        &self,
+        repo_id: &str,
+        task_id: &str,
+        dedup_key: &str,
+        state: &str,
+        explanation: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let url = format!("{}/repos/{repo_id}/tasks/{task_id}/dispatch-evaluation", self.base_url);
+        let response = self.http.post(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({
+                "dedup_key": dedup_key,
+                "state": state,
+                "explanation": explanation,
+            }))
+            .send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform dispatch evaluation write returned HTTP {status}");
+        }
+        Ok(())
     }
 
     pub async fn update_managed_intent(
@@ -2466,11 +2527,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             tracing::warn!(task_id = %plan.task_id, "managed dispatch blocked: profile catalog is not configured");
                             continue;
                         };
-                        let requirements = agent_controller_core::TaskRequirements {
-                            required_capabilities: plan.skill_tags.clone(),
-                            optional_capabilities: Vec::new(),
-                            minimum_isolation: agent_controller_core::IsolationClass::Standard,
-                        };
+                        let requirements = task_requirements_from_tags(&plan.skill_tags);
                         let role = dispatch_role(&plan.skill_tags);
                         // An organization-scoped assignment can only match when the
                         // repository's organization is known.
@@ -2490,6 +2547,24 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                         }) {
                             Ok(selection) => selection,
                             Err(error) => {
+                                let explanation = match &error {
+                                    agent_controller_core::DispatchError::NoEligibleProfile { excluded } => serde_json::json!({
+                                        "role": role,
+                                        "required_capabilities": requirements.required_capabilities,
+                                        "optional_hints": requirements.optional_capabilities,
+                                        "minimum_isolation": requirements.minimum_isolation,
+                                        "excluded_candidates": excluded,
+                                    }),
+                                };
+                                if let Err(persist_error) = client.record_dispatch_evaluation(
+                                    &plan.repo_id,
+                                    &plan.task_id,
+                                    &plan.operation_key,
+                                    "waiting",
+                                    &explanation,
+                                ).await {
+                                    tracing::error!(task_id = %plan.task_id, %persist_error, "failed to persist the managed profile selection failure");
+                                }
                                 metrics.set_state(ControllerState::Waiting);
                                 metrics.blocked();
                                 tracing::warn!(task_id = %plan.task_id, ?error, "managed dispatch blocked: no eligible profile");
@@ -2501,11 +2576,29 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             .max_concurrency
                             .min(selection.deployment.max_concurrency);
                         let capacity_wait = capacity_wait_for(role, &|name| std::env::var(name).ok());
+                        let explanation = dispatch_explanation(&selection, role);
+                        if let Err(error) = client.record_dispatch_evaluation(
+                            &plan.repo_id,
+                            &plan.task_id,
+                            &plan.operation_key,
+                            "selected",
+                            &explanation,
+                        ).await {
+                            metrics.set_state(ControllerState::Waiting);
+                            metrics.blocked();
+                            tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: selection explanation could not be persisted");
+                            continue;
+                        }
                         if capacity_wait > Duration::ZERO {
                             tracing::debug!(task_id = %plan.task_id, wait_secs = capacity_wait.as_secs(), "an explore dispatch waits up to this long for a free slot");
                         }
                         let intent = match wait_for_capacity(
-                            || client.reserve_managed_intent(&plan, &selection.profile, max_concurrency),
+                            || client.reserve_managed_intent(
+                                &plan,
+                                &selection.profile,
+                                max_concurrency,
+                                &explanation,
+                            ),
                             Duration::from_secs(5),
                             capacity_wait,
                         )
@@ -2925,11 +3018,12 @@ mod tests {
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
         let plan = |repo: &str| agent_controller_core::DispatchPlan { repo_id: repo.into(), task_id: "t".into(), operation_key: "k".into(), decision: agent_controller_core::DispatchDecision::ManagedWorker, skill_tags: vec!["explore".into()] };
         let profile: agent_controller_core::AgentProfile = serde_json::from_value(serde_json::json!({"id": "p", "version": 1, "ready": true, "capabilities": ["explore"], "isolation": "standard", "image_digest": "i", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).unwrap();
-        let full = client.reserve_managed_intent(&plan("full"), &profile, 1).await.unwrap_err();
+        let explanation = serde_json::json!({});
+        let full = client.reserve_managed_intent(&plan("full"), &profile, 1, &explanation).await.unwrap_err();
         assert!(full.downcast_ref::<ProfileAtCapacity>().is_some(), "a 409 that says the profile is at capacity: {full}");
-        let other = client.reserve_managed_intent(&plan("other"), &profile, 1).await.unwrap_err();
+        let other = client.reserve_managed_intent(&plan("other"), &profile, 1, &explanation).await.unwrap_err();
         assert!(other.downcast_ref::<ProfileAtCapacity>().is_none(), "another 409 must not be waited on: {other}");
-        assert!(client.reserve_managed_intent(&plan("ok"), &profile, 1).await.is_ok());
+        assert!(client.reserve_managed_intent(&plan("ok"), &profile, 1, &explanation).await.is_ok());
     }
 
     #[tokio::test]
@@ -3084,6 +3178,17 @@ mod tests {
             dispatch_role(&["coding".into()]),
             agent_controller_core::ProfileRole::Coding
         );
+    }
+
+    #[test]
+    fn task_skill_tags_are_optional_hints_and_never_required_capabilities() {
+        let requirements = task_requirements_from_tags(&[
+            "rust".into(),
+            "privileged-secret-reader".into(),
+            "  ".into(),
+        ]);
+        assert!(requirements.required_capabilities.is_empty());
+        assert_eq!(requirements.optional_capabilities, ["rust", "privileged-secret-reader"]);
     }
 
     #[test]
@@ -3655,6 +3760,7 @@ mod tests {
             run_id: Some("run-1".into()),
             state: "run_created".into(),
             last_error: Some("pod restarted".into()),
+            selection_explanation: None,
         };
         let selection = persisted_profile_selection(&catalog, &intent).unwrap();
         assert_eq!(selection.profile.id, "rust");

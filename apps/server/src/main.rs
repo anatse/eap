@@ -1429,6 +1429,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/conversations/{session_id}/questions", get(conversations::list_questions))
         .route("/repos/{id}/conversations/{session_id}/proposal", post(conversations::create_proposal))
         .route("/repos/{id}/managed-job-intents", post(managed_job_intents::reserve))
+        .route("/repos/{id}/tasks/{task_id}/dispatch-evaluation", post(managed_job_intents::record_dispatch_evaluation).get(managed_job_intents::get_dispatch_evaluation))
         .route("/repos/{id}/managed-job-intents/{intent_id}", post(managed_job_intents::update))
         .route("/managed-job-intents/due", get(managed_job_intents::list_due))
         // `repo-scoped-agent-path-policy` task 1.4 (REQ-AEP-003): the
@@ -2459,6 +2460,8 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs", body: Some(r#"{"harness":"codex"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/managed-job-intents", body: Some(r#"{"dedup_key":"managed:repo:task","task_id":"00000000-0000-0000-0000-000000000000","profile_id":"worker","profile_version":1}"#) },
+        RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/dispatch-evaluation", body: Some(r#"{"dedup_key":"managed:repo:task","state":"waiting","explanation":{"excluded_candidates":[]}}"#) },
+        RouteSpec { method: "GET", path: "/repos/{id}/tasks/{task_id}/dispatch-evaluation", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/managed-job-intents/{intent_id}", body: Some(r#"{"state":"run_created"}"#) },
         RouteSpec { method: "GET", path: "/managed-job-intents/due", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}", body: None },

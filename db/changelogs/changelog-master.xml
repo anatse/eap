@@ -155,4 +155,6 @@
     <include file="0139-pat-list-cursor-indexes.sql" relativeToChangelogFile="true"/>
     <include file="0140-catalog-role-admission.sql" relativeToChangelogFile="true"/>
     <include file="0141-agent-run-profile-attribution.sql" relativeToChangelogFile="true"/>
+    <include file="0142-managed-job-selection-explanation.sql" relativeToChangelogFile="true"/>
+    <include file="0143-managed-dispatch-evaluation.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
