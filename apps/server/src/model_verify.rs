@@ -185,7 +185,8 @@ fn fixture_prompt() -> String {
         "Write the OpenSpec change for this request by calling submit_proposal once.\n\nmessage:1 human: {FIXTURE_REQUEST}\n\nYou have read the file {FIXTURE_FILE}: the answer page shows the sources of an answer and whether it is grounded, and nothing about the model.\n\nThe platform issued these requirement ids; use them and no others: {}. \
          Every requirement is `### Requirement: <name>`, then `<!-- id: REQ-… -->`, then a sentence with MUST, then a line `Источник: message:1, file:{FIXTURE_FILE}`, then `#### Scenario: <name>` with `- **WHEN** …` and `- **THEN** …`. \
          tasks has `## 1. <section>` and lines `- [ ] 1.1 <what is done> (<model>; REQ-…; доказательство: <proof>; ловушка: <trap>)`. \
-         Arguments: slug, title, intent, proposal, design, tasks, specs (a list of {{capability, content}}).",
+         Arguments: slug, title, intent, proposal, design, tasks, specs (a list of {{capability, content}}). \
+         `slug` and every `capability` are directory names: lowercase latin letters, digits and `-` only, no spaces (for example `model-display`). ",
         FIXTURE_IDS.join(", ")
     )
 }
@@ -432,6 +433,14 @@ pub(crate) mod tests {
 
     fn codes(probe: &ProposalProbe) -> Vec<String> {
         probe.problems.iter().filter_map(|p| p["code"].as_str().map(str::to_owned)).collect()
+    }
+
+    /// The check must ask what the real worker asks: the same naming rule, or a model is refused
+    /// for a rule it was never told (live stand 2026-09-25: capability "model retrieval").
+    #[test]
+    fn the_fixture_prompt_states_the_naming_rule_of_slug_and_capability() {
+        let prompt = fixture_prompt();
+        assert!(prompt.contains("lowercase") && prompt.contains("no spaces") && prompt.contains("model-display"), "{prompt}");
     }
 
     #[tokio::test]
