@@ -21,7 +21,7 @@ use common::OrgId;
 use metadata::{CatalogEntity, CatalogKind};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 fn text(body: &Value, key: &str) -> String {
@@ -72,7 +72,11 @@ fn resolve_skill_set(skills: Option<&Value>, sets: &BTreeMap<&str, &CatalogEntit
 /// A deployment or runtime that cannot be expressed (its provider or
 /// deployment is missing, which the repository refuses to create but a later
 /// change could in principle orphan) is left out rather than emitted half-formed.
-pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
+///
+/// A runtime for the `propose` role is emitted only when its deployment stands
+/// admitted (`admitted_for_propose`): a model that has not written a valid
+/// proposal for the fixture conversation is not given real ones (REQ-AAP-008).
+pub fn build_catalog(entities: &[CatalogEntity], admitted_for_propose: &HashSet<Uuid>) -> DispatchCatalog {
     let of = |kind: CatalogKind| entities.iter().filter(move |e| e.kind == kind);
     let providers: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Provider).map(|e| (e.slug.as_str(), e)).collect();
     let deployments_by_slug: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Deployment).map(|e| (e.slug.as_str(), e)).collect();
@@ -137,10 +141,16 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
         .filter_map(|e| {
             let deployment = deployments_by_slug.get(text(&e.body, "deployment").as_str())?;
             let profile_version = *profile_versions.get(text(&e.body, "profile_id").as_str())?;
+            let role = match text(&e.body, "role").as_str() {
+                "explore" => ProfileRole::Explore,
+                "propose" if admitted_for_propose.contains(&deployment.id) => ProfileRole::Propose,
+                "propose" => return None,
+                _ => ProfileRole::Coding,
+            };
             Some(ProfileRuntime {
                 profile_id: text(&e.body, "profile_id"),
                 profile_version,
-                role: if text(&e.body, "role") == "explore" { ProfileRole::Explore } else { ProfileRole::Coding },
+                role,
                 deployment_id: deployment.slug.clone(),
                 deployment_version: deployment.version as u32,
                 priority: e.body.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32,
@@ -176,13 +186,22 @@ pub fn build_catalog(entities: &[CatalogEntity]) -> DispatchCatalog {
 /// organization the caller cannot see does not. (The catalog-wide revision
 /// counter is not used: it moves on every write anywhere, which would make a
 /// poll refetch for changes that are none of the caller's business.)
-fn etag(scoped: &[CatalogEntity]) -> String {
+///
+/// The deployments admitted to `propose` are part of what is served, so they are
+/// part of the tag: an admission moves it although no entity changed.
+fn etag(scoped: &[CatalogEntity], admitted_for_propose: &HashSet<Uuid>) -> String {
+    let mut admitted: Vec<Uuid> = scoped.iter().map(|e| e.id).filter(|id| admitted_for_propose.contains(id)).collect();
+    admitted.sort();
     let mut keys: Vec<(Uuid, i32)> = scoped.iter().map(|e| (e.id, e.version)).collect();
     keys.sort();
     let mut hasher = Sha256::new();
     for (id, version) in keys {
         hasher.update(id.as_bytes());
         hasher.update(version.to_be_bytes());
+    }
+    for id in admitted {
+        hasher.update(b"propose");
+        hasher.update(id.as_bytes());
     }
     let digest = hasher.finalize();
     let tag: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
@@ -203,9 +222,10 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
         }
     }
     let scoped: Vec<CatalogEntity> = all.into_iter().filter(|e| visible.contains(&e.org_id)).collect();
-    let tag = etag(&scoped);
+    let admitted = crate::model_catalog::admitted_for_propose(&state, &scoped).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    let tag = etag(&scoped, &admitted);
     let matches = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v == tag);
-    let mut response = if matches { StatusCode::NOT_MODIFIED.into_response() } else { Json(build_catalog(&scoped)).into_response() };
+    let mut response = if matches { StatusCode::NOT_MODIFIED.into_response() } else { Json(build_catalog(&scoped, &admitted)).into_response() };
     response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&tag).expect("an ETag is ASCII"));
     Ok(response)
 }
@@ -249,7 +269,7 @@ mod tests {
     /// the profile undispatchable.
     #[test]
     fn a_runtime_and_a_rule_follow_the_profile_edited_since_they_were_written() {
-        let catalog = build_catalog(&catalog_after_a_profile_edit());
+        let catalog = build_catalog(&catalog_after_a_profile_edit(), &HashSet::new());
         assert_eq!(catalog.profiles[0].version, 2);
         assert_eq!(catalog.runtimes[0].profile_version, 2, "the runtime must point at the profile version in the feed");
         assert_eq!(catalog.assignments[0].profile_version, 2, "and so must the rule");
@@ -278,7 +298,7 @@ mod tests {
     /// unknown fields) never sees a `set`.
     #[test]
     fn a_deployment_that_uses_a_set_reaches_the_controller_with_the_sets_notes_and_tools() {
-        let catalog = build_catalog(&with_a_set("For requirements call the requirement search first.", 1));
+        let catalog = build_catalog(&with_a_set("For requirements call the requirement search first.", 1), &HashSet::new());
         let skills = catalog.deployments[0].skills.as_ref().expect("the deployment keeps a skills profile");
         assert_eq!(skills.notes.as_deref(), Some("For requirements call the requirement search first."));
         assert_eq!(skills.tools.as_deref(), Some(&["mcp__semantic_search_specifications".to_owned(), "mcp__get_requirement".to_owned()][..]));
@@ -300,11 +320,11 @@ mod tests {
         for (old, new) in before.iter().zip(after.iter_mut()) {
             new.id = old.id;
         }
-        let (a, b) = (build_catalog(&before), build_catalog(&after));
+        let (a, b) = (build_catalog(&before, &HashSet::new()), build_catalog(&after, &HashSet::new()));
         assert_eq!(a.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("Old words."));
         assert_eq!(b.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("New words."));
         assert_eq!(a.deployments[0].version, b.deployments[0].version, "the deployment itself was not edited");
-        assert_ne!(etag(&before), etag(&after), "a controller polling with the old validator must fetch again");
+        assert_ne!(etag(&before, &HashSet::new()), etag(&after, &HashSet::new()), "a controller polling with the old validator must fetch again");
     }
 
     /// A reference to a set the feed does not contain must be visible, not a
@@ -313,7 +333,7 @@ mod tests {
     fn a_deployment_whose_set_is_missing_from_the_feed_is_not_ready_rather_than_silently_without_notes() {
         let mut entities = with_a_set("Words.", 1);
         entities.retain(|e| e.kind != CatalogKind::Skillset);
-        let catalog = build_catalog(&entities);
+        let catalog = build_catalog(&entities, &HashSet::new());
         assert!(!catalog.deployments[0].ready, "it must not be dispatched");
         assert_eq!(catalog.deployments[0].skills.as_ref().and_then(|s| s.notes.clone()), None);
     }
@@ -325,7 +345,7 @@ mod tests {
         for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
             e.body["skills"] = json!({"max_chars": 4000, "form": "json-call", "notes": "Own words."});
         }
-        let catalog = build_catalog(&entities);
+        let catalog = build_catalog(&entities, &HashSet::new());
         assert_eq!(catalog.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("Own words."));
         assert!(catalog.deployments[0].ready);
     }
@@ -334,7 +354,31 @@ mod tests {
     fn a_runtime_or_rule_of_a_profile_that_no_longer_exists_is_left_out() {
         let mut entities = catalog_after_a_profile_edit();
         entities.retain(|e| e.kind != CatalogKind::Profile);
-        let catalog = build_catalog(&entities);
+        let catalog = build_catalog(&entities, &HashSet::new());
         assert!(catalog.runtimes.is_empty() && catalog.assignments.is_empty(), "nothing may refer to a profile the feed does not contain");
+    }
+
+    fn propose_catalog() -> Vec<CatalogEntity> {
+        let mut entities = catalog_after_a_profile_edit();
+        entities.push(entity(CatalogKind::Runtime, "propose-qwen", 1, json!({"profile_id": "explore-worker", "profile_version": 2, "role": "propose", "deployment": "qwen", "enabled": true, "priority": 1, "max_concurrency": 1, "allowed_networks": []})));
+        entities
+    }
+
+    /// REQ-AAP-008: a `propose` runtime is dispatchable only for an admitted
+    /// deployment, and when it is it is a `propose` runtime, not a coding one.
+    #[test]
+    fn a_propose_runtime_reaches_the_feed_only_for_an_admitted_deployment_and_as_propose() {
+        let entities = propose_catalog();
+        let roles = |admitted: &HashSet<Uuid>| build_catalog(&entities, admitted).runtimes.iter().map(|r| r.role).collect::<Vec<_>>();
+        assert_eq!(roles(&HashSet::new()), vec![ProfileRole::Explore], "not admitted: no propose runtime, and never a coding one");
+        let deployment = entities.iter().find(|e| e.kind == CatalogKind::Deployment).unwrap().id;
+        assert_eq!(roles(&HashSet::from([deployment])), vec![ProfileRole::Explore, ProfileRole::Propose]);
+    }
+
+    #[test]
+    fn an_admission_moves_the_etag_although_no_entity_changed() {
+        let entities = propose_catalog();
+        let deployment = entities.iter().find(|e| e.kind == CatalogKind::Deployment).unwrap().id;
+        assert_ne!(etag(&entities, &HashSet::new()), etag(&entities, &HashSet::from([deployment])));
     }
 }

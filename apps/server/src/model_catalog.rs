@@ -380,7 +380,7 @@ pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind
 
 /// What the probe depends on. Enabling or disabling does not change it; editing
 /// the model, the compatibility profile, or the provider's URL or key does.
-fn verification_hash(deployment: &Value, provider: &Value) -> String {
+pub(crate) fn verification_hash(deployment: &Value, provider: &Value) -> String {
     use sha2::{Digest, Sha256};
     let subject = serde_json::json!({
         "model_id": deployment["model_id"],
@@ -490,26 +490,7 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
 
-    // The key, when the platform holds it. One held elsewhere cannot be read here.
-    let secret = &provider["secret_ref"];
-    let (api_key, note) = if secret["store"].as_str() == Some("platform") {
-        let name = secret["name"].as_str().unwrap_or_default();
-        let row: Option<(Uuid,)> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2")
-            .bind(entity.org_id)
-            .bind(name)
-            .fetch_optional(&state.db_pool)
-            .await
-            .map_err(|e| error_response(Error::Other(e.to_string())))?;
-        match row {
-            Some((secret_id,)) => match state.secret_store.resolve(SecretId::new(secret_id)).await {
-                Ok(value) => (String::from_utf8(value.as_bytes().to_vec()).ok(), None),
-                Err(_) => (None, Some("the key could not be read from the SecretStore; the probe ran without it".to_owned())),
-            },
-            None => (None, Some(format!("the key {name} does not exist; the probe ran without it"))),
-        }
-    } else {
-        (None, Some("the key is held outside the platform, so the probe ran without it".to_owned()))
-    };
+    let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
 
     let result = crate::model_verify::probe(
         provider["base_url"].as_str().unwrap_or_default(),
@@ -535,6 +516,116 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
     record(&state, entity.org_id, Some(&entity), if result.ok { "verified" } else { "verification_failed" }, &claims.subject).await;
     Ok(Json(VerificationResponse { ok: result.ok, checks, checked_at: row.0, checked_by: claims.subject, accepted_by: row.1, accepted_reason: row.2, note }))
+}
+
+/// The provider's key when the platform holds it, or why the probe ran without
+/// one. A key held elsewhere cannot be read here.
+async fn provider_key(state: &AppState, org_id: Uuid, provider: &Value) -> Result<(Option<String>, Option<String>), Response> {
+    let secret = &provider["secret_ref"];
+    if secret["store"].as_str() != Some("platform") {
+        return Ok((None, Some("the key is held outside the platform, so the probe ran without it".to_owned())));
+    }
+    let name = secret["name"].as_str().unwrap_or_default();
+    let row: Option<(Uuid,)> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2")
+        .bind(org_id)
+        .bind(name)
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|e| error_response(Error::Other(e.to_string())))?;
+    Ok(match row {
+        Some((secret_id,)) => match state.secret_store.resolve(SecretId::new(secret_id)).await {
+            Ok(value) => (String::from_utf8(value.as_bytes().to_vec()).ok(), None),
+            Err(_) => (None, Some("the key could not be read from the SecretStore; the probe ran without it".to_owned())),
+        },
+        None => (None, Some(format!("the key {name} does not exist; the probe ran without it"))),
+    })
+}
+
+#[derive(Serialize)]
+pub struct AdmissionResponse {
+    pub role: &'static str,
+    pub admitted: bool,
+    pub problems: Value,
+    pub checked_at: chrono::DateTime<chrono::Utc>,
+    pub checked_by: String,
+    pub note: Option<String>,
+}
+
+/// Asks the model to write a proposal for a fixture conversation, through the
+/// same platform check a real proposal meets, and admits the deployment to the
+/// `propose` role only when that proposal is valid (REQ-AAP-008). The result is
+/// stored against the current configuration hash, so editing the deployment
+/// withdraws the admission.
+pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<AdmissionResponse>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let entity = state.model_catalog.get(id).await.map_err(error_response)?;
+    let claims = require_admin(&state, claims, entity.org_id, Some(&entity)).await?;
+    if entity.kind != CatalogKind::Deployment {
+        return Err(error_response(Error::InvalidInput("only a deployment can be admitted to a role".into())));
+    }
+    let provider = provider_body(&state, entity.org_id, &entity.body).await?;
+    let hash = verification_hash(&entity.body, &provider);
+    let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
+    let result = crate::model_verify::probe_proposal(
+        provider["base_url"].as_str().unwrap_or_default(),
+        api_key.as_deref(),
+        entity.body["model_id"].as_str().unwrap_or_default(),
+        entity.body["compatibility_profile"].as_str().unwrap_or_default(),
+        PROBE_TIMEOUT,
+    )
+    .await;
+    let problems = Value::Array(result.problems);
+    let checked_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by) VALUES ($1, $2, 'propose', $3, $4, $5) \
+         ON CONFLICT (entity_id, config_hash, role) DO UPDATE SET ok = EXCLUDED.ok, problems = EXCLUDED.problems, checked_by = EXCLUDED.checked_by, checked_at = now() \
+         RETURNING checked_at",
+    )
+    .bind(entity.id)
+    .bind(&hash)
+    .bind(result.ok)
+    .bind(&problems)
+    .bind(&claims.subject)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|e| error_response(Error::Other(e.to_string())))?;
+    record(&state, entity.org_id, Some(&entity), if result.ok { "admitted_propose" } else { "admission_refused_propose" }, &claims.subject).await;
+    Ok(Json(AdmissionResponse { role: "propose", admitted: result.ok, problems, checked_at, checked_by: claims.subject, note }))
+}
+
+/// The standing admission of a deployment's current configuration, if any.
+pub async fn propose_admission(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Option<AdmissionResponse>>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let entity = state.model_catalog.get(id).await.map_err(error_response)?;
+    require_admin(&state, claims, entity.org_id, Some(&entity)).await?;
+    if entity.kind != CatalogKind::Deployment {
+        return Ok(Json(None));
+    }
+    let provider = provider_body(&state, entity.org_id, &entity.body).await?;
+    let hash = verification_hash(&entity.body, &provider);
+    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String)> =
+        sqlx::query_as("SELECT ok, problems, checked_at, checked_by FROM catalog_role_admission WHERE entity_id = $1 AND config_hash = $2 AND role = 'propose'")
+            .bind(entity.id)
+            .bind(&hash)
+            .fetch_optional(&state.db_pool)
+            .await
+            .map_err(|e| error_response(Error::Other(e.to_string())))?;
+    Ok(Json(row.map(|(ok, problems, checked_at, checked_by)| AdmissionResponse { role: "propose", admitted: ok, problems, checked_at, checked_by, note: None })))
+}
+
+/// Deployments (by entity id) admitted to `propose` for their current
+/// configuration. `deployments` and `providers` are the catalog entities in scope.
+pub(crate) async fn admitted_for_propose(state: &AppState, entities: &[CatalogEntity]) -> Result<std::collections::HashSet<Uuid>, sqlx::Error> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT entity_id, config_hash FROM catalog_role_admission WHERE role = 'propose' AND ok").fetch_all(&state.db_pool).await?;
+    let mut admitted = std::collections::HashSet::new();
+    for deployment in entities.iter().filter(|e| e.kind == CatalogKind::Deployment) {
+        let slug = deployment.body["provider"].as_str().unwrap_or_default();
+        let Some(provider) = entities.iter().find(|p| p.kind == CatalogKind::Provider && p.org_id == deployment.org_id && p.slug == slug) else { continue };
+        let hash = verification_hash(&deployment.body, &provider.body);
+        if rows.iter().any(|(id, h)| *id == deployment.id && *h == hash) {
+            admitted.insert(deployment.id);
+        }
+    }
+    Ok(admitted)
 }
 
 /// The standing verification of a deployment's current configuration, if any.
