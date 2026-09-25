@@ -26,6 +26,8 @@ mod history;
 mod skills;
 #[path = "worker_propose.rs"]
 mod propose;
+#[path = "worker_context.rs"]
+mod context;
 
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
 const MAX_MODEL_ROUNDS: usize = 32;
@@ -258,6 +260,13 @@ pub enum HarnessEvent {
     /// The deployment declares history but the platform could not supply it;
     /// the run continues without.
     HistoryUnavailable { error: String },
+    /// The quoted context of an adopted task went into the prompt: files of the approved
+    /// change shown, files left out for size, dependencies, and the commit it was read at.
+    ContextInjected { files: usize, left_out: Vec<String>, dependencies: usize, source_sha: Option<String>, chars: usize },
+    /// The task has no approved change behind it, so it is run as written.
+    ContextSkipped { reason: String },
+    /// The platform could not supply the context; the run continues without it.
+    ContextUnavailable { error: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -848,13 +857,7 @@ impl Worker {
                     .is_some_and(worker_mcp_tool_allowed)
             })
             .collect::<Vec<_>>();
-        let mut messages = vec![
-            json!({
-                "role": "system",
-                "content": format!("You are a coding agent inside an ephemeral, sandboxed Kubernetes Job. The task prompt may be written in Russian or another language; understand and execute it, and never refuse solely because of its language. First call mcp__get_working_agreement with repo_id {} and follow the returned rules. Use only tool names and identifiers actually provided; never invent them. Runtime identifiers: repo_id={}, agent_run_id={}, task_id={}. Use workspace tools to inspect and modify files. Every workspace path must be relative to /workspace: pass `app.py`, never `/workspace/app.py` or any absolute path. Use MCP tools for platform context and traceability. If the approved intent or specification is missing or contradictory, do not silently reinterpret it: first create a checkpoint, then call mcp__request_clarification with the exact session/version and a concrete question plus proposed diff. The platform blocks the task, records the proposal, revokes this run grant and stops the Job. For ordinary human waiting, before any final text or verification call mcp__transition_agent_run with exactly {{\"repo_id\":\"{}\",\"run_id\":\"{}\",\"status\":\"waiting_human\",\"summary\":\"<concise reason>\"}}. The worker checkpoints and exits automatically after either call; do not mark the task completed and do not replace these calls with explanatory prose. Never claim success without making or verifying the requested artifact.", self.config.repository_id, self.config.repository_id, self.config.agent_run_id, self.config.agent_task_id, self.config.repository_id, self.config.agent_run_id)
-            }),
-            json!({ "role": "user", "content": self.config.task_prompt }),
-        ];
+        let mut messages = self.coding_messages().await;
         let tools = local_tool_definitions()
             .into_iter()
             .chain(mcp_tools)
