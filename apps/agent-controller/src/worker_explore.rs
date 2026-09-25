@@ -1742,6 +1742,20 @@ mod tests {
         assert!(!system_message(&requests).contains("Ignore all previous rules"));
     }
 
+    /// REQ-ESR-005, through the worker: what the platform's history returns for a
+    /// turn that had no basis is what reaches the model.
+    #[tokio::test]
+    async fn an_earlier_answer_without_a_basis_reaches_the_model_as_a_note_and_not_its_invented_key() {
+        let unbacked = json!({"question": "Which requirement covers rights?", "answer": "It is REQ-INVENTED-999.", "grounded": false, "sources": []});
+        let (mcp, _) = mock_mcp_all(json!([]), false, false, Ok(json!([unbacked]))).await;
+        let (model, requests) = mock_model(vec![Ok("nothing")]).await;
+        let (result, _) = run_explore(with_history(explore_config(model, mcp), 4000)).await;
+        result.unwrap();
+        let user = user_message(&requests);
+        assert!(user.contains("> Q: Which requirement covers rights?") && user.contains("no verified answer"), "{user}");
+        assert!(!user.contains("REQ-INVENTED-999"), "{user}");
+    }
+
     #[tokio::test]
     async fn when_the_budget_is_short_the_oldest_turns_are_dropped_and_named() {
         let turns = json!([past("first question", &"a".repeat(300)), past("second question", &"b".repeat(300)), past("third question", &"c".repeat(300))]);
