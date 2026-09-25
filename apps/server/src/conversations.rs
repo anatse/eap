@@ -240,6 +240,19 @@ pub struct ExploreRequestBody {
     pub question: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ProposalRequestBody {
+    pub client_event_id: String,
+    /// What the agent is asked to write; the conversation itself is the input.
+    pub instruction: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProposalRequestResponse {
+    pub task_id: Uuid,
+    pub created: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ExploreRequestResponse {
     pub event: EventResponse,
@@ -328,6 +341,39 @@ pub async fn ask_explorer(
     ).await.map_err(error_response)?;
     let status = if created { StatusCode::CREATED } else { StatusCode::OK };
     Ok((status, Json(ExploreRequestResponse { event: event.into(), task_id: task.id })))
+}
+
+/// `POST /repos/{id}/conversations/{session_id}/proposal-request` -- ask an agent to write the
+/// proposal for this approved conversation (`agent-authored-proposal`). One linked task
+/// (`propose`) is created and announced to the controller, once; the agent's result comes back
+/// through `submit_proposal`, and nothing is merged or approved on anyone's behalf.
+pub async fn request_proposal(
+    State(state): State<AppState>,
+    Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(request): Json<ProposalRequestBody>,
+) -> Result<(StatusCode, Json<ProposalRequestResponse>), Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
+    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    if session.subject != claims.subject {
+        return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
+    }
+    let operations = state.spec.ensure_operations_change(RepoId::new(repo_id)).await.map_err(error_response)?;
+    let (task, _link, created) = metadata::conversation::request_proposal(
+        &state.db_pool,
+        state.conversations.as_ref(),
+        state.agent_tasks.as_ref(),
+        RepoId::new(repo_id),
+        session_id,
+        &request.client_event_id,
+        &claims.subject,
+        &request.instruction,
+        operations.id,
+    )
+    .await
+    .map_err(error_response)?;
+    let status = if created { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, Json(ProposalRequestResponse { task_id: task.id, created })))
 }
 
 #[derive(Debug, Serialize)]

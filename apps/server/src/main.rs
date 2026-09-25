@@ -1423,6 +1423,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/conversations/{session_id}/stream", get(conversations::stream_events))
         .route("/repos/{id}/conversations/{session_id}/actions", post(conversations::submit_action))
         .route("/repos/{id}/conversations/{session_id}/explore", post(conversations::ask_explorer))
+        .route("/repos/{id}/conversations/{session_id}/proposal-request", post(conversations::request_proposal))
         .route("/repos/{id}/conversations/{session_id}/questions", get(conversations::list_questions))
         .route("/repos/{id}/conversations/{session_id}/proposal", post(conversations::create_proposal))
         .route("/repos/{id}/managed-job-intents", post(managed_job_intents::reserve))
@@ -5636,6 +5637,8 @@ rules:
         ids: Vec<String>,
         pool: sqlx::PgPool,
         git_backend: std::sync::Arc<dyn git::GitBackend>,
+        state: AppState,
+        subject: String,
         _guard: tempfile::TempDir,
     }
 
@@ -5658,6 +5661,7 @@ rules:
         let bearer = format!("Bearer {}", agent_token.token);
         let git_backend = state.git_backend.clone();
         let conversations = state.conversations.clone();
+        let kept_state = state.clone();
         let app = build_app(state);
 
         let session_id = mcp_initialize(&app).await;
@@ -5684,7 +5688,7 @@ rules:
         let created = mcp_call_tool(&app, &sid, Some(&bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "propose-test" })).await;
         let run = created["result"]["structuredContent"].clone();
         let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("run must be created: {created}")));
-        ProposalFixture { app, grant, agent_bearer: bearer.clone(), run_id: Uuid::parse_str(run["id"].as_str().unwrap()).unwrap(), repo_id, session_id: session.id, ids, pool, git_backend, _guard: repo_root }
+        ProposalFixture { state: kept_state, subject: subject.clone(), app, grant, agent_bearer: bearer.clone(), run_id: Uuid::parse_str(run["id"].as_str().unwrap()).unwrap(), repo_id, session_id: session.id, ids, pool, git_backend, _guard: repo_root }
     }
 
     fn a_real_proposal(ids: &[String]) -> serde_json::Value {
@@ -5890,6 +5894,108 @@ rules:
         }
         let (status,): (String,) = sqlx::query_as("SELECT status FROM agent_run WHERE id = $1").bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
         assert_ne!(status, "completed", "a refused request does not end the run");
+    }
+
+    /// `agent-authored-proposal` REQ-AAP-010: a person asks for a proposal; the platform records
+    /// the request and its task (tag `propose`), tells the controller once, and only for a
+    /// conversation whose exact version a person approved.
+    #[tokio::test]
+    async fn asking_for_a_proposal_creates_one_linked_propose_task_once_and_only_after_an_approval() {
+        let unapproved = proposal_fixture(false).await;
+        let operations = unapproved.state.spec.ensure_operations_change(unapproved.repo_id).await.unwrap();
+        let refused = metadata::conversation::request_proposal(&unapproved.pool, unapproved.state.conversations.as_ref(), unapproved.state.agent_tasks.as_ref(), unapproved.repo_id, unapproved.session_id, "ask-1", &unapproved.subject, "Write the proposal", operations.id).await;
+        assert!(matches!(refused, Err(common::Error::Conflict(_))), "{refused:?}");
+
+        let fixture = proposal_fixture(true).await;
+        let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
+        let ask = |instruction: &'static str| {
+            let f = &fixture;
+            let operations = operations.id;
+            async move { metadata::conversation::request_proposal(&f.pool, f.state.conversations.as_ref(), f.state.agent_tasks.as_ref(), f.repo_id, f.session_id, "ask-1", &f.subject, instruction, operations).await }
+        };
+        let (task, link, created) = ask("Write the proposal").await.unwrap();
+        assert!(created);
+        assert_eq!(task.skill_tags, vec!["propose".to_string()], "the controller dispatches on this tag");
+        assert_eq!((link.session_id, link.agent_task_id), (fixture.session_id, task.id));
+        let dispatches = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1").bind(task.id.to_string()).fetch_one(&fixture.pool).await.unwrap() };
+        assert_eq!(dispatches().await, 1, "the controller is told once");
+
+        let (again, _, created_again) = ask("Write the proposal").await.unwrap();
+        assert_eq!((again.id, created_again), (task.id, false), "a retry finds the same task");
+        assert_eq!(dispatches().await, 1, "and tells nobody again");
+        assert!(matches!(ask("Something else entirely").await, Err(common::Error::Conflict(_))), "the same key for another instruction is refused");
+
+        let found = metadata::conversation::proposal_request_for_task(&fixture.pool, task.id).await.unwrap().expect("the task carries the request");
+        assert_eq!(found.session_id, fixture.session_id);
+        assert!(metadata::conversation::proposal_request_for_task(&fixture.pool, Uuid::new_v4()).await.unwrap().is_none());
+    }
+
+    /// REQ-AAP-001/010: the agent has its own identity, not the person's. What lets its run write
+    /// into a conversation it does not own is the request the person made: the run's own task
+    /// carries it. A run whose task carries no such request is refused.
+    #[tokio::test]
+    async fn a_run_writes_into_a_conversation_it_does_not_own_only_through_the_request_its_task_carries() {
+        let fixture = proposal_fixture(true).await;
+        let owner = "human-owner";
+        let session = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: fixture.repo_id, subject: owner.to_string(), title: None, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()) }).await.unwrap();
+        fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model" }) }).await.unwrap();
+        fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
+        let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
+
+        // The agent's run for an unrelated task may not write into the person's conversation.
+        let mut proposal = a_real_proposal(&fixture.ids);
+        proposal["repo_id"] = serde_json::json!(fixture.repo_id.as_uuid());
+        proposal["session_id"] = serde_json::json!(session.id);
+        proposal["agent_run_id"] = serde_json::json!(fixture.run_id);
+        proposal["client_event_id"] = serde_json::json!("stranger");
+        let stranger = call_as_run(&fixture, "submit_proposal", proposal.clone()).await;
+        assert!(stranger["error"].is_object() || stranger["result"]["isError"] == serde_json::json!(true), "{stranger}");
+
+        // The person asks; the platform makes one task and links it.
+        let (task, _link, created) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal", operations.id).await.unwrap();
+        assert!(created);
+        let sid = mcp_initialize(&fixture.app).await;
+        let created_run = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
+        let run = created_run["result"]["structuredContent"].clone();
+        let linked_grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("the linked run must be created: {created_run}")));
+        let linked_run_id = run["id"].as_str().unwrap().to_owned();
+        let call = |tool: &'static str, arguments: serde_json::Value| {
+            let app = fixture.app.clone();
+            let grant = linked_grant.clone();
+            async move {
+                let sid = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &sid, Some(&grant), tool, arguments).await
+            }
+        };
+        // Now that a request and its run exist, the unrelated run is still a stranger.
+        proposal["client_event_id"] = serde_json::json!("stranger-again");
+        let stranger_again = call_as_run(&fixture, "submit_proposal", proposal.clone()).await;
+        assert!(stranger_again["error"].is_object() || stranger_again["result"]["isError"] == serde_json::json!(true), "{stranger_again}");
+        let read = call("get_file_content", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "path": "seed.txt" })).await;
+        assert!(read["result"]["structuredContent"].is_object(), "{read}");
+        proposal["agent_run_id"] = serde_json::json!(linked_run_id);
+        proposal["client_event_id"] = serde_json::json!("proposal-1");
+        proposal["repository_change_id"] = serde_json::json!(operations.id);
+        proposal["agent_task_id"] = serde_json::json!(task.id);
+        let written = output(&call("submit_proposal", proposal).await);
+        assert_eq!(written["outcome"], "created", "the run carrying the request writes the proposal: {written}");
+        let (author,): (String,) = sqlx::query_as("SELECT author_subject FROM merge_request WHERE id = $1").bind(Uuid::parse_str(written["merge_request_id"].as_str().unwrap()).unwrap()).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(author, fixture.subject, "the merge request is the agent's, in the person's conversation");
+    }
+
+    #[tokio::test]
+    async fn a_proposal_is_asked_for_through_rest_and_mcp_as_one_and_the_same_request() {
+        let fixture = proposal_fixture(true).await;
+        let sid = mcp_initialize(&fixture.app).await;
+        let over_mcp = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "request_proposal", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "client_event_id": "ask-1", "instruction": "Write the proposal" })).await;
+        let over_mcp = output(&over_mcp);
+        assert_eq!(over_mcp["created"], true, "{over_mcp}");
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let (status, over_rest) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{}/conversations/{}/proposal-request", fixture.repo_id, fixture.session_id), serde_json::json!({ "client_event_id": "ask-1", "instruction": "Write the proposal" })).await;
+        assert_eq!(status, StatusCode::OK, "{over_rest}");
+        assert_eq!(over_rest["task_id"], over_mcp["task_id"], "one request, one task, whichever way it was asked");
+        let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_proposal_request WHERE session_id = $1").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(tasks, 1);
     }
 
     #[tokio::test]

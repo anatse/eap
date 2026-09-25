@@ -135,6 +135,131 @@ pub async fn request_explore(
     Ok((event, task, inserted))
 }
 
+/// A person's request that an agent write the proposal for an approved conversation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProposalRequest {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub agent_task_id: Uuid,
+    pub client_event_id: String,
+    pub requested_by: String,
+    pub instruction: String,
+    pub created_at: DateTime<Utc>,
+}
+
+type ProposalRequestRow = (Uuid, Uuid, Uuid, String, String, String, DateTime<Utc>);
+const PROPOSAL_REQUEST_COLUMNS: &str = "id, session_id, agent_task_id, client_event_id, requested_by, instruction, created_at";
+
+fn proposal_request(row: ProposalRequestRow) -> ProposalRequest {
+    ProposalRequest { id: row.0, session_id: row.1, agent_task_id: row.2, client_event_id: row.3, requested_by: row.4, instruction: row.5, created_at: row.6 }
+}
+
+/// Idempotently records a request for a proposal and its queue task (tag `propose`), and
+/// tells the controller. Allowed only for a conversation whose exact intent/spec version a
+/// person approved: the agent writes after that approval, never in place of it. The task id
+/// is derived from the session and the client key, so a retry recovers a task created just
+/// before a crash instead of creating another.
+pub async fn request_proposal(
+    pool: &PgPool,
+    conversations: &dyn ConversationRepository,
+    tasks: &dyn AgentTaskRepository,
+    repo_id: RepoId,
+    session_id: Uuid,
+    client_event_id: &str,
+    actor_subject: &str,
+    instruction: &str,
+    repository_change_id: Uuid,
+) -> Result<(AgentTask, ProposalRequest, bool)> {
+    let instruction = instruction.trim();
+    if instruction.is_empty() || client_event_id.trim().is_empty() {
+        return Err(Error::InvalidInput("instruction and client_event_id must not be empty".to_string()));
+    }
+    let session = conversations.get_session(session_id).await?;
+    if session.repo_id != repo_id {
+        return Err(Error::NotFound("conversation session does not belong to this repository".to_string()));
+    }
+    let approved = match (session.intent_sha.as_deref(), session.spec_sha.as_deref()) {
+        (Some(intent_sha), Some(spec_sha)) => conversations.has_version_approval(session_id, intent_sha, spec_sha).await?,
+        _ => false,
+    };
+    if !approved {
+        return Err(Error::Conflict("a proposal is written only for an explicit approval of the session's exact intent/spec version".to_string()));
+    }
+    let task_id: Uuid = sqlx::query_scalar("SELECT md5('enterprise-git-platform:proposal-task:v1:' || $1::text || ':' || $2)::uuid")
+        .bind(session_id)
+        .bind(client_event_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to derive the proposal task id: {e}")))?;
+    let title = format!("Propose: {}", instruction.chars().take(80).collect::<String>());
+    let tags = vec!["propose".to_string()];
+    let task = match tasks.get(task_id).await {
+        Ok(task) => task,
+        Err(Error::NotFound(_)) => match tasks.create(task_id, repo_id, &title, instruction, AgentTaskPriority::Normal, actor_subject, None, Some(repository_change_id), &tags).await {
+            Ok(task) => task,
+            Err(create_error) => tasks.get(task_id).await.map_err(|_| create_error)?,
+        },
+        Err(error) => return Err(error),
+    };
+    if task.repo_id != repo_id || task.author_subject != actor_subject || task.title != title || task.description != instruction || task.skill_tags != tags {
+        return Err(Error::Conflict("deterministic proposal task id is already bound to different task data".to_string()));
+    }
+    let mut tx = pool.begin().await.map_err(|e| Error::Other(format!("failed to start the proposal request transaction: {e}")))?;
+    let inserted: Option<ProposalRequestRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO conversation_proposal_request (session_id, agent_task_id, client_event_id, requested_by, instruction) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (session_id, client_event_id) DO NOTHING RETURNING {PROPOSAL_REQUEST_COLUMNS}"
+    )))
+    .bind(session_id)
+    .bind(task_id)
+    .bind(client_event_id)
+    .bind(actor_subject)
+    .bind(instruction)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| Error::Other(format!("failed to record the proposal request: {e}")))?;
+    if let Some(row) = inserted {
+        // The durable link and its dispatch event commit together: a crash cannot leave a
+        // linked task that the controller was never told about.
+        sqlx::query(
+            "INSERT INTO outbox (repo_id, topic, event_key, payload) \
+             SELECT repo_id, 'task-status-changed', id::text, \
+                    jsonb_build_object('task_id', id::text, 'repo_id', repo_id::text, 'title', title, \
+                      'old_status', 'created', 'new_status', status, 'claimed_by', claimed_by, \
+                      'skill_tags', to_jsonb(skill_tags), 'occurred_at', updated_at::text, 'openspec', NULL) \
+             FROM agent_task WHERE id = $1",
+        )
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to enqueue the proposal task dispatch: {e}")))?;
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the proposal request: {e}")))?;
+        return Ok((task, proposal_request(row), true));
+    }
+    let existing: ProposalRequestRow = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {PROPOSAL_REQUEST_COLUMNS} FROM conversation_proposal_request WHERE session_id = $1 AND client_event_id = $2")))
+        .bind(session_id)
+        .bind(client_event_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the existing proposal request: {e}")))?;
+    tx.commit().await.map_err(|e| Error::Other(format!("failed to end the proposal request read: {e}")))?;
+    let existing = proposal_request(existing);
+    if existing.instruction != instruction || existing.requested_by != actor_subject || existing.agent_task_id != task_id {
+        return Err(Error::Conflict("client_event_id was already used for a different proposal request".to_string()));
+    }
+    Ok((task, existing, false))
+}
+
+/// The proposal request a task carries out, if it is one. A run finds its conversation
+/// through this, never through anything it states itself.
+pub async fn proposal_request_for_task(pool: &PgPool, agent_task_id: Uuid) -> Result<Option<ProposalRequest>> {
+    let row: Option<ProposalRequestRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {PROPOSAL_REQUEST_COLUMNS} FROM conversation_proposal_request WHERE agent_task_id = $1")))
+        .bind(agent_task_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the proposal request for a task: {e}")))?;
+    Ok(row.map(proposal_request))
+}
+
 /// One finished question of a conversation and the answer an explorer gave.
 /// Only what a later question may quote: the trace and the model's unverified
 /// text are deliberately not here.

@@ -1027,6 +1027,22 @@ pub struct SubmitProposalOutput {
     pub merge_request_id: Option<Uuid>,
 }
 
+/// A person asks an agent to write the proposal for an approved conversation.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RequestProposalParams {
+    pub repo_id: Uuid,
+    pub session_id: Uuid,
+    /// Stable idempotency key reused by the caller when retrying this request.
+    pub client_event_id: String,
+    pub instruction: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct RequestProposalOutput {
+    pub task_id: Uuid,
+    pub created: bool,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct RequestClarificationOutput {
     pub event: ConversationEventOutput,
@@ -1429,6 +1445,20 @@ impl AgentGateway {
             return Err(McpError::invalid_request("conversation session does not belong to this repository", None));
         }
         Ok(session)
+    }
+
+    /// Whether this run's own task is the proposal request of that session. A run writes into a
+    /// conversation it does not own only through this link (`agent-authored-proposal`), never
+    /// through anything it states about itself.
+    async fn run_carries_proposal_request(&self, run_id: Uuid, session_id: Uuid) -> Result<bool, McpError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM conversation_proposal_request pr JOIN agent_run ar ON ar.agent_task_id = pr.agent_task_id WHERE ar.id = $1 AND pr.session_id = $2)",
+        )
+        .bind(run_id)
+        .bind(session_id)
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to check the run's proposal request: {e}"), None))
     }
 
     /// Writes down what a run's own read tool just returned (`agent-authored-proposal`,
@@ -8650,6 +8680,25 @@ impl AgentGateway {
         Ok(Json(AskExplorerOutput { event: event.into(), task_id: task.id, created }))
     }
 
+    #[tool(name = "request_proposal", description = "Ask an agent to write the OpenSpec proposal for a conversation whose exact intent/spec version a person approved; creates one idempotently linked propose task (agent-authored-proposal)")]
+    async fn request_proposal(&self, Parameters(params): Parameters<RequestProposalParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<RequestProposalOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "request_proposal", path: None, resource_ref: "" }).await?;
+        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        if session.subject != claims.subject {
+            return Err(McpError::invalid_request("conversation session belongs to another subject", None));
+        }
+        let operations = self.spec.ensure_operations_change(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to ensure operations change: {e}"), None))?;
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let (task, _link, created) = metadata::conversation::request_proposal(
+            &self.db_pool, &conversations, self.agent_tasks.as_ref(), repo_id, params.session_id, &params.client_event_id, &claims.subject, &params.instruction, operations.id,
+        )
+        .await
+        .map_err(Self::map_conversation_error)?;
+        Ok(Json(RequestProposalOutput { task_id: task.id, created }))
+    }
+
     /// The one way an agent turns what it learned in a conversation into a
     /// proposal (`agent-authored-proposal`). The platform checks the result
     /// before a person is asked to look at it: ids it issued, scenarios, tasks
@@ -8666,8 +8715,8 @@ impl AgentGateway {
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "submit_proposal", path: None, resource_ref: "" }).await?;
         self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
         let session = self.owned_conversation(repo_id, params.session_id).await?;
-        if session.subject != claims.subject {
-            return Err(McpError::invalid_request("conversation session belongs to another subject", None));
+        if session.subject != claims.subject && !self.run_carries_proposal_request(params.agent_run_id, params.session_id).await? {
+            return Err(McpError::invalid_request("conversation session belongs to another subject, and this run carries no proposal request for it", None));
         }
         if params.client_event_id.trim().is_empty() || params.title.trim().is_empty() {
             return Err(McpError::invalid_request("client_event_id and title must not be empty", None));
@@ -8852,8 +8901,8 @@ impl AgentGateway {
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "request_proposal_input", path: None, resource_ref: "" }).await?;
         let session = self.owned_conversation(repo_id, params.session_id).await?;
-        if session.subject != claims.subject {
-            return Err(McpError::invalid_request("conversation session belongs to another subject", None));
+        if session.subject != claims.subject && !self.run_carries_proposal_request(params.agent_run_id, params.session_id).await? {
+            return Err(McpError::invalid_request("conversation session belongs to another subject, and this run carries no proposal request for it", None));
         }
         let questions: Vec<String> = params.questions.iter().map(|q| q.trim().to_owned()).filter(|q| !q.is_empty()).collect();
         if params.client_event_id.trim().is_empty() || questions.is_empty() || questions.len() > 5 || questions.iter().any(|q| q.chars().count() > 500) {
