@@ -40,8 +40,8 @@ export function AgentGrantsPage() {
 
   async function load() {
     try {
-      const all = await listPats();
-      setGrants(all.filter((p) => p.kind === "agent"));
+      const page = await listPats({ source: "agent_run" });
+      setGrants(page.items);
     } catch (e) {
       setError(String(e));
     }

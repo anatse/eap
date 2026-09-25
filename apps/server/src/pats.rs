@@ -28,14 +28,17 @@
 //! optional `kind`, routing to `auth::pat::create_agent` instead of the
 //! default human `create`.
 
-use crate::state::AppState;
-use crate::agent_run_grant_retention::{get_retention_days, set_retention_days, validate_retention_days};
-use axum::{
-    extract::{Path, State},
-    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
+use crate::agent_run_grant_retention::{
+    get_retention_days, set_retention_days, validate_retention_days,
 };
+use crate::state::AppState;
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use common::RepoId;
 use serde::{Deserialize, Serialize};
@@ -112,87 +115,316 @@ pub struct PatSummaryResponse {
     pub agent_run_id: Option<Uuid>,
 }
 
-impl From<auth::pat::PatSummary> for PatSummaryResponse {
-    fn from(pat: auth::pat::PatSummary) -> Self {
+#[derive(Debug, Deserialize)]
+pub struct ListPatsQuery {
+    /// `all`, `human`, or `agent_run`. Classification is by durable run binding,
+    /// not by the mutable/display-oriented token kind.
+    #[serde(default = "default_pat_source")]
+    pub source: String,
+    pub search: Option<String>,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+fn default_pat_source() -> String {
+    "all".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PatCursor {
+    created_at: DateTime<Utc>,
+    id: Uuid,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PatPageResponse {
+    pub items: Vec<PatSummaryResponse>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PatListingRow {
+    id: Uuid,
+    name: String,
+    kind: String,
+    created_at: DateTime<Utc>,
+    expires_at: Option<DateTime<Utc>>,
+    revoked_at: Option<DateTime<Utc>>,
+    scope_repo_ids: Option<Vec<Uuid>>,
+    scope_path_globs: Option<Vec<String>>,
+    scope_tool_allowlist: Option<Vec<String>>,
+    agent_run_id: Option<Uuid>,
+}
+
+impl From<PatListingRow> for PatSummaryResponse {
+    fn from(row: PatListingRow) -> Self {
         Self {
-            id: pat.id,
-            name: pat.name,
-            kind: pat.kind.as_str(),
-            created_at: pat.created_at,
-            expires_at: pat.expires_at,
-            revoked_at: pat.revoked_at,
-            repo_ids: pat.scope.repo_ids.map(|ids| ids.into_iter().map(|id| id.as_uuid()).collect()),
-            path_globs: pat.scope.path_globs,
-            tool_allowlist: pat.scope.tool_allowlist,
-            agent_run_id: pat.scope.agent_run_id,
+            id: row.id,
+            name: row.name,
+            kind: if row.kind == "agent" {
+                "agent"
+            } else {
+                "human"
+            },
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+            revoked_at: row.revoked_at,
+            repo_ids: row.scope_repo_ids,
+            path_globs: row.scope_path_globs,
+            tool_allowlist: row.scope_tool_allowlist,
+            agent_run_id: row.agent_run_id,
         }
     }
+}
+
+fn encode_pat_cursor(cursor: &PatCursor) -> Result<String, serde_json::Error> {
+    serde_json::to_vec(cursor).map(|json| URL_SAFE_NO_PAD.encode(json))
+}
+
+fn decode_pat_cursor(value: &str) -> Result<PatCursor, ()> {
+    let bytes = URL_SAFE_NO_PAD.decode(value).map_err(|_| ())?;
+    serde_json::from_slice(&bytes).map_err(|_| ())
+}
+
+async fn fetch_pat_page(
+    pool: &sqlx::PgPool,
+    subject: &str,
+    source: &str,
+    search: Option<&str>,
+    cursor: Option<&PatCursor>,
+    limit: u32,
+) -> Result<Vec<PatListingRow>, sqlx::Error> {
+    let query = match source {
+        "all" => sqlx::query_as::<_, PatListingRow>(
+            "SELECT id, name, kind, created_at, expires_at, revoked_at,
+                    scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id
+             FROM personal_access_token
+             WHERE subject = $1
+               AND ($2::text IS NULL OR position(lower($2) in lower(name)) > 0)
+               AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
+             ORDER BY created_at DESC, id DESC
+             LIMIT $5",
+        ),
+        "human" => sqlx::query_as::<_, PatListingRow>(
+            "SELECT id, name, kind, created_at, expires_at, revoked_at,
+                    scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id
+             FROM personal_access_token
+             WHERE subject = $1 AND agent_run_id IS NULL
+               AND ($2::text IS NULL OR position(lower($2) in lower(name)) > 0)
+               AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
+             ORDER BY created_at DESC, id DESC
+             LIMIT $5",
+        ),
+        "agent_run" => sqlx::query_as::<_, PatListingRow>(
+            "SELECT id, name, kind, created_at, expires_at, revoked_at,
+                    scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id
+             FROM personal_access_token
+             WHERE subject = $1 AND agent_run_id IS NOT NULL
+               AND ($2::text IS NULL OR position(lower($2) in lower(name)) > 0)
+               AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
+             ORDER BY created_at DESC, id DESC
+             LIMIT $5",
+        ),
+        _ => {
+            return Err(sqlx::Error::Protocol(
+                "invalid PAT source filter".to_string(),
+            ));
+        }
+    };
+    query
+        .bind(subject)
+        .bind(search)
+        .bind(cursor.map(|value| value.created_at))
+        .bind(cursor.map(|value| value.id))
+        .bind(i64::from(limit) + 1)
+        .fetch_all(pool)
+        .await
 }
 
 // Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
-async fn authenticate_caller(state: &AppState, headers: &HeaderMap) -> Result<auth::Claims, Response> {
-    let Some(token) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) else {
+async fn authenticate_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<auth::Claims, Response> {
+    let Some(token) = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
         return Err((StatusCode::UNAUTHORIZED, "missing Bearer token").into_response());
     };
-    state.identity_provider.verify_token(token).await.map_err(|e| {
-        tracing::warn!(error = %e, "JWT verification failed on a /pats route");
-        (StatusCode::UNAUTHORIZED, "invalid token").into_response()
-    })
+    state
+        .identity_provider
+        .verify_token(token)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "JWT verification failed on a /pats route");
+            (StatusCode::UNAUTHORIZED, "invalid token").into_response()
+        })
 }
 
-pub async fn create_pat(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreatePatRequest>) -> Response {
+pub async fn create_pat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreatePatRequest>,
+) -> Response {
     let claims = match authenticate_caller(&state, &headers).await {
         Ok(claims) => claims,
         Err(response) => return response,
     };
 
-    let kind = match req.kind.as_deref().map(auth::pat::TokenKind::parse).transpose() {
+    let kind = match req
+        .kind
+        .as_deref()
+        .map(auth::pat::TokenKind::parse)
+        .transpose()
+    {
         Ok(kind) => kind.unwrap_or(auth::pat::TokenKind::Human),
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    let scope_requested = req.repo_ids.is_some() || req.path_globs.is_some() || req.tool_allowlist.is_some();
+    let scope_requested =
+        req.repo_ids.is_some() || req.path_globs.is_some() || req.tool_allowlist.is_some();
     if scope_requested && kind == auth::pat::TokenKind::Human {
-        return (StatusCode::BAD_REQUEST, "repo_ids/path_globs/tool_allowlist are only valid alongside kind: \"agent\"").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            "repo_ids/path_globs/tool_allowlist are only valid alongside kind: \"agent\"",
+        )
+            .into_response();
     }
     let mint = match kind {
-        auth::pat::TokenKind::Human => auth::pat::create(&state.db_pool, &claims.subject, &req.name, req.expires_at).await,
+        auth::pat::TokenKind::Human => {
+            auth::pat::create(&state.db_pool, &claims.subject, &req.name, req.expires_at).await
+        }
         auth::pat::TokenKind::Agent if scope_requested => {
             let scope = auth::pat::AgentScope {
-                repo_ids: req.repo_ids.map(|ids| ids.into_iter().map(RepoId::new).collect()),
+                repo_ids: req
+                    .repo_ids
+                    .map(|ids| ids.into_iter().map(RepoId::new).collect()),
                 path_globs: req.path_globs,
                 tool_allowlist: req.tool_allowlist,
                 agent_run_id: None,
             };
-            auth::pat::create_agent_scoped(&state.db_pool, &claims.subject, &req.name, req.expires_at, scope).await
+            auth::pat::create_agent_scoped(
+                &state.db_pool,
+                &claims.subject,
+                &req.name,
+                req.expires_at,
+                scope,
+            )
+            .await
         }
-        auth::pat::TokenKind::Agent => auth::pat::create_agent(&state.db_pool, &claims.subject, &req.name, req.expires_at).await,
+        auth::pat::TokenKind::Agent => {
+            auth::pat::create_agent(&state.db_pool, &claims.subject, &req.name, req.expires_at)
+                .await
+        }
     };
 
     match mint {
-        Ok(issued) => (StatusCode::CREATED, Json(PatResponse { id: issued.id, token: issued.token })).into_response(),
+        Ok(issued) => (
+            StatusCode::CREATED,
+            Json(PatResponse {
+                id: issued.id,
+                token: issued.token,
+            }),
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!(error = %e, subject = %claims.subject, "failed to mint PAT");
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed to create personal access token").into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to create personal access token",
+            )
+                .into_response()
         }
     }
 }
 
-pub async fn list_pats(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn list_pats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListPatsQuery>,
+) -> Response {
     let claims = match authenticate_caller(&state, &headers).await {
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    match auth::pat::list_for_subject(&state.db_pool, &claims.subject).await {
-        Ok(pats) => Json(pats.into_iter().map(PatSummaryResponse::from).collect::<Vec<_>>()).into_response(),
+    if !matches!(query.source.as_str(), "all" | "human" | "agent_run") {
+        return (
+            StatusCode::BAD_REQUEST,
+            "source must be all, human, or agent_run",
+        )
+            .into_response();
+    }
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return (StatusCode::BAD_REQUEST, "limit must be between 1 and 100").into_response();
+    }
+    let search = query
+        .search
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if search
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 200)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "search must be at most 200 characters",
+        )
+            .into_response();
+    }
+    let cursor = match query.cursor.as_deref().map(decode_pat_cursor).transpose() {
+        Ok(cursor) => cursor,
+        Err(_) => return (StatusCode::BAD_REQUEST, "invalid cursor").into_response(),
+    };
+    let result = fetch_pat_page(
+        &state.db_pool,
+        &claims.subject,
+        &query.source,
+        search.as_deref(),
+        cursor.as_ref(),
+        limit,
+    )
+    .await;
+    match result {
+        Ok(mut pats) => {
+            let has_more = pats.len() > limit as usize;
+            if has_more {
+                pats.truncate(limit as usize);
+            }
+            let next_cursor = if has_more {
+                pats.last().and_then(|pat| {
+                    encode_pat_cursor(&PatCursor {
+                        created_at: pat.created_at,
+                        id: pat.id,
+                    })
+                    .ok()
+                })
+            } else {
+                None
+            };
+            Json(PatPageResponse {
+                items: pats.into_iter().map(PatSummaryResponse::from).collect(),
+                next_cursor,
+            })
+            .into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, subject = %claims.subject, "failed to list PATs");
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed to list personal access tokens").into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to list personal access tokens",
+            )
+                .into_response()
         }
     }
 }
 
-pub async fn get_agent_run_retention(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn get_agent_run_retention(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
     let claims = match authenticate_caller(&state, &headers).await {
         Ok(claims) => claims,
         Err(response) => return response,
@@ -201,7 +433,11 @@ pub async fn get_agent_run_retention(State(state): State<AppState>, headers: Hea
         Ok(retention_days) => Json(AgentRunRetentionResponse { retention_days }).into_response(),
         Err(error) => {
             tracing::error!(%error, subject = %claims.subject, "failed to read Agent Run grant retention setting");
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed to read Agent Run grant retention setting").into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to read Agent Run grant retention setting",
+            )
+                .into_response()
         }
     }
 }
@@ -222,12 +458,20 @@ pub async fn set_agent_run_retention(
         Ok(retention_days) => Json(AgentRunRetentionResponse { retention_days }).into_response(),
         Err(error) => {
             tracing::error!(%error, subject = %claims.subject, "failed to update Agent Run grant retention setting");
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed to update Agent Run grant retention setting").into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to update Agent Run grant retention setting",
+            )
+                .into_response()
         }
     }
 }
 
-pub async fn revoke_pat(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Response {
+pub async fn revoke_pat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
     let claims = match authenticate_caller(&state, &headers).await {
         Ok(claims) => claims,
         Err(response) => return response,
@@ -246,7 +490,11 @@ pub async fn revoke_pat(State(state): State<AppState>, headers: HeaderMap, Path(
         Ok(binding) => binding,
         Err(error) => {
             tracing::error!(%error, %id, subject = %claims.subject, "failed to inspect PAT Agent Run binding before revoke");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to inspect personal access token").into_response();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to inspect personal access token",
+            )
+                .into_response();
         }
     };
     match auth::pat::revoke(&state.db_pool, id, &claims.subject).await {
@@ -270,7 +518,106 @@ pub async fn revoke_pat(State(state): State<AppState>, headers: HeaderMap, Path(
         Err(common::Error::NotFound(_)) => (StatusCode::NOT_FOUND, "PAT not found").into_response(),
         Err(e) => {
             tracing::error!(error = %e, subject = %claims.subject, "failed to revoke PAT");
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed to revoke personal access token").into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to revoke personal access token",
+            )
+                .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+mod pagination_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn source_search_and_cursor_are_applied_in_postgres_without_gaps_or_duplicates() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = format!("pat-list-{}", Uuid::new_v4());
+        let other_subject = format!("pat-list-other-{}", Uuid::new_v4());
+        let first = auth::pat::create(&pool, &subject, "Needle Alpha", None)
+            .await
+            .unwrap();
+        let second = auth::pat::create(&pool, &subject, "Beta", None)
+            .await
+            .unwrap();
+        let outsider = auth::pat::create(&pool, &other_subject, "Needle outsider", None)
+            .await
+            .unwrap();
+
+        let repo_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id)
+            .bind(format!("pat-list-{}", Uuid::new_v4()))
+            .bind("/tmp/pat-list-test")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness) VALUES ($1, $2, $3, 'human', 'test')")
+            .bind(run_id)
+            .bind(repo_id)
+            .bind(&subject)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let run_grant = auth::pat::create_agent_scoped_for_run(
+            &pool,
+            &subject,
+            "Run Grant",
+            None,
+            auth::pat::AgentScope::default(),
+            run_id,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE personal_access_token SET created_at = CASE id WHEN $1 THEN now() - interval '3 seconds' WHEN $2 THEN now() - interval '2 seconds' ELSE now() - interval '1 second' END WHERE id = ANY($3)")
+            .bind(first.id)
+            .bind(second.id)
+            .bind(vec![first.id, second.id, run_grant.id, outsider.id])
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let human = fetch_pat_page(&pool, &subject, "human", None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(human.len(), 2);
+        assert!(human.iter().all(|pat| pat.agent_run_id.is_none()));
+        let run_bound = fetch_pat_page(&pool, &subject, "agent_run", None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(run_bound.len(), 1);
+        assert_eq!(run_bound[0].id, run_grant.id);
+        let matching = fetch_pat_page(&pool, &subject, "all", Some("nEeDlE"), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            matching.iter().map(|pat| pat.id).collect::<Vec<_>>(),
+            vec![first.id]
+        );
+
+        let mut page_one = fetch_pat_page(&pool, &subject, "all", None, None, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            page_one.len(),
+            3,
+            "fetches one lookahead row to determine whether another page exists"
+        );
+        page_one.truncate(2);
+        let cursor = PatCursor {
+            created_at: page_one[1].created_at,
+            id: page_one[1].id,
+        };
+        let page_two = fetch_pat_page(&pool, &subject, "all", None, Some(&cursor), 2)
+            .await
+            .unwrap();
+        assert_eq!(page_two.len(), 1);
+        assert_ne!(page_one[0].id, page_one[1].id);
+        assert!(!page_one.iter().any(|pat| pat.id == page_two[0].id));
+        assert!(!page_one.iter().any(|pat| pat.id == outsider.id));
     }
 }
