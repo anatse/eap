@@ -151,4 +151,5 @@
     <include file="0135-model-catalog-skillset.sql" relativeToChangelogFile="true"/>
     <include file="0136-agent-run-grant-retention.sql" relativeToChangelogFile="true"/>
     <include file="0137-agent-run-source.sql" relativeToChangelogFile="true"/>
+    <include file="0138-conversation-proposal-request.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
