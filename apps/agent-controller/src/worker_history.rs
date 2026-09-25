@@ -75,9 +75,12 @@ fn quote(label: &str, text: &str) -> String {
 fn render_turn(turn: &HistoryTurn) -> String {
     let mut block = quote("Q", &turn.question);
     block.push('\n');
-    block.push_str(&quote("A", &turn.answer));
-    if !turn.grounded {
-        block.push_str("\n> (that answer was not backed by sources)");
+    if turn.grounded {
+        block.push_str(&quote("A", &turn.answer));
+    } else {
+        // What a model wrote without a basis is not quoted: a small model copies an
+        // invented requirement key or path from it into its next search.
+        block.push_str("> A: (no verified answer was given to this question; the text of that attempt is not quoted)");
     }
     let references: Vec<&str> = turn.sources.iter().filter_map(|s| s["reference"].as_str()).take(HISTORY_MAX_SOURCES_PER_TURN).collect();
     if !references.is_empty() {
@@ -214,12 +217,35 @@ mod tests {
         assert!(rendered.chars <= 300, "{}", rendered.chars);
     }
 
+    /// Live stand 2026-09-25: a 1.5B model's answer with no basis named an invented
+    /// requirement key; quoted in the next turn, the key was copied into a new search.
+    /// A turn that was not backed by sources is the question and a note, not the
+    /// model's words.
     #[test]
-    fn an_answer_that_had_no_sources_says_so_in_the_quotation() {
-        let mut t = turn("q", "a");
+    fn a_turn_without_a_basis_is_the_question_and_a_note_not_the_models_text() {
+        let mut t = turn("Which requirement covers rights?", "It is REQ-INVENTED-999 in the spec.");
         t.grounded = false;
         t.sources.clear();
-        assert!(render_history(&[t], 1000, "now").unwrap().prompt.contains("not backed by sources"));
+        let prompt = render_history(&[t], 1000, "now").unwrap().prompt;
+        assert!(prompt.contains("> Q: Which requirement covers rights?"), "{prompt}");
+        assert!(prompt.contains("no verified answer"), "{prompt}");
+        assert!(!prompt.contains("REQ-INVENTED-999"), "{prompt}");
+    }
+
+    #[test]
+    fn a_turn_with_a_basis_is_quoted_with_its_answer_and_sources_as_before() {
+        let prompt = render_history(&[turn("Where?", "It is in a.rs.")], 1000, "now").unwrap().prompt;
+        assert!(prompt.contains("> A: It is in a.rs.") && prompt.contains("Sources it named: a.rs"), "{prompt}");
+        assert!(!prompt.contains("no verified answer"), "{prompt}");
+    }
+
+    #[test]
+    fn an_unbacked_turn_stays_in_the_history_so_the_next_question_knows_there_was_no_answer() {
+        let mut t = turn("first", "invented");
+        t.grounded = false;
+        let rendered = render_history(&[t, turn("second", "ok")], 1000, "now").unwrap();
+        assert_eq!(rendered.included, 2);
+        assert!(rendered.prompt.contains("> Q: first"), "{}", rendered.prompt);
     }
 
     #[test]
