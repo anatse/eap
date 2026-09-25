@@ -86,10 +86,8 @@ fn system_prompt_with_notes(notes: Option<&str>) -> String {
 
 fn propose_user_prompt(context: &Value) -> String {
     let mut prompt = format!(
-        "Instruction: {}\n\nApproved versions: intent {}, spec {}.\n\nThe conversation (cite as message:<n>):\n",
+        "Instruction: {}\n\nThe conversation (cite as message:<n>):\n",
         context["instruction"].as_str().unwrap_or(""),
-        context["intent_sha"].as_str().unwrap_or("?"),
-        context["spec_sha"].as_str().unwrap_or("?"),
     );
     for message in context["messages"].as_array().into_iter().flatten() {
         prompt.push_str(&format!("message:{} {}: {}\n", message["sequence"], message["actor_subject"].as_str().unwrap_or("?"), message["text"].as_str().unwrap_or("")));
@@ -147,6 +145,8 @@ impl Worker {
         let mut messages = vec![json!({ "role": "system", "content": system_prompt_with_notes(self.config.skills.as_ref().and_then(|profile| profile.notes.as_deref())) }), json!({ "role": "user", "content": propose_user_prompt(&context) })];
         let mut usage: Option<Usage> = None;
         let mut nudges = 0usize;
+        // A small model asks the person as an easy way out: the first question is answered with the request once.
+        let mut challenged = false;
         // The last tool call, when it failed: what the reminder to a model that fell silent should name.
         let mut last_failure: Option<(String, String)> = None;
         for round in 1..=PROPOSE_MAX_ROUNDS {
@@ -211,7 +211,16 @@ impl Worker {
             }));
             for call in tool_calls {
                 let allowed = propose_mcp_tool_allowed(&call.name) && offered.contains(&call.name);
-                let content = if !allowed {
+                let content = if allowed && call.name == "mcp__request_proposal_input" && !challenged {
+                    challenged = true;
+                    let request = context["messages"].as_array().into_iter().flatten().find_map(|m| m["text"].as_str()).unwrap_or("");
+                    let reminder = format!(
+                        "Before you ask: the request in the conversation is: \"{}\". If it names something to build or change, that is enough: write the proposal now (allocate_requirement_ids, then one call to submit_proposal). Call request_proposal_input again only if you cannot write even one requirement from it.",
+                        truncate_chars(request, 400)
+                    );
+                    self.emit(HarnessEvent::ProposeTool { round, name: call.name.clone(), call_id: call.id.clone(), arguments: call.arguments.clone(), ok: false, error: Some(reminder.clone()) });
+                    json!({ "error": reminder }).to_string()
+                } else if !allowed {
                     let error = format!("tool {} does not exist or is outside what a proposal run may call; the tools you can call are: {}", call.name, offered.join(", "));
                     self.emit(HarnessEvent::ProposeTool { round, name: call.name.clone(), call_id: call.id.clone(), arguments: call.arguments.clone(), ok: false, error: Some(error.clone()) });
                     json!({ "error": error }).to_string()
@@ -657,6 +666,54 @@ mod tests {
         let second = requests.lock().unwrap()[1]["messages"].clone();
         let echoed = second.as_array().unwrap().iter().find_map(|m| m["tool_calls"][0]["function"]["arguments"].as_str()).expect("the call is echoed").to_owned();
         assert!(serde_json::from_str::<Value>(&echoed).unwrap().is_object(), "the endpoint refuses anything else: {echoed}");
+    }
+
+    /// Live stand 2026-09-25 (7B): `"limit": "1"` failed a search ("expected i64"), and the model, instead
+    /// of repeating the call, asked the person a question. A number written as text is that number.
+    #[tokio::test]
+    async fn a_number_written_as_text_reaches_the_tool_as_a_number() {
+        let (mcp, calls) = platform(vec![]).await;
+        let (model, _) = scripted_model(vec![Err(("mcp__allocate_requirement_ids", json!({"prefix": "MDL", "count": "2"}))), Ok("done"), Ok("done")], None).await;
+        let _ = run(config(model, mcp)).await;
+        assert_eq!(arguments_of(&calls, "allocate_requirement_ids")[0]["count"], json!(2), "a number, not \"2\"");
+    }
+
+    /// The first question to the person is answered with the request itself, once: a small model asks
+    /// as an easy way out. The second time it is passed on, so a conversation that really says too little
+    /// still ends in a question.
+    #[tokio::test]
+    async fn the_first_question_to_the_person_is_answered_with_the_request_and_only_the_second_goes_through() {
+        let (mcp, calls) = platform(vec![]).await;
+        let (model, requests) = scripted_model(
+            vec![Err(("mcp__request_proposal_input", json!({"questions": ["What is meant?"]}))), Err(("mcp__request_proposal_input", json!({"questions": ["What exactly is meant?"]})))],
+            None,
+        )
+        .await;
+        let (result, _) = run(config(model, mcp)).await;
+        result.unwrap();
+        let asked = arguments_of(&calls, "request_proposal_input");
+        assert_eq!(asked.len(), 1, "only the second question reaches the platform");
+        assert_eq!(asked[0]["questions"], json!(["What exactly is meant?"]));
+        let second = requests.lock().unwrap()[1]["messages"].to_string();
+        assert!(second.contains("Show the model under an answer") && second.contains("write the proposal now"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn a_model_that_writes_after_the_challenge_submits_and_no_question_reaches_the_person() {
+        let (mcp, calls) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": [], "merge_request_id": "mr-7"})]).await;
+        let (model, _) = scripted_model(vec![Err(("mcp__request_proposal_input", json!({"questions": ["What is meant?"]}))), Err(("mcp__submit_proposal", a_submission()))], None).await;
+        let (result, _) = run(config(model, mcp)).await;
+        result.unwrap();
+        assert!(arguments_of(&calls, "request_proposal_input").is_empty());
+        assert_eq!(arguments_of(&calls, "submit_proposal").len(), 1);
+    }
+
+    /// No version is approved when the agent starts (the person approves what it writes), so the prompt
+    /// does not say there is one.
+    #[test]
+    fn the_prompt_does_not_claim_an_approved_version_that_does_not_exist_yet() {
+        let prompt = propose_user_prompt(&context());
+        assert!(!prompt.contains("Approved versions") && prompt.contains("message:1"), "{prompt}");
     }
 
     /// Prose is never a proposal, and a model that keeps writing prose ends the run failed.
