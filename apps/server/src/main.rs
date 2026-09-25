@@ -5995,15 +5995,48 @@ rules:
         let fixture = proposal_fixture(true).await;
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
         let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id).await.unwrap();
+        let profile_slug = format!("grant-test-{}", Uuid::new_v4().simple());
+        let profile_entity_id = Uuid::new_v4();
+        let profile_org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1")
+            .bind(fixture.repo_id.as_uuid())
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'profile', $3, 1, $4)")
+            .bind(profile_entity_id)
+            .bind(profile_org_id)
+            .bind(&profile_slug)
+            .bind(&fixture.subject)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, $2, $3)")
+            .bind(profile_entity_id)
+            .bind(serde_json::json!({"allowed_tools": ["allocate_requirement_ids", "list_conversation_events"]}))
+            .bind(&fixture.subject)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
         let write_git = |repo: RepoId| serde_json::json!({ "repo_id": repo.as_uuid(), "new_branch": "agent/x", "files": [{"path": "src/x.rs", "content": "x\n"}], "message": "m", "author_name": "a", "author_email": "a@example.com" });
 
         // Over MCP.
         let sid = mcp_initialize(&fixture.app).await;
-        let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
+        let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id, "profile_id": profile_slug.clone(), "profile_version": 1 })).await;
+        let mcp_run = &made["result"]["structuredContent"];
+        let mcp_run_id = Uuid::parse_str(mcp_run["id"].as_str().unwrap()).unwrap();
+        let mcp_grant_id = Uuid::parse_str(mcp_run["grant_id"].as_str().unwrap()).unwrap();
+        let linked_mcp_grant: Option<Uuid> = sqlx::query_scalar("SELECT agent_run_id FROM personal_access_token WHERE id = $1")
+            .bind(mcp_grant_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(linked_mcp_grant, Some(mcp_run_id), "MCP's child grant is permanently linked to its run");
         let grant = format!("Bearer {}", made["result"]["structuredContent"]["grant_token"].as_str().unwrap_or_else(|| panic!("{made}")));
         let sid = mcp_initialize(&fixture.app).await;
         let refused = mcp_call_tool(&fixture.app, &sid, Some(&grant), "propose_file_change", write_git(fixture.repo_id)).await;
         assert!(refused["error"]["message"].as_str().is_some_and(|m| m.contains("tool allowlist")), "{refused}");
+        let profile_narrowed = mcp_call_tool(&fixture.app, &sid, Some(&grant), "get_file_content", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "path": "seed.txt" })).await;
+        assert!(profile_narrowed["error"]["message"].as_str().is_some_and(|m| m.contains("tool allowlist")), "the exact profile version narrows the proposal-task scope: {profile_narrowed}");
         let sid = mcp_initialize(&fixture.app).await;
         let ids = mcp_call_tool(&fixture.app, &sid, Some(&grant), "allocate_requirement_ids", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "prefix": "TST", "count": 2 })).await;
         assert_eq!(output(&ids)["ids"].as_array().unwrap().len(), 2, "{ids}");
@@ -6016,12 +6049,22 @@ rules:
 
         // Over REST, the way the controller makes runs.
         let human = authenticated_as(&fixture.pool, &fixture.subject).await;
-        let (status, run) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{}/agent-runs", fixture.repo_id), serde_json::json!({ "harness": "managed", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
+        let (status, run) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{}/agent-runs", fixture.repo_id), serde_json::json!({ "harness": "managed", "agent_task_id": task.id, "repository_change_id": operations.id, "profile_id": profile_slug, "profile_version": 1 })).await;
         assert_eq!(status, StatusCode::CREATED, "{run}");
+        let rest_run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+        let rest_grant_id = Uuid::parse_str(run["grant_id"].as_str().unwrap()).unwrap();
+        let linked_rest_grant: Option<Uuid> = sqlx::query_scalar("SELECT agent_run_id FROM personal_access_token WHERE id = $1")
+            .bind(rest_grant_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(linked_rest_grant, Some(rest_run_id), "REST's child grant is permanently linked to its run");
         let rest_grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("{run}")));
         let sid = mcp_initialize(&fixture.app).await;
         let refused = mcp_call_tool(&fixture.app, &sid, Some(&rest_grant), "propose_file_change", write_git(fixture.repo_id)).await;
         assert!(refused["error"]["message"].as_str().is_some_and(|m| m.contains("tool allowlist")), "{refused}");
+        let profile_narrowed = mcp_call_tool(&fixture.app, &sid, Some(&rest_grant), "get_file_content", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "path": "seed.txt" })).await;
+        assert!(profile_narrowed["error"]["message"].as_str().is_some_and(|m| m.contains("tool allowlist")), "REST must apply the same exact-profile tool restriction: {profile_narrowed}");
 
         // The run of a task that is not a proposal keeps its ordinary scope.
         let sid = mcp_initialize(&fixture.app).await;

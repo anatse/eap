@@ -505,46 +505,89 @@ pub async fn create_agent_run(
     if request.profile_id.is_some() != request.profile_version.is_some() {
         return (StatusCode::BAD_REQUEST, "profile_id and profile_version must be provided together").into_response();
     }
-    if let (Some(profile_id), Some(profile_version)) = (&request.profile_id, request.profile_version) {
+    let profile_allowed_tools = if let (Some(profile_id), Some(profile_version)) = (&request.profile_id, request.profile_version) {
         if profile_id.trim().is_empty() || profile_version <= 0 {
             return (StatusCode::BAD_REQUEST, "profile_id must not be empty and profile_version must be positive").into_response();
         }
-        let profile_exists: bool = match sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id WHERE e.org_id = (SELECT org_id FROM repository WHERE id = $1) AND e.kind = 'profile' AND e.slug = $2 AND v.version = $3)")
-            .bind(id)
-            .bind(profile_id)
-            .bind(profile_version)
-            .fetch_optional(&state.db_pool)
-            .await
-        {
-            Ok(Some(exists)) => exists,
-            Ok(None) => false,
-            Err(error) => return error_response(Error::Other(format!("failed to validate Agent Run profile attribution: {error}"))),
-        };
-        if !profile_exists {
-            return (StatusCode::BAD_REQUEST, "profile does not exist at the requested version in the repository organization").into_response();
+        match agentgw::profile_allowed_tools_for_run(&state.db_pool, repo_id, profile_id, profile_version).await {
+            Ok(Some(tools)) => Some(tools),
+            Ok(None) => return (StatusCode::BAD_REQUEST, "profile does not exist at the requested version in the repository organization").into_response(),
+            Err(error) => return error_response(Error::Other(format!("failed to load Agent Run profile grant: {error}"))),
         }
-    }
+    } else {
+        None
+    };
     if let Err(error) = validate_links(&state, repo_id, &request, &claims.subject).await {
         return error_response(error);
     }
     let kind = token_kind(&state, &headers).await;
     let subject = claims.subject.clone();
     let task_tags = match request.agent_task_id {
-        Some(task_id) => state.agent_tasks.get(task_id).await.map(|task| task.skill_tags).unwrap_or_default(),
+        Some(task_id) => match state.agent_tasks.get(task_id).await {
+            Ok(task) => task.skill_tags,
+            Err(error) => return error_response(error),
+        },
         None => Vec::new(),
     };
-    let grant = match auth::pat::create_agent_scoped(
-        &state.db_pool,
-        &subject,
-        &format!("agent-run-{}", request.harness),
-        Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-        agentgw::run_scope_for_task(repo_id, &claims.agent_scope, &task_tags),
-    )
-    .await
+    let grant_scope = agentgw::run_scope_for_task(
+        repo_id,
+        &claims.agent_scope,
+        &task_tags,
+        profile_allowed_tools.as_deref(),
+    );
+    if grant_scope.repo_ids.as_ref().is_some_and(Vec::is_empty)
+        || grant_scope.tool_allowlist.as_ref().is_some_and(Vec::is_empty)
     {
-        Ok(grant) => grant,
-        Err(error) => return error_response(error),
+        return (StatusCode::FORBIDDEN, "the profile, task, and caller scopes have no permitted tools or repository in common").into_response();
+    }
+    // Compute the same platform-owned risk inputs used by MCP before creating
+    // either the run or its child grant. REST and MCP must not mint materially
+    // different execution scopes for the same profile/task.
+    let repository_count = if let Some(system_id) = request.system_id {
+        match sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM system_repository WHERE system_id = $1",
+        )
+        .bind(system_id)
+        .fetch_one(&state.db_pool)
+        .await
+        {
+            Ok(count) => count.max(1) as u32,
+            Err(error) => return error_response(Error::Other(format!("failed to inspect Agent Run repository scope: {error}"))),
+        }
+    } else {
+        1
     };
+    let default_branch = match state.git_backend.resolve_head(repo_id).await {
+        Ok(branch) => branch,
+        Err(error) => return error_response(Error::Other(format!("failed to inspect target branch for risk policy: {error}"))),
+    };
+    let effective_rules = match state.branch_protection.list_effective_rules(repo_id).await {
+        Ok(rules) => rules,
+        Err(error) => return error_response(Error::Other(format!("failed to inspect branch policy for risk evaluation: {error}"))),
+    };
+    let target_ref = default_branch.as_deref().map(|branch| format!("refs/heads/{branch}"));
+    let matched_rule = target_ref.as_deref().and_then(|ref_name| metadata::matching_rule(&effective_rules, ref_name));
+    let risk_facts = RiskFacts {
+        repository_count,
+        // The concrete write ref is known only when an operation is evaluated.
+        protected_branch: false,
+        required_check_count: matched_rule.map(|rule| rule.required_check_contexts.len() as u32).unwrap_or(0),
+        required_check_contexts: matched_rule.map(|rule| rule.required_check_contexts.clone()).unwrap_or_default(),
+        ..RiskFacts::default()
+    };
+    let mut risk_decision = metadata::evaluate_risk(&risk_facts);
+    if risk_decision.risk_class != metadata::RiskClass::High {
+        risk_decision.allowed_path_globs = match state.agent_run_path_policy.resolve_for(
+            repo_id,
+            &state.agent_run_path_policy_config.allowed_path_globs,
+        ).await {
+            Ok(resolved) => resolved.allowed_path_globs,
+            Err(error) => {
+                tracing::warn!(%error, %repo_id, "failed to resolve repository Agent Run path policy, falling back to the deployment default");
+                state.agent_run_path_policy_config.allowed_path_globs.clone()
+            }
+        };
+    }
     let run = NewAgentRun {
         id: Uuid::new_v4(),
         repo_id,
@@ -555,7 +598,7 @@ pub async fn create_agent_run(
         parent_run_id: request.parent_run_id,
         subject: subject.clone(),
         token_kind: kind.to_string(),
-        harness: request.harness,
+        harness: request.harness.clone(),
         provider: request.provider,
         model_id: request.model_id,
         profile_id: request.profile_id,
@@ -563,8 +606,28 @@ pub async fn create_agent_run(
     };
     let run = match state.agent_runs.create(run).await {
         Ok(run) => run,
+        Err(error) => return error_response(error),
+    };
+    let grant = match auth::pat::create_agent_scoped_for_run(
+        &state.db_pool,
+        &subject,
+        &format!("agent-run-{}", request.harness),
+        Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        grant_scope,
+        run.id,
+    )
+    .await
+    {
+        Ok(grant) => grant,
         Err(error) => {
-            let _ = auth::pat::revoke(&state.db_pool, grant.id, &subject).await;
+            let _ = state.agent_runs.transition(
+                run.id,
+                &subject,
+                AgentRunStatus::Failed,
+                Some("failed to mint the run-scoped grant"),
+                Some("grant_creation_failed"),
+                &metadata::AgentRunUsageReport::default(),
+            ).await;
             return error_response(error);
         }
     };
@@ -573,24 +636,6 @@ pub async fn create_agent_run(
     // write; without this row the first write fails with "no persisted risk
     // policy decision", leaving a real managed coding run unable to publish
     // its already-created commit.
-    let repository_count = if let Some(system_id) = request.system_id {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM system_repository WHERE system_id = $1",
-        )
-        .bind(system_id)
-        .fetch_one(&state.db_pool)
-        .await
-        .map_err(|error| Error::Other(format!("failed to inspect Agent Run repository scope: {error}")))
-        .unwrap_or(1)
-        .max(1) as u32
-    } else {
-        1
-    };
-    let risk_facts = RiskFacts {
-        repository_count,
-        ..RiskFacts::default()
-    };
-    let risk_decision = metadata::evaluate_risk(&risk_facts);
     let policy_decision_id = Uuid::new_v4();
     let facts_json = match serde_json::to_value(&risk_facts) {
         Ok(value) => value,

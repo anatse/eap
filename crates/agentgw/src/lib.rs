@@ -6035,7 +6035,12 @@ pub fn pilot_agent_run_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) ->
         Some(requested) => Some(AGENT_RUN_TOOLS.iter().filter(|tool| requested.iter().any(|item| item == **tool)).map(|tool| (*tool).to_string()).collect()),
         None => Some(AGENT_RUN_TOOLS.iter().map(|tool| (*tool).to_string()).collect()),
     };
-    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist, agent_run_id: None }
+    let repo_ids = match &caller.repo_ids {
+        Some(requested) if requested.iter().any(|id| *id == repo_id) => vec![repo_id],
+        Some(_) => Vec::new(),
+        None => vec![repo_id],
+    };
+    auth::pat::AgentScope { repo_ids: Some(repo_ids), path_globs: caller.path_globs.clone(), tool_allowlist, agent_run_id: None }
 }
 
 /// A continuation worker receives only the tools needed to inspect its
@@ -6080,12 +6085,56 @@ pub fn pilot_proposal_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> 
 /// The scope of a run's grant follows what its task is, decided by the platform from the task's
 /// own tags and never from a request of the caller: a task that asks for a proposal gets the
 /// proposal scope, anything else the ordinary run scope.
-pub fn run_scope_for_task(repo_id: RepoId, caller: &auth::pat::AgentScope, task_tags: &[String]) -> auth::pat::AgentScope {
-    if task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose")) {
+pub fn run_scope_for_task(
+    repo_id: RepoId,
+    caller: &auth::pat::AgentScope,
+    task_tags: &[String],
+    profile_allowed_tools: Option<&[String]>,
+) -> auth::pat::AgentScope {
+    let mut scope = if task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose")) {
         pilot_proposal_scope(repo_id, caller)
     } else {
         pilot_agent_run_scope(repo_id, caller)
+    };
+    if let (Some(profile_tools), Some(granted_tools)) = (profile_allowed_tools, &mut scope.tool_allowlist) {
+        granted_tools.retain(|tool| profile_tools.iter().any(|allowed| allowed == tool));
     }
+    scope
+}
+
+/// Returns the tool ceiling from the exact immutable profile version recorded
+/// on a run. Missing `allowed_tools` is treated as an empty allowlist (never as
+/// an implicit wildcard); `None` means the run has no profile attribution.
+pub async fn profile_allowed_tools_for_run(
+    pool: &PgPool,
+    repo_id: RepoId,
+    profile_id: &str,
+    profile_version: i32,
+) -> Result<Option<Vec<String>>, sqlx::Error> {
+    let body: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT v.body
+           FROM catalog_entity e
+           JOIN catalog_entity_version v ON v.entity_id = e.id
+           JOIN repository r ON r.org_id = e.org_id
+          WHERE r.id = $1 AND e.kind = 'profile' AND e.slug = $2 AND v.version = $3
+          LIMIT 1",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(profile_id.trim())
+    .bind(profile_version)
+    .fetch_optional(pool)
+    .await?;
+    Ok(body.map(|body| {
+        body.get("allowed_tools")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|tool| !tool.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }))
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -9959,21 +10008,20 @@ impl AgentGateway {
         if params.profile_id.is_some() != params.profile_version.is_some() {
             return Err(McpError::invalid_request("profile_id and profile_version must be provided together", None));
         }
-        if let (Some(profile_id), Some(profile_version)) = (&params.profile_id, params.profile_version) {
+        let profile_allowed_tools = if let (Some(profile_id), Some(profile_version)) = (&params.profile_id, params.profile_version) {
             if profile_id.trim().is_empty() || profile_version <= 0 {
                 return Err(McpError::invalid_request("profile_id must not be empty and profile_version must be positive", None));
             }
-            let profile_exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id WHERE e.org_id = (SELECT org_id FROM repository WHERE id = $1) AND e.kind = 'profile' AND e.slug = $2 AND v.version = $3)")
-                .bind(repo_id.as_uuid())
-                .bind(profile_id)
-                .bind(profile_version)
-                .fetch_one(&self.db_pool)
+            match profile_allowed_tools_for_run(&self.db_pool, repo_id, profile_id, profile_version)
                 .await
-                .map_err(|error| McpError::internal_error(format!("failed to validate Agent Run profile attribution: {error}"), None))?;
-            if !profile_exists {
-                return Err(McpError::invalid_request("profile does not exist at the requested version in the repository organization", None));
+                .map_err(|error| McpError::internal_error(format!("failed to load Agent Run profile grant: {error}"), None))?
+            {
+                Some(tools) => Some(tools),
+                None => return Err(McpError::invalid_request("profile does not exist at the requested version in the repository organization", None)),
             }
-        }
+        } else {
+            None
+        };
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
         if let Some(parent_id) = params.parent_run_id {
             let parent = self.agent_runs.get(parent_id).await.map_err(Self::map_agent_run_error)?;
@@ -10015,6 +10063,23 @@ impl AgentGateway {
             ..RiskFacts::default()
         };
         let risk_decision = self.apply_agent_run_path_policy(metadata::evaluate_risk(&risk_facts), repo_id).await;
+        let task_tags = match params.agent_task_id {
+            Some(task_id) => self.agent_tasks.get(task_id).await
+                .map_err(|error| McpError::internal_error(format!("failed to load Agent Run task scope: {error}"), None))?
+                .skill_tags,
+            None => Vec::new(),
+        };
+        let grant_scope = run_scope_for_task(
+            repo_id,
+            &claims.agent_scope,
+            &task_tags,
+            profile_allowed_tools.as_deref(),
+        );
+        if grant_scope.repo_ids.as_ref().is_some_and(Vec::is_empty)
+            || grant_scope.tool_allowlist.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(McpError::invalid_request("the profile, task, and caller scopes have no permitted tools or repository in common", None));
+        }
         let run_id = Uuid::new_v4();
         let new_run = metadata::NewAgentRun {
             id: run_id, repo_id, system_id: params.system_id,
@@ -10028,16 +10093,12 @@ impl AgentGateway {
             Ok(run) => run,
             Err(error) => return Err(Self::map_agent_run_error(error)),
         };
-        let task_tags = match params.agent_task_id {
-            Some(task_id) => self.agent_tasks.get(task_id).await.map(|task| task.skill_tags).unwrap_or_default(),
-            None => Vec::new(),
-        };
         let grant = match auth::pat::create_agent_scoped_for_run(
             &self.db_pool,
             &claims.subject,
             &format!("agent-run-{}", params.harness),
             Some(chrono::Utc::now() + chrono::Duration::seconds(AGENT_RUN_GRANT_TTL_SECONDS)),
-            run_scope_for_task(repo_id, &claims.agent_scope, &task_tags),
+            grant_scope,
             run.id,
         ).await {
             Ok(grant) => grant,
@@ -11882,10 +11943,57 @@ mod merge_tool_surface_tests {
     #[test]
     fn the_scope_of_a_run_follows_its_tasks_tags_and_nothing_the_caller_asks_for() {
         let repo = RepoId::generate();
-        let plain = run_scope_for_task(repo, &AgentScope::default(), &["explore".to_string()]).tool_allowlist.unwrap();
+        let plain = run_scope_for_task(repo, &AgentScope::default(), &["explore".to_string()], None).tool_allowlist.unwrap();
         assert!(plain.iter().any(|t| t == "propose_file_change"), "an ordinary run keeps its ordinary scope");
-        let proposal = run_scope_for_task(repo, &AgentScope::default(), &[" Propose ".to_string()]).tool_allowlist.unwrap();
+        let proposal = run_scope_for_task(repo, &AgentScope::default(), &[" Propose ".to_string()], None).tool_allowlist.unwrap();
         assert!(!proposal.iter().any(|t| t == "propose_file_change") && proposal.iter().any(|t| t == "submit_proposal"));
+    }
+
+    #[test]
+    fn a_profile_can_only_narrow_the_task_and_caller_run_grant() {
+        let repo = RepoId::generate();
+        let scope = run_scope_for_task(
+            repo,
+            &AgentScope {
+                repo_ids: Some(vec![repo]),
+                path_globs: Some(vec!["src/**".to_string()]),
+                tool_allowlist: Some(vec!["get_file_content".to_string(), "propose_file_change".to_string()]),
+                agent_run_id: None,
+            },
+            &["explore".to_string()],
+            Some(&["get_file_content".to_string()]),
+        );
+        assert_eq!(scope.repo_ids, Some(vec![repo]));
+        assert_eq!(scope.path_globs, Some(vec!["src/**".to_string()]));
+        assert_eq!(scope.tool_allowlist, Some(vec!["get_file_content".to_string()]));
+    }
+
+    #[test]
+    fn an_empty_profile_intersection_grants_no_tools() {
+        let scope = run_scope_for_task(
+            RepoId::generate(),
+            &AgentScope::default(),
+            &["explore".to_string()],
+            Some(&["not_a_platform_tool".to_string()]),
+        );
+        assert_eq!(scope.tool_allowlist, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_run_profile_does_not_resurrect_a_repository_excluded_by_the_caller() {
+        let repo = RepoId::generate();
+        let excluded_repo = RepoId::generate();
+        let scope = run_scope_for_task(
+            repo,
+            &AgentScope {
+                repo_ids: Some(vec![excluded_repo]),
+                ..AgentScope::default()
+            },
+            &["explore".to_string()],
+            Some(&["get_file_content".to_string()]),
+        );
+        assert_eq!(scope.repo_ids, Some(Vec::new()));
+        assert_eq!(scope.tool_allowlist, Some(vec!["get_file_content".to_string()]));
     }
 
     #[test]
