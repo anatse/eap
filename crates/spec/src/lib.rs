@@ -53,7 +53,7 @@ pub use parser::{
     check_unique_ids, parse, scenario_verifications, Capability, DuplicateId, Finding, FindingKind, ParseError, Requirement, RequirementId, Scenario,
     ScenarioVerification, MAX_FILE_BYTES, MAX_REQUIREMENTS, MAX_SCENARIOS_PER_REQUIREMENT,
 };
-pub use proposal_check::{check_proposal, requirement_ids_in, ProposalFiles, ProposalProblem};
+pub use proposal_check::{check_proposal, check_sources, requirement_ids_in, ProposalFiles, ProposalProblem, SourceLedger};
 pub use render::render;
 pub use store::{
     validate_allocation_count, validate_allocation_prefix, ChangeSnapshotInput, OperationsChange, ParsedChangeInput, RepositoryChangeProgress, RepositoryChangeStatus, SpecScope, SpecStore,

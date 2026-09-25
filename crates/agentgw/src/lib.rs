@@ -990,6 +990,25 @@ pub struct SubmitProposalParams {
     pub agent_task_id: Option<Uuid>,
 }
 
+/// The agent could not write a proposal from what the conversation says
+/// (`agent-authored-proposal`, REQ-AAP-005).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RequestProposalInputParams {
+    pub repo_id: Uuid,
+    pub session_id: Uuid,
+    pub agent_run_id: Uuid,
+    /// Idempotency key: a retry with the same key returns the request already made.
+    pub client_event_id: String,
+    /// What is missing, one question each (1..=5).
+    pub questions: Vec<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct RequestProposalInputOutput {
+    pub event_id: Uuid,
+    pub run_outcome: String,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ProposalProblemOutput {
     pub code: String,
@@ -1410,6 +1429,26 @@ impl AgentGateway {
             return Err(McpError::invalid_request("conversation session does not belong to this repository", None));
         }
         Ok(session)
+    }
+
+    /// Writes down what a run's own read tool just returned (`agent-authored-proposal`,
+    /// REQ-AAP-005), so a proposal can be held to citing only what its run was given. Only a
+    /// run-scoped grant belongs to a run; a person's or an unscoped token records nothing. A
+    /// failure to record never fails the read.
+    async fn note_run_sources(&self, claims: &Claims, tool: &str, kind: &str, references: Vec<String>) {
+        let Some(run_id) = claims.agent_scope.agent_run_id else { return };
+        for reference in references {
+            if let Err(error) = sqlx::query("INSERT INTO agent_run_source (agent_run_id, kind, reference, tool) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING")
+                .bind(run_id)
+                .bind(kind)
+                .bind(&reference)
+                .bind(tool)
+                .execute(&self.db_pool)
+                .await
+            {
+                tracing::warn!(%error, %run_id, tool, "could not record a source the run read");
+            }
+        }
     }
 
     fn map_conversation_error(error: common::Error) -> McpError {
@@ -6329,7 +6368,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "semantic_search_commits", "semantic_search_files", "semantic_search_specifications",
     "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
     "publish_explore_result", "get_tool_skills", "get_conversation_history",
-    "request_clarification", "submit_proposal",
+    "request_clarification", "submit_proposal", "request_proposal_input",
     "validate_proposed_change", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
     "submit_review", "get_diff", "list_comments", "list_review_task_history", "transition_review_task", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
@@ -6952,6 +6991,7 @@ impl AgentGateway {
                 let looks_binary = git::has_binary_extension(&params.path) || bytes.contains(&0);
                 let content = if looks_binary { None } else { String::from_utf8(bytes.clone()).ok() };
                 let is_binary = looks_binary || content.is_none();
+                self.note_run_sources(&claims, "get_file_content", "file", vec![params.path.clone()]).await;
                 Ok(Json(GetFileContentOutput { path: params.path, size: bytes.len(), is_binary, content }))
             }
             Ok(None) => Err(McpError::invalid_request("path not found", None)),
@@ -7115,6 +7155,8 @@ impl AgentGateway {
             .search_files(repo_id, self.embedder.model_id(), &query_embedding, limit)
             .await
             .map_err(|e| McpError::internal_error(format!("semantic file search failed: {e}"), None))?;
+        let seen: Vec<String> = hits.iter().map(|hit| hit.path.clone()).collect();
+        self.note_run_sources(&claims, "semantic_search_files", "file", seen).await;
         Ok(Json(SemanticSearchFilesOutput {
             hits: hits.into_iter().map(|hit| SemanticFileHitOutput { path: hit.path, blob_oid: hit.blob_oid, distance: hit.distance }).collect(),
         }))
@@ -7202,6 +7244,8 @@ impl AgentGateway {
             .search_spec_requirements(repo_id, self.embedder.model_id(), &query_embedding, limit)
             .await
             .map_err(|e| McpError::internal_error(format!("semantic OpenSpec search failed: {e}"), None))?;
+        let seen: Vec<String> = hits.iter().map(|hit| hit.requirement_key.clone()).collect();
+        self.note_run_sources(&claims, "semantic_search_specifications", "requirement", seen).await;
         Ok(Json(SemanticSearchSpecificationsOutput {
             hits: hits
                 .into_iter()
@@ -8662,8 +8706,8 @@ impl AgentGateway {
             return Err(McpError::invalid_request("client_event_id was already used for another event", None));
         }
         let of_this_run = |event: &&metadata::ConversationEvent| event.kind == "provenance" && event.payload.get("agent_run_id").and_then(serde_json::Value::as_str) == Some(run.as_str());
-        if events.iter().filter(of_this_run).any(|event| action_of(event).as_deref() == Some("proposal_invalid")) {
-            return Err(McpError::invalid_request("this run already ended as proposal_invalid; a new run must write the proposal", None));
+        if events.iter().filter(of_this_run).any(|event| matches!(action_of(event).as_deref(), Some("proposal_invalid" | "proposal_input_needed"))) {
+            return Err(McpError::invalid_request("this run already ended (proposal_invalid, or it asked for input); a new run must write the proposal", None));
         }
         let attempt = events.iter().filter(of_this_run).filter(|event| action_of(event).as_deref() == Some("proposal_attempt")).count() as i64 + 1;
 
@@ -8687,10 +8731,19 @@ impl AgentGateway {
                 }
             }
         }
-        let problems = spec::check_proposal(
-            &spec::ProposalFiles { intent: &params.intent, proposal: &params.proposal, design: &params.design, tasks: &params.tasks, specs: &specs },
-            &|id| issued.contains(id),
-        );
+        // What this run was actually given: the conversation's messages and what its read tools returned.
+        let seen_rows: Vec<(String, String)> = sqlx::query_as("SELECT kind, reference FROM agent_run_source WHERE agent_run_id = $1")
+            .bind(params.agent_run_id)
+            .fetch_all(&self.db_pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read the run's sources: {e}"), None))?;
+        let ledger = spec::SourceLedger {
+            message_sequences: events.iter().filter(|event| event.kind == "message").map(|event| event.sequence).collect(),
+            seen: seen_rows.into_iter().map(|(kind, reference)| format!("{kind}:{reference}")).collect(),
+        };
+        let proposal_files = spec::ProposalFiles { intent: &params.intent, proposal: &params.proposal, design: &params.design, tasks: &params.tasks, specs: &specs };
+        let mut problems = spec::check_proposal(&proposal_files, &|id| issued.contains(id));
+        problems.extend(spec::check_sources(&proposal_files, &ledger));
 
         let actor = claims.subject.clone();
         let record = |client_event_id: String, payload: serde_json::Value| {
@@ -8785,6 +8838,79 @@ impl AgentGateway {
         Ok(Json(SubmitProposalOutput { outcome: "created".into(), attempt, problems: Vec::new(), branch: Some(branch), commit: Some(commit.to_string()), merge_request_id: Some(mr.id) }))
     }
 
+
+    /// When the conversation does not say enough to write a requirement, the agent asks
+    /// instead of inventing scope: the questions become a typed request in the
+    /// conversation, the run ends `needs_input`, and no merge request exists until a person
+    /// has answered and a new run writes the proposal.
+    #[tool(
+        name = "request_proposal_input",
+        description = "Ask the person in the conversation for what is missing to write a proposal, instead of inventing scope. Publishes a typed request with your questions, ends this run as needs_input and creates no merge request"
+    )]
+    async fn request_proposal_input(&self, Parameters(params): Parameters<RequestProposalInputParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<RequestProposalInputOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "request_proposal_input", path: None, resource_ref: "" }).await?;
+        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        if session.subject != claims.subject {
+            return Err(McpError::invalid_request("conversation session belongs to another subject", None));
+        }
+        let questions: Vec<String> = params.questions.iter().map(|q| q.trim().to_owned()).filter(|q| !q.is_empty()).collect();
+        if params.client_event_id.trim().is_empty() || questions.is_empty() || questions.len() > 5 || questions.iter().any(|q| q.chars().count() > 500) {
+            return Err(McpError::invalid_request("client_event_id and 1..5 questions of at most 500 characters each are required", None));
+        }
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let events = conversations.list_events(params.session_id, 0, 500).await.map_err(Self::map_conversation_error)?;
+        let run = params.agent_run_id.to_string();
+        let action_of = |event: &metadata::ConversationEvent| event.payload.get("action").and_then(serde_json::Value::as_str).map(str::to_owned);
+        if let Some(existing) = events.iter().find(|event| event.client_event_id == params.client_event_id) {
+            if action_of(existing).as_deref() == Some("proposal_input_needed") && existing.payload.get("agent_run_id").and_then(serde_json::Value::as_str) == Some(run.as_str()) {
+                return Ok(Json(RequestProposalInputOutput { event_id: existing.id, run_outcome: "needs_input".into() }));
+            }
+            return Err(McpError::invalid_request("client_event_id was already used for another event", None));
+        }
+        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
+        let ended_or_done = events.iter().any(|event| {
+            event.kind == "provenance"
+                && event.payload.get("agent_run_id").and_then(serde_json::Value::as_str) == Some(run.as_str())
+                && matches!(action_of(event).as_deref(), Some("proposal_invalid" | "proposal_input_needed" | "proposal_created"))
+        });
+        if ended_or_done {
+            return Err(McpError::invalid_request("this run has already ended or written its proposal", None));
+        }
+        let (event, _) = conversations
+            .append_event(metadata::NewConversationEvent {
+                session_id: params.session_id,
+                client_event_id: params.client_event_id.clone(),
+                kind: "request".to_string(),
+                actor_subject: claims.subject.clone(),
+                payload: serde_json::json!({ "action": "proposal_input_needed", "agent_run_id": run, "questions": questions }),
+            })
+            .await
+            .map_err(Self::map_conversation_error)?;
+        // The run's own mark, so a run that asked cannot go on to submit a proposal.
+        conversations
+            .append_event(metadata::NewConversationEvent {
+                session_id: params.session_id,
+                client_event_id: format!("propose:{run}:input-needed"),
+                kind: "provenance".to_string(),
+                actor_subject: claims.subject.clone(),
+                payload: serde_json::json!({ "action": "proposal_input_needed", "agent_run_id": run, "request_event_id": event.id }),
+            })
+            .await
+            .map_err(Self::map_conversation_error)?;
+        // A run that never reported `running` (the worker did, a test may not) goes through it:
+        // `created` cannot complete.
+        let _ = self.agent_runs.transition(params.agent_run_id, &claims.subject, AgentRunStatus::Running, None, None, &metadata::AgentRunUsageReport::default()).await;
+        if let Err(error) = self
+            .agent_runs
+            .transition(params.agent_run_id, &claims.subject, AgentRunStatus::Completed, Some("the conversation does not say enough to write a proposal; the questions are in it"), Some("needs_input"), &metadata::AgentRunUsageReport::default())
+            .await
+        {
+            tracing::warn!(%error, run_id = %params.agent_run_id, "could not end the run that asked for input");
+        }
+        Ok(Json(RequestProposalInputOutput { event_id: event.id, run_outcome: "needs_input".into() }))
+    }
 
     /// The run that answers a question asked in a conversation publishes its
     /// tool trace, its sources and its answer back into that conversation.
@@ -9974,7 +10100,7 @@ impl AgentGateway {
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "find_code_references", path: None, resource_ref: "" }).await?;
 
-        let occurrences = self
+        let occurrences: Vec<CodeOccurrenceSummary> = self
             .code_intel
             .find_occurrences(repo_id, &params.query, params.only_definitions)
             .await
@@ -9992,6 +10118,8 @@ impl AgentGateway {
             })
             .collect();
 
+        let seen: Vec<String> = occurrences.iter().map(|o: &CodeOccurrenceSummary| o.relative_path.clone()).collect();
+        self.note_run_sources(&claims, "find_code_references", "file", seen).await;
         Ok(Json(FindCodeReferencesOutput { occurrences }))
     }
 
@@ -10577,6 +10705,7 @@ impl AgentGateway {
         let Some((capability_key, requirement)) = found else {
             return Err(McpError::invalid_request(format!("no requirement {:?} exists in the current projection", params.requirement_key), None));
         };
+        self.note_run_sources(&claims, "get_requirement", "requirement", vec![requirement.id.as_str().to_string()]).await;
         Ok(Json(GetRequirementOutput {
             requirement: RequirementOutput {
                 id: requirement.id.as_str().to_string(),

@@ -184,6 +184,56 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
     problems
 }
 
+/// What a proposing run actually had in front of it: the messages of its conversation and
+/// the files and requirements its own read tools returned. A source a requirement cites
+/// must be in here (REQ-AAP-005): checking the *name* of a file would accept one the agent
+/// never opened.
+#[derive(Debug, Default, Clone)]
+pub struct SourceLedger {
+    /// `sequence` of each message event of the conversation.
+    pub message_sequences: BTreeSet<i64>,
+    /// `file:<path>` and `requirement:<REQ-…>` strings the run's read tools returned.
+    pub seen: BTreeSet<String>,
+}
+
+/// Each requirement of the change must cite its sources on a `Источник: …` (or `Source: …`)
+/// line, as `message:<sequence>`, `file:<path>` or `requirement:<REQ-…>`, and each cited
+/// source must be one the run had.
+pub fn check_sources(files: &ProposalFiles<'_>, ledger: &SourceLedger) -> Vec<ProposalProblem> {
+    static SOURCE_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^\s*(?:источник(?:и)?|sources?)\s*:\s*(.+?)\s*$").expect("static regex"));
+    let mut problems = Vec::new();
+    for (capability, text) in files.specs {
+        let Ok((deltas, _)) = parse_delta_file(capability, text) else { continue };
+        for delta in deltas.iter().filter(|delta| delta.operation != ChangeOperation::Removed) {
+            let subject = if delta.requirement_key.starts_with("REQ-") { delta.requirement_key.clone() } else { delta.name.clone() };
+            let cited: Vec<&str> = SOURCE_LINE.captures_iter(&delta.text).flat_map(|caps| caps.get(1).map(|m| m.as_str()).into_iter()).flat_map(|line| line.split(|c: char| c == ',' || c.is_whitespace())).filter(|token| !token.is_empty()).collect();
+            if cited.is_empty() {
+                problems.push(problem("requirement_without_source", subject, "cite where this requirement comes from: `Источник: message:<n>, file:<path>, requirement:<REQ-…>`"));
+                continue;
+            }
+            for token in cited {
+                let Some((kind, reference)) = token.split_once(':') else {
+                    problems.push(problem("source_malformed", subject.clone(), format!("{token:?} is not `message:<n>`, `file:<path>` or `requirement:<REQ-…>`")));
+                    continue;
+                };
+                match kind {
+                    "message" => match reference.parse::<i64>() {
+                        Ok(sequence) if ledger.message_sequences.contains(&sequence) => {}
+                        _ => problems.push(problem("source_unknown_message", subject.clone(), format!("message {reference} is not a message of this conversation"))),
+                    },
+                    "file" | "requirement" => {
+                        if !ledger.seen.contains(&format!("{kind}:{reference}")) {
+                            problems.push(problem("source_not_seen", subject.clone(), format!("{kind} {reference} was not returned by any read tool of this run: read it first")));
+                        }
+                    }
+                    _ => problems.push(problem("source_malformed", subject.clone(), format!("{token:?} is not `message:<n>`, `file:<path>` or `requirement:<REQ-…>`"))),
+                }
+            }
+        }
+    }
+    problems
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +325,60 @@ mod tests {
         let template_spec = "## ADDED Requirements\n\n### Requirement: Change сохраняет трассировку session\n<!-- id: REQ-XYZ-001 -->\nChange MUST сохранять трассировку session.\n\n#### Scenario: Трасса\n- **WHEN** change создан\n- **THEN** трасса сохранена\n";
         let found = run(template_spec, TASKS);
         assert!(codes(&found).contains(&"template_text"), "{found:?}");
+    }
+
+    fn ledger() -> SourceLedger {
+        SourceLedger {
+            message_sequences: [1, 3].into_iter().collect(),
+            seen: ["file:apps/server/src/conversations.rs", "requirement:REQ-OLD-004"].into_iter().map(str::to_owned).collect(),
+        }
+    }
+
+    fn with_source(source: &str) -> String {
+        SPEC.replace("Страница разговора MUST показывать модель, которой дан ответ.\n", &format!("Страница разговора MUST показывать модель, которой дан ответ.\nИсточник: {source}\n")).replace(
+            "Модель MUST браться из запуска, а не подставляться вручную.\n",
+            &format!("Модель MUST браться из запуска, а не подставляться вручную.\nИсточник: {source}\n"),
+        )
+    }
+
+    fn source_problems(spec: &str) -> Vec<ProposalProblem> {
+        let specs = [("model-display", spec)];
+        check_sources(&ProposalFiles { intent: "i", proposal: "p", design: "d", tasks: TASKS, specs: &specs }, &ledger())
+    }
+
+    #[test]
+    fn sources_the_run_really_had_are_accepted_in_every_form() {
+        let good = with_source("message:1, file:apps/server/src/conversations.rs, requirement:REQ-OLD-004");
+        assert_eq!(source_problems(&good), vec![]);
+        assert_eq!(source_problems(&with_source("message:3")), vec![]);
+    }
+
+    #[test]
+    fn a_requirement_with_no_source_line_is_named_even_when_another_requirement_has_one() {
+        let one_only = SPEC.replace("Страница разговора MUST показывать модель, которой дан ответ.\n", "Страница разговора MUST показывать модель, которой дан ответ.\nИсточник: message:1\n");
+        let found = source_problems(&one_only);
+        assert!(found.iter().any(|p| p.code == "requirement_without_source" && p.subject == "REQ-XYZ-002"), "{found:?}");
+        assert!(!found.iter().any(|p| p.subject == "REQ-XYZ-001"), "{found:?}");
+    }
+
+    #[test]
+    fn a_source_that_is_not_in_the_grammar_is_named() {
+        let found = source_problems(&with_source("вики компании"));
+        assert!(found.iter().any(|p| p.code == "source_malformed"), "{found:?}");
+    }
+
+    #[test]
+    fn a_message_that_is_not_in_the_conversation_is_named() {
+        let found = source_problems(&with_source("message:99"));
+        assert!(found.iter().any(|p| p.code == "source_unknown_message" && p.detail.contains("99")), "{found:?}");
+    }
+
+    /// The trap of the task: a path that exists in the repository is not a source unless
+    /// the run's own tools returned it.
+    #[test]
+    fn a_file_or_requirement_the_run_never_saw_is_named() {
+        let found = source_problems(&with_source("file:apps/server/src/never_opened.rs, requirement:REQ-OLD-005"));
+        assert!(found.iter().any(|p| p.code == "source_not_seen" && p.detail.contains("never_opened.rs")), "{found:?}");
+        assert!(found.iter().any(|p| p.code == "source_not_seen" && p.detail.contains("REQ-OLD-005")), "{found:?}");
     }
 }
