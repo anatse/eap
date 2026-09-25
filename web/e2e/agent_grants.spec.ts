@@ -55,6 +55,36 @@ test("agent grant mint through the UI, real scoped HTTPS clone, and immediate re
   const grantName = `e2e agent grant ${suffix}`;
   await page.getByRole("link", { name: "Agent grants" }).click();
   await expect(page).toHaveURL(/\/agent-grants$/);
+  await expect(page.getByRole("tab", { name: "Personal credentials" })).toHaveAttribute("data-state", "active");
+  const humanSearchResponse = page.waitForResponse((response) => response.url().includes("/pats?") && response.url().includes("source=human") && response.url().includes("search=egp-ui-source-proof"));
+  await page.getByRole("textbox", { name: "Search credentials" }).fill("egp-ui-source-proof");
+  await humanSearchResponse;
+  await expect(page.getByRole("button", { name: "Next" })).toBeDisabled();
+
+  await page.getByRole("tab", { name: "Agent Run" }).click();
+  await expect(page.locator("#agent-grant-retention")).toHaveValue(/\d+/);
+  const agentSearchResponse = page.waitForResponse((response) => response.url().includes("/pats?") && response.url().includes("source=agent_run") && response.url().includes("search=egp-ui-source-proof"));
+  await page.getByRole("textbox", { name: "Search credentials" }).fill("egp-ui-source-proof");
+  await agentSearchResponse;
+  const retentionInput = page.locator("#agent-grant-retention");
+  const initialRetention = Number(await retentionInput.inputValue());
+  await retentionInput.fill(String(initialRetention === 36500 ? 36499 : initialRetention + 1));
+  await page.getByRole("button", { name: "Save retention" }).click();
+  await expect(page.getByRole("status")).toHaveText("Retention setting saved.");
+  const persistedRetention = await retentionInput.inputValue();
+  await page.reload();
+  await page.getByRole("link", { name: "Credentials" }).click();
+  await page.getByRole("tab", { name: "Agent Run" }).click();
+  await expect(page.locator("#agent-grant-retention")).toHaveValue(persistedRetention);
+  await page.locator("#agent-grant-retention").fill(String(initialRetention));
+  await page.getByRole("button", { name: "Save retention" }).click();
+  await expect(page.getByRole("status")).toHaveText("Retention setting saved.");
+
+  await page.getByRole("textbox", { name: "Search credentials" }).fill("");
+  await page.getByRole("tab", { name: "Personal credentials" }).click();
+  await page.getByRole("textbox", { name: "Search credentials" }).fill("");
+  await page.getByRole("tab", { name: "Agent Run" }).click();
+  await page.getByRole("textbox", { name: "Search credentials" }).fill("");
   await page.getByRole("button", { name: "New agent grant" }).click();
   await page.getByPlaceholder("Name (e.g. ci-review-bot)").fill(grantName);
   await page.getByPlaceholder("Filter repositories…").fill(fixture.repoPath);

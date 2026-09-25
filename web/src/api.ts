@@ -2337,6 +2337,19 @@ export async function revokePat(id: string): Promise<void> {
   await expectOk(await apiMutate(`/pats/${id}`, "DELETE"), "DELETE pat");
 }
 
+/// Owner-scoped retention for revoked Agent Run grants. The server persists
+/// this setting independently from the audit archive retention policy.
+export async function getAgentRunGrantRetention(): Promise<{ retention_days: number }> {
+  const res = await expectOk(await apiFetch("/pats/agent-run-retention"), "GET Agent Run grant retention");
+  return (await res.json()) as { retention_days: number };
+}
+
+export async function setAgentRunGrantRetention(days: number): Promise<{ retention_days: number }> {
+  const res = await apiMutate("/pats/agent-run-retention", "PUT", { retention_days: days });
+  await expectOk(res, "PUT Agent Run grant retention");
+  return (await res.json()) as { retention_days: number };
+}
+
 /// UI-16: one registered MCP tool (`agent_tools.rs`, NF-20) -- a real,
 /// macro-maintained enumeration, never a hand-maintained frontend array
 /// (that module's own doc: a missing tool here would be a silent
