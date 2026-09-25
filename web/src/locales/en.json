@@ -102,7 +102,10 @@
     "mode_intent": "Intent",
     "mode_intent_hint": "A dialogue about what should be done. An agent writes the proposal (OpenSpec) from it and a person approves it.",
     "create": "Create",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "delete": "Delete",
+    "delete_title": "Delete the conversation «{{name}}»?",
+    "delete_hint": "The conversation and its messages are deleted for good, and the requests it made that have not started are cancelled. A conversation an agent is working on cannot be deleted, nor one whose version a person approved."
   },
   "repo_conversation_page": {
     "loading": "Loading...",

@@ -2962,6 +2962,12 @@ export async function renameConversationSession(repoId: string, sessionId: strin
   return (await res.json()) as ConversationSessionInfo;
 }
 
+/// Deletes a conversation. Refused (409, with the reason) while an agent works on it and while a
+/// person's approval of a version of it exists.
+export async function deleteConversationSession(repoId: string, sessionId: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}/conversations/${sessionId}`, "DELETE"), "DELETE conversation session");
+}
+
 export async function getConversationSession(repoId: string, sessionId: string): Promise<ConversationSessionInfo> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/conversations/${sessionId}`), "GET conversation session");
   return (await res.json()) as ConversationSessionInfo;

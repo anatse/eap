@@ -403,6 +403,11 @@ pub trait ConversationRepository: Send + Sync {
     /// Gives a conversation its name (a person could not, and every conversation stayed untitled).
     /// A blank name clears it. The caller decides who may rename.
     async fn rename_session(&self, session_id: Uuid, title: Option<&str>) -> Result<ConversationSession>;
+    /// Deletes a conversation with its events and requests. Refused while an agent still works on it,
+    /// and while a person's approval of one of its versions exists (that record must outlive the
+    /// dialogue it came from). What is left of its queued requests is cancelled, so no agent starts on
+    /// a conversation that is gone. The caller decides who may delete.
+    async fn delete_session(&self, session_id: Uuid) -> Result<()>;
     /// Newest-first, for the UI's own "your conversations" list -- a
     /// durable store a human can never navigate back to is durable in
     /// name only.
@@ -623,6 +628,40 @@ impl ConversationRepository for PostgresConversationRepository {
         .map_err(|e| Error::Other(format!("failed to rename conversation session: {e}")))?
         .ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
         Ok(session(row))
+    }
+
+    async fn delete_session(&self, session_id: Uuid) -> Result<()> {
+        let db = |what: &str, e: sqlx::Error| Error::Other(format!("failed to {what}: {e}"));
+        let mut tx = self.pool.begin().await.map_err(|e| db("start the conversation deletion", e))?;
+        let found: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM conversation_session WHERE id = $1 FOR UPDATE").bind(session_id).fetch_optional(&mut *tx).await.map_err(|e| db("lock the conversation", e))?;
+        if found.is_none() {
+            return Err(Error::NotFound(format!("conversation session {session_id} not found")));
+        }
+        let (approvals,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_version_approval WHERE session_id = $1").bind(session_id).fetch_one(&mut *tx).await.map_err(|e| db("count the approvals", e))?;
+        if approvals > 0 {
+            return Err(Error::Conflict("a version of this conversation was approved by a person; that record is kept, so the conversation cannot be deleted".to_string()));
+        }
+        // The tasks the conversation asked for: the questions put to an explorer and the proposals requested.
+        const LINKED: &str = "SELECT agent_task_id FROM conversation_explore_request WHERE session_id = $1 UNION SELECT agent_task_id FROM conversation_proposal_request WHERE session_id = $1";
+        let (working,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM agent_run WHERE agent_task_id IN ({LINKED}) AND status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')"
+        )))
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| db("look for running agents", e))?;
+        if working > 0 {
+            return Err(Error::Conflict("an agent is still working on this conversation; delete it when the agent has finished".to_string()));
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE agent_task SET status = 'cancelled', updated_at = now() WHERE id IN ({LINKED}) AND status IN ('open', 'in_progress', 'blocked')"
+        )))
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db("cancel the queued requests", e))?;
+        sqlx::query("DELETE FROM conversation_session WHERE id = $1").bind(session_id).execute(&mut *tx).await.map_err(|e| db("delete the conversation", e))?;
+        tx.commit().await.map_err(|e| db("commit the conversation deletion", e))
     }
 
     async fn list_sessions(&self, repo_id: RepoId, subject: &str, limit: i64) -> Result<Vec<ConversationSession>> {

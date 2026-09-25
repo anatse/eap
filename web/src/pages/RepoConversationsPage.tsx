@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, MessageSquare, Plus } from "lucide-react";
+import { AlertCircle, MessageSquare, Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
-import { type ConversationSessionInfo, createConversationSession, listConversationSessions } from "@/api";
+import { type ConversationSessionInfo, createConversationSession, deleteConversationSession, listConversationSessions } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -31,6 +31,9 @@ export function RepoConversationsPage() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [newTitle, setNewTitle] = useState("");
   const [newMode, setNewMode] = useState<"explore" | "intent">("explore");
+  // The conversation a person is being asked to confirm deleting, and whether it is being deleted.
+  const [deleting, setDeleting] = useState<ConversationSessionInfo | null>(null);
+  const [deletePending, setDeletePending] = useState(false);
 
   async function load() {
     try {
@@ -55,6 +58,23 @@ export function RepoConversationsPage() {
     } catch (e) {
       setError(String(e));
       setCreating(false);
+    }
+  }
+
+  async function confirmDelete() {
+    if (!deleting) return;
+    setDeletePending(true);
+    setError(null);
+    try {
+      await deleteConversationSession(repoId, deleting.id);
+      setSessions((current) => (current ?? []).filter((s) => s.id !== deleting.id));
+      setDeleting(null);
+    } catch (e) {
+      // The platform says why (an agent is still working, a version was approved): show it, keep the row.
+      setError(String(e));
+      setDeleting(null);
+    } finally {
+      setDeletePending(false);
     }
   }
 
@@ -108,11 +128,11 @@ export function RepoConversationsPage() {
         <Card className="p-0">
           <ul className="divide-y">
             {sessions.map((session) => (
-              <li key={session.id}>
+              <li key={session.id} className="flex items-center hover:bg-muted/50">
                 <Link
                   to={`/repos/${repoId}/conversations/${session.id}`}
                   state={{ repoPath: repoName }}
-                  className="flex items-center gap-3 px-4 py-3 hover:bg-muted/50"
+                  className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3"
                 >
                   <MessageSquare className="size-4 shrink-0 text-muted-foreground" />
                   <div className="min-w-0 flex-1">
@@ -125,6 +145,9 @@ export function RepoConversationsPage() {
                     </p>
                   </div>
                 </Link>
+                <Button variant="ghost" size="icon" className="mr-2 size-8 shrink-0 text-muted-foreground" aria-label={t("repo_conversations_page.delete")} title={t("repo_conversations_page.delete")} onClick={() => setDeleting(session)}>
+                  <Trash2 className="size-4" />
+                </Button>
               </li>
             ))}
             {sessions.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_conversations_page.no_conversations")}</li>}
@@ -157,6 +180,19 @@ export function RepoConversationsPage() {
           <DialogFooter>
             <Button variant="ghost" onClick={() => setDialogOpen(false)} disabled={creating}>{t("repo_conversations_page.cancel")}</Button>
             <Button onClick={() => void startNew()} disabled={creating}>{t("repo_conversations_page.create")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={deleting !== null} onOpenChange={(open) => !open && setDeleting(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t("repo_conversations_page.delete_title", { name: deleting?.title || t("repo_conversations_page.untitled") })}</DialogTitle>
+            <DialogDescription>{t("repo_conversations_page.delete_hint")}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setDeleting(null)} disabled={deletePending}>{t("repo_conversations_page.cancel")}</Button>
+            <Button variant="destructive" onClick={() => void confirmDelete()} disabled={deletePending} data-testid="confirm-delete-conversation">{t("repo_conversations_page.delete")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

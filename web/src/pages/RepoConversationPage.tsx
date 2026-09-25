@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, ArrowUp, Bot, FileCode, Pencil, ShieldCheck, Wrench } from "lucide-react";
+import { AlertCircle, ArrowUp, Bot, FileCode, Pencil, ShieldCheck, Trash2, Wrench } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useParams } from "react-router";
+import { Link, useNavigate, useParams } from "react-router";
 import {
   type ConversationActionKind,
   type ConversationEventInfo,
@@ -14,6 +14,7 @@ import {
   getConversationSession,
   getCurrentUser,
   appendConversationMessage,
+  deleteConversationSession,
   listQuestions,
   renameConversationSession,
   streamConversationEvents,
@@ -50,6 +51,7 @@ function shortSha(sha: string): string {
 export function RepoConversationPage() {
   const { t, i18n } = useTranslation();
   const { repoId = "", sessionId = "" } = useParams<{ repoId: string; sessionId: string }>();
+  const navigate = useNavigate();
   const repoName = useRepoDisplayName(repoId);
   const usersBySub = useUserDirectory();
   const [mySubject, setMySubject] = useState<string | null>(null);
@@ -197,6 +199,17 @@ export function RepoConversationPage() {
   const isOwner = !!session && mySubject !== null && session.subject === mySubject;
   const isIntent = session?.mode === "intent";
 
+  async function deleteThis() {
+    if (!window.confirm(t("repo_conversations_page.delete_hint"))) return;
+    try {
+      await deleteConversationSession(repoId, sessionId);
+      navigate(`/repos/${repoId}/conversations`, { state: { repoPath: repoName } });
+    } catch (e) {
+      // The platform says why it refused (an agent is still working, a version was approved).
+      setError(String(e));
+    }
+  }
+
   async function saveTitle() {
     if (!session) return;
     setEditingTitle(false);
@@ -289,6 +302,11 @@ export function RepoConversationPage() {
           {isOwner && !editingTitle && (
             <Button variant="ghost" size="icon" className="size-7 shrink-0" aria-label={t("repo_conversation_page.rename")} title={t("repo_conversation_page.rename")} onClick={() => { setTitleDraft(session.title ?? ""); setEditingTitle(true); }}>
               <Pencil className="size-3.5" />
+            </Button>
+          )}
+          {isOwner && !editingTitle && (
+            <Button variant="ghost" size="icon" className="ml-auto size-7 shrink-0 text-muted-foreground" aria-label={t("repo_conversations_page.delete")} title={t("repo_conversations_page.delete")} onClick={() => void deleteThis()} data-testid="delete-conversation">
+              <Trash2 className="size-3.5" />
             </Button>
           )}
         </div>
