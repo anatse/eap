@@ -42,13 +42,13 @@ struct ExploreTrace {
 
 /// What one explore tool declares, after compaction: the argument names it
 /// takes and the ones it cannot run without.
-struct ExploreToolSpec {
+pub(super) struct ExploreToolSpec {
     properties: std::collections::BTreeSet<String>,
     required: Vec<String>,
 }
 
 impl ExploreToolSpec {
-    fn from_compact_tool(tool: &Value) -> Self {
+    pub(super) fn from_compact_tool(tool: &Value) -> Self {
         let schema = &tool["function"]["parameters"];
         Self {
             properties: schema
@@ -94,7 +94,7 @@ fn is_placeholder(value: &Value) -> bool {
 /// ones that are just a schema fragment, and if a required one is left
 /// without a real value, say exactly what is wrong and show a working call
 /// instead of spending a platform call on an error nobody can read.
-fn prepare_explore_arguments(spec: &ExploreToolSpec, raw: &Value) -> std::result::Result<Value, String> {
+pub(super) fn prepare_explore_arguments(spec: &ExploreToolSpec, raw: &Value) -> std::result::Result<Value, String> {
     let mut cleaned = serde_json::Map::new();
     if let Some(map) = raw.as_object() {
         for (key, value) in map {
@@ -121,7 +121,7 @@ fn prepare_explore_arguments(spec: &ExploreToolSpec, raw: &Value) -> std::result
 /// imagination. So: the first sentence only, no `repo_id` (the worker owns
 /// it and overwrites whatever the model sends), and each parameter reduced
 /// to its type.
-fn compact_explore_tool(tool: Value) -> Value {
+pub(super) fn compact_explore_tool(tool: Value) -> Value {
     let name = tool["function"]["name"].clone();
     let description = tool["function"]["description"].as_str().unwrap_or("");
     let first_sentence = description.split(". ").next().unwrap_or(description).trim_end_matches('.');
@@ -220,7 +220,7 @@ fn answer_cites_a_source(answer: &str, sources: &[ExploreSource]) -> bool {
 
 /// Cut on a character boundary. The existing `truncate` slices bytes and
 /// would panic inside a multi-byte character (Cyrillic file content).
-fn truncate_chars(value: &str, max_chars: usize) -> String {
+pub(super) fn truncate_chars(value: &str, max_chars: usize) -> String {
     match value.char_indices().nth(max_chars) {
         None => value.to_owned(),
         Some((cut, _)) => format!("{}\n...[truncated {} chars]...", &value[..cut], value[cut..].chars().count()),
@@ -307,7 +307,7 @@ const EXPLORE_HIT_SNIPPET_CHARS: usize = 240;
 /// without ids, scores and revisions. Anything that is not a search result is
 /// passed through unchanged. Only what the tool returned is shown; nothing is
 /// added to it, and the worker's source list is built from the raw result.
-fn render_explore_result(tool: &str, arguments: &Value, result: &Value) -> String {
+pub(super) fn render_explore_result(tool: &str, arguments: &Value, result: &Value) -> String {
     let structured = structured_result(result);
     if let Some(requirement) = structured.get("requirement").filter(|value| value.is_object()) {
         return render_requirement(requirement);
@@ -819,7 +819,7 @@ impl Worker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::{net::SocketAddr, path::PathBuf};
     use tokio::net::TcpListener;
@@ -835,7 +835,7 @@ mod tests {
     /// A tiny HTTP/1.1 server: `handler(path, body)` -> `(content_type,
     /// extra headers, body)`. `Connection: close` on every reply so the
     /// client reconnects and a scripted sequence stays deterministic.
-    async fn serve<F>(handler: F) -> SocketAddr
+    pub(crate) async fn serve<F>(handler: F) -> SocketAddr
     where
         F: Fn(String, Value) -> (&'static str, Vec<(&'static str, String)>, String) + Send + Sync + 'static,
     {

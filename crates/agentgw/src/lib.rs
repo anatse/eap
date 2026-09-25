@@ -1027,6 +1027,32 @@ pub struct SubmitProposalOutput {
     pub merge_request_id: Option<Uuid>,
 }
 
+/// What a proposal run is asked to write about, found through the run's own task.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetProposalContextParams {
+    pub repo_id: Uuid,
+    pub agent_run_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ProposalContextMessage {
+    /// Cite a message as `message:<sequence>`.
+    pub sequence: i64,
+    pub actor_subject: String,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetProposalContextOutput {
+    pub session_id: Uuid,
+    pub task_id: Uuid,
+    /// What the person asked the agent to write.
+    pub instruction: String,
+    pub intent_sha: Option<String>,
+    pub spec_sha: Option<String>,
+    pub messages: Vec<ProposalContextMessage>,
+}
+
 /// A person asks an agent to write the proposal for an approved conversation.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RequestProposalParams {
@@ -5963,7 +5989,7 @@ pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope)
 const PROPOSE_RUN_TOOLS: &[&str] = &[
     "get_repo_tree", "get_file_content", "get_working_agreement", "list_capabilities", "get_requirement", "get_change_trace",
     "find_code_references", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
-    "get_tool_skills", "get_conversation_history", "list_conversation_events", "allocate_requirement_ids",
+    "get_tool_skills", "get_conversation_history", "list_conversation_events", "allocate_requirement_ids", "get_proposal_context",
     "submit_proposal", "request_proposal_input", "transition_agent_run", "get_agent_run",
 ];
 
@@ -6416,7 +6442,7 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     // Writes into the review/conversation/dependency graph: a profile that
     // needs one asks for it explicitly.
     "post_comment", "open_change_set", "add_task_dependency", "remove_task_dependency",
-    "allocate_requirement_ids", "create_conversation_session", "append_conversation_event", "ask_explorer", "request_proposal",
+    "allocate_requirement_ids", "create_conversation_session", "append_conversation_event", "ask_explorer", "request_proposal", "get_proposal_context",
     // Read-only, not needed by any run yet. Add to `AGENT_RUN_TOOLS` when a
     // profile actually needs one.
     "get_blame", "list_replies", "list_tasks", "list_task_blocked", "list_task_blockers",
@@ -8728,6 +8754,51 @@ impl AgentGateway {
         Ok(Json(AskExplorerOutput { event: event.into(), task_id: task.id, created }))
     }
 
+    /// The conversation a proposal run writes for, found through the run's own task and never
+    /// through anything the run states: its messages (with the sequence to cite), the
+    /// instruction it was given and the exact versions a person approved. The first call also
+    /// puts a `proposal_started` event into the conversation, so a person watching it sees the
+    /// agent begin (`agent-authored-proposal`, REQ-AAP-010).
+    #[tool(
+        name = "get_proposal_context",
+        description = "The conversation this proposal run writes for: the instruction, the approved intent/spec versions and the conversation's messages with the sequence to cite as message:<n>. Derived from the run's own proposal request"
+    )]
+    async fn get_proposal_context(&self, Parameters(params): Parameters<GetProposalContextParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<GetProposalContextOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_proposal_context", path: None, resource_ref: "" }).await?;
+        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
+        let run = self.agent_runs.get(params.agent_run_id).await.map_err(Self::map_agent_run_error)?;
+        let Some(task_id) = run.agent_task_id else {
+            return Err(McpError::invalid_request("this run has no task, so no proposal request", None));
+        };
+        let Some(request) = metadata::conversation::proposal_request_for_task(&self.db_pool, task_id).await.map_err(Self::map_conversation_error)? else {
+            return Err(McpError::invalid_request("this run's task carries no proposal request", None));
+        };
+        let session = self.owned_conversation(repo_id, request.session_id).await?;
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let events = conversations.list_events(session.id, 0, 500).await.map_err(Self::map_conversation_error)?;
+        let messages = events
+            .iter()
+            .filter(|event| event.kind == "message")
+            .filter_map(|event| {
+                let text = event.payload.get("text").and_then(serde_json::Value::as_str)?;
+                Some(ProposalContextMessage { sequence: event.sequence, actor_subject: event.actor_subject.clone(), text: text.chars().take(4000).collect() })
+            })
+            .collect();
+        conversations
+            .append_event(metadata::NewConversationEvent {
+                session_id: session.id,
+                client_event_id: format!("propose:{}:started", params.agent_run_id),
+                kind: "provenance".to_string(),
+                actor_subject: claims.subject.clone(),
+                payload: serde_json::json!({ "action": "proposal_started", "agent_run_id": params.agent_run_id.to_string(), "task_id": task_id.to_string() }),
+            })
+            .await
+            .map_err(Self::map_conversation_error)?;
+        Ok(Json(GetProposalContextOutput { session_id: session.id, task_id, instruction: request.instruction, intent_sha: session.intent_sha, spec_sha: session.spec_sha, messages }))
+    }
+
     #[tool(name = "request_proposal", description = "Ask an agent to write the OpenSpec proposal for a conversation whose exact intent/spec version a person approved; creates one idempotently linked propose task (agent-authored-proposal)")]
     async fn request_proposal(&self, Parameters(params): Parameters<RequestProposalParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<RequestProposalOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
@@ -8929,6 +9000,7 @@ impl AgentGateway {
                 "action": "proposal_created", "authored": "agent-authored", "agent_run_id": run, "session_id": params.session_id,
                 "branch": branch, "commit": commit.to_string(), "merge_request_id": mr.id, "intent_sha": intent_sha, "spec_sha": spec_sha,
                 "artifact_paths": files.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+                "sources": ledger.seen.iter().collect::<Vec<_>>(),
             }),
         )
         .await?;
@@ -11699,7 +11771,7 @@ mod merge_tool_surface_tests {
     #[test]
     fn a_proposal_run_can_read_and_submit_and_can_write_nothing_else() {
         let scope = pilot_proposal_scope(RepoId::generate(), &AgentScope::default()).tool_allowlist.unwrap();
-        for tool in ["submit_proposal", "request_proposal_input", "get_file_content", "semantic_search_files", "get_requirement", "allocate_requirement_ids", "list_conversation_events", "transition_agent_run"] {
+        for tool in ["submit_proposal", "request_proposal_input", "get_file_content", "semantic_search_files", "get_requirement", "allocate_requirement_ids", "list_conversation_events", "get_proposal_context", "transition_agent_run"] {
             assert!(scope.iter().any(|t| t == tool), "{tool} is what a proposal run works with");
         }
         for tool in ["propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "create_task", "claim_task", "complete_task", "adopt_spec_change", "record_decision", "post_check_run", "submit_review", "submit_conversation_action", "approve_agent_run_policy", "delete_branch", "create_agent_run", "request_proposal", "ask_explorer"] {
