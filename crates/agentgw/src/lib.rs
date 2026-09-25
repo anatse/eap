@@ -2034,6 +2034,27 @@ impl AgentGateway {
         contains_binary: bool,
         changes_permission_mode: bool,
     ) -> Result<(), McpError> {
+        self.enforce_run_policy_for_ref(agent_run_id, subject, tool, paths, contains_deletion, contains_binary, changes_permission_mode, None).await
+    }
+
+    /// [`Self::enforce_run_policy`] for an action that writes a named ref
+    /// (`agent-run-action-scoped-protection`, REQ-AEP-010): the "protected target
+    /// branch" fact belongs to the action, so it is set only when that ref is
+    /// covered by a branch-protection rule. An action that writes no ref passes
+    /// `None`; a run in a repository whose default branch is protected is no
+    /// longer HIGH for that reason alone.
+    #[allow(clippy::too_many_arguments)] // the same field count `enforce_run_policy` takes, plus the ref the action writes.
+    async fn enforce_run_policy_for_ref(
+        &self,
+        agent_run_id: Uuid,
+        subject: &str,
+        tool: &str,
+        paths: &[String],
+        contains_deletion: bool,
+        contains_binary: bool,
+        changes_permission_mode: bool,
+        target_ref: Option<&str>,
+    ) -> Result<(), McpError> {
         let row: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
             "SELECT facts, decision FROM agent_run_policy_decision WHERE agent_run_id = $1",
         )
@@ -2059,6 +2080,14 @@ impl AgentGateway {
         // decision would have.
         let repo_id = self.agent_runs.get(agent_run_id).await.map_err(Self::map_agent_run_error)?.repo_id;
         observe_changed_paths(&mut facts, paths);
+        if let Some(target_ref) = target_ref {
+            let rules = self
+                .branch_protection
+                .list_effective_rules(repo_id)
+                .await
+                .map_err(|error| McpError::internal_error(format!("failed to inspect branch policy for the action's target ref: {error}"), None))?;
+            facts.protected_branch |= metadata::matching_rule(&rules, target_ref).is_some();
+        }
         facts.contains_deletion |= contains_deletion;
         facts.contains_binary |= contains_binary;
         facts.changes_permission_mode |= changes_permission_mode;
@@ -7466,7 +7495,8 @@ impl AgentGateway {
 
         if let Some(agent_run_id) = params.agent_run_id {
             let (paths, contains_deletion, contains_binary, changes_permission_mode) = policy_file_facts(&params.files);
-            self.enforce_run_policy(
+            let target_ref = (!params.new_branch.is_empty()).then(|| format!("refs/heads/{}", params.new_branch));
+            self.enforce_run_policy_for_ref(
                 agent_run_id,
                 &claims.subject,
                 "propose_file_change",
@@ -7474,6 +7504,7 @@ impl AgentGateway {
                 contains_deletion,
                 contains_binary,
                 changes_permission_mode,
+                target_ref.as_deref(),
             )
             .await?;
         }
@@ -9331,7 +9362,9 @@ impl AgentGateway {
         let matched_rule = target_ref.as_deref().and_then(|ref_name| metadata::matching_rule(&effective_rules, ref_name));
         let risk_facts = RiskFacts {
             repository_count,
-            protected_branch: matched_rule.is_some(),
+            // Not a fact about the run: whether an action writes a protected ref is
+            // known only when the action is evaluated (`enforce_run_policy_for_ref`).
+            protected_branch: false,
             required_check_count: matched_rule.map(|rule| rule.required_check_contexts.len() as u32).unwrap_or(0),
             required_check_contexts: matched_rule.map(|rule| rule.required_check_contexts.clone()).unwrap_or_default(),
             ..RiskFacts::default()
