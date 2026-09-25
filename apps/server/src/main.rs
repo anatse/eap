@@ -5629,6 +5629,7 @@ rules:
     struct ProposalFixture {
         app: Router,
         grant: String,
+        agent_bearer: String,
         run_id: Uuid,
         repo_id: RepoId,
         session_id: Uuid,
@@ -5672,6 +5673,10 @@ rules:
             })
             .await
             .unwrap();
+        conversations
+            .append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: subject.clone(), payload: serde_json::json!({ "text": "Show the model under an answer" }) })
+            .await
+            .unwrap();
         if approve {
             conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-1", None, &serde_json::json!({}), &[]).await.unwrap();
         }
@@ -5679,11 +5684,11 @@ rules:
         let created = mcp_call_tool(&app, &sid, Some(&bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "propose-test" })).await;
         let run = created["result"]["structuredContent"].clone();
         let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("run must be created: {created}")));
-        ProposalFixture { app, grant, run_id: Uuid::parse_str(run["id"].as_str().unwrap()).unwrap(), repo_id, session_id: session.id, ids, pool, git_backend, _guard: repo_root }
+        ProposalFixture { app, grant, agent_bearer: bearer.clone(), run_id: Uuid::parse_str(run["id"].as_str().unwrap()).unwrap(), repo_id, session_id: session.id, ids, pool, git_backend, _guard: repo_root }
     }
 
     fn a_real_proposal(ids: &[String]) -> serde_json::Value {
-        let spec = format!("## ADDED Requirements\n\n### Requirement: Модель видна под ответом\n<!-- id: {} -->\nСтраница разговора MUST показывать модель, которой дан ответ.\n\n#### Scenario: Ответ с моделью\n- **WHEN** explorer ответил\n- **THEN** под ответом видна модель\n", ids[0]);
+        let spec = format!("## ADDED Requirements\n\n### Requirement: Модель видна под ответом\n<!-- id: {} -->\nСтраница разговора MUST показывать модель, которой дан ответ.\nИсточник: message:1, file:seed.txt\n\n#### Scenario: Ответ с моделью\n- **WHEN** explorer ответил\n- **THEN** под ответом видна модель\n", ids[0]);
         let tasks = format!("## 1. Реализация\n\n- [ ] 1.1 Показать модель под ответом explorer'а на странице разговора (Sonnet; {}; доказательство: живой прогон показывает модель ответа; ловушка: страница берёт модель из настроек, а не из запуска)\n", ids[0]);
         serde_json::json!({ "slug": "show-model", "title": "Показывать модель ответа", "intent": "# Модель ответа\n\nЧеловек просит видеть модель под ответом.\n", "proposal": "# Почему\nНе видно, какая модель ответила.\n", "design": "# Дизайн\nСобытие ответа несёт модель запуска.\n", "tasks": tasks, "specs": [{ "capability": "model-display", "content": spec }] })
     }
@@ -5706,9 +5711,61 @@ rules:
         answer["result"]["structuredContent"].clone()
     }
 
+    async fn call_as_run(fixture: &ProposalFixture, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let session_id = mcp_initialize(&fixture.app).await;
+        mcp_call_tool(&fixture.app, &session_id, Some(&fixture.grant), tool, arguments).await
+    }
+
+    async fn the_run_reads_seed_txt(fixture: &ProposalFixture) {
+        let read = call_as_run(fixture, "get_file_content", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "path": "seed.txt" })).await;
+        assert!(read["result"]["structuredContent"].is_object(), "{read}");
+    }
+
+    async fn run_sources(fixture: &ProposalFixture) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT kind, reference FROM agent_run_source WHERE agent_run_id = $1 ORDER BY kind, reference").bind(fixture.run_id).fetch_all(&fixture.pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_requirement_a_run_reads_is_written_down_as_a_source_of_that_run() {
+        let fixture = proposal_fixture(true).await;
+        let (system_id,): (Uuid,) = sqlx::query_as("SELECT system_id FROM system_repository WHERE repo_id = $1 LIMIT 1").bind(fixture.repo_id.as_uuid()).fetch_one(&fixture.pool).await.unwrap();
+        let capability = spec::Capability {
+            id: "old".to_string(),
+            title: None,
+            purpose: None,
+            requirements: vec![spec::Requirement { id: spec::RequirementId::Stable("REQ-OLD-004".to_string()), name: "Old rule".to_string(), text: "The platform MUST keep the old rule.".to_string(), scenarios: vec![] }],
+            findings: vec![],
+        };
+        spec::SpecStore::new(fixture.pool.clone()).replace_specs(fixture.repo_id, Some(system_id), spec::SpecScope::System, "sha1", &[capability]).await.unwrap();
+        let read = call_as_run(&fixture, "get_requirement", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "requirement_key": "REQ-OLD-004" })).await;
+        assert!(read["result"]["structuredContent"].is_object(), "{read}");
+        assert_eq!(run_sources(&fixture).await, vec![("requirement".to_string(), "REQ-OLD-004".to_string())]);
+    }
+
+    /// REQ-AAP-005: what a run may cite is what the platform saw its read tools return.
+    #[tokio::test]
+    async fn what_a_runs_read_tools_return_is_written_down_by_the_platform_and_only_for_that_run() {
+        let fixture = proposal_fixture(true).await;
+        assert_eq!(run_sources(&fixture).await, vec![]);
+        let read = call_as_run(&fixture, "get_file_content", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "path": "seed.txt" })).await;
+        assert!(read["result"]["structuredContent"].is_object(), "{read}");
+        assert_eq!(run_sources(&fixture).await, vec![("file".to_string(), "seed.txt".to_string())]);
+        // A path that does not exist returned nothing, so nothing was seen.
+        let missing = call_as_run(&fixture, "get_file_content", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "path": "no/such/file.rs" })).await;
+        assert!(missing["error"].is_object() || missing["result"]["isError"] == serde_json::json!(true), "{missing}");
+        assert_eq!(run_sources(&fixture).await.len(), 1, "a failed read is not a source");
+        // The same read with the agent's own unscoped token belongs to no run.
+        let session_id = mcp_initialize(&fixture.app).await;
+        let unscoped = mcp_call_tool(&fixture.app, &session_id, Some(&fixture.agent_bearer), "get_file_content", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "path": "seed.txt" })).await;
+        assert!(unscoped["result"]["structuredContent"].is_object(), "{unscoped}");
+        let (total,): (i64,) = sqlx::query_as("SELECT count(*) FROM agent_run_source s JOIN agent_run r ON r.id = s.agent_run_id WHERE r.repo_id = $1").bind(fixture.repo_id.as_uuid()).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(total, 1, "an unscoped read is nobody's source: only the run's own read is on record for this repository");
+    }
+
     #[tokio::test]
     async fn a_valid_proposal_becomes_one_branch_and_one_draft_merge_request_marked_as_written_by_the_agent() {
         let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
         let first = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
         assert_eq!(first["outcome"], "created", "{first}");
         let branch = first["branch"].as_str().unwrap().to_owned();
@@ -5729,6 +5786,7 @@ rules:
     #[tokio::test]
     async fn an_invalid_proposal_is_returned_once_for_repair_and_the_repaired_one_becomes_the_merge_request() {
         let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
         let mut bad = a_real_proposal(&fixture.ids);
         bad["specs"][0]["content"] = serde_json::json!(bad["specs"][0]["content"].as_str().unwrap().replace(&fixture.ids[0], "REQ-TST-777"));
         bad["tasks"] = serde_json::json!(bad["tasks"].as_str().unwrap().replace(&fixture.ids[0], "REQ-TST-777"));
@@ -5760,6 +5818,78 @@ rules:
         let third = submit(&fixture, "attempt-3", a_real_proposal(&fixture.ids)).await;
         assert!(third["error"].is_object() || third["result"]["isError"] == serde_json::json!(true), "a run that ended writes no more: {third}");
         assert_eq!(proposal_merge_requests(&fixture).await, 0);
+    }
+
+    /// REQ-AAP-005 and the trap of task 2.3: the file exists in the repository, but this run
+    /// never opened it, so it is not a source.
+    #[tokio::test]
+    async fn a_source_the_run_never_saw_or_a_message_that_does_not_exist_is_sent_back_for_repair() {
+        let fixture = proposal_fixture(true).await;
+        let unread = output(&submit(&fixture, "attempt-1", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(unread["outcome"], "repair", "{unread}");
+        assert!(unread["problems"].as_array().unwrap().iter().any(|p| p["code"] == "source_not_seen" && p["detail"].as_str().unwrap().contains("seed.txt")), "{unread}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 0);
+
+        the_run_reads_seed_txt(&fixture).await;
+        let mut invented = a_real_proposal(&fixture.ids);
+        invented["specs"][0]["content"] = serde_json::json!(invented["specs"][0]["content"].as_str().unwrap().replace("message:1", "message:99"));
+        let wrong_message = output(&submit(&fixture, "attempt-2", invented).await);
+        assert!(wrong_message["problems"].as_array().unwrap().iter().any(|p| p["code"] == "source_unknown_message"), "{wrong_message}");
+        assert_eq!(wrong_message["outcome"], "proposal_invalid", "the second failed check ends the run: {wrong_message}");
+    }
+
+    #[tokio::test]
+    async fn a_requirement_that_cites_nothing_is_sent_back_and_the_cited_proposal_then_becomes_the_merge_request() {
+        let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
+        let mut bare = a_real_proposal(&fixture.ids);
+        bare["specs"][0]["content"] = serde_json::json!(bare["specs"][0]["content"].as_str().unwrap().replace("Источник: message:1, file:seed.txt\n", ""));
+        let first = output(&submit(&fixture, "attempt-1", bare).await);
+        assert_eq!(first["outcome"], "repair", "{first}");
+        assert!(first["problems"].as_array().unwrap().iter().any(|p| p["code"] == "requirement_without_source"), "{first}");
+        let second = output(&submit(&fixture, "attempt-2", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(second["outcome"], "created", "{second}");
+    }
+
+    /// REQ-AAP-005: when the conversation does not say enough, the agent asks; it does not
+    /// invent scope, and no merge request exists until a person has answered.
+    #[tokio::test]
+    async fn an_agent_that_lacks_what_it_needs_asks_in_the_conversation_and_writes_no_proposal() {
+        let fixture = proposal_fixture(true).await;
+        let asked = call_as_run(&fixture, "request_proposal_input", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "agent_run_id": fixture.run_id, "client_event_id": "input-1",
+            "questions": ["Для каких ответов нужно показывать модель: только новых или и сохранённых?", "Где показывать: под ответом или в шапке?"],
+        })).await;
+        let asked = output(&asked);
+        assert_eq!(asked["run_outcome"], "needs_input", "{asked}");
+        let (questions,): (serde_json::Value,) = sqlx::query_as("SELECT payload->'questions' FROM conversation_event WHERE session_id = $1 AND client_event_id = 'input-1' AND kind = 'request'").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(questions.as_array().unwrap().len(), 2, "the questions are in the conversation, typed as a request: {questions}");
+        let (status, outcome): (String, Option<String>) = sqlx::query_as("SELECT status, outcome FROM agent_run WHERE id = $1").bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!((status.as_str(), outcome.as_deref()), ("completed", Some("needs_input")));
+        assert_eq!(proposal_merge_requests(&fixture).await, 0);
+
+        // A retry returns the request already made, and the run that asked writes no proposal.
+        let again = call_as_run(&fixture, "request_proposal_input", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "agent_run_id": fixture.run_id, "client_event_id": "input-1", "questions": ["x"],
+        })).await;
+        assert_eq!(output(&again)["event_id"], asked["event_id"]);
+        the_run_reads_seed_txt(&fixture).await;
+        let refused = submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await;
+        assert!(refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true), "{refused}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_request_for_input_needs_real_questions() {
+        let fixture = proposal_fixture(true).await;
+        for questions in [serde_json::json!([]), serde_json::json!(["  "]), serde_json::json!(["a", "b", "c", "d", "e", "f"])] {
+            let refused = call_as_run(&fixture, "request_proposal_input", serde_json::json!({
+                "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "agent_run_id": fixture.run_id, "client_event_id": "input-x", "questions": questions,
+            })).await;
+            assert!(refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true), "{questions}: {refused}");
+        }
+        let (status,): (String,) = sqlx::query_as("SELECT status FROM agent_run WHERE id = $1").bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_ne!(status, "completed", "a refused request does not end the run");
     }
 
     #[tokio::test]
