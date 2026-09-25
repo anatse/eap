@@ -174,7 +174,7 @@ export function RepoConversationPage() {
 
   // One request per click of the button; the id makes a repeated delivery of the same click harmless.
   async function askAgentForProposal() {
-    if (!canAct) return;
+    if (!session || mySubject === null || session.subject !== mySubject) return;
     setAgentProposal({ pending: true, taskId: null });
     setError(null);
     try {
@@ -261,17 +261,24 @@ export function RepoConversationPage() {
         />
       )}
       {session?.intent_sha && session.spec_sha && (
+        <div className="mt-2 flex justify-end">
+          <Button variant="secondary" size="sm" disabled={!canAct || proposalPending} onClick={() => void createProposal()}>
+            {proposalPending ? "Создание draft MR…" : "Создать OpenSpec draft MR"}
+          </Button>
+        </div>
+      )}
+
+      {/* The agent writes the intent and the spec itself, so a plain conversation is enough: the only
+          condition is that it is the caller's own. */}
+      {session && mySubject !== null && session.subject === mySubject && (
         <div className="mt-2 flex items-center justify-end gap-2">
           {agentProposal.taskId && (
             <span className="text-xs text-muted-foreground" role="status" data-testid="agent-proposal-requested">
               {t("repo_conversation_page.agent_proposal.requested", { task: agentProposal.taskId.slice(0, 8) })}
             </span>
           )}
-          <Button variant="secondary" size="sm" disabled={!canAct || agentProposal.pending} onClick={() => void askAgentForProposal()} title={t("repo_conversation_page.agent_proposal.hint")}>
+          <Button variant="secondary" size="sm" disabled={agentProposal.pending} onClick={() => void askAgentForProposal()} title={t("repo_conversation_page.agent_proposal.hint")}>
             {agentProposal.pending ? t("repo_conversation_page.agent_proposal.asking") : t("repo_conversation_page.agent_proposal.ask")}
-          </Button>
-          <Button variant="secondary" size="sm" disabled={!canAct || proposalPending} onClick={() => void createProposal()}>
-            {proposalPending ? "Создание draft MR…" : "Создать OpenSpec draft MR"}
           </Button>
         </div>
       )}
