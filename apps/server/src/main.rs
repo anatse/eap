@@ -6024,6 +6024,82 @@ rules:
         assert!(!other["error"]["message"].as_str().is_some_and(|m| m.contains("tool allowlist")), "an ordinary run may still call it: {other}");
     }
 
+    /// A conversation owned by a person, approved, with one message; the person's request for a
+    /// proposal; and the run of the agent that carries it out, with its own grant.
+    struct LinkedRun {
+        session_id: Uuid,
+        grant: String,
+        run_id: String,
+        task_id: Uuid,
+        operations_id: Uuid,
+    }
+
+    async fn a_linked_proposal_run(fixture: &ProposalFixture) -> LinkedRun {
+        let owner = "human-owner";
+        let session = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: fixture.repo_id, subject: owner.to_string(), title: None, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()) }).await.unwrap();
+        fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model under an answer" }) }).await.unwrap();
+        fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
+        let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
+        let (task, _, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal for the model display", operations.id).await.unwrap();
+        let sid = mcp_initialize(&fixture.app).await;
+        let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
+        let run = made["result"]["structuredContent"].clone();
+        LinkedRun { session_id: session.id, grant: format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("{made}"))), run_id: run["id"].as_str().unwrap().to_owned(), task_id: task.id, operations_id: operations.id }
+    }
+
+    async fn call_with(fixture: &ProposalFixture, grant: &str, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let sid = mcp_initialize(&fixture.app).await;
+        mcp_call_tool(&fixture.app, &sid, Some(grant), tool, arguments).await
+    }
+
+    /// REQ-AAP-010: the run finds its conversation through its own task, and the person watching
+    /// the conversation sees it begin.
+    #[tokio::test]
+    async fn a_proposal_run_gets_its_conversation_from_its_own_task_and_the_conversation_shows_it_began() {
+        let fixture = proposal_fixture(true).await;
+        let linked = a_linked_proposal_run(&fixture).await;
+        let asked = call_with(&fixture, &linked.grant, "get_proposal_context", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "agent_run_id": linked.run_id })).await;
+        let context = output(&asked);
+        assert_eq!(context["session_id"], serde_json::json!(linked.session_id));
+        assert_eq!(context["instruction"], "Write the proposal for the model display");
+        assert_eq!((context["intent_sha"].as_str(), context["spec_sha"].as_str()), (Some("intent-v1"), Some("spec-v1")));
+        let messages = context["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["text"] == "Show the model under an answer" && m["sequence"] == 1), "the message and the number to cite: {context}");
+        let again = call_with(&fixture, &linked.grant, "get_proposal_context", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "agent_run_id": linked.run_id })).await;
+        assert!(again["result"]["structuredContent"].is_object());
+        let (started,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_event WHERE session_id = $1 AND payload->>'action' = 'proposal_started'").bind(linked.session_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(started, 1, "the conversation shows the start once");
+
+        // A run whose task is tagged propose but carries no proposal request (so its grant reaches the tool) gets nothing.
+        let ordinary = fixture.state.agent_tasks.create(Uuid::new_v4(), fixture.repo_id, "A propose-tagged task with no request", "Do something", metadata::AgentTaskPriority::Normal, "human-owner", None, Some(linked.operations_id), &["propose".to_string()]).await.unwrap();
+        let sid = mcp_initialize(&fixture.app).await;
+        let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "ordinary", "agent_task_id": ordinary.id, "repository_change_id": linked.operations_id })).await;
+        let other_grant = format!("Bearer {}", made["result"]["structuredContent"]["grant_token"].as_str().unwrap_or_else(|| panic!("{made}")));
+        let other_run = made["result"]["structuredContent"]["id"].as_str().unwrap().to_owned();
+        let stranger = call_with(&fixture, &other_grant, "get_proposal_context", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "agent_run_id": other_run })).await;
+        assert!(stranger["error"].is_object() || stranger["result"]["isError"] == serde_json::json!(true), "{stranger}");
+    }
+
+    /// REQ-AAP-010: the created proposal says which sources the run had, in the conversation.
+    #[tokio::test]
+    async fn the_created_proposal_event_lists_the_sources_the_run_had() {
+        let fixture = proposal_fixture(true).await;
+        let linked = a_linked_proposal_run(&fixture).await;
+        let read = call_with(&fixture, &linked.grant, "get_file_content", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "path": "seed.txt" })).await;
+        assert!(read["result"]["structuredContent"].is_object(), "{read}");
+        let mut proposal = a_real_proposal(&fixture.ids);
+        proposal["repo_id"] = serde_json::json!(fixture.repo_id.as_uuid());
+        proposal["session_id"] = serde_json::json!(linked.session_id);
+        proposal["agent_run_id"] = serde_json::json!(linked.run_id);
+        proposal["client_event_id"] = serde_json::json!("proposal-1");
+        proposal["repository_change_id"] = serde_json::json!(linked.operations_id);
+        proposal["agent_task_id"] = serde_json::json!(linked.task_id);
+        let created = output(&call_with(&fixture, &linked.grant, "submit_proposal", proposal).await);
+        assert_eq!(created["outcome"], "created", "{created}");
+        let (sources,): (serde_json::Value,) = sqlx::query_as("SELECT payload->'sources' FROM conversation_event WHERE session_id = $1 AND client_event_id = 'proposal-1'").bind(linked.session_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(sources, serde_json::json!(["file:seed.txt"]));
+    }
+
     #[tokio::test]
     async fn a_proposal_is_asked_for_through_rest_and_mcp_as_one_and_the_same_request() {
         let fixture = proposal_fixture(true).await;

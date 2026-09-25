@@ -233,6 +233,13 @@ pub enum HarnessEvent {
     /// The reply named requirement keys no tool returned in this turn, so it was
     /// sent back once with what was really found instead of being shown.
     ExploreRepair { invented: Vec<String>, found: Vec<String>, text: String },
+    /// One tool call of a propose run: what was asked and whether the platform answered.
+    ProposeTool { round: usize, name: String, call_id: String, arguments: Value, ok: bool, error: Option<String> },
+    /// What the platform decided about a submitted proposal: `created`, `repair` (one more
+    /// submission is allowed) or `proposal_invalid` (the run is over), and why.
+    ProposeSubmission { outcome: String, attempt: i64, problems: Vec<Value>, merge_request_id: Option<String> },
+    /// The model asked the person for input instead of inventing scope.
+    ProposeInputRequested { questions: Vec<String> },
     /// Publishing the result into the conversation failed. The run still
     /// completes: a manual run that answers no conversation question has
     /// nowhere to publish, and the answer is in the events regardless.
