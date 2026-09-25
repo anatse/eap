@@ -9,6 +9,7 @@ import {
   createCatalogEntity,
   getDeploymentVerification,
   getOrg,
+  getOrgDescendants,
   listCatalog,
   listCatalogSecrets,
   listRepos,
@@ -78,6 +79,7 @@ export function OrgModelsPage() {
   const [result, setResult] = useState<{ slug: string; verification: Verification } | null>(null);
   const [enableFor, setEnableFor] = useState<CatalogEntity | null>(null);
   const [repos, setRepos] = useState<RepoSummary[]>([]);
+  const [orgDescendants, setOrgDescendants] = useState<OrgSummary[]>([]);
   const [assignOpen, setAssignOpen] = useState(false);
 
   async function load() {
@@ -98,6 +100,7 @@ export function OrgModelsPage() {
 
   useEffect(() => {
     getOrg(orgId).then(setOrg).catch(() => undefined);
+    getOrgDescendants(orgId).then(setOrgDescendants).catch(() => setOrgDescendants([]));
     listRepos(orgId).then(setRepos).catch(() => setRepos([]));
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -213,7 +216,8 @@ export function OrgModelsPage() {
             {of("assignment").map((e) => {
               const scope = e.body.scope as { kind?: string; id?: string } | undefined;
               const repo = scope?.kind === "repository" ? repos.find((r) => r.id === scope.id) : undefined;
-              const where = scope?.kind === "organization" ? t("org_models.scope_org") : repo?.path ?? `${scope?.id ?? ""}`;
+              const subtree = scope?.kind === "subtree" ? [org, ...orgDescendants].find((entry) => entry?.id === scope.id) : undefined;
+              const where = scope?.kind === "organization" ? t("org_models.scope_org") : subtree ? t("org_models.scope_subtree", { name: subtree.name }) : repo?.path ?? `${scope?.id ?? ""}`;
               const allow = text(e.body, "effect") === "allow";
               return (
                 <li key={e.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-sm">
@@ -234,21 +238,18 @@ export function OrgModelsPage() {
           {of("assignment").some((a) => flag(a.body, "enabled")) && (
             <p className="-mt-3 text-xs text-muted-foreground">{t("org_models.closed_by_default")}</p>
           )}
-          {of("profile").length > 0 && (
-            <Section title={t("org_models.profiles")}>
+          <Section title={t("org_models.profiles")} onAdd={() => setDialog({ kind: "profile" })}>
               {of("profile").map((e) => (
-                <li key={e.id} className="flex items-center justify-between gap-3 px-4 py-2 text-sm">
-                  <span className="font-mono">{e.slug}</span>
-                  <span className="truncate font-mono text-xs text-muted-foreground">{text(e.body, "image_digest")}</span>
-                </li>
+                <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "profile", entity: e })}
+                  detail={<><span>{text(e.body, "display_name") || e.slug}</span><span className="ml-2 text-muted-foreground">{text(e.body, "purpose")}</span></>}
+                  extra={`${e.slug} · v${e.version} · ${flag(e.body, "ready") ? t("org_models.profile_ready_short") : t("org_models.profile_not_ready")} · ${text(e.body, "image_digest")}`} />
               ))}
-            </Section>
-          )}
+          </Section>
         </div>
       )}
 
       {assignOpen && entities && (
-        <AssignmentDialog orgId={orgId} org={org} profiles={entities.filter((e) => e.kind === "profile")} repos={repos} hasAssignments={entities.some((e) => e.kind === "assignment" && flag(e.body, "enabled"))} onClose={() => setAssignOpen(false)} onSaved={() => { setAssignOpen(false); void load(); }} />
+        <AssignmentDialog orgId={orgId} org={org} orgDescendants={orgDescendants} profiles={entities.filter((e) => e.kind === "profile")} repos={repos} hasAssignments={entities.some((e) => e.kind === "assignment" && flag(e.body, "enabled"))} onClose={() => setAssignOpen(false)} onSaved={() => { setAssignOpen(false); void load(); }} />
       )}
       {result && <VerificationResultDialog slug={result.slug} verification={result.verification} onClose={() => setResult(null)} />}
       {enableFor && (
@@ -325,7 +326,7 @@ function Section({ title, onAdd, disabled, hint, children }: { title: string; on
 
 function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, verifying }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean }) {
   const { t } = useTranslation();
-  const enabled = flag(entity.body, "enabled");
+  const enabled = entity.kind === "profile" ? flag(entity.body, "ready") : flag(entity.body, "enabled");
   return (
     <li className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-sm">
       <div className="min-w-0">
@@ -437,7 +438,7 @@ function EnableAnywayDialog({ entity, verifying, onClose, onVerify, onAccept }: 
 /// Who may use a worker profile. The first assignment changes what every other
 /// profile can do (the controller treats the list as closed by default), so the
 /// dialog says so before it is saved.
-function AssignmentDialog({ orgId, org, profiles, repos, hasAssignments, onClose, onSaved }: { orgId: string; org: OrgSummary | null; profiles: CatalogEntity[]; repos: RepoSummary[]; hasAssignments: boolean; onClose: () => void; onSaved: () => void }) {
+function AssignmentDialog({ orgId, org, orgDescendants, profiles, repos, hasAssignments, onClose, onSaved }: { orgId: string; org: OrgSummary | null; orgDescendants: OrgSummary[]; profiles: CatalogEntity[]; repos: RepoSummary[]; hasAssignments: boolean; onClose: () => void; onSaved: () => void }) {
   const { t } = useTranslation();
   const [profileSlug, setProfileSlug] = useState(profiles[0]?.slug ?? "");
   const [scope, setScope] = useState<string>("organization");
@@ -451,7 +452,11 @@ function AssignmentDialog({ orgId, org, profiles, repos, hasAssignments, onClose
     setBusy(true);
     setError(null);
     try {
-      const scopeBody = scope === "organization" ? { kind: "organization", id: orgId } : { kind: "repository", id: scope };
+      const scopeBody = scope === "organization"
+        ? { kind: "organization", id: orgId }
+        : scope.startsWith("subtree:")
+          ? { kind: "subtree", id: scope.slice("subtree:".length) }
+          : { kind: "repository", id: scope };
       await createCatalogEntity(orgId, "assignment", "", { profile_id: profile.slug, profile_version: profile.version, scope: scopeBody, effect, enabled: true });
       onSaved();
     } catch (e) {
@@ -475,6 +480,9 @@ function AssignmentDialog({ orgId, org, profiles, repos, hasAssignments, onClose
           <Field label={t("org_models.scope")}>
             <select className={SELECT_CLASS} value={scope} onChange={(e) => setScope(e.target.value)}>
               <option value="organization">{t("org_models.scope_org_named", { name: org?.name ?? "" })}</option>
+              {[org, ...orgDescendants].filter((entry): entry is OrgSummary => entry !== null).map((entry) => (
+                <option key={`subtree:${entry.id}`} value={`subtree:${entry.id}`}>{t("org_models.scope_subtree", { name: entry.name })}</option>
+              ))}
               {repos.map((r) => <option key={r.id} value={r.id}>{r.path}</option>)}
             </select>
           </Field>
@@ -522,7 +530,17 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [slug, setSlug] = useState(entity?.slug ?? "");
   const [enabled, setEnabled] = useState(entity ? flag(body, "enabled") : false);
   // provider
-  const [displayName, setDisplayName] = useState(text(body, "display_name"));
+  const [displayName, setDisplayName] = useState(text(body, "display_name") || (kind === "profile" ? entity?.slug ?? "" : ""));
+  const [profilePurpose, setProfilePurpose] = useState(text(body, "purpose"));
+  const [profileReady, setProfileReady] = useState(flag(body, "ready"));
+  const [profileCapabilities, setProfileCapabilities] = useState(list(body, "capabilities").join(","));
+  const [profileTools, setProfileTools] = useState(list(body, "allowed_tools").join(","));
+  const [profileIsolation, setProfileIsolation] = useState(text(body, "isolation") || "standard");
+  const [profileImage, setProfileImage] = useState(text(body, "image_digest"));
+  const [profileServiceAccount, setProfileServiceAccount] = useState(text(body, "service_account"));
+  const [profileCpu, setProfileCpu] = useState(text(body, "cpu_limit") || "1");
+  const [profileMemory, setProfileMemory] = useState(text(body, "memory_limit") || "1Gi");
+  const [profileDeadline, setProfileDeadline] = useState(String(num(body, "deadline_seconds", 900)));
   const [baseUrl, setBaseUrl] = useState(text(body, "base_url"));
   const existingRef = body.secret_ref as { store?: string; name?: string } | undefined;
   const [keyMode, setKeyMode] = useState<"new" | "reference">(existingRef && existingRef.store !== "platform" ? "reference" : "new");
@@ -595,6 +613,8 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
         };
       } else if (kind === "skillset") {
         next = buildSkillset(displayName, skillNotes, skillTools);
+      } else if (kind === "profile") {
+        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image_digest: profileImage.trim(), service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline) };
       } else {
         const profile = profiles.find((p) => p.slug === profileId);
         next = { profile_id: profileId, profile_version: profile?.version ?? num(body, "profile_version", 1), role, deployment: deploymentSlug, priority: Number(priority), max_concurrency: Number(concurrency), allowed_networks: csv(networks), enabled };
@@ -609,7 +629,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
     }
   }
 
-  const canSave = !busy && (editing || slug.trim() !== "") && (kind !== "skillset" || displayName.trim() !== "") && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || slug.trim() !== "") && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "")) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -655,6 +675,25 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
               <Field label={t("org_models.skills_tools")}>
                 <Textarea rows={4} className="font-mono" value={skillTools} placeholder={t("org_models.skills_tools_hint")} onChange={(e) => setSkillTools(e.target.value)} />
               </Field>
+            </>
+          )}
+
+          {kind === "profile" && (
+            <>
+              <Field label={t("org_models.display_name")}><Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} /></Field>
+              <Field label={t("org_models.profile_purpose")}><Textarea rows={3} value={profilePurpose} onChange={(e) => setProfilePurpose(e.target.value)} /></Field>
+              <Field label={t("org_models.profile_capabilities")}><Input value={profileCapabilities} onChange={(e) => setProfileCapabilities(e.target.value)} /></Field>
+              <Field label={t("org_models.profile_tools")}><Input value={profileTools} onChange={(e) => setProfileTools(e.target.value)} /></Field>
+              <Field label={t("org_models.profile_isolation")}><select className={SELECT_CLASS} value={profileIsolation} onChange={(e) => setProfileIsolation(e.target.value)}><option value="standard">standard</option><option value="kata">kata</option></select></Field>
+              <Field label={t("org_models.profile_image_digest")}><Input value={profileImage} onChange={(e) => setProfileImage(e.target.value)} /></Field>
+              <Field label={t("org_models.profile_service_account")}><Input value={profileServiceAccount} onChange={(e) => setProfileServiceAccount(e.target.value)} /></Field>
+              <div className="grid grid-cols-3 gap-2">
+                <Field label={t("org_models.profile_cpu")}><Input value={profileCpu} onChange={(e) => setProfileCpu(e.target.value)} /></Field>
+                <Field label={t("org_models.profile_memory")}><Input value={profileMemory} onChange={(e) => setProfileMemory(e.target.value)} /></Field>
+                <Field label={t("org_models.profile_deadline")}><Input type="number" min={1} value={profileDeadline} onChange={(e) => setProfileDeadline(e.target.value)} /></Field>
+              </div>
+              <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={profileReady} onChange={(e) => setProfileReady(e.target.checked)} />{t("org_models.profile_ready")}</label>
+              <p className="text-xs text-muted-foreground">{t("org_models.profile_version_note")}</p>
             </>
           )}
 

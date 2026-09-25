@@ -37,6 +37,10 @@ pub struct AgentRunResponse {
     pub harness: String,
     pub provider: Option<String>,
     pub model_id: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub profile_version: Option<i32>,
     pub status: &'static str,
     pub context_pack_id: Option<Uuid>,
     /// Hash of the immutable Context Pack manifest attached to this run.
@@ -142,6 +146,8 @@ impl From<AgentRun> for AgentRunResponse {
             harness: run.harness,
             provider: run.provider,
             model_id: run.model_id,
+            profile_id: run.profile_id,
+            profile_version: run.profile_version,
             status: run.status.as_str(),
             context_pack_id: run.context_pack_id,
             context_pack_manifest_hash: None,
@@ -250,6 +256,10 @@ pub struct CreateAgentRunRequest {
     pub repository_change_id: Option<Uuid>,
     #[serde(default)]
     pub parent_run_id: Option<Uuid>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub profile_version: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -492,6 +502,28 @@ pub async fn create_agent_run(
     if request.harness.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "harness must not be empty").into_response();
     }
+    if request.profile_id.is_some() != request.profile_version.is_some() {
+        return (StatusCode::BAD_REQUEST, "profile_id and profile_version must be provided together").into_response();
+    }
+    if let (Some(profile_id), Some(profile_version)) = (&request.profile_id, request.profile_version) {
+        if profile_id.trim().is_empty() || profile_version <= 0 {
+            return (StatusCode::BAD_REQUEST, "profile_id must not be empty and profile_version must be positive").into_response();
+        }
+        let profile_exists: bool = match sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id WHERE e.org_id = (SELECT org_id FROM repository WHERE id = $1) AND e.kind = 'profile' AND e.slug = $2 AND v.version = $3)")
+            .bind(id)
+            .bind(profile_id)
+            .bind(profile_version)
+            .fetch_optional(&state.db_pool)
+            .await
+        {
+            Ok(Some(exists)) => exists,
+            Ok(None) => false,
+            Err(error) => return error_response(Error::Other(format!("failed to validate Agent Run profile attribution: {error}"))),
+        };
+        if !profile_exists {
+            return (StatusCode::BAD_REQUEST, "profile does not exist at the requested version in the repository organization").into_response();
+        }
+    }
     if let Err(error) = validate_links(&state, repo_id, &request, &claims.subject).await {
         return error_response(error);
     }
@@ -526,6 +558,8 @@ pub async fn create_agent_run(
         harness: request.harness,
         provider: request.provider,
         model_id: request.model_id,
+        profile_id: request.profile_id,
+        profile_version: request.profile_version,
     };
     let run = match state.agent_runs.create(run).await {
         Ok(run) => run,

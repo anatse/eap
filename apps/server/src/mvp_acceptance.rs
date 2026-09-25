@@ -668,6 +668,8 @@ mod tests {
                 harness: "claude".to_string(),
                 provider: None,
                 model_id: None,
+                profile_id: None,
+                profile_version: None,
             })
             .await
             .unwrap();

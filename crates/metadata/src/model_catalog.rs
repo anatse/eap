@@ -167,6 +167,10 @@ struct AssignmentScope {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileBody {
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    purpose: String,
     ready: bool,
     capabilities: Vec<String>,
     #[serde(default)]
@@ -321,8 +325,8 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             if !matches!(body.effect.as_str(), "allow" | "deny") {
                 return Err(invalid(format!("assignment effect must be allow or deny, got {}", body.effect)));
             }
-            if !matches!(body.scope.kind.as_str(), "organization" | "repository") {
-                return Err(invalid(format!("assignment scope must be organization or repository, got {}", body.scope.kind)));
+            if !matches!(body.scope.kind.as_str(), "organization" | "subtree" | "repository") {
+                return Err(invalid(format!("assignment scope must be organization, subtree or repository, got {}", body.scope.kind)));
             }
             if uuid::Uuid::parse_str(&body.scope.id).is_err() {
                 return Err(invalid("assignment scope id must be a UUID"));

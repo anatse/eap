@@ -192,12 +192,13 @@ pub fn build_catalog(entities: &[CatalogEntity], admitted_for_propose: &HashSet<
 fn etag(scoped: &[CatalogEntity], admitted_for_propose: &HashSet<Uuid>) -> String {
     let mut admitted: Vec<Uuid> = scoped.iter().map(|e| e.id).filter(|id| admitted_for_propose.contains(id)).collect();
     admitted.sort();
-    let mut keys: Vec<(Uuid, i32)> = scoped.iter().map(|e| (e.id, e.version)).collect();
+    let mut keys: Vec<(Uuid, i32, String)> = scoped.iter().map(|e| (e.id, e.version, e.body.to_string())).collect();
     keys.sort();
     let mut hasher = Sha256::new();
-    for (id, version) in keys {
+    for (id, version, body) in keys {
         hasher.update(id.as_bytes());
         hasher.update(version.to_be_bytes());
+        hasher.update(body.as_bytes());
     }
     for id in admitted {
         hasher.update(b"propose");
@@ -222,12 +223,59 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
         }
     }
     let scoped: Vec<CatalogEntity> = all.into_iter().filter(|e| visible.contains(&e.org_id)).collect();
-    let admitted = crate::model_catalog::admitted_for_propose(&state, &scoped).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
-    let tag = etag(&scoped, &admitted);
+    let expanded = expand_subtree_assignments(&state, scoped).await?;
+    let admitted = crate::model_catalog::admitted_for_propose(&state, &expanded).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    let tag = etag(&expanded, &admitted);
     let matches = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v == tag);
-    let mut response = if matches { StatusCode::NOT_MODIFIED.into_response() } else { Json(build_catalog(&scoped, &admitted)).into_response() };
+    let mut response = if matches { StatusCode::NOT_MODIFIED.into_response() } else { Json(build_catalog(&expanded, &admitted)).into_response() };
     response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&tag).expect("an ETag is ASCII"));
     Ok(response)
+}
+
+/// The dispatch contract matches exact organization ids. Expand a catalog
+/// subtree assignment to its current members at read time so that org moves
+/// and newly-created descendants take effect without rewriting the assignment.
+async fn expand_subtree_assignments(state: &AppState, entities: Vec<CatalogEntity>) -> Result<Vec<CatalogEntity>, Response> {
+    let subtree_roots: Vec<Uuid> = entities
+        .iter()
+        .filter(|entity| entity.kind == CatalogKind::Assignment && entity.body["scope"]["kind"] == "subtree")
+        .map(|entity| {
+            entity.body["scope"]["id"].as_str().and_then(|value| Uuid::parse_str(value).ok()).ok_or_else(|| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "invalid subtree assignment scope id".to_owned()).into_response()
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let mut subtree_members = BTreeMap::<Uuid, Vec<Uuid>>::new();
+    if !subtree_roots.is_empty() {
+        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT root.id, descendant.id FROM organization root JOIN organization descendant ON descendant.path <@ root.path WHERE root.id = ANY($1) ORDER BY root.id, nlevel(descendant.path), descendant.path",
+        )
+        .bind(&subtree_roots)
+        .fetch_all(&state.db_pool)
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response())?;
+        for (root_id, org_id) in rows {
+            subtree_members.entry(root_id).or_default().push(org_id);
+        }
+    }
+
+    let mut expanded = Vec::with_capacity(entities.len());
+    for entity in entities {
+        if entity.kind != CatalogKind::Assignment || entity.body["scope"]["kind"] != "subtree" {
+            expanded.push(entity);
+            continue;
+        }
+        let scope_id = Uuid::parse_str(entity.body["scope"]["id"].as_str().unwrap_or_default()).map_err(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "invalid subtree assignment scope id".to_owned()).into_response()
+        })?;
+        let org_ids = subtree_members.get(&scope_id).map(Vec::as_slice).unwrap_or_default();
+        for org_id in org_ids {
+            let mut assignment = entity.clone();
+            assignment.body["scope"] = serde_json::json!({ "kind": "organization", "id": org_id });
+            expanded.push(assignment);
+        }
+    }
+    Ok(expanded)
 }
 
 #[cfg(test)]
@@ -247,6 +295,24 @@ mod tests {
             changed_by: "t".into(),
             changed_at: chrono::Utc::now(),
         }
+    }
+
+    #[test]
+    fn etag_changes_when_a_resolved_subtree_assignment_changes_members() {
+        let id = Uuid::new_v4();
+        let make = |organization_id: Uuid| CatalogEntity {
+            id,
+            org_id: Uuid::new_v4(),
+            kind: CatalogKind::Assignment,
+            slug: "profile-v1-allow-organization".to_owned(),
+            version: 1,
+            body: json!({ "profile_id": "worker", "profile_version": 1, "scope": { "kind": "organization", "id": organization_id }, "effect": "allow", "enabled": true }),
+            created_by: "t".into(),
+            changed_by: "t".into(),
+            changed_at: chrono::Utc::now(),
+        };
+        let no_admissions = HashSet::new();
+        assert_ne!(etag(&[make(Uuid::new_v4())], &no_admissions), etag(&[make(Uuid::new_v4())], &no_admissions));
     }
 
     fn catalog_after_a_profile_edit() -> Vec<CatalogEntity> {

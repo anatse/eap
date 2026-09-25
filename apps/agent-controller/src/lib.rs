@@ -1672,6 +1672,8 @@ impl PlatformTaskClient {
                 "repository_change_id": repository_change_id,
                 "provider": profile_id,
                 "model_id": format!("profile-version-{profile_version}"),
+                "profile_id": profile_id,
+                "profile_version": profile_version,
             }))
             .send()
             .await?;

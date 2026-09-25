@@ -154,4 +154,5 @@
     <include file="0138-conversation-proposal-request.sql" relativeToChangelogFile="true"/>
     <include file="0139-pat-list-cursor-indexes.sql" relativeToChangelogFile="true"/>
     <include file="0140-catalog-role-admission.sql" relativeToChangelogFile="true"/>
+    <include file="0141-agent-run-profile-attribution.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

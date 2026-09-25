@@ -120,6 +120,9 @@ pub struct AgentRun {
     pub harness: String,
     pub provider: Option<String>,
     pub model_id: Option<String>,
+    /// Stable agent principal slug and the exact immutable catalog version.
+    pub profile_id: Option<String>,
+    pub profile_version: Option<i32>,
     pub status: AgentRunStatus,
     pub context_pack_id: Option<Uuid>,
     pub grant_id: Option<Uuid>,
@@ -149,6 +152,8 @@ pub struct NewAgentRun {
     pub harness: String,
     pub provider: Option<String>,
     pub model_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub profile_version: Option<i32>,
 }
 
 /// `agent-run-usage-reporting` (REQ-AOBS-003): a harness's own self-report
@@ -215,6 +220,8 @@ struct Row {
     harness: String,
     provider: Option<String>,
     model_id: Option<String>,
+    profile_id: Option<String>,
+    profile_version: Option<i32>,
     status: String,
     context_pack_id: Option<Uuid>,
     grant_id: Option<Uuid>,
@@ -230,7 +237,7 @@ struct Row {
     updated_at: DateTime<Utc>,
 }
 
-const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, created_at, updated_at";
+const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, created_at, updated_at";
 
 fn row_to_run(row: Row) -> Result<AgentRun> {
     Ok(AgentRun {
@@ -246,6 +253,8 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
         harness: row.harness,
         provider: row.provider,
         model_id: row.model_id,
+        profile_id: row.profile_id,
+        profile_version: row.profile_version,
         status: AgentRunStatus::parse(&row.status)?,
         context_pack_id: row.context_pack_id,
         grant_id: row.grant_id,
@@ -266,7 +275,7 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
 impl AgentRunRepository for PostgresAgentRunRepository {
     async fn create(&self, run: NewAgentRun) -> Result<AgentRun> {
         let query = format!(
-            "INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING {RUN_COLUMNS}"
+            "INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING {RUN_COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(run.id)
@@ -281,6 +290,8 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             .bind(run.harness)
             .bind(run.provider)
             .bind(run.model_id)
+            .bind(run.profile_id)
+            .bind(run.profile_version)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| Error::Other(format!("failed to create agent run: {e}")))?;
@@ -423,6 +434,27 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let repository = PostgresAgentRunRepository::new(pool);
+        for (profile_id, profile_version) in [(Some("coding-worker".to_owned()), None), (None, Some(3))] {
+            let invalid = repository
+                .create(NewAgentRun {
+                    id: Uuid::new_v4(),
+                    repo_id,
+                    system_id: None,
+                    spec_change_id: None,
+                    agent_task_id: None,
+                    repository_change_id: None,
+                    parent_run_id: None,
+                    subject: "agent-pilot".to_owned(),
+                    token_kind: "agent".to_owned(),
+                    harness: "codex".to_owned(),
+                    provider: None,
+                    model_id: None,
+                    profile_id,
+                    profile_version,
+                })
+                .await;
+            assert!(invalid.is_err(), "a profile id and version must be an all-or-nothing pair");
+        }
         let run_id = Uuid::new_v4();
 
         let created = repository
@@ -439,11 +471,15 @@ mod tests {
                 harness: "codex".to_owned(),
                 provider: Some("openai".to_owned()),
                 model_id: Some("gpt-5".to_owned()),
+                profile_id: Some("coding-worker".to_owned()),
+                profile_version: Some(3),
             })
             .await
             .unwrap();
         assert_eq!(created.id, run_id);
         assert_eq!(created.status, AgentRunStatus::Created);
+        assert_eq!(created.profile_id.as_deref(), Some("coding-worker"));
+        assert_eq!(created.profile_version, Some(3));
         assert_eq!(
             repository.list_for_repo(repo_id, 10).await.unwrap().len(),
             1
@@ -547,7 +583,7 @@ mod tests {
         let run_id = Uuid::new_v4();
         let repository = PostgresAgentRunRepository::new(pool.clone());
         repository
-            .create(NewAgentRun { id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None, subject: "agent-pilot".to_string(), token_kind: "agent".to_string(), harness: "claude".to_string(), provider: None, model_id: None })
+            .create(NewAgentRun { id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None, subject: "agent-pilot".to_string(), token_kind: "agent".to_string(), harness: "claude".to_string(), provider: None, model_id: None, profile_id: None, profile_version: None })
             .await
             .unwrap();
 
@@ -569,7 +605,17 @@ mod tests {
         assert_eq!(waiting.output_tokens, Some(50));
         assert_eq!(waiting.usage_source.as_deref(), Some("claude-code-cli"));
 
-        let resumed = repository.transition(run_id, "agent-pilot", AgentRunStatus::Running, None, None, &AgentRunUsageReport::default()).await.unwrap();
+        let resumed = repository
+            .transition(
+                run_id,
+                "agent-pilot",
+                AgentRunStatus::Running,
+                None,
+                None,
+                &AgentRunUsageReport::default(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resumed.input_tokens, Some(100), "still not erased after a second usage-less transition");
     }
 }

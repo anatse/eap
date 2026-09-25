@@ -5691,6 +5691,8 @@ pub struct AgentRunOutput {
     pub harness: String,
     pub provider: Option<String>,
     pub model_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub profile_version: Option<i32>,
     pub status: String,
     pub context_pack_id: Option<Uuid>,
     /// Hash of the immutable Context Pack manifest attached to this run.
@@ -5765,6 +5767,8 @@ pub struct CreateAgentRunParams {
     #[serde(default)] pub agent_task_id: Option<Uuid>,
     #[serde(default)] pub repository_change_id: Option<Uuid>,
     #[serde(default)] pub parent_run_id: Option<Uuid>,
+    #[serde(default)] pub profile_id: Option<String>,
+    #[serde(default)] pub profile_version: Option<i32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -6631,7 +6635,8 @@ impl From<AgentRun> for AgentRunOutput {
             spec_change_id: run.spec_change_id, agent_task_id: run.agent_task_id,
             repository_change_id: run.repository_change_id, parent_run_id: run.parent_run_id,
             subject: run.subject, token_kind: run.token_kind, harness: run.harness,
-            provider: run.provider, model_id: run.model_id, status: run.status.as_str().to_string(),
+            provider: run.provider, model_id: run.model_id, profile_id: run.profile_id,
+            profile_version: run.profile_version, status: run.status.as_str().to_string(),
             context_pack_id: run.context_pack_id,
             context_pack_manifest_hash: None,
             grant_id: run.grant_id,
@@ -9877,6 +9882,24 @@ impl AgentGateway {
         if params.harness.trim().is_empty() {
             return Err(McpError::invalid_request("harness must not be empty", None));
         }
+        if params.profile_id.is_some() != params.profile_version.is_some() {
+            return Err(McpError::invalid_request("profile_id and profile_version must be provided together", None));
+        }
+        if let (Some(profile_id), Some(profile_version)) = (&params.profile_id, params.profile_version) {
+            if profile_id.trim().is_empty() || profile_version <= 0 {
+                return Err(McpError::invalid_request("profile_id must not be empty and profile_version must be positive", None));
+            }
+            let profile_exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id WHERE e.org_id = (SELECT org_id FROM repository WHERE id = $1) AND e.kind = 'profile' AND e.slug = $2 AND v.version = $3)")
+                .bind(repo_id.as_uuid())
+                .bind(profile_id)
+                .bind(profile_version)
+                .fetch_one(&self.db_pool)
+                .await
+                .map_err(|error| McpError::internal_error(format!("failed to validate Agent Run profile attribution: {error}"), None))?;
+            if !profile_exists {
+                return Err(McpError::invalid_request("profile does not exist at the requested version in the repository organization", None));
+            }
+        }
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
         if let Some(parent_id) = params.parent_run_id {
             let parent = self.agent_runs.get(parent_id).await.map_err(Self::map_agent_run_error)?;
@@ -9925,6 +9948,7 @@ impl AgentGateway {
             repository_change_id: params.repository_change_id, parent_run_id: params.parent_run_id,
             subject: claims.subject.clone(), token_kind: match kind { auth::pat::TokenKind::Human => "human", auth::pat::TokenKind::Agent => "agent" }.to_string(), harness: params.harness.clone(),
             provider: params.provider, model_id: params.model_id,
+            profile_id: params.profile_id, profile_version: params.profile_version,
         };
         let run = match self.agent_runs.create(new_run).await {
             Ok(run) => run,
