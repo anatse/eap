@@ -7,7 +7,7 @@
 //! write git, owns every identifier the platform must not take from a model (repository,
 //! session, run, idempotency key), and never presents the model's prose as a proposal.
 
-use super::explore::{compact_explore_tool, prepare_explore_arguments, truncate_chars, ExploreToolSpec};
+use super::explore::{canonical_offered_tool_name, compact_explore_tool, prepare_explore_arguments, truncate_chars, ExploreToolSpec};
 use super::*;
 
 /// Every tool a proposal run is offered. The platform grants the same set to the run
@@ -182,7 +182,12 @@ impl Worker {
                 "content": if turn.text.is_empty() { Value::Null } else { Value::String(turn.text.clone()) },
                 "tool_calls": turn.tool_calls.iter().map(|call| json!({ "id": call.id, "type": "function", "function": { "name": call.name, "arguments": call.arguments.to_string() } })).collect::<Vec<_>>(),
             }));
-            for call in turn.tool_calls {
+            for mut call in turn.tool_calls {
+                // A small model writes the name without its prefix or in another letter case; it means the
+                // tool the worker offered. Anything that is not an offered tool stays as written and is refused.
+                if let Some(offered_name) = canonical_offered_tool_name(&call.name, &offered) {
+                    call.name = offered_name.to_owned();
+                }
                 let allowed = propose_mcp_tool_allowed(&call.name) && offered.contains(&call.name);
                 let content = if !allowed {
                     let error = format!("tool {} does not exist or is outside what a proposal run may call; the tools you can call are: {}", call.name, offered.join(", "));
@@ -564,6 +569,35 @@ mod tests {
         let prompt = propose_system_prompt();
         assert!(prompt.contains("prefix") && prompt.contains("uppercase") && prompt.contains("MDL"), "{prompt}");
         assert!(prompt.contains("returns an error") && prompt.contains("call the same tool again"), "{prompt}");
+    }
+
+    /// Live stand 2026-09-25: a model wrote `request_proposal_input` without the `mcp__` prefix and the
+    /// worker refused a tool it had itself offered. The explore worker already maps such a name to the
+    /// offered one; the propose worker now does too.
+    #[tokio::test]
+    async fn a_tool_written_without_its_prefix_reaches_the_tool_the_worker_offered() {
+        let (mcp, calls) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": [], "merge_request_id": "mr-7"})]).await;
+        let (model, _) = scripted_model(vec![Err(("request_proposal_input", json!({"questions": ["Which?"]})))], None).await;
+        let (result, _) = run(config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(arguments_of(&calls, "request_proposal_input").len(), 1, "the bare name is the offered tool");
+
+        let (mcp, calls) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": [], "merge_request_id": "mr-7"})]).await;
+        let (model, _) = scripted_model(vec![Err(("Submit_Proposal", a_submission()))], None).await;
+        let (result, _) = run(config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(arguments_of(&calls, "submit_proposal").len(), 1, "letter case does not matter either");
+    }
+
+    /// A name that is no offered tool stays refused, whatever its spelling.
+    #[tokio::test]
+    async fn a_name_that_is_no_offered_tool_is_still_refused() {
+        let (mcp, calls) = platform(vec![]).await;
+        let (model, _) = scripted_model(vec![Err(("push_to_master", json!({}))), Ok("no"), Ok("no")], None).await;
+        let (result, events) = run(config(model, mcp)).await;
+        assert!(result.is_err());
+        assert!(arguments_of(&calls, "push_to_master").is_empty());
+        assert!(events.iter().any(|e| e["event"] == "propose_tool" && e["ok"] == false));
     }
 
     /// Prose is never a proposal, and a model that keeps writing prose ends the run failed.
