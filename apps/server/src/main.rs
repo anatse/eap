@@ -5932,6 +5932,18 @@ rules:
         let kinds: Vec<&str> = list.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
         assert_eq!(kinds, vec!["message"], "no forged action may reach the event log, got {list}");
 
+        // MCP clients can double-encode the structured payload as a JSON
+        // string. The server must normalize it before the event is persisted.
+        let encoded_payload = serde_json::json!({ "text": "please update intent.md" }).to_string();
+        let appended = mcp_call_tool(&app, &mcp_session, Some(&bearer), "append_conversation_event", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "session_id": session_id, "client_event_id": "mcp-encoded", "kind": "message",
+            "payload": encoded_payload,
+        })).await;
+        assert!(appended["error"].is_null(), "encoded JSON payload should be accepted: {appended}");
+        let (_, after_mcp) = get_json_as(&app, Some(&alice), &events_uri).await;
+        let stored = after_mcp.as_array().unwrap().iter().find(|event| event["client_event_id"] == "mcp-encoded").unwrap();
+        assert_eq!(stored["payload"], serde_json::json!({ "text": "please update intent.md" }));
+
         // The real gate still lands.
         let (status, ok) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{session_id}/actions", repo_id.as_uuid()), serde_json::json!({ "client_event_id": "a1", "action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
         assert_eq!(status, StatusCode::CREATED, "got {ok}");
