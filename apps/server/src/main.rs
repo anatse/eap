@@ -8201,6 +8201,7 @@ rules:
         let deployment = |provider: &str| serde_json::json!({"provider": provider, "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": true});
         let profile = format!("credential-profile-{s}");
         let runtime = format!("credential-runtime-{s}");
+        let mut profile_entity: Option<String> = None;
         for (kind, slug, body) in [
             ("profile", profile.clone(), serde_json::json!({"display_name": "Credential test", "purpose": "test scoped model credential issuance", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
             ("provider", format!("held-{s}"), provider("platform", format!("key-{s}"))),
@@ -8211,6 +8212,9 @@ rules:
         ] {
             let (status, created) = post_json_as(&app, Some(&controller), &uri, serde_json::json!({"kind": kind, "slug": slug, "body": body, "accept_unverified": true})).await;
             assert_eq!(status, StatusCode::CREATED, "{kind} {slug}: {created}");
+            if kind == "profile" {
+                profile_entity = created["id"].as_str().map(str::to_owned);
+            }
         }
 
         // Create a real managed run through the REST contract. Its persisted
@@ -8223,6 +8227,7 @@ rules:
         })).await;
         assert_eq!(status, StatusCode::CREATED, "managed run creation must persist its credential binding: {created}");
         let run_id = created["id"].as_str().expect("created Agent Run response has its id").to_owned();
+
         let issue = |auth: String, repo: RepoId, run: String, dep: String| {
             let app = app.clone();
             async move {
@@ -8256,6 +8261,28 @@ rules:
             assert_eq!(status, want, "{label}: {body}");
             assert!(!body.to_string().contains(key), "{label}: a refusal must not carry the key");
         }
+
+        // Live stand 2026-09-25: a profile edited after its runtime was written (a new image, more memory)
+        // is still that runtime's profile. The runtime names the profile by slug; the version it was written
+        // with must not make every later run "not an enabled runtime of this profile" (403). A second profile
+        // and runtime keep this apart from what the rest of the test does to the first.
+        let (_, first) = get_json_as(&app, Some(&controller), &format!("/model-catalog/{}", profile_entity.clone().expect("the profile was created"))).await;
+        let second_profile = format!("edited-profile-{s}");
+        let (status, second) = post_json_as(&app, Some(&controller), &uri, serde_json::json!({"kind": "profile", "slug": second_profile, "body": first["body"], "accept_unverified": true})).await;
+        assert_eq!(status, StatusCode::CREATED, "{second}");
+        let (status, made) = post_json_as(&app, Some(&controller), &uri, serde_json::json!({"kind": "runtime", "slug": format!("edited-runtime-{s}"), "body": {"profile_id": second_profile, "profile_version": 1, "role": "coding", "deployment": format!("dep-held-{s}"), "priority": 1, "max_concurrency": 1, "enabled": true}, "accept_unverified": true})).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let mut edited_body = first["body"].clone();
+        edited_body["memory_limit"] = serde_json::json!("2Gi");
+        let (status, edited) = put_json_as(&app, Some(&controller), &format!("/model-catalog/{}", second["id"].as_str().unwrap()), serde_json::json!({"expected_version": 1, "body": edited_body})).await;
+        assert_eq!((status, edited["version"].as_i64()), (StatusCode::OK, Some(2)), "{edited}");
+        let (status, after_edit) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs", repos[0].as_uuid()), serde_json::json!({
+            "harness": "managed", "provider": "openai-compatible", "model_id": "m",
+            "profile_id": second_profile, "profile_version": 2,
+            "deployment_id": format!("dep-held-{s}"), "deployment_version": 1,
+            "model_secret_store": "platform", "model_secret_name": format!("key-{s}"), "model_secret_version": 1
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "a run of the edited profile version must be created: {after_edit}");
 
         // Rotating the SecretStore name removes its previous version. A live
         // run stays pinned to v1 and must not silently receive the new value.
