@@ -177,7 +177,8 @@
     },
     "rename": "Rename the conversation",
     "message_placeholder_intent": "Say what should be done, or answer the agent… (Enter to send to the agent, Shift+Enter for a new line)",
-    "send_hint_intent": "Send to the agent"
+    "send_hint_intent": "Send to the agent",
+    "proposal_failed_event": "The agent could not write the proposal · run {{run}}"
   },
   "repo_branch_protection_page": {
     "description": "Rules that gate merges into matching branches -- required approvals, required human approvals, required CI checks, and who may push directly. This is the Merge Gate's own real configuration."
