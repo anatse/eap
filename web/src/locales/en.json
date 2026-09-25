@@ -1369,6 +1369,9 @@
     "propose_refused": "propose: refused",
     "admission_of": "Admission of {{slug}} to the propose role",
     "admission_passed": "Admitted: the model wrote a proposal that passed the platform's check.",
-    "admission_not_passed": "Not admitted: the model did not write a valid proposal."
+    "admission_not_passed": "Not admitted: the model did not write a valid proposal.",
+    "readmit_propose": "Re-check propose",
+    "propose_checks": "{{passed}} of {{required}}",
+    "admission_checks": "Valid proposals in a row: {{passed}} of {{required}}. Admission needs all of them."
   }
 }

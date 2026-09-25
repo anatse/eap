@@ -583,10 +583,23 @@ pub struct AdmissionResponse {
     pub role: &'static str,
     pub admitted: bool,
     pub problems: Value,
+    /// How many valid proposals the deployment had to write in a row, and how many it wrote.
+    pub required: u32,
+    pub passed: u32,
     pub checked_at: chrono::DateTime<chrono::Utc>,
     pub checked_by: String,
     pub note: Option<String>,
 }
+
+#[derive(Debug, Default, Deserialize)]
+pub struct VerifyProposeRequest {
+    /// Valid proposals in a row a deployment must write to be admitted. Default 3, at most 5.
+    #[serde(default)]
+    pub attempts: Option<u32>,
+}
+
+const DEFAULT_ADMISSION_ATTEMPTS: u32 = 3;
+const MAX_ADMISSION_ATTEMPTS: u32 = 5;
 
 /// The administrator's notes for a deployment, from its own `skills.notes` or from the skill set it
 /// names -- the same words the worker gives the model in a real run.
@@ -602,7 +615,7 @@ async fn deployment_notes(state: &AppState, deployment: &CatalogEntity) -> Resul
 /// `propose` role only when that proposal is valid (REQ-AAP-008). The result is
 /// stored against the current configuration hash, so editing the deployment
 /// withdraws the admission.
-pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<AdmissionResponse>, Response> {
+pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, request: Option<Json<VerifyProposeRequest>>) -> Result<Json<AdmissionResponse>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
     let claims = require_admin(&state, claims, entity.org_id, Some(&entity)).await?;
@@ -613,19 +626,21 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     let hash = verification_hash(&entity.body, &provider);
     let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
     let notes = deployment_notes(&state, &entity).await?;
-    let result = crate::model_verify::probe_proposal(
+    let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
+    let result = crate::model_verify::probe_proposal_repeated(
         provider["base_url"].as_str().unwrap_or_default(),
         api_key.as_deref(),
         entity.body["model_id"].as_str().unwrap_or_default(),
         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
         notes.as_deref(),
+        required,
         PROBE_TIMEOUT,
     )
     .await;
     let problems = Value::Array(result.problems);
     let checked_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-        "INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by) VALUES ($1, $2, 'propose', $3, $4, $5) \
-         ON CONFLICT (entity_id, config_hash, role) DO UPDATE SET ok = EXCLUDED.ok, problems = EXCLUDED.problems, checked_by = EXCLUDED.checked_by, checked_at = now() \
+        "INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed) VALUES ($1, $2, 'propose', $3, $4, $5, $6, $7) \
+         ON CONFLICT (entity_id, config_hash, role) DO UPDATE SET ok = EXCLUDED.ok, problems = EXCLUDED.problems, checked_by = EXCLUDED.checked_by, required = EXCLUDED.required, passed = EXCLUDED.passed, checked_at = now() \
          RETURNING checked_at",
     )
     .bind(entity.id)
@@ -633,11 +648,13 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     .bind(result.ok)
     .bind(&problems)
     .bind(&claims.subject)
+    .bind(result.required as i32)
+    .bind(result.passed as i32)
     .fetch_one(&state.db_pool)
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
     record(&state, entity.org_id, Some(&entity), if result.ok { "admitted_propose" } else { "admission_refused_propose" }, &claims.subject).await;
-    Ok(Json(AdmissionResponse { role: "propose", admitted: result.ok, problems, checked_at, checked_by: claims.subject, note }))
+    Ok(Json(AdmissionResponse { role: "propose", admitted: result.ok, problems, required: result.required, passed: result.passed, checked_at, checked_by: claims.subject, note }))
 }
 
 /// The standing admission of a deployment's current configuration, if any.
@@ -650,14 +667,14 @@ pub async fn propose_admission(State(state): State<AppState>, headers: HeaderMap
     }
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
-    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String)> =
-        sqlx::query_as("SELECT ok, problems, checked_at, checked_by FROM catalog_role_admission WHERE entity_id = $1 AND config_hash = $2 AND role = 'propose'")
+    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String, i32, i32)> =
+        sqlx::query_as("SELECT ok, problems, checked_at, checked_by, required, passed FROM catalog_role_admission WHERE entity_id = $1 AND config_hash = $2 AND role = 'propose'")
             .bind(entity.id)
             .bind(&hash)
             .fetch_optional(&state.db_pool)
             .await
             .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    Ok(Json(row.map(|(ok, problems, checked_at, checked_by)| AdmissionResponse { role: "propose", admitted: ok, problems, checked_at, checked_by, note: None })))
+    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed)| AdmissionResponse { role: "propose", admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None })))
 }
 
 /// Deployments (by entity id) admitted to `propose` for their current

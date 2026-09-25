@@ -1391,6 +1391,9 @@
     "propose_refused": "propose: отказ",
     "admission_of": "Допуск {{slug}} к роли propose",
     "admission_passed": "Допущено: модель написала предложение, которое прошло проверку платформы.",
-    "admission_not_passed": "Не допущено: модель не написала валидного предложения."
+    "admission_not_passed": "Не допущено: модель не написала валидного предложения.",
+    "readmit_propose": "Перепроверить propose",
+    "propose_checks": "{{passed}} из {{required}}",
+    "admission_checks": "Валидных предложений подряд: {{passed}} из {{required}}. Допуск даётся, только если валидны все."
   }
 }

@@ -251,6 +251,33 @@ fn hold_to_the_fixture(arguments: &Value) -> Vec<Value> {
     problems.into_iter().map(|p| json!({"code": p.code, "subject": p.subject, "detail": p.detail})).collect()
 }
 
+/// The result of asking a model for the fixture proposal several times.
+#[derive(Debug)]
+pub struct RepeatedProposalProbe {
+    /// Every one of the `required` checks was a valid proposal.
+    pub ok: bool,
+    pub required: u32,
+    pub passed: u32,
+    /// The problems of the first check that failed; empty when all passed.
+    pub problems: Vec<Value>,
+}
+
+/// One valid proposal proves little about a small model: it may write one every second time. The
+/// model is asked `required` times and is admitted only when every answer was valid. It stops at
+/// the first failure, so a slow model that cannot do it is not asked again for nothing.
+pub async fn probe_proposal_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, required: u32, timeout: Duration) -> RepeatedProposalProbe {
+    let required = required.max(1);
+    let mut passed = 0;
+    for _ in 0..required {
+        let attempt = probe_proposal(base_url, api_key, model_id, compatibility_profile, notes, timeout).await;
+        if !attempt.ok {
+            return RepeatedProposalProbe { ok: false, required, passed, problems: attempt.problems };
+        }
+        passed += 1;
+    }
+    RepeatedProposalProbe { ok: true, required, passed, problems: Vec::new() }
+}
+
 /// `notes` are the administrator's notes for this deployment (`skills.notes`), given to the model
 /// exactly as the propose worker gives them: how a model is coaxed is a setting, not a build.
 pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, timeout: Duration) -> ProposalProbe {
@@ -464,6 +491,41 @@ pub(crate) mod tests {
         let systems: Vec<String> = bodies.lock().unwrap().iter().map(|b| b["messages"][0]["content"].as_str().unwrap().to_owned()).collect();
         assert!(systems[0].ends_with("Notes for this model from its administrator:\nEnd every task with a trap."), "{}", systems[0]);
         assert!(!systems[1].contains("Notes for this model"), "{}", systems[1]);
+    }
+
+    /// A model that writes a valid proposal once and a bad one the next time is not admitted, and it
+    /// is not asked again after the failure. (Live stand 2026-09-25: admitted, then refused.)
+    #[tokio::test]
+    async fn a_model_that_is_valid_once_and_not_the_next_time_is_not_admitted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let asked = asked.clone();
+            Router::new().route("/v1/chat/completions", post(move || {
+                let asked = asked.clone();
+                async move {
+                    let body = if asked.fetch_add(1, Ordering::SeqCst) == 0 { native_call(&valid_arguments()) } else { sse(&[json!({"content": "I will think about it."})]) };
+                    ([("content-type", "text/event-stream")], body)
+                }
+            }))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = probe_proposal_repeated(&url, None, "m", "openai-chat-completions-v1", None, 3, T).await;
+        assert!(!result.ok);
+        assert_eq!((result.passed, result.required), (1, 3));
+        assert_eq!(codes(&ProposalProbe { ok: false, problems: result.problems }), vec!["no_submit_call".to_string()]);
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "no third question after the failure");
+    }
+
+    #[tokio::test]
+    async fn a_model_that_is_valid_every_time_is_admitted_after_all_the_required_checks() {
+        let url = serve(behaviour(&["m"], Some(native_call(&valid_arguments())))).await;
+        let result = probe_proposal_repeated(&url, None, "m", "openai-chat-completions-v1", None, 3, T).await;
+        assert!(result.ok && result.problems.is_empty(), "{result:?}");
+        assert_eq!((result.passed, result.required), (3, 3));
+        assert_eq!(probe_proposal_repeated(&url, None, "m", "openai-chat-completions-v1", None, 0, T).await.required, 1, "at least one check");
     }
 
     #[tokio::test]

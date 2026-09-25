@@ -3229,6 +3229,9 @@ export interface ProposeAdmission {
   role: string;
   admitted: boolean;
   problems: ProposeProblem[];
+  /// Valid proposals in a row the deployment had to write, and how many it wrote.
+  required: number;
+  passed: number;
   checked_at: string;
   checked_by: string;
   note: string | null;
