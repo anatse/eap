@@ -588,6 +588,15 @@ pub struct AdmissionResponse {
     pub note: Option<String>,
 }
 
+/// The administrator's notes for a deployment, from its own `skills.notes` or from the skill set it
+/// names -- the same words the worker gives the model in a real run.
+async fn deployment_notes(state: &AppState, deployment: &CatalogEntity) -> Result<Option<String>, Response> {
+    let sets = state.model_catalog.list(Some(deployment.org_id), Some(CatalogKind::Skillset)).await.map_err(error_response)?;
+    let by_slug: std::collections::BTreeMap<&str, &CatalogEntity> = sets.iter().map(|e| (e.slug.as_str(), e)).collect();
+    let (profile, _missing) = crate::agent_catalog::resolve_skill_set(deployment.body.get("skills"), &by_slug);
+    Ok(profile.and_then(|p| p.get("notes").and_then(Value::as_str).map(str::to_owned)))
+}
+
 /// Asks the model to write a proposal for a fixture conversation, through the
 /// same platform check a real proposal meets, and admits the deployment to the
 /// `propose` role only when that proposal is valid (REQ-AAP-008). The result is
@@ -603,11 +612,13 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
     let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
+    let notes = deployment_notes(&state, &entity).await?;
     let result = crate::model_verify::probe_proposal(
         provider["base_url"].as_str().unwrap_or_default(),
         api_key.as_deref(),
         entity.body["model_id"].as_str().unwrap_or_default(),
         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
+        notes.as_deref(),
         PROBE_TIMEOUT,
     )
     .await;
