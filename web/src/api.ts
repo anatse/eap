@@ -2284,13 +2284,25 @@ export interface PatInfo {
   repo_ids?: string[];
   path_globs?: string[];
   tool_allowlist?: string[];
+  agent_run_id?: string;
 }
 
-/// `GET /pats` (NF-10) -- every PAT (human and agent) the signed-in
-/// caller has ever minted.
-export async function listPats(): Promise<PatInfo[]> {
-  const res = await expectOk(await apiFetch("/pats"), "GET /pats");
-  return (await res.json()) as PatInfo[];
+export interface PatPage {
+  items: PatInfo[];
+  next_cursor?: string;
+}
+
+/// `GET /pats` -- bounded, owner-scoped server-side source/search/cursor query.
+export async function listPats(options: { source?: "all" | "human" | "agent_run"; search?: string; limit?: number; cursor?: string } = {}): Promise<PatPage> {
+  const params = new URLSearchParams();
+  if (options.source) params.set("source", options.source);
+  if (options.search) params.set("search", options.search);
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  if (options.cursor) params.set("cursor", options.cursor);
+  const query = params.toString();
+  const suffix = query ? `?${query}` : "";
+  const res = await expectOk(await apiFetch(`/pats${suffix}`), "GET /pats");
+  return (await res.json()) as PatPage;
 }
 
 /// `POST /pats` (NF-10, scope fields NF-20) -- `repoIds`/`pathGlobs`/
