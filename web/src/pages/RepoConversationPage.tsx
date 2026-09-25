@@ -5,6 +5,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import {
   type ConversationActionKind,
   type ConversationEventInfo,
+  type AgentTaskInfo,
   type ConversationSessionInfo,
   ConversationStreamFatalError,
   type QuestionInfo,
@@ -12,6 +13,7 @@ import {
   requestProposal,
   createConversationProposal,
   getConversationSession,
+  getTask,
   getCurrentUser,
   appendConversationMessage,
   deleteConversationSession,
@@ -38,6 +40,17 @@ function mergeEvent(prev: ConversationEventInfo[], event: ConversationEventInfo)
 }
 
 const ACTIONS: ConversationActionKind[] = ["clarification", "approval", "risk_approval", "acceptance"];
+
+/// What the request's task status means to a person. A request nobody has taken for a while says so,
+/// and where the usual reasons are, instead of showing nothing.
+function requestStatusText(t: (key: string, options?: Record<string, unknown>) => string, status: AgentTaskInfo["status"] | "unknown", sinceMs: number): string {
+  const seconds = Math.round(sinceMs / 1000);
+  if (status === "in_progress") return t("repo_conversation_page.agent_proposal.status_working");
+  if (status === "done") return t("repo_conversation_page.agent_proposal.status_done");
+  if (status === "cancelled") return t("repo_conversation_page.agent_proposal.status_cancelled");
+  if (status === "unknown") return t("repo_conversation_page.agent_proposal.status_unknown");
+  return seconds < 45 ? t("repo_conversation_page.agent_proposal.status_queued") : t("repo_conversation_page.agent_proposal.status_waiting", { seconds });
+}
 
 function shortSha(sha: string): string {
   return sha.length > 8 ? sha.slice(0, 8) : sha;
@@ -69,6 +82,10 @@ export function RepoConversationPage() {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [agentProposal, setAgentProposal] = useState<{ pending: boolean; taskId: string | null }>({ pending: false, taskId: null });
+  // What is happening to the request an agent was asked to write a proposal for: the task's own status,
+  // read while it is not finished, and how long it has waited. "Request sent" alone left a person guessing
+  // whether it had reached anyone.
+  const [requestStatus, setRequestStatus] = useState<{ status: AgentTaskInfo["status"] | "unknown"; sinceMs: number } | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -221,6 +238,33 @@ export function RepoConversationPage() {
     }
   }
 
+  useEffect(() => {
+    const taskId = agentProposal.taskId;
+    if (!taskId) {
+      setRequestStatus(null);
+      return;
+    }
+    const started = Date.now();
+    let stopped = false;
+    const poll = async () => {
+      let status: AgentTaskInfo["status"] | "unknown" = "unknown";
+      try {
+        status = (await getTask(repoId, taskId)).status;
+      } catch {
+        // The status is a courtesy: a failed read shows "unknown", it never blocks anything.
+      }
+      if (stopped) return;
+      setRequestStatus({ status, sinceMs: Date.now() - started });
+      if (status === "done" || status === "cancelled") return;
+      timer = window.setTimeout(() => void poll(), 4000);
+    };
+    let timer = window.setTimeout(() => void poll(), 0);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [agentProposal.taskId, repoId]);
+
   // One request per click of the button; the id makes a repeated delivery of the same click harmless.
   async function askAgentForProposal() {
     if (!session || mySubject === null || session.subject !== mySubject) return;
@@ -364,6 +408,7 @@ export function RepoConversationPage() {
           {agentProposal.taskId && (
             <span className="text-xs text-muted-foreground" role="status" data-testid="agent-proposal-requested">
               {t("repo_conversation_page.agent_proposal.requested", { task: agentProposal.taskId.slice(0, 8) })}
+              {requestStatus && ` · ${requestStatusText(t, requestStatus.status, requestStatus.sinceMs)}`}
             </span>
           )}
           <Button variant="secondary" size="sm" disabled={agentProposal.pending} onClick={() => void askAgentForProposal()} title={t("repo_conversation_page.agent_proposal.hint")}>

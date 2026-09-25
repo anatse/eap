@@ -166,7 +166,13 @@
       "event_proposal_created": "Proposal written · run {{run}}",
       "event_proposal_invalid": "The proposal did not pass the platform's check · run {{run}}",
       "event_proposal_input_needed": "The agent asked questions (above) · run {{run}}",
-      "open_merge_request": "open the merge request"
+      "open_merge_request": "open the merge request",
+      "status_queued": "queued",
+      "status_working": "the agent is writing the proposal",
+      "status_done": "the agent has finished, the result is in the conversation",
+      "status_cancelled": "the request was cancelled",
+      "status_unknown": "state unknown",
+      "status_waiting": "not taken up for {{seconds}} s: the agent is busy with another request, or the role has no free profile in Models"
     },
     "rename": "Rename the conversation",
     "message_placeholder_intent": "Say what should be done… (Enter to send, Shift+Enter for a new line)",
