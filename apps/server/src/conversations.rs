@@ -647,4 +647,32 @@ mod tests {
         assert!(files.iter().all(|(_, content)| String::from_utf8_lossy(content).contains(&session.id.to_string())));
         assert!(files.iter().any(|(path, _)| path.ends_with("/spec.md")));
     }
+
+    /// `agent-authored-proposal` REQ-AAP-002/003: the platform's own template is not a
+    /// proposal an agent wrote. The check runs on what `proposal_files` really produces,
+    /// so a change to the template cannot slip past a validator that only knew an old copy.
+    #[test]
+    fn the_platforms_own_template_does_not_pass_the_proposal_check() {
+        let session = ConversationSession {
+            id: Uuid::new_v4(), repo_id: RepoId::generate(), subject: "alice".into(),
+            title: Some("session".into()), intent_sha: Some("intent-sha".into()),
+            spec_sha: Some("spec-sha".into()), status: "open".into(), next_sequence: 2,
+            created_at: Utc::now(), updated_at: Utc::now(),
+        };
+        let event = ConversationEvent {
+            id: Uuid::new_v4(), session_id: session.id, sequence: 1,
+            client_event_id: "message-1".into(), kind: "message".into(),
+            actor_subject: "alice".into(), payload: json!({"text": "Show the model under an answer"}), created_at: Utc::now(),
+        };
+        let files = proposal_files(&session, &[event], "show-model", "Show the model");
+        let text = |suffix: &str| files.iter().find(|(path, _)| path.ends_with(suffix)).map(|(_, content)| String::from_utf8_lossy(content).into_owned()).unwrap();
+        let spec = text("/spec.md");
+        let specs = [("show-model", spec.as_str())];
+        let problems = spec::check_proposal(
+            &spec::ProposalFiles { intent: &text("/intent.md"), proposal: &text("/proposal.md"), design: &text("/design.md"), tasks: &text("/tasks.md"), specs: &specs },
+            &|_| true,
+        );
+        assert!(problems.iter().any(|p| p.code == "template_text"), "the template must be recognised as the template: {problems:?}");
+        assert!(!problems.is_empty());
+    }
 }
