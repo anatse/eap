@@ -7816,6 +7816,23 @@ rules:
         }
     }
 
+    /// Migrations 0142 and 0143 reached master as the text of a git error ("fatal: path ...
+    /// exists on disk, but not in 'HEAD'"), and the server stopped at start. What the
+    /// dispatch code reads and writes must exist in a database built from the changelog.
+    #[tokio::test]
+    async fn the_dispatch_explanation_migrations_build_what_the_controller_endpoints_use() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:1".into()).await;
+        let column: Option<(String,)> = sqlx::query_as("SELECT data_type FROM information_schema.columns WHERE table_name = 'managed_job_intent' AND column_name = 'selection_explanation'").fetch_optional(&state.db_pool).await.unwrap();
+        assert_eq!(column.map(|c| c.0).as_deref(), Some("jsonb"), "managed_job_intent.selection_explanation");
+        let columns: Vec<(String,)> = sqlx::query_as("SELECT column_name FROM information_schema.columns WHERE table_name = 'managed_dispatch_evaluation' ORDER BY column_name").fetch_all(&state.db_pool).await.unwrap();
+        let names: Vec<&str> = columns.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(names, ["created_at", "dedup_key", "explanation", "repo_id", "state", "task_id", "updated_at"], "managed_dispatch_evaluation");
+        // The upsert the endpoint runs conflicts on (repo_id, task_id, dedup_key): that key must be unique.
+        let unique: (i64,) = sqlx::query_as("SELECT count(*) FROM pg_indexes WHERE tablename = 'managed_dispatch_evaluation' AND indexdef ILIKE '%UNIQUE%(repo_id, task_id, dedup_key)%'").fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(unique.0, 1, "the primary key must be (repo_id, task_id, dedup_key)");
+    }
+
     /// `agent-authored-proposal` task 3.2 (REQ-AAP-008): a deployment is admitted to
     /// the `propose` role by writing a valid proposal for the fixture conversation,
     /// not by answering `GET /models`. The admission stands for one configuration,
@@ -7827,14 +7844,16 @@ rules:
         use std::sync::Arc;
         let writes = Arc::new(AtomicBool::new(false));
         let chats = Arc::new(AtomicUsize::new(0));
+        let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let model_app = {
-            let (writes, chats) = (writes.clone(), chats.clone());
+            let (writes, chats, bodies) = (writes.clone(), chats.clone(), bodies.clone());
             Router::new()
                 .route("/v1/models", axum::routing::get(|| async { axum::Json(serde_json::json!({"data": [{"id": "qwen-a"}, {"id": "qwen-b"}]})) }))
-                .route("/v1/chat/completions", axum::routing::post(move || {
-                    let (writes, chats) = (writes.clone(), chats.clone());
+                .route("/v1/chat/completions", axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                    let (writes, chats, bodies) = (writes.clone(), chats.clone(), bodies.clone());
                     async move {
                         chats.fetch_add(1, Ordering::SeqCst);
+                        bodies.lock().unwrap().push(request);
                         let body = if writes.load(Ordering::SeqCst) { crate::model_verify::tests::native_call(&crate::model_verify::tests::valid_arguments()) } else { format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices": [{"delta": {"content": "Sure, here is a plan."}}]})) };
                         ([("content-type", "text/event-stream")], body)
                     }
@@ -7857,7 +7876,7 @@ rules:
         let app = build_app(state);
         let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
         let s = Uuid::new_v4().simple().to_string();
-        let deployment = |model: &str| serde_json::json!({"provider": "adm-provider", "model_id": model, "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false});
+        let deployment = |model: &str| serde_json::json!({"provider": "adm-provider", "model_id": model, "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false, "skills": {"max_chars": 4000, "form": "native", "notes": "NOTE-FROM-THE-DEPLOYMENT-SETTINGS"}});
         let make = |kind: &'static str, slug: String, body: serde_json::Value| {
             let (app, admin, uri) = (app.clone(), admin.clone(), uri.clone());
             async move {
@@ -7867,7 +7886,7 @@ rules:
             }
         };
         make("provider", "adm-provider".into(), serde_json::json!({"display_name": "Mock", "kind": "openai-compatible", "base_url": model_url, "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})).await;
-        make("profile", format!("prop-p-{s}"), serde_json::json!({"ready": true, "capabilities": ["propose"], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        make("profile", format!("prop-p-{s}"), serde_json::json!({"display_name": "Propose worker", "purpose": "Write OpenSpec proposals", "ready": true, "capabilities": ["propose"], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
         let created = make("deployment", "adm-dep".into(), deployment("qwen-a")).await;
         let entity_uri = format!("/model-catalog/{}", created["id"].as_str().unwrap());
         make("runtime", format!("rt-p-{s}"), serde_json::json!({"profile_id": format!("prop-p-{s}"), "profile_version": 1, "role": "propose", "deployment": "adm-dep", "priority": 100, "max_concurrency": 1, "allowed_networks": [], "enabled": true})).await;
@@ -7898,6 +7917,9 @@ rules:
         let (status, refused) = post_json_as(&app, Some(&admin), &admit_uri, serde_json::json!({})).await;
         assert_eq!(status, StatusCode::OK, "{refused}");
         assert_eq!(refused["admitted"], false, "{refused}");
+        // How the model is coached is the deployment's own setting: its notes reach the check.
+        let system = bodies.lock().unwrap()[0]["messages"][0]["content"].as_str().unwrap().to_owned();
+        assert!(system.contains("NOTE-FROM-THE-DEPLOYMENT-SETTINGS"), "{system}");
         assert!(refused["problems"].to_string().contains("here is a plan"), "{refused}");
         assert_eq!(feed().await.0.runtimes.len(), 0, "a failed check admits nothing");
 
