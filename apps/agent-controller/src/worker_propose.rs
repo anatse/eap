@@ -53,6 +53,7 @@ fn propose_system_prompt() -> &'static str {
      (2) Read the repository with the search and read tools; cite only what a tool returned to you. \
      (3) Call allocate_requirement_ids(prefix, count) for the requirement ids you need; never invent an id. \
      (4) Finish with ONE call to submit_proposal: slug, title, intent, proposal, design, tasks and specs (a list of {capability, content}). \
+     `slug` and every `capability` are directory names: lowercase latin letters, digits and `-` only, no spaces (for example `model-display`). \
      Every requirement in a spec is `### Requirement: <name>`, then `<!-- id: REQ-<PREFIX>-<NNN> -->`, then a sentence with MUST, SHOULD or MAY, then a line `Источник: message:<n>, file:<path>` naming where it comes from (message numbers are given below; a file only if you read it), then `#### Scenario: <name>` with `- **WHEN** …` and `- **THEN** …`. \
      tasks.md has `## N. <section>` headings and `- [ ] N.M <what is done> (<model>; зависит от <N.M or nothing>; REQ-…; доказательство: <what proves it>; ловушка: <how it could look done and not be>)`. \
      If the conversation does not say enough to write a requirement, call request_proposal_input with your questions instead of inventing scope. \
@@ -527,5 +528,14 @@ mod tests {
         let (result, _) = run(config(model, address)).await;
         assert!(result.unwrap_err().to_string().contains("submit_proposal"));
         assert!(requests.lock().unwrap().is_empty(), "no model call is spent on a run that cannot finish");
+    }
+
+    /// Live stand 2026-09-25: a model submitted the capability "model retrieval" and the platform
+    /// refused it as a directory name. The model was never told the rule -- tool descriptions are
+    /// compacted to types -- so the rule belongs in what it is told.
+    #[test]
+    fn the_model_is_told_that_slug_and_capability_are_lowercase_directory_names() {
+        let prompt = propose_system_prompt();
+        assert!(prompt.contains("lowercase") && prompt.contains("no spaces") && prompt.contains("model-display"), "{prompt}");
     }
 }
