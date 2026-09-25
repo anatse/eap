@@ -56,6 +56,10 @@ Job или mock не закрывает её. Каждая проверка ис
 
 ## 7. Финальное доказательство
 
+> **Блокировка:** секция 7 (задачи 7.1–7.3) не начинается, пока не выполнена задача 5.1 change
+> [`agent-authored-proposal`](../agent-authored-proposal/tasks.md): без агентской постановки
+> полный dogfood проверяет шаблон, а не работу агента (REQ-AAP-001…010).
+
 - [ ] 7.1 Провести полный dogfood от нового запроса explore до archive с внутренним OpenAI-compatible endpoint, реальным coding Job, одним намеренным clarification и одним blocking review item (Sonnet; зависит от 1.2, 3.6, 4.5 и 6.3; REQ-AIP-001…011; доказательство: durable trace session → question → explore task/run → approved proposal SHA → plan → coding task/run/Job → MR/checks → Dev → review → acceptance → archive; ловушка: обычное message, несвязанный run, ручной adoption/Job или перенос prompt выдают за полный цикл).
 - [ ] 7.2 Повторить red/green fault suite для отключённого harness, несовместимого model endpoint, redelivery, неверного deployed SHA и открытого blocking review item (Sonnet; зависит от 7.1; REQ-AIP-009,011; доказательство: пять наблюдавшихся отказов, затем зелёный прогон тех же артефактов; ловушка: fault injection ломает копию механизма).
 - [ ] 7.3 После человеческой приёмки синхронизировать capability, архитектурную карту и статусы зависимых change, затем архивировать `mvp-ai-programming-path` (Sonnet; зависит от 7.2; доказательство: `openspec validate --strict`, принятые REQ-AIP и ссылки на evidence; ловушка: архивирование по checklist без принятого работающего продукта).

@@ -68,6 +68,12 @@ AI Programming. Нужен интеграционный контракт, кот
 - Блокирующие незавершённые зависимости: `intent-traceability`,
   `agent-profiles-and-access`, `repository-native-build-tasks`; для
   proposal workbench отдельного нормативного change сейчас нет.
+- **Блокирует MVP:** [`agent-authored-proposal`](../agent-authored-proposal/proposal.md)
+  (`REQ-AAP-001…010`, добавлен 2026-09-25). Шаг «постановка» этого change (задача 3.4)
+  реализован как шаблон (`proposal_files`), а не как работа агента: без роли `propose`,
+  проверки результата платформой и контекста для задач реализации критерий MVP «агенты сами
+  ведут запрос от спеки до развёртывания» не выполним. Финальное доказательство (7.1) и
+  приёмка MVP не начинаются, пока не выполнена задача 5.1 того change.
 - Затрагивает web workbench и conversation API, проекцию System change,
   отдельный coordinator, каталог внутренних agent/model profiles, managed
   worker image/HarnessAdapter, OpenAI-compatible model transport, Context Pack,
