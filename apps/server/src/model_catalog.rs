@@ -79,6 +79,18 @@ pub struct ListQuery {
     pub kind: Option<String>,
 }
 
+fn validate_profile_identity(kind: CatalogKind, body: &Value) -> Result<(), Response> {
+    if kind != CatalogKind::Profile {
+        return Ok(());
+    }
+    for field in ["display_name", "purpose"] {
+        if body.get(field).and_then(Value::as_str).is_none_or(|value| value.trim().is_empty()) {
+            return Err(error_response(Error::InvalidInput(format!("profile {field} must not be empty"))));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn error_response(error: Error) -> Response {
     match error {
         Error::NotFound(message) => (StatusCode::NOT_FOUND, message).into_response(),
@@ -136,6 +148,7 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
     let kind = CatalogKind::parse(&request.kind).map_err(error_response)?;
+    validate_profile_identity(kind, &request.body)?;
     require_platform_secret(&state, org_id, kind, &request.body).await?;
     require_known_skill_tools(kind, &request.body)?;
     check_assignment(&state, org_id, kind, &request.body).await?;
@@ -161,6 +174,7 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     let claims = authn::authenticate(&state, &headers).await?;
     let current = state.model_catalog.get(id).await.map_err(error_response)?;
     let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
+    validate_profile_identity(current.kind, &request.body)?;
     require_platform_secret(&state, current.org_id, current.kind, &request.body).await?;
     require_known_skill_tools(current.kind, &request.body)?;
     check_assignment(&state, current.org_id, current.kind, &request.body).await?;
@@ -179,6 +193,29 @@ pub async fn history(State(state): State<AppState>, headers: HeaderMap, Path(id)
     require_admin(&state, claims, current.org_id, Some(&current)).await?;
     let versions = state.model_catalog.history(id).await.map_err(error_response)?;
     Ok(Json(versions.into_iter().map(EntityResponse::from).collect()))
+}
+
+#[cfg(test)]
+mod profile_identity_tests {
+    use super::*;
+
+    #[test]
+    fn a_profile_needs_a_display_name_and_purpose() {
+        let kind = CatalogKind::Profile;
+        let missing = serde_json::json!({});
+        assert_eq!(validate_profile_identity(kind, &missing).unwrap_err().status(), StatusCode::BAD_REQUEST);
+
+        let blank = serde_json::json!({"display_name": "  ", "purpose": "coding"});
+        assert_eq!(validate_profile_identity(kind, &blank).unwrap_err().status(), StatusCode::BAD_REQUEST);
+
+        let valid = serde_json::json!({"display_name": "Code worker", "purpose": "Implement repository tasks"});
+        assert!(validate_profile_identity(kind, &valid).is_ok());
+    }
+
+    #[test]
+    fn non_profile_catalog_entities_do_not_require_profile_metadata() {
+        assert!(validate_profile_identity(CatalogKind::Provider, &serde_json::json!({})).is_ok());
+    }
 }
 
 // ---- provider keys (REQ-MPA-003) -------------------------------------------
@@ -687,6 +724,19 @@ async fn check_assignment(state: &AppState, org_id: Uuid, kind: CatalogKind, bod
     match scope["kind"].as_str() {
         Some("organization") if scope_id != org_id => {
             return Err(error_response(Error::InvalidInput("an assignment can name only its own organization".into())));
+        }
+        Some("subtree") => {
+            let belongs: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM organization scope JOIN organization owner ON owner.id = $1 WHERE scope.id = $2 AND scope.path <@ owner.path)",
+            )
+            .bind(org_id)
+            .bind(scope_id)
+            .fetch_one(&state.db_pool)
+            .await
+            .map_err(|e| error_response(Error::Other(e.to_string())))?;
+            if !belongs {
+                return Err(error_response(Error::InvalidInput("the subtree must be this organization or one of its descendants".into())));
+            }
         }
         Some("repository") => {
             let owner: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1")
