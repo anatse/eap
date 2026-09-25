@@ -10,6 +10,8 @@ use super::*;
 /// coding session: it either has an answer within a few tool rounds or it
 /// should say it could not find one.
 const EXPLORE_MAX_ROUNDS: usize = 12;
+/// What a model is asked once it has what it needs and will not stop searching.
+const CONCLUDE_NOW: &str = "Write the final answer now, using only the search results above, and name the reference of each result you use.";
 /// A small local model has a small context window; a whole file dumped
 /// into it by one tool result crowds out the question. Characters, not
 /// bytes, so a Cyrillic file is never cut mid-codepoint.
@@ -505,6 +507,9 @@ impl Worker {
         let mut asked_to_conclude = false;
         let mut repaired = false;
         let mut corrected_tool_call = false;
+        // Successful calls of this run, by tool and cleaned arguments: a model that
+        // sent the same call again has the result already.
+        let mut made_calls: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
         let mut trace: Vec<ExploreTrace> = Vec::new();
         for round in 1..=EXPLORE_MAX_ROUNDS {
             self.emit(HarnessEvent::ModelTurnStarted { round });
@@ -535,7 +540,7 @@ impl Worker {
                         asked_to_conclude = true;
                         messages.push(json!({
                             "role": "user",
-                            "content": "Write the final answer now, using only the search results above, and name the reference of each result you use."
+                            "content": CONCLUDE_NOW
                         }));
                         continue;
                     }
@@ -650,6 +655,7 @@ impl Worker {
                 "content": if turn.text.is_empty() { Value::Null } else { Value::String(turn.text.clone()) },
                 "tool_calls": assistant_tool_calls
             }));
+            let mut repeated_a_call = false;
             for mut call in turn.tool_calls {
                 tool_calls += 1;
                 if let Some(canonical) = canonical_offered_tool_name(&call.name, &offered) {
@@ -683,7 +689,17 @@ impl Worker {
                                 normalize_requirement_key(&mut cleaned);
                             }
                             arguments = cleaned.clone();
-                            self.mcp.call(&call.name, cleaned).await
+                            let key = (call.name.clone(), cleaned.to_string());
+                            if made_calls.contains(&key) {
+                                repeated_a_call = true;
+                                Err(anyhow!("you already made this exact call and its result is above in this conversation; do not make it again, answer from that result"))
+                            } else {
+                                let outcome = self.mcp.call(&call.name, cleaned).await;
+                                if outcome.is_ok() {
+                                    made_calls.insert(key);
+                                }
+                                outcome
+                            }
                         }
                     }
                 };
@@ -726,6 +742,15 @@ impl Worker {
                     "role": "tool",
                     "tool_call_id": call.id,
                     "content": truncate_chars(&content, EXPLORE_MAX_TOOL_OUTPUT_CHARS)
+                }));
+            }
+            // Asking again for what it already has is a model that will not conclude:
+            // ask it once to answer, the same request an empty turn gets.
+            if repeated_a_call && !asked_to_conclude {
+                asked_to_conclude = true;
+                messages.push(json!({
+                    "role": "user",
+                    "content": CONCLUDE_NOW
                 }));
             }
         }
@@ -1164,6 +1189,60 @@ mod tests {
         let (model, _) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "x"}))), Ok(""), Ok("")]).await;
         let (result, _) = run_explore(explore_config(model, mcp)).await;
         assert!(result.is_err(), "an endless empty model must not be turned into an answer");
+    }
+
+    fn searches(calls: &McpCalls) -> usize {
+        call_names(calls).iter().filter(|name| *name == "semantic_search_files").count()
+    }
+
+    /// Live stand 2026-09-25, a 1.5B model: with ten sources in hand it sent the
+    /// same search four times and never wrote an answer. The second identical call
+    /// is not sent to the platform again; the model is told the result is above
+    /// and asked, once, to answer from it.
+    #[tokio::test]
+    async fn an_identical_repeated_call_is_not_sent_again_and_the_model_is_asked_to_answer() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let same = || Err(("mcp__semantic_search_files", json!({"query": "x"})));
+        let (model, requests) = mock_model(vec![same(), same(), Ok("It is in a.rs.")]).await;
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(searches(&calls), 1, "the platform must see the search once");
+        assert_eq!(events.iter().find(|e| e["event"] == "explore_answer").unwrap()["grounded"], true);
+        let last = requests.lock().unwrap().last().unwrap()["messages"].to_string();
+        assert!(last.contains("already made this exact call"), "{last}");
+        assert!(last.contains("Write the final answer now"), "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_call_with_other_arguments_is_still_made() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, _) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "x"}))), Err(("mcp__semantic_search_files", json!({"query": "y"}))), Ok("It is in a.rs.")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(searches(&calls), 2);
+    }
+
+    #[tokio::test]
+    async fn the_request_to_answer_is_sent_once_however_often_the_call_is_repeated() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let same = || Err(("mcp__semantic_search_files", json!({"query": "x"})));
+        let (model, requests) = mock_model(vec![same(), same(), same(), same(), Ok("It is in a.rs.")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(searches(&calls), 1);
+        let last = requests.lock().unwrap().last().unwrap()["messages"].clone();
+        let asked = last.as_array().unwrap().iter().filter(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("Write the final answer now"))).count();
+        assert_eq!(asked, 1, "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_repeating_model_that_never_answers_still_ends_within_the_round_bound() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let same = || Err(("mcp__semantic_search_files", json!({"query": "x"})));
+        let (model, _) = mock_model((0..EXPLORE_MAX_ROUNDS + 2).map(|_| same()).collect()).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        assert!(result.is_err(), "no answer within the bound must still fail, not loop");
+        assert_eq!(searches(&calls), 1);
     }
 
     /// Live stand: asked to read a file, the 1.5B model also sent
