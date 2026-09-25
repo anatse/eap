@@ -1237,6 +1237,12 @@ export async function listTasks(repoId: string, status?: AgentTaskInfo["status"]
 export const listTasksForMergeRequest = (repoId: string, mergeRequestId: string, status?: AgentTaskInfo["status"]) =>
   listTasks(repoId, status, mergeRequestId);
 
+/// One task by id: what is happening to a request an agent was asked for.
+export async function getTask(repoId: string, taskId: string): Promise<AgentTaskInfo> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/tasks/${taskId}`), "GET task");
+  return (await res.json()) as AgentTaskInfo;
+}
+
 export async function createTask(
   repoId: string,
   title: string,

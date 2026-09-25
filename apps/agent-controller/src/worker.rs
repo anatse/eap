@@ -475,7 +475,7 @@ fn parse_ollama_json_tool_call(text: &str) -> Result<Option<ToolCall>> {
     }
     let value: Value = match serde_json::from_str(payload) {
         Ok(value) => value,
-        Err(_) => match embedded_json_tool_call(payload) {
+        Err(_) => match embedded_json_tool_call(payload).or_else(|| completed_json_call(payload)) {
             Some(value) => value,
             None => return Ok(None),
         },
@@ -501,6 +501,41 @@ fn parse_ollama_json_tool_call(text: &str) -> Result<Option<ToolCall>> {
         name: name.into(),
         arguments,
     }))
+}
+
+/// A call that is the whole answer, starts with `{` and is short only of closing brackets (a small
+/// model forgets the last `}`): the same text with the missing closers added, when it then parses.
+/// An answer that stops inside a string, or whose brackets do not pair, is not completed.
+fn completed_json_call(payload: &str) -> Option<Value> {
+    let text = payload.trim();
+    if !text.starts_with('{') {
+        return None;
+    }
+    let mut open: Vec<char> = Vec::new();
+    let (mut in_string, mut escaped) = (false, false);
+    for c in text.chars() {
+        if in_string {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' => open.push('}'),
+            '[' => open.push(']'),
+            '}' | ']' if open.pop() != Some(c) => return None,
+            _ => {}
+        }
+    }
+    if in_string || open.is_empty() {
+        return None;
+    }
+    let completed: String = text.chars().chain(open.iter().rev().copied()).collect();
+    serde_json::from_str(&completed).ok()
 }
 
 /// Small models wrap a call in prose or leave a stray character after it.  Take
@@ -1807,6 +1842,31 @@ mod tests {
         .unwrap();
         assert_eq!(call.name, "semantic_search_files");
         assert_eq!(call.arguments["query"], "x");
+    }
+
+    /// Live stand 2026-09-25 (7B): the call was written with its last closing brace missing, so it read
+    /// as prose and the run ended without a proposal. A call that is the whole answer and is short only
+    /// of closing brackets is that call.
+    #[test]
+    fn ollama_content_mode_completes_a_call_that_is_only_short_of_its_closing_brackets() {
+        let call = parse_ollama_json_tool_call(
+            "{\"name\": \"mcp__request_proposal_input\", \"arguments\": {\"questions\":[\"Укажите, какой элемент {страницы} отображает модель?\"]}",
+        )
+        .unwrap()
+        .expect("one missing brace is not prose");
+        assert_eq!(call.name, "mcp__request_proposal_input");
+        assert_eq!(call.arguments["questions"][0], "Укажите, какой элемент {страницы} отображает модель?");
+        let two = parse_ollama_json_tool_call("```json\n{\"name\":\"x\",\"arguments\":{\"a\":[1,2]\n```").unwrap().expect("a fenced one as well");
+        assert_eq!(two.arguments["a"][1], 2);
+    }
+
+    /// The completion is for a whole answer only: an answer that stops inside a string, brackets that
+    /// do not pair, and a JSON object inside a sentence stay what they were.
+    #[test]
+    fn ollama_content_mode_does_not_complete_what_is_not_a_cut_off_call() {
+        assert!(parse_ollama_json_tool_call("{\"name\":\"x\",\"arguments\":{\"a\":\"unfinished").unwrap().is_none());
+        assert!(parse_ollama_json_tool_call("{\"name\":\"x\",\"arguments\":{\"a\":[1}}").unwrap().is_none());
+        assert!(parse_ollama_json_tool_call("Then call {\"name\":\"x\",\"arguments\":{\"a\":1} to see").unwrap().is_none());
     }
 
     #[test]
