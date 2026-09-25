@@ -518,9 +518,11 @@ impl Worker {
         let mut asked_to_conclude = false;
         let mut repaired = false;
         let mut corrected_tool_call = false;
-        // Successful calls of this run, by tool and cleaned arguments: a model that
-        // sent the same call again has the result already.
-        let mut made_calls: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        // Calls of this run that reached the platform, by tool and cleaned arguments,
+        // with the error if one came back: a model that sent the same call again has
+        // the result (or the refusal) already. A call the worker itself refused never
+        // reaches this map.
+        let mut made_calls: std::collections::HashMap<(String, String), Option<String>> = std::collections::HashMap::new();
         let mut trace: Vec<ExploreTrace> = Vec::new();
         for round in 1..=EXPLORE_MAX_ROUNDS {
             self.emit(HarnessEvent::ModelTurnStarted { round });
@@ -701,14 +703,15 @@ impl Worker {
                             }
                             arguments = cleaned.clone();
                             let key = (call.name.clone(), cleaned.to_string());
-                            if made_calls.contains(&key) {
+                            if let Some(earlier) = made_calls.get(&key) {
                                 repeated_a_call = true;
-                                Err(anyhow!("you already made this exact call and its result is above in this conversation; do not make it again, answer from that result"))
+                                Err(match earlier {
+                                    None => anyhow!("you already made this exact call and its result is above in this conversation; do not make it again, answer from that result"),
+                                    Some(error) => anyhow!("you already made this exact call and it failed: {error}. Do not make it again: change the arguments, or answer"),
+                                })
                             } else {
                                 let outcome = self.mcp.call(&call.name, cleaned).await;
-                                if outcome.is_ok() {
-                                    made_calls.insert(key);
-                                }
+                                made_calls.insert(key, outcome.as_ref().err().map(|error| error.to_string()));
                                 outcome
                             }
                         }
@@ -1262,6 +1265,63 @@ mod tests {
         let (result, _) = run_explore(explore_config(model, mcp)).await;
         assert!(result.is_err(), "no answer within the bound must still fail, not loop");
         assert_eq!(searches(&calls), 1);
+    }
+
+    fn requirement_reads(calls: &McpCalls) -> usize {
+        call_names(calls).iter().filter(|name| *name == "get_requirement").count()
+    }
+
+    fn tool_messages(requests: &Arc<Mutex<Vec<Value>>>) -> Vec<String> {
+        let last = requests.lock().unwrap().last().unwrap()["messages"].clone();
+        last.as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].to_string()).collect()
+    }
+
+    /// Live stand 2026-09-25: the model sent `get_requirement` with an invented key
+    /// three times. The platform's answer to a wrong key never changes, so the
+    /// repeat is not sent; the model is given the earlier error and told to change
+    /// the arguments or answer.
+    #[tokio::test]
+    async fn an_identical_call_that_already_failed_is_not_sent_again_and_the_model_gets_the_earlier_error() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let same = || Err(("mcp__get_requirement", json!({"requirement_key": "REQ-NOPE-001"})));
+        let (model, requests) = mock_model(vec![same(), same(), Ok("There is no such requirement.")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(requirement_reads(&calls), 1, "the platform must see the wrong key once");
+        let messages = tool_messages(&requests);
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[1].contains("already made this exact call") && messages[1].contains("no requirement"), "{}", messages[1]);
+        assert!(messages[1].contains("change the arguments"), "{}", messages[1]);
+    }
+
+    #[tokio::test]
+    async fn a_call_corrected_after_a_failure_is_made() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, _) = mock_model(vec![
+            Err(("mcp__get_requirement", json!({"requirement_key": "REQ-NOPE-001"}))),
+            Err(("mcp__get_requirement", json!({"requirement_key": "REQ-AWA-010"}))),
+            Ok("REQ-AWA-010 is the working agreement."),
+        ])
+        .await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(requirement_reads(&calls), 2);
+    }
+
+    /// A call the worker itself refused (the model sent a schema, not a value) never
+    /// reached the platform; remembering it would refuse the same refusal as "already
+    /// made" and hide what to correct.
+    #[tokio::test]
+    async fn a_call_refused_before_the_platform_is_not_remembered_as_made() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let bad = || Err(("mcp__semantic_search_files", json!({"query": {"type": "string"}})));
+        let (model, requests) = mock_model(vec![bad(), bad(), Ok("I could not search.")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        let _ = result;
+        assert_eq!(searches(&calls), 0);
+        let messages = tool_messages(&requests);
+        assert!(messages.len() >= 2, "{messages:?}");
+        assert!(messages.iter().all(|m| !m.contains("already made this exact call")), "{messages:?}");
     }
 
     /// Live stand: asked to read a file, the 1.5B model also sent
