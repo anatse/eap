@@ -2901,6 +2901,9 @@ export interface ConversationSessionInfo {
   repo_id: string;
   subject: string;
   title?: string;
+  /// What the conversation is for, chosen when it is created: "explore" asks an explorer about the
+  /// repository, "intent" is a dialogue an agent writes a proposal from.
+  mode: "explore" | "intent";
   intent_sha?: string;
   spec_sha?: string;
   status: string;
@@ -2927,8 +2930,8 @@ export async function listConversationSessions(repoId: string): Promise<Conversa
   return (await res.json()) as ConversationSessionInfo[];
 }
 
-export async function createConversationSession(repoId: string, title?: string): Promise<ConversationSessionInfo> {
-  const res = await apiMutate(`/repos/${repoId}/conversations`, "POST", { title: title || undefined });
+export async function createConversationSession(repoId: string, options: { title?: string; mode?: "explore" | "intent" } = {}): Promise<ConversationSessionInfo> {
+  const res = await apiMutate(`/repos/${repoId}/conversations`, "POST", { title: options.title?.trim() || undefined, mode: options.mode });
   await expectOk(res, "POST conversation session");
   return (await res.json()) as ConversationSessionInfo;
 }
@@ -2951,6 +2954,13 @@ export async function appendConversationMessage(repoId: string, sessionId: strin
   return (await res.json()) as ConversationEventInfo;
 }
 
+
+/// Gives a conversation a name (a blank name clears it). Only its owner may.
+export async function renameConversationSession(repoId: string, sessionId: string, title: string): Promise<ConversationSessionInfo> {
+  const res = await apiMutate(`/repos/${repoId}/conversations/${sessionId}`, "PATCH", { title });
+  await expectOk(res, "PATCH conversation session");
+  return (await res.json()) as ConversationSessionInfo;
+}
 
 export async function getConversationSession(repoId: string, sessionId: string): Promise<ConversationSessionInfo> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/conversations/${sessionId}`), "GET conversation session");

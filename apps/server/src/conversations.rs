@@ -19,6 +19,9 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize)]
 pub struct CreateSessionRequest {
     pub title: Option<String>,
+    /// "explore" (default) or "intent". Chosen here; a conversation does not change its kind.
+    #[serde(default)]
+    pub mode: Option<String>,
     pub intent_sha: Option<String>,
     pub spec_sha: Option<String>,
 }
@@ -42,6 +45,7 @@ pub struct SessionResponse {
     pub repo_id: Uuid,
     pub subject: String,
     pub title: Option<String>,
+    pub mode: String,
     pub intent_sha: Option<String>,
     pub spec_sha: Option<String>,
     pub status: String,
@@ -64,7 +68,7 @@ pub struct EventResponse {
 
 impl From<ConversationSession> for SessionResponse {
     fn from(value: ConversationSession) -> Self {
-        Self { id: value.id, repo_id: value.repo_id.as_uuid(), subject: value.subject, title: value.title, intent_sha: value.intent_sha, spec_sha: value.spec_sha, status: value.status, next_sequence: value.next_sequence, created_at: value.created_at, updated_at: value.updated_at }
+        Self { id: value.id, repo_id: value.repo_id.as_uuid(), subject: value.subject, title: value.title, mode: value.mode.as_str().to_owned(), intent_sha: value.intent_sha, spec_sha: value.spec_sha, status: value.status, next_sequence: value.next_sequence, created_at: value.created_at, updated_at: value.updated_at }
     }
 }
 
@@ -103,8 +107,26 @@ async fn owned_session(state: &AppState, repo_id: RepoId, session_id: Uuid) -> R
 
 pub async fn create_session(State(state): State<AppState>, Path(repo_id): Path<Uuid>, headers: HeaderMap, Json(request): Json<CreateSessionRequest>) -> Result<Json<SessionResponse>, Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
-    let session = state.conversations.create_session(NewConversationSession { repo_id: RepoId::new(repo_id), subject: claims.subject, title: request.title, intent_sha: request.intent_sha, spec_sha: request.spec_sha }).await.map_err(error_response)?;
+    let mode = request.mode.as_deref().map(metadata::ConversationMode::parse).transpose().map_err(error_response)?.unwrap_or(metadata::ConversationMode::Explore);
+    let session = state.conversations.create_session(NewConversationSession { repo_id: RepoId::new(repo_id), subject: claims.subject, title: request.title, mode, intent_sha: request.intent_sha, spec_sha: request.spec_sha }).await.map_err(error_response)?;
     Ok(Json(session.into()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenameSessionRequest {
+    /// The new name; blank clears it.
+    pub title: Option<String>,
+}
+
+/// `PATCH /repos/{id}/conversations/{session}`: gives the conversation a name. Only its owner may.
+pub async fn rename_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap, Json(request): Json<RenameSessionRequest>) -> Result<Json<SessionResponse>, Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
+    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    if session.subject != claims.subject {
+        return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
+    }
+    let renamed = state.conversations.rename_session(session_id, request.title.as_deref()).await.map_err(error_response)?;
+    Ok(Json(renamed.into()))
 }
 
 /// The caller's own conversations in this repository, newest first -- a
@@ -322,6 +344,9 @@ pub async fn ask_explorer(
     let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
     if session.subject != claims.subject {
         return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
+    }
+    if session.mode != metadata::ConversationMode::Explore {
+        return Err((StatusCode::CONFLICT, "this is an intent conversation: what is written here goes to the agent that writes the proposal, not to an explorer").into_response());
     }
     let question = request.question.trim().to_owned();
     if question.is_empty() || request.client_event_id.trim().is_empty() {
@@ -678,7 +703,7 @@ mod tests {
     fn proposal_is_a_traceable_five_file_openspec_slice() {
         let session = ConversationSession {
             id: Uuid::new_v4(), repo_id: RepoId::generate(), subject: "alice".into(),
-            title: Some("session".into()), intent_sha: Some("intent-sha".into()),
+            title: Some("session".into()), mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-sha".into()),
             spec_sha: Some("spec-sha".into()), status: "open".into(), next_sequence: 2,
             created_at: Utc::now(), updated_at: Utc::now(),
         };
@@ -701,7 +726,7 @@ mod tests {
     fn the_platforms_own_template_does_not_pass_the_proposal_check() {
         let session = ConversationSession {
             id: Uuid::new_v4(), repo_id: RepoId::generate(), subject: "alice".into(),
-            title: Some("session".into()), intent_sha: Some("intent-sha".into()),
+            title: Some("session".into()), mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-sha".into()),
             spec_sha: Some("spec-sha".into()), status: "open".into(), next_sequence: 2,
             created_at: Utc::now(), updated_at: Utc::now(),
         };

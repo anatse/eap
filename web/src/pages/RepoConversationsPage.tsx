@@ -3,6 +3,9 @@ import { AlertCircle, MessageSquare, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
 import { type ConversationSessionInfo, createConversationSession, listConversationSessions } from "@/api";
+import { Badge } from "@/components/ui/badge";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
@@ -24,6 +27,10 @@ export function RepoConversationsPage() {
   const [sessions, setSessions] = useState<ConversationSessionInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  // The dialog that asks for a name and a kind before a conversation exists.
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [newTitle, setNewTitle] = useState("");
+  const [newMode, setNewMode] = useState<"explore" | "intent">("explore");
 
   async function load() {
     try {
@@ -43,7 +50,7 @@ export function RepoConversationsPage() {
     setCreating(true);
     setError(null);
     try {
-      const session = await createConversationSession(repoId);
+      const session = await createConversationSession(repoId, { title: newTitle, mode: newMode });
       navigate(`/repos/${repoId}/conversations/${session.id}`, { state: { repoPath: repoName } });
     } catch (e) {
       setError(String(e));
@@ -75,7 +82,7 @@ export function RepoConversationsPage() {
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
-        <Button variant="outline" size="sm" disabled={creating} onClick={() => void startNew()}>
+        <Button variant="outline" size="sm" disabled={creating} onClick={() => setDialogOpen(true)}>
           <Plus className="size-3.5" />
           {t("repo_conversations_page.new_conversation")}
         </Button>
@@ -109,7 +116,10 @@ export function RepoConversationsPage() {
                 >
                   <MessageSquare className="size-4 shrink-0 text-muted-foreground" />
                   <div className="min-w-0 flex-1">
-                    <span className="font-medium">{session.title || t("repo_conversations_page.untitled")}</span>
+                    <span className="flex items-center gap-2">
+                      <span className="truncate font-medium">{session.title || t("repo_conversations_page.untitled")}</span>
+                      <Badge variant="outline" className="shrink-0">{t(`repo_conversations_page.mode_${session.mode}`)}</Badge>
+                    </span>
                     <p className="text-xs text-muted-foreground">
                       {t("repo_conversations_page.updated_at", { date: new Date(session.updated_at).toLocaleString(i18n.language) })}
                     </p>
@@ -121,6 +131,35 @@ export function RepoConversationsPage() {
           </ul>
         </Card>
       )}
+
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("repo_conversations_page.new_title")}</DialogTitle>
+            <DialogDescription>{t("repo_conversations_page.new_hint")}</DialogDescription>
+          </DialogHeader>
+          <label className="flex flex-col gap-1 text-sm">
+            {t("repo_conversations_page.name_label")}
+            <Input value={newTitle} maxLength={120} onChange={(e) => setNewTitle(e.target.value)} placeholder={t("repo_conversations_page.name_placeholder")} autoFocus />
+          </label>
+          <fieldset className="flex flex-col gap-2" data-testid="conversation-mode">
+            <legend className="mb-1 text-sm">{t("repo_conversations_page.mode_label")}</legend>
+            {(["explore", "intent"] as const).map((mode) => (
+              <label key={mode} className={`flex cursor-pointer gap-3 rounded-md border p-3 text-sm ${newMode === mode ? "border-primary bg-muted/50" : ""}`}>
+                <input type="radio" name="conversation-mode" checked={newMode === mode} onChange={() => setNewMode(mode)} />
+                <span>
+                  <span className="font-medium">{t(`repo_conversations_page.mode_${mode}`)}</span>
+                  <span className="block text-xs text-muted-foreground">{t(`repo_conversations_page.mode_${mode}_hint`)}</span>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setDialogOpen(false)} disabled={creating}>{t("repo_conversations_page.cancel")}</Button>
+            <Button onClick={() => void startNew()} disabled={creating}>{t("repo_conversations_page.create")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

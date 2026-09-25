@@ -828,6 +828,9 @@ pub struct CreateConversationSessionParams {
     pub repo_id: Uuid,
     #[serde(default)]
     pub title: Option<String>,
+    /// "explore" (default) or "intent"; chosen here and never changed.
+    #[serde(default)]
+    pub mode: Option<String>,
     #[serde(default)]
     pub intent_sha: Option<String>,
     #[serde(default)]
@@ -915,6 +918,7 @@ pub struct ConversationSessionOutput {
     pub repo_id: Uuid,
     pub subject: String,
     pub title: Option<String>,
+    pub mode: String,
     pub intent_sha: Option<String>,
     pub spec_sha: Option<String>,
     pub status: String,
@@ -930,6 +934,7 @@ impl From<ConversationSession> for ConversationSessionOutput {
             repo_id: value.repo_id.as_uuid(),
             subject: value.subject,
             title: value.title,
+            mode: value.mode.as_str().to_owned(),
             intent_sha: value.intent_sha,
             spec_sha: value.spec_sha,
             status: value.status,
@@ -8807,7 +8812,7 @@ impl AgentGateway {
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "create_conversation_session", path: None, resource_ref: "" }).await?;
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
         let session = conversations
-            .create_session(metadata::NewConversationSession { repo_id, subject: claims.subject, title: params.title, intent_sha: params.intent_sha, spec_sha: params.spec_sha })
+            .create_session(metadata::NewConversationSession { repo_id, subject: claims.subject, title: params.title, mode: params.mode.as_deref().map(metadata::ConversationMode::parse).transpose().map_err(Self::map_conversation_error)?.unwrap_or(metadata::ConversationMode::Explore), intent_sha: params.intent_sha, spec_sha: params.spec_sha })
             .await
             .map_err(Self::map_conversation_error)?;
         Ok(Json(session.into()))

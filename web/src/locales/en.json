@@ -91,7 +91,18 @@
     "new_conversation": "New conversation",
     "untitled": "Untitled conversation",
     "updated_at": "Updated {{date}}",
-    "no_conversations": "No conversations yet -- start one."
+    "no_conversations": "No conversations yet -- start one.",
+    "new_title": "New conversation",
+    "new_hint": "The kind is set once and does not change afterwards.",
+    "name_label": "Name",
+    "name_placeholder": "For example: show the model under an answer",
+    "mode_label": "Kind",
+    "mode_explore": "Exploration",
+    "mode_explore_hint": "Questions about the repository: an explorer answers each message, with sources.",
+    "mode_intent": "Intent",
+    "mode_intent_hint": "A dialogue about what should be done. An agent writes the proposal (OpenSpec) from it and a person approves it.",
+    "create": "Create",
+    "cancel": "Cancel"
   },
   "repo_conversation_page": {
     "loading": "Loading...",
@@ -146,7 +157,10 @@
       "hint": "The agent reads this conversation and writes an OpenSpec proposal (a draft merge request, or a question in the conversation)",
       "requested": "Request sent, task {{task}}",
       "instruction": "Write the OpenSpec proposal for this conversation."
-    }
+    },
+    "rename": "Rename the conversation",
+    "message_placeholder_intent": "Say what should be done… (Enter to send, Shift+Enter for a new line)",
+    "send_hint_intent": "Add a message to the dialogue"
   },
   "repo_branch_protection_page": {
     "description": "Rules that gate merges into matching branches -- required approvals, required human approvals, required CI checks, and who may push directly. This is the Merge Gate's own real configuration."

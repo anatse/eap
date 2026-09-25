@@ -1417,7 +1417,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
         .route("/repos/{id}/changes/{change_id}/view", get(change_view::get_change_view))
         .route("/repos/{id}/changes/{change_id}/acceptance", post(mvp_acceptance::accept_change))
-        .route("/repos/{id}/conversations/{session_id}", get(conversations::get_session))
+        .route("/repos/{id}/conversations/{session_id}", get(conversations::get_session).patch(conversations::rename_session))
         .route(
             "/repos/{id}/conversations/{session_id}/events",
             get(conversations::list_events).post(conversations::append_event),
@@ -5678,7 +5678,7 @@ rules:
 
         let session = conversations
             .create_session(metadata::NewConversationSession {
-                repo_id, subject: subject.clone(), title: Some("Show the model".to_string()), intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()),
+                repo_id, subject: subject.clone(), title: Some("Show the model".to_string()), mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()),
             })
             .await
             .unwrap();
@@ -5942,7 +5942,7 @@ rules:
     async fn a_run_writes_into_a_conversation_it_does_not_own_only_through_the_request_its_task_carries() {
         let fixture = proposal_fixture(true).await;
         let owner = "human-owner";
-        let session = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: fixture.repo_id, subject: owner.to_string(), title: None, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()) }).await.unwrap();
+        let session = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: fixture.repo_id, subject: owner.to_string(), title: None, mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()) }).await.unwrap();
         fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model" }) }).await.unwrap();
         fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
@@ -6084,7 +6084,7 @@ rules:
 
     async fn a_linked_proposal_run(fixture: &ProposalFixture) -> LinkedRun {
         let owner = "human-owner";
-        let session = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: fixture.repo_id, subject: owner.to_string(), title: None, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()) }).await.unwrap();
+        let session = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: fixture.repo_id, subject: owner.to_string(), title: None, mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()) }).await.unwrap();
         fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model under an answer" }) }).await.unwrap();
         fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
@@ -6161,6 +6161,79 @@ rules:
         assert_eq!(over_rest["task_id"], over_mcp["task_id"], "one request, one task, whichever way it was asked");
         let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_proposal_request WHERE session_id = $1").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
         assert_eq!(tasks, 1);
+    }
+
+    /// A conversation is an exploration or an intent, chosen when it is created and never changed, and it
+    /// has a name a person can set. The two used to share one page: answers of an explorer were read as
+    /// results of the proposal, and every conversation stayed untitled.
+    #[tokio::test]
+    async fn a_conversation_has_a_kind_chosen_at_creation_and_a_name_its_owner_can_set() {
+        let fixture = proposal_fixture(false).await;
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let repo = fixture.repo_id;
+        let create = |body: serde_json::Value| {
+            let (app, human) = (fixture.app.clone(), human.clone());
+            async move { post_json_as(&app, Some(&human), &format!("/repos/{repo}/conversations"), body).await }
+        };
+        let (status, plain) = create(serde_json::json!({})).await;
+        assert_eq!((status, plain["mode"].as_str()), (StatusCode::OK, Some("explore")), "the default is an exploration: {plain}");
+        let (_, named) = create(serde_json::json!({"title": "Show the model", "mode": "intent"})).await;
+        assert_eq!((named["mode"].as_str(), named["title"].as_str()), (Some("intent"), Some("Show the model")));
+        let (status, _) = create(serde_json::json!({"mode": "brainstorm"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown kind is refused");
+
+        // Naming: the owner may; blank clears; too long is refused; another person may not.
+        let uri = format!("/repos/{repo}/conversations/{}", plain["id"].as_str().unwrap());
+        let (status, renamed) = patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({"title": "  Where is the catalog  "})).await;
+        assert_eq!((status, renamed["title"].as_str(), renamed["mode"].as_str()), (StatusCode::OK, Some("Where is the catalog"), Some("explore")), "{renamed}");
+        let (_, cleared) = patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({"title": "   "})).await;
+        assert!(cleared["title"].is_null(), "{cleared}");
+        let (status, _) = patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({"title": "x".repeat(121)})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let other = format!("other-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&fixture.state, common::OrgId::new(sqlx::query_scalar::<_, Uuid>("SELECT org_id FROM repository WHERE id = $1").bind(repo.as_uuid()).fetch_one(&fixture.pool).await.unwrap()), &other, metadata::Role::Developer, metadata::Effect::Allow).await;
+        let stranger = authenticated_as(&fixture.pool, &other).await;
+        let (status, _) = patch_json_as(&fixture.app, Some(&stranger), &uri, serde_json::json!({"title": "mine now"})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // The kind decides what the conversation may do.
+        let ask_explorer = |session: &str| {
+            let (app, human) = (fixture.app.clone(), human.clone());
+            let uri = format!("/repos/{repo}/conversations/{session}/explore");
+            async move { post_json_as(&app, Some(&human), &uri, serde_json::json!({"client_event_id": "q-1", "question": "Where is the catalog?"})).await }
+        };
+        let ask_proposal = |session: &str| {
+            let (app, human) = (fixture.app.clone(), human.clone());
+            let uri = format!("/repos/{repo}/conversations/{session}/proposal-request");
+            async move { post_json_as(&app, Some(&human), &uri, serde_json::json!({"client_event_id": "p-1", "instruction": "Write the proposal"})).await }
+        };
+        let (explore_id, intent_id) = (plain["id"].as_str().unwrap().to_owned(), named["id"].as_str().unwrap().to_owned());
+        let (status, body) = ask_explorer(&intent_id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "an intent conversation asks no explorer: {body}");
+        let (status, body) = ask_proposal(&explore_id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "an exploration writes no proposal: {body}");
+        let (status, body) = ask_proposal(&intent_id).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = ask_explorer(&explore_id).await;
+        assert!(status.is_success(), "an exploration asks its explorer: {status} {body}");
+    }
+
+    /// Conversations that already worked as intents (a version was named) become intents when the kind
+    /// is introduced; the rest stay explorations. The statement under test is the one in the migration file.
+    #[tokio::test]
+    async fn the_migration_makes_the_conversations_that_already_worked_as_intents_intents() {
+        let fixture = proposal_fixture(false).await;
+        let sql = include_str!("../../../db/changelogs/0146-conversation-mode.sql");
+        let start = sql.find("UPDATE conversation_session").expect("the migration backfills the kind");
+        let statement = &sql[start..start + sql[start..].find(';').unwrap()];
+        let (with_version, without): (Uuid, Uuid) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, intent) in [(with_version, Some("intent-v1")), (without, None)] {
+            sqlx::query("INSERT INTO conversation_session (id, repo_id, subject, mode, intent_sha, spec_sha) VALUES ($1, $2, 'legacy', 'explore', $3, $3)").bind(id).bind(fixture.repo_id.as_uuid()).bind(intent).execute(&fixture.pool).await.unwrap();
+        }
+        sqlx::query(statement).execute(&fixture.pool).await.unwrap();
+        let mode = |id: Uuid| { let pool = fixture.pool.clone(); async move { sqlx::query_scalar::<_, String>("SELECT mode FROM conversation_session WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap() } };
+        assert_eq!(mode(with_version).await, "intent");
+        assert_eq!(mode(without).await, "explore");
     }
 
     /// The person approves what the agent wrote, and exactly that: the session names the version the
@@ -11634,7 +11707,7 @@ rules:
         let spec_sha = "spec-version-1";
         let session = state.conversations.create_session(metadata::NewConversationSession {
             repo_id, subject: "human-reviewer".to_string(), title: Some("Approve implementation".to_string()),
-            intent_sha: Some(intent_sha.to_string()), spec_sha: Some(spec_sha.to_string()),
+            mode: metadata::ConversationMode::Intent, intent_sha: Some(intent_sha.to_string()), spec_sha: Some(spec_sha.to_string()),
         }).await.unwrap();
         state.conversations.approve_version(
             session.id, intent_sha, spec_sha, intent_sha, spec_sha, "human-reviewer", "approval-1", None,

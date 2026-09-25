@@ -85,7 +85,7 @@ pub use commit_comment::{
 };
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
 pub use model_catalog::{CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository};
-pub use conversation::{ConversationEvent, ConversationRepository, ConversationSession, ConversationVersionApproval, ExploreRequest, ExploreTurn, NewConversationEvent, QUESTION_STUCK_AFTER_SECS, QuestionRow, QuestionStatus, question_status, NewConversationSession, PostgresConversationRepository, refuse_reserved_shapes_on_plain_append};
+pub use conversation::{ConversationEvent, ConversationMode, ConversationRepository, ConversationSession, ConversationVersionApproval, ExploreRequest, ExploreTurn, NewConversationEvent, QUESTION_STUCK_AFTER_SECS, QuestionRow, QuestionStatus, question_status, NewConversationSession, PostgresConversationRepository, refuse_reserved_shapes_on_plain_append};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};
 pub use external_operation::{ExternalOperation, ExternalOperationRepository, ExternalOperationStatus, PostgresExternalOperationRepository};
 pub use lfs::{LfsObjectMeta, LfsObjectMetaRepository, PostgresLfsObjectMetaRepository};
