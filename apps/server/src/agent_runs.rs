@@ -327,7 +327,9 @@ async fn model_credential_binding(
     if !runtimes.iter().any(|runtime| {
         runtime.body["enabled"] == true
             && runtime.body["profile_id"] == profile_id
-            && runtime.body["profile_version"].as_i64() == Some(i64::from(profile_version))
+            // The runtime names its profile by slug and follows the profile as it is edited (the catalog feed
+            // does the same); the version it was written with is not compared. The profile's own current
+            // version was checked against the requested one above.
             && runtime.body["deployment"] == deployment_id
     }) {
         return Err(Error::Forbidden("the selected deployment is not an enabled runtime of this profile".into()));
