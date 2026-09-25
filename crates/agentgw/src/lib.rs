@@ -10237,6 +10237,26 @@ impl AgentGateway {
                 Err(error) => tracing::warn!(%error, %grant_id, "agent run finished but its child grant could not be revoked"),
             }
         }
+        // A proposal run that ends without a proposal says so in the conversation it wrote for: a person
+        // who saw "the agent started" must not be left with silence (`agent-authored-proposal`).
+        if matches!(next, AgentRunStatus::Failed | AgentRunStatus::TimedOut)
+            && let Some(task_id) = run.agent_task_id
+        {
+            match sqlx::query_scalar::<_, Uuid>("SELECT session_id FROM conversation_proposal_request WHERE agent_task_id = $1").bind(task_id).fetch_optional(&self.db_pool).await {
+                Ok(Some(session_id)) => {
+                    let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+                    let payload = serde_json::json!({ "action": "proposal_failed", "agent_run_id": run.id.to_string(), "task_id": task_id.to_string(), "outcome": params.outcome, "summary": params.summary });
+                    if let Err(error) = conversations
+                        .append_event(metadata::NewConversationEvent { session_id, client_event_id: format!("propose:{}:failed", run.id), kind: "provenance".to_string(), actor_subject: claims.subject.clone(), payload })
+                        .await
+                    {
+                        tracing::warn!(%error, run_id = %run.id, "a proposal run failed but the conversation could not be told");
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, run_id = %run.id, "a proposal run failed but its conversation could not be looked up"),
+            }
+        }
         Ok(Json(self.agent_run_output(run).await?))
     }
 

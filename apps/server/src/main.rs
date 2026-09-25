@@ -6292,6 +6292,33 @@ rules:
         assert_eq!(mode(without).await, "explore");
     }
 
+    /// A proposal run that ends without a proposal says so in the conversation it wrote for; a run that
+    /// belongs to no conversation writes nothing anywhere. (Live stand 2026-09-25: "the agent started",
+    /// then silence.)
+    #[tokio::test]
+    async fn a_proposal_run_that_fails_says_so_in_its_conversation() {
+        let fixture = proposal_fixture(false).await;
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let (status, asked) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{}/conversations/{}/proposal-request", fixture.repo_id, fixture.session_id), serde_json::json!({"client_event_id": "ask-1", "instruction": "Write the proposal"})).await;
+        assert_eq!(status, StatusCode::CREATED, "{asked}");
+        let task_id: Uuid = asked["task_id"].as_str().unwrap().parse().unwrap();
+        sqlx::query("UPDATE agent_run SET agent_task_id = $2 WHERE id = $1").bind(fixture.run_id).bind(task_id).execute(&fixture.pool).await.unwrap();
+        let ended = call_as_run(&fixture, "transition_agent_run", serde_json::json!({"repo_id": fixture.repo_id.as_uuid(), "run_id": fixture.run_id, "status": "failed", "summary": "the model wrote no proposal; its last words: I will think", "outcome": "no_proposal"})).await;
+        assert!(output(&ended).is_object(), "{ended}");
+        let events = fixture.state.conversations.list_events(fixture.session_id, 0, 100).await.unwrap();
+        let failed: Vec<_> = events.iter().filter(|e| e.payload["action"] == "proposal_failed").collect();
+        assert_eq!(failed.len(), 1, "{events:?}");
+        assert_eq!((failed[0].payload["outcome"].as_str(), failed[0].kind.as_str()), (Some("no_proposal"), "provenance"));
+        assert!(failed[0].payload["summary"].as_str().unwrap().contains("last words"), "the reason is in the event");
+
+        // A run that asked for nothing in a conversation tells no conversation anything.
+        let other = proposal_fixture(false).await;
+        let ended = call_as_run(&other, "transition_agent_run", serde_json::json!({"repo_id": other.repo_id.as_uuid(), "run_id": other.run_id, "status": "failed", "summary": "x", "outcome": "boom"})).await;
+        assert!(output(&ended).is_object(), "{ended}");
+        let events = other.state.conversations.list_events(other.session_id, 0, 100).await.unwrap();
+        assert!(events.iter().all(|e| e.payload["action"] != "proposal_failed"), "{events:?}");
+    }
+
     /// The person approves what the agent wrote, and exactly that: the session names the version the
     /// proposal put forward, unapproved; approving it is a separate human act; an edited proposal
     /// is another version and the old approval no longer matches it.

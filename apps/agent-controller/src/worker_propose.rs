@@ -145,6 +145,7 @@ impl Worker {
         let mut messages = vec![json!({ "role": "system", "content": system_prompt_with_notes(self.config.skills.as_ref().and_then(|profile| profile.notes.as_deref())) }), json!({ "role": "user", "content": propose_user_prompt(&context) })];
         let mut usage: Option<Usage> = None;
         let mut nudges = 0usize;
+        let mut last_words = String::new();
         // A small model asks the person as an easy way out: the first question is answered with the request once.
         let mut challenged = false;
         // The last tool call, when it failed: what the reminder to a model that fell silent should name.
@@ -174,6 +175,7 @@ impl Worker {
             // must be able to say what it wrote instead.
             if !turn.text.trim().is_empty() {
                 self.emit(HarnessEvent::ModelText { text: truncate_chars(turn.text.trim(), 600) });
+                last_words = truncate_chars(turn.text.trim(), 300);
             }
             if turn.tool_calls.is_empty() {
                 // Prose is not a proposal. Say so; a model whose last call failed gets one more chance,
@@ -189,7 +191,8 @@ impl Worker {
                     messages.push(json!({ "role": "user", "content": reminder }));
                     continue;
                 }
-                self.report_propose_terminal("failed", "the model wrote no proposal", "no_proposal", &usage).await.ok();
+                let summary = if last_words.is_empty() { "the model wrote no proposal".to_owned() } else { format!("the model wrote no proposal; its last words: {last_words}") };
+                self.report_propose_terminal("failed", &summary, "no_proposal", &usage).await.ok();
                 self.emit(HarnessEvent::Finished { outcome: "no_proposal".into() });
                 bail!("the model wrote no proposal");
             }
@@ -714,6 +717,21 @@ mod tests {
     fn the_prompt_does_not_claim_an_approved_version_that_does_not_exist_yet() {
         let prompt = propose_user_prompt(&context());
         assert!(!prompt.contains("Approved versions") && prompt.contains("message:1"), "{prompt}");
+    }
+
+    /// The reason a run gives when it ends without a proposal is what the model wrote last, so the
+    /// person who reads it in the conversation sees more than "no proposal".
+    #[tokio::test]
+    async fn a_run_that_ends_without_a_proposal_reports_the_models_last_words_as_the_reason() {
+        let (mcp, calls) = platform(vec![]).await;
+        let long = format!("I will think about it. {}", "y".repeat(1000));
+        let (model, _) = scripted_model(vec![Ok("First words."), Ok(Box::leak(long.into_boxed_str()))], None).await;
+        let (result, _) = run(config(model, mcp)).await;
+        assert!(result.is_err());
+        let end = terminal(&calls).unwrap();
+        let summary = end["summary"].as_str().unwrap();
+        assert!(summary.starts_with("the model wrote no proposal; its last words: I will think about it."), "{summary}");
+        assert!(!summary.contains("First words") && summary.chars().count() < 400, "the last words, cut: {}", summary.len());
     }
 
     /// Prose is never a proposal, and a model that keeps writing prose ends the run failed.

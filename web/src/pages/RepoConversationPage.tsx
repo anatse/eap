@@ -563,6 +563,17 @@ function ConversationEventRow({ event, isMine, actorName, locale, question, onAs
       </li>
     );
   }
+  if (proposalAction === "proposal_failed" && event.kind === "provenance") {
+    // The run ended without a proposal: said in the conversation, with the reason the run reported.
+    const run = typeof payload.agent_run_id === "string" ? payload.agent_run_id.slice(0, 8) : "";
+    const summary = typeof payload.summary === "string" ? payload.summary : "";
+    return (
+      <li className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs" data-testid="proposal-event-proposal_failed">
+        <p className="flex items-center gap-1 font-medium text-destructive"><AlertCircle className="size-3.5" />{t("repo_conversation_page.proposal_failed_event", { run })}<span className="ml-auto text-muted-foreground">{time}</span></p>
+        {summary && <p className="mt-1 whitespace-pre-wrap text-muted-foreground">{summary}</p>}
+      </li>
+    );
+  }
   if (proposalAction && event.kind === "provenance") {
     const run = typeof payload.agent_run_id === "string" ? payload.agent_run_id.slice(0, 8) : "";
     const mergeRequestId = typeof payload.merge_request_id === "string" ? payload.merge_request_id : null;
