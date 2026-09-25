@@ -123,6 +123,13 @@ pub struct AgentRun {
     /// Stable agent principal slug and the exact immutable catalog version.
     pub profile_id: Option<String>,
     pub profile_version: Option<i32>,
+    /// Immutable managed model deployment selected for this run. The opaque
+    /// credential reference is persisted separately and never returned by run reads.
+    pub deployment_id: Option<String>,
+    pub deployment_version: Option<i32>,
+    pub model_secret_store: Option<String>,
+    pub model_secret_name: Option<String>,
+    pub model_secret_version: Option<i32>,
     pub status: AgentRunStatus,
     pub context_pack_id: Option<Uuid>,
     pub grant_id: Option<Uuid>,
@@ -154,6 +161,11 @@ pub struct NewAgentRun {
     pub model_id: Option<String>,
     pub profile_id: Option<String>,
     pub profile_version: Option<i32>,
+    pub deployment_id: Option<String>,
+    pub deployment_version: Option<i32>,
+    pub model_secret_store: Option<String>,
+    pub model_secret_name: Option<String>,
+    pub model_secret_version: Option<i32>,
 }
 
 /// `agent-run-usage-reporting` (REQ-AOBS-003): a harness's own self-report
@@ -222,6 +234,11 @@ struct Row {
     model_id: Option<String>,
     profile_id: Option<String>,
     profile_version: Option<i32>,
+    deployment_id: Option<String>,
+    deployment_version: Option<i32>,
+    model_secret_store: Option<String>,
+    model_secret_name: Option<String>,
+    model_secret_version: Option<i32>,
     status: String,
     context_pack_id: Option<Uuid>,
     grant_id: Option<Uuid>,
@@ -237,7 +254,7 @@ struct Row {
     updated_at: DateTime<Utc>,
 }
 
-const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, created_at, updated_at";
+const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, created_at, updated_at";
 
 fn row_to_run(row: Row) -> Result<AgentRun> {
     Ok(AgentRun {
@@ -255,6 +272,11 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
         model_id: row.model_id,
         profile_id: row.profile_id,
         profile_version: row.profile_version,
+        deployment_id: row.deployment_id,
+        deployment_version: row.deployment_version,
+        model_secret_store: row.model_secret_store,
+        model_secret_name: row.model_secret_name,
+        model_secret_version: row.model_secret_version,
         status: AgentRunStatus::parse(&row.status)?,
         context_pack_id: row.context_pack_id,
         grant_id: row.grant_id,
@@ -275,7 +297,7 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
 impl AgentRunRepository for PostgresAgentRunRepository {
     async fn create(&self, run: NewAgentRun) -> Result<AgentRun> {
         let query = format!(
-            "INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING {RUN_COLUMNS}"
+            "INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_version, model_secret_store, model_secret_name, model_secret_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING {RUN_COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(run.id)
@@ -292,6 +314,11 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             .bind(run.model_id)
             .bind(run.profile_id)
             .bind(run.profile_version)
+            .bind(run.deployment_id)
+            .bind(run.deployment_version)
+            .bind(run.model_secret_store)
+            .bind(run.model_secret_name)
+            .bind(run.model_secret_version)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| Error::Other(format!("failed to create agent run: {e}")))?;
@@ -451,6 +478,11 @@ mod tests {
                     model_id: None,
                     profile_id,
                     profile_version,
+                    deployment_id: None,
+                    deployment_version: None,
+                    model_secret_store: None,
+                    model_secret_name: None,
+                    model_secret_version: None,
                 })
                 .await;
             assert!(invalid.is_err(), "a profile id and version must be an all-or-nothing pair");
@@ -473,6 +505,11 @@ mod tests {
                 model_id: Some("gpt-5".to_owned()),
                 profile_id: Some("coding-worker".to_owned()),
                 profile_version: Some(3),
+                deployment_id: None,
+                deployment_version: None,
+                model_secret_store: None,
+                model_secret_name: None,
+                model_secret_version: None,
             })
             .await
             .unwrap();
@@ -583,7 +620,7 @@ mod tests {
         let run_id = Uuid::new_v4();
         let repository = PostgresAgentRunRepository::new(pool.clone());
         repository
-            .create(NewAgentRun { id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None, subject: "agent-pilot".to_string(), token_kind: "agent".to_string(), harness: "claude".to_string(), provider: None, model_id: None, profile_id: None, profile_version: None })
+            .create(NewAgentRun { id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None, subject: "agent-pilot".to_string(), token_kind: "agent".to_string(), harness: "claude".to_string(), provider: None, model_id: None, profile_id: None, profile_version: None, deployment_id: None, deployment_version: None, model_secret_store: None, model_secret_name: None, model_secret_version: None })
             .await
             .unwrap();
 

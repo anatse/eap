@@ -781,7 +781,13 @@ impl KubernetesJobClient {
                     anyhow::bail!("managed Agent Run did not return a grant token");
                 }
                 let model_key = if key_in_platform {
-                    Some(platform.model_credential(repo_id, run_id, &deployment.id).await?)
+                    let deployment_version = i32::try_from(deployment.version)
+                        .map_err(|_| anyhow::anyhow!("deployment version exceeds the platform API range"))?;
+                    Some(
+                        platform
+                            .model_credential(repo_id, run_id, &deployment.id, deployment_version)
+                            .await?,
+                    )
                 } else {
                     None
                 };
@@ -1376,12 +1382,12 @@ impl PlatformTaskClient {
     /// The plaintext of the deployment's key, for one live run. The platform
     /// records each issue with the run; the value is not logged here, and an
     /// error carries the status only.
-    pub async fn model_credential(&self, repo_id: &str, run_id: &str, deployment_id: &str) -> anyhow::Result<String> {
+    pub async fn model_credential(&self, repo_id: &str, run_id: &str, deployment_id: &str, deployment_version: i32) -> anyhow::Result<String> {
         let response = self
             .http
             .post(format!("{}/repos/{repo_id}/agent-runs/{run_id}/model-credential", self.base_url))
             .basic_auth("git", Some(&self.bearer_token))
-            .json(&serde_json::json!({"deployment_id": deployment_id}))
+            .json(&serde_json::json!({"deployment_id": deployment_id, "deployment_version": deployment_version}))
             .send()
             .await?;
         let status = response.status();
@@ -1717,6 +1723,7 @@ impl PlatformTaskClient {
         repository_change_id: Option<&str>,
         profile_id: &str,
         profile_version: u32,
+        deployment: &agent_controller_core::ModelDeployment,
     ) -> anyhow::Result<CreatedAgentRun> {
         let url = format!("{}/repos/{repo_id}/agent-runs", self.base_url);
         let response = self
@@ -1731,10 +1738,15 @@ impl PlatformTaskClient {
                 // Persist it at creation time; the checkpoint resume API
                 // deliberately refuses to infer this relationship later.
                 "repository_change_id": repository_change_id,
-                "provider": profile_id,
-                "model_id": format!("profile-version-{profile_version}"),
+                "provider": deployment.provider,
+                "model_id": deployment.model_id,
                 "profile_id": profile_id,
                 "profile_version": profile_version,
+                "deployment_id": deployment.id,
+                "deployment_version": deployment.version,
+                "model_secret_store": deployment.credential_ref.store,
+                "model_secret_name": deployment.credential_ref.name,
+                "model_secret_version": deployment.credential_ref.version,
             }))
             .send()
             .await?;
@@ -1781,6 +1793,7 @@ impl PlatformTaskClient {
         task_id: &str,
         profile_id: &str,
         profile_version: u32,
+        deployment: &agent_controller_core::ModelDeployment,
     ) -> anyhow::Result<(CreatedAgentRun, ClaimedTask)> {
         // Read the immutable task trace before creating the run.  The claim
         // remains the atomic ownership decision below, while this makes the
@@ -1802,6 +1815,7 @@ impl PlatformTaskClient {
                 Some(repository_change_id),
                 profile_id,
                 profile_version,
+                deployment,
             )
             .await?;
         match self.claim_task(repo_id, task_id).await {
@@ -2148,6 +2162,7 @@ async fn reconcile_managed_intents(
                     &intent.task_id,
                     &selection.profile.id,
                     selection.profile.version,
+                    &selection.deployment,
                 )
                 .await
             {
@@ -2665,6 +2680,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                     &plan.task_id,
                                     &selection.profile.id,
                                     selection.profile.version,
+                                    &selection.deployment,
                                 )
                                 .await
                             {
@@ -2871,6 +2887,27 @@ mod tests {
     const TASK_TAKEN: &str = r#"{"id":"t","status":"in_progress","claimed_by":"somebody","repository_change_id":"c","description":"d"}"#;
     const RUN: &str = r#"{"id":"run-1","status":"created","grant_id":"g","grant_token":"tok"}"#;
 
+    fn test_deployment() -> agent_controller_core::ModelDeployment {
+        agent_controller_core::ModelDeployment {
+            id: "dep".into(),
+            version: 1,
+            provider: "provider".into(),
+            model_id: "model".into(),
+            base_url: "http://model/v1".into(),
+            compatibility_profile: "openai-chat-completions-v1".into(),
+            credential_ref: agent_controller_core::SecretRef {
+                store: "platform".into(),
+                name: "model-key".into(),
+                version: Some(1),
+            },
+            skills: None,
+            history: None,
+            capabilities: vec![],
+            ready: true,
+            max_concurrency: 1,
+        }
+    }
+
     /// Live stand 2026-09-25: 176 of the last 200 Agent Runs were `managed`,
     /// `cancelled`, `claim_conflict`. A task another executor (an agent through MCP)
     /// had claimed was dispatched again every cycle: a run was created, the claim
@@ -2880,7 +2917,7 @@ mod tests {
     async fn a_task_that_is_already_taken_gets_no_run_and_is_reported_as_a_claim_conflict() {
         let (base, seen) = recording_platform(vec![("GET /repos/r/tasks/t", "200 OK", TASK_TAKEN), ("POST /repos/r/agent-runs", "201 Created", RUN)]).await;
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
-        let error = client.prepare_managed_run("r", "t", "p", 1).await.unwrap_err();
+        let error = client.prepare_managed_run("r", "t", "p", 1, &test_deployment()).await.unwrap_err();
         assert!(error.downcast_ref::<ClaimConflict>().is_some(), "{error}");
         assert!(!seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/agent-runs"), "no run for a task somebody else holds: {:?}", seen.lock().unwrap());
     }
@@ -2895,7 +2932,7 @@ mod tests {
         ])
         .await;
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
-        let error = client.prepare_managed_run("r", "t", "p", 1).await.unwrap_err();
+        let error = client.prepare_managed_run("r", "t", "p", 1, &test_deployment()).await.unwrap_err();
         assert!(error.downcast_ref::<ClaimConflict>().is_some(), "a 409 on the claim is a claim conflict: {error}");
         assert!(seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/agent-runs/run-1/transition"), "the run created for the lost race is cancelled: {:?}", seen.lock().unwrap());
     }
@@ -2910,7 +2947,7 @@ mod tests {
         ])
         .await;
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
-        let error = client.prepare_managed_run("r", "t", "p", 1).await.unwrap_err();
+        let error = client.prepare_managed_run("r", "t", "p", 1, &test_deployment()).await.unwrap_err();
         assert!(error.downcast_ref::<ClaimConflict>().is_none(), "{error}");
     }
 
@@ -3113,12 +3150,52 @@ mod tests {
             }
         });
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
-        assert_eq!(client.model_credential("r1", "live", "dep-a").await.unwrap(), "sk-fetched");
+        assert_eq!(client.model_credential("r1", "live", "dep-a", 3).await.unwrap(), "sk-fetched");
         let request = seen.lock().unwrap()[0].clone();
         let lowered = request.to_lowercase();
-        assert!(lowered.contains("authorization: basic") && request.contains(r#"{"deployment_id":"dep-a"}"#), "{request}");
-        let error = client.model_credential("r1", "ended", "dep-a").await.unwrap_err().to_string();
+        assert!(lowered.contains("authorization: basic") && request.contains(r#"{"deployment_id":"dep-a","deployment_version":3}"#), "{request}");
+        let error = client.model_credential("r1", "ended", "dep-a", 3).await.unwrap_err().to_string();
         assert!(error.contains("409") && error.contains("dep-a"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn creating_a_managed_run_pins_the_selected_deployment_and_secret_reference() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let request = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured = request.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let count = socket.read(&mut buffer).await.unwrap();
+            *captured.lock().unwrap() = String::from_utf8_lossy(&buffer[..count]).into_owned();
+            let body = RUN;
+            let response = format!(
+                "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let deployment = test_deployment();
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        client
+            .create_agent_run("repo", "task", Some("change"), "profile", 7, &deployment)
+            .await
+            .unwrap();
+
+        let request = request.lock().unwrap().clone();
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["profile_id"], "profile");
+        assert_eq!(body["profile_version"], 7);
+        assert_eq!(body["deployment_id"], deployment.id);
+        assert_eq!(body["deployment_version"], deployment.version);
+        assert_eq!(body["model_secret_store"], "platform");
+        assert_eq!(body["model_secret_name"], "model-key");
+        assert_eq!(body["model_secret_version"], 1);
     }
 
     #[test]

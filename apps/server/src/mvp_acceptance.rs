@@ -670,6 +670,11 @@ mod tests {
                 model_id: None,
                 profile_id: None,
                 profile_version: None,
+                deployment_id: None,
+                deployment_version: None,
+                model_secret_store: None,
+                model_secret_name: None,
+                model_secret_version: None,
             })
             .await
             .unwrap();
