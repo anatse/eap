@@ -7917,6 +7917,8 @@ rules:
         let (status, refused) = post_json_as(&app, Some(&admin), &admit_uri, serde_json::json!({})).await;
         assert_eq!(status, StatusCode::OK, "{refused}");
         assert_eq!(refused["admitted"], false, "{refused}");
+        assert_eq!((refused["passed"].as_u64(), refused["required"].as_u64()), (Some(0), Some(3)), "{refused}");
+        assert_eq!(chats.load(Ordering::SeqCst), 1, "the first failure ends the check");
         // How the model is coached is the deployment's own setting: its notes reach the check.
         let system = bodies.lock().unwrap()[0]["messages"][0]["content"].as_str().unwrap().to_owned();
         assert!(system.contains("NOTE-FROM-THE-DEPLOYMENT-SETTINGS"), "{system}");
@@ -7927,8 +7929,16 @@ rules:
         writes.store(true, Ordering::SeqCst);
         let (_, admitted) = post_json_as(&app, Some(&admin), &admit_uri, serde_json::json!({})).await;
         assert_eq!(admitted["admitted"], true, "{admitted}");
+        assert_eq!((admitted["passed"].as_u64(), admitted["required"].as_u64()), (Some(3), Some(3)), "all three checks must pass: {admitted}");
+        // The number of checks is a request setting, bounded.
+        let (_, once) = post_json_as(&app, Some(&admin), &admit_uri, serde_json::json!({"attempts": 1})).await;
+        assert_eq!((once["passed"].as_u64(), once["required"].as_u64()), (Some(1), Some(1)), "{once}");
+        let (_, capped) = post_json_as(&app, Some(&admin), &admit_uri, serde_json::json!({"attempts": 99})).await;
+        assert_eq!(capped["required"].as_u64(), Some(5), "{capped}");
+        let (_, admitted) = post_json_as(&app, Some(&admin), &admit_uri, serde_json::json!({})).await;
+        assert_eq!(admitted["required"].as_u64(), Some(3), "the default is three: {admitted}");
         let (_, standing) = get_json_as(&app, Some(&admin), &standing_uri).await;
-        assert_eq!(standing["admitted"], true, "{standing}");
+        assert_eq!((standing["admitted"].as_bool(), standing["passed"].as_u64(), standing["required"].as_u64()), (Some(true), Some(3), Some(3)), "{standing}");
         let (catalog, etag_after) = feed().await;
         assert_eq!(propose_runtimes(&catalog), 1);
         assert_ne!(etag_before, etag_after, "an admission changes what is served, so it changes the tag");

@@ -218,7 +218,7 @@ export function OrgModelsPage() {
                 extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
                 verification={<><VerificationBadge verification={verifications[e.id] ?? null} /><AdmissionBadge admission={admissions[e.id] ?? null} /></>}
                 onVerify={() => void runVerify(e)} verifying={verifying === e.id}
-                onAdmit={() => void runAdmit(e)} admitting={admitting === e.id} />
+                onAdmit={() => void runAdmit(e)} admitting={admitting === e.id} admitted={admissions[e.id]?.admitted === true} />
             ))}
           </Section>
           <Section title={t("org_models.skillsets")} onAdd={() => setDialog({ kind: "skillset" })}>
@@ -351,7 +351,7 @@ function Section({ title, onAdd, disabled, hint, children }: { title: string; on
   );
 }
 
-function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, verifying, onAdmit, admitting }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean; onAdmit?: () => void; admitting?: boolean }) {
+function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, verifying, onAdmit, admitting, admitted }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean; onAdmit?: () => void; admitting?: boolean; admitted?: boolean }) {
   const { t } = useTranslation();
   const enabled = entity.kind === "profile" ? flag(entity.body, "ready") : flag(entity.body, "enabled");
   return (
@@ -375,7 +375,7 @@ function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, 
         )}
         {onAdmit && (
           <Button size="sm" variant="outline" onClick={onAdmit} disabled={admitting} title={t("org_models.admit_propose_hint")}>
-            {admitting ? t("org_models.admitting") : t("org_models.admit_propose")}
+            {admitting ? t("org_models.admitting") : admitted ? t("org_models.readmit_propose") : t("org_models.admit_propose")}
           </Button>
         )}
         {onToggle && <Button size="sm" variant="ghost" onClick={onToggle}>{enabled ? t("org_models.disable") : t("org_models.enable")}</Button>}
@@ -405,7 +405,8 @@ function VerificationBadge({ verification }: { verification: Verification | null
 function AdmissionBadge({ admission }: { admission: ProposeAdmission | null }) {
   const { t } = useTranslation();
   if (!admission) return <Badge variant="secondary" className="ml-1">{t("org_models.propose_not_admitted_yet")}</Badge>;
-  return admission.admitted ? <Badge className="ml-1">{t("org_models.propose_admitted")}</Badge> : <Badge variant="destructive" className="ml-1">{t("org_models.propose_refused")}</Badge>;
+  const count = t("org_models.propose_checks", { passed: admission.passed, required: admission.required });
+  return admission.admitted ? <Badge className="ml-1" title={count}>{t("org_models.propose_admitted")} · {count}</Badge> : <Badge variant="destructive" className="ml-1" title={count}>{t("org_models.propose_refused")} · {count}</Badge>;
 }
 
 function AdmissionResultDialog({ slug, admission, onClose }: { slug: string; admission: ProposeAdmission; onClose: () => void }) {
@@ -420,6 +421,7 @@ function AdmissionResultDialog({ slug, admission, onClose }: { slug: string; adm
           <AlertCircle />
           <AlertTitle>{admission.admitted ? t("org_models.admission_passed") : t("org_models.admission_not_passed")}</AlertTitle>
         </Alert>
+        <p className="text-sm" data-testid="admission-checks">{t("org_models.admission_checks", { passed: admission.passed, required: admission.required })}</p>
         <ul className="flex flex-col gap-2 text-sm" data-testid="admission-problems">
           {admission.problems.map((problem, index) => (
             <li key={`${problem.code}-${index}`} className="flex gap-2">

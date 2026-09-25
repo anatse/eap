@@ -157,4 +157,5 @@
     <include file="0141-agent-run-profile-attribution.sql" relativeToChangelogFile="true"/>
     <include file="0142-managed-job-selection-explanation.sql" relativeToChangelogFile="true"/>
     <include file="0143-managed-dispatch-evaluation.sql" relativeToChangelogFile="true"/>
+    <include file="0144-catalog-role-admission-repeats.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
