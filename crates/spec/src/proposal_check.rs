@@ -1,0 +1,272 @@
+//! What a proposal written by an agent must be before a person is asked to
+//! approve it (`agent-authored-proposal`, REQ-AAP-002 and REQ-AAP-003).
+//!
+//! The checks answer one question the parser does not: is this a real change or the
+//! platform's own placeholder text? A requirement needs an id the platform issued,
+//! a normative word and a scenario; a task needs a requirement it serves, a proof, a
+//! trap and dependencies that exist and do not loop. The parser is reused, not
+//! copied, so what is checked here is what the projection would store.
+
+use crate::{parse_delta_file, parse_tasks, ChangeOperation};
+use regex::Regex;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+/// The files of one proposal, as text.
+pub struct ProposalFiles<'a> {
+    pub intent: &'a str,
+    pub proposal: &'a str,
+    pub design: &'a str,
+    pub tasks: &'a str,
+    /// `(capability key, spec.md)` for each `specs/<capability>/spec.md`.
+    pub specs: &'a [(&'a str, &'a str)],
+}
+
+/// One reason a proposal is not ready. `code` is stable and meant for a machine (and
+/// for the agent's repair pass); `detail` says what to change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProposalProblem {
+    pub code: &'static str,
+    pub subject: String,
+    pub detail: String,
+}
+
+/// Wording only the platform's fixed template contains. A proposal carrying it was not
+/// written by an agent about this request, whoever submitted it.
+const TEMPLATE_PHRASES: &[&str] = &[
+    "вертикальный срез goal-001",
+    "запустить repository-native validation",
+    "предъявить evidence и запросить",
+    "change сохраняет трассировку session",
+    "проверяемый результат для goal-001",
+    "изменение выполняется как вертикальный срез",
+];
+
+static REQUIREMENT_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"REQ-[A-Z][A-Z0-9]*-\d{3,}").expect("static regex"));
+static TASK_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+\.\d+\b").expect("static regex"));
+static NORMATIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(MUST|SHOULD|MAY)\b").expect("static regex"));
+
+fn problem(code: &'static str, subject: impl Into<String>, detail: impl Into<String>) -> ProposalProblem {
+    ProposalProblem { code, subject: subject.into(), detail: detail.into() }
+}
+
+/// Every reason `files` is not a proposal a person should be asked to approve; empty when
+/// it is. `id_issued` says whether the platform issued (or already stores) a requirement
+/// id for this System.
+pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> bool) -> Vec<ProposalProblem> {
+    let mut problems = Vec::new();
+
+    for (name, text) in [("intent.md", files.intent), ("proposal.md", files.proposal), ("design.md", files.design), ("tasks.md", files.tasks)] {
+        if text.trim().is_empty() {
+            problems.push(problem("missing_file", name, format!("{name} is empty")));
+        }
+    }
+    if files.specs.is_empty() || files.specs.iter().all(|(_, text)| text.trim().is_empty()) {
+        problems.push(problem("missing_file", "specs", "the change carries no spec delta"));
+    }
+
+    let everything = [files.intent, files.proposal, files.design, files.tasks].into_iter().chain(files.specs.iter().map(|(_, text)| *text)).collect::<Vec<_>>().join("\n").to_lowercase();
+    for phrase in TEMPLATE_PHRASES {
+        if everything.contains(phrase) {
+            problems.push(problem("template_text", *phrase, "this is the platform's placeholder wording, not something written about this request"));
+        }
+    }
+
+    // Requirements: an id the platform issued, a normative word, a scenario with WHEN and THEN.
+    let mut requirement_ids: BTreeSet<String> = BTreeSet::new();
+    for (capability, text) in files.specs {
+        let deltas = match parse_delta_file(capability, text) {
+            Ok((deltas, _findings)) => deltas,
+            Err(error) => {
+                problems.push(problem("spec_unreadable", *capability, error.to_string()));
+                continue;
+            }
+        };
+        for delta in deltas.iter().filter(|delta| delta.operation != ChangeOperation::Removed) {
+            let subject = if delta.requirement_key.starts_with("REQ-") { delta.requirement_key.clone() } else { delta.name.clone() };
+            if !delta.requirement_key.starts_with("REQ-") {
+                problems.push(problem("requirement_without_id", subject.clone(), format!("requirement {:?} has no `<!-- id: REQ-… -->` from allocate_requirement_ids", delta.name)));
+            } else {
+                requirement_ids.insert(delta.requirement_key.clone());
+                if !id_issued(&delta.requirement_key) {
+                    problems.push(problem("requirement_id_not_issued", subject.clone(), "the platform never issued this id: take ids from allocate_requirement_ids"));
+                }
+            }
+            if !NORMATIVE.is_match(&delta.text) {
+                problems.push(problem("requirement_without_normative_word", subject.clone(), "the requirement states no MUST, SHOULD or MAY"));
+            }
+            let scenarios: Vec<&str> = delta.text.split("#### Scenario:").skip(1).collect();
+            if scenarios.is_empty() {
+                problems.push(problem("requirement_without_scenario", subject.clone(), "the requirement has no `#### Scenario:`"));
+            }
+            for scenario in scenarios {
+                if !(scenario.contains("WHEN") && scenario.contains("THEN")) {
+                    problems.push(problem("scenario_without_when_then", subject.clone(), "a scenario needs both WHEN and THEN"));
+                }
+            }
+        }
+    }
+
+    // Tasks: content, a requirement served, proof, trap, dependencies that exist and do not loop.
+    let tasks = match parse_tasks(files.tasks) {
+        Ok(tasks) => tasks,
+        Err(error) => {
+            problems.push(problem("tasks_unreadable", "tasks.md", error.to_string()));
+            Vec::new()
+        }
+    };
+    if tasks.is_empty() && !files.tasks.trim().is_empty() {
+        problems.push(problem("no_tasks", "tasks.md", "no `- [ ] N.M` checklist line was found"));
+    }
+    let numbers: BTreeSet<String> = tasks.iter().filter_map(|task| task.number.clone()).collect();
+    let mut depends_on: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for task in &tasks {
+        let label = task.number.clone().unwrap_or_else(|| task.text.chars().take(40).collect());
+        let lower = task.text.to_lowercase();
+        let title = task.text.split(" (").next().unwrap_or(&task.text);
+        if title.split_whitespace().count() < 4 {
+            problems.push(problem("task_generic", label.clone(), "the task text is too short to say what is done"));
+        }
+        let refs: Vec<&str> = REQUIREMENT_REF.find_iter(&task.text).map(|m| m.as_str()).collect();
+        if refs.is_empty() {
+            problems.push(problem("task_without_requirement_ref", label.clone(), "name the requirement(s) this task serves (REQ-…)"));
+        }
+        for reference in refs {
+            if !requirement_ids.contains(reference) && !id_issued(reference) {
+                problems.push(problem("task_unknown_requirement_ref", label.clone(), format!("{reference} is neither in this change nor a requirement the platform knows")));
+            }
+        }
+        if !(lower.contains("доказательство:") || lower.contains("evidence:")) {
+            problems.push(problem("task_without_evidence", label.clone(), "state the proof: `доказательство: …`"));
+        }
+        if !(lower.contains("ловушка:") || lower.contains("trap:")) {
+            problems.push(problem("task_without_trap", label.clone(), "state the trap: `ловушка: …`"));
+        }
+        // Only numbers in the "depends on" clause, and only up to a `code span`: a number
+        // after `other-change` names a task of that change, not of this one.
+        let clause = ["зависит от", "depends on"].iter().find_map(|marker| lower.find(marker).map(|at| &task.text[at + marker.len()..]));
+        if let (Some(clause), Some(number)) = (clause, task.number.as_ref()) {
+            let clause = clause.split(';').next().unwrap_or(clause);
+            let clause = clause.split('`').next().unwrap_or(clause);
+            let clause = clause.split(')').next().unwrap_or(clause);
+            for dependency in TASK_NUMBER.find_iter(clause).map(|m| m.as_str().to_owned()) {
+                if !numbers.contains(&dependency) {
+                    problems.push(problem("task_unknown_dependency", label.clone(), format!("depends on {dependency}, which is not a task of this change")));
+                } else {
+                    depends_on.entry(number.clone()).or_default().push(dependency);
+                }
+            }
+        }
+    }
+    for start in depends_on.keys() {
+        let mut stack: Vec<&String> = depends_on[start].iter().collect();
+        let mut seen: BTreeSet<&String> = BTreeSet::new();
+        while let Some(next) = stack.pop() {
+            if next == start {
+                problems.push(problem("task_dependency_cycle", start.clone(), format!("task {start} depends, directly or through others, on itself")));
+                break;
+            }
+            if seen.insert(next) {
+                if let Some(more) = depends_on.get(next) {
+                    stack.extend(more.iter());
+                }
+            }
+        }
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPEC: &str = "## ADDED Requirements\n\n### Requirement: Модель видна под ответом\n<!-- id: REQ-XYZ-001 -->\nСтраница разговора MUST показывать модель, которой дан ответ.\n\n#### Scenario: Ответ с моделью\n- **WHEN** explorer ответил\n- **THEN** под ответом видна модель\n\n### Requirement: Модель берётся из запуска\n<!-- id: REQ-XYZ-002 -->\nМодель MUST браться из запуска, а не подставляться вручную.\n\n#### Scenario: Смена модели\n- **WHEN** развёртывание сменило модель\n- **THEN** новый ответ показывает новую модель\n";
+    const TASKS: &str = "# План\n\n## 1. Сервер\n\n- [ ] 1.1 Добавить модель запуска в событие ответа explorer'а (Sonnet; REQ-XYZ-002; доказательство: тест читает поле модели из события; ловушка: поле подставляется вручную)\n\n## 2. Страница\n\n- [ ] 2.1 Показать модель под ответом на странице разговора (Sonnet; зависит от 1.1; REQ-XYZ-001; доказательство: живой прогон показывает модель ответа; ловушка: страница берёт модель из настроек, а не из запуска)\n";
+
+    fn issued(id: &str) -> bool {
+        id.starts_with("REQ-XYZ-")
+    }
+
+    fn run(spec: &str, tasks: &str) -> Vec<ProposalProblem> {
+        let specs = [("model-display", spec)];
+        check_proposal(
+            &ProposalFiles { intent: "# Модель ответа\n", proposal: "# Почему\nЧеловек просит видеть модель.\n", design: "# Дизайн\nСобытие несёт модель.\n", tasks, specs: &specs },
+            &issued,
+        )
+    }
+
+    fn codes(problems: &[ProposalProblem]) -> Vec<&'static str> {
+        problems.iter().map(|p| p.code).collect()
+    }
+
+    #[test]
+    fn a_real_proposal_has_no_problems() {
+        assert_eq!(run(SPEC, TASKS), vec![]);
+    }
+
+    #[test]
+    fn an_id_the_platform_never_issued_is_named() {
+        let bad = SPEC.replace("REQ-XYZ-002", "REQ-OTHER-777");
+        let found = run(&bad, &TASKS.replace("REQ-XYZ-002", "REQ-OTHER-777"));
+        assert!(found.iter().any(|p| p.code == "requirement_id_not_issued" && p.subject == "REQ-OTHER-777"), "{found:?}");
+    }
+
+    #[test]
+    fn a_requirement_without_an_id_is_named() {
+        let bad = SPEC.replace("<!-- id: REQ-XYZ-001 -->\n", "");
+        let found = run(&bad, TASKS);
+        assert!(found.iter().any(|p| p.code == "requirement_without_id" && p.subject.contains("Модель видна под ответом")), "{found:?}");
+    }
+
+    #[test]
+    fn a_requirement_without_a_scenario_or_a_normative_word_is_named() {
+        let no_scenario = "## ADDED Requirements\n\n### Requirement: Модель видна\n<!-- id: REQ-XYZ-001 -->\nСтраница MUST показывать модель.\n";
+        assert!(codes(&run(no_scenario, TASKS)).contains(&"requirement_without_scenario"));
+        let no_word = SPEC.replace("MUST показывать", "показывает").replace("MUST браться", "берётся");
+        assert!(codes(&run(&no_word, TASKS)).contains(&"requirement_without_normative_word"));
+        let no_then = SPEC.replace("- **THEN** под ответом видна модель\n", "");
+        assert!(codes(&run(&no_then, TASKS)).contains(&"scenario_without_when_then"));
+    }
+
+    #[test]
+    fn no_tasks_and_generic_tasks_are_named() {
+        assert!(codes(&run(SPEC, "# План\n")).contains(&"no_tasks"));
+        let generic = "## 1. Работа\n\n- [ ] 1.1 Реализовать вертикальный срез GOAL-001\n- [ ] 1.2 Запустить repository-native validation\n";
+        let found = run(SPEC, generic);
+        assert!(codes(&found).contains(&"template_text"), "{found:?}");
+    }
+
+    #[test]
+    fn a_task_needs_a_requirement_a_proof_and_a_trap() {
+        let bare = "## 1. Работа\n\n- [ ] 1.1 Добавить модель запуска в событие ответа explorer'а (Sonnet)\n";
+        let found = codes(&run(SPEC, bare));
+        for code in ["task_without_requirement_ref", "task_without_evidence", "task_without_trap"] {
+            assert!(found.contains(&code), "{code} in {found:?}");
+        }
+        let unknown = TASKS.replace("REQ-XYZ-001", "REQ-ZZZ-099");
+        assert!(codes(&run(SPEC, &unknown)).contains(&"task_unknown_requirement_ref"));
+    }
+
+    #[test]
+    fn a_dependency_on_a_task_that_does_not_exist_or_a_cycle_is_named() {
+        let unknown = TASKS.replace("зависит от 1.1", "зависит от 9.9");
+        assert!(codes(&run(SPEC, &unknown)).contains(&"task_unknown_dependency"));
+        let cycle = TASKS.replace("(Sonnet; REQ-XYZ-002", "(Sonnet; зависит от 2.1; REQ-XYZ-002");
+        let found = run(SPEC, &cycle);
+        assert!(found.iter().any(|p| p.code == "task_dependency_cycle"), "{found:?}");
+    }
+
+    #[test]
+    fn a_dependency_on_another_change_is_not_read_as_a_task_of_this_one() {
+        let other = TASKS.replace("зависит от 1.1", "зависит от 1.1 и `other-change` 4.2");
+        assert_eq!(run(SPEC, &other), vec![]);
+    }
+
+    #[test]
+    fn the_platforms_own_placeholder_text_is_never_a_proposal() {
+        let template_spec = "## ADDED Requirements\n\n### Requirement: Change сохраняет трассировку session\n<!-- id: REQ-XYZ-001 -->\nChange MUST сохранять трассировку session.\n\n#### Scenario: Трасса\n- **WHEN** change создан\n- **THEN** трасса сохранена\n";
+        let found = run(template_spec, TASKS);
+        assert!(codes(&found).contains(&"template_text"), "{found:?}");
+    }
+}
