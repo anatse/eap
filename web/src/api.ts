@@ -3217,3 +3217,44 @@ export async function getDeploymentVerification(id: string): Promise<Verificatio
   const res = await expectOk(await apiFetch(`/model-catalog/${id}/verification`), "GET deployment verification");
   return (await res.json()) as Verification | null;
 }
+
+export interface ProposeProblem {
+  code: string;
+  subject: string;
+  detail: string;
+}
+
+/// Whether a deployment may write proposals (`agent-authored-proposal`, REQ-AAP-008).
+export interface ProposeAdmission {
+  role: string;
+  admitted: boolean;
+  problems: ProposeProblem[];
+  checked_at: string;
+  checked_by: string;
+  note: string | null;
+}
+
+/// Asks the model to write a proposal for a fixture conversation and runs it through the
+/// platform's own check. Can take minutes on a slow model.
+export async function admitToPropose(id: string): Promise<ProposeAdmission> {
+  const res = await expectOk(await apiMutate(`/model-catalog/${id}/verify-propose`, "POST", {}), "POST admit deployment to propose");
+  return (await res.json()) as ProposeAdmission;
+}
+
+/// The admission standing for the deployment's current configuration, or `null`.
+export async function getProposeAdmission(id: string): Promise<ProposeAdmission | null> {
+  const res = await expectOk(await apiFetch(`/model-catalog/${id}/propose-admission`), "GET propose admission");
+  return (await res.json()) as ProposeAdmission | null;
+}
+
+export interface ProposalRequestResult {
+  task_id: string;
+  created: boolean;
+}
+
+/// `POST .../proposal-request`: ask an agent to write the OpenSpec proposal for this
+/// conversation. Asking again with the same id returns the same task.
+export async function requestProposal(repoId: string, sessionId: string, clientEventId: string, instruction: string): Promise<ProposalRequestResult> {
+  const res = await expectOk(await apiMutate(`/repos/${repoId}/conversations/${sessionId}/proposal-request`, "POST", { client_event_id: clientEventId, instruction }), "POST proposal request");
+  return (await res.json()) as ProposalRequestResult;
+}
