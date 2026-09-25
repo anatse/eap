@@ -518,6 +518,10 @@ impl Worker {
         let mut asked_to_conclude = false;
         let mut repaired = false;
         let mut corrected_tool_call = false;
+        // The last refusal the platform itself gave, and whether the model has been
+        // asked (once) to search instead of answering from it.
+        let mut last_platform_refusal: Option<String> = None;
+        let mut asked_to_search_after_refusal = false;
         // Calls of this run that reached the platform, by tool and cleaned arguments,
         // with the error if one came back: a model that sent the same call again has
         // the result (or the refusal) already. A call the worker itself refused never
@@ -597,6 +601,20 @@ impl Worker {
                         .await?;
                     self.emit(HarnessEvent::Finished { outcome: "explore_tool_call_failed".into() });
                     bail!("explore could not complete a read-only tool call");
+                }
+                // The platform refused a call and nothing has worked since: the reply is
+                // the model talking about the refusal (echoing or paraphrasing it), not an
+                // answer. Ask once for a search; after that the reply is taken as it is, so
+                // an honest "that requirement does not exist" is still an answer.
+                if let Some(refusal) = last_platform_refusal.as_deref().filter(|_| successful_tool_calls == 0 && !asked_to_search_after_refusal) {
+                    asked_to_search_after_refusal = true;
+                    let hint = requirement_miss_hint(refusal, &offered).map(|hint| format!(" {hint}")).unwrap_or_default();
+                    messages.push(json!({ "role": "assistant", "content": answer }));
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!("Your tool call failed and no tool call has succeeded yet. Do not answer from the error. Call a read-only search tool now, then answer only from what it returns.{hint}")
+                    }));
+                    continue;
                 }
                 // A requirement key the reply names but no tool returned this turn was
                 // invented. Say so once and let the model rewrite from what it found;
@@ -711,6 +729,9 @@ impl Worker {
                                 })
                             } else {
                                 let outcome = self.mcp.call(&call.name, cleaned).await;
+                                if let Err(error) = &outcome {
+                                    last_platform_refusal = Some(error.to_string());
+                                }
                                 made_calls.insert(key, outcome.as_ref().err().map(|error| error.to_string()));
                                 outcome
                             }
@@ -1322,6 +1343,65 @@ mod tests {
         let messages = tool_messages(&requests);
         assert!(messages.len() >= 2, "{messages:?}");
         assert!(messages.iter().all(|m| !m.contains("already made this exact call")), "{messages:?}");
+    }
+
+    fn nudges(requests: &Arc<Mutex<Vec<Value>>>) -> usize {
+        let last = requests.lock().unwrap().last().unwrap()["messages"].clone();
+        last.as_array().unwrap().iter().filter(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("no tool call has succeeded"))).count()
+    }
+
+    /// Live stand 2026-09-25 05:10 UTC: the platform rejected an invented key and the
+    /// hint named the search; the 1.5B model answered with text in three Jobs out of
+    /// three. Once, it is asked to search instead, naming the search it was offered.
+    #[tokio::test]
+    async fn after_a_platform_refusal_and_a_text_the_model_is_asked_once_to_search_and_its_search_is_accepted() {
+        let (mcp, calls) = mock_mcp(spec_hit()).await;
+        let (model, requests) = mock_model(vec![
+            Err(("mcp__get_requirement", json!({"requirement_key": "REQ-NOPE-001"}))),
+            Ok("Please use the search to find the key."),
+            Err(("mcp__semantic_search_specifications", json!({"query": "agreement"}))),
+            Ok("Per agent-working-agreement/REQ-AWA-010 the platform MUST return the declared agreement."),
+        ])
+        .await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 4, "read, text, search, answer");
+        let nudge = last_user_message(&requests, 2);
+        assert!(nudge.contains("no tool call has succeeded") && nudge.contains("mcp__semantic_search_specifications"), "{nudge}");
+        assert_eq!(publish_args(&calls).unwrap()["grounded"], true);
+    }
+
+    #[tokio::test]
+    async fn the_request_to_search_is_sent_once_and_a_second_text_is_taken_as_it_was_before() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, requests) = mock_model(vec![
+            Err(("mcp__get_requirement", json!({"requirement_key": "REQ-NOPE-001"}))),
+            Ok("It does not exist."),
+            Ok("It really does not exist."),
+        ])
+        .await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 3, "read, text, text");
+        assert_eq!(nudges(&requests), 1);
+        let args = publish_args(&calls).unwrap();
+        assert_eq!(args["answer"], "It really does not exist.", "an honest \"it does not exist\" must stay the answer: {args}");
+        assert_eq!(args["grounded"], false);
+    }
+
+    #[tokio::test]
+    async fn no_request_to_search_is_sent_when_a_call_has_already_succeeded() {
+        let (mcp, _) = mock_mcp(spec_hit()).await;
+        let (model, requests) = mock_model(vec![
+            Err(("mcp__semantic_search_specifications", json!({"query": "agreement"}))),
+            Err(("mcp__get_requirement", json!({"requirement_key": "REQ-NOPE-001"}))),
+            Ok("agent-working-agreement/REQ-AWA-010 is the one; the other does not exist."),
+        ])
+        .await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 3, "search, read, answer");
+        assert_eq!(nudges(&requests), 0);
     }
 
     /// Live stand: asked to read a file, the 1.5B model also sent
