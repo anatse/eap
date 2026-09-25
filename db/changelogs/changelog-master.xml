@@ -149,4 +149,5 @@
     <include file="0133-model-catalog-verification.sql" relativeToChangelogFile="true"/>
     <include file="0134-model-catalog-assignment.sql" relativeToChangelogFile="true"/>
     <include file="0135-model-catalog-skillset.sql" relativeToChangelogFile="true"/>
+    <include file="0136-agent-run-grant-retention.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

@@ -29,6 +29,7 @@
 //! default human `create`.
 
 use crate::state::AppState;
+use crate::agent_run_grant_retention::{get_retention_days, set_retention_days, validate_retention_days};
 use axum::{
     extract::{Path, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
@@ -63,6 +64,16 @@ pub struct CreatePatRequest {
     pub path_globs: Option<Vec<String>>,
     #[serde(default)]
     pub tool_allowlist: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentRunRetentionResponse {
+    pub retention_days: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetAgentRunRetentionRequest {
+    pub retention_days: i32,
 }
 
 #[derive(Debug, Serialize)]
@@ -177,6 +188,41 @@ pub async fn list_pats(State(state): State<AppState>, headers: HeaderMap) -> Res
         Err(e) => {
             tracing::error!(error = %e, subject = %claims.subject, "failed to list PATs");
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to list personal access tokens").into_response()
+        }
+    }
+}
+
+pub async fn get_agent_run_retention(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let claims = match authenticate_caller(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    match get_retention_days(&state.db_pool, &claims.subject).await {
+        Ok(retention_days) => Json(AgentRunRetentionResponse { retention_days }).into_response(),
+        Err(error) => {
+            tracing::error!(%error, subject = %claims.subject, "failed to read Agent Run grant retention setting");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to read Agent Run grant retention setting").into_response()
+        }
+    }
+}
+
+pub async fn set_agent_run_retention(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SetAgentRunRetentionRequest>,
+) -> Response {
+    let claims = match authenticate_caller(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(message) = validate_retention_days(request.retention_days) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
+    match set_retention_days(&state.db_pool, &claims.subject, request.retention_days).await {
+        Ok(retention_days) => Json(AgentRunRetentionResponse { retention_days }).into_response(),
+        Err(error) => {
+            tracing::error!(%error, subject = %claims.subject, "failed to update Agent Run grant retention setting");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to update Agent Run grant retention setting").into_response()
         }
     }
 }

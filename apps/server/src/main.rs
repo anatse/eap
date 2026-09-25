@@ -72,6 +72,7 @@ mod push_mirror_indexer;
 mod mirrors;
 mod orgs;
 mod outbox;
+mod agent_run_grant_retention;
 mod pats;
 mod policy_relay;
 mod rationale;
@@ -969,6 +970,7 @@ async fn async_main(cfg: AppConfig) {
         state.node_id.clone(),
         std::time::Duration::from_secs(3600),
     );
+    agent_run_grant_retention::spawn_scheduler(state.db_pool.clone(), std::time::Duration::from_secs(900));
     // P3-7: periodic pull-mirror sync (real `git fetch`, deduped across
     // nodes via `lease::mirror_job_kind`). Five minutes is a real,
     // conservative default -- see `mirror_scheduler.rs`'s own module doc
@@ -1473,6 +1475,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-activity", get(agent_activity::list_agent_activity))
         // NF-10: list + revoke, alongside the pre-existing create.
         .route("/pats", get(pats::list_pats).post(pats::create_pat))
+        .route("/pats/agent-run-retention", get(pats::get_agent_run_retention).put(pats::set_agent_run_retention))
         .route("/pats/{id}", axum::routing::delete(pats::revoke_pat))
         // P3-6: SSH public-key self-service (`ssh_keys.rs`).
         .route("/ssh-keys", get(ssh_keys::list_ssh_keys).post(ssh_keys::register_ssh_key))
@@ -2327,6 +2330,8 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/fork", body: Some(r#"{"path":"x"}"#) },
         RouteSpec { method: "POST", path: "/pats", body: Some(r#"{"name":"x"}"#) },
         RouteSpec { method: "GET", path: "/pats", body: None },
+        RouteSpec { method: "GET", path: "/pats/agent-run-retention", body: None },
+        RouteSpec { method: "PUT", path: "/pats/agent-run-retention", body: Some(r#"{"retention_days":14}"#) },
         RouteSpec { method: "DELETE", path: "/pats/{id}", body: None },
         RouteSpec { method: "GET", path: "/ssh-keys", body: None },
         RouteSpec { method: "POST", path: "/ssh-keys", body: Some(r#"{"name":"x","public_key_openssh":"ssh-ed25519 AAAA x"}"#) },

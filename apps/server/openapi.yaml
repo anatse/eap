@@ -2763,6 +2763,41 @@ paths:
           description: Unrecognized `kind` (expected `human` or `agent`).
         "401":
           description: Missing or invalid credentials, or credentials were a PAT.
+  /pats/agent-run-retention:
+    get:
+      operationId: getAgentRunGrantRetention
+      summary: Read the caller's Agent Run grant retention period.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The retention period in days (defaults to 2).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [retention_days]
+                properties:
+                  retention_days: { type: integer, minimum: 2, maximum: 36500 }
+        "401": { description: Missing or invalid credentials. }
+    put:
+      operationId: setAgentRunGrantRetention
+      summary: Set the caller's Agent Run grant retention period.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [retention_days]
+              properties:
+                retention_days: { type: integer, minimum: 2, maximum: 36500 }
+      responses:
+        "200": { description: The persisted retention period. }
+        "400": { description: Retention must be between 2 and 36500 days. }
+        "401": { description: Missing or invalid credentials. }
   /pats/{id}:
     delete:
       operationId: revokePat
