@@ -39,7 +39,6 @@ function mergeEvent(prev: ConversationEventInfo[], event: ConversationEventInfo)
   return [...prev, event].sort((a, b) => a.sequence - b.sequence);
 }
 
-const ACTIONS: ConversationActionKind[] = ["clarification", "approval", "risk_approval", "acceptance"];
 
 /// What the request's task status means to a person. A request nobody has taken for a while says so,
 /// and where the usual reasons are, instead of showing nothing.
@@ -405,6 +404,7 @@ export function RepoConversationPage() {
           repoId={repoId}
           session={session}
           enabled={canAct}
+          approvedAt={(events ?? []).find((e) => e.kind === "request" && (e.payload as { action?: string; intent_sha?: string; spec_sha?: string }).action === "approval" && (e.payload as { intent_sha?: string }).intent_sha === session.intent_sha && (e.payload as { spec_sha?: string }).spec_sha === session.spec_sha)?.created_at ?? null}
           onSubmitted={(event) => setEvents((prev) => mergeEvent(prev ?? [], event))}
         />
       )}
@@ -461,7 +461,7 @@ export function RepoConversationPage() {
 /// hiding or disabling a button here is a courtesy, never the control --
 /// task 3.2's own named ловушка is treating it as one. A plain «одобряю»
 /// typed in the box above stays an ordinary message.
-function ActionBar({ repoId, session, enabled, onSubmitted }: { repoId: string; session: ConversationSessionInfo; enabled: boolean; onSubmitted: (event: ConversationEventInfo) => void }) {
+function ActionBar({ repoId, session, enabled, approvedAt, onSubmitted }: { repoId: string; session: ConversationSessionInfo; enabled: boolean; approvedAt: string | null; onSubmitted: (event: ConversationEventInfo) => void }) {
   const { t } = useTranslation();
   const [pending, setPending] = useState<ConversationActionKind | null>(null);
   const [note, setNote] = useState("");
@@ -469,6 +469,11 @@ function ActionBar({ repoId, session, enabled, onSubmitted }: { repoId: string; 
   const [error, setError] = useState<string | null>(null);
   const intentSha = session.intent_sha ?? "";
   const specSha = session.spec_sha ?? "";
+  // Before the approval only the two actions that lead to it make sense: a clarification, and the approval
+  // itself. Once this exact version is approved the approval is done, and the later actions (accepting a
+  // risk, accepting the result) are put away behind "More actions" instead of standing there as if pending.
+  const [showMore, setShowMore] = useState(false);
+  const offered: ConversationActionKind[] = approvedAt ? (showMore ? ["clarification", "risk_approval", "acceptance"] : []) : ["clarification", "approval"];
 
   async function confirm() {
     if (!pending) return;
@@ -493,7 +498,17 @@ function ActionBar({ repoId, session, enabled, onSubmitted }: { repoId: string; 
           {t("repo_conversation_page.actions.version", { intent: shortSha(intentSha), spec: shortSha(specSha) })}
         </span>
         <div className="ml-auto flex flex-wrap gap-1.5">
-          {ACTIONS.map((action) => (
+          {approvedAt && (
+            <>
+              <Badge variant="outline" className="border-green-600/40 text-green-700 dark:text-green-500" data-testid="version-approved">
+                {t("repo_conversation_page.actions.approved", { time: new Date(approvedAt).toLocaleString() })}
+              </Badge>
+              <Button variant="ghost" size="sm" onClick={() => { setShowMore((v) => !v); setPending(null); }}>
+                {showMore ? t("repo_conversation_page.actions.fewer") : t("repo_conversation_page.actions.more")}
+              </Button>
+            </>
+          )}
+          {offered.map((action) => (
             <Button
               key={action}
               variant={pending === action ? "default" : "outline"}
