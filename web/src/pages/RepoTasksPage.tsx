@@ -105,6 +105,39 @@ export function RepoTasksPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repoId, filter]);
 
+  // Several tasks taken out of the queue at once: a queue grows stale (old ratifications, leftovers of earlier
+  // runs), and every task with no tag is picked up by a coding agent when the controller restarts.
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [cancellingMany, setCancellingMany] = useState(false);
+
+  function toggleSelected(taskId: string) {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
+  }
+
+  async function cancelSelected() {
+    const ids = [...selected];
+    if (ids.length === 0 || !window.confirm(t("repo_tasks_page.cancel_selected_confirm", { count: ids.length }))) return;
+    setError(null);
+    setCancellingMany(true);
+    const failed: string[] = [];
+    for (const id of ids) {
+      try {
+        await cancelTask(repoId, id);
+      } catch (e) {
+        failed.push(`${id.slice(0, 8)}: ${String(e)}`);
+      }
+    }
+    setSelected(new Set());
+    setCancellingMany(false);
+    if (failed.length > 0) setError(failed.join("\n"));
+    await load();
+  }
+
   async function run(taskId: string, action: (repoId: string, taskId: string) => Promise<AgentTaskInfo>) {
     setError(null);
     setPending(taskId);
@@ -234,9 +267,28 @@ export function RepoTasksPage() {
 
       {tasks && (
         <Card className="p-0">
+          {filteredTasks.some((task) => task.status === "open" || task.status === "in_progress") && (
+            <div className="flex items-center gap-3 border-b px-4 py-2 text-sm" data-testid="task-selection-bar">
+              <input
+                type="checkbox"
+                aria-label={t("repo_tasks_page.select_all_shown")}
+                checked={filteredTasks.filter((task) => task.status === "open" || task.status === "in_progress").every((task) => selected.has(task.id))}
+                onChange={(e) => setSelected(e.target.checked ? new Set(filteredTasks.filter((task) => task.status === "open" || task.status === "in_progress").map((task) => task.id)) : new Set())}
+              />
+              <span className="text-muted-foreground">{t("repo_tasks_page.select_all_shown")}</span>
+              <Button variant="outline" size="sm" className="ml-auto" disabled={selected.size === 0 || cancellingMany} onClick={() => void cancelSelected()}>
+                {t("repo_tasks_page.cancel_selected", { count: selected.size })}
+              </Button>
+            </div>
+          )}
           <ul className="divide-y">
             {filteredTasks.map((task) => (
               <li key={task.id} className="flex items-start gap-3 px-4 py-3">
+                {task.status === "open" || task.status === "in_progress" ? (
+                  <input type="checkbox" className="mt-1" aria-label={t("repo_tasks_page.select_task")} checked={selected.has(task.id)} onChange={() => toggleSelected(task.id)} />
+                ) : (
+                  <span className="w-4" />
+                )}
                 <StatusIcon status={task.status} />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
