@@ -6335,6 +6335,34 @@ rules:
         assert_eq!(repositories, vec![fixture.repo_id.as_uuid()]);
     }
 
+    /// A person can take a task out of the queue; a run cannot. (Live stand 2026-09-26: after a controller
+    /// restart every open task without a tag was dispatched to a coding agent, and the only way to empty
+    /// the queue was one click per task.)
+    #[tokio::test]
+    async fn a_person_can_cancel_a_queued_task_and_an_agent_run_cannot() {
+        let fixture = proposal_fixture(false).await;
+        // A person's own token (not an agent's): the MCP surface takes it as a bearer.
+        let human = format!("Bearer {}", auth::pat::create(&fixture.pool, &fixture.subject, "a person over MCP", None).await.unwrap().token);
+        let sid = mcp_initialize(&fixture.app).await;
+        let created = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_task", serde_json::json!({"repo_id": fixture.repo_id.as_uuid(), "title": "stale task"})).await;
+        let task_id = output(&created)["id"].as_str().unwrap_or_else(|| panic!("{created}")).to_owned();
+        let args = serde_json::json!({"repo_id": fixture.repo_id.as_uuid(), "task_id": task_id});
+
+        let refused = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "cancel_task", args.clone()).await;
+        assert!(refused["error"]["message"].as_str().unwrap_or_default().contains("only a person"), "{refused}");
+        let (status,): (String,) = sqlx::query_as("SELECT status FROM agent_task WHERE id = $1").bind(task_id.parse::<Uuid>().unwrap()).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(status, "open", "an agent's refused call changed nothing");
+
+        let sid = mcp_initialize(&fixture.app).await;
+        let cancelled = mcp_call_tool(&fixture.app, &sid, Some(&human), "cancel_task", args.clone()).await;
+        assert_eq!(output(&cancelled)["status"], "cancelled", "{cancelled}");
+        let (status,): (String,) = sqlx::query_as("SELECT status FROM agent_task WHERE id = $1").bind(task_id.parse::<Uuid>().unwrap()).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(status, "cancelled");
+
+        let again = mcp_call_tool(&fixture.app, &sid, Some(&human), "cancel_task", args).await;
+        assert!(again["error"].is_object() || again["result"]["isError"] == serde_json::json!(true), "a cancelled task cannot be cancelled again: {again}");
+    }
+
     /// The person approves what the agent wrote, and exactly that: the session names the version the
     /// proposal put forward, unapproved; approving it is a separate human act; an edited proposal
     /// is another version and the old approval no longer matches it.

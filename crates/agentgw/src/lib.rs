@@ -6571,6 +6571,7 @@ const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
 /// the tools existed.
 #[cfg(test)]
 const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
+    "cancel_task",
     // Human decisions and identity: never an agent's own call.
     "approve_agent_run_policy", "submit_conversation_action", "ensure_system_for_repository",
     // Spawning more executions, or destroying refs, is not a default run power.
@@ -10885,6 +10886,23 @@ impl AgentGateway {
         let task = self.agent_tasks.complete(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
         self.publish_task_status_changed(&task, existing.status.as_str()).await;
         self.announce_unblocked_dependents(task.id).await;
+        Ok(Json(task.into()))
+    }
+
+    /// A person takes a task out of the queue: an open or in-progress task is cancelled, so no agent
+    /// picks it up and no controller dispatches it. Not for a run: cancelling is a person's decision
+    /// about what the queue should hold, and a done or already cancelled task stays as it is.
+    #[tool(name = "cancel_task", description = "Cancel an open or in-progress task so no agent picks it up (a person's action; refused for a task that is done or already cancelled)")]
+    async fn cancel_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        if kind != auth::pat::TokenKind::Human {
+            return Err(McpError::invalid_request("only a person may cancel a task", None));
+        }
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "cancel_task", path: None, resource_ref: "" }).await?;
+        let existing = self.owned_task(repo_id, params.task_id).await?;
+        let task = self.agent_tasks.cancel(params.task_id).await.map_err(Self::map_task_error)?;
+        self.publish_task_status_changed(&task, existing.status.as_str()).await;
         Ok(Json(task.into()))
     }
 
