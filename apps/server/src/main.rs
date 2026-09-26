@@ -11182,6 +11182,26 @@ rules:
             assert!(completed["completed_at"].is_string());
         }
 
+        /// A plain task created by hand announces `coding_ready: false`, so
+        /// the controller does not start a coding agent for it.
+        #[tokio::test]
+        async fn a_plain_task_announces_that_it_is_not_coding_ready() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("plain-ready")).await;
+            let app = build_app(state);
+            let (status, plain) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "plain task" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{plain}");
+            let payload: serde_json::Value = sqlx::query_scalar("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1 ORDER BY created_at DESC LIMIT 1")
+                .bind(plain["id"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(payload["coding_ready"], serde_json::json!(false), "{payload}");
+        }
+
         /// task-webhooks 1.5 (REQ-TWH-004): `GET .../tasks` and
         /// `GET .../tasks/{id}` resolve and return the same identifying
         /// OpenSpec linkage `RepoSpecPage.tsx` already shows from the

@@ -1004,6 +1004,11 @@ pub struct TaskStatusEvent {
     pub new_status: String,
     #[serde(default)]
     pub skill_tags: Vec<String>,
+    /// Set by the platform when the task has a plan behind it: adopted from
+    /// an OpenSpec change or opened for an MR. An event without the field
+    /// (older platform, replayed backlog) is not ready.
+    #[serde(default)]
+    pub coding_ready: bool,
 }
 
 /// Minimal durable signal for a cold recovery. It intentionally carries no
@@ -1085,6 +1090,12 @@ impl ControllerConfig {
     /// is claimable; duplicate or unrelated lifecycle events are ignored.
     pub fn plan_for(self, event: TaskStatusEvent) -> Option<DispatchPlan> {
         if !self.enabled || event.new_status != "open" || event.old_status == "open" {
+            return None;
+        }
+        // A plain open task with no tag and no plan behind it is not a
+        // request to run a coding agent; only tagged or planned tasks are.
+        let tagged = event.skill_tags.iter().any(|tag| !tag.trim().is_empty());
+        if !tagged && !event.coding_ready {
             return None;
         }
         Some(DispatchPlan {
@@ -1228,6 +1239,7 @@ mod tests {
             old_status: old_status.into(),
             new_status: new_status.into(),
             skill_tags: vec!["review".into()],
+            coding_ready: false,
         };
         assert!(config.plan_for(event("blocked", "open")).is_some());
         assert!(config.plan_for(event("open", "open")).is_none());
@@ -1242,8 +1254,31 @@ mod tests {
             old_status: "blocked".into(),
             new_status: "open".into(),
             skill_tags: Vec::new(),
+            coding_ready: true,
         };
         assert!(ControllerConfig::default().plan_for(event).is_none());
+    }
+
+    #[test]
+    fn an_untagged_task_without_a_plan_is_not_dispatched_but_a_planned_one_is() {
+        let config = ControllerConfig {
+            enabled: true,
+            mode: DispatchMode::Mixed,
+        };
+        let event = |tags: Vec<String>, coding_ready: bool| TaskStatusEvent {
+            task_id: "task-1".into(),
+            repo_id: "repo-1".into(),
+            old_status: "created".into(),
+            new_status: "open".into(),
+            skill_tags: tags,
+            coding_ready,
+        };
+        assert!(config.plan_for(event(Vec::new(), false)).is_none());
+        assert!(config.plan_for(event(vec!["  ".into()], false)).is_none());
+        assert!(config.plan_for(event(Vec::new(), true)).is_some());
+        assert!(config.plan_for(event(vec!["explore".into()], false)).is_some());
+        let legacy = br#"{"task_id":"t","repo_id":"r","old_status":"created","new_status":"open"}"#;
+        assert!(config.plan_for(TaskStatusEvent::from_json(legacy).unwrap()).is_none());
     }
 
     #[test]
