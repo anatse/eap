@@ -6078,6 +6078,13 @@ const PROPOSE_RUN_TOOLS: &[&str] = &[
     "submit_proposal", "request_proposal_input", "transition_agent_run", "get_agent_run",
 ];
 
+/// The `scope.yaml` of a change a conversation's proposal creates: the repository the conversation belongs
+/// to is the repository the change is implemented in. Without it the merged change names no repository and
+/// the adoption of its tasks is blocked ("change has no repository scope").
+pub fn change_scope_file(repo_id: RepoId) -> String {
+    format!("repositories:\n  - repo_id: {}\n", repo_id.as_uuid())
+}
+
 pub fn pilot_proposal_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
     let tool_allowlist = PROPOSE_RUN_TOOLS
         .iter()
@@ -9109,6 +9116,7 @@ impl AgentGateway {
         for file in &params.specs {
             files.push((format!("openspec/changes/{slug}/specs/{}/spec.md", file.capability), file.content.clone().into_bytes()));
         }
+        files.push((format!("openspec/changes/{slug}/scope.yaml"), change_scope_file(repo_id).into_bytes()));
         let operations: Vec<git::FileOp> = files.iter().map(|(path, content)| git::FileOp::Write { path: path.clone(), mode: git::FileMode::Regular, content: content.clone() }).collect();
         let base = self.resolve_ref(repo_id, "").await?;
         let tree = self.git_backend.write_tree_with_files(repo_id, base.clone(), &operations).await.map_err(|e| McpError::invalid_request(format!("failed to build the proposal tree: {e}"), None))?;

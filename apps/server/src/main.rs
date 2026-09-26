@@ -6319,6 +6319,22 @@ rules:
         assert!(events.iter().all(|e| e.payload["action"] != "proposal_failed"), "{events:?}");
     }
 
+    /// Live stand 2026-09-26: the proposal an agent wrote was approved and merged, and adoption answered
+    /// "proposal queue is blocked: change has no repository scope": the change came without `scope.yaml`.
+    /// A proposal, whoever wrote it, names the repository it is implemented in, and the file is one the
+    /// platform's own reader understands.
+    #[tokio::test]
+    async fn a_proposal_names_the_repository_it_is_implemented_in_in_a_scope_file_the_platform_can_read() {
+        let fixture = proposal_fixture(false).await;
+        the_run_reads_seed_txt(&fixture).await;
+        let created = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(created["outcome"], "created", "{created}");
+        let commit = common::Oid::new(created["commit"].as_str().unwrap().to_owned()).unwrap();
+        let scope = fixture.git_backend.read_blob_at_path(fixture.repo_id, commit, "openspec/changes/show-model/scope.yaml").await.unwrap().expect("the proposal carries scope.yaml");
+        let repositories = crate::spec_import::scope_repository_ids("show-model", &String::from_utf8(scope).unwrap()).expect("the platform reads its own scope file");
+        assert_eq!(repositories, vec![fixture.repo_id.as_uuid()]);
+    }
+
     /// The person approves what the agent wrote, and exactly that: the session names the version the
     /// proposal put forward, unapproved; approving it is a separate human act; an edited proposal
     /// is another version and the old approval no longer matches it.

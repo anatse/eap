@@ -330,6 +330,7 @@ fn proposal_files(session: &ConversationSession, events: &[ConversationEvent], s
         (format!("openspec/changes/{slug}/design.md"), design.into_bytes()),
         (format!("openspec/changes/{slug}/tasks.md"), tasks.into_bytes()),
         (format!("openspec/changes/{slug}/specs/{slug}/spec.md"), spec.into_bytes()),
+        (format!("openspec/changes/{slug}/scope.yaml"), agentgw::change_scope_file(session.repo_id).into_bytes()),
     ]
 }
 
@@ -725,9 +726,12 @@ mod tests {
             actor_subject: "alice".into(), payload: json!({"text": "Add a health check"}), created_at: Utc::now(),
         };
         let files = proposal_files(&session, &[event], "health-check", "Health check");
-        assert_eq!(files.len(), 5);
-        assert!(files.iter().all(|(_, content)| String::from_utf8_lossy(content).starts_with(PROPOSAL_MARKER)));
-        assert!(files.iter().all(|(_, content)| String::from_utf8_lossy(content).contains(&session.id.to_string())));
+        assert_eq!(files.len(), 6, "five documents and the scope file");
+        let documents: Vec<_> = files.iter().filter(|(path, _)| path.ends_with(".md")).collect();
+        assert_eq!(documents.len(), 5);
+        assert!(documents.iter().all(|(_, content)| String::from_utf8_lossy(content).starts_with(PROPOSAL_MARKER)));
+        assert!(documents.iter().all(|(_, content)| String::from_utf8_lossy(content).contains(&session.id.to_string())));
+        assert!(files.iter().any(|(path, content)| path.ends_with("/scope.yaml") && String::from_utf8_lossy(content).contains(&session.repo_id.as_uuid().to_string())));
         assert!(files.iter().any(|(path, _)| path.ends_with("/spec.md")));
     }
 

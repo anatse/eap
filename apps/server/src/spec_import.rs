@@ -162,6 +162,11 @@ fn parse_scope_file(slug: &str, content: &str) -> Result<Vec<Uuid>, ChangesReadE
     Ok(repository_ids)
 }
 
+/// The repositories a `scope.yaml` names, read the way the importer reads them.
+pub(crate) fn scope_repository_ids(slug: &str, content: &str) -> Result<Vec<Uuid>, String> {
+    parse_scope_file(slug, content).map_err(|error| match error { ChangesReadError::ParseFailed(message) => message, _ => "the scope file could not be read".to_owned() })
+}
+
 #[derive(Clone)]
 pub struct SpecImportDeps {
     pub git_backend: Arc<dyn GitBackend>,
