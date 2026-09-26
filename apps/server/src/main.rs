@@ -11779,6 +11779,17 @@ rules:
 
     #[tokio::test]
     async fn merged_approved_proposal_reconciles_once_after_repeated_delivery() {
+        merged_proposal_scenario(false).await;
+    }
+
+    /// Live stand 2026-09-26: the person merged the proposal and deleted its branch, which is what one
+    /// does after a merge, and adoption never happened: it asked for the branch to still exist.
+    #[tokio::test]
+    async fn a_merged_proposal_whose_branch_was_deleted_afterwards_is_still_adopted() {
+        merged_proposal_scenario(true).await;
+    }
+
+    async fn merged_proposal_scenario(delete_branch_after_merge: bool) {
         let repo_root = tempfile::tempdir().unwrap();
         let state = test_state_real_db(repo_root.path()).await;
         let pool = state.db_pool.clone();
@@ -11813,19 +11824,24 @@ rules:
             .bind(repo_id.as_uuid()).bind(system_id.as_uuid()).bind("fixture-spec-sha")
             .execute(&pool).await.unwrap();
         let slug = format!("approved-change-{}", Uuid::new_v4().simple());
-        state.spec.replace_changes(repo_id, system_id.as_uuid(), &[spec::ParsedChangeInput {
+        // The change as the importer projects it. In the deleted-branch variant it names no repository at
+        // first (as the live proposal did, having no scope.yaml): adoption is blocked, the person deletes the
+        // merged branch, and only then does the scope appear.
+        let change = |repositories: Vec<Uuid>| spec::ParsedChangeInput {
             slug: slug.clone(),
             title: Some("Approved implementation".to_string()),
             proposal: Some("Implement one real task".to_string()),
             created_from_sha: base_sha.clone(),
             archived_at: None,
-            repository_ids: vec![repo_id.as_uuid()],
+            repository_ids: repositories,
             deltas: vec![],
             tasks: vec![spec::ChangeTask {
                 section: Some("Implementation".to_string()), number: Some("1.1".to_string()),
                 text: "Implement the accepted behavior".to_string(), done: false, id: None,
             }],
-        }]).await.unwrap();
+        };
+        let initial_scope = if delete_branch_after_merge { Vec::new() } else { vec![repo_id.as_uuid()] };
+        state.spec.replace_changes(repo_id, system_id.as_uuid(), &[change(initial_scope)]).await.unwrap();
         let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
             .bind(system_id.as_uuid()).bind(&slug).fetch_one(&pool).await.unwrap();
 
@@ -11841,7 +11857,7 @@ rules:
         ).await.unwrap();
 
         let branch = format!("agent/proposal/{}/{}", session.id, slug);
-        let base_oid = common::Oid::new(base_sha).unwrap();
+        let base_oid = common::Oid::new(base_sha.clone()).unwrap();
         let tree = state.git_backend.write_tree_with_files(repo_id, base_oid.clone(), &[git::FileOp::Write {
             path: "openspec/changes/accepted/proposal.md".to_string(), mode: git::FileMode::Regular,
             content: b"approved proposal
@@ -11865,7 +11881,8 @@ rules:
             actor_subject: "human-reviewer".to_string(), payload: serde_json::json!({
                 "action": "proposal_created", "session_id": session.id, "branch": branch,
                 "commit": approved_commit.to_string(), "merge_request_id": mr_id,
-                "intent_sha": intent_sha, "spec_sha": spec_sha
+                "intent_sha": intent_sha, "spec_sha": spec_sha,
+                "artifact_paths": ["openspec/changes/accepted/proposal.md"]
             }),
         }).await.unwrap();
         let human = authenticated_as(&pool, "human-reviewer").await;
@@ -11878,6 +11895,14 @@ rules:
         ).await;
         assert_eq!(merge_status, StatusCode::OK, "the normal Merge Gate and merge route must perform this proposal merge: {merge_response}");
         assert_eq!(merge_response["status"], "merged");
+        if delete_branch_after_merge {
+            state.git_backend.update_ref(repo_id, &format!("refs/heads/{branch}"), approved_commit.clone(), common::Oid::new("0".repeat(40)).unwrap()).await.unwrap();
+            assert!(!state.git_backend.list_refs(repo_id).await.unwrap().iter().any(|r| r.name == format!("refs/heads/{branch}")), "the branch is gone");
+            let plans: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).fetch_one(&pool).await.unwrap();
+            let tasks_before: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1)").bind(spec_change_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(tasks_before, 0, "with no repository scope nothing was adopted (plan rows: {plans})");
+            state.spec.replace_changes(repo_id, system_id.as_uuid(), &[change(vec![repo_id.as_uuid()])]).await.unwrap();
+        }
 
         // Re-delivery (or restart recovery) must be safe after any prior partial progress.
         crate::proposal_adoption::reconcile_all_merged_proposals(&state).await.unwrap();
