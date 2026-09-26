@@ -109,18 +109,26 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
         )));
     }
 
-    let branch_tip =
-        merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, &branch).await?;
-    if branch_tip.as_str() != approved_commit {
-        return Err(Error::Conflict(format!(
-            "proposal queue is blocked: branch {branch:?} changed after approval; approve the new proposal version"
-        )));
-    }
+    // The branch is compared with the approved commit while it exists. A merged branch is routinely deleted
+    // by the person who merged it, and that must not block the queue for good: without the branch, what is
+    // checked instead is that the approved commit is part of the merge (below) and that the files the
+    // proposal wrote are the same in the merge as at the approved commit.
+    let branch_deleted = match merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, &branch).await {
+        Ok(branch_tip) if branch_tip.as_str() != approved_commit => {
+            return Err(Error::Conflict(format!(
+                "proposal queue is blocked: branch {branch:?} changed after approval; approve the new proposal version"
+            )));
+        }
+        Ok(_) => false,
+        Err(Error::InvalidInput(_)) => true,
+        Err(error) => return Err(error),
+    };
     let approved_oid = Oid::new(approved_commit.clone()).map_err(|error| {
         Error::Other(format!(
             "stored approved proposal commit is invalid: {error}"
         ))
     })?;
+    let merge_commit_hex = merge_commit.clone();
     let merge_oid = Oid::new(merge_commit).map_err(|error| {
         Error::Other(format!("stored proposal merge commit is invalid: {error}"))
     })?;
@@ -132,6 +140,28 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
         return Err(Error::Conflict(format!(
             "proposal queue is blocked: approved commit {approved_commit} is not contained in merge request {mr_id}'s merge commit"
         )));
+    }
+    if branch_deleted {
+        let artifact_paths: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT ce.payload->'artifact_paths' FROM conversation_event ce \
+             WHERE ce.payload->>'merge_request_id' = $1 AND ce.kind = 'provenance' AND ce.payload->>'action' = 'proposal_created' \
+             ORDER BY ce.created_at DESC LIMIT 1",
+        )
+        .bind(mr_id.to_string())
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read the proposal's artifact list: {error}")))?
+        .flatten();
+        let merge_at = Oid::new(merge_commit_hex.clone()).map_err(|error| Error::Other(format!("stored proposal merge commit is invalid: {error}")))?;
+        for path in artifact_paths.as_ref().and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str) {
+            let approved_blob = state.git_backend.read_blob_at_path(repo_id, approved_oid.clone(), path).await?;
+            let merged_blob = state.git_backend.read_blob_at_path(repo_id, merge_at.clone(), path).await?;
+            if approved_blob != merged_blob {
+                return Err(Error::Conflict(format!(
+                    "proposal queue is blocked: {path} in merge request {mr_id}'s merge commit is not what was approved"
+                )));
+            }
+        }
     }
 
     state
