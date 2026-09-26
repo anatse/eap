@@ -129,10 +129,7 @@
       "clarification_placeholder": "Your clarification",
       "submit": "Confirm",
       "cancel": "Cancel",
-      "owner_only": "Only the conversation's owner can submit actions, and only for the version it was opened on.",
-      "approved": "✓ Version approved · {{time}}",
-      "more": "More actions",
-      "fewer": "Hide"
+      "owner_only": "Only the conversation's owner can submit actions, and only for the version it was opened on."
     },
     "send_hint": "Sends the question to an explorer: it searches the repository and answers here with its sources",
     "ask_explorer": "Ask explorer",
@@ -319,7 +316,11 @@
       "description_placeholder": "Description",
       "saving": "Saving…",
       "save": "Save"
-    }
+    },
+    "select_all_shown": "Select all shown",
+    "select_task": "Select task",
+    "cancel_selected": "Cancel selected ({{count}})",
+    "cancel_selected_confirm": "Cancel the selected tasks ({{count}})? An agent will not pick up a cancelled task, and it cannot be put back in the queue."
   },
   "proposal_workbench_page": {
     "breadcrumb": "Intent",
