@@ -129,7 +129,10 @@
       "clarification_placeholder": "Your clarification",
       "submit": "Confirm",
       "cancel": "Cancel",
-      "owner_only": "Only the conversation's owner can submit actions, and only for the version it was opened on."
+      "owner_only": "Only the conversation's owner can submit actions, and only for the version it was opened on.",
+      "approved": "✓ Version approved · {{time}}",
+      "more": "More actions",
+      "fewer": "Hide"
     },
     "send_hint": "Sends the question to an explorer: it searches the repository and answers here with its sources",
     "ask_explorer": "Ask explorer",
