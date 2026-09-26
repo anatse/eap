@@ -234,3 +234,15 @@ deploy/verify → review/rework → human acceptance → sync/archive. IFT/НТ,
 multi-region, автослияние и несколько реализаций production harness остаются
 вне MVP; подключение собственных моделей через единый OpenAI-compatible
 transport входит в MVP.
+
+### Audit & Improvements — аудит 26.09.2026
+
+Предложение [audit-improvements](changes/audit-improvements/proposal.md)
+на baseline `e0b7251bc06fd113cd684dad7441c7826c0ba8d5`: 12 находок и
+REQ-AUD-001…012. Приоритет — границы REST/MCP и Dev lease, проверяемый SHA
+слияния, атомарность task/outbox, жизненный цикл и snapshot общего Dev.
+Далее — достоверность architecture.yaml, lifecycle спецификаций, restore и CI.
+Статические доказательства и ограничения охвата находятся в
+[реестре аудита](changes/audit-improvements/audit.md), порядок работы — в
+[tasks.md](changes/audit-improvements/tasks.md). Аудит не означает приёмку
+исправлений и не заменяет существующие MVP-задачи; решения D1–D3 требуют ревью.
