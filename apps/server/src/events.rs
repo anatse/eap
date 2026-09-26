@@ -415,6 +415,11 @@ pub struct TaskStatusChanged {
     /// have to resolve itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openspec: Option<TaskOpenSpecLinkage>,
+    /// The task has a plan behind it (adopted from an OpenSpec change or
+    /// opened for a merge request); the controller starts a coding agent
+    /// for an untagged task only when this is true.
+    #[serde(default)]
+    pub coding_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

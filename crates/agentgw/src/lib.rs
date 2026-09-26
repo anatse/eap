@@ -1976,6 +1976,7 @@ impl AgentGateway {
             "skill_tags": task.skill_tags,
             "occurred_at": task.updated_at.to_rfc3339(),
             "openspec": openspec,
+            "coding_ready": task.spec_change_task_id.is_some() || task.merge_request_id.is_some(),
         });
         self.record_feedback_event(task.repo_id, "task-status-changed", &task.id.to_string(), payload).await;
     }

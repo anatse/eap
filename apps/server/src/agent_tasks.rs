@@ -86,6 +86,7 @@ pub(crate) async fn publish_task_status_changed(state: &AppState, task: &AgentTa
         skill_tags: task.skill_tags.clone(),
         occurred_at: task.updated_at.to_rfc3339(),
         openspec,
+        coding_ready: task.spec_change_task_id.is_some() || task.merge_request_id.is_some(),
     };
     let payload = match serde_json::to_value(&event) {
         Ok(v) => v,
