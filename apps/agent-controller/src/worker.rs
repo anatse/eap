@@ -996,10 +996,10 @@ impl Worker {
                     });
                     return Ok(());
                 }
-                if call.name == "workspace__write_file" && ok {
+                if matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file") && ok {
                     changed = true;
                 }
-                if ok && matches!(call.name.as_str(), "workspace__write_file" | "workspace__run_command") {
+                if ok && matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file" | "workspace__run_command") {
                     self.checkpoint_workspace(&format!("completed tool {}", call.name)).await?;
                 }
                 self.emit(HarnessEvent::ToolFinished {
@@ -1308,6 +1308,36 @@ impl Worker {
                 fs::write(path, content).await.context("write workspace file")?;
                 Ok(json!({ "written": true }))
             }
+            // agent-coding-iteration REQ-ACI-012: a precise edit to one exact,
+            // unique occurrence, the same unambiguity contract
+            // `propose_file_change`'s own diff mode already gives a caller --
+            // a weak model does not have to reproduce a large file whole to
+            // change a few lines of it.
+            "workspace__edit_file" => {
+                let path = self.safe_path(args.get("path").and_then(Value::as_str).unwrap_or(""))?;
+                let old_string = args
+                    .get("old_string")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("old_string is required"))?;
+                let new_string = args
+                    .get("new_string")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("new_string is required"))?;
+                if old_string.is_empty() {
+                    bail!("old_string must not be empty");
+                }
+                let content = fs::read_to_string(&path).await.context("read workspace file for edit")?;
+                let occurrences = content.matches(old_string).count();
+                if occurrences != 1 {
+                    bail!(
+                        "old_string must occur exactly once in {}; found {occurrences} occurrence(s)",
+                        path.display()
+                    );
+                }
+                let updated = content.replacen(old_string, new_string, 1);
+                fs::write(&path, updated).await.context("write workspace file after edit")?;
+                Ok(json!({ "written": true }))
+            }
             "workspace__run_command" => {
                 let command = args
                     .get("command")
@@ -1492,6 +1522,22 @@ fn local_tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "workspace__edit_file",
+                "description": "Change one exact, unique occurrence of old_string to new_string in a file inside the ephemeral checkout, without reproducing the rest of the file. Fails if old_string occurs zero or more than one time.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["path", "old_string", "new_string"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "workspace__run_command",
                 "description": "Run an allowlisted command in the ephemeral checkout.",
                 "parameters": {
@@ -1532,7 +1578,7 @@ mod tests {
     use super::{
         bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
         parse_command, parse_ollama_json_tool_call, truncate, worker_mcp_tool_allowed, ModelToolCallMode,
-        OpenAiCompatibleAdapter, WorkerConfig, WorkerMode,
+        OpenAiCompatibleAdapter, Worker, WorkerConfig, WorkerMode,
     };
     use std::{
         fs,
@@ -1709,6 +1755,118 @@ mod tests {
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
+    }
+
+    fn worker_with_workspace(workspace: PathBuf) -> Worker {
+        let config = WorkerConfig {
+            mode: WorkerMode::Coding,
+            repository_id: "repo".into(),
+            agent_run_id: "run".into(),
+            agent_task_id: "task".into(),
+            repository_change_id: "change".into(),
+            platform_url: "https://platform".into(),
+            platform_token: "secret".into(),
+            repository_url: "https://git/repo".into(),
+            base_ref: "master".into(),
+            workspace,
+            model_url: "https://model".into(),
+            model_id: "internal-coder".into(),
+            model_api_key: "secret".into(),
+            model_tool_call_mode: ModelToolCallMode::Standard,
+            task_prompt: "change a file".into(),
+            check_command: vec!["cargo".into(), "test".into()],
+            allowed_commands: vec!["cargo".into(), "git".into()],
+            max_command_seconds: 300,
+            tls_insecure: false,
+            skills: None,
+            history_max_chars: None,
+        };
+        Worker::new(config).unwrap()
+    }
+
+    fn unique_workspace(label: &str) -> PathBuf {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("agent-worker-edit-file-{label}-{unique}"))
+    }
+
+    /// REQ-ACI-012: same unambiguity contract as `propose_file_change`'s own
+    /// diff mode -- a weak model changes a few lines without reproducing the
+    /// rest of a large file.
+    #[tokio::test]
+    async fn edit_file_replaces_a_unique_occurrence() {
+        let workspace = unique_workspace("unique");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("target.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        let worker = worker_with_workspace(workspace.clone());
+
+        let result = worker
+            .local_tool(
+                "workspace__edit_file",
+                serde_json::json!({
+                    "path": "target.rs",
+                    "old_string": "fn b() {}",
+                    "new_string": "fn b() { changed(); }"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result, serde_json::json!({ "written": true }));
+        assert_eq!(
+            fs::read_to_string(workspace.join("target.rs")).unwrap(),
+            "fn a() {}\nfn b() { changed(); }\n"
+        );
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn edit_file_refuses_an_ambiguous_occurrence_without_changing_the_file() {
+        let workspace = unique_workspace("ambiguous");
+        fs::create_dir_all(&workspace).unwrap();
+        let original = "let x = 1;\nlet x = 1;\n";
+        fs::write(workspace.join("target.rs"), original).unwrap();
+        let worker = worker_with_workspace(workspace.clone());
+
+        let error = worker
+            .local_tool(
+                "workspace__edit_file",
+                serde_json::json!({
+                    "path": "target.rs",
+                    "old_string": "let x = 1;",
+                    "new_string": "let x = 2;"
+                }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("2 occurrence"), "{error}");
+        assert_eq!(fs::read_to_string(workspace.join("target.rs")).unwrap(), original);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn edit_file_refuses_a_missing_occurrence_without_changing_the_file() {
+        let workspace = unique_workspace("missing");
+        fs::create_dir_all(&workspace).unwrap();
+        let original = "fn a() {}\n";
+        fs::write(workspace.join("target.rs"), original).unwrap();
+        let worker = worker_with_workspace(workspace.clone());
+
+        let error = worker
+            .local_tool(
+                "workspace__edit_file",
+                serde_json::json!({
+                    "path": "target.rs",
+                    "old_string": "fn missing() {}",
+                    "new_string": "fn present() {}"
+                }),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("0 occurrence"), "{error}");
+        assert_eq!(fs::read_to_string(workspace.join("target.rs")).unwrap(), original);
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     #[tokio::test]
