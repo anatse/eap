@@ -1,5 +1,31 @@
 # 13. DevOps: конфигурация и варианты развёртывания
 
+### Ноутбук и частая смена Wi-Fi
+
+Локальный single-node kubeadm-кластер dev-стенда нельзя привязывать к DHCP-
+адресу Wi-Fi: после перехода в другую сеть старый адрес пропадает, и отказывают
+etcd, kubelet и API server. Для него предусмотрен стабильный host-only адрес
+`10.254.254.1/32` на loopback, поднимаемый systemd до kubelet. Он используется
+как `InternalIP` узла и API endpoint для Pod'ов; host-local kubeconfig использует
+`127.0.0.1`. Это не заменяет резервное копирование etcd.
+
+Проверьте фактическую конфигурацию и запустите миграцию из корня репозитория:
+
+```bash
+bash scripts/migrate-local-k8s-stable-address.sh
+```
+
+Перед переключением скрипт сохраняет manifests и kubeconfig в
+`/var/lib/minikube/egp-network-migration-*`, делает snapshot etcd и проверяет
+его через `etcdutl`. Восстановление control plane из snapshot — отдельная
+аварийная процедура; не удаляйте резервную копию после успешного запуска.
+Платформенные Jobs получают адрес ноды из Kubernetes `InternalIP`, а не из
+`hostname -I`, который может выбрать Wi-Fi или VPN-интерфейс непредсказуемо.
+Миграционный скрипт намеренно не принимает произвольный стабильный IP: адрес
+`10.254.254.1` должен совпасть с systemd-unit, kubelet, API server, etcd и
+сертификатами. Изменение адреса — отдельная операторская миграция, а не
+безопасный параметр командной строки.
+
 Базовый сервер (`apps/server`) и web-клиент (`web/`) можно запускать без
 Kubernetes. Кластер требуется для validation Jobs и managed-agent
 controller/worker; dev-stack также имеет Kubernetes-профиль. В этом
@@ -26,6 +52,7 @@ controller/worker; dev-stack также имеет Kubernetes-профиль. В
 | `APP_TLS_ENABLED` | `false` | Нативный TLS на основном листенере (само-подписанный сертификат, генерируется один раз и переиспользуется). По умолчанию платформа предполагает TLS-терминацию перед собой (nginx-класс шлюз) — этот флаг для случаев, когда такого шлюза нет. |
 | `APP_TLS_CERT_PATH` / `APP_TLS_KEY_PATH` | `./data/server_tls_cert.pem` / `./data/server_tls_key.pem` | Где переживает рестарты сертификат/ключ основного листенера. Читается только при `APP_TLS_ENABLED=true`. |
 | `APP_GIT_CLONE_BASE_URL` | `http://127.0.0.1:8080` | Публичный адрес, по которому эфемерная k8s Job `validate_proposed_change` клонирует репозиторий. В реальном многонодовом развёртывании — обязательно внешне достижимый адрес, а не `127.0.0.1` (по умолчанию работает только когда под Job'ы шарит сетевой namespace хоста, как в `k8s/dev-stack/`). |
+| `APP_GIT_NODE_ADDRESS` | *(не задано)* | Только для `demo/run-demo.sh up`: адрес ноды, который использовать при формировании Git URL для Jobs. Если не задан, скрипт в Kubernetes-режиме берёт `InternalIP` первой ноды; иначе использует первый адрес `hostname -I`. Для удалённого кластера задайте `APP_GIT_CLONE_BASE_URL` напрямую — автоопределение адреса локальной ноды там не подходит. |
 | `APP_MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | Allowlist заголовка `Host` для `/mcp` (защита от DNS rebinding, раздел 11.1). Пустая строка отключает проверку целиком. |
 
 > Внутренний mTLS-листенер для callback'ов git-хуков (`internal_tls.rs`)
@@ -280,11 +307,227 @@ ConfigMap/Secrets и перезапускает Deployment; новые знач�
 | `AGENT_CONTROLLER_IMAGE` / `AGENT_WORKER_IMAGE` | локальные `:dev` образы | Теги образов для сборки и импорта в Kubernetes. |
 | `AGENT_WORKER_CAPABILITIES` | `mvp,managed-agent-execution` | Capability labels профиля, список через запятую. |
 
-Текущая версия скрипта формирует dev-профили `qwen-coder` и `qwen-explorer`.
-Это bootstrap-конфигурация текущего стенда, а не утверждение, что все
-catalog-driven настройки уже переведены с env/ConfigMap на UI. Экран моделей
-находится по `/orgs/:orgId/models`; границы незавершённого сквозного пути
-см. OpenSpec change `model-provider-admin`.
+Скрипт создаёт локальные образы и Kubernetes workload, но текущий каталог
+поставщиков/профилей/моделей после bootstrap хранится в БД и редактируется в
+`/orgs/:orgId/models`; это не ConfigMap-only настройка. Подробные типы сущностей,
+примеры и ограничения приведены в подразделе 13.1.2.
+
+### 13.1.2. Поставщики, модели, профили агента, runtime и skills
+
+Эти настройки относятся к управляемому пулу. Страница
+`/orgs/:orgId/models` доступна администратору организации; изменения создают
+новую версию сущности и попадают в аудит. Каталог в БД — источник истины для
+новых запусков. Bootstrap JSON из `scripts/run-agent-controller-k8s.sh` нужен
+для первичного наполнения/совместимости, а не для каждой смены модели.
+
+Разделяйте сущности:
+
+| Сущность | Что определяет | Пример |
+|---|---|---|
+| Provider | OpenAI-compatible endpoint и ссылка на API credential | Ollama, внутренний LiteLLM, облачный gateway |
+| Deployment | Конкретная модель (`model_id`), протокол совместимости, capabilities, skills и concurrency | `qwen2.5-coder:7b-instruct` |
+| Agent profile | Образ worker, capabilities, изоляция, ресурсы и deadline | coding-worker с digest образа |
+| Runtime | Связку версии профиля, роли, deployment, приоритета, concurrency и разрешённых сетей | роль `coding` → профиль + модель |
+| Assignment | Где профиль разрешён или запрещён | организация или конкретный repo |
+| Skillset | Версионируемые заметки и список имён MCP tools для моделей | общий набор `rust-review` |
+
+Пример настройки из UI:
+
+1. В **Providers** добавьте endpoint. Пример тела сущности для облачного
+   OpenAI API (при создании задайте slug `openai-api`; API key вводится
+   отдельным полем формы и в body не включается):
+
+   ```json
+   {
+     "display_name": "OpenAI API",
+     "kind": "openai-compatible",
+     "base_url": "https://api.openai.com/v1",
+     "secret_ref": {"store": "platform", "name": "openai-key", "version": 1},
+     "external": true,
+     "enabled": true
+   }
+   ```
+
+   Для локального Ollama создайте отдельный Provider со slug `ollama-local` и
+   URL из сети Kubernetes, например
+   `http://qwen-ollama.platform-dev.svc.cluster.local:11434/v1` (точное имя
+   Service проверьте через `kubectl -n platform-dev get svc`). Для внешнего
+   OpenAI-compatible gateway используйте его URL, доступный из Pod'ов, и
+   корректный TLS. Выберите credential из SecretStore или введите ключ; сам
+   ключ не читается обратно через API. Внешний endpoint требует отдельного
+   подтверждения в UI. Значения `openai-api` и `ollama-local` — разные slug'и
+   двух Provider; deployment должен ссылаться ровно на slug выбранного
+   Provider.
+2. В **Deployments** создайте запись, например:
+
+   ```json
+   {
+     "provider": "ollama-local",
+     "model_id": "qwen2.5-coder:7b-instruct",
+     "compatibility_profile": "ollama-json-content-v1",
+     "capabilities": ["tool_calling", "streaming"],
+     "max_concurrency": 1,
+     "skills": {"max_chars": 4000, "form": "json-call"},
+    "enabled": false
+   }
+   ```
+
+   Для облачного Provider выше deployment указывает `provider: "openai-api"`,
+   `compatibility_profile: "openai-chat-completions-v1"` и точный `model_id`,
+   который разрешён вашим API account. Для Ollama оставьте показанные
+   `ollama-local` и `ollama-json-content-v1`.
+
+   `provider` — slug Provider; `model_id` — имя модели, известное API,
+   например Ollama tag. `compatibility_profile` должен поддерживаться
+   worker'ом; `ollama-json-content-v1` предназначен для соответствующего
+   формата tool calls, а не для всякого OpenAI-compatible API. Сначала нажмите
+   **Verify**: наличие `/v1/models` само по себе не доказывает правильный tool
+   calling. Включайте deployment только после успешной проверки либо явного
+   аудируемого принятия риска с причиной.
+3. Настройте `skills` либо выберите Skillset. Встроенные tool cards
+   генерируются из реестра MCP, фильтруются по полномочиям конкретного запуска
+   и ограничиваются `max_chars`. `form: "json-call"` форматирует пример вызова
+   как JSON для моделей, использующих этот режим; `form: "native"` оставляет
+   нативные tool-call инструкции. Это подсказки модели, а не ACL. `skills.set`
+   нельзя совмещать с `skills.notes` или `skills.tools` в одной deployment.
+4. В **Agent profiles** задайте стабильный slug, `display_name` и `purpose`,
+   `ready`, `capabilities`, `allowed_tools`, `isolation`, digest worker image,
+   service account, CPU/RAM limits и deadline. Профиль с `isolation: "kata"`
+   требует реально доступный Kata runtime; он не должен незаметно
+   понижаться до обычного контейнера. `ready` — операторский readiness gate,
+   не результат проверки модели. Форма, которую сохраняет страница:
+
+   ```json
+   {
+     "display_name": "Coding worker",
+     "purpose": "Выполняет задачи разработки",
+     "ready": true,
+     "capabilities": ["mvp", "managed-agent-execution"],
+     "allowed_tools": [],
+     "isolation": "standard",
+     "image_digest": "registry.example/worker@sha256:<digest>",
+     "service_account": "managed-agent-worker",
+     "cpu_limit": "2",
+     "memory_limit": "8Gi",
+     "deadline_seconds": 1800
+   }
+   ```
+5. В **Runtimes** свяжите точную версию профиля с ролью `coding`, `explore` или
+   `propose`, deployment, `priority`, `max_concurrency` и `allowed_networks`:
+
+   ```json
+   {
+     "profile_id": "coding-worker",
+     "profile_version": 1,
+     "role": "coding",
+     "deployment": "qwen-coder",
+     "priority": 100,
+     "max_concurrency": 1,
+     "allowed_networks": ["platform-api", "model-endpoint"],
+     "enabled": true
+   }
+   ```
+
+6. В **Assignments** разрешите профиль организации или конкретному
+   репозиторию; при необходимости добавьте более узкий `deny`. Assignment не
+   выдаёт ACL к репозиторию — права платформы и run policy проверяются отдельно.
+   Подбор учитывает capabilities, готовность, isolation и лимиты.
+
+Skillset содержит, например, `notes: "Для Rust сначала проверьте..."` и
+`tools: ["mcp__get_file_content", "mcp__get_repo_tree"]`. Имена сверяются с
+реестром; неизвестные отклоняются. Правка Skillset создаёт версию и влияет на
+следующие Job'ы, уже запущенный run остаётся на выданной конфигурации. Skillset
+содержит только заметки и имена tools; форма и бюджет остаются у Deployment.
+Например, body Skillset — `{"notes":"Для Rust сначала проверьте...", "tools":["mcp__get_file_content"]}`.
+Assignment body содержит `profile_id`, `profile_version`, `scope`, `effect`
+(`allow`/`deny`) и `enabled`; scope имеет вид
+`{"kind":"organization","organization_id":"<org UUID>"}` либо
+`{"kind":"repository","repo_id":"<repo UUID>"}`.
+
+REST-каталог находится под `/orgs/{org_id}/model-catalog`: создание — `POST`
+с `{kind, slug, body}`, новая версия — `PUT /model-catalog/{entity_id}` с
+`{expected_version, body}`, проверка Deployment —
+`POST /model-catalog/{id}/verify`. Секреты меняются отдельным маршрутом
+`/orgs/{org_id}/model-catalog-secrets/...`. Для обычной настройки используйте
+UI: он проводит подтверждение внешнего Provider и проверку Deployment.
+
+#### Локальная модель или облачный API — managed worker
+
+Managed worker сейчас вызывает OpenAI-compatible Chat Completions endpoint.
+Локальная Ollama и внутренние gateways подходят, если endpoint достижим из
+Job'а, поддерживает нужный формат tool calls и проходит Verify. Аналогично
+можно настроить OpenAI API или gateway к нему: Provider указывает на
+совместимый endpoint, Deployment содержит точный model ID, API key хранится
+как секрет. Совместимость с Anthropic API напрямую не предполагается: нужен
+OpenAI-compatible gateway/adapter и успешная проверка вызова инструментов.
+Нативные Claude Code/ChatGPT/Codex, подключённые к платформе по MCP, — другой
+вид внешнего агента: они не становятся managed-worker Deployment и не
+настраиваются этими профилями.
+
+#### Внешний агент: Codex, Claude и ChatGPT через MCP
+
+Для внешнего клиента выпустите отдельный минимально ограниченный PAT:
+укажите `repo_ids`, `tool_allowlist` и при необходимости `path_globs`.
+Не используйте PAT controller или worker. `demo/mcp_stdio_bridge.py`
+переводит локальный stdio MCP клиента в Streamable HTTP `/mcp` и передаёт PAT.
+Секрет должен поступать из защищённого хранилища/окружения пользователя, не
+из закоммиченного файла. Конфигурация Codex:
+
+   ```toml
+   # ~/.codex/config.toml
+   [mcp_servers.enterprise_git_platform]
+   command = "python3"
+   args = ["/path/to/EnterpriseGitPlatform/demo/mcp_stdio_bridge.py"]
+   env = { EGP_MCP_URL = "https://localhost:5173/api/mcp", EGP_MCP_BEARER_TOKEN = "<PAT>", EGP_MCP_INSECURE_TLS = "true" }
+   ```
+
+Значение `<PAT>` здесь — только заглушка: вставляйте секрет из защищённого
+хранилища клиента. TOML `env` здесь передаёт буквальное значение, а не путь к
+секрету; не рассчитывайте на env-подстановку без подтверждённой поддержки
+конкретной версии Codex. Если токен приходится хранить в конфиге, используйте
+отдельный ограниченный PAT, права файла `0600`, исключите его из Git и
+планируйте ротацию.
+`EGP_MCP_INSECURE_TLS=true` разрешён только для локального dev endpoint с
+self-signed сертификатом; для доверенного HTTPS задайте `false`. Защитите
+пользовательский конфиг правами `0600`, не коммитьте его и не вставляйте PAT
+в аргументы процесса.
+
+Claude Code можно подключить как stdio server, указав `python3`, путь к bridge
+и env `EGP_MCP_URL`, `EGP_MCP_BEARER_TOKEN`:
+
+```sh
+claude mcp add-json enterprise-git-platform \
+  '{"type":"stdio","command":"python3","args":["/path/to/EnterpriseGitPlatform/demo/mcp_stdio_bridge.py"],"env":{"EGP_MCP_URL":"https://localhost:5173/api/mcp","EGP_MCP_BEARER_TOKEN":"<PAT>","EGP_MCP_INSECURE_TLS":"true"}}'
+```
+
+Команда записывает PAT в пользовательскую конфигурацию Claude, а буквальный
+секрет в командной строке также может попасть в shell history и список
+процессов. Поэтому `<PAT>` — заглушка, не вставляйте туда долговременный
+секрет: используйте отдельный короткоживущий PAT с минимальным allowlist,
+защищённый конфиг с правами `0600` и ротируйте токен, если он попал в
+историю/логи. При ротации обновите конфигурацию.
+Проверьте соединение командой `claude mcp list`/`/mcp`. Для удалённого HTTPS используйте MCP transport `http`
+(см. [официальное руководство Claude Code](https://code.claude.com/docs/en/mcp)),
+если клиент умеет передать Bearer header. В Claude Desktop remote connector
+добавляется в Settings → Connectors; локальный bridge настраивается как local
+MCP server. UI и доступность зависят от редакции/версии клиента.
+
+ChatGPT developer-mode MCP app (см. [официальный quickstart](https://developers.openai.com/plugins/build/app-quickstart)) требует endpoint, доступный из ChatGPT по HTTPS:
+локальный `localhost` с ноутбука недоступен. Нужен защищённый публичный HTTPS
+Ingress либо private MCP tunnel. `/mcp` платформы требует Bearer PAT; не
+публикуйте сервер без TLS и не отключайте авторизацию. Developer mode,
+credentials flow и поддержка Bearer auth зависят от workspace. Если клиентский
+экран не передаёт статический Bearer PAT, используйте Responses API MCP client
+с authorization либо поддерживаемый bridge/tunnel; не открывайте анонимный
+доступ к рабочему серверу.
+
+Profile организации и MCP PAT — разные уровни. Profile выбирает controller
+для управляемого Job; внешний Claude/ChatGPT/Codex действует как MCP caller и
+ограничивается PAT, обычными ACL и policy. `AGENTS.md`, Codex `config.toml`,
+Claude `CLAUDE.md`/settings, MCP server config и skills клиента принадлежат
+самому внешнему агенту и не загружаются автоматически в каталог платформы.
+Platform Skillsets/model skills — отдельные подсказки managed worker; не
+кладите туда секреты или разрешения: права задаются ACL/policy/allowlists.
 
 ### Персистентность и восстановление dev-стенда
 
@@ -494,11 +737,56 @@ enforcing-CNI (Calico, Cilium, kube-router и т. п.)** — платформа 
 `k8s/kata-runtimeclass.yaml` — сам объект `RuntimeClass`, только
 рекламирует, что нода с уже установленным containerd-шимом Kata может
 принимать поды с `runtimeClassName: kata-qemu`; ничего не устанавливает.
-По текущему стендовому испытанию QEMU запускается, но контейнер Job не
-переходит к checkout; Kubernetes-доказательство изоляции поэтому не
-завершено. Не считайте наличие RuntimeClass или запуск QEMU достаточным
-подтверждением работоспособности sandbox. Диагностика и операторские шаги —
-в `k8s/README.md`.
+На локальном Fedora host-level стенде потребовалось пересобрать Kata guest
+initrd. Уменьшенный Fedora initrd не содержал `root` в `/etc/passwd`, хотя
+содержал пользователя `dbus`; из-за этого гостевой `dbus-daemon` завершался с
+`Unknown username "root"`, а CRI показывал `Connection reset by peer`.
+Установка `dbus.service` устранила только первый слой: `Type=dbus` оставлял
+сервис в `activating`, и PID 1 не публиковал `org.freedesktop.systemd1`.
+Рабочая комбинация — запись `root` и `dbus` в guest passwd, system-bus unit с
+`Type=exec`, готовый `dbus.socket` и штатная socket activation. Это относится
+к Fedora Kata initrd, не к D-Bus хоста.
+
+Отдельный сетевой дефект: `virtio_net.ko` присутствовал в initrd, но не
+загружался сам. До загрузки модуля guest имел только `lo`, и RPC Kata agent
+`UpdateInterface` не завершался. Drop-in для `kata-agent.service` запускает
+`modprobe virtio_net` до агента. Исходники исправления и ограничения целевой
+платформы описаны в [`k8s/kata/dbus-initrd/README.md`](../../../k8s/kata/dbus-initrd/README.md).
+
+На этом хосте установка/пересборка выполняется явно, с правами root и
+предварительной резервной копией текущего initrd:
+
+```bash
+sudo bash scripts/rebuild-local-kata-initrd-with-dbus.sh
+bash scripts/test-local-kata-runtime.sh platform-dev
+```
+
+Первый скрипт предназначен только для Fedora с установленным Kata osbuilder;
+он проверяет новый образ на наличие service, ordering drop-in, `virtio_net`,
+`root` и `dbus`, а при неудачной проверке восстанавливает сохранённый initrd.
+Второй создаёт временный ограниченный Pod с `runtimeClassName: kata-qemu` и
+проверяет именно живой путь Kubernetes → CRI → QEMU → guest: Pod `Ready`,
+гостевое ядро, `eth0` и совпадение адреса интерфейса с Pod IP; затем удаляет
+только созданный probe Pod. Не удаляйте backup initrd, пока smoke-test не
+успешен.
+
+Успех этого smoke-test доказывает boot и сеть Kata Pod на этой конфигурации,
+но не автоматически доказывает успешный `validate_proposed_change` до checkout
+и выполнения команды. Полный validation Job имеет свой init/checkout, сетевой
+доступ к Git endpoint, образ, PAT и команду; при сбое проверьте `describe pod`,
+логи init- и основного контейнеров и фактический Job spec. Не приписывайте
+ошибку checkout гостевому boot, если probe Pod уже подтвердил `Ready` и `eth0`;
+и наоборот, не считайте запуск QEMU достаточным доказательством готовности
+validation pipeline. Диагностика RuntimeClass и Job — в `k8s/README.md`.
+
+Измерения одной локальной машины после выхода Pod на steady state: Kata
+guest стартовал примерно за 5–6 секунд, обычный runc Pod — около 1 секунды.
+Измеренный PSS QEMU + shim составил около 421 МиБ против около 11 МиБ у runc
+shim + процесса; добавочная стоимость этой конфигурации — примерно 410 МиБ
+PSS на Pod. Это единичный стендовый замер, а не гарантия для другого ядра,
+версии Kata или нагрузки. `kubectl top` в этом кластере не был доступен без
+Metrics API; PSS снимался на узле из `/proc`, после прогрева. Планируйте
+ресурсы по собственным измерениям.
 
 ## 13.4. Sizing: сколько ресурсов реально нужно
 

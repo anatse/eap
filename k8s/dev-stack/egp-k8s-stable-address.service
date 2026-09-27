@@ -1,0 +1,12 @@
+[Unit]
+Description=Stable host-only address for the single-node Enterprise Git Platform Kubernetes cluster
+After=local-fs.target
+Before=kubelet.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/ip address replace 10.254.254.1/32 dev lo
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

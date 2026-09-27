@@ -124,7 +124,7 @@ rolling restart история предыдущей ноды уже недост
 | Статус синхронизации зеркала | `GET /repos/{id}/mirrors` | [4.5](04-repositories.md#45-зеркала-pushpull-mirrors) |
 | Agent Run context, attempts и checkpoint | REST `/repos/{id}/agent-runs/...`, MCP Agent Run tools | [11.3](11-mcp-and-agents.md#113-инструменты) |
 | Agent Run grants и срок хранения отозванных записей | `/agent-grants`, `GET/PUT /pats/agent-run-retention` | [2.2](02-getting-started.md#22-personal-access-token-pat) |
-| Поставщики и модели организации | `/orgs/:orgId/models`, `/orgs/{id}/model-catalog` | OpenSpec `model-provider-admin`; сквозное принятие требований отслеживается отдельно |
+| Поставщики, модели, профили и skills организации | `/orgs/:orgId/models`, `/orgs/{id}/model-catalog` | [13.1.2](13-devops-and-deployment.md#1312-поставщики-модели-профили-агента-runtime-и-skills) |
 | Диалоги и состояние Explorer | `/repos/:repoId/conversations`, REST/MCP conversation API | [14](14-ai-programming.md) |
 
 ## 12.4. Распределённая трассировка
