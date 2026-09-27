@@ -78,6 +78,11 @@ pub struct WorkerConfig {
     pub model_tool_call_mode: ModelToolCallMode,
     pub task_prompt: String,
     pub check_command: Vec<String>,
+    /// agent-coding-iteration REQ-ACI-013: commands run in order before
+    /// `check_command`, stopping at the first failure. `AGENT_WORKER_PROOF_STAGES`
+    /// is one command per line; empty/unset means no staging (`check_command`
+    /// alone, today's behaviour).
+    pub proof_stages: Vec<Vec<String>>,
     pub allowed_commands: Vec<String>,
     pub max_command_seconds: u64,
     pub tls_insecure: bool,
@@ -97,13 +102,20 @@ impl WorkerConfig {
         let mode = parse_worker_mode(&env::var("AGENT_WORKER_MODE").unwrap_or_default())?;
         // An explore run has no checkout and runs no commands, so the
         // coding-only settings are neither required nor read there.
-        let (check_command, allowed_commands) = if mode.is_read_only() {
-            (Vec::new(), Vec::new())
+        let (check_command, proof_stages, allowed_commands) = if mode.is_read_only() {
+            (Vec::new(), Vec::new(), Vec::new())
         } else {
             let check_command = parse_command(&required("AGENT_WORKER_CHECK_COMMAND")?)?;
             if check_command.is_empty() {
                 bail!("AGENT_WORKER_CHECK_COMMAND must not be empty");
             }
+            let proof_stages = env::var("AGENT_WORKER_PROOF_STAGES")
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(parse_command)
+                .collect::<Result<Vec<_>>>()?;
             let allowed_commands = env::var("AGENT_WORKER_ALLOWED_COMMANDS")
                 .unwrap_or_else(|_| "cargo,git".into())
                 .split(',')
@@ -114,7 +126,7 @@ impl WorkerConfig {
             if allowed_commands.is_empty() {
                 bail!("AGENT_WORKER_ALLOWED_COMMANDS must not be empty");
             }
-            (check_command, allowed_commands)
+            (check_command, proof_stages, allowed_commands)
         };
         let coding_only = |name: &str| -> Result<String> {
             if mode.is_read_only() {
@@ -149,6 +161,7 @@ impl WorkerConfig {
             )?,
             task_prompt: required("AGENT_WORKER_TASK_PROMPT")?,
             check_command,
+            proof_stages,
             allowed_commands,
             max_command_seconds: env::var("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS")
                 .unwrap_or_else(|_| "300".into())
@@ -1401,15 +1414,32 @@ impl Worker {
         }))
     }
 
+    /// agent-coding-iteration REQ-ACI-013: earlier, cheaper stages run
+    /// first (a build of the affected package, then the task's own proof
+    /// test, configured as `proof_stages`) and the full profile check runs
+    /// last, only if every earlier stage passed. The first failing stage's
+    /// own output goes to the caller -- a weak model gets a short, precise
+    /// signal (a compiler error) instead of a full, noisy test-suite run
+    /// that never got there.
     async fn run_check(&self) -> Result<(i32, String)> {
+        for stage in &self.config.proof_stages {
+            let (exit_code, output) = self.run_check_stage(stage).await?;
+            if exit_code != 0 {
+                return Ok((exit_code, output));
+            }
+        }
+        self.run_check_stage(&self.config.check_command).await
+    }
+
+    async fn run_check_stage(&self, command: &[String]) -> Result<(i32, String)> {
         self.emit(HarnessEvent::CheckStarted {
-            command: self.config.check_command.clone(),
+            command: command.to_vec(),
         });
-        let result = self.run_sandbox_command(&self.config.check_command).await?;
+        let result = self.run_sandbox_command(command).await?;
         let exit_code = result["exit_code"].as_i64().unwrap_or(-1) as i32;
         let output = result["output"].as_str().unwrap_or_default().to_owned();
         self.emit(HarnessEvent::CheckFinished {
-            command: self.config.check_command.clone(),
+            command: command.to_vec(),
             exit_code,
             output: output.clone(),
         });
@@ -1747,6 +1777,7 @@ mod tests {
             model_tool_call_mode: ModelToolCallMode::Standard,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
+            proof_stages: Vec::new(),
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
             tls_insecure: false,
@@ -1775,7 +1806,40 @@ mod tests {
             model_tool_call_mode: ModelToolCallMode::Standard,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
+            proof_stages: Vec::new(),
             allowed_commands: vec!["cargo".into(), "git".into()],
+            max_command_seconds: 300,
+            tls_insecure: false,
+            skills: None,
+            history_max_chars: None,
+        };
+        Worker::new(config).unwrap()
+    }
+
+    fn worker_with_check_stages(
+        workspace: PathBuf,
+        proof_stages: Vec<Vec<String>>,
+        check_command: Vec<String>,
+    ) -> Worker {
+        let config = WorkerConfig {
+            mode: WorkerMode::Coding,
+            repository_id: "repo".into(),
+            agent_run_id: "run".into(),
+            agent_task_id: "task".into(),
+            repository_change_id: "change".into(),
+            platform_url: "https://platform".into(),
+            platform_token: "secret".into(),
+            repository_url: "https://git/repo".into(),
+            base_ref: "master".into(),
+            workspace,
+            model_url: "https://model".into(),
+            model_id: "internal-coder".into(),
+            model_api_key: "secret".into(),
+            model_tool_call_mode: ModelToolCallMode::Standard,
+            task_prompt: "change a file".into(),
+            check_command,
+            proof_stages,
+            allowed_commands: vec!["sh".into()],
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
@@ -1787,6 +1851,45 @@ mod tests {
     fn unique_workspace(label: &str) -> PathBuf {
         let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         std::env::temp_dir().join(format!("agent-worker-edit-file-{label}-{unique}"))
+    }
+
+    /// REQ-ACI-013: an earlier stage's failure returns its own output and
+    /// never runs the later stages -- a weak model gets the compiler error,
+    /// not a full test-suite run that never got there.
+    #[tokio::test]
+    async fn run_check_stops_at_the_first_failing_stage_and_never_runs_the_rest() {
+        let workspace = unique_workspace("check-stages-fail");
+        fs::create_dir_all(&workspace).unwrap();
+        let worker = worker_with_check_stages(
+            workspace.clone(),
+            vec![vec!["sh".into(), "-c".into(), "echo BUILD_ERROR >&2; exit 1".into()]],
+            vec!["sh".into(), "-c".into(), "echo SHOULD_NOT_RUN".into()],
+        );
+
+        let (exit_code, output) = worker.run_check().await.unwrap();
+
+        assert_eq!(exit_code, 1);
+        assert!(output.contains("BUILD_ERROR"), "{output}");
+        assert!(!output.contains("SHOULD_NOT_RUN"), "{output}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-013: every earlier stage passing runs the final, full check.
+    #[tokio::test]
+    async fn run_check_runs_the_final_stage_once_earlier_stages_pass() {
+        let workspace = unique_workspace("check-stages-pass");
+        fs::create_dir_all(&workspace).unwrap();
+        let worker = worker_with_check_stages(
+            workspace.clone(),
+            vec![vec!["sh".into(), "-c".into(), "exit 0".into()]],
+            vec!["sh".into(), "-c".into(), "echo ALL_GOOD".into()],
+        );
+
+        let (exit_code, output) = worker.run_check().await.unwrap();
+
+        assert_eq!(exit_code, 0);
+        assert!(output.contains("ALL_GOOD"), "{output}");
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     /// REQ-ACI-012: same unambiguity contract as `propose_file_change`'s own
@@ -1905,6 +2008,7 @@ mod tests {
             model_tool_call_mode: ModelToolCallMode::Standard,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
+            proof_stages: Vec::new(),
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
             tls_insecure: false,
@@ -1953,6 +2057,7 @@ mod tests {
             model_tool_call_mode: ModelToolCallMode::OllamaJsonContent,
             task_prompt: "read a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
+            proof_stages: Vec::new(),
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
             tls_insecure: false,

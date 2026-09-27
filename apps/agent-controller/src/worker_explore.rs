@@ -1015,6 +1015,7 @@ pub(super) mod tests {
             model_tool_call_mode: ModelToolCallMode::Standard,
             task_prompt: "where are conversation events stored?".into(),
             check_command: Vec::new(),
+            proof_stages: Vec::new(),
             allowed_commands: Vec::new(),
             max_command_seconds: 60,
             tls_insecure: false,
