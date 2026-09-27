@@ -1,14 +1,12 @@
 # 13. DevOps: конфигурация и варианты развёртывания
 
-Платформа — один бинарник (`apps/server`) плюс статическая веб-сборка
-(`web/`), без встроенного оркестратора и без обязательной зависимости от
-Kubernetes: k8s нужен только одному конкретному MCP-инструменту
-(`validate_proposed_change`, раздел 11.6) и только тем, кто хочет его
-использовать. Вся конфигурация — переменные окружения с префиксом `APP_`,
-загружаемые один раз при старте (`apps/server/src/config.rs::AppConfig`,
-через [figment](https://docs.rs/figment)) — без файлов конфигурации, без
-горячей перезагрузки: изменение любого значения требует перезапуска
-процесса.
+Базовый сервер (`apps/server`) и web-клиент (`web/`) можно запускать без
+Kubernetes. Кластер требуется для validation Jobs и managed-agent
+controller/worker; dev-stack также имеет Kubernetes-профиль. В этом
+репозитории нет готового production Helm chart. Серверные параметры
+`AppConfig` задаются `APP_*`-переменными и считываются при запуске; изменение
+требует перезапуска. У скриптов запуска, web-контейнера и agent controller
+есть отдельные группы параметров, перечисленные ниже.
 
 ## 13.1. Полный список переменных окружения
 
@@ -48,6 +46,8 @@ Kubernetes: k8s нужен только одному конкретному MCP-
 |---|---|---|
 | `APP_KEYCLOAK_JWKS_URL` | `http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs` | Откуда сервер берёт публичные ключи для проверки входящих JWT. |
 | `APP_KEYCLOAK_EXPECTED_AUDIENCE` | `platform-api` | Значение claim `aud`, которое должен нести токен — должно совпадать с `platform-api-audience` client scope в realm. |
+| `APP_KEYCLOAK_JWKS_STATE_PATH` | `./data/keycloak-jwks.json` | Путь для персистентного last-known-good JWKS snapshot. Каталог должен сохраняться между рестартами. |
+| `APP_KEYCLOAK_JWKS_STATE_INTEGRITY_KEY` | dev-значение `platform-dev-jwks-integrity-key` | Ключ проверки целостности локального snapshot. Заменить секретом окружения; хранить отдельно от файла snapshot. |
 | `APP_KEYCLOAK_BASE_URL` | `http://127.0.0.1:8081` | Базовый URL Keycloak Admin API (для `KeycloakAdminClient` — разворачивание групп в участников, раздел 3.5). |
 | `APP_KEYCLOAK_REALM` | `platform` | Realm. |
 | `APP_KEYCLOAK_ADMIN_CLIENT_ID` / `APP_KEYCLOAK_ADMIN_CLIENT_SECRET` | `platform-server` / `platform-server-secret` | Собственная сервисная identity сервера для **исходящих** вызовов в Keycloak Admin API — никогда не используется для проверки входящих токенов. Значение по умолчанию — фиксированный dev-секрет из `keycloak/realm-export.json`, для реального развёртывания обязательно сменить. |
@@ -86,6 +86,8 @@ Kubernetes: k8s нужен только одному конкретному MCP-
 | Переменная | По умолчанию | Смысл |
 |---|---|---|
 | `APP_REPO_ROOT` | `./data/repos` | Каталог с bare git-репозиториями. На реальном кластере это обычно **общая** файловая система (CephFS/NFS) — координация записи в один и тот же репозиторий идёт через Postgres-лизинг, не через локальность файлов. |
+| `APP_GIT_REPLICA_ROOTS` | пустая строка | Дополнительные корни git-реплик через запятую. Пусто означает одиночное хранилище и требует quorum 1; при нескольких копиях укажите все корни и согласуйте кворум. |
+| `APP_GIT_REPLICA_QUORUM` | `1` | Число копий, включая активную, подтверждающих запись. Если задан список roots, кворум должен быть от 2 до количества копий. Не путать с межрегиональным `APP_REGION_ROLE`. |
 | `APP_SEARCH_INDEX_DIR` | `./data/search-index` | Каталог on-disk tantivy-индекса (полнотекстовый поиск по коммитам/коду). **Обязательно node-local, никогда не на общей ФС** — tantivy не поддерживает несколько писателей на один каталог; вторая нода, открывшая тот же путь на общей ФС, сразу упадёт с `FileAlreadyExists`. У каждой ноды кластера — собственная независимая копия индекса. |
 | `APP_CODE_SEARCH_BATCH_BYTES` | `8388608` (8 МиБ) | Порог накопленного объёма контента перед flush'ем в tantivy при холодном backfill индекса кода — ограничивает пиковую память независимо от размера самого большого репозитория. |
 
@@ -95,9 +97,9 @@ Kubernetes: k8s нужен только одному конкретному MCP-
 |---|---|---|
 | `APP_MCP_RATE_LIMIT_BURST` | `300` | Token bucket: сколько вызовов «про запас» у одного субъекта до срабатывания устойчивого лимита (раздел 11.2). |
 | `APP_MCP_RATE_LIMIT_REFILL_PER_SEC` | `1` | Скорость пополнения (вызовов/сек) после исчерпания резерва. |
-| `APP_AGENT_RUN_BUDGET_LOW_ACTIONS` / `_MEDIUM_ACTIONS` / `_HIGH_ACTIONS` | `100` / `50` / `10` | Максимум действий, оцениваемых политикой, для запуска (`Agent Run`, раздел 11.3) низкого/среднего/высокого риска — высокий риск дополнительно всегда требует подтверждения человеком. |
+| `APP_AGENT_RUN_BUDGET_LOW_ACTIONS` / `APP_AGENT_RUN_BUDGET_MEDIUM_ACTIONS` / `APP_AGENT_RUN_BUDGET_HIGH_ACTIONS` | `100` / `50` / `10` | Максимум действий, оцениваемых политикой, для запуска (`Agent Run`, раздел 11.3) низкого/среднего/высокого риска — высокий риск дополнительно всегда требует подтверждения человеком. |
 | `APP_AGENT_RUN_ALLOWED_PATH_GLOBS` | `**/src/**,**/tests/**` | Через запятую — какие пути разрешены для изменений низкого/среднего риска. Значение по умолчанию рассчитано на этот же монорепозиторий — для реального развёртывания задать под свою структуру исходников. |
-| `APP_VALIDATION_IMAGE_ALLOWLIST` | `docker.io/alpine/git:latest,docker.io/library/rust:1.98.1-slim-trixie,docker.io/library/node:22-bookworm-slim` | Образы контейнеров, которые может запросить `validate_proposed_change` (раздел 11.6), через запятую. Список исключительный: имя образа должно совпасть полностью. Rust-образ соответствует toolchain проекта (`1.98.1-slim-trixie`), Node — frontend Dockerfile (`22-bookworm-slim`). Пустое значение отключает ограничение и для production не рекомендуется. |
+| `APP_VALIDATION_IMAGE_ALLOWLIST` | пустая строка в `AppConfig` | Allowlist для `validate_proposed_change`, точное совпадение имени. Пустое значение означает отсутствие ограничения. Корневой `run-platform.sh` подставляет dev-список, включая локальный `rust-validation` image, если переменная не задана; Compose задаёт собственный набор. Вне dev явно указывать ограниченный список. |
 | `APP_KATA_RUNTIME_CLASS` | *(не задано)* | Имя `RuntimeClass` (`kata-qemu` в `k8s/kata-runtimeclass.yaml`) для реальной VM-изоляции `validate_proposed_change`. Не задано — Job идёт через обычный `runc` кластера. См. раздел 13.3. |
 
 ### Semantic search / embedding-модель (разделы 10.2, 11)
@@ -219,9 +221,122 @@ Kubernetes: k8s нужен только одному конкретному MCP-
 > уже отмечен в разделах 3.3 и 4.4 этого руководства — ориентируйтесь на
 > `apps/server/src/config.rs`, таблицы выше сверены с ним напрямую.
 
+### Переменные web-клиента
+
+Для исходного Vite dev-сервера доступны переменные:
+
+| Переменная | Fallback | Назначение |
+|---|---|---|
+| `VITE_API_BASE_URL` | `http://127.0.0.1:8080` по HTTP; `/api` по HTTPS | Base URL REST/MCP gateway. При HTTPS `/api` проксируется Vite на backend, чтобы браузеру не требовалось отдельно доверять self-signed сертификату backend. |
+| `VITE_KEYCLOAK_ISSUER` | `http://127.0.0.1:8081/realms/platform` | Issuer realm; host должен совпадать с настройкой Keycloak и claim `iss` у JWT. |
+| `VITE_KEYCLOAK_CLIENT_ID` | `platform-web` | OIDC client id. |
+| `VITE_SSH_CLONE_HOST` | `127.0.0.1:2233` | Host:port, показываемый для SSH clone URL. |
+| `VITE_DEV_HTTPS` | `false` | Включает HTTPS на Vite dev-сервере с локальным self-signed сертификатом. Для согласованного локального запуска backend задайте `APP_TLS_ENABLED=true`. |
+| `VITE_API_PROXY_TARGET` | HTTP/HTTPS backend на `127.0.0.1:8080` в зависимости от протокола страницы | Переопределяет цель same-origin `/api` proxy. |
+
+Origin страницы должен совпадать с redirect URI/web origin клиента Keycloak;
+если host отличается (`localhost` вместо `127.0.0.1`, или наоборот), настройте
+Keycloak client и frontend согласованно.
+
+Опубликованный web-контейнер использует runtime-переменные
+`API_BASE_URL`, `KEYCLOAK_ISSUER`, `KEYCLOAK_CLIENT_ID` и `SSH_CLONE_HOST`:
+entrypoint генерирует `/config.json` при запуске контейнера. Это отличается
+от `VITE_*`, которые Vite подставляет при сборке.
+
+### Managed-agent controller и worker
+
+Параметры ниже относятся к `scripts/run-agent-controller-k8s.sh` и
+`k8s/dev-stack/agent-controller.yaml`, а не к серверному `AppConfig`.
+Скрипт собирает образы, импортирует их в containerd ноды кластера, обновляет
+ConfigMap/Secrets и перезапускает Deployment; новые значения применяются
+после rollout.
+
+| Переменная | Обязательность / значение скрипта | Назначение |
+|---|---|---|
+| `APP_AGENT_CONTROLLER_TOKEN` | обязательна | Scoped PAT controller. Хранится в Kubernetes Secret; не помещать в командную историю или репозиторий. |
+| `APP_WORKER_REPOSITORY_URL` | обязательна | Git URL репозитория для worker checkout. |
+| `APP_WORKER_BASE_REF` | `master` | Базовая ветка checkout. |
+| `APP_WORKER_MODEL_URL` | обязательна | OpenAI-compatible endpoint, достижимый из pod. |
+| `APP_WORKER_MODEL_ID` | `qwen2.5-coder:1.5b-instruct` | Идентификатор модели для API-вызовов. |
+| `APP_WORKER_MODEL_TOOL_CALL_MODE` | `standard` | Режим декодирования tool calls. Для Ollama JSON-content укажите `ollama-json-content`, если модель/сервер требуют его. |
+| `APP_WORKER_MODEL_API_KEY` | обязательна | API credential. Скрипт записывает его в Kubernetes Secret `agent-worker-model-credentials`; для локального Ollama допустима непустая фиктивная строка, если endpoint игнорирует ключ. |
+| `APP_WORKER_CHECK_COMMAND` | обязательна | Команда проверки checkout. |
+| `APP_WORKER_TASK_PROMPT` | пусто | Дополнительная инструкция worker; не секрет. |
+| `APP_WORKER_ALLOWED_COMMANDS` | `cargo,git` | Разрешённые команды worker. Ограничить до нужд проекта. |
+| `APP_WORKER_COMMAND_TIMEOUT_SECONDS` | `300` | Лимит времени команды проверки. |
+| `APP_WORKER_TLS_INSECURE` | `true` | Разрешить недоверенный TLS для локальной разработки; для доверенного/prod контура использовать `false` и корректные сертификаты. |
+| `APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL` | `https://<InternalIP>:8080` | URL платформы, достижимый из worker pod; скрипт выводит его из первой Kubernetes-ноды, при необходимости переопределить. |
+| `APP_AGENT_CONTROLLER_KAFKA_BROKERS` | `redpanda-internal.<namespace>.svc.cluster.local:19092` | Broker controller, если service/namespace отличается. |
+| `APP_AGENT_CONTROLLER_ENABLED` | manifest: `true` | Включить reconciliation controller. |
+| `APP_AGENT_CONTROLLER_MODE` | manifest: `managed` | Режим controller. |
+| `APP_AGENT_CONTROLLER_RECONCILE_INTERVAL_SECS` | manifest: `5` | Интервал reconciliation. |
+| `APP_AGENT_CONTROLLER_NAMESPACE` | namespace pod | Namespace для создаваемых Jobs; manifest берёт значение через Downward API. |
+| `APP_AGENT_CONTROLLER_INTENT_DIR` | `/var/lib/agent-controller/intents` | Каталог локального intent state controller, смонтирован отдельным volume. Для production определить требования к восстановлению. |
+| `APP_AGENT_CONTROLLER_PROFILE_CATALOG` | ConfigMap `agent-controller-profile-catalog` | JSON bootstrap-каталог profiles, deployments и runtimes, сформированный helper-скриптом. |
+| `APP_PLATFORM_BASE_URL` | равен worker platform URL | URL платформы для controller API. |
+| `APP_PLATFORM_INSECURE_TLS` | manifest: `true` | Разрешить self-signed TLS; отключить вне локального dev-контура. |
+| `APP_WORKER_MODEL_SECRET_NAME` / `APP_WORKER_MODEL_SECRET_KEY` | `agent-worker-model-credentials` / `api_key` | Secret и ключ, из которого worker читает credential; helper настраивает их сам. |
+| `AGENT_CONTROLLER_NAMESPACE` | `platform-dev` | Namespace ресурсов скрипта. |
+| `AGENT_CONTROLLER_IMAGE` / `AGENT_WORKER_IMAGE` | локальные `:dev` образы | Теги образов для сборки и импорта в Kubernetes. |
+| `AGENT_WORKER_CAPABILITIES` | `mvp,managed-agent-execution` | Capability labels профиля, список через запятую. |
+
+Текущая версия скрипта формирует dev-профили `qwen-coder` и `qwen-explorer`.
+Это bootstrap-конфигурация текущего стенда, а не утверждение, что все
+catalog-driven настройки уже переведены с env/ConfigMap на UI. Экран моделей
+находится по `/orgs/:orgId/models`; границы незавершённого сквозного пути
+см. OpenSpec change `model-provider-admin`.
+
+### Персистентность и восстановление dev-стенда
+
+Для независимого от checkout локального запуска задайте `APP_RUNTIME_DIR`
+в каталог на постоянном диске. `run-platform.sh` передаёт туда mutable data:
+репозитории, локальные индексы, JWKS snapshot, сертификаты, blob-store и
+embedding bundle (если он установлен). Не указывайте `/tmp` или каталог,
+который удаляется при перезагрузке. Модель embedding — отдельный offline
+bundle; при включённом `APP_INTELLIGENCE_ENABLED=true` отсутствие ONNX-файла
+может остановить старт сервера.
+
+Для dev Kubernetes сначала проверяйте, что PV/PVC используют host path под
+`/var/lib/platform-dev-stack`, а не стандартный hostPath под `/tmp`. Сохраняйте
+также базу, MinIO, очереди и Ollama model volume; конкретный манифест и порядок
+восстановления — [`k8s/dev-stack/README.md`](../../../k8s/dev-stack/README.md).
+Для текущей машины типовой повторный старт после reboot — проверить
+контекст и состояние уже установленного кластера, не создавать новый профиль:
+
+```sh
+kubectl config current-context
+kubectl get nodes -o wide
+kubectl get pv
+kubectl get pvc -n platform-dev
+kubectl get pods -n platform-dev
+```
+
+Когда инфраструктурные pod'ы Ready, запустите платформу из любого checkout,
+но с тем же постоянным путём данных, который использовался до перезагрузки:
+
+```sh
+APP_RUNTIME_DIR=/home/tolik/enterprise-git-platform-runtime sh ./run-platform.sh up
+```
+
+Затем запустите dev web-клиент из каталога `web/` (для HTTPS backend):
+
+```sh
+VITE_DEV_HTTPS=true npm run dev -- --host 127.0.0.1
+```
+
+Путь runtime в примере — значение именно этого стенда, замените его на свой.
+Перед запуском сервера проверьте в `kubectl get pvc` и `kubectl get pods`, что
+PostgreSQL, Keycloak, Redpanda, MinIO, Vault и Ollama используют сохранённые
+тома и готовы; startup-скрипт применит миграции и инициализирует нужные
+сервисы, затем соберёт и запустит сервер. Offline ONNX embedding bundle
+хранится отдельно от Ollama-моделей: при включённом
+`APP_INTELLIGENCE_ENABLED=true` его отсутствие всё ещё может прервать старт.
+Не запускайте `minikube delete` как обычный recovery шаг: выбранный kube
+context и persistent volumes надо диагностировать отдельно.
+
 ## 13.2. Варианты развёртывания
 
-Три независимых, документированных пути — не альтернативные версии одного
+Четыре независимых, документированных пути — не альтернативные версии одного
 и того же, а разные сценарии использования.
 
 ### 13.2.1. Contributor dev-стенд (`docker-compose.yml`)
@@ -234,8 +349,11 @@ Kubernetes: k8s нужен только одному конкретному MCP-
 (применяет `db/changelogs/` через Liquibase), `./scripts/init-minio-bucket.sh`,
 `./scripts/init-vault-transit.sh` — контрактные тесты, которые они
 обслуживают, честно падают, если ресурс не подготовлен, а не тихо
-пропускаются. Полная инструкция — `README.md`, раздел «Running the dev
-stack».
+пропускаются. Сервер можно запускать вручную (`cargo run --bin server`)
+после настройки окружения либо через `sh ./run-platform.sh up`: wrapper
+запускает demo orchestration, миграции, init шаги и релизную сборку сервера.
+Не запускайте оба варианта одновременно на одном порту. Полная инструкция —
+`README.md`, раздел «Running the dev stack».
 
 ### 13.2.2. Docker demo-бандл (`docker-compose.demo.yml`)
 
@@ -294,26 +412,26 @@ docker rm entegit-extract
 production Kubernetes в этом репозитории нет.** То, что есть в `k8s/` —
 два отдельных, не пересекающихся назначения:
 
-1. **`k8s/dev-stack/`** — реальное, живое воспроизведение тех же семи
-   сервисов `docker-compose.yml` (не самого `server`) как настоящих
-   подов на настоящем кластере (`minikube --driver=none
-   --container-runtime=containerd` на dev-машине проекта) — нужно, только
-   если также проверяется `RuntimeClass` Kata Containers на живом поде, а
-   не поверх `podman-compose`. `hostNetwork: true` на каждом поде —
+1. **`k8s/dev-stack/`** — манифесты инфраструктурных сервисов dev-стенда
+   (не самого `server`) для Kubernetes-кластера. Применяйте их только после
+   проверки `kubectl config current-context`; драйвер, ноды и container
+   runtime зависят от выбранного оператором кластера. `hostNetwork: true`
+   на pod'ах —
    осознанное dev-only удобство (под живёт в том же сетевом namespace, что
    и хост, поэтому все существующие скрипты/переменные окружения работают
    без изменений), никогда не то, что сделало бы настоящее
    мульти-тенантное развёртывание. Порядок применения манифестов и
    реальные грабли (default `StorageClass` на `/tmp`, который стирается
    при перезагрузке) — `k8s/dev-stack/README.md`.
-2. **Кластер для `validate_proposed_change`** (раздел 11.6/13.3) —
-   единственная реальная production-зависимость от Kubernetes. Сервер
+2. **Кластер для execution Jobs** — validation `validate_proposed_change`
+   (раздел 11.6/13.3), managed-agent controller/worker и другие
+   deployment-specific Jobs. Для validation сервер
    подключается стандартным `kube::Client::try_default()` (in-cluster
    service account, если сам сервер запущен в поде, иначе
    `KUBECONFIG`/`~/.kube/config`) и создаёт короткоживущий `Job` в
-   namespace `ci-jobs` при каждом вызове инструмента — никакого
-   постоянного клиента, никакого постоянного состояния в кластере между
-   вызовами.
+   namespace `ci-jobs` при каждом вызове инструмента. Managed-agent
+   controller — отдельный долгоживущий workload, который reconciles задачи
+   и создаёт worker Jobs по выбранным профилям.
 
 Развёртывание самой платформы (`server`/`web`) в production Kubernetes —
 задача оператора: взять опубликованные образы (13.2.3), написать
@@ -325,9 +443,10 @@ production Kubernetes в этом репозитории нет.** То, что 
 
 ## 13.3. Kata Containers и песочница валидации
 
-`validate_proposed_change` (раздел 11.6) — единственная функциональность
-платформы, которой вообще нужен Kubernetes, и единственная, где Kata
-Containers на что-то влияет.
+Kubernetes используется для validation Jobs, managed-agent
+controller/worker и dev-stack (см. 13.2.4). Kata Containers относится только
+к изоляции validation Job'ов `validate_proposed_change` (раздел 11.6); это
+не runtime для managed-agent worker Jobs.
 
 **Что реально создаёт вызов инструмента** — не шаблон
 `k8s/ci-job-template.yaml` (это отдельный, отмеченный как design-only
@@ -375,10 +494,11 @@ enforcing-CNI (Calico, Cilium, kube-router и т. п.)** — платформа 
 `k8s/kata-runtimeclass.yaml` — сам объект `RuntimeClass`, только
 рекламирует, что нода с уже установленным containerd-шимом Kata может
 принимать поды с `runtimeClassName: kata-qemu`; ничего не устанавливает.
-Реальный, проверенный вживую (не только статически) на dev-машине проекта
-Kata-стек и открытые вопросы (под, доведённый до `Running` именно *через*
-kubelet, ещё не подтверждён из-за нехватки памяти на конкретной
-dev-машине — не проблема самой обвязки) — `k8s/README.md`.
+По текущему стендовому испытанию QEMU запускается, но контейнер Job не
+переходит к checkout; Kubernetes-доказательство изоляции поэтому не
+завершено. Не считайте наличие RuntimeClass или запуск QEMU достаточным
+подтверждением работоспособности sandbox. Диагностика и операторские шаги —
+в `k8s/README.md`.
 
 ## 13.4. Sizing: сколько ресурсов реально нужно
 
