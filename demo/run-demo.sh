@@ -230,11 +230,17 @@ cmd_up() {
     # ever works when the pod shares this host's network namespace (see
     # `git_clone_base_url`'s own doc in `config.rs`), which this
     # project's real dev cluster doesn't set up for these Jobs. Detected
-    # via `hostname -I`'s first real address, not hardcoded, since this
-    # is genuinely different per machine -- a real deployment still needs
-    # to override `APP_GIT_CLONE_BASE_URL` itself if this guess is wrong
-    # (multiple NICs, a cluster on a different host entirely).
-    LAN_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    # from Kubernetes InternalIP when a cluster owns the dev stack. This is
+    # the address managed Jobs can route to from their Pod network; hostname
+    # -I is only a fallback because VPN/Wi-Fi interfaces make its ordering
+    # ambiguous. A remote cluster can override APP_GIT_CLONE_BASE_URL.
+    LAN_ADDR="${APP_GIT_NODE_ADDRESS:-}"
+    if [ -z "$LAN_ADDR" ] && [ "$infra_owner" = "kubernetes" ]; then
+      LAN_ADDR="$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null || true)"
+    fi
+    if [ -z "$LAN_ADDR" ]; then
+      LAN_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    fi
     if [ -z "$LAN_ADDR" ]; then
       echo "warning: could not auto-detect a LAN address; validate_proposed_change's real k8s Job path (7F) may not reach this server -- set APP_GIT_CLONE_BASE_URL yourself if so." >&2
       LAN_ADDR="127.0.0.1"

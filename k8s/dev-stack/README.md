@@ -1,6 +1,36 @@
 # Dev stack on a real Kubernetes cluster (2026-08-16)
 
-Real, applied manifests — not a design artifact like `k8s/kata-runtimeclass.yaml`/`k8s/ci-job-template.yaml` one level up. This directory reproduces `docker-compose.yml`'s own seven services as a real k8s workload, on a real cluster (`minikube --driver=none --container-runtime=containerd` on this dev machine — bare-metal, no nested VM, so the already-installed Kata Containers runtime gets real `/dev/kvm` access), so `k8s/kata-runtimeclass.yaml` could be validated against a real Kata-isolated pod instead of staying design-only.
+## Локальная single-node сеть без зависимости от Wi-Fi IP
+
+На ноутбуке kubeadm control plane и kubelet не должны закрепляться за DHCP-
+адресом Wi-Fi. Для этой одноузловой установки используется постоянный host-only
+адрес `10.254.254.1/32` на `lo`: systemd поднимает его до kubelet, Kubernetes
+регистрирует его как `InternalIP`, а API server/etcd и локальные kubeconfig
+обращаются к API через стабильные локальные endpoints. Этот адрес не входит в
+Pod CIDR (`10.244.0.0/16`), Service CIDR (`10.96.0.0/12`) или домашнюю Wi-Fi
+подсеть.
+
+Миграция создаёт резервную копию kubeadm manifests/kubeconfig в
+`/var/lib/minikube/egp-network-migration-*` и проверенный snapshot etcd в
+`/var/lib/minikube/etcd/`. Запускать из корня репозитория обычным пользователем:
+
+```bash
+bash scripts/migrate-local-k8s-stable-address.sh
+```
+
+Скрипт предназначен только для описанного здесь кластера `fedora` с etcd-
+участником `fedora`, старым адресом `192.168.1.89` и CA SAN `127.0.0.1`.
+Перед запуском на другом кластере сначала адаптируйте проверяемые значения;
+скрипт откажется менять неизвестную конфигурацию. После миграции проверьте
+доступность Pod→host и workloads, прежде чем удалять временный Wi-Fi alias.
+Скрипт намеренно фиксирует `10.254.254.1`: это же значение установлено в
+systemd-unit, поэтому адрес не исчезнет после перезагрузки. Для другого
+кластера/адреса сначала вручную согласуйте unit, kubelet, API server, etcd,
+сертификаты и маршруты; этот сценарий не является универсальным мигратором.
+Для распознавания старой конфигурации поддерживаются `EGP_K8S_OLD_IP` и
+`EGP_K8S_NODE_NAME`.
+
+Real, applied manifests — not a design artifact like `k8s/kata-runtimeclass.yaml`/`k8s/ci-job-template.yaml` one level up. This directory reproduces `docker-compose.yml`'s own seven services as workloads on this host's single-node kubeadm/containerd cluster (Fedora node `fedora`, not a minikube VM); Kata can access the host's `/dev/kvm` directly. The `k8s/kata-runtimeclass.yaml` object can therefore be tested against a real Kata-isolated Pod.
 
 **`hostNetwork: true` on every Pod here, deliberately** — `--driver=none` makes the k8s node *the same host* the dev stack already ran on via `podman-compose`, so binding each container directly into the host's own network namespace on the exact same ports (`5432`, `9092`, `8081`, `9000`, `8200`, `6432`, `5080`/`5081`) means every existing script, env var (`APP_OTLP_ENDPOINT=http://127.0.0.1:5081`), and test fixture in this repo keeps working unmodified — a real, honest dev-only convenience, never something a real multi-tenant cluster would do (a real deployment uses `Service`/`Ingress` objects instead, which this single-node dev stack has no need for).
 

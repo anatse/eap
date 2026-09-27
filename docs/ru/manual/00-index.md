@@ -52,8 +52,9 @@ MCP — с реестром инструментов, UI — с `web/src/App.tsx
 12. [Администрирование и наблюдаемость](12-admin-and-observability.md) —
     аудит-лог, кластер, распределённая трассировка, дашборды.
 13. [DevOps: конфигурация и развёртывание](13-devops-and-deployment.md) —
-    параметры сервера, фронтенда и managed-agent controller/worker, локальный
-    стенд, Compose, Kubernetes, persistent data, Kata и sizing.
+    параметры сервера, фронтенда, managed-agent controller/worker, поставщиков
+    моделей, профилей, runtime, skills и внешних MCP-клиентов; локальный стенд,
+    Compose, Kubernetes, persistent data, Kata и sizing.
 14. [Сценарий AI Programming](14-ai-programming.md) — доступные части
     диалога, уточнения, proposal, исполнения, ревью и границы текущего MVP.
 
