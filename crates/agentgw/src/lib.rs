@@ -678,7 +678,7 @@ async fn reserve_task_action_budget(
     action_limit: i64,
 ) -> Result<(i64, i64, bool), McpError> {
     sqlx::query(
-        "INSERT INTO agent_task_budget (task_id, action_limit, consumed_actions) VALUES ($1, $2, 0) \\
+        "INSERT INTO agent_task_budget (task_id, action_limit, consumed_actions) VALUES ($1, $2, 0) \
          ON CONFLICT (task_id) DO UPDATE SET action_limit = EXCLUDED.action_limit, updated_at = now()",
     )
     .bind(task_id)
@@ -688,7 +688,7 @@ async fn reserve_task_action_budget(
     .map_err(|error| McpError::internal_error(format!("failed to refresh task action budget: {error}"), None))?;
 
     let reserved: Option<(i64, i64)> = sqlx::query_as(
-        "UPDATE agent_task_budget SET consumed_actions = consumed_actions + 1, updated_at = now() \\
+        "UPDATE agent_task_budget SET consumed_actions = consumed_actions + 1, updated_at = now() \
          WHERE task_id = $1 AND (action_limit = 0 OR consumed_actions < action_limit) \\
          RETURNING consumed_actions, action_limit",
     )
@@ -2493,11 +2493,6 @@ impl AgentGateway {
             .execute(&mut *tx)
             .await
             .map_err(|error| McpError::internal_error(format!("failed to serialize Agent Run policy evaluation: {error}"), None))?;
-        let task_id: Option<Uuid> = sqlx::query_scalar("SELECT agent_task_id FROM agent_run WHERE id = $1")
-            .bind(agent_run_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|error| McpError::internal_error(format!("failed to resolve Agent Run task budget: {error}"), None))?;
         let task_id: Option<Uuid> = sqlx::query_scalar("SELECT agent_task_id FROM agent_run WHERE id = $1")
             .bind(agent_run_id)
             .fetch_one(&mut *tx)
