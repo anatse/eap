@@ -1,8 +1,295 @@
 //! Shared `propose`-loop policy. Both the worker and admission use it.
 
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 pub const MAX_ROUNDS: usize = 20;
+
+/// State shared by the production worker and the safe admission adapter.
+/// Model transport and tool effects stay at the edges; turn limits, message
+/// history, retry nudges, and failure context have one implementation here.
+#[derive(Debug, Clone)]
+pub struct ProposeLoop {
+    messages: Vec<Value>,
+    rounds: usize,
+    nudges: usize,
+    last_failure: Option<(String, String)>,
+}
+
+impl ProposeLoop {
+    pub fn new(system_prompt: String, user_prompt: String) -> Self {
+        Self {
+            messages: vec![
+                json!({"role":"system","content":system_prompt}),
+                json!({"role":"user","content":user_prompt}),
+            ],
+            rounds: 0,
+            nudges: 0,
+            last_failure: None,
+        }
+    }
+
+    pub fn messages(&self) -> &[Value] {
+        &self.messages
+    }
+    pub fn rounds(&self) -> usize {
+        self.rounds
+    }
+    pub fn last_failure(&self) -> Option<(&str, &str)> {
+        self.last_failure
+            .as_ref()
+            .map(|(tool, error)| (tool.as_str(), error.as_str()))
+    }
+
+    /// Marks the next model turn, or returns `None` once the shared round
+    /// budget is exhausted.
+    pub fn begin_turn(&mut self) -> Option<usize> {
+        if self.rounds == MAX_ROUNDS {
+            return None;
+        }
+        self.rounds += 1;
+        Some(self.rounds)
+    }
+
+    /// Record a prose-only turn and append the same bounded retry instruction
+    /// production and admission use. Returns false when no nudge remains.
+    pub fn nudge_after_text(&mut self, text: &str) -> bool {
+        let allowed = if self.last_failure.is_some() { 2 } else { 1 };
+        if self.nudges >= allowed {
+            return false;
+        }
+        self.nudges += 1;
+        self.messages
+            .push(json!({"role":"assistant","content":text}));
+        self.messages
+            .push(json!({"role":"user","content":no_tool_nudge(self.last_failure())}));
+        true
+    }
+
+    pub fn append_assistant_calls(&mut self, text: Option<&str>, calls: Vec<Value>) {
+        self.messages
+            .push(json!({"role":"assistant","content":text,"tool_calls":calls}));
+    }
+
+    pub fn append_tool_result(&mut self, call_id: &str, tool: &str, content: String) {
+        self.last_failure = serde_json::from_str::<Value>(&content)
+            .ok()
+            .and_then(|value| {
+                value["error"].as_str().map(|error| {
+                    (
+                        tool.trim_start_matches("mcp__").to_owned(),
+                        error.chars().take(400).collect(),
+                    )
+                })
+            });
+        self.messages
+            .push(json!({"role":"tool","tool_call_id":call_id,"content":content}));
+    }
+}
+
+pub fn tool_allowed(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("mcp__").unwrap_or(name),
+        "semantic_search_files"
+            | "semantic_search_specifications"
+            | "semantic_search_architecture"
+            | "find_code_references"
+            | "get_file_content"
+            | "get_requirement"
+            | "get_working_agreement"
+            | "allocate_requirement_ids"
+            | "submit_proposal"
+            | "request_proposal_input"
+    )
+}
+
+pub fn canonical_tool_name<'a>(name: &str, offered: &'a [String]) -> Option<&'a str> {
+    let bare = name.trim();
+    let bare = bare
+        .strip_prefix("mcp__")
+        .or_else(|| bare.strip_prefix("MCP__"))
+        .unwrap_or(bare);
+    if bare.is_empty() {
+        return None;
+    }
+    let bare_of = |tool: &'a str| tool.strip_prefix("mcp__").unwrap_or(tool);
+    if let Some(exact) = offered
+        .iter()
+        .map(String::as_str)
+        .find(|tool| bare_of(tool).eq_ignore_ascii_case(bare))
+    {
+        return Some(exact);
+    }
+    let suffix = format!("_{}", bare.to_ascii_lowercase());
+    let mut ending = offered
+        .iter()
+        .map(String::as_str)
+        .filter(|tool| bare_of(tool).to_ascii_lowercase().ends_with(&suffix));
+    match (ending.next(), ending.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// The compact function schema shared by the production worker and the safe
+/// admission harness. The MCP registry is the source of truth; this only
+/// removes prose/schema noise that small models do not need.
+pub fn compact_tool(
+    name: &str,
+    description: Option<&str>,
+    input_schema: &Value,
+    excluded: &[&str],
+) -> Value {
+    let description = description.unwrap_or("");
+    let first_sentence = description
+        .split(". ")
+        .next()
+        .unwrap_or(description)
+        .trim_end_matches('.');
+    let short: String = first_sentence.chars().take(150).collect();
+    let schema = input_schema;
+    let mut properties = serde_json::Map::new();
+    if let Some(map) = schema.get("properties").and_then(Value::as_object) {
+        for (key, spec) in map
+            .iter()
+            .filter(|(key, _)| !excluded.contains(&key.as_str()))
+        {
+            let kind = match spec.get("type") {
+                Some(Value::Array(kinds)) => kinds
+                    .iter()
+                    .find(|kind| kind.as_str() != Some("null"))
+                    .cloned()
+                    .unwrap_or(json!("string")),
+                Some(kind) => kind.clone(),
+                None => json!("string"),
+            };
+            properties.insert(key.clone(), json!({"type": kind}));
+        }
+    }
+    let required: Vec<Value> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item.as_str().is_none_or(|name| !excluded.contains(&name)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({"type":"function","function":{"name":name,"description":short,"parameters":{"type":"object","properties":properties,"required":required}}})
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub properties: BTreeSet<String>,
+    pub required: Vec<String>,
+    pub numeric: BTreeSet<String>,
+}
+
+impl ToolSpec {
+    pub fn from_compact_tool(tool: &Value) -> Self {
+        let schema = &tool["function"]["parameters"];
+        Self {
+            properties: schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default(),
+            required: schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            numeric: schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter(|(_, spec)| {
+                            matches!(
+                                spec.get("type").and_then(Value::as_str),
+                                Some("integer" | "number")
+                            )
+                        })
+                        .map(|(key, _)| key.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+fn is_schema_fragment(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.contains_key("type")
+            && map.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "type" | "description" | "default" | "enum" | "format" | "items"
+                )
+            })
+    })
+}
+
+fn is_placeholder(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| {
+        let text = text.trim().to_lowercase();
+        matches!(
+            text.as_str(),
+            "" | "default" | "none" | "null" | "undefined" | "string" | "n/a" | "nil"
+        ) || (text.starts_with('<') && text.ends_with('>'))
+    })
+}
+
+pub fn prepare_tool_arguments(spec: &ToolSpec, raw: &Value) -> Result<Value, String> {
+    let mut cleaned = serde_json::Map::new();
+    if let Some(map) = raw.as_object() {
+        for (key, value) in map {
+            let optional_placeholder = !spec.required.contains(key) && is_placeholder(value);
+            if spec.properties.contains(key) && !is_schema_fragment(value) && !optional_placeholder
+            {
+                cleaned.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    for key in &spec.numeric {
+        if let Some(number) = cleaned
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|text| text.trim().parse::<i64>().ok())
+        {
+            cleaned.insert(key.clone(), json!(number));
+        }
+    }
+    let missing: Vec<&String> = spec
+        .required
+        .iter()
+        .filter(|key| !cleaned.contains_key(*key))
+        .collect();
+    if !missing.is_empty() {
+        let names = missing
+            .iter()
+            .map(|key| format!("`{key}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let example: serde_json::Map<String, Value> = spec
+            .required
+            .iter()
+            .map(|name| (name.clone(), Value::String(format!("<{name}>"))))
+            .collect();
+        return Err(format!(
+            "The call has no real value for {names}: give the actual value, not a schema like {{\"type\":\"string\"}}. Example of a working call: {}",
+            Value::Object(example)
+        ));
+    }
+    Ok(Value::Object(cleaned))
+}
 
 pub fn system_prompt(notes: Option<&str>, json_content_mode: bool) -> String {
     let completion = if json_content_mode {
@@ -54,6 +341,32 @@ pub fn no_tool_nudge(last_failure: Option<(&str, &str)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_adapters_share_turn_limits_and_nudge_state() {
+        let mut loop_state = ProposeLoop::new("system".into(), "request".into());
+        assert_eq!(loop_state.begin_turn(), Some(1));
+        assert!(loop_state.nudge_after_text("I will do it"));
+        assert_eq!(loop_state.messages().len(), 4);
+        assert_eq!(loop_state.messages()[3]["content"], no_tool_nudge(None));
+        loop_state.append_tool_result(
+            "call-1",
+            "mcp__submit_proposal",
+            json!({"error":"invalid"}).to_string(),
+        );
+        assert_eq!(
+            loop_state.last_failure(),
+            Some(("submit_proposal", "invalid"))
+        );
+        assert!(loop_state.nudge_after_text("Trying again"));
+        assert!(
+            loop_state.messages()[6]["content"]
+                .as_str()
+                .unwrap()
+                .contains("submit_proposal failed: invalid")
+        );
+        assert!(!loop_state.nudge_after_text("Still prose"));
+    }
+
     #[test]
     fn native_and_json_profiles_have_one_explicit_policy_each() {
         assert_eq!(tool_choice(false), Some(json!("required")));

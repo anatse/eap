@@ -591,6 +591,10 @@ pub struct AdmissionResponse {
     pub checked_at: chrono::DateTime<chrono::Utc>,
     pub checked_by: String,
     pub note: Option<String>,
+    /// Present only in the immediate POST response; never stored in the
+    /// admission row or returned by GET because it may contain model output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<crate::model_verify::ModelDiagnostic>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -640,6 +644,7 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     )
     .await;
     let status = if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
+    let diagnostic = result.diagnostic;
     let problems = Value::Array(result.problems);
     let (checked_at, admitted, required, passed): (chrono::DateTime<chrono::Utc>, bool, i32, i32) = sqlx::query_as(
         "INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed, status) VALUES ($1, $2, 'propose', $3, $4, $5, $6, $7, $8) \
@@ -663,7 +668,7 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
     record(&state, entity.org_id, Some(&entity), match status { "admitted" => "admitted_propose", "temporarily_unavailable" => "admission_probe_unavailable_propose", _ => "admission_refused_propose" }, &claims.subject).await;
-    Ok(Json(AdmissionResponse { role: "propose", status, admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note }))
+    Ok(Json(AdmissionResponse { role: "propose", status, admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note, diagnostic }))
 }
 
 /// The standing admission of a deployment's current configuration, if any.
@@ -683,7 +688,7 @@ pub async fn propose_admission(State(state): State<AppState>, headers: HeaderMap
             .fetch_optional(&state.db_pool)
             .await
             .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "propose", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None })))
+    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "propose", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None, diagnostic: None })))
 }
 
 /// Deployments (by entity id) admitted to `propose` for their current

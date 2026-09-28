@@ -1429,6 +1429,8 @@
     "admission_temporary_detail": "The latest check produced no new result. Current admission: {{admitted}}. Retry the check later.",
     "readmit_propose": "Re-check propose",
     "propose_checks": "{{passed}} of {{required}}",
-    "admission_checks": "Valid proposals in a row: {{passed}} of {{required}}. Admission needs all of them."
+    "admission_checks": "Valid proposals in a row: {{passed}} of {{required}}. Admission needs all of them.",
+    "admission_diagnostic": "Model response excerpt from this run",
+    "admission_diagnostic_meta": "Rounds: {{rounds}}; finish_reason: {{finish}}. This excerpt is shown here only and is not stored."
   }
 }

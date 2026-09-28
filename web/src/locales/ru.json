@@ -1451,6 +1451,8 @@
     "admission_temporary_detail": "Последняя проверка не дала нового результата. Текущий допуск: {{admitted}}. Повторите проверку позже.",
     "readmit_propose": "Перепроверить propose",
     "propose_checks": "{{passed}} из {{required}}",
-    "admission_checks": "Валидных предложений подряд: {{passed}} из {{required}}. Допуск даётся, только если валидны все."
+    "admission_checks": "Валидных предложений подряд: {{passed}} из {{required}}. Допуск даётся, только если валидны все.",
+    "admission_diagnostic": "Фрагмент ответа модели этого запуска",
+    "admission_diagnostic_meta": "Раундов: {{rounds}}; finish_reason: {{finish}}. Фрагмент показывается только здесь и не сохраняется."
   }
 }
