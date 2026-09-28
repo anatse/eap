@@ -176,6 +176,17 @@ pub struct ProposalProbe {
     pub temporarily_unavailable: bool,
     /// Why it is not ok: platform problem codes, with safe diagnostics only.
     pub problems: Vec<Value>,
+    /// Bounded, ephemeral model output. The admission API may return it to the
+    /// caller, but the catalog persists only `problems` and never this field.
+    pub diagnostic: Option<ModelDiagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ModelDiagnostic {
+    pub rounds: u32,
+    pub finish_reason: Option<String>,
+    pub response_text: String,
+    pub tool_calls: Vec<Value>,
 }
 
 const FIXTURE_IDS: [&str; 2] = ["REQ-FIX-001", "REQ-FIX-002"];
@@ -193,20 +204,40 @@ fn fixture_prompt() -> String {
     )
 }
 
-/// The `submit_proposal` call in a streamed reply: native, or (for the JSON profile) as an object in the text.
+fn fixture_tools() -> Vec<Value> {
+    let mut tools: Vec<Value> = agentgw::AgentGateway::registered_tool_names()
+        .into_iter()
+        .filter(|tool| agent_controller_core::propose::tool_allowed(&format!("mcp__{}", tool.name)))
+        .map(|tool| {
+            let name = format!("mcp__{}", tool.name);
+            agent_controller_core::propose::compact_tool(
+                &name,
+                tool.description.as_deref(),
+                &tool.input_schema,
+                &["repo_id", "session_id", "agent_run_id", "client_event_id", "repository_change_id", "agent_task_id", "system_id"],
+            )
+        })
+        .collect();
+    tools.sort_by_key(|tool| tool["function"]["name"].as_str().unwrap_or("").to_owned());
+    tools
+}
+
+#[derive(Debug, Clone)]
+struct ProposalToolCall { id: String, name: String, arguments: Value }
+
 #[derive(Default)]
 struct ProposalCallDiagnostics {
     finish_reason: Option<String>,
     tool_names: Vec<String>,
     argument_sizes: Vec<usize>,
     refusal: bool,
+    response_text: String,
+    tool_call_previews: Vec<Value>,
 }
 
-fn submitted_arguments(body: &str, json_mode: bool) -> (Option<Value>, ProposalCallDiagnostics) {
+fn streamed_turn(body: &str, json_mode: bool) -> (Vec<ProposalToolCall>, ProposalCallDiagnostics) {
     let mut content = String::new();
-    let mut arguments = String::new();
-    let mut structured_arguments = None;
-    let mut named = false;
+    let mut calls: std::collections::BTreeMap<usize, (String, String, String)> = std::collections::BTreeMap::new();
     let mut diagnostics = ProposalCallDiagnostics::default();
     for line in body.lines() {
         let Some(data) = line.strip_prefix("data:") else { continue };
@@ -225,39 +256,45 @@ fn submitted_arguments(body: &str, json_mode: bool) -> (Option<Value>, ProposalC
                 content.push_str(text);
             }
             for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                let index = call["index"].as_u64().unwrap_or(0) as usize;
+                let entry = calls.entry(index).or_default();
+                if let Some(id) = call["id"].as_str() { entry.0.push_str(id); }
                 let name = call["function"]["name"].as_str();
                 if let Some(name) = name {
                     if !diagnostics.tool_names.iter().any(|known| known == name) {
                         diagnostics.tool_names.push(name.to_owned());
                     }
-                }
-                if name == Some("submit_proposal") {
-                    named = true;
+                    entry.1.push_str(name);
                 }
                 if let Some(value) = call["function"].get("arguments").filter(|value| !value.is_null()) {
                     diagnostics.argument_sizes.push(value.as_str().map_or_else(|| value.to_string().len(), str::len));
                     if let Some(fragment) = value.as_str() {
-                        arguments.push_str(fragment);
+                        entry.2.push_str(fragment);
                     } else if value.is_object() {
-                        structured_arguments = Some(value.clone());
+                        entry.2 = value.to_string();
                     }
                 }
             }
         }
     }
-    if !json_mode && named {
-        return (structured_arguments.or_else(|| serde_json::from_str(&arguments).ok()), diagnostics);
-    }
-    if json_mode {
-        for (start, _) in content.match_indices('{') {
-            let Some(Ok(value)) = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Value>().next() else { continue };
-            let name = value.get("name").or_else(|| value.get("function")).and_then(Value::as_str);
-            if name == Some("submit_proposal") {
-                return (value.get("arguments").cloned().map(|args| if let Some(text) = args.as_str() { serde_json::from_str(text).unwrap_or(Value::Null) } else { args }), diagnostics);
-            }
+    diagnostics.response_text = content.chars().take(4000).collect();
+    let mut parsed: Vec<ProposalToolCall> = calls.into_values().filter_map(|(id, name, arguments)| {
+        let parsed = serde_json::from_str::<Value>(&arguments).ok()?;
+        if diagnostics.tool_call_previews.len() < 4 {
+            let clipped: String = parsed.to_string().chars().take(2000).collect();
+            diagnostics.tool_call_previews.push(json!({"name":name,"arguments":clipped}));
+        }
+        Some(ProposalToolCall { id, name, arguments: parsed })
+    }).collect();
+    if json_mode && parsed.is_empty() {
+        if let Some(value) = content.match_indices('{').find_map(|(start, _)| serde_json::from_str::<Value>(&content[start..]).ok()) {
+            let name = value.get("name").or_else(|| value.get("function")).and_then(Value::as_str).unwrap_or("");
+            let arguments = value.get("arguments").cloned().unwrap_or(Value::Null);
+            let arguments = arguments.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(arguments);
+            if !name.is_empty() { parsed.push(ProposalToolCall { id: "json-content-call".into(), name: name.into(), arguments }); }
         }
     }
-    (None, diagnostics)
+    (parsed, diagnostics)
 }
 
 /// What a proposal the model wrote is held to: the same checks as a real submission, against the fixture.
@@ -278,6 +315,30 @@ fn hold_to_the_fixture(arguments: &Value) -> Vec<Value> {
     problems.into_iter().map(|p| json!({"code": p.code, "subject": p.subject, "detail": p.detail})).collect()
 }
 
+fn record_safe_round_diagnostic(problems: &mut [Value], rounds: u32, finish_reason: Option<&str>) {
+    if let Some(problem) = problems.last_mut() {
+        let detail = problem["detail"].as_str().unwrap_or("");
+        let reason = finish_reason.unwrap_or("unknown");
+        problem["detail"] = json!(format!("{detail}; dry-run diagnostic: rounds={rounds}, finish_reason={reason}"));
+    }
+}
+
+fn fixture_tool_result(name: &str, arguments: &Value) -> Value {
+    match name.strip_prefix("mcp__").unwrap_or(name) {
+        "get_working_agreement" => json!({"has_agreement":true,"context":"Write repository artifacts in Russian prose. Use the repository's declared requirements and cite the supplied conversation and files."}),
+        "semantic_search_files" | "semantic_search_specifications" | "semantic_search_architecture" => json!({"results":[{"path":FIXTURE_FILE,"snippet":"The answer page shows sources and whether the answer is grounded; it does not display which model produced the answer."}]}),
+        "get_file_content" => json!({"path":FIXTURE_FILE,"content":"The answer page shows the sources of an answer and whether it is grounded, and nothing about the model."}),
+        "get_requirement" => json!({"error":"The fixed admission fixture contains no existing requirement with that key."}),
+        "find_code_references" => json!({"results":[]}),
+        "allocate_requirement_ids" => {
+            let all_ids = FIXTURE_IDS.map(str::to_owned);
+            let ids: Vec<_> = all_ids.into_iter().take(arguments["count"].as_u64().unwrap_or(2).clamp(1,2) as usize).collect();
+            json!({"ids":ids})
+        }
+        _ => json!({"error":"This tool is not available in the safe admission fixture."}),
+    }
+}
+
 /// The result of asking a model for the fixture proposal several times.
 #[derive(Debug)]
 pub struct RepeatedProposalProbe {
@@ -288,6 +349,7 @@ pub struct RepeatedProposalProbe {
     pub temporarily_unavailable: bool,
     /// The problems of the first check that failed; empty when all passed.
     pub problems: Vec<Value>,
+    pub diagnostic: Option<ModelDiagnostic>,
 }
 
 /// One valid proposal proves little about a small model: it may write one every second time. The
@@ -299,75 +361,112 @@ pub async fn probe_proposal_repeated(base_url: &str, api_key: Option<&str>, mode
     for _ in 0..required {
         let attempt = probe_proposal(base_url, api_key, model_id, compatibility_profile, notes, timeout).await;
         if !attempt.ok {
-            return RepeatedProposalProbe { ok: false, required, passed, temporarily_unavailable: attempt.temporarily_unavailable, problems: attempt.problems };
+            return RepeatedProposalProbe { ok: false, required, passed, temporarily_unavailable: attempt.temporarily_unavailable, problems: attempt.problems, diagnostic: attempt.diagnostic };
         }
         passed += 1;
     }
-    RepeatedProposalProbe { ok: true, required, passed, temporarily_unavailable: false, problems: Vec::new() }
+    RepeatedProposalProbe { ok: true, required, passed, temporarily_unavailable: false, problems: Vec::new(), diagnostic: None }
 }
 
 /// `notes` are the administrator's notes for this deployment (`skills.notes`), given to the model
 /// exactly as the propose worker gives them: how a model is coaxed is a setting, not a build.
 pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, timeout: Duration) -> ProposalProbe {
-    let not_admitted = |code: &str, detail: String| ProposalProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})] };
+    let not_admitted = |code: &str, detail: String| ProposalProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})], diagnostic: None };
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(client) => client,
         Err(error) => return not_admitted("endpoint_unreachable", clip(&error.to_string())),
     };
     let json_mode = compatibility_profile == "ollama-json-content-v1";
-    let system = agent_controller_core::propose::system_prompt(notes, json_mode);
-    let mut request = json!({
-        "model": model_id,
-        "stream": true,
-        "temperature": 0,
-        "max_tokens": 3000,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": fixture_prompt()}],
-        "tools": [{"type": "function", "function": {"name": "submit_proposal", "description": "Submit the OpenSpec change.", "parameters": {"type": "object", "properties": {
-            "slug": {"type": "string"}, "title": {"type": "string"}, "intent": {"type": "string"}, "proposal": {"type": "string"}, "design": {"type": "string"}, "tasks": {"type": "string"},
-            "specs": {"type": "array", "items": {"type": "object", "properties": {"capability": {"type": "string"}, "content": {"type": "string"}}}}
-        }, "required": ["slug", "title", "intent", "proposal", "design", "tasks", "specs"]}}}]
-    });
-    if let Some(tool_choice) = agent_controller_core::propose::tool_choice(json_mode) {
-        request["tool_choice"] = tool_choice;
+    let tools = fixture_tools();
+    let offered: Vec<String> = tools.iter().filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned)).collect();
+    let tool_specs: std::collections::BTreeMap<String, agent_controller_core::propose::ToolSpec> = tools.iter()
+        .filter_map(|tool| Some((tool["function"]["name"].as_str()?.to_owned(), agent_controller_core::propose::ToolSpec::from_compact_tool(tool))))
+        .collect();
+    let mut propose_loop = agent_controller_core::propose::ProposeLoop::new(
+        agent_controller_core::propose::system_prompt(notes, json_mode), fixture_prompt());
+    let mut last_diagnostics = ProposalCallDiagnostics::default();
+    let mut transcript_text = String::new();
+    let mut transcript_calls = Vec::new();
+    let mut last_proposal_problems = Vec::new();
+    while let Some(round) = propose_loop.begin_turn() {
+        let mut request = json!({"model":model_id,"stream":true,"stream_options":{"include_usage":true},"temperature":0,"messages":propose_loop.messages(),"tools":tools});
+        if let Some(tool_choice) = agent_controller_core::propose::tool_choice(json_mode) { request["tool_choice"] = tool_choice; }
+        let mut received = None;
+        for attempt in 0..3 {
+            let mut builder = client.post(format!("{}/chat/completions", base_url.trim_end_matches('/'))).json(&request);
+            if let Some(key) = api_key { builder = builder.bearer_auth(key); }
+            let current = match builder.send().await {
+                Ok(response) => response,
+                Err(error) => return not_admitted("endpoint_unreachable", format!("the endpoint could not be reached: {}", clip(&error.to_string()))),
+            };
+            if current.status().is_success() { received = Some(current); break; }
+            let status = current.status();
+            if !matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504) { return not_admitted("endpoint_refused", format!("POST /chat/completions answered HTTP {}", status.as_u16())); }
+            if attempt == 2 {
+                let detail = format!("provider temporarily unavailable (HTTP {} after 3 attempts)", status.as_u16());
+                return ProposalProbe { ok:false, temporarily_unavailable:true, problems:vec![json!({"code":"temporarily_unavailable","subject":"","detail":detail})], diagnostic:None };
+            }
+            tokio::time::sleep(Duration::from_millis(100 * (attempt + 1))).await;
+        }
+        let Some(response) = received else { return not_admitted("endpoint_refused", "provider request did not return a response".into()); };
+        let body = response.text().await.unwrap_or_default();
+        let (mut calls, diagnostics) = streamed_turn(&body, json_mode);
+        if transcript_text.len() < 8000 {
+            let heading = format!("Round {round} (finish_reason: {}):\n", diagnostics.finish_reason.as_deref().unwrap_or("unknown"));
+            transcript_text.push_str(&heading.chars().take(8000 - transcript_text.len()).collect::<String>());
+            if transcript_text.len() < 8000 {
+                transcript_text.push_str(&diagnostics.response_text.chars().take(8000 - transcript_text.len()).collect::<String>());
+                if transcript_text.len() < 8000 { transcript_text.push('\n'); }
+            }
+        }
+        for preview in &diagnostics.tool_call_previews {
+            if transcript_calls.len() >= 10 { break; }
+            let clipped = preview["arguments"].as_str().unwrap_or("").chars().take(1000).collect::<String>();
+            transcript_calls.push(json!({"name":preview["name"],"arguments":clipped}));
+        }
+        last_diagnostics = diagnostics;
+        if calls.is_empty() {
+            if !propose_loop.nudge_after_text(&last_diagnostics.response_text) { break; }
+            continue;
+        }
+        let assistant_calls: Vec<Value> = calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}})).collect();
+        propose_loop.append_assistant_calls((!last_diagnostics.response_text.is_empty()).then_some(last_diagnostics.response_text.as_str()), assistant_calls);
+        for call in calls.drain(..) {
+            let Some(name) = agent_controller_core::propose::canonical_tool_name(&call.name, &offered).map(str::to_owned) else {
+                let err = format!("tool {} is not in the offered propose tool set", call.name);
+                propose_loop.append_tool_result(&call.id, &call.name, json!({"error":err}).to_string());
+                continue;
+            };
+            let arguments = match agent_controller_core::propose::prepare_tool_arguments(&tool_specs[&name], &call.arguments) {
+                Ok(arguments) => arguments,
+                Err(error) => {
+                    propose_loop.append_tool_result(&call.id, &name, json!({"error":error}).to_string());
+                    continue;
+                }
+            };
+            if name == "mcp__submit_proposal" {
+                let problems = hold_to_the_fixture(&arguments);
+                if problems.is_empty() { return ProposalProbe { ok:true, temporarily_unavailable:false, problems:vec![], diagnostic:None }; }
+                last_proposal_problems = problems.clone();
+                let feedback = json!({"outcome":"repair","problems":problems});
+                propose_loop.append_tool_result(&call.id, &name, feedback.to_string());
+            } else if name == "mcp__request_proposal_input" {
+                return not_admitted("proposal_input_requested", "the model requested more conversation input instead of writing a proposal".into());
+            } else {
+                let output = fixture_tool_result(&name, &arguments);
+                propose_loop.append_tool_result(&call.id, &name, output.to_string());
+            }
+        }
     }
-    let mut response = None;
-    for attempt in 0..3 {
-        let mut builder = client.post(format!("{}/chat/completions", base_url.trim_end_matches('/'))).json(&request);
-        if let Some(key) = api_key { builder = builder.bearer_auth(key); }
-        let current = match builder.send().await {
-            Ok(response) => response,
-            Err(error) => return not_admitted("endpoint_unreachable", format!("the endpoint could not be reached: {}", clip(&error.to_string()))),
-        };
-        if current.status().is_success() {
-            response = Some(current);
-            break;
-        }
-        let status = current.status();
-        if !matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504) {
-            return not_admitted("endpoint_refused", format!("POST /chat/completions answered HTTP {}", status.as_u16()));
-        }
-        if attempt == 2 {
-            let detail = format!("provider temporarily unavailable (HTTP {} after 3 attempts)", status.as_u16());
-            return ProposalProbe { ok: false, temporarily_unavailable: true, problems: vec![json!({"code": "temporarily_unavailable", "subject": "", "detail": detail})] };
-        }
-        let retry_after = current.headers().get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok()).map(|secs| Duration::from_secs(secs.min(1)));
-        drop(current);
-        tokio::time::sleep(retry_after.unwrap_or_else(|| Duration::from_millis(100 * (attempt + 1)))).await;
+    if !last_proposal_problems.is_empty() {
+        record_safe_round_diagnostic(&mut last_proposal_problems, propose_loop.rounds() as u32, last_diagnostics.finish_reason.as_deref());
+        return ProposalProbe { ok:false, temporarily_unavailable:false, problems:last_proposal_problems, diagnostic:Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:last_diagnostics.finish_reason, response_text:transcript_text, tool_calls:transcript_calls }) };
     }
-    let Some(response) = response else { return not_admitted("endpoint_refused", "provider request did not return a response".into()); };
-    let body = response.text().await.unwrap_or_default();
-    let (arguments, diagnostics) = submitted_arguments(&body, json_mode);
-    let Some(arguments) = arguments.filter(Value::is_object) else {
-        let detail = json!({
-            "finish_reason": diagnostics.finish_reason,
-            "tool_names": diagnostics.tool_names,
-            "argument_sizes": diagnostics.argument_sizes,
-            "refusal": diagnostics.refusal,
-        }).to_string();
-        return not_admitted("no_submit_call", format!("the model did not submit a valid proposal; safe response metadata: {detail}"));
-    };
-    let problems = hold_to_the_fixture(&arguments);
-    ProposalProbe { ok: problems.is_empty(), temporarily_unavailable: false, problems }
+    let diagnostic = Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:last_diagnostics.finish_reason.clone(), response_text:transcript_text, tool_calls:transcript_calls });
+    let detail = json!({"rounds":propose_loop.rounds(),"finish_reason":last_diagnostics.finish_reason,"tool_names":last_diagnostics.tool_names,"argument_sizes":last_diagnostics.argument_sizes,"refusal":last_diagnostics.refusal}).to_string();
+    let mut result = not_admitted("no_submit_call", format!("the model did not submit a valid proposal within the shared propose harness; safe response metadata: {detail}"));
+    result.diagnostic = diagnostic;
+    result
 }
 
 #[cfg(test)]
@@ -522,6 +621,50 @@ pub(crate) mod tests {
         assert!(prompt.contains("lowercase") && prompt.contains("no spaces") && prompt.contains("model-display"), "{prompt}");
     }
 
+    #[test]
+    fn the_admission_offers_the_registered_propose_tools_not_a_handwritten_submit_only_schema() {
+        let tools = fixture_tools();
+        let names: Vec<_> = tools.iter().filter_map(|tool| tool["function"]["name"].as_str()).collect();
+        for required in ["mcp__get_working_agreement", "mcp__semantic_search_files", "mcp__get_file_content", "mcp__allocate_requirement_ids", "mcp__submit_proposal"] {
+            assert!(names.contains(&required), "missing production propose tool {required}: {names:?}");
+        }
+        assert_eq!(names.len(), agentgw::AgentGateway::registered_tool_names().into_iter().filter(|tool| agent_controller_core::propose::tool_allowed(&format!("mcp__{}", tool.name))).count());
+    }
+
+    #[tokio::test]
+    async fn plain_text_gets_the_production_nudge_and_the_same_harness_continues() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let app = {
+            let calls = calls.clone();
+            let bodies = bodies.clone();
+            Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+                let calls = calls.clone();
+                let bodies = bodies.clone();
+                async move {
+                    bodies.lock().unwrap().push(body);
+                    let response = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        sse(&[json!({"content":"I will draft the proposal now."})])
+                    } else {
+                        native_call(&valid_arguments())
+                    };
+                    ([ ("content-type", "text/event-stream") ], response)
+                }
+            }))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
+        assert!(result.ok, "{result:?}");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1]["messages"].as_array().unwrap().iter().any(|message| message["role"] == "user" && message["content"].as_str().is_some_and(|text| text == agent_controller_core::propose::no_tool_nudge(None))));
+        assert_eq!(bodies[0]["tools"], bodies[1]["tools"]);
+        assert_eq!(bodies[0]["tool_choice"], "required");
+    }
+
     /// Tuning a model is editing the deployment's notes: they reach the probe's system message,
     /// and without notes nothing is added.
     #[tokio::test]
@@ -559,8 +702,8 @@ pub(crate) mod tests {
         let result = probe_proposal_repeated(&url, None, "m", "openai-chat-completions-v1", None, 3, T).await;
         assert!(!result.ok);
         assert_eq!((result.passed, result.required), (1, 3));
-        assert_eq!(codes(&ProposalProbe { ok: false, temporarily_unavailable: false, problems: result.problems }), vec!["no_submit_call".to_string()]);
-        assert_eq!(asked.load(Ordering::SeqCst), 2, "no third question after the failure");
+        assert_eq!(codes(&ProposalProbe { ok: false, temporarily_unavailable: false, problems: result.problems, diagnostic: None }), vec!["no_submit_call".to_string()]);
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "the second admission attempt gets its production nudge before failing");
     }
 
     #[tokio::test]
@@ -617,6 +760,9 @@ pub(crate) mod tests {
         let detail = result.problems[0]["detail"].as_str().unwrap();
         assert!(detail.contains("finish_reason") && detail.contains("tool_names") && detail.contains("argument_sizes"), "{result:?}");
         assert!(!detail.contains("Here is a plan"), "model prose must not be exposed: {result:?}");
+        let diagnostic = result.diagnostic.as_ref().unwrap();
+        assert!(diagnostic.rounds >= 2, "the production nudge should create a second model turn: {diagnostic:?}");
+        assert!(diagnostic.response_text.contains("Here is a plan"), "the immediate diagnostic should show model output: {diagnostic:?}");
     }
 
     #[tokio::test]

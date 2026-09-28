@@ -42,90 +42,17 @@ struct ExploreTrace {
 
 /// What one explore tool declares, after compaction: the argument names it
 /// takes and the ones it cannot run without.
-pub(super) struct ExploreToolSpec {
-    properties: std::collections::BTreeSet<String>,
-    required: Vec<String>,
-    /// Arguments the tool declares as numbers: a small model writes `"1"` for `1`.
-    numeric: std::collections::BTreeSet<String>,
-}
-
-impl ExploreToolSpec {
-    pub(super) fn from_compact_tool(tool: &Value) -> Self {
-        let schema = &tool["function"]["parameters"];
-        Self {
-            properties: schema
-                .get("properties")
-                .and_then(Value::as_object)
-                .map(|map| map.keys().cloned().collect())
-                .unwrap_or_default(),
-            required: schema
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(|item| item.as_str().map(ToOwned::to_owned)).collect())
-                .unwrap_or_default(),
-            numeric: schema
-                .get("properties")
-                .and_then(Value::as_object)
-                .map(|map| map.iter().filter(|(_, spec)| matches!(spec.get("type").and_then(Value::as_str), Some("integer" | "number"))).map(|(key, _)| key.clone()).collect())
-                .unwrap_or_default(),
-        }
-    }
-}
+pub(super) type ExploreToolSpec = agent_controller_core::propose::ToolSpec;
 
 /// The shape of a working call for a tool, from its own declared required
 /// arguments: no tool is named here, so a new tool needs no edit.
-fn explore_call_example(spec: &ExploreToolSpec) -> String {
-    let arguments: serde_json::Map<String, Value> = spec.required.iter().map(|name| (name.clone(), Value::String(format!("<{name}>")))).collect();
-    Value::Object(arguments).to_string()
-}
-
-/// A value that is only a JSON-schema fragment (`{"type":"string"}`) is a
-/// model echoing the tool's description back as its arguments, not a value.
-fn is_schema_fragment(value: &Value) -> bool {
-    value.as_object().is_some_and(|map| {
-        map.contains_key("type") && map.keys().all(|key| matches!(key.as_str(), "type" | "description" | "default" | "enum" | "format" | "items"))
-    })
-}
-
-/// A string a model writes to fill a form field rather than to ask for
-/// something: `default`, `none`, an empty string, `<branch>`.
-fn is_placeholder(value: &Value) -> bool {
-    value.as_str().is_some_and(|text| {
-        let text = text.trim().to_lowercase();
-        matches!(text.as_str(), "" | "default" | "none" | "null" | "undefined" | "string" | "n/a" | "nil") || (text.starts_with('<') && text.ends_with('>'))
-    })
-}
-
 /// Argument hygiene for small models, done by the worker rather than hoped
 /// for from the model: keep only the arguments the tool declares, drop the
 /// ones that are just a schema fragment, and if a required one is left
 /// without a real value, say exactly what is wrong and show a working call
 /// instead of spending a platform call on an error nobody can read.
 pub(super) fn prepare_explore_arguments(spec: &ExploreToolSpec, raw: &Value) -> std::result::Result<Value, String> {
-    let mut cleaned = serde_json::Map::new();
-    if let Some(map) = raw.as_object() {
-        for (key, value) in map {
-            let placeholder_for_optional = !spec.required.contains(key) && is_placeholder(value);
-            if spec.properties.contains(key) && !is_schema_fragment(value) && !placeholder_for_optional {
-                cleaned.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    // A number written as text is that number (`"1"` for `1`), for the arguments the tool declares numeric.
-    for key in &spec.numeric {
-        if let Some(number) = cleaned.get(key).and_then(Value::as_str).and_then(|text| text.trim().parse::<i64>().ok()) {
-            cleaned.insert(key.clone(), json!(number));
-        }
-    }
-    let missing: Vec<&String> = spec.required.iter().filter(|key| !cleaned.contains_key(*key)).collect();
-    if !missing.is_empty() {
-        let names = missing.iter().map(|key| format!("`{key}`")).collect::<Vec<_>>().join(", ");
-        return Err(format!(
-            "The call has no real value for {names}: give the actual value, not a schema like {{\"type\":\"string\"}}. Example of a working call: {}",
-            explore_call_example(spec)
-        ));
-    }
-    Ok(Value::Object(cleaned))
+    agent_controller_core::propose::prepare_tool_arguments(spec, raw)
 }
 
 /// What a small model is shown for one explore tool. The platform's own
@@ -135,35 +62,12 @@ pub(super) fn prepare_explore_arguments(spec: &ExploreToolSpec, raw: &Value) -> 
 /// it and overwrites whatever the model sends), and each parameter reduced
 /// to its type.
 pub(super) fn compact_explore_tool(tool: Value) -> Value {
-    let name = tool["function"]["name"].clone();
-    let description = tool["function"]["description"].as_str().unwrap_or("");
-    let first_sentence = description.split(". ").next().unwrap_or(description).trim_end_matches('.');
-    let short: String = first_sentence.chars().take(150).collect();
-    let schema = &tool["function"]["parameters"];
-    let mut properties = serde_json::Map::new();
-    if let Some(map) = schema.get("properties").and_then(Value::as_object) {
-        for (key, spec) in map.iter().filter(|(key, _)| key.as_str() != "repo_id") {
-            let kind = match spec.get("type") {
-                Some(Value::Array(kinds)) => kinds.iter().find(|k| k.as_str() != Some("null")).cloned().unwrap_or(json!("string")),
-                Some(kind) => kind.clone(),
-                None => json!("string"),
-            };
-            properties.insert(key.clone(), json!({ "type": kind }));
-        }
-    }
-    let required: Vec<Value> = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter(|item| item.as_str() != Some("repo_id")).cloned().collect())
-        .unwrap_or_default();
-    json!({
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": short,
-            "parameters": { "type": "object", "properties": properties, "required": required }
-        }
-    })
+    agent_controller_core::propose::compact_tool(
+        tool["function"]["name"].as_str().unwrap_or(""),
+        tool["function"]["description"].as_str(),
+        &tool["function"]["parameters"],
+        &["repo_id"],
+    )
 }
 
 /// The whole MCP surface of an explore run: search and read, nothing that
@@ -203,21 +107,7 @@ fn explore_tool_rank(name: &str) -> u8 {
 /// else stays as written and is refused. The candidates are the tools this run
 /// was actually offered, not a list kept here.
 pub(super) fn canonical_offered_tool_name<'a>(name: &str, offered: &'a [String]) -> Option<&'a str> {
-    let bare = name.trim();
-    let bare = bare.strip_prefix("mcp__").or_else(|| bare.strip_prefix("MCP__")).unwrap_or(bare);
-    if bare.is_empty() {
-        return None;
-    }
-    let bare_of = |tool: &'a str| tool.strip_prefix("mcp__").unwrap_or(tool);
-    if let Some(exact) = offered.iter().map(String::as_str).find(|tool| bare_of(tool).eq_ignore_ascii_case(bare)) {
-        return Some(exact);
-    }
-    let suffix = format!("_{}", bare.to_ascii_lowercase());
-    let mut ending = offered.iter().map(String::as_str).filter(|tool| bare_of(tool).to_ascii_lowercase().ends_with(&suffix));
-    match (ending.next(), ending.next()) {
-        (Some(only), None) => Some(only),
-        _ => None,
-    }
+    agent_controller_core::propose::canonical_tool_name(name, offered)
 }
 
 /// An answer is "based on" the sources only if it names at least one of them:

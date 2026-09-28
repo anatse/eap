@@ -8249,11 +8249,14 @@ rules:
         assert_eq!(status, StatusCode::OK, "{refused}");
         assert_eq!(refused["admitted"], false, "{refused}");
         assert_eq!((refused["passed"].as_u64(), refused["required"].as_u64()), (Some(0), Some(3)), "{refused}");
-        assert_eq!(chats.load(Ordering::SeqCst), 1, "the first failure ends the check");
+        assert_eq!(chats.load(Ordering::SeqCst), 2, "the first prose answer gets one production nudge before the failed attempt ends");
         // How the model is coached is the deployment's own setting: its notes reach the check.
         let system = bodies.lock().unwrap()[0]["messages"][0]["content"].as_str().unwrap().to_owned();
         assert!(system.contains("NOTE-FROM-THE-DEPLOYMENT-SETTINGS"), "{system}");
-        assert!(!refused["problems"].to_string().contains("here is a plan"), "model prose must not enter diagnostics: {refused}");
+        assert!(refused["diagnostic"]["response_text"].as_str().is_some_and(|text| text.contains("here is a plan")), "the POST response should show the bounded model transcript: {refused}");
+        let (_, refused_standing) = get_json_as(&app, Some(&admin), &standing_uri).await;
+        assert!(refused_standing.get("diagnostic").is_none(), "the GET standing admission must not return transient model output: {refused_standing}");
+        assert!(!refused_standing.to_string().contains("here is a plan"), "model output must not be persisted in admission history: {refused_standing}");
         assert_eq!(feed().await.0.runtimes.len(), 0, "a failed check admits nothing");
 
         // A model that writes a valid proposal is admitted, and the feed carries the runtime under a new tag.

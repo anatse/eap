@@ -3280,6 +3280,13 @@ export interface ProposeProblem {
   detail: string;
 }
 
+export interface ProposeModelDiagnostic {
+  rounds: number;
+  finish_reason: string | null;
+  response_text: string;
+  tool_calls: Array<{ name: string; arguments: string }>;
+}
+
 /// Whether a deployment may write proposals (`agent-authored-proposal`, REQ-AAP-008).
 export interface ProposeAdmission {
   role: string;
@@ -3292,6 +3299,8 @@ export interface ProposeAdmission {
   checked_at: string;
   checked_by: string;
   note: string | null;
+  /// Ephemeral transcript fragment returned only by POST verify-propose.
+  diagnostic?: ProposeModelDiagnostic;
 }
 
 /// Asks the model to write a proposal for a fixture conversation and runs it through the
