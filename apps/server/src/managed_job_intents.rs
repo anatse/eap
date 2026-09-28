@@ -910,7 +910,7 @@ mod managed_retry_tests {
             provider: None,
             model_id: None,
             profile_id: Some(first_retry.profile_id.clone()),
-            profile_version: Some(first_retry.profile_version),
+            profile_version: Some(first_retry.profile_version as i32),
             deployment_id: None,
             deployment_version: None,
             model_secret_store: None,
