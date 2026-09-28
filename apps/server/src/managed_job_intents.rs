@@ -560,7 +560,7 @@ async fn reserve_retry_in_db(
     .await
     .map_err(|error| Error::Other(error.to_string()))?
     .ok_or_else(|| Error::NotFound("managed Job intent or terminal run not found".into()))?;
-    let (found_repo, task_id, dedup_key, initial_attempt, latest_run_id, task_status, run_status, run_outcome) = current;
+    let (found_repo, _task_id, dedup_key, initial_attempt, latest_run_id, task_status, run_status, run_outcome) = current;
     if found_repo != repo_id.as_uuid() || latest_run_id != Some(expected_run_id) {
         return Err(Error::Conflict("managed retry parent is no longer the intent's latest run".into()));
     }
@@ -891,10 +891,61 @@ mod managed_retry_tests {
         assert_eq!(first_retry.child_run_id, second_retry.child_run_id);
         assert_eq!(first_retry.parent_run_id, parent_run_id);
         assert_eq!(first_retry.attempt, 2);
+
+        // Materialize the reserved child as a failed Agent Run, as the real
+        // controller does, then reserve its successor. The previous ledger
+        // row must become terminal in the same DB transaction.
+        let child_runs = PostgresAgentRunRepository::new(pool.clone());
+        child_runs.create(NewAgentRun {
+            id: first_retry.child_run_id,
+            repo_id,
+            system_id: None,
+            spec_change_id: None,
+            agent_task_id: Some(first_retry.task_id),
+            repository_change_id: None,
+            parent_run_id: Some(parent_run_id),
+            subject: "controller".into(),
+            token_kind: "agent".into(),
+            harness: "managed".into(),
+            provider: None,
+            model_id: None,
+            profile_id: Some(first_retry.profile_id.clone()),
+            profile_version: Some(first_retry.profile_version),
+            deployment_id: None,
+            deployment_version: None,
+            model_secret_store: None,
+            model_secret_name: None,
+            model_secret_version: None,
+        }).await.unwrap();
+        child_runs.transition(
+            first_retry.child_run_id,
+            "controller",
+            AgentRunStatus::Failed,
+            Some("second fixture failure"),
+            Some("failed"),
+            &AgentRunUsageReport::default(),
+        ).await.unwrap();
+        sqlx::query(
+            "UPDATE managed_job_intent SET run_id = $2, attempt = 2, state = 'blocked' WHERE id = $1",
+        ).bind(intent_id).bind(first_retry.child_run_id).execute(&pool).await.unwrap();
+        sqlx::query(
+            "UPDATE managed_job_retry SET state = 'job_created' WHERE id = $1",
+        ).bind(first_retry.id).execute(&pool).await.unwrap();
+
+        let successor = reserve_retry_in_db(
+            &pool, repo_id, intent_id, first_retry.child_run_id, 3,
+        ).await.unwrap();
+        assert_eq!(successor.decision, "retry_reserved");
+        assert_eq!(successor.retry.as_ref().unwrap().attempt, 3);
+        let prior_state: String = sqlx::query_scalar(
+            "SELECT state FROM managed_job_retry WHERE id = $1",
+        ).bind(first_retry.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(prior_state, "finished");
+
         let row_count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM managed_job_retry WHERE intent_id = $1",
         ).bind(intent_id).fetch_one(&pool).await.unwrap();
-        assert_eq!(row_count, 1);
+        assert_eq!(row_count, 2);
         let task_status: String = sqlx::query_scalar(
             "SELECT status FROM agent_task WHERE id = $1",
         ).bind(first_retry.task_id).fetch_one(&pool).await.unwrap();
