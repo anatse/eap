@@ -49,7 +49,7 @@ test("creating a repository through the real UI lands on the new repo's tree", a
 
   // Exercise the real Repo Settings page and API against this newly-created
   // repository, including partial inheritance, zero semantics, and reset.
-  const repoId = (page.url().match(/\\/repos\\/([^/]+)\\/tree/) ?? [])[1];
+  const repoId = (page.url().match(/\/repos\/([^/]+)\/tree/) ?? [])[1];
   expect(repoId).toBeTruthy();
   await page.goto(`/repos/${repoId}/settings`);
   await page.getByLabel("LOW-risk actions").fill("0");

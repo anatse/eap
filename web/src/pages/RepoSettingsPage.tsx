@@ -213,7 +213,7 @@ function AgentRunActionBudgetSection({ repoId }: { repoId: string }) {
 
   function valid() {
     return (["low_actions", "medium_actions", "high_actions"] as const)
-      .every((key) => draft[key] === "" || /^\\d+$/.test(draft[key]));
+      .every((key) => draft[key] === "" || /^\d+$/.test(draft[key]));
   }
 
   async function save() {
