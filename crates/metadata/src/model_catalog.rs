@@ -163,6 +163,10 @@ struct AssignmentScope {
 
 /// A worker profile: what runs (image), with what limits and isolation. Its id
 /// and version are the entity's slug and version.
+fn default_profile_max_attempts() -> u32 { 3 }
+fn default_profile_escalation_depth() -> u32 { 1 }
+fn default_profile_advisor_consultations_per_attempt() -> u32 { 1 }
+
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,6 +185,12 @@ struct ProfileBody {
     cpu_limit: String,
     memory_limit: String,
     deadline_seconds: u64,
+    #[serde(default = "default_profile_max_attempts")]
+    max_attempts: u32,
+    #[serde(default = "default_profile_escalation_depth")]
+    escalation_depth: u32,
+    #[serde(default = "default_profile_advisor_consultations_per_attempt")]
+    advisor_consultations_per_attempt: u32,
 }
 
 /// Shape-only: the fields are read by serde into a validated type, not by callers.
@@ -317,6 +327,12 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.deadline_seconds == 0 {
                 return Err(invalid("deadline_seconds must be greater than 0"));
+            }
+            if body.max_attempts == 0 {
+                return Err(invalid("max_attempts must be greater than 0"));
+            }
+            if body.escalation_depth > 1 {
+                return Err(invalid("escalation_depth must not exceed 1"));
             }
             Ok(Vec::new())
         }

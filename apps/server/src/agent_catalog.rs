@@ -36,6 +36,10 @@ fn number(body: &Value, key: &str) -> u64 {
     body.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
+fn number_or(body: &Value, key: &str, default: u64) -> u64 {
+    body.get(key).and_then(Value::as_u64).unwrap_or(default)
+}
+
 fn strings(body: &Value, key: &str) -> Vec<String> {
     body.get(key).and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
@@ -106,6 +110,9 @@ pub fn build_catalog(
             cpu_limit: text(&e.body, "cpu_limit"),
             memory_limit: text(&e.body, "memory_limit"),
             deadline_seconds: number(&e.body, "deadline_seconds"),
+            max_attempts: number_or(&e.body, "max_attempts", 3) as u32,
+            escalation_depth: number_or(&e.body, "escalation_depth", 1) as u32,
+            advisor_consultations_per_attempt: number_or(&e.body, "advisor_consultations_per_attempt", 1) as u32,
         })
         .collect();
 

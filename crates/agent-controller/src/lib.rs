@@ -247,6 +247,10 @@ pub enum IsolationClass {
     Kata,
 }
 
+fn profile_default_max_attempts() -> u32 { 3 }
+fn profile_default_escalation_depth() -> u32 { 1 }
+fn profile_default_advisor_consultations_per_attempt() -> u32 { 1 }
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentProfile {
@@ -265,6 +269,12 @@ pub struct AgentProfile {
     pub cpu_limit: String,
     pub memory_limit: String,
     pub deadline_seconds: u64,
+    #[serde(default = "profile_default_max_attempts")]
+    pub max_attempts: u32,
+    #[serde(default = "profile_default_escalation_depth")]
+    pub escalation_depth: u32,
+    #[serde(default = "profile_default_advisor_consultations_per_attempt")]
+    pub advisor_consultations_per_attempt: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1302,6 +1312,9 @@ mod tests {
             cpu_limit: "2".into(),
             memory_limit: "2Gi".into(),
             deadline_seconds: 900,
+            max_attempts: 3,
+            escalation_depth: 1,
+            advisor_consultations_per_attempt: 1,
         }
     }
 
@@ -1746,6 +1759,7 @@ mod tests {
         let payload = br#"{"profiles":[{"id":"p","version":1,"ready":true,"capabilities":[],"isolation":"kata","image_digest":"x@sha256:y","service_account":"sa","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":10}]}"#;
         let catalog = ProfileCatalog::from_json(payload).unwrap();
         assert_eq!(catalog.profiles[0].isolation, IsolationClass::Kata);
+        assert_eq!((catalog.profiles[0].max_attempts, catalog.profiles[0].escalation_depth, catalog.profiles[0].advisor_consultations_per_attempt), (3, 1, 1));
     }
 
     #[test]
