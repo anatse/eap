@@ -1443,9 +1443,12 @@
     "propose_admitted": "propose: допущено",
     "propose_not_admitted_yet": "propose: не проверено",
     "propose_refused": "propose: отказ",
+    "propose_temporarily_unavailable": "propose: провайдер временно недоступен",
     "admission_of": "Допуск {{slug}} к роли propose",
     "admission_passed": "Допущено: модель написала предложение, которое прошло проверку платформы.",
     "admission_not_passed": "Не допущено: модель не написала валидного предложения.",
+    "admission_temporary": "Проверка временно не завершена: провайдер модели недоступен или ограничил запросы.",
+    "admission_temporary_detail": "Последняя проверка не дала нового результата. Текущий допуск: {{admitted}}. Повторите проверку позже.",
     "readmit_propose": "Перепроверить propose",
     "propose_checks": "{{passed}} из {{required}}",
     "admission_checks": "Валидных предложений подряд: {{passed}} из {{required}}. Допуск даётся, только если валидны все."

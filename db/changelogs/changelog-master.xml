@@ -166,4 +166,5 @@
     <include file="0149-managed-job-retry-escalation.sql" relativeToChangelogFile="true"/>
     <include file="0150-repo-agent-run-action-budget.sql" relativeToChangelogFile="true"/>
     <include file="0151-agent-task-budget-unlimited.sql" relativeToChangelogFile="true"/>
+    <include file="0152-catalog-role-admission-status.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

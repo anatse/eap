@@ -8166,22 +8166,27 @@ rules:
     #[tokio::test]
     async fn a_deployment_is_admitted_to_propose_by_its_own_proposal_and_the_feed_follows() {
         use agent_controller_core::{DispatchCatalog, ProfileRole};
+        use axum::response::IntoResponse;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
         let writes = Arc::new(AtomicBool::new(false));
+        let rate_limited = Arc::new(AtomicBool::new(false));
         let chats = Arc::new(AtomicUsize::new(0));
         let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let model_app = {
-            let (writes, chats, bodies) = (writes.clone(), chats.clone(), bodies.clone());
+            let (writes, rate_limited, chats, bodies) = (writes.clone(), rate_limited.clone(), chats.clone(), bodies.clone());
             Router::new()
                 .route("/v1/models", axum::routing::get(|| async { axum::Json(serde_json::json!({"data": [{"id": "qwen-a"}, {"id": "qwen-b"}]})) }))
                 .route("/v1/chat/completions", axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
-                    let (writes, chats, bodies) = (writes.clone(), chats.clone(), bodies.clone());
+                    let (writes, rate_limited, chats, bodies) = (writes.clone(), rate_limited.clone(), chats.clone(), bodies.clone());
                     async move {
                         chats.fetch_add(1, Ordering::SeqCst);
                         bodies.lock().unwrap().push(request);
+                        if rate_limited.load(Ordering::SeqCst) {
+                            return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")], "rate limited").into_response();
+                        }
                         let body = if writes.load(Ordering::SeqCst) { crate::model_verify::tests::native_call(&crate::model_verify::tests::valid_arguments()) } else { format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices": [{"delta": {"content": "Sure, here is a plan."}}]})) };
-                        ([("content-type", "text/event-stream")], body)
+                        ([("content-type", "text/event-stream")], body).into_response()
                     }
                 }))
         };
@@ -8248,7 +8253,7 @@ rules:
         // How the model is coached is the deployment's own setting: its notes reach the check.
         let system = bodies.lock().unwrap()[0]["messages"][0]["content"].as_str().unwrap().to_owned();
         assert!(system.contains("NOTE-FROM-THE-DEPLOYMENT-SETTINGS"), "{system}");
-        assert!(refused["problems"].to_string().contains("here is a plan"), "{refused}");
+        assert!(!refused["problems"].to_string().contains("here is a plan"), "model prose must not enter diagnostics: {refused}");
         assert_eq!(feed().await.0.runtimes.len(), 0, "a failed check admits nothing");
 
         // A model that writes a valid proposal is admitted, and the feed carries the runtime under a new tag.
@@ -8268,6 +8273,18 @@ rules:
         let (catalog, etag_after) = feed().await;
         assert_eq!(propose_runtimes(&catalog), 1);
         assert_ne!(etag_before, etag_after, "an admission changes what is served, so it changes the tag");
+
+        // A transient provider outage cannot revoke a standing admission.
+        rate_limited.store(true, Ordering::SeqCst);
+        let chats_before_outage = chats.load(Ordering::SeqCst);
+        let (_, unavailable) = post_json_as(&app, Some(&admin), &admit_uri, serde_json::json!({"attempts": 1})).await;
+        assert_eq!(chats.load(Ordering::SeqCst) - chats_before_outage, 3, "a transient response is retried at most twice");
+        assert_eq!(unavailable["status"], "temporarily_unavailable", "{unavailable}");
+        assert_eq!(unavailable["admitted"], true, "the prior admission remains active: {unavailable}");
+        let (_, standing) = get_json_as(&app, Some(&admin), &standing_uri).await;
+        assert_eq!((standing["status"].as_str(), standing["admitted"].as_bool()), (Some("temporarily_unavailable"), Some(true)), "{standing}");
+        assert_eq!(propose_runtimes(&feed().await.0), 1, "provider trouble cannot remove an admitted runtime");
+        rate_limited.store(false, Ordering::SeqCst);
 
         // Editing the deployment withdraws the admission: the old result was for another configuration.
         let (status, edited) = put_json_as(&app, Some(&admin), &entity_uri, serde_json::json!({"expected_version": 1, "body": deployment("qwen-b")})).await;

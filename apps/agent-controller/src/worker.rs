@@ -310,7 +310,14 @@ struct ToolCallDelta {
 #[derive(Debug, Deserialize)]
 struct FunctionDelta {
     name: Option<String>,
-    arguments: Option<String>,
+    arguments: Option<ToolArgumentsDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ToolArgumentsDelta {
+    Text(String),
+    Structured(Value),
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -325,6 +332,14 @@ struct ToolCall {
     id: String,
     name: String,
     arguments: Value,
+}
+
+#[derive(Default)]
+struct ToolCallBuilder {
+    id: String,
+    name: String,
+    arguments_text: String,
+    arguments_value: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -383,7 +398,7 @@ impl OpenAiCompatibleAdapter {
         let mut stream = response.bytes_stream();
         let mut buffer = String::new();
         let mut text = String::new();
-        let mut calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut calls: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
         let mut usage = None;
 
         while let Some(chunk) = stream.next().await {
@@ -408,18 +423,19 @@ impl OpenAiCompatibleAdapter {
                         text.push_str(&content);
                     }
                     for delta in choice.delta.tool_calls.unwrap_or_default() {
-                        let entry = calls.entry(delta.index).or_insert_with(|| {
-                            (String::new(), String::new(), String::new())
-                        });
+                        let entry = calls.entry(delta.index).or_default();
                         if let Some(id) = delta.id {
-                            entry.0.push_str(&id);
+                            entry.id.push_str(&id);
                         }
                         if let Some(function) = delta.function {
                             if let Some(name) = function.name {
-                                entry.1.push_str(&name);
+                                entry.name.push_str(&name);
                             }
                             if let Some(arguments) = function.arguments {
-                                entry.2.push_str(&arguments);
+                                match arguments {
+                                    ToolArgumentsDelta::Text(fragment) => entry.arguments_text.push_str(&fragment),
+                                    ToolArgumentsDelta::Structured(value) => entry.arguments_value = Some(value),
+                                }
                             }
                         }
                     }
@@ -436,13 +452,16 @@ impl OpenAiCompatibleAdapter {
         }
 
         let mut tool_calls = calls
-            .into_iter()
-            .map(|(_, (id, name, arguments))| {
-                let arguments: Value = serde_json::from_str(&arguments)
-                    .with_context(|| format!("decode arguments for model tool {name}"))?;
+            .into_values()
+            .map(|call| {
+                let arguments = match call.arguments_value {
+                    Some(value) => value,
+                    None => serde_json::from_str(&call.arguments_text)
+                        .with_context(|| format!("decode arguments for model tool {}", call.name))?,
+                };
                 Ok(ToolCall {
-                    id,
-                    name,
+                    id: call.id,
+                    name: call.name,
                     arguments,
                 })
             })
@@ -2016,6 +2035,35 @@ mod tests {
 
         assert_eq!(turn.text, "hello world");
         assert_eq!(turn.usage.unwrap().total_tokens, Some(7));
+    }
+
+    #[tokio::test]
+    async fn openai_stream_accepts_object_valued_tool_arguments() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address: SocketAddr = listener.local_addr().unwrap();
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"submit_proposal\",\"arguments\":{\"slug\":\"sample\",\"title\":\"Sample\"}}}]}}]}\n",
+            "data: [DONE]\n\n"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(), body
+        );
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let config = WorkerConfig {
+            mode: WorkerMode::Propose,
+            repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
+            platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
+            model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard,
+            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, history_max_chars: None,
+        };
+        let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "submit_proposal");
+        assert_eq!(turn.tool_calls[0].arguments["slug"], "sample");
     }
 
     #[tokio::test]

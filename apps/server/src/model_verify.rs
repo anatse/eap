@@ -172,7 +172,9 @@ pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compat
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ProposalProbe {
     pub ok: bool,
-    /// Why it is not ok: the platform's own problem codes, or `no_submit_call` with what the model said.
+    /// The endpoint was temporarily unable to serve a request; this is not evidence that the model is incapable.
+    pub temporarily_unavailable: bool,
+    /// Why it is not ok: platform problem codes, with safe diagnostics only.
     pub problems: Vec<Value>,
 }
 
@@ -192,10 +194,20 @@ fn fixture_prompt() -> String {
 }
 
 /// The `submit_proposal` call in a streamed reply: native, or (for the JSON profile) as an object in the text.
-fn submitted_arguments(body: &str, json_mode: bool) -> (Option<Value>, String) {
+#[derive(Default)]
+struct ProposalCallDiagnostics {
+    finish_reason: Option<String>,
+    tool_names: Vec<String>,
+    argument_sizes: Vec<usize>,
+    refusal: bool,
+}
+
+fn submitted_arguments(body: &str, json_mode: bool) -> (Option<Value>, ProposalCallDiagnostics) {
     let mut content = String::new();
     let mut arguments = String::new();
+    let mut structured_arguments = None;
     let mut named = false;
+    let mut diagnostics = ProposalCallDiagnostics::default();
     for line in body.lines() {
         let Some(data) = line.strip_prefix("data:") else { continue };
         let data = data.trim();
@@ -205,32 +217,47 @@ fn submitted_arguments(body: &str, json_mode: bool) -> (Option<Value>, String) {
         let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
         for choice in chunk["choices"].as_array().into_iter().flatten() {
             let delta = &choice["delta"];
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                diagnostics.finish_reason = Some(reason.to_owned());
+            }
+            diagnostics.refusal |= delta.get("refusal").is_some_and(|value| !value.is_null() && value != "");
             if let Some(text) = delta["content"].as_str() {
                 content.push_str(text);
             }
             for call in delta["tool_calls"].as_array().into_iter().flatten() {
-                if call["function"]["name"].as_str() == Some("submit_proposal") {
+                let name = call["function"]["name"].as_str();
+                if let Some(name) = name {
+                    if !diagnostics.tool_names.iter().any(|known| known == name) {
+                        diagnostics.tool_names.push(name.to_owned());
+                    }
+                }
+                if name == Some("submit_proposal") {
                     named = true;
                 }
-                if let Some(fragment) = call["function"]["arguments"].as_str() {
-                    arguments.push_str(fragment);
+                if let Some(value) = call["function"].get("arguments").filter(|value| !value.is_null()) {
+                    diagnostics.argument_sizes.push(value.as_str().map_or_else(|| value.to_string().len(), str::len));
+                    if let Some(fragment) = value.as_str() {
+                        arguments.push_str(fragment);
+                    } else if value.is_object() {
+                        structured_arguments = Some(value.clone());
+                    }
                 }
             }
         }
     }
     if !json_mode && named {
-        return (serde_json::from_str(&arguments).ok(), content);
+        return (structured_arguments.or_else(|| serde_json::from_str(&arguments).ok()), diagnostics);
     }
     if json_mode {
         for (start, _) in content.match_indices('{') {
             let Some(Ok(value)) = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Value>().next() else { continue };
             let name = value.get("name").or_else(|| value.get("function")).and_then(Value::as_str);
             if name == Some("submit_proposal") {
-                return (value.get("arguments").cloned().map(|args| if let Some(text) = args.as_str() { serde_json::from_str(text).unwrap_or(Value::Null) } else { args }), content);
+                return (value.get("arguments").cloned().map(|args| if let Some(text) = args.as_str() { serde_json::from_str(text).unwrap_or(Value::Null) } else { args }), diagnostics);
             }
         }
     }
-    (None, content)
+    (None, diagnostics)
 }
 
 /// What a proposal the model wrote is held to: the same checks as a real submission, against the fixture.
@@ -258,6 +285,7 @@ pub struct RepeatedProposalProbe {
     pub ok: bool,
     pub required: u32,
     pub passed: u32,
+    pub temporarily_unavailable: bool,
     /// The problems of the first check that failed; empty when all passed.
     pub problems: Vec<Value>,
 }
@@ -271,17 +299,17 @@ pub async fn probe_proposal_repeated(base_url: &str, api_key: Option<&str>, mode
     for _ in 0..required {
         let attempt = probe_proposal(base_url, api_key, model_id, compatibility_profile, notes, timeout).await;
         if !attempt.ok {
-            return RepeatedProposalProbe { ok: false, required, passed, problems: attempt.problems };
+            return RepeatedProposalProbe { ok: false, required, passed, temporarily_unavailable: attempt.temporarily_unavailable, problems: attempt.problems };
         }
         passed += 1;
     }
-    RepeatedProposalProbe { ok: true, required, passed, problems: Vec::new() }
+    RepeatedProposalProbe { ok: true, required, passed, temporarily_unavailable: false, problems: Vec::new() }
 }
 
 /// `notes` are the administrator's notes for this deployment (`skills.notes`), given to the model
 /// exactly as the propose worker gives them: how a model is coaxed is a setting, not a build.
 pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, timeout: Duration) -> ProposalProbe {
-    let not_admitted = |code: &str, detail: String| ProposalProbe { ok: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})] };
+    let not_admitted = |code: &str, detail: String| ProposalProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})] };
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(client) => client,
         Err(error) => return not_admitted("endpoint_unreachable", clip(&error.to_string())),
@@ -302,24 +330,44 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
     if let Some(tool_choice) = agent_controller_core::propose::tool_choice(json_mode) {
         request["tool_choice"] = tool_choice;
     }
-    let mut builder = client.post(format!("{}/chat/completions", base_url.trim_end_matches('/'))).json(&request);
-    if let Some(key) = api_key {
-        builder = builder.bearer_auth(key);
+    let mut response = None;
+    for attempt in 0..3 {
+        let mut builder = client.post(format!("{}/chat/completions", base_url.trim_end_matches('/'))).json(&request);
+        if let Some(key) = api_key { builder = builder.bearer_auth(key); }
+        let current = match builder.send().await {
+            Ok(response) => response,
+            Err(error) => return not_admitted("endpoint_unreachable", format!("the endpoint could not be reached: {}", clip(&error.to_string()))),
+        };
+        if current.status().is_success() {
+            response = Some(current);
+            break;
+        }
+        let status = current.status();
+        if !matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504) {
+            return not_admitted("endpoint_refused", format!("POST /chat/completions answered HTTP {}", status.as_u16()));
+        }
+        if attempt == 2 {
+            let detail = format!("provider temporarily unavailable (HTTP {} after 3 attempts)", status.as_u16());
+            return ProposalProbe { ok: false, temporarily_unavailable: true, problems: vec![json!({"code": "temporarily_unavailable", "subject": "", "detail": detail})] };
+        }
+        let retry_after = current.headers().get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok()).map(|secs| Duration::from_secs(secs.min(1)));
+        drop(current);
+        tokio::time::sleep(retry_after.unwrap_or_else(|| Duration::from_millis(100 * (attempt + 1)))).await;
     }
-    let response = match builder.send().await {
-        Ok(response) => response,
-        Err(error) => return not_admitted("endpoint_unreachable", format!("the endpoint could not be reached: {}", clip(&error.to_string()))),
-    };
-    if !response.status().is_success() {
-        return not_admitted("endpoint_refused", format!("POST /chat/completions answered HTTP {}", response.status().as_u16()));
-    }
+    let Some(response) = response else { return not_admitted("endpoint_refused", "provider request did not return a response".into()); };
     let body = response.text().await.unwrap_or_default();
-    let (arguments, said) = submitted_arguments(&body, json_mode);
+    let (arguments, diagnostics) = submitted_arguments(&body, json_mode);
     let Some(arguments) = arguments.filter(Value::is_object) else {
-        return not_admitted("no_submit_call", format!("the model did not call submit_proposal with arguments; it said: {}", clip(&said)));
+        let detail = json!({
+            "finish_reason": diagnostics.finish_reason,
+            "tool_names": diagnostics.tool_names,
+            "argument_sizes": diagnostics.argument_sizes,
+            "refusal": diagnostics.refusal,
+        }).to_string();
+        return not_admitted("no_submit_call", format!("the model did not submit a valid proposal; safe response metadata: {detail}"));
     };
     let problems = hold_to_the_fixture(&arguments);
-    ProposalProbe { ok: problems.is_empty(), problems }
+    ProposalProbe { ok: problems.is_empty(), temporarily_unavailable: false, problems }
 }
 
 #[cfg(test)]
@@ -511,7 +559,7 @@ pub(crate) mod tests {
         let result = probe_proposal_repeated(&url, None, "m", "openai-chat-completions-v1", None, 3, T).await;
         assert!(!result.ok);
         assert_eq!((result.passed, result.required), (1, 3));
-        assert_eq!(codes(&ProposalProbe { ok: false, problems: result.problems }), vec!["no_submit_call".to_string()]);
+        assert_eq!(codes(&ProposalProbe { ok: false, temporarily_unavailable: false, problems: result.problems }), vec!["no_submit_call".to_string()]);
         assert_eq!(asked.load(Ordering::SeqCst), 2, "no third question after the failure");
     }
 
@@ -532,14 +580,56 @@ pub(crate) mod tests {
         assert!(result.problems.is_empty());
     }
 
+    #[tokio::test]
+    async fn a_transient_rate_limit_is_retried_and_object_arguments_are_accepted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let calls = calls.clone();
+            Router::new().route("/v1/chat/completions", post(move || {
+                let calls = calls.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::TOO_MANY_REQUESTS, "busy").into_response()
+                    } else {
+                        let frame = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"submit_proposal","arguments":valid_arguments()}}]}}]});
+                        ([("content-type", "text/event-stream")], format!("data: {frame}\n\ndata: [DONE]\n\n")).into_response()
+                    }
+                }
+            }))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
+        assert!(result.ok, "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
     /// The trap of task 3.2: a model that lists and chats is not a model that can write a proposal.
     #[tokio::test]
-    async fn a_model_that_lists_and_chats_but_writes_no_proposal_is_not_admitted_and_its_words_are_shown() {
+    async fn no_submit_diagnostic_contains_metadata_but_never_model_prose() {
         let url = serve(behaviour(&["m"], Some(sse(&[json!({"content": "Sure! Here is a plan: first, add a field."})])))).await;
         let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
         assert!(!result.ok);
         assert_eq!(codes(&result), vec!["no_submit_call".to_string()]);
-        assert!(result.problems[0]["detail"].as_str().unwrap().contains("Here is a plan"), "{result:?}");
+        let detail = result.problems[0]["detail"].as_str().unwrap();
+        assert!(detail.contains("finish_reason") && detail.contains("tool_names") && detail.contains("argument_sizes"), "{result:?}");
+        assert!(!detail.contains("Here is a plan"), "model prose must not be exposed: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn no_submit_diagnostic_reports_only_safe_stream_metadata() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"refusal\":\"private refusal text\",\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"other_tool\",\"arguments\":\"SECRET ARGUMENTS\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ).to_owned();
+        let url = serve(behaviour(&["m"], Some(body))).await;
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
+        let detail = result.problems[0]["detail"].as_str().unwrap();
+        assert!(detail.contains("tool_calls") && detail.contains("other_tool") && detail.contains("argument_sizes") && detail.contains("true"), "{detail}");
+        assert!(!detail.contains("private refusal text") && !detail.contains("SECRET ARGUMENTS"), "sensitive model output leaked: {detail}");
     }
 
     #[tokio::test]
@@ -576,8 +666,10 @@ pub(crate) mod tests {
         assert!(!gone.ok && codes(&gone) == vec!["endpoint_unreachable".to_string()], "{gone:?}");
         let mut refusing = behaviour(&["m"], None);
         refusing.chat_status = 401;
+        let received = refusing.seen_bodies.clone();
         let url = serve(refusing).await;
         let refused = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
         assert!(!refused.ok && refused.problems[0]["detail"].as_str().unwrap().contains("401"), "{refused:?}");
+        assert_eq!(received.lock().unwrap().len(), 1, "permanent authorization failures must not be retried");
     }
 }

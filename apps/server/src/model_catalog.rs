@@ -581,6 +581,8 @@ async fn provider_key(state: &AppState, org_id: Uuid, provider: &Value) -> Resul
 #[derive(Serialize)]
 pub struct AdmissionResponse {
     pub role: &'static str,
+    /// Result of the most recent probe; a temporary provider outage does not revoke a prior admission.
+    pub status: &'static str,
     pub admitted: bool,
     pub problems: Value,
     /// How many valid proposals the deployment had to write in a row, and how many it wrote.
@@ -637,11 +639,17 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
         PROBE_TIMEOUT,
     )
     .await;
+    let status = if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
     let problems = Value::Array(result.problems);
-    let checked_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-        "INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed) VALUES ($1, $2, 'propose', $3, $4, $5, $6, $7) \
-         ON CONFLICT (entity_id, config_hash, role) DO UPDATE SET ok = EXCLUDED.ok, problems = EXCLUDED.problems, checked_by = EXCLUDED.checked_by, required = EXCLUDED.required, passed = EXCLUDED.passed, checked_at = now() \
-         RETURNING checked_at",
+    let (checked_at, admitted, required, passed): (chrono::DateTime<chrono::Utc>, bool, i32, i32) = sqlx::query_as(
+        "INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed, status) VALUES ($1, $2, 'propose', $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (entity_id, config_hash, role) DO UPDATE SET \
+           ok = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.ok ELSE EXCLUDED.ok END, \
+           problems = EXCLUDED.problems, checked_by = EXCLUDED.checked_by, \
+           required = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.required ELSE EXCLUDED.required END, \
+           passed = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.passed ELSE EXCLUDED.passed END, \
+           status = EXCLUDED.status, checked_at = now() \
+         RETURNING checked_at, ok, required, passed",
     )
     .bind(entity.id)
     .bind(&hash)
@@ -650,11 +658,12 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     .bind(&claims.subject)
     .bind(result.required as i32)
     .bind(result.passed as i32)
+    .bind(status)
     .fetch_one(&state.db_pool)
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    record(&state, entity.org_id, Some(&entity), if result.ok { "admitted_propose" } else { "admission_refused_propose" }, &claims.subject).await;
-    Ok(Json(AdmissionResponse { role: "propose", admitted: result.ok, problems, required: result.required, passed: result.passed, checked_at, checked_by: claims.subject, note }))
+    record(&state, entity.org_id, Some(&entity), match status { "admitted" => "admitted_propose", "temporarily_unavailable" => "admission_probe_unavailable_propose", _ => "admission_refused_propose" }, &claims.subject).await;
+    Ok(Json(AdmissionResponse { role: "propose", status, admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note }))
 }
 
 /// The standing admission of a deployment's current configuration, if any.
@@ -667,14 +676,14 @@ pub async fn propose_admission(State(state): State<AppState>, headers: HeaderMap
     }
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
-    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String, i32, i32)> =
-        sqlx::query_as("SELECT ok, problems, checked_at, checked_by, required, passed FROM catalog_role_admission WHERE entity_id = $1 AND config_hash = $2 AND role = 'propose'")
+    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String, i32, i32, String)> =
+        sqlx::query_as("SELECT ok, problems, checked_at, checked_by, required, passed, status FROM catalog_role_admission WHERE entity_id = $1 AND config_hash = $2 AND role = 'propose'")
             .bind(entity.id)
             .bind(&hash)
             .fetch_optional(&state.db_pool)
             .await
             .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed)| AdmissionResponse { role: "propose", admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None })))
+    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "propose", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None })))
 }
 
 /// Deployments (by entity id) admitted to `propose` for their current

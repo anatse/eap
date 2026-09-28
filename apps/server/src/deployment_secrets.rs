@@ -7,7 +7,6 @@ use auth::authz::{Action, Resource};
 use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, SecretId};
-use secrets::SecretValue;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
