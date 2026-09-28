@@ -822,7 +822,8 @@ mod managed_retry_tests {
     use super::*;
     use metadata::{
         AgentRunRepository, AgentRunStatus, AgentRunUsageReport, AgentTaskPriority,
-        NewAgentRun, PostgresAgentRunRepository, PostgresAgentTaskRepository,
+        AgentTaskRepository, NewAgentRun, PostgresAgentRunRepository,
+        PostgresAgentTaskRepository,
     };
     use sqlx::PgPool;
 
