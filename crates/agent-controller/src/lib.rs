@@ -890,6 +890,12 @@ pub fn build_run_grant(
     })
 }
 
+/// Returns the next one-based managed attempt, if the current profile still has budget.
+/// `attempt` and `max_attempts` are one-based counts from the persisted profile.
+pub fn next_managed_attempt(attempt: u32, max_attempts: u32) -> Option<u32> {
+    (attempt > 0 && max_attempts > 0 && attempt < max_attempts).then(|| attempt + 1)
+}
+
 pub fn build_job_spec(
     operation_key: &str,
     selection: &ProfileSelection,
