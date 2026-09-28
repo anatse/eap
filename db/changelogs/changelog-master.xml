@@ -164,4 +164,5 @@
     <include file="0147-managed-job-retry.sql" relativeToChangelogFile="true"/>
     <include file="0148-managed-job-retry-finished.sql" relativeToChangelogFile="true"/>
     <include file="0149-managed-job-retry-escalation.sql" relativeToChangelogFile="true"/>
+    <include file="0150-repo-agent-run-action-budget.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

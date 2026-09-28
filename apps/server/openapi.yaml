@@ -935,6 +935,84 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks `admin` on this repository.
+  /repos/{id}/agent-run-action-budget:
+    get:
+      operationId: getAgentRunActionBudget
+      summary: Get repository overrides and effective deployment-inherited Agent Run action budgets.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Configured nullable overrides and resolved effective values.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentRunActionBudgetResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+    put:
+      operationId: setAgentRunActionBudget
+      summary: Replace repository overrides; null or omitted values inherit deployment defaults.
+      description: Requires `admin` on the repository. Zero is stored as an explicit override; enforcement semantics are applied by task 1.2.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetAgentRunActionBudgetRequest"
+      responses:
+        "200":
+          description: Updated configured and effective values.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentRunActionBudgetResponse"
+        "400":
+          description: An override is negative.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+    delete:
+      operationId: clearAgentRunActionBudget
+      summary: Clear repository overrides and inherit deployment defaults.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Repository overrides removed.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
   /repos/{id}/default-reviewers:
     get:
       operationId: listDefaultReviewers
@@ -4851,6 +4929,62 @@ components:
           type: string
           nullable: true
           description: Set only when source is "organization" -- the ltree path of the organization ancestor that set it.
+    SetAgentRunActionBudgetRequest:
+      type: object
+      properties:
+        low_actions:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+          description: Null or omitted inherits the deployment default; zero is an explicit override.
+        medium_actions:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        high_actions:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+    AgentRunActionBudgetResponse:
+      type: object
+      required: [repo_id, low_actions, medium_actions, high_actions, effective_low_actions, effective_medium_actions, effective_high_actions, low_source, medium_source, high_source]
+      properties:
+        repo_id:
+          type: string
+          format: uuid
+        low_actions:
+          type: integer
+          format: int64
+          nullable: true
+        medium_actions:
+          type: integer
+          format: int64
+          nullable: true
+        high_actions:
+          type: integer
+          format: int64
+          nullable: true
+        effective_low_actions:
+          type: integer
+          format: int64
+        effective_medium_actions:
+          type: integer
+          format: int64
+        effective_high_actions:
+          type: integer
+          format: int64
+        low_source:
+          type: string
+          enum: [repository, deployment]
+        medium_source:
+          type: string
+          enum: [repository, deployment]
+        high_source:
+          type: string
+          enum: [repository, deployment]
     CreateMirrorRequest:
       type: object
       required: [remote_url]
