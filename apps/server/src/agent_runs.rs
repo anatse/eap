@@ -808,7 +808,8 @@ pub async fn create_agent_run(
             return error_response(Error::Other(format!("failed to serialize Agent Run risk decision: {error}")));
         }
     };
-    if let Err(error) = sqlx::query(
+    if !replayed {
+        if let Err(error) = sqlx::query(
         "INSERT INTO agent_run_policy_decision (id, agent_run_id, policy_version, risk_class, facts, decision) VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(policy_decision_id)
@@ -822,6 +823,7 @@ pub async fn create_agent_run(
     {
         let _ = auth::pat::revoke(&state.db_pool, grant.id, &subject).await;
         return error_response(Error::Other(format!("failed to persist Agent Run risk policy decision: {error}")));
+    }
     }
     let run = match state
         .agent_runs
