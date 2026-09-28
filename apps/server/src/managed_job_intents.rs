@@ -464,9 +464,20 @@ pub async fn list_due(State(state): State<AppState>, headers: HeaderMap) -> Resp
 
 
 #[derive(Debug, Deserialize)]
+pub struct RetryEscalationProfile {
+    pub profile_id: String,
+    pub profile_version: u32,
+    pub max_attempts: u32,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ReserveManagedRetryRequest {
     pub expected_run_id: Uuid,
     pub max_attempts: u32,
+    #[serde(default)]
+    pub escalation_depth: u32,
+    #[serde(default)]
+    pub escalation_profile: Option<RetryEscalationProfile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -488,6 +499,10 @@ pub struct ManagedJobRetryResponse {
     pub operation_key: String,
     pub profile_id: String,
     pub profile_version: u32,
+    pub profile_attempt: i32,
+    pub escalation_level: i32,
+    pub root_profile_id: String,
+    pub root_profile_version: u32,
     pub state: String,
     pub last_error: Option<String>,
 }
@@ -510,6 +525,10 @@ struct RetryRow {
     operation_key: String,
     profile_id: String,
     profile_version: i32,
+    profile_attempt: i32,
+    escalation_level: i32,
+    root_profile_id: String,
+    root_profile_version: i32,
     state: String,
     last_error: Option<String>,
 }
