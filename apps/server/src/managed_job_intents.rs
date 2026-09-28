@@ -650,6 +650,18 @@ async fn reserve_retry_in_db(
     .fetch_one(&mut *tx)
     .await
     .map_err(|error| Error::Other(error.to_string()))?;
+    // The terminal parent is no longer due once its successor reservation is
+    // committed. Keep only the newest attempt eligible for reconciliation.
+    sqlx::query(
+        "UPDATE managed_job_retry
+            SET state = 'finished', updated_at = now()
+          WHERE intent_id = $1 AND child_run_id = $2 AND state = 'job_created'",
+    )
+    .bind(intent_id)
+    .bind(expected_run_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| Error::Other(error.to_string()))?;
     sqlx::query(
         "UPDATE managed_job_intent
             SET state = 'blocked', last_error = 'managed retry is tracked by the durable retry ledger',
