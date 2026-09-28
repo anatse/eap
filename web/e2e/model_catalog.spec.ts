@@ -45,4 +45,4 @@ test("provider slug is validated before a key is stored and the provider list us
   const providerRow = page.locator("li", { hasText: "OpenRouter" });
   await expect(providerRow).toBeVisible();
   await expect(providerRow.getByText("openrouter", { exact: true })).toBeVisible();
-}
+});
