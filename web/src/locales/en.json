@@ -1337,6 +1337,7 @@
     "edit_runtime": "Edit runtime",
     "slug": "Identifier",
     "slug_hint": "Lowercase letters, digits and dashes; cannot be changed later.",
+    "slug_invalid": "Use 1–63 lowercase letters, digits or dashes; the first character must be a letter or digit.",
     "display_name": "Name",
     "profile_purpose": "Profile purpose",
     "profile_capabilities": "Capabilities (comma-separated)",
