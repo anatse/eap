@@ -363,18 +363,14 @@ impl OpenAiCompatibleAdapter {
         })
     }
 
-    async fn stream_chat(&self, messages: &[Value], tools: &[Value]) -> Result<AssistantTurn> {
+    async fn stream_chat(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
+        let mut request = json!({"model": self.model, "messages": messages, "tools": tools, "stream": true, "stream_options": { "include_usage": true }});
+        if let Some(tool_choice) = tool_choice { request["tool_choice"] = tool_choice; }
         let response = self
             .client
             .post(&self.url)
             .bearer_auth(&self.api_key)
-            .json(&json!({
-                "model": self.model,
-                "messages": messages,
-                "tools": tools,
-                "stream": true,
-                "stream_options": { "include_usage": true }
-            }))
+            .json(&request)
             .send()
             .await
             .context("send OpenAI-compatible chat request")?;
@@ -915,7 +911,7 @@ impl Worker {
         let mut changed = false;
         for round in 0..MAX_MODEL_ROUNDS {
             self.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
-            let turn = self.model.stream_chat(&messages, &tools).await?;
+            let turn = self.model.stream_chat(&messages, &tools, None).await?;
             if !turn.text.is_empty() {
                 self.emit(HarnessEvent::ModelText {
                     text: turn.text.clone(),
@@ -2016,7 +2012,7 @@ mod tests {
             history_max_chars: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
-        let turn = adapter.stream_chat(&[], &[]).await.unwrap();
+        let turn = adapter.stream_chat(&[], &[], None).await.unwrap();
 
         assert_eq!(turn.text, "hello world");
         assert_eq!(turn.usage.unwrap().total_tokens, Some(7));
@@ -2065,7 +2061,7 @@ mod tests {
             history_max_chars: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
-        let turn = adapter.stream_chat(&[], &[]).await.unwrap();
+        let turn = adapter.stream_chat(&[], &[], None).await.unwrap();
 
         assert!(turn.text.is_empty());
         assert_eq!(turn.tool_calls.len(), 1);

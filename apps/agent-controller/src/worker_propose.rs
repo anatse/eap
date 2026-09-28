@@ -31,7 +31,6 @@ fn propose_mcp_tool_allowed(name: &str) -> bool {
 /// Arguments the worker sets itself, on every call of these tools, whatever the model sent.
 const WORKER_OWNED: &[&str] = &["repo_id", "session_id", "agent_run_id", "client_event_id", "repository_change_id", "agent_task_id", "system_id"];
 
-const PROPOSE_MAX_ROUNDS: usize = 20;
 const PROPOSE_MAX_TOOL_OUTPUT_CHARS: usize = 6000;
 
 /// What the model is shown for one tool: the explore compaction (first sentence, types only),
@@ -47,6 +46,7 @@ fn compact_propose_tool(tool: Value) -> Value {
     compact
 }
 
+#[cfg(test)]
 fn propose_system_prompt() -> &'static str {
     "You write the OpenSpec change that implements an approved conversation, for one repository. \
      Work in this order. (1) Call get_working_agreement for artifact types proposal, specs and tasks and follow what it says about language and format. \
@@ -77,11 +77,8 @@ fn object_arguments(arguments: &Value) -> Value {
 
 /// The rules above, then the administrator's notes for this deployment (`skills.notes`): how a
 /// particular model is coaxed into the format is a setting of its deployment, not a build.
-fn system_prompt_with_notes(notes: Option<&str>) -> String {
-    match notes.map(str::trim).filter(|n| !n.is_empty()) {
-        Some(notes) => format!("{}\n\nNotes for this model from its administrator:\n{notes}", propose_system_prompt()),
-        None => propose_system_prompt().to_owned(),
-    }
+fn system_prompt_with_notes(notes: Option<&str>, json_content_mode: bool) -> String {
+    agent_controller_core::propose::system_prompt(notes, json_content_mode)
 }
 
 fn propose_user_prompt(context: &Value) -> String {
@@ -142,7 +139,8 @@ impl Worker {
             .clone();
         let session_id = context["session_id"].as_str().context("the proposal context names no session")?.to_owned();
 
-        let mut messages = vec![json!({ "role": "system", "content": system_prompt_with_notes(self.config.skills.as_ref().and_then(|profile| profile.notes.as_deref())) }), json!({ "role": "user", "content": propose_user_prompt(&context) })];
+        let json_content_mode = self.config.model_tool_call_mode == ModelToolCallMode::OllamaJsonContent;
+        let mut messages = vec![json!({ "role": "system", "content": system_prompt_with_notes(self.config.skills.as_ref().and_then(|profile| profile.notes.as_deref()), json_content_mode) }), json!({ "role": "user", "content": propose_user_prompt(&context) })];
         let mut usage: Option<Usage> = None;
         let mut nudges = 0usize;
         let mut last_words = String::new();
@@ -150,9 +148,9 @@ impl Worker {
         let mut challenged = false;
         // The last tool call, when it failed: what the reminder to a model that fell silent should name.
         let mut last_failure: Option<(String, String)> = None;
-        for round in 1..=PROPOSE_MAX_ROUNDS {
+        for round in 1..=agent_controller_core::propose::MAX_ROUNDS {
             self.emit(HarnessEvent::ModelTurnStarted { round });
-            let turn = match self.model.stream_chat(&messages, &tools).await {
+            let turn = match self.model.stream_chat(&messages, &tools, agent_controller_core::propose::tool_choice(json_content_mode)).await {
                 Ok(turn) => turn,
                 Err(error) => {
                     self.report_propose_terminal("failed", "the model endpoint failed before a proposal was written", "model_endpoint_failed", &usage).await.ok();
@@ -184,10 +182,7 @@ impl Worker {
                 if nudges < allowed {
                     nudges += 1;
                     messages.push(json!({ "role": "assistant", "content": turn.text }));
-                    let reminder = match &last_failure {
-                        Some((tool, error)) => format!("Plain text is not a proposal. Your call to {tool} failed: {error} Call {tool} again with corrected arguments, then finish with submit_proposal."),
-                        None => "Plain text is not a proposal. Finish with one call to submit_proposal, or with request_proposal_input if the conversation does not say enough.".to_owned(),
-                    };
+                    let reminder = agent_controller_core::propose::no_tool_nudge(last_failure.as_ref().map(|(tool, error)| (tool.as_str(), error.as_str())));
                     messages.push(json!({ "role": "user", "content": reminder }));
                     continue;
                 }
@@ -296,9 +291,9 @@ impl Worker {
                 messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
             }
         }
-        self.report_propose_terminal("failed", &format!("no proposal was written within {PROPOSE_MAX_ROUNDS} rounds"), "no_proposal", &usage).await.ok();
+        self.report_propose_terminal("failed", &format!("no proposal was written within {} rounds", agent_controller_core::propose::MAX_ROUNDS), "no_proposal", &usage).await.ok();
         self.emit(HarnessEvent::Finished { outcome: "no_proposal".into() });
-        bail!("no proposal was written within {PROPOSE_MAX_ROUNDS} rounds")
+        bail!("no proposal was written within {} rounds", agent_controller_core::propose::MAX_ROUNDS)
     }
 }
 
@@ -471,6 +466,7 @@ mod tests {
         assert!(position("get_proposal_context") < position("get_file_content"), "{order:?}");
         let user = requests.lock().unwrap()[0]["messages"][1]["content"].as_str().unwrap().to_owned();
         assert!(user.contains("message:1 human: Show the model under an answer") && user.contains("Write the proposal for the model display"), "{user}");
+        assert_eq!(requests.lock().unwrap()[0]["tool_choice"], "required", "the native propose loop cannot accept a prose-only turn");
         // The identifiers are the worker's, whatever the model sent.
         let submitted = &arguments_of(&calls, "submit_proposal")[0];
         assert_eq!((submitted["repo_id"].as_str(), submitted["session_id"].as_str(), submitted["agent_run_id"].as_str(), submitted["client_event_id"].as_str()), (Some("repo-1"), Some("session-9"), Some("run-1"), Some("proposal:run-1")), "{submitted}");
@@ -780,10 +776,10 @@ mod tests {
 
     #[test]
     fn the_notes_of_the_deployment_follow_the_rules_and_an_empty_note_adds_nothing() {
-        let with = system_prompt_with_notes(Some("  End every task line with the trap.  "));
+        let with = system_prompt_with_notes(Some("  End every task line with the trap.  "), false);
         assert!(with.starts_with(propose_system_prompt()) && with.ends_with("Notes for this model from its administrator:\nEnd every task line with the trap."), "{with}");
-        assert_eq!(system_prompt_with_notes(None), propose_system_prompt());
-        assert_eq!(system_prompt_with_notes(Some("   ")), propose_system_prompt());
+        assert_eq!(system_prompt_with_notes(None, false), propose_system_prompt());
+        assert_eq!(system_prompt_with_notes(Some("   "), false), propose_system_prompt());
     }
 
     #[test]
