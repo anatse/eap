@@ -1087,7 +1087,21 @@
     "path_policy_save": "Save override",
     "path_policy_saving": "Saving…",
     "path_policy_reset": "Reset to default",
-    "path_policy_resetting": "Resetting…"
+    "path_policy_resetting": "Resetting…",
+    "action_budget_title": "Agent Run action budget",
+    "action_budget_desc": "Set per-repository action limits by risk class. Leave a field blank to inherit the deployment limit.",
+    "action_budget_zero_note": "A value of 0 means unlimited for that risk class only; authorization, path rules, sandbox checks, required checks, and human approval still apply.",
+    "action_budget_low": "LOW-risk actions",
+    "action_budget_medium": "MEDIUM-risk actions",
+    "action_budget_high": "HIGH-risk actions",
+    "action_budget_effective": "Effective limit: {{count}}",
+    "action_budget_source": "Source: {{source}}",
+    "action_budget_source_repository": "repository override",
+    "action_budget_source_deployment": "deployment default",
+    "action_budget_save": "Save limits",
+    "action_budget_saving": "Saving…",
+    "action_budget_reset": "Reset all to deployment defaults",
+    "action_budget_resetting": "Resetting…"
   },
   "role_bindings_panel": {
     "title": "Role bindings",

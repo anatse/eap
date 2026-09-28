@@ -688,6 +688,20 @@ export interface AgentRunPathPolicy {
   source_org_path?: string;
 }
 
+/// Effective repo-scoped limits and the source of each risk-class value.
+export interface AgentRunActionBudget {
+  repo_id: string;
+  low_actions: number | null;
+  medium_actions: number | null;
+  high_actions: number | null;
+  effective_low_actions: number;
+  effective_medium_actions: number;
+  effective_high_actions: number;
+  low_source: "repository" | "deployment";
+  medium_source: "repository" | "deployment";
+  high_source: "repository" | "deployment";
+}
+
 export interface ContextPackInfo {
   id: string;
   run_id: string;
@@ -2178,6 +2192,26 @@ export async function setAgentRunPathPolicy(repoId: string, allowedPathGlobs: st
 /// default.
 export async function clearAgentRunPathPolicy(repoId: string): Promise<void> {
   await expectOk(await apiMutate(`/repos/${repoId}/agent-run-path-policy`, "DELETE"), "DELETE agent run path policy");
+}
+
+/// Repo action-budget settings. Reads require repository read access; mutations
+/// require repository admin access. Null values inherit deployment defaults.
+export async function getAgentRunActionBudget(repoId: string): Promise<AgentRunActionBudget> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-run-action-budget`), "GET agent run action budget");
+  return (await res.json()) as AgentRunActionBudget;
+}
+
+export async function setAgentRunActionBudget(
+  repoId: string,
+  overrides: Pick<AgentRunActionBudget, "low_actions" | "medium_actions" | "high_actions">,
+): Promise<AgentRunActionBudget> {
+  const res = await apiMutate(`/repos/${repoId}/agent-run-action-budget`, "PUT", overrides);
+  await expectOk(res, "PUT agent run action budget");
+  return (await res.json()) as AgentRunActionBudget;
+}
+
+export async function clearAgentRunActionBudget(repoId: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}/agent-run-action-budget`, "DELETE"), "DELETE agent run action budget");
 }
 
 export async function getAgentRunContextPack(repoId: string, runId: string): Promise<ContextPackInfo> {
