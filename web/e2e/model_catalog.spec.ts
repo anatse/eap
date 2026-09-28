@@ -1,5 +1,7 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE } from "./fixtures";
+
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+const API_BASE = "https://127.0.0.1:8080";
 
 test("provider slug is validated before a key is stored and the provider list uses its display name", async ({ page }) => {
   const suffix = Date.now();
