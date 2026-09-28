@@ -446,6 +446,13 @@ function AdmissionResultDialog({ slug, admission, onClose }: { slug: string; adm
         {admission.diagnostic && <details className="rounded border p-3 text-sm" data-testid="admission-diagnostic">
           <summary className="cursor-pointer font-medium">{t("org_models.admission_diagnostic")}</summary>
           <p className="mt-2 text-xs text-muted-foreground">{t("org_models.admission_diagnostic_meta", { rounds: admission.diagnostic.rounds, finish: admission.diagnostic.finish_reason ?? "unknown" })}</p>
+          {admission.diagnostic.provider_rounds?.map((round, index) => <div key={`${round.round}-${index}`} className="mt-2 rounded bg-muted p-2 text-xs" data-testid="admission-provider-round">
+            <div>{t("org_models.admission_provider_round", { round: round.round, status: round.http_status, generation: round.generation_id ?? "—" })}</div>
+            {round.stream && <div className="text-muted-foreground">{t("org_models.admission_stream_shape", { choices: round.stream.choices, frames: round.stream.frames, fragments: round.stream.tool_call_fragments, reasoning: round.stream.reasoning_chars, fields: round.stream.delta_fields.join(", ") || "—" })}</div>}
+            {round.usage !== undefined && <pre className="whitespace-pre-wrap break-words">{t("org_models.admission_usage", { usage: JSON.stringify(round.usage) })}</pre>}
+            {round.provider_error && <div className="text-destructive">{round.provider_error}</div>}
+            {round.stream_error && <div className="text-destructive">{round.stream_error}</div>}
+          </div>)}
           {admission.diagnostic.response_text && <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2 text-xs">{admission.diagnostic.response_text}</pre>}
           {admission.diagnostic.tool_calls.map((call, index) => <div key={`${call.name}-${index}`} className="mt-2">
             <div className="font-mono text-xs">{call.name}</div>

@@ -1453,6 +1453,9 @@
     "propose_checks": "{{passed}} из {{required}}",
     "admission_checks": "Валидных предложений подряд: {{passed}} из {{required}}. Допуск даётся, только если валидны все.",
     "admission_diagnostic": "Фрагмент ответа модели этого запуска",
-    "admission_diagnostic_meta": "Раундов: {{rounds}}; finish_reason: {{finish}}. Фрагмент показывается только здесь и не сохраняется."
+    "admission_diagnostic_meta": "Раундов: {{rounds}}; finish_reason: {{finish}}. Фрагмент показывается только здесь и не сохраняется.",
+    "admission_provider_round": "Раунд {{round}} · HTTP {{status}} · generation {{generation}}",
+    "admission_stream_shape": "choices {{choices}} · кадров {{frames}} · фрагментов tool call {{fragments}} · символов reasoning {{reasoning}} · поля {{fields}}",
+    "admission_usage": "Использование: {{usage}}"
   }
 }
