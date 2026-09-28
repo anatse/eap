@@ -61,6 +61,13 @@ export function isExternalUrl(url: string): boolean {
   return true;
 }
 
+/// Catalog slugs become platform-secret names for a newly entered provider key.
+/// Keep this aligned with the server validation so the form refuses an invalid
+/// value before it can issue a secret write.
+export function isValidCatalogSlug(value: string): boolean {
+  return /^[a-z0-9][a-z0-9-]{0,62}$/.test(value);
+}
+
 const text = (body: Record<string, unknown>, key: string): string => (typeof body[key] === "string" ? (body[key] as string) : "");
 const num = (body: Record<string, unknown>, key: string, fallback: number): number => (typeof body[key] === "number" ? (body[key] as number) : fallback);
 const flag = (body: Record<string, unknown>, key: string): boolean => body[key] === true;
@@ -358,7 +365,8 @@ function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, 
     <li className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-sm">
       <div className="min-w-0">
         <div className="flex items-center gap-2">
-          <span className="font-mono font-medium">{entity.slug}</span>
+          <span className="font-medium">{text(entity.body, "display_name") || entity.slug}</span>
+          {text(entity.body, "display_name") && <span className="font-mono text-xs text-muted-foreground">{entity.slug}</span>}
           {onToggle && <Badge variant={enabled ? "default" : "secondary"}>{enabled ? t("org_models.enabled") : t("org_models.disabled")}</Badge>}
           <span className="text-xs text-muted-foreground">v{entity.version}</span>
         </div>
@@ -654,6 +662,10 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const csv = (value: string) => value.split(",").map((s) => s.trim()).filter(Boolean);
 
   async function save() {
+    if (!editing && !isValidCatalogSlug(slug)) {
+      setError(t("org_models.slug_invalid"));
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -705,7 +717,9 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   }
 
   const validProfileLimits = Number.isInteger(Number(maxAttempts)) && Number(maxAttempts) >= 1 && Number.isInteger(Number(escalationDepth)) && Number(escalationDepth) >= 0 && Number(escalationDepth) <= 1 && Number.isInteger(Number(advisorConsultations)) && Number(advisorConsultations) >= 0;
-  const canSave = !busy && (editing || slug.trim() !== "") && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits)) && (!needsConfirm || confirmExternal);
+  const validSlug = isValidCatalogSlug(slug);
+  const slugInvalid = !editing && slug.length > 0 && !validSlug;
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits)) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -716,7 +730,8 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
         <div className="flex flex-col gap-3">
           {!editing && (
             <Field label={t("org_models.slug")} hint={t("org_models.slug_hint")}>
-              <Input value={slug} onChange={(e) => setSlug(e.target.value.toLowerCase())} placeholder="qwen-explorer" />
+              <Input value={slug} aria-invalid={slugInvalid} onChange={(e) => setSlug(e.target.value.toLowerCase())} placeholder="qwen-explorer" />
+              {slugInvalid && <span className="text-xs text-destructive">{t("org_models.slug_invalid")}</span>}
             </Field>
           )}
 
