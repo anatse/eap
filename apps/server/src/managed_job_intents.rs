@@ -599,18 +599,18 @@ async fn reserve_retry_in_db(
     ).bind(intent_id).bind(expected_run_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     let (profile_attempt, escalation_level, root_profile_id, root_profile_version) =
         prior.unwrap_or((1, 0, current_profile_id.clone(), current_profile_version));
-    if escalation_profile.is_some_and(|profile| {
-        let candidate = profile.profile_id.trim();
-        candidate == current_profile_id || candidate == root_profile_id
-    }) {
-        return Err(Error::InvalidInput("escalation profile must differ from the current and root profiles".into()));
-    }
     let global_attempt: i32 = sqlx::query_scalar("SELECT GREATEST($2, COALESCE(max(attempt), $2)) FROM managed_job_retry WHERE intent_id = $1")
         .bind(intent_id).bind(initial_attempt).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     let next = if profile_attempt < max_attempts as i32 {
         Some((current_profile_id, current_profile_version, profile_attempt + 1, escalation_level))
     } else if escalation_level < escalation_depth as i32 {
-        escalation_profile.map(|p| (p.profile_id.trim().to_owned(), p.profile_version as i32, 1, escalation_level + 1))
+        match escalation_profile {
+            Some(profile) if profile.profile_id.trim() != current_profile_id && profile.profile_id.trim() != root_profile_id => {
+                Some((profile.profile_id.trim().to_owned(), profile.profile_version as i32, 1, escalation_level + 1))
+            }
+            Some(_) => return Err(Error::InvalidInput("escalation profile must differ from the current and root profiles".into())),
+            None => None,
+        }
     } else { None };
     let Some((next_profile_id, next_profile_version, next_profile_attempt, next_escalation)) = next else {
         sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = 'managed retry profile attempt and escalation limits exhausted', updated_at = now() WHERE id = $1 AND repo_id = $2")
