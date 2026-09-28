@@ -613,6 +613,9 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [profileCpu, setProfileCpu] = useState(text(body, "cpu_limit") || "1");
   const [profileMemory, setProfileMemory] = useState(text(body, "memory_limit") || "1Gi");
   const [profileDeadline, setProfileDeadline] = useState(String(num(body, "deadline_seconds", 900)));
+  const [maxAttempts, setMaxAttempts] = useState(String(num(body, "max_attempts", 3)));
+  const [escalationDepth, setEscalationDepth] = useState(String(num(body, "escalation_depth", 1)));
+  const [advisorConsultations, setAdvisorConsultations] = useState(String(num(body, "advisor_consultations_per_attempt", 1)));
   const [baseUrl, setBaseUrl] = useState(text(body, "base_url"));
   const existingRef = body.secret_ref as { store?: string; name?: string } | undefined;
   const [keyMode, setKeyMode] = useState<"new" | "reference">(existingRef && existingRef.store !== "platform" ? "reference" : "new");
@@ -686,7 +689,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
       } else if (kind === "skillset") {
         next = buildSkillset(displayName, skillNotes, skillTools);
       } else if (kind === "profile") {
-        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image_digest: profileImage.trim(), service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline) };
+        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image_digest: profileImage.trim(), service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations) };
       } else {
         const profile = profiles.find((p) => p.slug === profileId);
         next = { profile_id: profileId, profile_version: profile?.version ?? num(body, "profile_version", 1), role, deployment: deploymentSlug, priority: Number(priority), max_concurrency: Number(concurrency), allowed_networks: csv(networks), enabled };
@@ -701,7 +704,8 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
     }
   }
 
-  const canSave = !busy && (editing || slug.trim() !== "") && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "")) && (!needsConfirm || confirmExternal);
+  const validProfileLimits = Number.isInteger(Number(maxAttempts)) && Number(maxAttempts) >= 1 && Number.isInteger(Number(escalationDepth)) && Number(escalationDepth) >= 0 && Number(escalationDepth) <= 1 && Number.isInteger(Number(advisorConsultations)) && Number(advisorConsultations) >= 0;
+  const canSave = !busy && (editing || slug.trim() !== "") && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits)) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -763,6 +767,11 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <Field label={t("org_models.profile_cpu")}><Input value={profileCpu} onChange={(e) => setProfileCpu(e.target.value)} /></Field>
                 <Field label={t("org_models.profile_memory")}><Input value={profileMemory} onChange={(e) => setProfileMemory(e.target.value)} /></Field>
                 <Field label={t("org_models.profile_deadline")}><Input type="number" min={1} value={profileDeadline} onChange={(e) => setProfileDeadline(e.target.value)} /></Field>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <Field label={t("org_models.profile_max_attempts")}><Input type="number" min={1} step={1} value={maxAttempts} onChange={(e) => setMaxAttempts(e.target.value)} /></Field>
+                <Field label={t("org_models.profile_escalation_depth")}><Input type="number" min={0} max={1} step={1} value={escalationDepth} onChange={(e) => setEscalationDepth(e.target.value)} /></Field>
+                <Field label={t("org_models.profile_advisor_consultations")}><Input type="number" min={0} step={1} value={advisorConsultations} onChange={(e) => setAdvisorConsultations(e.target.value)} /></Field>
               </div>
               <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={profileReady} onChange={(e) => setProfileReady(e.target.checked)} />{t("org_models.profile_ready")}</label>
               <p className="text-xs text-muted-foreground">{t("org_models.profile_version_note")}</p>

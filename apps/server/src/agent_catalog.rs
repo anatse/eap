@@ -36,6 +36,10 @@ fn number(body: &Value, key: &str) -> u64 {
     body.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
+fn number_or(body: &Value, key: &str, default: u64) -> u64 {
+    body.get(key).and_then(Value::as_u64).unwrap_or(default)
+}
+
 fn strings(body: &Value, key: &str) -> Vec<String> {
     body.get(key).and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
@@ -106,6 +110,9 @@ pub fn build_catalog(
             cpu_limit: text(&e.body, "cpu_limit"),
             memory_limit: text(&e.body, "memory_limit"),
             deadline_seconds: number(&e.body, "deadline_seconds"),
+            max_attempts: number_or(&e.body, "max_attempts", 3) as u32,
+            escalation_depth: number_or(&e.body, "escalation_depth", 1) as u32,
+            advisor_consultations_per_attempt: number_or(&e.body, "advisor_consultations_per_attempt", 1) as u32,
         })
         .collect();
 
@@ -404,6 +411,27 @@ mod tests {
         // The document parses in the controller exactly as before.
         let document = serde_json::to_vec(&catalog).unwrap();
         assert!(DispatchCatalog::from_json(&document).is_ok());
+    }
+
+    #[test]
+    fn profile_iteration_settings_are_in_the_live_catalog_and_change_its_etag() {
+        let before = catalog_after_a_profile_edit();
+        let mut after = before.clone();
+        let profile = after.iter_mut().find(|entity| entity.kind == CatalogKind::Profile).unwrap();
+        profile.version += 1;
+        profile.body["max_attempts"] = json!(5);
+        profile.body["escalation_depth"] = json!(0);
+        profile.body["advisor_consultations_per_attempt"] = json!(2);
+
+        let old_catalog = build_test_catalog(&before, &HashSet::new());
+        let new_catalog = build_test_catalog(&after, &HashSet::new());
+        assert_eq!((old_catalog.profiles[0].max_attempts, old_catalog.profiles[0].escalation_depth, old_catalog.profiles[0].advisor_consultations_per_attempt), (3, 1, 1));
+        assert_eq!((new_catalog.profiles[0].max_attempts, new_catalog.profiles[0].escalation_depth, new_catalog.profiles[0].advisor_consultations_per_attempt), (5, 0, 2));
+        assert_eq!(old_catalog.deployments[0].version, new_catalog.deployments[0].version, "editing the profile does not require a deployment edit");
+        assert_ne!(etag(&before, &HashSet::new(), &HashSet::new()), etag(&after, &HashSet::new(), &HashSet::new()), "the controller's next conditional poll must observe the new profile version");
+        let document = serde_json::to_vec(&new_catalog).unwrap();
+        let parsed = DispatchCatalog::from_json(&document).expect("the live controller accepts the updated profile");
+        assert_eq!(parsed.profiles[0].max_attempts, 5);
     }
 
     #[test]

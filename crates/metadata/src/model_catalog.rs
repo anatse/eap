@@ -163,6 +163,10 @@ struct AssignmentScope {
 
 /// A worker profile: what runs (image), with what limits and isolation. Its id
 /// and version are the entity's slug and version.
+fn default_profile_max_attempts() -> u32 { 3 }
+fn default_profile_escalation_depth() -> u32 { 1 }
+fn default_profile_advisor_consultations_per_attempt() -> u32 { 1 }
+
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,6 +185,12 @@ struct ProfileBody {
     cpu_limit: String,
     memory_limit: String,
     deadline_seconds: u64,
+    #[serde(default = "default_profile_max_attempts")]
+    max_attempts: u32,
+    #[serde(default = "default_profile_escalation_depth")]
+    escalation_depth: u32,
+    #[serde(default = "default_profile_advisor_consultations_per_attempt")]
+    advisor_consultations_per_attempt: u32,
 }
 
 /// Shape-only: the fields are read by serde into a validated type, not by callers.
@@ -317,6 +327,12 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.deadline_seconds == 0 {
                 return Err(invalid("deadline_seconds must be greater than 0"));
+            }
+            if body.max_attempts == 0 {
+                return Err(invalid("max_attempts must be greater than 0"));
+            }
+            if body.escalation_depth > 1 {
+                return Err(invalid("escalation_depth must not exceed 1"));
             }
             Ok(Vec::new())
         }
@@ -813,5 +829,21 @@ mod role_tests {
         }
         let error = validate_body(CatalogKind::Runtime, &runtime("reviewer")).unwrap_err().to_string();
         assert!(error.contains("propose"), "the message lists the roles there are: {error}");
+    }
+
+    /// The profile is the versioned owner of iteration limits; invalid bounds
+    /// are rejected by the same pure validator used by catalog writes.
+    #[test]
+    fn profile_iteration_limits_are_validated() {
+        let valid = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_attempts":3,"escalation_depth":1,"advisor_consultations_per_attempt":1});
+        assert!(validate_body(CatalogKind::Profile, &valid).is_ok());
+
+        let mut no_attempts = valid.clone();
+        no_attempts["max_attempts"] = json!(0);
+        assert!(matches!(validate_body(CatalogKind::Profile, &no_attempts), Err(Error::InvalidInput(_))));
+
+        let mut too_deep = valid;
+        too_deep["escalation_depth"] = json!(2);
+        assert!(matches!(validate_body(CatalogKind::Profile, &too_deep), Err(Error::InvalidInput(_))));
     }
 }
