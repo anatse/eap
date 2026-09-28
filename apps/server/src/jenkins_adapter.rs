@@ -140,8 +140,3 @@ fn actual_versions(actions: &[Action]) -> BTreeMap<String, String> {
         (!key.is_empty() && !value.is_empty()).then_some((key, value))
     }).collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::JenkinsAdapter;
-}

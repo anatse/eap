@@ -414,6 +414,7 @@ function AdmissionBadge({ admission }: { admission: ProposeAdmission | null }) {
   const { t } = useTranslation();
   if (!admission) return <Badge variant="secondary" className="ml-1">{t("org_models.propose_not_admitted_yet")}</Badge>;
   const count = t("org_models.propose_checks", { passed: admission.passed, required: admission.required });
+  if (admission.status === "temporarily_unavailable") return <Badge variant="outline" className="ml-1 border-amber-500 text-amber-700 dark:text-amber-400" title={t("org_models.admission_temporary_detail", { admitted: admission.admitted ? t("org_models.propose_admitted") : t("org_models.propose_not_admitted_yet") })}>{t("org_models.propose_temporarily_unavailable")}</Badge>;
   return admission.admitted ? <Badge className="ml-1" title={count}>{t("org_models.propose_admitted")} · {count}</Badge> : <Badge variant="destructive" className="ml-1" title={count}>{t("org_models.propose_refused")} · {count}</Badge>;
 }
 
@@ -425,9 +426,10 @@ function AdmissionResultDialog({ slug, admission, onClose }: { slug: string; adm
         <DialogHeader>
           <DialogTitle>{t("org_models.admission_of", { slug })}</DialogTitle>
         </DialogHeader>
-        <Alert variant={admission.admitted ? "default" : "destructive"}>
+        <Alert variant={admission.status === "temporarily_unavailable" ? "default" : admission.admitted ? "default" : "destructive"}>
           <AlertCircle />
-          <AlertTitle>{admission.admitted ? t("org_models.admission_passed") : t("org_models.admission_not_passed")}</AlertTitle>
+          <AlertTitle>{admission.status === "temporarily_unavailable" ? t("org_models.admission_temporary") : admission.admitted ? t("org_models.admission_passed") : t("org_models.admission_not_passed")}</AlertTitle>
+          {admission.status === "temporarily_unavailable" && <AlertDescription>{t("org_models.admission_temporary_detail", { admitted: admission.admitted ? t("org_models.propose_admitted") : t("org_models.propose_not_admitted_yet") })}</AlertDescription>}
         </Alert>
         <p className="text-sm" data-testid="admission-checks">{t("org_models.admission_checks", { passed: admission.passed, required: admission.required })}</p>
         <ul className="flex flex-col gap-2 text-sm" data-testid="admission-problems">

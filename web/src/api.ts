@@ -3283,6 +3283,7 @@ export interface ProposeProblem {
 /// Whether a deployment may write proposals (`agent-authored-proposal`, REQ-AAP-008).
 export interface ProposeAdmission {
   role: string;
+  status: "admitted" | "refused" | "temporarily_unavailable";
   admitted: boolean;
   problems: ProposeProblem[];
   /// Valid proposals in a row the deployment had to write, and how many it wrote.
