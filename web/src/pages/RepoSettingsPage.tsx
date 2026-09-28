@@ -2,7 +2,18 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, Plus, Settings as SettingsIcon, Shield, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
-import { clearAgentRunPathPolicy, deleteRepo, getAgentRunPathPolicy, getRepo, setAgentRunPathPolicy, type AgentRunPathPolicy } from "@/api";
+import {
+  clearAgentRunActionBudget,
+  clearAgentRunPathPolicy,
+  deleteRepo,
+  getAgentRunActionBudget,
+  getAgentRunPathPolicy,
+  getRepo,
+  setAgentRunActionBudget,
+  setAgentRunPathPolicy,
+  type AgentRunActionBudget,
+  type AgentRunPathPolicy,
+} from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -118,6 +129,7 @@ export function RepoSettingsPage() {
         </Alert>
       )}
 
+      <AgentRunActionBudgetSection repoId={repoId} />
       <AgentRunPathPolicySection repoId={repoId} />
 
       <Card className="border-destructive/50 p-4">
@@ -158,6 +170,144 @@ export function RepoSettingsPage() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+/// `repo-agent-run-action-budget` task 1.3 (REQ-AEP-012): per-risk-class
+/// overrides on the existing repository settings page. Blank inputs inherit
+/// deployment values; zero disables only the budget-based denial.
+function AgentRunActionBudgetSection({ repoId }: { repoId: string }) {
+  const { t } = useTranslation();
+  const [budget, setBudget] = useState<AgentRunActionBudget | null>(null);
+  const [draft, setDraft] = useState({ low_actions: "", medium_actions: "", high_actions: "" });
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [clearing, setClearing] = useState(false);
+
+  async function load() {
+    try {
+      const next = await getAgentRunActionBudget(repoId);
+      setBudget(next);
+      setDraft({
+        low_actions: next.low_actions === null ? "" : String(next.low_actions),
+        medium_actions: next.medium_actions === null ? "" : String(next.medium_actions),
+        high_actions: next.high_actions === null ? "" : String(next.high_actions),
+      });
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  useEffect(() => {
+    setBudget(null);
+    setError(null);
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repoId]);
+
+  function changed() {
+    if (!budget) return false;
+    return (["low_actions", "medium_actions", "high_actions"] as const)
+      .some((key) => draft[key] !== (budget[key] === null ? "" : String(budget[key])));
+  }
+
+  function valid() {
+    return (["low_actions", "medium_actions", "high_actions"] as const)
+      .every((key) => draft[key] === "" || /^\\d+$/.test(draft[key]));
+  }
+
+  async function save() {
+    if (!valid()) return;
+    setError(null);
+    setSaving(true);
+    try {
+      setBudget(await setAgentRunActionBudget(repoId, {
+        low_actions: draft.low_actions === "" ? null : Number(draft.low_actions),
+        medium_actions: draft.medium_actions === "" ? null : Number(draft.medium_actions),
+        high_actions: draft.high_actions === "" ? null : Number(draft.high_actions),
+      }));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function reset() {
+    setError(null);
+    setClearing(true);
+    try {
+      await clearAgentRunActionBudget(repoId);
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setClearing(false);
+    }
+  }
+
+  const fields = [
+    { key: "low_actions", risk: "low", effective: "effective_low_actions", source: "low_source" },
+    { key: "medium_actions", risk: "medium", effective: "effective_medium_actions", source: "medium_source" },
+    { key: "high_actions", risk: "high", effective: "effective_high_actions", source: "high_source" },
+  ] as const;
+
+  return (
+    <Card className="mb-4 p-4">
+      <div className="flex items-center gap-1.5 font-medium">
+        <Shield className="size-4 text-muted-foreground" />
+        {t("repo_settings_page.action_budget_title")}
+      </div>
+      <p className="mt-2 text-sm text-muted-foreground">{t("repo_settings_page.action_budget_desc")}</p>
+      <p className="mt-1 text-sm text-muted-foreground">{t("repo_settings_page.action_budget_zero_note")}</p>
+
+      {error && (
+        <Alert variant="destructive" className="mt-3">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {budget === null && !error ? (
+        <Skeleton className="mt-3 h-28 w-full rounded-lg" />
+      ) : budget && (
+        <>
+          <div className="mt-3 grid gap-3 sm:grid-cols-3">
+            {fields.map(({ key, risk, effective, source }) => (
+              <div key={key} className="space-y-1.5">
+                <label htmlFor={`agent-run-budget-${risk}`} className="text-sm font-medium">
+                  {t(`repo_settings_page.action_budget_${risk}`)}
+                </label>
+                <Input
+                  id={`agent-run-budget-${risk}`}
+                  aria-label={t(`repo_settings_page.action_budget_${risk}`)}
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={draft[key]}
+                  onChange={(event) => setDraft((previous) => ({ ...previous, [key]: event.target.value }))}
+                />
+                <p className="text-xs text-muted-foreground" data-testid={`agent-run-budget-${risk}-effective`}>
+                  {t("repo_settings_page.action_budget_effective", { count: budget[effective] })}
+                </p>
+                <p className="text-xs text-muted-foreground" data-testid={`agent-run-budget-${risk}-source`}>
+                  {t("repo_settings_page.action_budget_source", { source: t(`repo_settings_page.action_budget_source_${budget[source]}`) })}
+                </p>
+              </div>
+            ))}
+          </div>
+          <div className="mt-3 flex items-center gap-2">
+            <Button size="sm" disabled={saving || !changed() || !valid()} onClick={() => void save()}>
+              {saving ? t("repo_settings_page.action_budget_saving") : t("repo_settings_page.action_budget_save")}
+            </Button>
+            {(budget.low_source === "repository" || budget.medium_source === "repository" || budget.high_source === "repository") && (
+              <Button variant="outline" size="sm" disabled={clearing} onClick={() => void reset()}>
+                {clearing ? t("repo_settings_page.action_budget_resetting") : t("repo_settings_page.action_budget_reset")}
+              </Button>
+            )}
+          </div>
+        </>
+      )}
+    </Card>
   );
 }
 

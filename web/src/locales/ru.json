@@ -1101,7 +1101,21 @@
     "path_policy_save": "Сохранить переопределение",
     "path_policy_saving": "Сохраняем…",
     "path_policy_reset": "Сбросить к умолчанию",
-    "path_policy_resetting": "Сбрасываем…"
+    "path_policy_resetting": "Сбрасываем…",
+    "action_budget_title": "Бюджет действий Agent Run",
+    "action_budget_desc": "Задайте лимиты действий для каждого класса риска в этом репозитории. Пустое поле наследует лимит деплоя.",
+    "action_budget_zero_note": "Значение 0 означает отсутствие лимита бюджета только для этого класса риска; авторизация, правила путей, sandbox, обязательные проверки и подтверждение человека продолжают действовать.",
+    "action_budget_low": "Действия с низким риском (LOW)",
+    "action_budget_medium": "Действия со средним риском (MEDIUM)",
+    "action_budget_high": "Действия с высоким риском (HIGH)",
+    "action_budget_effective": "Действующий лимит: {{count}}",
+    "action_budget_source": "Источник: {{source}}",
+    "action_budget_source_repository": "переопределение репозитория",
+    "action_budget_source_deployment": "настройка деплоя",
+    "action_budget_save": "Сохранить лимиты",
+    "action_budget_saving": "Сохраняем…",
+    "action_budget_reset": "Сбросить всё к настройкам деплоя",
+    "action_budget_resetting": "Сбрасываем…"
   },
   "role_bindings_panel": {
     "title": "Права доступа",

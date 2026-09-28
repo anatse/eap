@@ -47,6 +47,23 @@ test("creating a repository through the real UI lands on the new repo's tree", a
   await expect(page.getByText(repoName).first()).toBeVisible();
   await expect(page.getByRole("heading", { name: "Quick setup" })).toBeVisible();
 
+  // Exercise the real Repo Settings page and API against this newly-created
+  // repository, including partial inheritance, zero semantics, and reset.
+  const repoId = (page.url().match(/\\/repos\\/([^/]+)\\/tree/) ?? [])[1];
+  expect(repoId).toBeTruthy();
+  await page.goto(`/repos/${repoId}/settings`);
+  await page.getByLabel("LOW-risk actions").fill("0");
+  await page.getByLabel("HIGH-risk actions").fill("17");
+  await page.getByRole("button", { name: "Save limits" }).click();
+  await expect(page.getByTestId("agent-run-budget-low-effective")).toContainText("0");
+  await expect(page.getByTestId("agent-run-budget-low-source")).toContainText("repository override");
+  await expect(page.getByTestId("agent-run-budget-medium-source")).toContainText("deployment default");
+  await expect(page.getByTestId("agent-run-budget-high-effective")).toContainText("17");
+  await expect(page.getByText(/0 means unlimited/)).toBeVisible();
+  await page.getByRole("button", { name: "Reset all to deployment defaults" }).click();
+  await expect(page.getByTestId("agent-run-budget-low-source")).toContainText("deployment default");
+  await expect(page.getByTestId("agent-run-budget-high-source")).toContainText("deployment default");
+
   // --- The new repo is now real and shows up back on the repo list ---
   await page.getByRole("link", { name: "Enterprise Git Platform" }).click();
   await expect(page).toHaveURL(/\/$/);
