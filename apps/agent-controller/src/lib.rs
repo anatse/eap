@@ -240,6 +240,8 @@ pub struct ClaimedTask {
     pub repository_change_id: Option<String>,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub skill_tags: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -500,6 +502,10 @@ pub struct ManagedJobRetry {
     pub operation_key: String,
     pub profile_id: String,
     pub profile_version: u32,
+    pub profile_attempt: i32,
+    pub escalation_level: i32,
+    pub root_profile_id: String,
+    pub root_profile_version: u32,
     pub state: String,
     pub last_error: Option<String>,
 }
@@ -1546,11 +1552,20 @@ impl PlatformTaskClient {
         intent_id: &str,
         expected_run_id: &str,
         max_attempts: u32,
+        escalation_depth: u32,
+        escalation_profile: Option<(&str, u32, u32)>,
     ) -> anyhow::Result<ManagedRetryReservation> {
         let url = format!("{}/repos/{repo_id}/managed-job-intents/{intent_id}/retry", self.base_url);
         let response = self.http.post(url)
             .basic_auth("git", Some(&self.bearer_token))
-            .json(&serde_json::json!({ "expected_run_id": expected_run_id, "max_attempts": max_attempts }))
+            .json(&serde_json::json!({
+                "expected_run_id": expected_run_id,
+                "max_attempts": max_attempts,
+                "escalation_depth": escalation_depth,
+                "escalation_profile": escalation_profile.map(|(profile_id, profile_version, max_attempts)| serde_json::json!({
+                    "profile_id": profile_id, "profile_version": profile_version, "max_attempts": max_attempts
+                }))
+            }))
             .send().await?;
         let status = response.status();
         if !status.is_success() { anyhow::bail!("platform managed retry reservation returned HTTP {status}"); }
@@ -2224,11 +2239,20 @@ async fn reconcile_managed_intents(
                     if run.status == "failed"
                         && matches!(run.outcome.as_deref(), Some("failed" | "verified_noop"))
                     {
+                        let retry_context = ManagedJobRetry {
+                            id: String::new(), intent_id: intent.id.clone(), repo_id: intent.repo_id.clone(),
+                            task_id: intent.task_id.clone(), attempt: intent.attempt,
+                            parent_run_id: String::new(), child_run_id: run_id.clone(),
+                            operation_key: intent.operation_key.clone(), profile_id: selection.profile.id.clone(),
+                            profile_version: selection.profile.version, profile_attempt: 1, escalation_level: 0,
+                            root_profile_id: selection.profile.id.clone(), root_profile_version: selection.profile.version,
+                            state: intent.state.clone(), last_error: intent.last_error.clone(),
+                        };
+                        let escalation = escalation_candidate(client, catalog, &retry_context, selection.profile.max_attempts).await?;
                         let reservation = client.reserve_managed_retry(
-                            &intent.repo_id,
-                            &intent.id,
-                            run_id,
-                            selection.profile.max_attempts,
+                            &intent.repo_id, &intent.id, run_id, selection.profile.max_attempts,
+                            selection.profile.escalation_depth,
+                            escalation.as_ref().map(|(id, version, attempts)| (id.as_str(), *version, *attempts)),
                         ).await?;
                         tracing::info!(
                             intent_id = %intent.id,
@@ -2435,6 +2459,42 @@ async fn reconcile_managed_intents(
     Ok(())
 }
 
+async fn escalation_candidate(
+    client: &PlatformTaskClient,
+    catalog: &agent_controller_core::DispatchCatalog,
+    retry: &ManagedJobRetry,
+    current_max_attempts: u32,
+) -> anyhow::Result<Option<(String, u32, u32)>> {
+    let root = catalog.profiles.iter().find(|profile| {
+        profile.id == retry.root_profile_id && profile.version == retry.root_profile_version
+    });
+    let Some(root) = root else { return Ok(None) };
+    if root.escalation_depth == 0 || retry.escalation_level >= root.escalation_depth as i32
+        || retry.profile_attempt < current_max_attempts as i32 {
+        return Ok(None);
+    }
+    let task = client.task_details(&retry.repo_id, &retry.task_id).await?;
+    let organization_id = client.repository_org_id(&retry.repo_id).await?;
+    let requirements = task_requirements_from_tags(&task.skill_tags);
+    let mut eligible_catalog = catalog.clone();
+    eligible_catalog.runtimes.retain(|runtime| {
+        (runtime.profile_id != retry.root_profile_id || runtime.profile_version != retry.root_profile_version)
+            && (runtime.profile_id != retry.profile_id || runtime.profile_version != retry.profile_version)
+    });
+    let selected = eligible_catalog.dispatch(&agent_controller_core::DispatchRequest {
+        repo_id: retry.repo_id.clone(),
+        organization_id,
+        role: agent_controller_core::ProfileRole::Coding,
+        requirements,
+        in_flight: std::collections::BTreeMap::new(),
+    }).ok();
+    Ok(selected.map(|selection| (
+        selection.profile.id,
+        selection.profile.version,
+        selection.profile.max_attempts,
+    )))
+}
+
 async fn reconcile_managed_retries(
     client: &PlatformTaskClient,
     kubernetes: &KubernetesJobClient,
@@ -2475,8 +2535,13 @@ async fn reconcile_managed_retries(
             let run = client.agent_run_status(&retry.repo_id, &retry.child_run_id).await?;
             if is_terminal_agent_run(&run.status) {
                 if run.status == "failed" && matches!(run.outcome.as_deref(), Some("failed" | "verified_noop")) {
+                    let escalation = escalation_candidate(client, catalog, &retry, selection.profile.max_attempts).await?;
+                    let root_depth = catalog.profiles.iter()
+                        .find(|profile| profile.id == retry.root_profile_id && profile.version == retry.root_profile_version)
+                        .map(|profile| profile.escalation_depth).unwrap_or(0);
                     let reservation = client.reserve_managed_retry(
                         &retry.repo_id, &retry.intent_id, &retry.child_run_id, selection.profile.max_attempts,
+                        root_depth, escalation.as_ref().map(|(id, version, attempts)| (id.as_str(), *version, *attempts)),
                     ).await?;
                     if reservation.decision == "retry_reserved" {
                         tracing::info!(intent_id = %retry.intent_id, parent_run_id = %retry.child_run_id, "bounded managed retry reserved");
