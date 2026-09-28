@@ -68,6 +68,9 @@ pub struct AppState {
     /// for `apps/server`'s own REST surface, not because `agentgw` needs it
     /// injected).
     pub agent_run_path_policy: Arc<dyn metadata::AgentRunPathPolicyRepository>,
+    /// Per-repository action-budget overrides; unset risk classes inherit
+    /// `agent_run_budget_config`'s deployment defaults.
+    pub agent_run_action_budgets: Arc<dyn metadata::AgentRunActionBudgetRepository>,
     /// `repo_star` rows (backlog item 2) — who starred which repository;
     /// a separate trait for the same reason `branch_protection` is one
     /// rather than living on `metadata` directly.

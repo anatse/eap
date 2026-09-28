@@ -59,6 +59,7 @@ mod jenkins_adapter;
 mod deployment_secrets;
 mod agent_run_feedback;
 mod agent_run_path_policy;
+mod agent_run_action_budget;
 mod history;
 mod hooks;
 mod indexer;
@@ -255,6 +256,8 @@ async fn build_state(
         Arc::new(metadata::PostgresWorkingAgreementDeclarationRepository::new(db_pool.clone()));
     let agent_run_path_policy: Arc<dyn metadata::AgentRunPathPolicyRepository> =
         Arc::new(metadata::PostgresAgentRunPathPolicyRepository::new(db_pool.clone()));
+    let agent_run_action_budgets: Arc<dyn metadata::AgentRunActionBudgetRepository> =
+        Arc::new(metadata::PostgresAgentRunActionBudgetRepository::new(db_pool.clone()));
     let repo_stars: Arc<dyn RepoStarRepository> = Arc::new(PostgresRepoStarRepository::new(db_pool.clone()));
     let repo_default_reviewers: Arc<dyn RepoDefaultReviewerRepository> = Arc::new(PostgresRepoDefaultReviewerRepository::new(db_pool.clone()));
     let mr_requested_reviewers: Arc<dyn MrRequestedReviewerRepository> = Arc::new(PostgresMrRequestedReviewerRepository::new(db_pool.clone()));
@@ -444,6 +447,7 @@ async fn build_state(
         branch_protection,
         working_agreement,
         agent_run_path_policy,
+        agent_run_action_budgets,
         repo_stars,
         repo_default_reviewers,
         mr_requested_reviewers,
@@ -1331,6 +1335,12 @@ fn build_app(state: AppState) -> Router {
             get(agent_run_path_policy::get_effective_policy)
                 .put(agent_run_path_policy::set_repo_policy)
                 .delete(agent_run_path_policy::clear_repo_policy),
+        )
+        .route(
+            "/repos/{id}/agent-run-action-budget",
+            get(agent_run_action_budget::get_repo_overrides)
+                .put(agent_run_action_budget::set_repo_overrides)
+                .delete(agent_run_action_budget::clear_repo_overrides),
         )
         // Backlog item 3: repo-scoped default-reviewer list
         // (`default_reviewers.rs`).
@@ -2412,6 +2422,9 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/agent-run-path-policy", body: None },
         RouteSpec { method: "PUT", path: "/repos/{id}/agent-run-path-policy", body: Some(r#"{"allowed_path_globs":["**/src/**"]}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/agent-run-path-policy", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/agent-run-action-budget", body: None },
+        RouteSpec { method: "PUT", path: "/repos/{id}/agent-run-action-budget", body: Some(r#"{"low_actions":null,"medium_actions":null,"high_actions":null}"#) },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/agent-run-action-budget", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/branch-protection-defaults", body: None },
         RouteSpec { method: "POST", path: "/orgs/{id}/branch-protection-defaults", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/orgs/{id}/branch-protection-defaults/{rule_id}", body: None },
@@ -4003,6 +4016,90 @@ mod tests {
         let org_idx = scopes.iter().position(|s| *s == "org").unwrap();
         let inherited_idx = scopes.iter().position(|s| *s == "inherited").unwrap();
         assert!(repo_idx < org_idx && org_idx < inherited_idx, "expected most-specific-first ordering, got {scopes:?}");
+    }
+
+    #[tokio::test]
+    async fn repo_agent_run_action_budget_rest_api_inherits_replaces_and_clears_with_read_admin_gates() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let owner = authenticated_as(&pool, "budget-owner").await;
+        let reader = authenticated_as(&pool, "budget-reader").await;
+        let app = build_app(state);
+        let suffix = Uuid::new_v4().simple().to_string();
+
+        let (_, org) = post_json_as(
+            &app,
+            Some(&owner),
+            "/orgs",
+            serde_json::json!({"name":"Budget Org", "slug":format!("budget_{suffix}")}),
+        )
+        .await;
+        assert_eq!(org["id"].as_str().is_some(), true, "{org}");
+        let (_, repo) = post_json_as(
+            &app,
+            Some(&owner),
+            "/repos",
+            serde_json::json!({"path":format!("budget-{suffix}"), "org_id":org["id"]}),
+        )
+        .await;
+        assert_eq!(repo["id"].as_str().is_some(), true, "{repo}");
+        let uri = format!("/repos/{}/agent-run-action-budget", repo["id"].as_str().unwrap());
+
+        let (status, inherited) = get_json_as(&app, Some(&owner), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{inherited}");
+        assert_eq!(inherited["low_actions"], serde_json::Value::Null);
+        assert_eq!(inherited["effective_low_actions"], 100);
+        assert_eq!(inherited["effective_medium_actions"], 50);
+        assert_eq!(inherited["effective_high_actions"], 10);
+        assert_eq!(inherited["low_source"], "deployment");
+
+        let (status, configured) = put_json_as(
+            &app,
+            Some(&owner),
+            &uri,
+            serde_json::json!({"low_actions":0,"medium_actions":7,"high_actions":null}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{configured}");
+        assert_eq!(configured["low_actions"], 0);
+        assert_eq!(configured["effective_low_actions"], 0);
+        assert_eq!(configured["effective_medium_actions"], 7);
+        assert_eq!(configured["effective_high_actions"], 10);
+        assert_eq!(configured["low_source"], "repository");
+        assert_eq!(configured["high_source"], "deployment");
+
+        let (status, invalid) = put_json_as(
+            &app,
+            Some(&owner),
+            &uri,
+            serde_json::json!({"low_actions":-1,"medium_actions":null,"high_actions":null}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        let (_, unchanged) = get_json_as(&app, Some(&owner), &uri).await;
+        assert_eq!(unchanged["low_actions"], 0, "invalid replacement must not alter stored policy");
+
+        let (_, binding) = post_json_as(
+            &app,
+            Some(&owner),
+            &format!("/repos/{}/role-bindings", repo["id"].as_str().unwrap()),
+            serde_json::json!({"subject":"budget-reader", "role":"reader"}),
+        )
+        .await;
+        assert!(binding["id"].as_str().is_some(), "{binding}");
+        let (status, _) = get_json_as(&app, Some(&reader), &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = put_json_as(&app, Some(&reader), &uri, serde_json::json!({"low_actions":2})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = delete_as(&app, Some(&reader), &uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _) = delete_as(&app, Some(&owner), &uri).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, cleared) = get_json_as(&app, Some(&owner), &uri).await;
+        assert_eq!(cleared["low_actions"], serde_json::Value::Null);
+        assert_eq!(cleared["effective_low_actions"], 100);
     }
 
     /// Every route P1-5 gates must reject an unauthenticated caller. Swept
