@@ -631,12 +631,13 @@ async fn reserve_retry_in_db(
     }
 
     let attempt = current_attempt + 1;
+    let child_run_id = Uuid::new_v4();
     let operation_key = format!("{dedup_key}:attempt-{attempt}");
     let retry = sqlx::query_as::<_, RetryRow>(
         "INSERT INTO managed_job_retry
-            (intent_id, repo_id, task_id, attempt, parent_run_id, operation_key,
+            (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key,
              profile_id, profile_version)
-         SELECT id, repo_id, task_id, $3, $4, $5, profile_id, profile_version
+         SELECT id, repo_id, task_id, $3, $4, $6, $5, profile_id, profile_version
            FROM managed_job_intent WHERE id = $1 AND repo_id = $2
          ON CONFLICT (intent_id, attempt) DO UPDATE
              SET updated_at = managed_job_retry.updated_at
@@ -648,6 +649,7 @@ async fn reserve_retry_in_db(
     .bind(attempt)
     .bind(expected_run_id)
     .bind(operation_key)
+    .bind(child_run_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(|error| Error::Other(error.to_string()))?;
