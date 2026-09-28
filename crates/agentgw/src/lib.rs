@@ -616,13 +616,6 @@ impl AgentRunBudgetConfig {
         Ok(Self { low_actions, medium_actions, high_actions })
     }
 
-    fn limit_for(&self, decision: &RiskDecision) -> i64 {
-        match decision.risk_class {
-            metadata::RiskClass::Low => self.low_actions,
-            metadata::RiskClass::Medium => self.medium_actions,
-            metadata::RiskClass::High => self.high_actions,
-        }
-    }
 }
 
 impl Default for AgentRunBudgetConfig {
@@ -630,6 +623,91 @@ impl Default for AgentRunBudgetConfig {
         // Conservative defaults: high-risk runs have fewer attempts and
         // require the human gate already enforced by the risk policy.
         Self { low_actions: 100, medium_actions: 50, high_actions: 10 }
+    }
+}
+
+fn effective_agent_run_action_budget(
+    overrides: Option<(Option<i64>, Option<i64>, Option<i64>)>,
+    risk_class: metadata::RiskClass,
+    defaults: AgentRunBudgetConfig,
+) -> i64 {
+    let configured = match (overrides, risk_class) {
+        (Some((Some(value), _, _)), metadata::RiskClass::Low)
+        | (Some((_, Some(value), _)), metadata::RiskClass::Medium)
+        | (Some((_, _, Some(value))), metadata::RiskClass::High) => Some(value),
+        _ => None,
+    };
+    configured.unwrap_or_else(|| match risk_class {
+        metadata::RiskClass::Low => defaults.low_actions,
+        metadata::RiskClass::Medium => defaults.medium_actions,
+        metadata::RiskClass::High => defaults.high_actions,
+    })
+}
+
+fn agent_run_action_budget_exhausted(limit: i64, consumed: i64) -> bool {
+    limit != 0 && consumed >= limit
+}
+
+fn agent_run_policy_verdict(
+    initial_verdict: &str,
+    initial_reason: String,
+    budget_exhausted: bool,
+    budget_used: i64,
+    budget_limit: i64,
+    approved_by: Option<String>,
+) -> (String, String) {
+    if budget_exhausted {
+        (
+            "deny".to_string(),
+            format!("Agent Run action budget exhausted ({budget_used}/{budget_limit} policy evaluations)"),
+        )
+    } else if let Some(approved_by) = approved_by {
+        ("allow".to_string(), format!("human approval by {approved_by} covers this exact action and facts hash"))
+    } else {
+        (initial_verdict.to_string(), initial_reason)
+    }
+}
+
+/// Refreshes the task's effective limit without resetting its durable
+/// consumption, then atomically reserves one action if the current limit
+/// permits it. A zero limit means unlimited, but attempts still advance the
+/// accounting ledger so switching back to a finite limit preserves history.
+async fn reserve_task_action_budget(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    task_id: Uuid,
+    action_limit: i64,
+) -> Result<(i64, i64, bool), McpError> {
+    sqlx::query(
+        "INSERT INTO agent_task_budget (task_id, action_limit, consumed_actions) VALUES ($1, $2, 0) \\
+         ON CONFLICT (task_id) DO UPDATE SET action_limit = EXCLUDED.action_limit, updated_at = now()",
+    )
+    .bind(task_id)
+    .bind(action_limit)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| McpError::internal_error(format!("failed to refresh task action budget: {error}"), None))?;
+
+    let reserved: Option<(i64, i64)> = sqlx::query_as(
+        "UPDATE agent_task_budget SET consumed_actions = consumed_actions + 1, updated_at = now() \\
+         WHERE task_id = $1 AND (action_limit = 0 OR consumed_actions < action_limit) \\
+         RETURNING consumed_actions, action_limit",
+    )
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| McpError::internal_error(format!("failed to reserve task action budget: {error}"), None))?;
+    match reserved {
+        Some((used, limit)) => Ok((used - 1, limit, false)),
+        None => {
+            let (used, limit): (i64, i64) = sqlx::query_as(
+                "SELECT consumed_actions, action_limit FROM agent_task_budget WHERE task_id = $1",
+            )
+            .bind(task_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to read exhausted task action budget: {error}"), None))?;
+            Ok((used, limit, true))
+        }
     }
 }
 
@@ -665,7 +743,11 @@ impl TokenBucket {
 
 #[cfg(test)]
 mod rate_limit_tests {
-    use super::{AgentGateway, AgentRunBudgetConfig, RateLimitConfig, TokenBucket};
+    use super::{
+        AgentGateway, AgentRunBudgetConfig, RateLimitConfig, TokenBucket,
+        agent_run_action_budget_exhausted, agent_run_policy_verdict,
+        effective_agent_run_action_budget,
+    };
 
     #[test]
     fn exhausted_bucket_reports_a_retry_delay() {
@@ -705,12 +787,121 @@ mod rate_limit_tests {
     }
 
     #[test]
+    fn repository_action_budget_overrides_are_live_per_risk_and_zero_is_unlimited() {
+        let defaults = AgentRunBudgetConfig::default();
+        let overrides = Some((Some(0), Some(3), None));
+        assert_eq!(effective_agent_run_action_budget(overrides, metadata::RiskClass::Low, defaults), 0);
+        assert_eq!(effective_agent_run_action_budget(overrides, metadata::RiskClass::Medium, defaults), 3);
+        assert_eq!(effective_agent_run_action_budget(overrides, metadata::RiskClass::High, defaults), 10);
+        assert_eq!(effective_agent_run_action_budget(None, metadata::RiskClass::Medium, defaults), 50);
+        assert!(!agent_run_action_budget_exhausted(0, 10_000));
+        assert!(agent_run_action_budget_exhausted(3, 3));
+        assert!(!agent_run_action_budget_exhausted(3, 2));
+        assert_eq!(
+            agent_run_policy_verdict("human_gate", "approval required".to_string(), false, 10_000, 0, None),
+            ("human_gate".to_string(), "approval required".to_string()),
+            "an unlimited budget must not override the existing human gate",
+        );
+    }
+
+    #[test]
     fn sandbox_profile_selects_runtime_class_and_fails_closed_for_gated_runs() {
         assert_eq!(AgentGateway::runtime_class_for_sandbox_profile("isolated", None).unwrap(), None);
         assert_eq!(AgentGateway::runtime_class_for_sandbox_profile("isolated", Some("kata-qemu")).unwrap().as_deref(), Some("kata-qemu"));
         assert!(AgentGateway::runtime_class_for_sandbox_profile("isolated-human-gated", None).is_err());
         assert_eq!(AgentGateway::runtime_class_for_sandbox_profile("isolated-human-gated", Some("kata-qemu")).unwrap().as_deref(), Some("kata-qemu"));
         assert!(AgentGateway::runtime_class_for_sandbox_profile("untrusted", Some("kata-qemu")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod agent_task_action_budget_tests {
+    use super::reserve_task_action_budget;
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    async fn task(pool: &PgPool) -> Uuid {
+        let repo_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id)
+            .bind(format!("budget-{repo_id}"))
+            .bind(format!("/tmp/{repo_id}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        let task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject) VALUES ($1, $2, 'budget test', 'test')")
+            .bind(task_id)
+            .bind(repo_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness) VALUES ($1, $2, $3, 'test', 'agent', 'test')",
+        )
+        .bind(run_id)
+        .bind(repo_id)
+        .bind(task_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            sqlx::query(
+                "INSERT INTO agent_run_policy_evaluation (id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision, reason) \\
+                 VALUES ($1, $2, 'propose_file_change', 'allow', 'test', 'LOW', '{}'::jsonb, '{}'::jsonb, 'historical')",
+            )
+            .bind(Uuid::new_v4())
+            .bind(run_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        task_id
+    }
+
+    #[tokio::test]
+    async fn override_changes_apply_to_the_next_reservation_without_resetting_consumption() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let task_id = task(&pool).await;
+
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(reserve_task_action_budget(&mut tx, task_id, 1).await.unwrap(), (0, 1, false));
+        tx.commit().await.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(reserve_task_action_budget(&mut tx, task_id, 1).await.unwrap(), (1, 1, true));
+        tx.commit().await.unwrap();
+
+        // A repository override raised after exhaustion takes effect on this
+        // next evaluation. The consumed count remains one; it is not reset.
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(reserve_task_action_budget(&mut tx, task_id, 3).await.unwrap(), (1, 3, false));
+        tx.commit().await.unwrap();
+
+        // Zero removes only the budget refusal. It remains an unlimited
+        // accounting mode, and switching back to finite still sees history.
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(reserve_task_action_budget(&mut tx, task_id, 0).await.unwrap(), (2, 0, false));
+        tx.commit().await.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(reserve_task_action_budget(&mut tx, task_id, 2).await.unwrap(), (3, 2, true));
+        tx.commit().await.unwrap();
+
+        let (consumed, limit): (i64, i64) = sqlx::query_as("SELECT consumed_actions, action_limit FROM agent_task_budget WHERE task_id = $1")
+            .bind(task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!((consumed, limit), (3, 2));
+
+        let historical_evaluations: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run_policy_evaluation WHERE agent_run_id IN (SELECT id FROM agent_run WHERE agent_task_id = $1)")
+            .bind(task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(historical_evaluations, 2, "changing the effective budget must not rewrite prior policy decisions");
     }
 }
 
@@ -2289,7 +2480,6 @@ impl AgentGateway {
         let decision_json = serde_json::to_value(&decision)
             .map_err(|error| McpError::internal_error(format!("failed to serialize policy decision: {error}"), None))?;
         let facts_hash = Self::policy_facts_hash(tool, &facts, paths)?;
-        let budget_limit = self.agent_run_budget_config.limit_for(&baseline);
         // Serialize the check-and-record pair per run. Without a transaction
         // lock, two concurrent MCP sessions could both observe the last free
         // action and exceed the configured budget.
@@ -2308,38 +2498,32 @@ impl AgentGateway {
             .fetch_one(&mut *tx)
             .await
             .map_err(|error| McpError::internal_error(format!("failed to resolve Agent Run task budget: {error}"), None))?;
+        let task_id: Option<Uuid> = sqlx::query_scalar("SELECT agent_task_id FROM agent_run WHERE id = $1")
+            .bind(agent_run_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to resolve Agent Run task budget: {error}"), None))?;
+        // Read the live repository override for every evaluation, inside the
+        // same transaction as the reservation. `NULL` inherits the deployment
+        // default; zero is an explicit unlimited budget.
+        let repo_override: Option<(Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT low_actions, medium_actions, high_actions FROM agent_run_action_budget_override WHERE repo_id = $1",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to load repository Agent Run action budget: {error}"), None))?;
+        let budget_limit = effective_agent_run_action_budget(repo_override, baseline.risk_class, self.agent_run_budget_config);
         let (budget_used, budget_limit, budget_exhausted) = if let Some(task_id) = task_id {
             // One atomic reservation ledger spans every run belonging to the
             // task. A failed/denied policy evaluation remains consumed: it
             // spent an attempt and must not be made free by a continuation.
-            let reserved: Option<(i64, i64)> = sqlx::query_as(
-                "INSERT INTO agent_task_budget (task_id, action_limit, consumed_actions)
-                 VALUES ($1, $2, 1)
-                 ON CONFLICT (task_id) DO UPDATE
-                   SET consumed_actions = agent_task_budget.consumed_actions + 1,
-                       updated_at = now()
-                   WHERE agent_task_budget.consumed_actions < agent_task_budget.action_limit
-                 RETURNING consumed_actions, action_limit",
-            )
-            .bind(task_id)
-            .bind(budget_limit)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| McpError::internal_error(format!("failed to reserve task action budget: {error}"), None))?;
-            match reserved {
-                Some((used, limit)) => (used - 1, limit, false),
-                None => {
-                    let used: i64 = sqlx::query_scalar("SELECT consumed_actions FROM agent_task_budget WHERE task_id = $1")
-                        .bind(task_id).fetch_one(&mut *tx).await
-                        .map_err(|error| McpError::internal_error(format!("failed to read exhausted task action budget: {error}"), None))?;
-                    (used, budget_limit, true)
-                }
-            }
+            reserve_task_action_budget(&mut tx, task_id, budget_limit).await?
         } else {
             let used: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run_policy_evaluation WHERE agent_run_id = $1")
                 .bind(agent_run_id).fetch_one(&mut *tx).await
                 .map_err(|error| McpError::internal_error(format!("failed to read Agent Run action budget: {error}"), None))?;
-            (used, budget_limit, used >= budget_limit)
+            (used, budget_limit, agent_run_action_budget_exhausted(budget_limit, used))
         };
         let approved_by: Option<String> = if matches!(initial_verdict, "human_gate" | "escalate") {
             sqlx::query_scalar(
@@ -2356,16 +2540,14 @@ impl AgentGateway {
         } else {
             None
         };
-        let (verdict, reason) = if budget_exhausted {
-            (
-                "deny",
-                format!("Agent Run action budget exhausted ({budget_used}/{budget_limit} policy evaluations)"),
-            )
-        } else if let Some(approved_by) = approved_by {
-            ("allow", format!("human approval by {approved_by} covers this exact action and facts hash"))
-        } else {
-            (initial_verdict, initial_reason)
-        };
+        let (verdict, reason) = agent_run_policy_verdict(
+            initial_verdict,
+            initial_reason,
+            budget_exhausted,
+            budget_used,
+            budget_limit,
+            approved_by,
+        );
         let evaluation_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO agent_run_policy_evaluation (id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision, reason, requested_paths, facts_hash) \
@@ -2374,7 +2556,7 @@ impl AgentGateway {
         .bind(evaluation_id)
         .bind(agent_run_id)
         .bind(tool)
-        .bind(verdict)
+        .bind(&verdict)
         .bind(&decision.policy_version)
         .bind(decision.risk_class.as_str())
         .bind(facts_json)
@@ -2392,7 +2574,7 @@ impl AgentGateway {
         if verdict == "allow" {
             Ok(())
         } else {
-            if matches!(verdict, "human_gate" | "escalate")
+            if matches!(verdict.as_str(), "human_gate" | "escalate")
                 && let Ok(run) = self.agent_runs.get(agent_run_id).await
                 && run.status == AgentRunStatus::Running
                 && let Err(error) = self.agent_runs.transition(agent_run_id, subject, AgentRunStatus::WaitingHuman, Some(&reason), None, &metadata::AgentRunUsageReport::default()).await
