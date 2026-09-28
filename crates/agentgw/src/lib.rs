@@ -689,7 +689,7 @@ async fn reserve_task_action_budget(
 
     let reserved: Option<(i64, i64)> = sqlx::query_as(
         "UPDATE agent_task_budget SET consumed_actions = consumed_actions + 1, updated_at = now() \
-         WHERE task_id = $1 AND (action_limit = 0 OR consumed_actions < action_limit) \\
+         WHERE task_id = $1 AND (action_limit = 0 OR consumed_actions < action_limit) \
          RETURNING consumed_actions, action_limit",
     )
     .bind(task_id)
@@ -848,7 +848,7 @@ mod agent_task_action_budget_tests {
         .unwrap();
         for _ in 0..2 {
             sqlx::query(
-                "INSERT INTO agent_run_policy_evaluation (id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision, reason) \\
+                "INSERT INTO agent_run_policy_evaluation (id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision, reason) \
                  VALUES ($1, $2, 'propose_file_change', 'allow', 'test', 'LOW', '{}'::jsonb, '{}'::jsonb, 'historical')",
             )
             .bind(Uuid::new_v4())
