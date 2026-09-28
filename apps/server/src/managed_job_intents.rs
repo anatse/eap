@@ -533,8 +533,6 @@ impl From<RetryRow> for ManagedJobRetryResponse {
     }
 }
 
-const RETRY_COLUMNS: &str = "id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key, profile_id, profile_version, state, last_error";
-
 async fn reserve_retry_in_db(
     pool: &sqlx::PgPool,
     repo_id: RepoId,
@@ -567,9 +565,11 @@ async fn reserve_retry_in_db(
         return Err(Error::Conflict("managed retry parent is no longer the intent's latest run".into()));
     }
 
-    if let Some(existing) = sqlx::query_as::<_, RetryRow>(&format!(
-        "SELECT {RETRY_COLUMNS} FROM managed_job_retry WHERE intent_id = $1 AND parent_run_id = $2"
-    ))
+    if let Some(existing) = sqlx::query_as::<_, RetryRow>(
+        "SELECT id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
+                operation_key, profile_id, profile_version, state, last_error
+           FROM managed_job_retry WHERE intent_id = $1 AND parent_run_id = $2"
+    )
     .bind(intent_id)
     .bind(expected_run_id)
     .fetch_optional(&mut *tx)
@@ -632,7 +632,7 @@ async fn reserve_retry_in_db(
 
     let attempt = current_attempt + 1;
     let operation_key = format!("{dedup_key}:attempt-{attempt}");
-    let retry = sqlx::query_as::<_, RetryRow>(&format!(
+    let retry = sqlx::query_as::<_, RetryRow>(
         "INSERT INTO managed_job_retry
             (intent_id, repo_id, task_id, attempt, parent_run_id, operation_key,
              profile_id, profile_version)
@@ -640,8 +640,9 @@ async fn reserve_retry_in_db(
            FROM managed_job_intent WHERE id = $1 AND repo_id = $2
          ON CONFLICT (intent_id, attempt) DO UPDATE
              SET updated_at = managed_job_retry.updated_at
-         RETURNING {RETRY_COLUMNS}"
-    ))
+         RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
+                   operation_key, profile_id, profile_version, state, last_error"
+    )
     .bind(intent_id)
     .bind(repo_id.as_uuid())
     .bind(attempt)
@@ -718,12 +719,13 @@ pub async fn update_retry(
         Ok(tx) => tx,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
-    let row = match sqlx::query_as::<_, RetryRow>(&format!(
+    let row = match sqlx::query_as::<_, RetryRow>(
         "UPDATE managed_job_retry
             SET state = $3, last_error = $4, updated_at = now()
           WHERE id = $1 AND repo_id = $2
-      RETURNING {RETRY_COLUMNS}"
-    ))
+      RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
+                operation_key, profile_id, profile_version, state, last_error"
+    )
     .bind(retry_id)
     .bind(repo_id.as_uuid())
     .bind(&request.state)
@@ -759,8 +761,11 @@ pub async fn list_due_retries(State(state): State<AppState>, headers: HeaderMap)
     if let Err(response) = authn::authenticate(&state, &headers).await {
         return response;
     }
-    match sqlx::query_as::<_, RetryRow>(&format!(
-        "SELECT {RETRY_COLUMNS} FROM managed_job_retry retry
+    match sqlx::query_as::<_, RetryRow>(
+        "SELECT retry.id, retry.intent_id, retry.repo_id, retry.task_id, retry.attempt,
+                retry.parent_run_id, retry.child_run_id, retry.operation_key,
+                retry.profile_id, retry.profile_version, retry.state, retry.last_error
+           FROM managed_job_retry retry
           WHERE retry.state IN ('reserved', 'run_created')
              OR (retry.state = 'job_created' AND EXISTS (
                     SELECT 1 FROM agent_run
@@ -768,7 +773,7 @@ pub async fn list_due_retries(State(state): State<AppState>, headers: HeaderMap)
                        AND agent_run.status IN ('created', 'running', 'completed', 'failed', 'cancelled', 'timed_out')
                 ))
           ORDER BY retry.updated_at, retry.id LIMIT 100"
-    ))
+    )
     .fetch_all(&state.db_pool)
     .await {
         Ok(rows) => Json(rows.into_iter().map(ManagedJobRetryResponse::from).collect::<Vec<_>>()).into_response(),
