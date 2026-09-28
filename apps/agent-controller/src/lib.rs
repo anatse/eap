@@ -461,6 +461,8 @@ pub struct ResumedWorkspace {
 #[derive(Debug, Deserialize)]
 struct AgentRunStatusResponse {
     status: String,
+    #[serde(default)]
+    outcome: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -484,6 +486,28 @@ pub struct ManagedJobIntent {
     pub last_error: Option<String>,
     #[serde(default)]
     pub selection_explanation: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ManagedJobRetry {
+    pub id: String,
+    pub intent_id: String,
+    pub repo_id: String,
+    pub task_id: String,
+    pub attempt: i32,
+    pub parent_run_id: String,
+    pub child_run_id: String,
+    pub operation_key: String,
+    pub profile_id: String,
+    pub profile_version: u32,
+    pub state: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ManagedRetryReservation {
+    pub decision: String,
+    pub retry: Option<ManagedJobRetry>,
 }
 
 /// `agent-work-continuity` task 2.6. Only the fields the adapter's own
@@ -1513,6 +1537,50 @@ impl PlatformTaskClient {
             .send().await?;
         let status = response.status();
         if !status.is_success() { anyhow::bail!("platform managed Job intent update returned HTTP {status}"); }
+        Ok(response.json().await?)
+    }
+
+    pub async fn reserve_managed_retry(
+        &self,
+        repo_id: &str,
+        intent_id: &str,
+        expected_run_id: &str,
+        max_attempts: u32,
+    ) -> anyhow::Result<ManagedRetryReservation> {
+        let url = format!("{}/repos/{repo_id}/managed-job-intents/{intent_id}/retry", self.base_url);
+        let response = self.http.post(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({ "expected_run_id": expected_run_id, "max_attempts": max_attempts }))
+            .send().await?;
+        let status = response.status();
+        if !status.is_success() { anyhow::bail!("platform managed retry reservation returned HTTP {status}"); }
+        Ok(response.json().await?)
+    }
+
+    pub async fn update_managed_retry(
+        &self,
+        repo_id: &str,
+        retry_id: &str,
+        state: &str,
+        last_error: Option<&str>,
+    ) -> anyhow::Result<ManagedJobRetry> {
+        let url = format!("{}/repos/{repo_id}/managed-job-retries/{retry_id}", self.base_url);
+        let response = self.http.post(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({ "state": state, "last_error": last_error }))
+            .send().await?;
+        let status = response.status();
+        if !status.is_success() { anyhow::bail!("platform managed retry update returned HTTP {status}"); }
+        Ok(response.json().await?)
+    }
+
+    pub async fn list_due_managed_retries(&self) -> anyhow::Result<Vec<ManagedJobRetry>> {
+        let url = format!("{}/managed-job-retries/due", self.base_url);
+        let response = self.http.get(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .send().await?;
+        let status = response.status();
+        if !status.is_success() { anyhow::bail!("platform due-managed-job-retries list returned HTTP {status}"); }
         Ok(response.json().await?)
     }
 
