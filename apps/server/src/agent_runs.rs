@@ -241,6 +241,9 @@ async fn context_pack_response(state: &AppState, pack: metadata::ContextPack) ->
 
 #[derive(Debug, Deserialize)]
 pub struct CreateAgentRunRequest {
+    /// A preallocated identity is accepted only for a durable managed retry reservation.
+    #[serde(default)]
+    pub id: Option<Uuid>,
     pub harness: String,
     #[serde(default)]
     pub provider: Option<String>,
@@ -694,8 +697,50 @@ pub async fn create_agent_run(
             }
         };
     }
-    let run = NewAgentRun {
-        id: Uuid::new_v4(),
+    let replayed_run = if let Some(run_id) = request.id {
+        let reserved: bool = match sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM managed_job_retry
+              WHERE child_run_id = $1 AND repo_id = $2 AND task_id = $3
+                AND parent_run_id = $4 AND state IN ('reserved', 'run_created'))",
+        )
+        .bind(run_id)
+        .bind(repo_id.as_uuid())
+        .bind(request.agent_task_id)
+        .bind(request.parent_run_id)
+        .fetch_one(&state.db_pool)
+        .await {
+            Ok(reserved) => reserved,
+            Err(error) => return error_response(Error::Other(format!("failed to validate managed retry identity: {error}"))),
+        };
+        if !reserved || request.harness != "managed" {
+            return error_response(Error::InvalidInput("preallocated run id is not an active managed retry reservation".into()));
+        }
+        let exists: bool = match sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM agent_run WHERE id = $1 AND repo_id = $2)")
+            .bind(run_id).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await {
+            Ok(exists) => exists,
+            Err(error) => return error_response(Error::Other(error.to_string())),
+        };
+        if exists {
+            match state.agent_runs.get(run_id).await {
+                Ok(existing) if existing.agent_task_id == request.agent_task_id
+                    && existing.parent_run_id == request.parent_run_id
+                    && existing.subject == subject
+                    && existing.status == AgentRunStatus::Created => Some(existing),
+                Ok(_) => return error_response(Error::Conflict("preallocated Agent Run identity is already used by a different run".into())),
+                Err(error) => return error_response(error),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let replayed = replayed_run.is_some();
+    let run = if let Some(existing) = replayed_run {
+        existing
+    } else {
+        let run = NewAgentRun {
+        id: request.id.unwrap_or_else(Uuid::new_v4),
         repo_id,
         system_id: request.system_id,
         spec_change_id: request.spec_change_id,
@@ -715,9 +760,10 @@ pub async fn create_agent_run(
         model_secret_name: credential_binding.as_ref().map(|binding| binding.3.clone()),
         model_secret_version: credential_binding.and_then(|binding| binding.4),
     };
-    let run = match state.agent_runs.create(run).await {
-        Ok(run) => run,
-        Err(error) => return error_response(error),
+        match state.agent_runs.create(run).await {
+            Ok(run) => run,
+            Err(error) => return error_response(error),
+        }
     };
     let grant = match auth::pat::create_agent_scoped_for_run(
         &state.db_pool,
