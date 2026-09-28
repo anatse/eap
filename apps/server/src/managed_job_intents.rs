@@ -580,9 +580,12 @@ async fn reserve_retry_in_db(
     if found_repo != repo_id.as_uuid() || latest_run_id != Some(expected_run_id) {
         return Err(Error::Conflict("managed retry parent is no longer the intent's latest run".into()));
     }
-    let columns = "id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error";
-    let existing_query = format!("SELECT {columns} FROM managed_job_retry WHERE intent_id = $1 AND parent_run_id = $2");
-    if let Some(existing) = sqlx::query_as::<_, RetryRow>(&existing_query).bind(intent_id).bind(expected_run_id)
+    if let Some(existing) = sqlx::query_as::<_, RetryRow>(
+        "SELECT id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
+                operation_key, profile_id, profile_version, profile_attempt, escalation_level,
+                root_profile_id, root_profile_version, state, last_error
+           FROM managed_job_retry WHERE intent_id = $1 AND parent_run_id = $2"
+    ).bind(intent_id).bind(expected_run_id)
         .fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))? {
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         return Ok(ReserveManagedRetryResponse { decision: if existing.state == "exhausted" { "exhausted" } else { "retry_reserved" }.into(), retry: Some(existing.into()) });
@@ -623,12 +626,16 @@ async fn reserve_retry_in_db(
     let attempt = global_attempt + 1;
     let child_run_id = Uuid::new_v4();
     let operation_key = format!("{dedup_key}:attempt-{attempt}");
-    let insert = format!("INSERT INTO managed_job_retry
-        (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-        ON CONFLICT (intent_id, attempt) DO UPDATE SET updated_at = managed_job_retry.updated_at
-        RETURNING {columns}");
-    let retry = sqlx::query_as::<_, RetryRow>(&insert).bind(intent_id).bind(repo_id.as_uuid()).bind(task_id)
+    let retry = sqlx::query_as::<_, RetryRow>(
+        "INSERT INTO managed_job_retry
+            (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key,
+             profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT (intent_id, attempt) DO UPDATE SET updated_at = managed_job_retry.updated_at
+         RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
+                   operation_key, profile_id, profile_version, profile_attempt, escalation_level,
+                   root_profile_id, root_profile_version, state, last_error"
+    ).bind(intent_id).bind(repo_id.as_uuid()).bind(task_id)
         .bind(attempt).bind(expected_run_id).bind(child_run_id).bind(operation_key).bind(next_profile_id)
         .bind(next_profile_version).bind(next_profile_attempt).bind(next_escalation).bind(root_profile_id)
         .bind(root_profile_version).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
