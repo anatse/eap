@@ -1749,6 +1749,16 @@ mod tests {
     }
 
     #[test]
+    fn profile_catalog_preserves_iteration_limits() {
+        let payload = br#"{"profiles":[{"id":"p","version":2,"ready":true,"capabilities":[],"isolation":"standard","image_digest":"x@sha256:y","service_account":"sa","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":10,"max_attempts":5,"escalation_depth":0,"advisor_consultations_per_attempt":2}]}"#;
+        let catalog = ProfileCatalog::from_json(payload).expect("profile iteration settings are part of the catalog contract");
+        let profile = serde_json::to_value(&catalog.profiles[0]).unwrap();
+        assert_eq!(profile["max_attempts"], 5);
+        assert_eq!(profile["escalation_depth"], 0);
+        assert_eq!(profile["advisor_consultations_per_attempt"], 2);
+    }
+
+    #[test]
     fn run_grant_is_only_the_three_way_intersection() {
         let profile = AgentProfile {
             capabilities: vec!["read_repo".into(), "write_repo".into()],
