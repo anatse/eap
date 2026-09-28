@@ -7,6 +7,7 @@
 //! **call a tool**, in the mode the deployment declares -- native tool calls for
 //! `openai-chat-completions-v1`, JSON in the text for `ollama-json-content-v1`.
 
+use agent_controller_core::openai_stream::{ChatCompletionDecoder, ChatCompletionStream, StreamError};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -32,6 +33,17 @@ fn clip(text: &str) -> String {
     text.chars().take(200).collect()
 }
 
+fn safe_provider_error(body: &[u8], api_key: Option<&str>) -> String {
+    let raw = String::from_utf8_lossy(body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let message = value.pointer("/error/message").or_else(|| value.pointer("/message"))
+        .and_then(Value::as_str).unwrap_or("provider returned an error");
+    let code = value.pointer("/error/code").or_else(|| value.get("code")).map(Value::to_string);
+    let mut safe = code.map_or_else(|| message.to_owned(), |code| format!("code={code}: {message}"));
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) { safe = safe.replace(key, "[redacted]"); }
+    clip(&safe)
+}
+
 /// The first JSON object in `text` that names the `echo` tool.
 fn json_call_in_text(text: &str) -> bool {
     text.match_indices('{').any(|(start, _)| {
@@ -54,32 +66,19 @@ struct Streamed {
     native_call: bool,
 }
 
-fn read_stream(body: &str) -> Streamed {
-    let mut out = Streamed { chunks: 0, content: String::new(), native_call: false };
-    for line in body.lines() {
-        let Some(data) = line.strip_prefix("data:") else { continue };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
-        if chunk.get("choices").is_none() {
-            continue;
-        }
-        out.chunks += 1;
-        for choice in chunk["choices"].as_array().into_iter().flatten() {
-            let delta = &choice["delta"];
-            if let Some(text) = delta["content"].as_str() {
-                out.content.push_str(text);
-            }
-            for call in delta["tool_calls"].as_array().into_iter().flatten() {
-                if call["function"]["name"].as_str() == Some("echo") {
-                    out.native_call = true;
-                }
-            }
-        }
+fn read_stream(body: &[u8]) -> Result<Streamed, StreamError> {
+    let mut decoder = ChatCompletionDecoder::new();
+    decoder.push(body)?;
+    Ok(streamed(decoder.finish()?))
+}
+
+fn streamed(decoded: ChatCompletionStream) -> Streamed {
+    Streamed {
+        // Usage-only events are not evidence that chat choices streamed.
+        chunks: decoded.choice_count,
+        content: decoded.content,
+        native_call: decoded.tool_calls.iter().any(|call| call.name == "echo"),
     }
-    out
 }
 
 pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> Probe {
@@ -134,9 +133,16 @@ pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compat
     match with_key(client.post(format!("{base}/chat/completions"))).json(&request).send().await {
         Ok(response) if response.status().is_success() => {
             let streaming_header = response.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("event-stream"));
-            match response.text().await {
+            match response.bytes().await {
                 Ok(body) => {
-                    let streamed = read_stream(&body);
+                    let streamed = match read_stream(&body) {
+                        Ok(streamed) => streamed,
+                        Err(error) => {
+                            checks.push(check("streaming", false, format!("the streamed response was invalid: {error}")));
+                            checks.push(check("tool_call", false, "skipped: the streamed response was invalid"));
+                            return Probe { ok: false, checks };
+                        }
+                    };
                     checks.push(check("streaming", streamed.chunks > 0, if streamed.chunks > 0 { format!("{} chunks{}", streamed.chunks, if streaming_header { "" } else { " (without an event-stream content type)" }) } else { "the reply was not a stream of chat chunks".to_owned() }));
                     let called = if compatibility_profile == "ollama-json-content-v1" { json_call_in_text(&streamed.content) || streamed.native_call } else { streamed.native_call };
                     let detail = if called { "the model called the tool".to_owned() } else { format!("the model did not call the tool; it said: {}", clip(&streamed.content)) };
@@ -187,6 +193,8 @@ pub struct ModelDiagnostic {
     pub finish_reason: Option<String>,
     pub response_text: String,
     pub tool_calls: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_rounds: Vec<Value>,
 }
 
 const FIXTURE_IDS: [&str; 2] = ["REQ-FIX-001", "REQ-FIX-002"];
@@ -233,59 +241,46 @@ struct ProposalCallDiagnostics {
     refusal: bool,
     response_text: String,
     tool_call_previews: Vec<Value>,
+    frames: usize,
+    choices: usize,
+    delta_fields: std::collections::BTreeSet<String>,
+    reasoning_chars: usize,
+    tool_call_fragments: usize,
+    usage: Option<Value>,
 }
 
-fn streamed_turn(body: &str, json_mode: bool) -> (Vec<ProposalToolCall>, ProposalCallDiagnostics) {
-    let mut content = String::new();
-    let mut calls: std::collections::BTreeMap<usize, (String, String, String)> = std::collections::BTreeMap::new();
-    let mut diagnostics = ProposalCallDiagnostics::default();
-    for line in body.lines() {
-        let Some(data) = line.strip_prefix("data:") else { continue };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
-        for choice in chunk["choices"].as_array().into_iter().flatten() {
-            let delta = &choice["delta"];
-            if let Some(reason) = choice["finish_reason"].as_str() {
-                diagnostics.finish_reason = Some(reason.to_owned());
-            }
-            diagnostics.refusal |= delta.get("refusal").is_some_and(|value| !value.is_null() && value != "");
-            if let Some(text) = delta["content"].as_str() {
-                content.push_str(text);
-            }
-            for call in delta["tool_calls"].as_array().into_iter().flatten() {
-                let index = call["index"].as_u64().unwrap_or(0) as usize;
-                let entry = calls.entry(index).or_default();
-                if let Some(id) = call["id"].as_str() { entry.0.push_str(id); }
-                let name = call["function"]["name"].as_str();
-                if let Some(name) = name {
-                    if !diagnostics.tool_names.iter().any(|known| known == name) {
-                        diagnostics.tool_names.push(name.to_owned());
-                    }
-                    entry.1.push_str(name);
-                }
-                if let Some(value) = call["function"].get("arguments").filter(|value| !value.is_null()) {
-                    diagnostics.argument_sizes.push(value.as_str().map_or_else(|| value.to_string().len(), str::len));
-                    if let Some(fragment) = value.as_str() {
-                        entry.2.push_str(fragment);
-                    } else if value.is_object() {
-                        entry.2 = value.to_string();
-                    }
-                }
-            }
-        }
-    }
-    diagnostics.response_text = content.chars().take(4000).collect();
-    let mut parsed: Vec<ProposalToolCall> = calls.into_values().filter_map(|(id, name, arguments)| {
-        let parsed = serde_json::from_str::<Value>(&arguments).ok()?;
+fn streamed_turn(body: &[u8], json_mode: bool) -> Result<(Vec<ProposalToolCall>, ProposalCallDiagnostics), StreamError> {
+    let mut decoder = ChatCompletionDecoder::new();
+    decoder.push(body)?;
+    let decoded = decoder.finish()?;
+    let content = decoded.content;
+    let mut diagnostics = ProposalCallDiagnostics {
+        finish_reason: decoded.finish_reason,
+        refusal: decoded.refusal,
+        response_text: content.chars().take(4000).collect(),
+        frames: decoded.frame_count,
+        choices: decoded.choice_count,
+        delta_fields: decoded.delta_fields,
+        reasoning_chars: decoded.reasoning_chars,
+        tool_call_fragments: decoded.tool_call_fragments,
+        usage: decoded.usage,
+        ..ProposalCallDiagnostics::default()
+    };
+    let mut parsed = Vec::new();
+    for call in decoded.tool_calls {
+        if !diagnostics.tool_names.contains(&call.name) { diagnostics.tool_names.push(call.name.clone()); }
+        let argument_size = call.structured_arguments.as_ref().map_or(call.arguments_text.len(), |value| value.to_string().len());
+        diagnostics.argument_sizes.push(argument_size);
+        let arguments = match call.structured_arguments {
+            Some(value) => value,
+            None => serde_json::from_str::<Value>(&call.arguments_text).map_err(|_| StreamError::InvalidToolArguments { index: call.index })?,
+        };
         if diagnostics.tool_call_previews.len() < 4 {
-            let clipped: String = parsed.to_string().chars().take(2000).collect();
-            diagnostics.tool_call_previews.push(json!({"name":name,"arguments":clipped}));
+            let clipped: String = arguments.to_string().chars().take(2000).collect();
+            diagnostics.tool_call_previews.push(json!({"name":call.name,"arguments":clipped}));
         }
-        Some(ProposalToolCall { id, name, arguments: parsed })
-    }).collect();
+        parsed.push(ProposalToolCall { id: call.id, name: call.name, arguments });
+    }
     if json_mode && parsed.is_empty() {
         if let Some(value) = content.match_indices('{').find_map(|(start, _)| serde_json::from_str::<Value>(&content[start..]).ok()) {
             let name = value.get("name").or_else(|| value.get("function")).and_then(Value::as_str).unwrap_or("");
@@ -294,7 +289,7 @@ fn streamed_turn(body: &str, json_mode: bool) -> (Vec<ProposalToolCall>, Proposa
             if !name.is_empty() { parsed.push(ProposalToolCall { id: "json-content-call".into(), name: name.into(), arguments }); }
         }
     }
-    (parsed, diagnostics)
+    Ok((parsed, diagnostics))
 }
 
 /// What a proposal the model wrote is held to: the same checks as a real submission, against the fixture.
@@ -387,6 +382,7 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
     let mut last_diagnostics = ProposalCallDiagnostics::default();
     let mut transcript_text = String::new();
     let mut transcript_calls = Vec::new();
+    let mut provider_rounds = Vec::new();
     let mut last_proposal_problems = Vec::new();
     while let Some(round) = propose_loop.begin_turn() {
         let mut request = json!({"model":model_id,"stream":true,"stream_options":{"include_usage":true},"temperature":0,"messages":propose_loop.messages(),"tools":tools});
@@ -401,16 +397,42 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
             };
             if current.status().is_success() { received = Some(current); break; }
             let status = current.status();
-            if !matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504) { return not_admitted("endpoint_refused", format!("POST /chat/completions answered HTTP {}", status.as_u16())); }
-            if attempt == 2 {
-                let detail = format!("provider temporarily unavailable (HTTP {} after 3 attempts)", status.as_u16());
-                return ProposalProbe { ok:false, temporarily_unavailable:true, problems:vec![json!({"code":"temporarily_unavailable","subject":"","detail":detail})], diagnostic:None };
+            let generation_id = current.headers().get("x-generation-id").and_then(|value| value.to_str().ok()).map(|value| value.chars().take(160).collect::<String>());
+            let retry_after = current.headers().get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
+            let error_body = current.bytes().await.unwrap_or_default();
+            let error_detail = safe_provider_error(&error_body, api_key);
+            provider_rounds.push(json!({"round":round,"attempt":attempt + 1,"http_status":status.as_u16(),"generation_id":generation_id,"provider_error":error_detail}));
+            if !matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504) {
+                let mut failure = not_admitted("endpoint_refused", format!("POST /chat/completions answered HTTP {}: {error_detail}", status.as_u16()));
+                failure.diagnostic = Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:None, response_text:String::new(), tool_calls:Vec::new(), provider_rounds });
+                return failure;
             }
-            tokio::time::sleep(Duration::from_millis(100 * (attempt + 1))).await;
+            if attempt == 2 {
+                let detail = format!("provider temporarily unavailable (HTTP {} after 3 attempts): {error_detail}", status.as_u16());
+                return ProposalProbe { ok:false, temporarily_unavailable:true, problems:vec![json!({"code":"temporarily_unavailable","subject":"","detail":detail})], diagnostic:Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:None, response_text:String::new(), tool_calls:Vec::new(), provider_rounds }) };
+            }
+            tokio::time::sleep(Duration::from_secs(retry_after.unwrap_or((attempt as u64 + 1) / 2).min(2))).await;
         }
         let Some(response) = received else { return not_admitted("endpoint_refused", "provider request did not return a response".into()); };
-        let body = response.text().await.unwrap_or_default();
-        let (mut calls, diagnostics) = streamed_turn(&body, json_mode);
+        let generation_id = response.headers().get("x-generation-id").and_then(|value| value.to_str().ok()).map(|value| value.chars().take(160).collect::<String>());
+        let provider_status = response.status().as_u16();
+        let body = match response.bytes().await { Ok(body) => body, Err(error) => return not_admitted("endpoint_unreachable", format!("provider stream could not be read: {}", clip(&error.to_string()))) };
+        let (mut calls, diagnostics) = match streamed_turn(&body, json_mode) {
+            Ok(result) => result,
+            Err(error) => {
+                let mut error_text = error.to_string();
+                if let Some(key) = api_key.filter(|key| !key.is_empty()) { error_text = error_text.replace(key, "[redacted]"); }
+                provider_rounds.push(json!({"round":round,"http_status":provider_status,"generation_id":generation_id,"stream_error":error_text}));
+                let diagnostic = Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:None, response_text:transcript_text, tool_calls:transcript_calls, provider_rounds });
+                let (code, detail, temporarily_unavailable) = match error {
+                    StreamError::ProviderError { code:Some(ref code) } if code == "429" => ("temporarily_unavailable", "provider emitted an in-stream rate-limit error".to_owned(), true),
+                    StreamError::ProviderError { code:Some(ref code) } if code == "402" => ("endpoint_refused", "provider emitted an in-stream payment/credit error (HTTP 402)".to_owned(), false),
+                    _ => ("invalid_model_stream", format!("provider returned an invalid chat stream: {error_text}"), false),
+                };
+                return ProposalProbe { ok:false, temporarily_unavailable, problems:vec![json!({"code":code,"subject":"","detail":detail})], diagnostic };
+            }
+        };
+        provider_rounds.push(json!({"round":round,"http_status":provider_status,"generation_id":generation_id,"finish_reason":diagnostics.finish_reason,"usage":diagnostics.usage,"stream":{"frames":diagnostics.frames,"choices":diagnostics.choices,"delta_fields":diagnostics.delta_fields,"reasoning_chars":diagnostics.reasoning_chars,"tool_call_fragments":diagnostics.tool_call_fragments}}));
         if transcript_text.len() < 8000 {
             let heading = format!("Round {round} (finish_reason: {}):\n", diagnostics.finish_reason.as_deref().unwrap_or("unknown"));
             transcript_text.push_str(&heading.chars().take(8000 - transcript_text.len()).collect::<String>());
@@ -460,10 +482,10 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
     }
     if !last_proposal_problems.is_empty() {
         record_safe_round_diagnostic(&mut last_proposal_problems, propose_loop.rounds() as u32, last_diagnostics.finish_reason.as_deref());
-        return ProposalProbe { ok:false, temporarily_unavailable:false, problems:last_proposal_problems, diagnostic:Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:last_diagnostics.finish_reason, response_text:transcript_text, tool_calls:transcript_calls }) };
+        return ProposalProbe { ok:false, temporarily_unavailable:false, problems:last_proposal_problems, diagnostic:Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:last_diagnostics.finish_reason, response_text:transcript_text, tool_calls:transcript_calls, provider_rounds }) };
     }
-    let diagnostic = Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:last_diagnostics.finish_reason.clone(), response_text:transcript_text, tool_calls:transcript_calls });
-    let detail = json!({"rounds":propose_loop.rounds(),"finish_reason":last_diagnostics.finish_reason,"tool_names":last_diagnostics.tool_names,"argument_sizes":last_diagnostics.argument_sizes,"refusal":last_diagnostics.refusal}).to_string();
+    let diagnostic = Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:last_diagnostics.finish_reason.clone(), response_text:transcript_text, tool_calls:transcript_calls, provider_rounds });
+    let detail = json!({"rounds":propose_loop.rounds(),"finish_reason":last_diagnostics.finish_reason,"tool_names":last_diagnostics.tool_names,"argument_sizes":last_diagnostics.argument_sizes,"refusal":last_diagnostics.refusal,"stream":{"frames":last_diagnostics.frames,"choices":last_diagnostics.choices,"delta_fields":last_diagnostics.delta_fields,"reasoning_chars":last_diagnostics.reasoning_chars,"tool_call_fragments":last_diagnostics.tool_call_fragments}}).to_string();
     let mut result = not_admitted("no_submit_call", format!("the model did not submit a valid proposal within the shared propose harness; safe response metadata: {detail}"));
     result.diagnostic = diagnostic;
     result
@@ -528,9 +550,18 @@ pub(crate) mod tests {
 
     const T: Duration = Duration::from_secs(5);
 
+    #[test]
+    fn provider_error_diagnostic_is_bounded_and_redacts_the_configured_key() {
+        let detail = safe_provider_error(
+            br#"{"error":{"code":402,"message":"credit unavailable for sk-secret"}}"#,
+            Some("sk-secret"),
+        );
+        assert_eq!(detail, "code=402: credit unavailable for [redacted]");
+    }
+
     #[tokio::test]
     async fn a_model_that_calls_the_tool_natively_passes_in_native_mode() {
-        let native = sse(&[json!({"tool_calls": [{"index": 0, "function": {"name": "echo", "arguments": "{\"text\":\"ping\"}"}}]})]);
+        let native = sse(&[json!({"tool_calls": [{"index": 0, "id":"call-echo", "function": {"name": "echo", "arguments": "{\"text\":\"ping\"}"}}]})]);
         let url = serve(behaviour(&["m"], Some(native))).await;
         let result = probe(&url, None, "m", "openai-chat-completions-v1", T).await;
         assert!(result.ok, "{result:?}");
@@ -606,7 +637,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn native_call(arguments: &Value) -> String {
-        sse(&[json!({"tool_calls": [{"index": 0, "function": {"name": "submit_proposal", "arguments": arguments.to_string()}}]})])
+        sse(&[json!({"tool_calls": [{"index": 0, "id":"call-proposal", "function": {"name": "submit_proposal", "arguments": arguments.to_string()}}]})])
     }
 
     fn codes(probe: &ProposalProbe) -> Vec<String> {
@@ -735,7 +766,7 @@ pub(crate) mod tests {
                     if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                         (StatusCode::TOO_MANY_REQUESTS, "busy").into_response()
                     } else {
-                        let frame = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"submit_proposal","arguments":valid_arguments()}}]}}]});
+                        let frame = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-proposal","function":{"name":"submit_proposal","arguments":valid_arguments()}}]}}]});
                         ([("content-type", "text/event-stream")], format!("data: {frame}\n\ndata: [DONE]\n\n")).into_response()
                     }
                 }
@@ -768,7 +799,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn no_submit_diagnostic_reports_only_safe_stream_metadata() {
         let body = concat!(
-            "data: {\"choices\":[{\"delta\":{\"refusal\":\"private refusal text\",\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"other_tool\",\"arguments\":\"SECRET ARGUMENTS\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"refusal\":\"private refusal text\",\"tool_calls\":[{\"index\":0,\"id\":\"call-other\",\"function\":{\"name\":\"other_tool\",\"arguments\":\"{\\\"secret\\\":\\\"SECRET ARGUMENTS\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: [DONE]\n\n"
         ).to_owned();
         let url = serve(behaviour(&["m"], Some(body))).await;
@@ -817,5 +848,19 @@ pub(crate) mod tests {
         let refused = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
         assert!(!refused.ok && refused.problems[0]["detail"].as_str().unwrap().contains("401"), "{refused:?}");
         assert_eq!(received.lock().unwrap().len(), 1, "permanent authorization failures must not be retried");
+    }
+
+    #[tokio::test]
+    async fn a_payment_refusal_exposes_safe_provider_metadata_in_the_immediate_diagnostic() {
+        let mut refusal = behaviour(&["m"], None);
+        refusal.chat_status = 402;
+        let url = serve(refusal).await;
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
+        assert!(!result.ok);
+        assert_eq!(codes(&result), vec!["endpoint_refused".to_owned()]);
+        assert!(result.problems[0]["detail"].as_str().unwrap().contains("HTTP 402"));
+        let round = &result.diagnostic.as_ref().unwrap().provider_rounds[0];
+        assert_eq!(round["http_status"], 402);
+        assert_eq!(round["provider_error"], "provider returned an error");
     }
 }

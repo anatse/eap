@@ -1,4 +1,5 @@
 use anyhow::{anyhow, bail, Context, Result};
+use agent_controller_core::openai_stream::ChatCompletionDecoder;
 use base64::Engine;
 use futures_util::StreamExt;
 use reqwest::{header, Client};
@@ -282,44 +283,6 @@ pub enum HarnessEvent {
     ContextUnavailable { error: String },
 }
 
-#[derive(Debug, Deserialize)]
-struct ChatChunk {
-    #[serde(default)]
-    choices: Vec<ChatChoice>,
-    usage: Option<Usage>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatChoice {
-    delta: ChatDelta,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct ChatDelta {
-    content: Option<String>,
-    tool_calls: Option<Vec<ToolCallDelta>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ToolCallDelta {
-    index: usize,
-    id: Option<String>,
-    function: Option<FunctionDelta>,
-}
-
-#[derive(Debug, Deserialize)]
-struct FunctionDelta {
-    name: Option<String>,
-    arguments: Option<ToolArgumentsDelta>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum ToolArgumentsDelta {
-    Text(String),
-    Structured(Value),
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct Usage {
     prompt_tokens: Option<u64>,
@@ -332,14 +295,6 @@ struct ToolCall {
     id: String,
     name: String,
     arguments: Value,
-}
-
-#[derive(Default)]
-struct ToolCallBuilder {
-    id: String,
-    name: String,
-    arguments_text: String,
-    arguments_value: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -396,76 +351,22 @@ impl OpenAiCompatibleAdapter {
         }
 
         let mut stream = response.bytes_stream();
-        let mut buffer = String::new();
-        let mut text = String::new();
-        let mut calls: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
-        let mut usage = None;
-
+        let mut decoder = ChatCompletionDecoder::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("read model stream")?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(newline) = buffer.find('\n') {
-                let line = buffer[..newline].trim_end_matches('\r').to_owned();
-                buffer.drain(..=newline);
-                let Some(data) = line.strip_prefix("data: ") else {
-                    continue;
-                };
-                if data == "[DONE]" {
-                    continue;
-                }
-                let chunk: ChatChunk =
-                    serde_json::from_str(data).context("decode model SSE chunk")?;
-                if let Some(value) = chunk.usage {
-                    usage = Some(value);
-                }
-                for choice in chunk.choices {
-                    if let Some(content) = choice.delta.content {
-                        text.push_str(&content);
-                    }
-                    for delta in choice.delta.tool_calls.unwrap_or_default() {
-                        let entry = calls.entry(delta.index).or_default();
-                        if let Some(id) = delta.id {
-                            entry.id.push_str(&id);
-                        }
-                        if let Some(function) = delta.function {
-                            if let Some(name) = function.name {
-                                entry.name.push_str(&name);
-                            }
-                            if let Some(arguments) = function.arguments {
-                                match arguments {
-                                    ToolArgumentsDelta::Text(fragment) => entry.arguments_text.push_str(&fragment),
-                                    ToolArgumentsDelta::Structured(value) => entry.arguments_value = Some(value),
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            decoder.push(&chunk).context("decode model SSE stream")?;
         }
-        if !buffer.trim().is_empty()
-            && let Some(data) = buffer.trim().strip_prefix("data: ")
-            && data != "[DONE]"
-        {
-            let chunk: ChatChunk =
-                serde_json::from_str(data).context("decode final model SSE chunk")?;
-            usage = chunk.usage.or(usage);
-        }
-
-        let mut tool_calls = calls
-            .into_values()
-            .map(|call| {
-                let arguments = match call.arguments_value {
-                    Some(value) => value,
-                    None => serde_json::from_str(&call.arguments_text)
-                        .with_context(|| format!("decode arguments for model tool {}", call.name))?,
-                };
-                Ok(ToolCall {
-                    id: call.id,
-                    name: call.name,
-                    arguments,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let decoded = decoder.finish().context("finish OpenAI-compatible response stream")?;
+        let mut text = decoded.content;
+        let usage = decoded.usage.and_then(|value| serde_json::from_value(value).ok());
+        let mut tool_calls = decoded.tool_calls.into_iter().map(|call| {
+            let arguments = match call.structured_arguments {
+                Some(value) => value,
+                None => serde_json::from_str(&call.arguments_text)
+                    .with_context(|| format!("decode arguments for model tool {}", call.name))?,
+            };
+            Ok(ToolCall { id: call.id, name: call.name, arguments })
+        }).collect::<Result<Vec<_>>>()?;
         if tool_calls.is_empty()
             && self.tool_call_mode == ModelToolCallMode::OllamaJsonContent
             && let Some(call) = parse_ollama_json_tool_call(&text)?

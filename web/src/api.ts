@@ -3285,6 +3285,16 @@ export interface ProposeModelDiagnostic {
   finish_reason: string | null;
   response_text: string;
   tool_calls: Array<{ name: string; arguments: string }>;
+  provider_rounds?: Array<{
+    round: number;
+    http_status: number;
+    generation_id?: string | null;
+    finish_reason?: string | null;
+    usage?: unknown;
+    stream?: { frames: number; choices: number; delta_fields: string[]; reasoning_chars: number; tool_call_fragments: number };
+    stream_error?: string;
+    provider_error?: string;
+  }>;
 }
 
 /// Whether a deployment may write proposals (`agent-authored-proposal`, REQ-AAP-008).
