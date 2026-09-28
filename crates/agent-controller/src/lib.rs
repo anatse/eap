@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod propose;
+
 const KUBERNETES_LABEL_MAX_LENGTH: usize = 63;
 const KUBERNETES_HASH_LENGTH: usize = 16;
 

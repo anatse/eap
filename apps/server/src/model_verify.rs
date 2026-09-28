@@ -287,16 +287,8 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
         Err(error) => return not_admitted("endpoint_unreachable", clip(&error.to_string())),
     };
     let json_mode = compatibility_profile == "ollama-json-content-v1";
-    let system = if json_mode {
-        "You write OpenSpec changes. To submit one, reply with only one JSON object and nothing else, shaped like {\"name\":\"submit_proposal\",\"arguments\":{...}}."
-    } else {
-        "You write OpenSpec changes and submit them by calling the tool submit_proposal."
-    };
-    let system = match notes.map(str::trim).filter(|n| !n.is_empty()) {
-        Some(notes) => format!("{system}\n\nNotes for this model from its administrator:\n{notes}"),
-        None => system.to_owned(),
-    };
-    let request = json!({
+    let system = agent_controller_core::propose::system_prompt(notes, json_mode);
+    let mut request = json!({
         "model": model_id,
         "stream": true,
         "temperature": 0,
@@ -307,6 +299,9 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
             "specs": {"type": "array", "items": {"type": "object", "properties": {"capability": {"type": "string"}, "content": {"type": "string"}}}}
         }, "required": ["slug", "title", "intent", "proposal", "design", "tasks", "specs"]}}}]
     });
+    if let Some(tool_choice) = agent_controller_core::propose::tool_choice(json_mode) {
+        request["tool_choice"] = tool_choice;
+    }
     let mut builder = client.post(format!("{}/chat/completions", base_url.trim_end_matches('/'))).json(&request);
     if let Some(key) = api_key {
         builder = builder.bearer_auth(key);
@@ -491,6 +486,7 @@ pub(crate) mod tests {
         let systems: Vec<String> = bodies.lock().unwrap().iter().map(|b| b["messages"][0]["content"].as_str().unwrap().to_owned()).collect();
         assert!(systems[0].ends_with("Notes for this model from its administrator:\nEnd every task with a trap."), "{}", systems[0]);
         assert!(!systems[1].contains("Notes for this model"), "{}", systems[1]);
+        assert!(bodies.lock().unwrap().iter().all(|body| body["tool_choice"] == "required"));
     }
 
     /// A model that writes a valid proposal once and a bad one the next time is not admitted, and it

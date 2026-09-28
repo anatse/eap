@@ -543,7 +543,7 @@ impl Worker {
         let mut trace: Vec<ExploreTrace> = Vec::new();
         for round in 1..=EXPLORE_MAX_ROUNDS {
             self.emit(HarnessEvent::ModelTurnStarted { round });
-            let turn = match self.model.stream_chat(&messages, &tools).await {
+            let turn = match self.model.stream_chat(&messages, &tools, None).await {
                 Ok(turn) => turn,
                 Err(error) => {
                     self.publish_explore("No answer: the model endpoint failed before an answer was produced.", false, &sources, &trace, None).await;
