@@ -1431,7 +1431,10 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/managed-job-intents", post(managed_job_intents::reserve))
         .route("/repos/{id}/tasks/{task_id}/dispatch-evaluation", post(managed_job_intents::record_dispatch_evaluation).get(managed_job_intents::get_dispatch_evaluation))
         .route("/repos/{id}/managed-job-intents/{intent_id}", post(managed_job_intents::update))
+        .route("/repos/{id}/managed-job-intents/{intent_id}/retry", post(managed_job_intents::reserve_retry))
+        .route("/repos/{id}/managed-job-retries/{retry_id}", post(managed_job_intents::update_retry))
         .route("/managed-job-intents/due", get(managed_job_intents::list_due))
+        .route("/managed-job-retries/due", get(managed_job_intents::list_due_retries))
         // `repo-scoped-agent-path-policy` task 1.4 (REQ-AEP-003): the
         // repo-wide approvals inbox, registered before `{run_id}` below so
         // the literal `policy-evaluations` segment is never captured as one.
