@@ -804,6 +804,102 @@ pub async fn record_dispatch_evaluation(
     }
 }
 
+
+#[cfg(test)]
+mod managed_retry_tests {
+    use super::*;
+    use metadata::{
+        AgentRunRepository, AgentRunStatus, AgentRunUsageReport, AgentTaskPriority,
+        NewAgentRun, PostgresAgentRunRepository, PostgresAgentTaskRepository,
+    };
+    use sqlx::PgPool;
+
+    async fn fixture(pool: &PgPool) -> (RepoId, Uuid, Uuid) {
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("managed-retry-{repo_id}"))
+            .bind(format!("/tmp/managed-retry-{repo_id}"))
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let task = tasks.create(
+            Uuid::new_v4(), repo_id, "managed retry test", "retry fixture",
+            AgentTaskPriority::Normal, "controller", None, None, &[],
+        ).await.unwrap();
+        tasks.claim(task.id, "controller").await.unwrap();
+
+        let run_id = Uuid::new_v4();
+        let runs = PostgresAgentRunRepository::new(pool.clone());
+        runs.create(NewAgentRun {
+            id: run_id, repo_id, system_id: None, spec_change_id: None,
+            agent_task_id: Some(task.id), repository_change_id: None, parent_run_id: None,
+            subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
+            provider: None, model_id: None, profile_id: Some("test-profile".into()),
+            profile_version: Some(1), deployment_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap();
+        runs.transition(run_id, "controller", AgentRunStatus::Failed,
+            Some("fixture terminal failure"), Some("failed"),
+            &AgentRunUsageReport::default()).await.unwrap();
+
+        let intent_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO managed_job_intent
+                (id, repo_id, task_id, dedup_key, operation_key, profile_id,
+                 profile_version, attempt, run_id, state, selection_explanation)
+             VALUES ($1, $2, $3, $4, $5, 'test-profile', 1, 1, $6, 'job_created', '{}')",
+        )
+        .bind(intent_id).bind(repo_id.as_uuid()).bind(task.id)
+        .bind(format!("retry-dedup-{intent_id}")).bind(format!("retry-op-{intent_id}"))
+        .bind(run_id).execute(pool).await.unwrap();
+        (repo_id, intent_id, run_id)
+    }
+
+    #[tokio::test]
+    async fn retry_reservation_is_durable_idempotent_and_keeps_the_task_claimed() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        let first = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3).await.unwrap();
+        let second = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3).await.unwrap();
+
+        assert_eq!(first.decision, "retry_reserved");
+        assert_eq!(second.decision, "retry_reserved");
+        let first_retry = first.retry.unwrap();
+        let second_retry = second.retry.unwrap();
+        assert_eq!(first_retry.id, second_retry.id);
+        assert_eq!(first_retry.child_run_id, second_retry.child_run_id);
+        assert_eq!(first_retry.parent_run_id, parent_run_id);
+        assert_eq!(first_retry.attempt, 2);
+        let row_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM managed_job_retry WHERE intent_id = $1",
+        ).bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(row_count, 1);
+        let task_status: String = sqlx::query_scalar(
+            "SELECT status FROM agent_task WHERE id = $1",
+        ).bind(first_retry.task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(task_status, "in_progress");
+    }
+
+    #[tokio::test]
+    async fn exhausted_retry_chain_blocks_the_intent_without_reopening_the_task() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        let result = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 1).await.unwrap();
+        assert_eq!(result.decision, "exhausted");
+        assert!(result.retry.is_none());
+        let (intent_state, task_status): (String, String) = sqlx::query_as(
+            "SELECT intent.state, task.status
+               FROM managed_job_intent intent JOIN agent_task task ON task.id = intent.task_id
+              WHERE intent.id = $1",
+        ).bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(intent_state, "blocked");
+        assert_eq!(task_status, "in_progress");
+    }
+}
+
 pub async fn get_dispatch_evaluation(
     State(state): State<AppState>,
     headers: HeaderMap,
