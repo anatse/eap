@@ -1810,6 +1810,14 @@ mod tests {
     }
 
     #[test]
+    fn managed_retry_advances_only_within_the_attempt_limit() {
+        assert_eq!(next_managed_attempt(1, 3), Some(2));
+        assert_eq!(next_managed_attempt(2, 3), Some(3));
+        assert_eq!(next_managed_attempt(3, 3), None);
+        assert_eq!(next_managed_attempt(1, 1), None);
+    }
+
+    #[test]
     fn managed_run_intent_carries_profile_version_without_secrets() {
         let grant = RunGrant {
             profile_id: "agent".into(),
