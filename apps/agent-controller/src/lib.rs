@@ -2217,6 +2217,44 @@ async fn reconcile_managed_intents(
             }
         };
 
+        if intent.state == "job_created" {
+            if let Some(run_id) = intent.run_id.as_deref() {
+                let run = client.agent_run_status(&intent.repo_id, run_id).await?;
+                if is_terminal_agent_run(&run.status) {
+                    if run.status == "failed"
+                        && matches!(run.outcome.as_deref(), Some("failed" | "verified_noop"))
+                    {
+                        let reservation = client.reserve_managed_retry(
+                            &intent.repo_id,
+                            &intent.id,
+                            run_id,
+                            selection.profile.max_attempts,
+                        ).await?;
+                        tracing::info!(
+                            intent_id = %intent.id,
+                            parent_run_id = %run_id,
+                            decision = %reservation.decision,
+                            "terminal managed run retry decision reconciled"
+                        );
+                    } else {
+                        let error = format!(
+                            "terminal run status={} outcome={:?} is not retryable",
+                            run.status, run.outcome
+                        );
+                        client.update_managed_intent(
+                            &intent.repo_id,
+                            &intent.id,
+                            "blocked",
+                            Some(run_id),
+                            Some(&error),
+                        ).await?;
+                        tracing::warn!(intent_id = %intent.id, parent_run_id = %run_id, %error);
+                    }
+                    continue;
+                }
+            }
+        }
+
         match recover_lost_managed_job(client, kubernetes, &intent, metrics).await {
             Ok(true) => continue,
             Ok(false) => {}
@@ -2588,6 +2626,19 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                             metrics.set_state(ControllerState::Waiting);
                                             metrics.blocked();
                                             tracing::warn!(%error, "durable managed intent reconciliation sweep failed");
+                                        }
+                                        if let Err(error) = reconcile_managed_retries(
+                                            client,
+                                            &kubernetes,
+                                            catalog,
+                                            &worker_platform_base_url,
+                                            &metrics,
+                                        )
+                                        .await
+                                        {
+                                            metrics.set_state(ControllerState::Waiting);
+                                            metrics.blocked();
+                                            tracing::warn!(%error, "durable managed retry reconciliation sweep failed");
                                         }
                                     }
                                     Err(_) => {

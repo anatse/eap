@@ -162,4 +162,5 @@
     <include file="0145-agent-run-model-credential-binding.sql" relativeToChangelogFile="true"/>
     <include file="0146-conversation-mode.sql" relativeToChangelogFile="true"/>
     <include file="0147-managed-job-retry.sql" relativeToChangelogFile="true"/>
+    <include file="0148-managed-job-retry-finished.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

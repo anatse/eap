@@ -443,7 +443,7 @@ pub async fn list_due(State(state): State<AppState>, headers: HeaderMap) -> Resp
                     SELECT 1
                       FROM agent_run
                      WHERE agent_run.id = managed_job_intent.run_id
-                       AND agent_run.status IN ('created', 'running')
+                       AND agent_run.status IN ('created', 'running', 'completed', 'failed', 'cancelled', 'timed_out')
                 )
              )
           ORDER BY updated_at, id
@@ -699,7 +699,7 @@ pub async fn update_retry(
     if let Err(response) = authorize(&state, &headers, repo_id).await {
         return response;
     }
-    if !matches!(request.state.as_str(), "reserved" | "run_created" | "job_created" | "blocked") {
+    if !matches!(request.state.as_str(), "reserved" | "run_created" | "job_created" | "blocked" | "finished") {
         return error_response(Error::InvalidInput("invalid managed retry state".into()));
     }
     let mut tx = match state.db_pool.begin().await {
@@ -753,7 +753,7 @@ pub async fn list_due_retries(State(state): State<AppState>, headers: HeaderMap)
              OR (retry.state = 'job_created' AND EXISTS (
                     SELECT 1 FROM agent_run
                      WHERE agent_run.id = retry.child_run_id
-                       AND agent_run.status IN ('created', 'running')
+                       AND agent_run.status IN ('created', 'running', 'completed', 'failed', 'cancelled', 'timed_out')
                 ))
           ORDER BY retry.updated_at, retry.id LIMIT 100"
     ))
