@@ -2242,7 +2242,7 @@ async fn reconcile_managed_intents(
                         let retry_context = ManagedJobRetry {
                             id: String::new(), intent_id: intent.id.clone(), repo_id: intent.repo_id.clone(),
                             task_id: intent.task_id.clone(), attempt: intent.attempt,
-                            parent_run_id: String::new(), child_run_id: run_id.clone(),
+                            parent_run_id: String::new(), child_run_id: run_id.to_owned(),
                             operation_key: intent.operation_key.clone(), profile_id: selection.profile.id.clone(),
                             profile_version: selection.profile.version, profile_attempt: 1, escalation_level: 0,
                             root_profile_id: selection.profile.id.clone(), root_profile_version: selection.profile.version,
@@ -3504,7 +3504,7 @@ mod tests {
         let deployment = test_deployment();
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
         client
-            .create_agent_run("repo", "task", Some("change"), "profile", 7, &deployment)
+            .create_agent_run("repo", "task", Some("change"), None, None, "profile", 7, &deployment)
             .await
             .unwrap();
 
@@ -3669,6 +3669,9 @@ mod tests {
             cpu_limit: "1".into(),
             memory_limit: "512Mi".into(),
             deadline_seconds: 60,
+            max_attempts: 3,
+            escalation_depth: 1,
+            advisor_consultations_per_attempt: 0,
         };
         let selection = agent_controller_core::ProfileSelection {
             profile,
@@ -4011,6 +4014,9 @@ mod tests {
                 cpu_limit: "100m".into(),
                 memory_limit: "256Mi".into(),
                 deadline_seconds: 60,
+                max_attempts: 3,
+                escalation_depth: 1,
+                advisor_consultations_per_attempt: 0,
             },
             excluded: Vec::new(),
             unmatched_optional_capabilities: Vec::new(),
@@ -4116,6 +4122,9 @@ mod tests {
                 cpu_limit: "100m".into(),
                 memory_limit: "256Mi".into(),
                 deadline_seconds: 60,
+                max_attempts: 3,
+                escalation_depth: 1,
+                advisor_consultations_per_attempt: 0,
             }],
             deployments: vec![agent_controller_core::ModelDeployment {
                 id: "model".into(),
