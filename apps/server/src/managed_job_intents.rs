@@ -462,6 +462,308 @@ pub async fn list_due(State(state): State<AppState>, headers: HeaderMap) -> Resp
     }
 }
 
+
+#[derive(Debug, Deserialize)]
+pub struct ReserveManagedRetryRequest {
+    pub expected_run_id: Uuid,
+    pub max_attempts: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateManagedRetryRequest {
+    pub state: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ManagedJobRetryResponse {
+    pub id: Uuid,
+    pub intent_id: Uuid,
+    pub repo_id: Uuid,
+    pub task_id: Uuid,
+    pub attempt: i32,
+    pub parent_run_id: Uuid,
+    pub child_run_id: Uuid,
+    pub operation_key: String,
+    pub profile_id: String,
+    pub profile_version: u32,
+    pub state: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReserveManagedRetryResponse {
+    pub decision: String,
+    pub retry: Option<ManagedJobRetryResponse>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct RetryRow {
+    id: Uuid,
+    intent_id: Uuid,
+    repo_id: Uuid,
+    task_id: Uuid,
+    attempt: i32,
+    parent_run_id: Uuid,
+    child_run_id: Uuid,
+    operation_key: String,
+    profile_id: String,
+    profile_version: i32,
+    state: String,
+    last_error: Option<String>,
+}
+
+impl From<RetryRow> for ManagedJobRetryResponse {
+    fn from(row: RetryRow) -> Self {
+        Self {
+            id: row.id,
+            intent_id: row.intent_id,
+            repo_id: row.repo_id,
+            task_id: row.task_id,
+            attempt: row.attempt,
+            parent_run_id: row.parent_run_id,
+            child_run_id: row.child_run_id,
+            operation_key: row.operation_key,
+            profile_id: row.profile_id,
+            profile_version: row.profile_version as u32,
+            state: row.state,
+            last_error: row.last_error,
+        }
+    }
+}
+
+const RETRY_COLUMNS: &str = "id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key, profile_id, profile_version, state, last_error";
+
+async fn reserve_retry_in_db(
+    pool: &sqlx::PgPool,
+    repo_id: RepoId,
+    intent_id: Uuid,
+    expected_run_id: Uuid,
+    max_attempts: u32,
+) -> Result<ReserveManagedRetryResponse, Error> {
+    if max_attempts == 0 || max_attempts > 100 {
+        return Err(Error::InvalidInput("max_attempts must be between 1 and 100".into()));
+    }
+    let mut tx = pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+    let current = sqlx::query_as::<_, (Uuid, Uuid, String, i32, Option<Uuid>, String, String, Option<String>)>(
+        "SELECT intent.repo_id, intent.task_id, intent.dedup_key, intent.attempt,
+                intent.run_id, task.status, run.status, run.outcome
+           FROM managed_job_intent intent
+           JOIN agent_task task ON task.id = intent.task_id
+           JOIN agent_run run ON run.id = $3
+          WHERE intent.id = $1 AND intent.repo_id = $2 AND run.repo_id = $2
+          FOR UPDATE OF intent",
+    )
+    .bind(intent_id)
+    .bind(repo_id.as_uuid())
+    .bind(expected_run_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| Error::Other(error.to_string()))?
+    .ok_or_else(|| Error::NotFound("managed Job intent or terminal run not found".into()))?;
+    let (found_repo, task_id, dedup_key, initial_attempt, latest_run_id, task_status, run_status, run_outcome) = current;
+    if found_repo != repo_id.as_uuid() || latest_run_id != Some(expected_run_id) {
+        return Err(Error::Conflict("managed retry parent is no longer the intent's latest run".into()));
+    }
+
+    if let Some(existing) = sqlx::query_as::<_, RetryRow>(&format!(
+        "SELECT {RETRY_COLUMNS} FROM managed_job_retry WHERE intent_id = $1 AND parent_run_id = $2"
+    ))
+    .bind(intent_id)
+    .bind(expected_run_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| Error::Other(error.to_string()))? {
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        return Ok(ReserveManagedRetryResponse {
+            decision: if existing.state == "exhausted" { "exhausted" } else { "retry_reserved" }.into(),
+            retry: Some(existing.into()),
+        });
+    }
+
+    if task_status != "in_progress"
+        || run_status != "failed"
+        || !matches!(run_outcome.as_deref(), Some("failed" | "verified_noop"))
+    {
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        return Ok(ReserveManagedRetryResponse { decision: "not_retryable".into(), retry: None });
+    }
+
+    let current_attempt: i32 = sqlx::query_scalar(
+        "SELECT GREATEST($2, COALESCE(max(attempt), $2))
+           FROM managed_job_retry WHERE intent_id = $1",
+    )
+    .bind(intent_id)
+    .bind(initial_attempt)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| Error::Other(error.to_string()))?;
+
+    if current_attempt as u32 >= max_attempts {
+        sqlx::query(
+            "UPDATE managed_job_intent
+                SET state = 'blocked', last_error = 'managed retry profile attempt limit exhausted',
+                    updated_at = now()
+              WHERE id = $1 AND repo_id = $2",
+        )
+        .bind(intent_id)
+        .bind(repo_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(error.to_string()))?;
+        if let Some(previous_retry_id) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM managed_job_retry WHERE intent_id = $1 AND child_run_id = $2",
+        )
+        .bind(intent_id)
+        .bind(expected_run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(error.to_string()))? {
+            sqlx::query("UPDATE managed_job_retry SET state = 'exhausted', updated_at = now() WHERE id = $1")
+                .bind(previous_retry_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| Error::Other(error.to_string()))?;
+        }
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        return Ok(ReserveManagedRetryResponse { decision: "exhausted".into(), retry: None });
+    }
+
+    let attempt = current_attempt + 1;
+    let operation_key = format!("{dedup_key}:attempt-{attempt}");
+    let retry = sqlx::query_as::<_, RetryRow>(&format!(
+        "INSERT INTO managed_job_retry
+            (intent_id, repo_id, task_id, attempt, parent_run_id, operation_key,
+             profile_id, profile_version)
+         SELECT id, repo_id, task_id, $3, $4, $5, profile_id, profile_version
+           FROM managed_job_intent WHERE id = $1 AND repo_id = $2
+         ON CONFLICT (intent_id, attempt) DO UPDATE
+             SET updated_at = managed_job_retry.updated_at
+         RETURNING {RETRY_COLUMNS}"
+    ))
+    .bind(intent_id)
+    .bind(repo_id.as_uuid())
+    .bind(attempt)
+    .bind(expected_run_id)
+    .bind(operation_key)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| Error::Other(error.to_string()))?;
+    sqlx::query(
+        "UPDATE managed_job_intent
+            SET state = 'blocked', last_error = 'managed retry is tracked by the durable retry ledger',
+                updated_at = now()
+          WHERE id = $1 AND repo_id = $2",
+    )
+    .bind(intent_id)
+    .bind(repo_id.as_uuid())
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| Error::Other(error.to_string()))?;
+    tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+    Ok(ReserveManagedRetryResponse { decision: "retry_reserved".into(), retry: Some(retry.into()) })
+}
+
+pub async fn reserve_retry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_uuid, intent_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<ReserveManagedRetryRequest>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+    match reserve_retry_in_db(
+        &state.db_pool,
+        repo_id,
+        intent_id,
+        request.expected_run_id,
+        request.max_attempts,
+    )
+    .await
+    {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+pub async fn update_retry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_uuid, retry_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<UpdateManagedRetryRequest>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+    if !matches!(request.state.as_str(), "reserved" | "run_created" | "job_created" | "blocked") {
+        return error_response(Error::InvalidInput("invalid managed retry state".into()));
+    }
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    let row = match sqlx::query_as::<_, RetryRow>(&format!(
+        "UPDATE managed_job_retry
+            SET state = $3, last_error = $4, updated_at = now()
+          WHERE id = $1 AND repo_id = $2
+      RETURNING {RETRY_COLUMNS}"
+    ))
+    .bind(retry_id)
+    .bind(repo_id.as_uuid())
+    .bind(&request.state)
+    .bind(&request.last_error)
+    .fetch_optional(&mut *tx)
+    .await {
+        Ok(Some(row)) => row,
+        Ok(None) => return error_response(Error::NotFound("managed retry not found".into())),
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    if request.state == "run_created" {
+        if let Err(error) = sqlx::query(
+            "UPDATE managed_job_intent
+                SET run_id = $3, attempt = $4, updated_at = now()
+              WHERE id = $1 AND repo_id = $2 AND state = 'blocked'",
+        )
+        .bind(row.intent_id)
+        .bind(repo_id.as_uuid())
+        .bind(row.child_run_id)
+        .bind(row.attempt)
+        .execute(&mut *tx)
+        .await {
+            return error_response(Error::Other(error.to_string()));
+        }
+    }
+    if let Err(error) = tx.commit().await {
+        return error_response(Error::Other(error.to_string()));
+    }
+    Json(ManagedJobRetryResponse::from(row)).into_response()
+}
+
+pub async fn list_due_retries(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authn::authenticate(&state, &headers).await {
+        return response;
+    }
+    match sqlx::query_as::<_, RetryRow>(&format!(
+        "SELECT {RETRY_COLUMNS} FROM managed_job_retry retry
+          WHERE retry.state IN ('reserved', 'run_created')
+             OR (retry.state = 'job_created' AND EXISTS (
+                    SELECT 1 FROM agent_run
+                     WHERE agent_run.id = retry.child_run_id
+                       AND agent_run.status IN ('created', 'running')
+                ))
+          ORDER BY retry.updated_at, retry.id LIMIT 100"
+    ))
+    .fetch_all(&state.db_pool)
+    .await {
+        Ok(rows) => Json(rows.into_iter().map(ManagedJobRetryResponse::from).collect::<Vec<_>>()).into_response(),
+        Err(error) => error_response(Error::Other(error.to_string())),
+    }
+}
+
 pub async fn record_dispatch_evaluation(
     State(state): State<AppState>,
     headers: HeaderMap,
