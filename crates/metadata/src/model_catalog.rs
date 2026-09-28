@@ -767,12 +767,6 @@ mod tests {
         ] {
             assert!(matches!(repo.create(org, CatalogKind::Deployment, "bad", &body, "alice").await, Err(Error::InvalidInput(_))), "{label}");
         }
-        for (label, body) in [
-            ("zero profile attempts", json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_attempts":0})),
-            ("profile escalation beyond one", json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"escalation_depth":2})),
-        ] {
-            assert!(matches!(repo.create(org, CatalogKind::Profile, "invalid-worker", &body, "alice").await, Err(Error::InvalidInput(_))), "{label} must be refused");
-        }
         for slug in ["Bad", "-x", "a b", ""] {
             assert!(matches!(repo.create(org, CatalogKind::Provider, slug, &provider("http://a/v1"), "alice").await, Err(Error::InvalidInput(_))), "slug {slug:?}");
         }
@@ -835,5 +829,21 @@ mod role_tests {
         }
         let error = validate_body(CatalogKind::Runtime, &runtime("reviewer")).unwrap_err().to_string();
         assert!(error.contains("propose"), "the message lists the roles there are: {error}");
+    }
+
+    /// The profile is the versioned owner of iteration limits; invalid bounds
+    /// are rejected by the same pure validator used by catalog writes.
+    #[test]
+    fn profile_iteration_limits_are_validated() {
+        let valid = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_attempts":3,"escalation_depth":1,"advisor_consultations_per_attempt":1});
+        assert!(validate_body(CatalogKind::Profile, &valid).is_ok());
+
+        let mut no_attempts = valid.clone();
+        no_attempts["max_attempts"] = json!(0);
+        assert!(matches!(validate_body(CatalogKind::Profile, &no_attempts), Err(Error::InvalidInput(_))));
+
+        let mut too_deep = valid;
+        too_deep["escalation_depth"] = json!(2);
+        assert!(matches!(validate_body(CatalogKind::Profile, &too_deep), Err(Error::InvalidInput(_))));
     }
 }
