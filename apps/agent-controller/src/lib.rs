@@ -1789,6 +1789,8 @@ impl PlatformTaskClient {
         repo_id: &str,
         task_id: &str,
         repository_change_id: Option<&str>,
+        run_id: Option<&str>,
+        parent_run_id: Option<&str>,
         profile_id: &str,
         profile_version: u32,
         deployment: &agent_controller_core::ModelDeployment,
@@ -1800,7 +1802,9 @@ impl PlatformTaskClient {
             .basic_auth("git", Some(&self.bearer_token))
             .json(&serde_json::json!({
                 "harness": "managed",
+                "id": run_id,
                 "agent_task_id": task_id,
+                "parent_run_id": parent_run_id,
                 // A continuation is only valid when its originating run is
                 // attached to the same repository-change trace as its task.
                 // Persist it at creation time; the checkpoint resume API
@@ -1881,6 +1885,8 @@ impl PlatformTaskClient {
                 repo_id,
                 task_id,
                 Some(repository_change_id),
+                None,
+                None,
                 profile_id,
                 profile_version,
                 deployment,
@@ -1895,6 +1901,33 @@ impl PlatformTaskClient {
                 Err(claim_error)
             }
         }
+    }
+
+    /// Creates the preallocated child run for a durable retry without releasing or reclaiming the task.
+    pub async fn prepare_managed_retry_run(
+        &self,
+        retry: &ManagedJobRetry,
+        profile: &agent_controller_core::AgentProfile,
+        deployment: &agent_controller_core::ModelDeployment,
+    ) -> anyhow::Result<(CreatedAgentRun, ClaimedTask)> {
+        let task = self.task_details(&retry.repo_id, &retry.task_id).await?;
+        if task.status != "in_progress" || task.claimed_by.is_none() {
+            anyhow::bail!("managed retry requires the original task claim to remain in progress");
+        }
+        let repository_change_id = task.repository_change_id.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("managed retry task has no repository change trace")
+        })?;
+        let run = self.create_agent_run(
+            &retry.repo_id,
+            &retry.task_id,
+            Some(repository_change_id),
+            Some(&retry.child_run_id),
+            Some(&retry.parent_run_id),
+            &profile.id,
+            profile.version,
+            deployment,
+        ).await?;
+        Ok((run, task))
     }
 }
 
