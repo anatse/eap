@@ -767,6 +767,12 @@ mod tests {
         ] {
             assert!(matches!(repo.create(org, CatalogKind::Deployment, "bad", &body, "alice").await, Err(Error::InvalidInput(_))), "{label}");
         }
+        for (label, body) in [
+            ("zero profile attempts", json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_attempts":0})),
+            ("profile escalation beyond one", json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"escalation_depth":2})),
+        ] {
+            assert!(matches!(repo.create(org, CatalogKind::Profile, "invalid-worker", &body, "alice").await, Err(Error::InvalidInput(_))), "{label} must be refused");
+        }
         for slug in ["Bad", "-x", "a b", ""] {
             assert!(matches!(repo.create(org, CatalogKind::Provider, slug, &provider("http://a/v1"), "alice").await, Err(Error::InvalidInput(_))), "slug {slug:?}");
         }
