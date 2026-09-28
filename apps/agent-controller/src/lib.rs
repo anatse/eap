@@ -2397,6 +2397,111 @@ async fn reconcile_managed_intents(
     Ok(())
 }
 
+async fn reconcile_managed_retries(
+    client: &PlatformTaskClient,
+    kubernetes: &KubernetesJobClient,
+    catalog: &agent_controller_core::DispatchCatalog,
+    worker_platform_base_url: &str,
+    metrics: &ControllerMetrics,
+) -> anyhow::Result<()> {
+    for retry in client.list_due_managed_retries().await? {
+        let intent = ManagedJobIntent {
+            id: retry.intent_id.clone(), repo_id: retry.repo_id.clone(),
+            task_id: retry.task_id.clone(), dedup_key: retry.operation_key.clone(),
+            operation_key: retry.operation_key.clone(), profile_id: retry.profile_id.clone(),
+            profile_version: retry.profile_version, attempt: retry.attempt,
+            run_id: Some(retry.child_run_id.clone()), state: retry.state.clone(),
+            last_error: retry.last_error.clone(), selection_explanation: None,
+        };
+        let selection = match persisted_profile_selection(catalog, &intent) {
+            Ok(value) => value,
+            Err(error) => {
+                let message = error.to_string();
+                let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(&message)).await;
+                metrics.blocked();
+                tracing::warn!(retry_id = %retry.id, %error, "managed retry profile is unavailable");
+                continue;
+            }
+        };
+        let spec = match agent_controller_core::build_job_spec(&retry.operation_key, &selection.profile_selection()) {
+            Ok(value) => value,
+            Err(error) => {
+                let message = format!("{error:?}");
+                let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(&message)).await;
+                metrics.blocked();
+                tracing::warn!(retry_id = %retry.id, ?error, "managed retry Job spec is invalid");
+                continue;
+            }
+        };
+        if retry.state == "job_created" {
+            let run = client.agent_run_status(&retry.repo_id, &retry.child_run_id).await?;
+            if is_terminal_agent_run(&run.status) {
+                if run.status == "failed" && matches!(run.outcome.as_deref(), Some("failed" | "verified_noop")) {
+                    let reservation = client.reserve_managed_retry(
+                        &retry.repo_id, &retry.intent_id, &retry.child_run_id, selection.profile.max_attempts,
+                    ).await?;
+                    if reservation.decision == "retry_reserved" {
+                        tracing::info!(intent_id = %retry.intent_id, parent_run_id = %retry.child_run_id, "bounded managed retry reserved");
+                    } else {
+                        tracing::warn!(intent_id = %retry.intent_id, parent_run_id = %retry.child_run_id, decision = %reservation.decision, "managed retry chain did not continue");
+                    }
+                } else {
+                    let state = if run.status == "completed" { "finished" } else { "blocked" };
+                    let reason = format!("terminal run status={} outcome={:?}", run.status, run.outcome);
+                    client.update_managed_retry(&retry.repo_id, &retry.id, state, Some(&reason)).await?;
+                }
+                continue;
+            }
+        }
+
+        let jobs = kubernetes.list_by_operation_key(&retry.operation_key).await?;
+        if !jobs.is_empty() {
+            if retry.state != "job_created" {
+                client.update_managed_retry(&retry.repo_id, &retry.id, "job_created", None).await?;
+            }
+            continue;
+        }
+        let (run, task) = match client.prepare_managed_retry_run(&retry, &selection.profile, &selection.deployment).await {
+            Ok(value) => value,
+            Err(error) => {
+                let message = error.to_string();
+                let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(&message)).await;
+                metrics.blocked();
+                tracing::warn!(retry_id = %retry.id, run_id = %retry.child_run_id, %error, "managed retry run preparation failed");
+                continue;
+            }
+        };
+        if retry.state == "reserved" {
+            client.update_managed_retry(&retry.repo_id, &retry.id, "run_created", None).await?;
+        }
+        let Some(repository_change_id) = task.repository_change_id.as_deref() else {
+            client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some("missing repository change trace")).await?;
+            metrics.blocked();
+            continue;
+        };
+        match kubernetes.create_managed(ManagedCreateRequest {
+            spec: &spec, deployment: &selection.deployment,
+            repo_id: &retry.repo_id, run_id: &run.id, task_id: &retry.task_id,
+            repository_change_id, grant_token: run.grant_token.as_deref(),
+            task_prompt: Some(&task.description), worker_platform_base_url,
+            role: selection.runtime.role, platform: client,
+        }).await {
+            Ok(()) => {
+                client.update_managed_retry(&retry.repo_id, &retry.id, "job_created", None).await?;
+                metrics.claim();
+                tracing::info!(retry_id = %retry.id, parent_run_id = %retry.parent_run_id, run_id = %run.id, attempt = retry.attempt, "managed retry Job created");
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "run_created", Some(&message)).await;
+                metrics.blocked();
+                tracing::warn!(retry_id = %retry.id, run_id = %run.id, %error, "managed retry remains due for reconciliation");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Consumes the platform task-status topic. This process only plans work;
 /// claiming and managed execution are separate adapters with their own
 /// idempotency boundaries.
