@@ -929,6 +929,45 @@ mod managed_retry_tests {
     }
 
     #[tokio::test]
+    async fn completed_verified_noop_is_not_retryable_in_the_database_reservation() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        let update = sqlx::query(
+            "UPDATE agent_run SET status = 'completed', outcome = 'verified_noop' WHERE id = $1",
+        )
+        .bind(parent_run_id)
+        .execute(&pool)
+        .await;
+        assert!(
+            matches!(update, Ok(result) if result.rows_affected() == 1),
+            "fixture run must represent the worker's persisted verified no-op"
+        );
+
+        let result =
+            reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None).await;
+        assert!(
+            result.is_ok(),
+            "reservation query must complete for a terminal no-op"
+        );
+        let Ok(reservation) = result else {
+            return;
+        };
+        assert_eq!(reservation.decision, "not_retryable");
+        assert!(reservation.retry.is_none());
+
+        let rows = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM managed_job_retry WHERE intent_id = $1",
+        )
+        .bind(intent_id)
+        .fetch_one(&pool)
+        .await;
+        assert!(
+            matches!(rows, Ok(0)),
+            "a verified no-op must not reserve a retry row"
+        );
+    }
+
+    #[tokio::test]
     async fn exhausted_retry_chain_blocks_the_intent_without_reopening_the_task() {
         let pool = test_support::ephemeral_db_pool().await;
         let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
