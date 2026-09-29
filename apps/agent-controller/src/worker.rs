@@ -1,5 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use agent_controller_core::openai_stream::ChatCompletionDecoder;
+use agent_controller_core::stages::StageFlow;
 use base64::Engine;
 use futures_util::StreamExt;
 use reqwest::{header, Client};
@@ -218,6 +219,7 @@ pub enum HarnessEvent {
     Committed { sha: String },
     MergeRequestOpened { id: String, commit: String },
     NoOp { reason: String },
+    StageSkipped { stage: String, reason: String },
     Finished { outcome: String },
     /// One explore tool call with its arguments and how many sources it
     /// actually returned -- the trace a reader needs to see that the answer
@@ -821,138 +823,25 @@ impl Worker {
                     .is_some_and(worker_mcp_tool_allowed)
             })
             .collect::<Vec<_>>();
-        let mut messages = self.coding_messages().await;
         let tools = local_tool_definitions()
             .into_iter()
             .chain(mcp_tools)
             .collect::<Vec<_>>();
 
-        let mut total_usage = None;
-        let mut changed = false;
-        for round in 0..MAX_MODEL_ROUNDS {
-            self.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
-            let turn = self.model.stream_chat(&messages, &tools, None).await?;
-            if !turn.text.is_empty() {
-                self.emit(HarnessEvent::ModelText {
-                    text: turn.text.clone(),
-                });
-            }
-            total_usage = turn.usage.or(total_usage);
-            let assistant_tool_calls = turn
-                .tool_calls
-                .iter()
-                .map(|call| {
-                    json!({
-                        "id": call.id,
-                        "type": "function",
-                        "function": {
-                            "name": call.name,
-                            "arguments": call.arguments.to_string()
-                        }
-                    })
-                })
-                .collect::<Vec<_>>();
-            messages.push(json!({
-                "role": "assistant",
-                "content": if turn.text.is_empty() { Value::Null } else { Value::String(turn.text.clone()) },
-                "tool_calls": assistant_tool_calls
-            }));
-            if turn.tool_calls.is_empty() {
-                break;
-            }
-            for call in turn.tool_calls {
-                self.emit(HarnessEvent::ToolStarted {
-                    name: call.name.clone(),
-                    call_id: call.id.clone(),
-                });
-                let mut arguments = call.arguments;
-                let waiting_for_human = call.name == "mcp__transition_agent_run"
-                    && arguments.get("status").and_then(Value::as_str)
-                        == Some("waiting_human");
-                let requesting_clarification = call.name == "mcp__request_clarification";
-                if waiting_for_human {
-                    bind_wait_transition_identity(
-                        &mut arguments,
-                        &self.config.repository_id,
-                        &self.config.agent_run_id,
-                    );
-                    self.checkpoint_workspace("waiting for human feedback").await?;
-                }
-                let clarification_checkpoint = if requesting_clarification {
-                    Some(self.checkpoint_workspace("clarification requested").await?)
-                } else {
-                    None
-                };
-                if let Some(checkpoint_id) = clarification_checkpoint.as_deref() {
-                    bind_clarification_checkpoint(&mut arguments, checkpoint_id);
-                }
-                let result = if call.name.starts_with("mcp__")
-                    && !worker_mcp_tool_allowed(&call.name)
-                {
-                    Err(anyhow!("MCP tool {} is outside the managed worker allowlist", call.name))
-                } else if call.name == "mcp__transition_agent_run" && !waiting_for_human {
-                    Err(anyhow!("managed workers may only transition a run to waiting_human"))
-                } else if call.name.starts_with("mcp__") {
-                    if call.name == "mcp__get_working_agreement" {
-                        bind_working_agreement_identity(
-                            &mut arguments,
-                            &self.config.repository_id,
-                            &self.config.base_ref,
-                        );
-                    }
-                    self.mcp.call(&call.name, arguments).await
-                } else {
-                    self.local_tool(&call.name, arguments).await
-                };
-                let ok = result.is_ok();
-                let error = result
-                    .as_ref()
-                    .err()
-                    .map(|error| truncate(&error.to_string()));
-                let value = result.unwrap_or_else(|error| json!({ "error": error.to_string() }));
-                if requesting_clarification && ok {
-                    self.emit(HarnessEvent::WaitingForHuman {
-                        summary: "clarification request recorded; task is blocked until the approved intent is updated".to_owned(),
-                    });
-                    return Ok(());
-                }
-                if waiting_for_human && ok {
-                    self.emit(HarnessEvent::WaitingForHuman {
-                        summary: value["summary"]
-                            .as_str()
-                            .unwrap_or("run is waiting for human feedback")
-                            .to_owned(),
-                    });
-                    return Ok(());
-                }
-                if matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file") && ok {
-                    changed = true;
-                }
-                if ok && matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file" | "workspace__run_command") {
-                    self.checkpoint_workspace(&format!("completed tool {}", call.name)).await?;
-                }
-                self.emit(HarnessEvent::ToolFinished {
-                    name: call.name.clone(),
-                    call_id: call.id.clone(),
-                    ok,
-                    error,
-                });
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": value.to_string()
-                }));
-            }
+        // The built-in process until a profile's `process_ref` reaches the worker
+        // (REQ-ACI-018); the executor walks it, the host below gives stages effect.
+        let process = agent_controller_core::ProcessDefinition::built_in_default();
+        let mut host = CodingStages { worker: &mut self, messages: Vec::new(), tools, total_usage: None, changed: false, verified: false };
+        let trace = agent_controller_core::stages::run_stages(&process, &mut host).await.map_err(|error| match error {
+            agent_controller_core::stages::StageRunError::Host(error) => error,
+            agent_controller_core::stages::StageRunError::UnknownPrimitive(name) => anyhow!("process stage {name:?} names no registered platform primitive"),
+        })?;
+        let (changed, verified) = (host.changed, host.verified);
+        if trace.finished_early {
+            return Ok(());
         }
-        if total_usage.is_some() {
-            self.emit(HarnessEvent::ModelText {
-                text: format!("usage={}", serde_json::to_string(&total_usage)?),
-            });
-        }
-
-        let (check_exit, check_output) = self.run_check().await?;
-        if check_exit != 0 {
-            bail!("check command failed with exit code {check_exit}: {}", truncate(&check_output));
+        if !verified {
+            bail!("the process has no verify stage; refusing to publish unverified work");
         }
         if !changed && !self.has_changes().await? {
             let reason = "check passed and the model produced no workspace diff";
@@ -1519,9 +1408,184 @@ fn truncate(value: &str) -> String {
     )
 }
 
+
+/// The coding worker as the executor's host (REQ-ACI-018): what each stage
+/// primitive and each `model` stage does for one attempt. Behaviour of the
+/// built-in process is the behaviour the worker had before stages existed.
+struct CodingStages<'a> {
+    worker: &'a mut Worker,
+    messages: Vec<Value>,
+    tools: Vec<Value>,
+    total_usage: Option<Usage>,
+    changed: bool,
+    /// `verify` ran and passed: publishing needs it.
+    verified: bool,
+}
+
+/// Skill variants this worker can turn into a prompt today. A `model` stage
+/// naming none of them has nothing to run yet and is skipped visibly: `plan`
+/// arrives with task 4.2, and registering its skill here is all it takes.
+const RUNNABLE_STAGE_SKILLS: &[&str] = &["edit"];
+
+impl agent_controller_core::stages::StageHost for CodingStages<'_> {
+    type Error = anyhow::Error;
+
+    async fn platform(&mut self, primitive: agent_controller_core::stages::PlatformPrimitive) -> Result<StageFlow> {
+        use agent_controller_core::stages::PlatformPrimitive;
+        match primitive {
+            // The platform builds the scope of the attempt (the Context Pack) before any model call.
+            PlatformPrimitive::Locate => {
+                self.messages = self.worker.coding_messages().await;
+            }
+            PlatformPrimitive::Verify => {
+                if self.total_usage.is_some() {
+                    self.worker.emit(HarnessEvent::ModelText {
+                        text: format!("usage={}", serde_json::to_string(&self.total_usage)?),
+                    });
+                }
+                let (check_exit, check_output) = self.worker.run_check().await?;
+                if check_exit != 0 {
+                    bail!("check command failed with exit code {check_exit}: {}", truncate(&check_output));
+                }
+                self.verified = true;
+            }
+            // Failure classification lands with task 3.3; nothing to classify yet.
+            PlatformPrimitive::Classify => {}
+        }
+        Ok(StageFlow::Continue)
+    }
+
+    async fn model(&mut self, stage: &agent_controller_core::ProcessStage) -> Result<StageFlow> {
+        if !stage.skills.iter().any(|skill| RUNNABLE_STAGE_SKILLS.contains(&skill.as_str())) {
+            self.worker.emit(HarnessEvent::StageSkipped {
+                stage: stage.name.clone(),
+                reason: "no runnable skill variant for this stage yet".into(),
+            });
+            return Ok(StageFlow::Continue);
+        }
+        for round in 0..MAX_MODEL_ROUNDS {
+            self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
+            let turn = self.worker.model.stream_chat(&self.messages, &self.tools, None).await?;
+            if !turn.text.is_empty() {
+                self.worker.emit(HarnessEvent::ModelText {
+                    text: turn.text.clone(),
+                });
+            }
+            self.total_usage = turn.usage.or(self.total_usage.take());
+            let assistant_tool_calls = turn
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {
+                            "name": call.name,
+                            "arguments": call.arguments.to_string()
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            self.messages.push(json!({
+                "role": "assistant",
+                "content": if turn.text.is_empty() { Value::Null } else { Value::String(turn.text.clone()) },
+                "tool_calls": assistant_tool_calls
+            }));
+            if turn.tool_calls.is_empty() {
+                break;
+            }
+            for call in turn.tool_calls {
+                self.worker.emit(HarnessEvent::ToolStarted {
+                    name: call.name.clone(),
+                    call_id: call.id.clone(),
+                });
+                let mut arguments = call.arguments;
+                let waiting_for_human = call.name == "mcp__transition_agent_run"
+                    && arguments.get("status").and_then(Value::as_str)
+                        == Some("waiting_human");
+                let requesting_clarification = call.name == "mcp__request_clarification";
+                if waiting_for_human {
+                    bind_wait_transition_identity(
+                        &mut arguments,
+                        &self.worker.config.repository_id,
+                        &self.worker.config.agent_run_id,
+                    );
+                    self.worker.checkpoint_workspace("waiting for human feedback").await?;
+                }
+                let clarification_checkpoint = if requesting_clarification {
+                    Some(self.worker.checkpoint_workspace("clarification requested").await?)
+                } else {
+                    None
+                };
+                if let Some(checkpoint_id) = clarification_checkpoint.as_deref() {
+                    bind_clarification_checkpoint(&mut arguments, checkpoint_id);
+                }
+                let result = if call.name.starts_with("mcp__")
+                    && !worker_mcp_tool_allowed(&call.name)
+                {
+                    Err(anyhow!("MCP tool {} is outside the managed worker allowlist", call.name))
+                } else if call.name == "mcp__transition_agent_run" && !waiting_for_human {
+                    Err(anyhow!("managed workers may only transition a run to waiting_human"))
+                } else if call.name.starts_with("mcp__") {
+                    if call.name == "mcp__get_working_agreement" {
+                        bind_working_agreement_identity(
+                            &mut arguments,
+                            &self.worker.config.repository_id,
+                            &self.worker.config.base_ref,
+                        );
+                    }
+                    self.worker.mcp.call(&call.name, arguments).await
+                } else {
+                    self.worker.local_tool(&call.name, arguments).await
+                };
+                let ok = result.is_ok();
+                let error = result
+                    .as_ref()
+                    .err()
+                    .map(|error| truncate(&error.to_string()));
+                let value = result.unwrap_or_else(|error| json!({ "error": error.to_string() }));
+                if requesting_clarification && ok {
+                    self.worker.emit(HarnessEvent::WaitingForHuman {
+                        summary: "clarification request recorded; task is blocked until the approved intent is updated".to_owned(),
+                    });
+                    return Ok(StageFlow::Finish);
+                }
+                if waiting_for_human && ok {
+                    self.worker.emit(HarnessEvent::WaitingForHuman {
+                        summary: value["summary"]
+                            .as_str()
+                            .unwrap_or("run is waiting for human feedback")
+                            .to_owned(),
+                    });
+                    return Ok(StageFlow::Finish);
+                }
+                if matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file") && ok {
+                    self.changed = true;
+                }
+                if ok && matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file" | "workspace__run_command") {
+                    self.worker.checkpoint_workspace(&format!("completed tool {}", call.name)).await?;
+                }
+                self.worker.emit(HarnessEvent::ToolFinished {
+                    name: call.name.clone(),
+                    call_id: call.id.clone(),
+                    ok,
+                    error,
+                });
+                self.messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": value.to_string()
+                }));
+            }
+        }
+        Ok(StageFlow::Continue)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
+        CodingStages,
         bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
         parse_command, parse_ollama_json_tool_call, truncate, worker_mcp_tool_allowed, ModelToolCallMode,
         OpenAiCompatibleAdapter, Worker, WorkerConfig, WorkerMode,
@@ -1805,6 +1869,63 @@ mod tests {
 
         assert_eq!(exit_code, 0);
         assert!(output.contains("ALL_GOOD"), "{output}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    fn process_of(stages: Vec<agent_controller_core::ProcessStage>) -> agent_controller_core::ProcessDefinition {
+        agent_controller_core::ProcessDefinition { id: "t".into(), version: 1, stages }
+    }
+
+    fn stage_of(name: &str, kind: agent_controller_core::ProcessStageKind, skills: &[&str]) -> agent_controller_core::ProcessStage {
+        agent_controller_core::ProcessStage { name: name.into(), kind, skills: skills.iter().map(|s| s.to_string()).collect(), tools: Vec::new() }
+    }
+
+    /// REQ-ACI-018: the `verify` primitive is the worker's own check, run through
+    /// the executor -- a failing check stops the run with the check's error, a passing
+    /// one is what lets the run publish.
+    #[tokio::test]
+    async fn the_verify_stage_runs_the_check_and_gates_publishing() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::Platform};
+        let workspace = unique_workspace("stage-verify");
+        fs::create_dir_all(&workspace).unwrap();
+        let verify_only = process_of(vec![stage_of("verify", Platform, &[])]);
+
+        let mut passing = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
+        let mut host = CodingStages { worker: &mut passing, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false };
+        run_stages(&verify_only, &mut host).await.unwrap();
+        assert!(host.verified);
+
+        let mut failing = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "echo BROKEN; exit 3".into()]);
+        let mut host = CodingStages { worker: &mut failing, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false };
+        let error = run_stages(&verify_only, &mut host).await.unwrap_err();
+        assert!(!host.verified);
+        assert!(format!("{error:?}").contains("check command failed with exit code 3"), "{error:?}");
+
+        // A process without a verify stage never marks the work verified.
+        let mut none = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
+        let mut host = CodingStages { worker: &mut none, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false };
+        run_stages(&process_of(vec![stage_of("classify", Platform, &[])]), &mut host).await.unwrap();
+        assert!(!host.verified);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A `model` stage none of whose skill variants the worker can run yet is skipped
+    /// visibly and never reaches the model (the test worker's model URL is unreachable,
+    /// so a call would fail the run).
+    #[tokio::test]
+    async fn a_model_stage_without_a_runnable_skill_is_skipped_visibly() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::Model};
+        let workspace = unique_workspace("stage-skip");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages { worker: &mut worker, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false };
+        let trace = run_stages(&process_of(vec![stage_of("plan", Model, &["plan"])]), &mut host).await.unwrap();
+        assert_eq!(trace.ran, ["plan"]);
+        assert!(!host.changed && host.messages.is_empty());
+        let seen = events.lock().unwrap().clone();
+        assert!(seen.iter().any(|event| event["event"] == "stage_skipped" && event["stage"] == "plan"), "{seen:?}");
         fs::remove_dir_all(workspace).unwrap();
     }
 
