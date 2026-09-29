@@ -8864,7 +8864,7 @@ rules:
         let spec_change_id = Uuid::new_v4();
         sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'ctx-change', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(&approved_sha).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) VALUES ($1, $2, 'cap-a', 'REQ-CTX-001', 'ADDED', 'A', 'x', 0)").bind(Uuid::new_v4()).bind(spec_change_id).execute(&pool).await.unwrap();
-        for (position, number, text) in [(0, "1.1", "First step (proof: the first proof; trap: the first trap)"), (1, "2.1", "Second step (REQ-CTX-001; edit `scope_symbol`; proof: SECOND-PROOF; trap: SECOND-TRAP)")] {
+        for (position, number, text) in [(0, "1.1", "First step (proof: the first proof; trap: the first trap)"), (1, "2.1", "Second step (REQ-CTX-001; edit `scope_symbol` and `text_only_symbol`; proof: SECOND-PROOF; trap: SECOND-TRAP)")] {
             sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Work', $3, $4, false, $5)").bind(Uuid::new_v4()).bind(spec_change_id).bind(number).bind(text).bind(position).execute(&pool).await.unwrap();
         }
         sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(Uuid::new_v4()).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
@@ -8906,6 +8906,11 @@ rules:
         let big: String = (0..6_000).map(|n| if n == 4_000 { "fn scope_symbol() {} // SYMBOL-DEF-FILE\n".to_owned() } else { format!("// filler line {n:05} padding padding padding\n") }).collect();
         write("crates/scope/src/symbol_home.rs", &big);
         write("crates/scope/src/noise.rs", "// NOISE-FILE\n");
+        // A symbol the code index has never heard of: found as text. Its definition is deep in a
+        // large file; a `vendor/` copy of the same name must not be searched.
+        let searched: String = (0..6_000).map(|n| if n == 5_000 { "pub fn text_only_symbol() {} // TEXT-DEF-FILE\n".to_owned() } else if n == 100 { "// text_only_symbol is mentioned in a comment\n".to_owned() } else { format!("// other line {n:05} padding padding padding\n") }).collect();
+        write("crates/scope/src/searched.rs", &searched);
+        write("vendor/dep/lib.rs", "pub fn text_only_symbol() {} // VENDOR-COPY\n");
         run_git(&["add", "."], dir).await;
         run_git(&["commit", "-m", "rewritten after approval"], dir).await;
         run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
@@ -8959,7 +8964,7 @@ rules:
         // content, read at the pack's source commit, before any model call; a
         // named file that does not exist is reported, not silently dropped.
         let scope = manifest["authoritative"]["edit_scope"].as_array().unwrap_or_else(|| panic!("no edit_scope in {manifest}"));
-        assert_eq!(scope.len(), 3, "{scope:?}");
+        assert_eq!(scope.len(), 4, "{scope:?}");
         // REQ-ACI-009: a symbol the task names is resolved through the code index to the file
         // that defines it -- exactly that symbol, not the index's substring neighbours.
         assert_eq!((scope[2]["path"].as_str(), scope[2]["found"].as_bool(), scope[2]["via"].as_str()), (Some("crates/scope/src/symbol_home.rs"), Some(true), Some("symbol:scope_symbol")), "{scope:?}");
@@ -8973,6 +8978,15 @@ rules:
         assert_eq!(scope[2]["line_ranges"], serde_json::json!([[3_991, 4_121]]), "{scope:?}");
         assert!(!scope.iter().any(|entry| entry["path"] == "crates/scope/src/noise.rs"), "a substring neighbour of the symbol was pulled in: {scope:?}");
         assert_eq!(scope[0]["via"], "source", "{scope:?}");
+        // REQ-ACI-009: a symbol missing from the code index is searched as text in the commit's
+        // files: the definition wins over the comment that mentions it, `vendor/` is not read,
+        // and the file is cut to a window around the definition line (5001), not its head.
+        let found = &scope[3];
+        assert_eq!((found["path"].as_str(), found["via"].as_str()), (Some("crates/scope/src/searched.rs"), Some("search:text_only_symbol")), "{scope:?}");
+        let excerpt = found["content"].as_str().unwrap();
+        assert!(excerpt.contains("TEXT-DEF-FILE") && !excerpt.contains("other line 00000"), "{found:?}");
+        assert!(found["line_ranges"].as_array().unwrap().iter().any(|range| range[0].as_u64().unwrap() <= 5_001 && range[1].as_u64().unwrap() >= 5_001), "{found:?}");
+        assert!(!scope.iter().any(|entry| entry["path"].as_str().unwrap_or_default().starts_with("vendor/")), "vendor/ must not be searched: {scope:?}");
         assert_eq!((scope[0]["path"].as_str(), scope[0]["found"].as_bool(), scope[0]["source_sha"].as_str()), (Some("crates/scope/src/lib.rs"), Some(true), Some(snapshot_sha.as_str())), "{scope:?}");
         assert!(scope[0]["content"].as_str().unwrap().contains("SCOPE-AT-SNAPSHOT"), "{scope:?}");
         assert_eq!((scope[1]["path"].as_str(), scope[1]["found"].as_bool()), (Some("missing/nowhere.rs"), Some(false)), "{scope:?}");
