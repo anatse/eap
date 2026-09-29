@@ -92,11 +92,14 @@ pub fn render_task_context(pack: &Value, task_prompt: &str) -> Option<RenderedCo
             unreadable.push(format!("{path} ({})", file["reason"].as_str().unwrap_or("unreadable")));
             continue;
         };
-        let header = format!(
-            "File {path} at commit {}{}:\n",
-            file["source_sha"].as_str().unwrap_or("unknown"),
-            if file["truncated"] == true { " (cut by the platform)" } else { "" }
-        );
+        let ranges: Vec<String> = file["line_ranges"].as_array().into_iter().flatten()
+            .filter_map(|range| Some(format!("{}-{}", range[0].as_u64()?, range[1].as_u64()?))).collect();
+        let cut = match (file["truncated"] == true, ranges.is_empty()) {
+            (false, _) => String::new(),
+            (true, true) => " (cut by the platform)".to_owned(),
+            (true, false) => format!(" (lines {} of {}; the rest of the file is not shown)", ranges.join(", "), file["total_lines"].as_u64().unwrap_or(0)),
+        };
+        let header = format!("File {path} at commit {}{cut}:\n", file["source_sha"].as_str().unwrap_or("unknown"));
         let room = CONTEXT_BUDGET_CHARS.saturating_sub(used + header.chars().count());
         if room < 200 {
             unreadable.push(format!("{path} (left out for size)"));
@@ -250,6 +253,18 @@ mod tests {
         assert!(prompt.contains("named by the task but not readable: missing/nowhere.rs (not_found)"), "{prompt}");
         assert!(prompt.find("fn scope_marker").unwrap() < prompt.find("APPROVED-PROPOSAL").unwrap(), "scope must precede the change text");
         assert_eq!(rendered.scope_files_shown, 1);
+    }
+
+    /// A large file arrives as a window around the code the task names; the model must be told
+    /// which lines it is looking at, or it will take the excerpt for the whole file.
+    #[test]
+    fn a_windowed_file_says_which_lines_of_how_many_it_shows() {
+        let mut p = with_scope(pack());
+        p["manifest"]["authoritative"]["edit_scope"][0]["truncated"] = json!(true);
+        p["manifest"]["authoritative"]["edit_scope"][0]["line_ranges"] = json!([[3991, 4121], [4500, 4510]]);
+        p["manifest"]["authoritative"]["edit_scope"][0]["total_lines"] = json!(6000);
+        let prompt = render_task_context(&p, "t").unwrap().prompt;
+        assert!(prompt.contains("File crates/x/src/lib.rs at commit def456 (lines 3991-4121, 4500-4510 of 6000; the rest of the file is not shown):"), "{prompt}");
     }
 
     /// The scope is data too: a line in a source file that reads like an order stays a quoted line.

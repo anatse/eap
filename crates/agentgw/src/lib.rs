@@ -3062,30 +3062,36 @@ impl AgentGateway {
         // Where each path came from: the requirements' own `Источник:` first, then the files
         // that define the symbols the task names (exact name only -- the index matches by
         // substring, and a neighbour of the name is not the thing the task means).
-        let mut wanted: Vec<(String, String)> = edit_scope::source_file_paths(task_text, &spec_texts).into_iter().map(|path| (path, "source".to_owned())).collect();
+        let mut wanted: Vec<(String, String, Vec<usize>)> = edit_scope::source_file_paths(task_text, &spec_texts).into_iter().map(|path| (path, "source".to_owned(), Vec::new())).collect();
         for name in edit_scope::symbol_names(task_text) {
             let found = self.code_intel.find_occurrences(repo_id, &name, true).await
                 .map_err(|e| McpError::internal_error(format!("failed to query the code index: {e}"), None))?;
             let mut taken = 0;
             for occurrence in found {
                 let exact = occurrence.display_name.as_deref().is_some_and(|shown| shown.trim_end_matches(['(', ')', '#', '.']) == name);
-                if exact && taken < 3 && edit_scope::repository_relative(&occurrence.relative_path) && !wanted.iter().any(|(path, _)| *path == occurrence.relative_path) {
-                    wanted.push((occurrence.relative_path, format!("symbol:{name}")));
-                    taken += 1;
+                if !exact || taken >= 3 || !edit_scope::repository_relative(&occurrence.relative_path) { continue; }
+                taken += 1;
+                let anchor = usize::try_from(occurrence.start_line).unwrap_or(0);
+                // A file already in the scope (cited, or defining an earlier symbol) keeps its
+                // origin and gains this definition as another place to show.
+                match wanted.iter_mut().find(|(path, _, _)| *path == occurrence.relative_path) {
+                    Some((_, _, anchors)) => anchors.push(anchor),
+                    None => wanted.push((occurrence.relative_path, format!("symbol:{name}"), vec![anchor])),
                 }
             }
         }
         wanted.truncate(edit_scope::MAX_SCOPE_PATHS);
         let mut scope = Vec::new();
-        for (path, via) in wanted {
+        for (path, via, anchors) in wanted {
             let in_scope = claims.agent_scope.path_globs.as_ref().is_none_or(|globs| globs.iter().any(|glob| path_glob_matches(&path, glob)));
             let blob = if in_scope {
                 self.git_backend.read_blob_at_path(repo_id, commit.clone(), &path).await.map_err(|e| McpError::internal_error(format!("failed to read {path}: {e}"), None))?
             } else { None };
             scope.push(match blob {
                 Some(bytes) => {
-                    let truncated = bytes.len() > MAX_FILE_BYTES;
-                    serde_json::json!({ "path": path, "via": via, "found": true, "source_sha": source_sha, "truncated": truncated, "content": String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_FILE_BYTES)]) })
+                    // A file too large for the pack is cut to the code the task names, not to its head.
+                    let excerpt = edit_scope::excerpt(&String::from_utf8_lossy(&bytes), &anchors, MAX_FILE_BYTES);
+                    serde_json::json!({ "path": path, "via": via, "found": true, "source_sha": source_sha, "truncated": excerpt.truncated, "line_ranges": excerpt.line_ranges, "total_lines": excerpt.total_lines, "content": excerpt.content })
                 }
                 None => serde_json::json!({ "path": path, "via": via, "found": false, "source_sha": source_sha, "reason": if in_scope { "not_found" } else { "path_scope" } }),
             });

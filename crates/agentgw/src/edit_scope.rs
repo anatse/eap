@@ -61,6 +61,73 @@ pub fn symbol_names(task_text: &str) -> Vec<String> {
     names
 }
 
+/// Lines kept above and below an anchor (a symbol's definition line).
+pub const WINDOW_LINES_BEFORE: usize = 10;
+pub const WINDOW_LINES_AFTER: usize = 120;
+
+/// The part of a file that goes into the Context Pack.
+#[derive(Debug, Eq, PartialEq)]
+pub struct FileExcerpt {
+    pub content: String,
+    /// 1-based inclusive `(first, last)` line ranges that `content` holds, in file order.
+    pub line_ranges: Vec<(usize, usize)>,
+    pub total_lines: usize,
+    /// `content` is not the whole file.
+    pub truncated: bool,
+}
+
+/// Cuts `text` down to `budget` bytes. A file that fits is returned whole. A larger one
+/// is cut to windows around the 0-based `anchor_lines` (where the task's symbols are
+/// defined) so the model gets the code the task is about; with no anchor, or when no
+/// window fits, it is the head of the file. Windows never cross `budget`.
+pub fn excerpt(text: &str, anchor_lines: &[usize], budget: usize) -> FileExcerpt {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let total_lines = lines.len();
+    if text.len() <= budget {
+        return FileExcerpt { content: text.to_owned(), line_ranges: vec![(1, total_lines)], total_lines, truncated: false };
+    }
+    // 0-based inclusive windows around anchors that exist, merged when they touch.
+    let mut windows: Vec<(usize, usize)> = anchor_lines
+        .iter()
+        .filter(|&&anchor| anchor < total_lines)
+        .map(|&anchor| (anchor.saturating_sub(WINDOW_LINES_BEFORE), (anchor + WINDOW_LINES_AFTER).min(total_lines - 1)))
+        .collect();
+    windows.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (first, last) in windows {
+        match merged.last_mut() {
+            Some(previous) if first <= previous.1 + 1 => previous.1 = previous.1.max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    if merged.is_empty() {
+        merged.push((0, total_lines - 1));
+    }
+    const GAP: &str = "\u{2026}\n";
+    let mut content = String::new();
+    let mut line_ranges = Vec::new();
+    for (first, last) in merged {
+        if !content.is_empty() {
+            if content.len() + GAP.len() >= budget {
+                break;
+            }
+            content.push_str(GAP);
+        }
+        let mut taken = 0;
+        for line in &lines[first..=last] {
+            if content.len() + line.len() > budget {
+                break;
+            }
+            content.push_str(line);
+            taken += 1;
+        }
+        if taken > 0 {
+            line_ranges.push((first + 1, first + taken));
+        }
+    }
+    FileExcerpt { content, line_ranges, total_lines, truncated: true }
+}
+
 /// `REQ-<PREFIX>-<NNN>` tokens of `text`, in order of appearance.
 fn requirement_ids(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
@@ -122,6 +189,59 @@ mod tests {
         let many = (0..20).map(|n| format!("`sym_{n}`")).collect::<Vec<_>>().join(" ");
         assert_eq!(symbol_names(&many).len(), MAX_SCOPE_SYMBOLS);
         assert!(symbol_names("`Источник`").is_empty());
+    }
+
+    fn numbered(lines: usize) -> String {
+        (1..=lines).map(|n| format!("line {n:05}\n")).collect()
+    }
+
+    #[test]
+    fn a_file_within_the_budget_is_returned_whole() {
+        let text = numbered(10);
+        let excerpt = excerpt(&text, &[3], 10_000);
+        assert_eq!((excerpt.content.as_str(), excerpt.truncated, excerpt.total_lines), (text.as_str(), false, 10));
+        assert_eq!(excerpt.line_ranges, vec![(1, 10)]);
+    }
+
+    /// The trap of 4.1: the task is about code far from the top and the platform hands
+    /// over the top of a large file.
+    #[test]
+    fn a_large_file_is_cut_to_a_window_around_the_symbol_not_its_head() {
+        let text = numbered(5_000);
+        let excerpt = excerpt(&text, &[3_000], 4_000);
+        assert!(excerpt.truncated);
+        assert!(excerpt.content.contains("line 03001"), "the definition line (0-based 3000 = line 3001) must be inside");
+        assert!(!excerpt.content.contains("line 00001"), "the head must not come along");
+        assert_eq!(excerpt.line_ranges, vec![(3_001 - WINDOW_LINES_BEFORE, 3_001 + WINDOW_LINES_AFTER)]);
+        assert_eq!(excerpt.total_lines, 5_000);
+        assert!(excerpt.content.len() <= 4_000);
+    }
+
+    #[test]
+    fn overlapping_windows_merge_and_distant_ones_stay_separate() {
+        let text = numbered(5_000);
+        let merged = excerpt(&text, &[1_000, 1_050], 40_000);
+        assert_eq!(merged.line_ranges.len(), 1, "{:?}", merged.line_ranges);
+        let apart = excerpt(&text, &[1_000, 4_000], 40_000);
+        assert_eq!(apart.line_ranges.len(), 2, "{:?}", apart.line_ranges);
+        assert!(apart.content.contains("line 01001") && apart.content.contains("line 04001"));
+    }
+
+    #[test]
+    fn a_large_file_without_an_anchor_is_its_head_and_says_so() {
+        let text = numbered(5_000);
+        let excerpt = excerpt(&text, &[], 1_000);
+        assert!(excerpt.truncated && excerpt.content.starts_with("line 00001\n"));
+        assert_eq!(excerpt.line_ranges.len(), 1);
+        assert_eq!(excerpt.line_ranges[0].0, 1);
+        assert!(excerpt.content.len() <= 1_000);
+    }
+
+    #[test]
+    fn an_anchor_past_the_end_falls_back_to_the_head() {
+        let text = numbered(500);
+        let excerpt = excerpt(&text, &[9_999], 1_000);
+        assert!(excerpt.truncated && excerpt.content.starts_with("line 00001\n"));
     }
 
     #[test]

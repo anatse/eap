@@ -8901,7 +8901,10 @@ rules:
         // The branch moves after the approval: the text under it changes.
         write("openspec/changes/ctx-change/proposal.md", "# Proposal\nREWRITTEN-AFTER-APPROVAL\n");
         write("crates/scope/src/lib.rs", "// SCOPE-AT-SNAPSHOT\n");
-        write("crates/scope/src/symbol_home.rs", "// SYMBOL-DEF-FILE\n");
+        // A file far larger than the pack takes (6000 lines, ~130 KB): the definition sits at
+        // line 4001, nowhere near the head.
+        let big: String = (0..6_000).map(|n| if n == 4_000 { "fn scope_symbol() {} // SYMBOL-DEF-FILE\n".to_owned() } else { format!("// filler line {n:05} padding padding padding\n") }).collect();
+        write("crates/scope/src/symbol_home.rs", &big);
         write("crates/scope/src/noise.rs", "// NOISE-FILE\n");
         run_git(&["add", "."], dir).await;
         run_git(&["commit", "-m", "rewritten after approval"], dir).await;
@@ -8913,9 +8916,9 @@ rules:
         sqlx::query("UPDATE spec_change_snapshot SET base_sha = $1 WHERE spec_change_id = $2").bind(&snapshot_sha).bind(spec_change_id).execute(&pool).await.unwrap();
         // The code index knows `scope_symbol` is defined in symbol_home.rs; `scope_symbol_extra`
         // (a substring hit of the index's own matching) lives elsewhere and must not be pulled in.
-        for (symbol, name, path) in [("s scope_symbol().", "scope_symbol", "crates/scope/src/symbol_home.rs"), ("s scope_symbol_extra().", "scope_symbol_extra", "crates/scope/src/noise.rs")] {
-            sqlx::query("INSERT INTO code_symbol_occurrence (repo_id, commit_sha, symbol, display_name, relative_path, is_definition, start_line, start_char, end_line, end_char) VALUES ($1, $2, $3, $4, $5, true, 0, 0, 0, 5)")
-                .bind(repo_id.as_uuid()).bind(&snapshot_sha).bind(symbol).bind(name).bind(path).execute(&pool).await.unwrap();
+        for (symbol, name, path, line) in [("s scope_symbol().", "scope_symbol", "crates/scope/src/symbol_home.rs", 4_000_i32), ("s scope_symbol_extra().", "scope_symbol_extra", "crates/scope/src/noise.rs", 0)] {
+            sqlx::query("INSERT INTO code_symbol_occurrence (repo_id, commit_sha, symbol, display_name, relative_path, is_definition, start_line, start_char, end_line, end_char) VALUES ($1, $2, $3, $4, $5, true, $6, 0, $6, 5)")
+                .bind(repo_id.as_uuid()).bind(&snapshot_sha).bind(symbol).bind(name).bind(path).bind(line).execute(&pool).await.unwrap();
         }
 
         // The blocking task is done before the dependent one can be claimed.
@@ -8960,7 +8963,14 @@ rules:
         // REQ-ACI-009: a symbol the task names is resolved through the code index to the file
         // that defines it -- exactly that symbol, not the index's substring neighbours.
         assert_eq!((scope[2]["path"].as_str(), scope[2]["found"].as_bool(), scope[2]["via"].as_str()), (Some("crates/scope/src/symbol_home.rs"), Some(true), Some("symbol:scope_symbol")), "{scope:?}");
-        assert!(scope[2]["content"].as_str().unwrap().contains("SYMBOL-DEF-FILE"), "{scope:?}");
+        // The file is too large for the pack, so what the model gets is the window around the
+        // definition -- not the top of the file, which says nothing about the task.
+        let window = scope[2]["content"].as_str().unwrap();
+        assert!(window.contains("SYMBOL-DEF-FILE"), "the definition must be in the excerpt");
+        assert!(!window.contains("filler line 00000"), "the head of a large file must not stand in for the definition");
+        assert!(window.len() <= 64 * 1024, "{}", window.len());
+        assert_eq!((scope[2]["truncated"].as_bool(), scope[2]["total_lines"].as_u64()), (Some(true), Some(6_000)), "{scope:?}");
+        assert_eq!(scope[2]["line_ranges"], serde_json::json!([[3_991, 4_121]]), "{scope:?}");
         assert!(!scope.iter().any(|entry| entry["path"] == "crates/scope/src/noise.rs"), "a substring neighbour of the symbol was pulled in: {scope:?}");
         assert_eq!(scope[0]["via"], "source", "{scope:?}");
         assert_eq!((scope[0]["path"].as_str(), scope[0]["found"].as_bool(), scope[0]["source_sha"].as_str()), (Some("crates/scope/src/lib.rs"), Some(true), Some(snapshot_sha.as_str())), "{scope:?}");
