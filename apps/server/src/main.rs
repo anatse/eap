@@ -9032,6 +9032,28 @@ rules:
         let order: Vec<&str> = scope.iter().map(|entry| entry["path"].as_str().unwrap()).collect();
         assert_eq!(&order[3..], ["crates/scope/src/searched.rs", "crates/scope/src/user.rs", "ARCHITECTURE.md"], "{order:?}");
         assert_eq!((scope[1]["path"].as_str(), scope[1]["found"].as_bool()), (Some("missing/nowhere.rs"), Some(false)), "{scope:?}");
+
+        // REQ-ACI-011: a first attempt has no previous one. When it fails with a class, the run that
+        // continues it finds the class and its evidence in its own pack -- and the task text is
+        // exactly what it was.
+        assert!(manifest["authoritative"]["previous_attempt"].is_null(), "{manifest}");
+        let description = || sqlx::query_scalar::<_, String>("SELECT description FROM agent_task WHERE id = $1").bind(second).fetch_one(&pool);
+        let text_before = description().await.unwrap();
+        let first_grant = format!("Bearer {}", run["grant_token"].as_str().unwrap());
+        let running = call(first_grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run["id"], "status": "running"})).await;
+        assert!(running["result"]["structuredContent"].is_object(), "{running}");
+        let failed = call(first_grant, "transition_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run["id"], "status": "failed", "outcome": "failed", "failure": {"class": "no_edit", "data": {}}})).await;
+        assert!(failed["result"]["structuredContent"].is_object(), "{failed}");
+        let retried = call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "ctx-test", "repository_change_id": repository_change_id, "agent_task_id": second, "parent_run_id": run["id"]})).await;
+        let retry = retried["result"]["structuredContent"].clone();
+        let retry_grant = format!("Bearer {}", retry["grant_token"].as_str().unwrap_or_else(|| panic!("the retry run must be created: {retried}")));
+        let second_pack = call(retry_grant, "create_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": retry["id"]})).await;
+        let previous = &second_pack["result"]["structuredContent"]["manifest"]["authoritative"]["previous_attempt"];
+        assert_eq!((previous["run_id"].as_str(), previous["class"].as_str()), (run["id"].as_str(), Some("no_edit")), "{second_pack}");
+        // `no_edit` names where to start: the first file of the scope the platform could read.
+        assert_eq!(previous["target"]["path"], "crates/scope/src/lib.rs", "{previous}");
+        assert!(previous["target"]["line_ranges"].is_array(), "{previous}");
+        assert_eq!(description().await.unwrap(), text_before, "the lesson must not rewrite the task text");
     }
 
     /// `conversation-dialogue` task 4.1 (REQ-CDM-005): the same dependent

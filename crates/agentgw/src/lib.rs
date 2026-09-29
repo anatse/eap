@@ -2992,15 +2992,33 @@ impl AgentGateway {
         let retrieval_results = Self::serialize_retrieval_results(retrieval_results)?.into_iter().filter(|item| item.pointer("/source/repository_id").and_then(serde_json::Value::as_str).and_then(|id| Uuid::parse_str(id).ok()).is_some_and(|id| visible_ids.contains(&id))).collect::<Vec<_>>();
         let change = self.change_material(system_id, spec_change_id, claims).await?;
         let edit_scope = match run_task_text { Some(text) => self.edit_scope(anchor_repo_id, &anchor_sha, &text, &change, claims).await?, None => Vec::new() };
+        // REQ-ACI-011: the typed failure of the attempt this one continues, never the task's own text.
+        let previous_attempt = if run_task_id.is_some() { self.previous_attempt(run_id, &edit_scope).await? } else { None };
         let mut scoped_repositories: Vec<_> = visible_ids.iter().copied().collect(); scoped_repositories.sort();
         let manifest = serde_json::json!({
             "schema_version": 2, "run_id": run_id,
             "repository": { "id": anchor_repo_id.as_uuid(), "source_ref": anchor_ref, "source_sha": anchor_sha },
-            "authoritative": { "repositories": entries, "change": change, "edit_scope": edit_scope }, "retrieval_results": retrieval_results,
+            "authoritative": { "repositories": entries, "change": change, "edit_scope": edit_scope, "previous_attempt": previous_attempt }, "retrieval_results": retrieval_results,
             "scope": { "kind": if workspace_id.is_some() { "workspace" } else { "system_change" }, "system_id": system_id, "spec_change_id": spec_change_id, "workspace_id": workspace_id, "repositories": scoped_repositories, "paths": claims.agent_scope.path_globs, "tools": claims.agent_scope.tool_allowlist },
         });
         let manifest_hash = Self::context_manifest_hash(&manifest)?;
         Ok(metadata::NewContextPack { id: Uuid::new_v4(), run_id, repo_id: anchor_repo_id, source_sha: anchor_sha, manifest, manifest_hash })
+    }
+
+    /// What the attempt this run continues (its parent, on the same task) failed with: the platform's
+    /// class and evidence, as data -- the worker words the lesson from the class, so it never is text a
+    /// model wrote about itself. For `no_edit` the place to start is named: the first file of the edit
+    /// scope the platform could read.
+    async fn previous_attempt(&self, run_id: Uuid, edit_scope: &[serde_json::Value]) -> Result<Option<serde_json::Value>, McpError> {
+        let parent: Option<Uuid> = sqlx::query_scalar("SELECT parent.id FROM agent_run run JOIN agent_run parent ON parent.id = run.parent_run_id WHERE run.id = $1 AND parent.agent_task_id = run.agent_task_id")
+            .bind(run_id).fetch_optional(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to read the parent run: {e}"), None))?;
+        let Some(parent) = parent else { return Ok(None) };
+        let Some(failure) = self.agent_runs.failure_of(parent).await.map_err(Self::map_agent_run_error)? else { return Ok(None) };
+        let target = if failure.class == "no_edit" {
+            edit_scope.iter().find(|file| file["found"] == true).map(|file| serde_json::json!({ "path": file["path"], "line_ranges": file["line_ranges"] }))
+        } else { None };
+        Ok(Some(serde_json::json!({ "run_id": parent, "class": failure.class, "data": failure.data, "recorded_at": failure.recorded_at, "target": target })))
     }
 
     /// The change's own text -- `proposal.md`, `design.md` and the spec delta of
