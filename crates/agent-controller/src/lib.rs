@@ -984,38 +984,6 @@ pub fn build_run_grant(
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ManagedRetryDecision {
-    Retry { next_attempt: u32 },
-    Exhausted,
-    NotRetryable,
-}
-
-/// Decides whether a terminal managed run may continue without reopening its task.
-pub fn managed_retry_decision(
-    task_status: &str,
-    run_outcome: Option<&str>,
-    attempt: u32,
-    max_attempts: u32,
-) -> ManagedRetryDecision {
-    if task_status != "in_progress" && task_status != "blocked" {
-        return ManagedRetryDecision::NotRetryable;
-    }
-    if !matches!(run_outcome, Some("failed" | "verified_noop")) {
-        return ManagedRetryDecision::NotRetryable;
-    }
-    match next_managed_attempt(attempt, max_attempts) {
-        Some(next_attempt) => ManagedRetryDecision::Retry { next_attempt },
-        None => ManagedRetryDecision::Exhausted,
-    }
-}
-
-/// Returns the next one-based managed attempt, if the current profile still has budget.
-/// `attempt` and `max_attempts` are one-based counts from the persisted profile.
-pub fn next_managed_attempt(attempt: u32, max_attempts: u32) -> Option<u32> {
-    (attempt > 0 && max_attempts > 0 && attempt < max_attempts).then(|| attempt + 1)
-}
-
 pub fn build_job_spec(
     operation_key: &str,
     selection: &ProfileSelection,
@@ -1981,34 +1949,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, GrantError::EmptyToolIntersection);
-    }
-
-    #[test]
-    fn managed_retry_advances_only_within_the_attempt_limit() {
-        assert_eq!(next_managed_attempt(1, 3), Some(2));
-        assert_eq!(next_managed_attempt(2, 3), Some(3));
-        assert_eq!(next_managed_attempt(3, 3), None);
-        assert_eq!(next_managed_attempt(1, 1), None);
-    }
-
-    #[test]
-    fn managed_retry_requires_an_in_progress_task_and_retryable_outcome() {
-        assert_eq!(
-            managed_retry_decision("in_progress", Some("failed"), 1, 3),
-            ManagedRetryDecision::Retry { next_attempt: 2 }
-        );
-        assert_eq!(
-            managed_retry_decision("open", Some("failed"), 1, 3),
-            ManagedRetryDecision::NotRetryable
-        );
-        assert_eq!(
-            managed_retry_decision("in_progress", Some("completed"), 1, 3),
-            ManagedRetryDecision::NotRetryable
-        );
-        assert_eq!(
-            managed_retry_decision("in_progress", Some("verified_noop"), 3, 3),
-            ManagedRetryDecision::Exhausted
-        );
     }
 
     #[test]
