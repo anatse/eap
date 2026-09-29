@@ -299,6 +299,30 @@ pub struct TreeEntry {
     pub is_submodule: bool,
 }
 
+/// One line of one file that contains a searched substring
+/// ([`GitBackend::grep_tree`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrepHit {
+    pub path: String,
+    /// 0-based, like a SCIP occurrence's `start_line`.
+    pub line: usize,
+    /// The line, without its newline, cut to 240 characters.
+    pub text: String,
+}
+
+/// Bounds of one [`GitBackend::grep_tree`] walk: the platform, not the caller's
+/// pattern, decides how much of a repository a search may read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrepLimits {
+    /// Directories (or files) by repository-relative prefix that are not entered.
+    pub exclude_prefixes: Vec<String>,
+    pub max_hits: usize,
+    /// Larger files are skipped, not truncated.
+    pub max_file_bytes: u64,
+    /// The walk stops once this many bytes of file content have been read.
+    pub max_total_bytes: u64,
+}
+
 /// One line of a file at a given commit, as [`GitBackend::blame`] attributes
 /// it — `line_number` is that line's 1-indexed position in the file at
 /// `commit` (not at the commit that introduced it), so a straight iteration
@@ -437,6 +461,14 @@ pub trait GitBackend: Send + Sync {
     /// is a normal case, not an error" contract: `Ok(None)` when `path`
     /// doesn't exist, or resolves to a file rather than a directory.
     async fn list_tree(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<TreeEntry>>>;
+    /// Deterministic substring search over the text files of the tree
+    /// `commit_or_tree` resolves to (agent-coding-iteration REQ-ACI-009: the
+    /// platform finds the place to edit without a model). Case-sensitive,
+    /// in tree order, so the same commit and needle always give the same hits.
+    /// Binary files, files above `limits.max_file_bytes`, submodules and
+    /// `limits.exclude_prefixes` are skipped. In-process via `gix`, like
+    /// [`list_tree`](Self::list_tree). An empty needle is `InvalidInput`.
+    async fn grep_tree(&self, id: RepoId, commit_or_tree: Oid, needle: &str, limits: &GrepLimits) -> Result<Vec<GrepHit>>;
     /// Backlog item 2 (the "about this repository" sidebar): every real
     /// file (not directory) reachable from `commit_or_tree`'s own root,
     /// recursively, with its real blob size in bytes — the language

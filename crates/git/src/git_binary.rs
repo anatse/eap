@@ -7,7 +7,7 @@
 //! for why and which task owns each.
 
 use crate::{
-    BlameLine, ChangeKind, CommitInfo, DiffBudget, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, FileMode, FileOp, GitBackend,
+    BlameLine, ChangeKind, CommitInfo, DiffBudget, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, FileMode, FileOp, GitBackend, GrepHit, GrepLimits,
     MergeResult, MergeStrategy, PackStream, PathChange, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials,
     Signature, TreeDiff, TreeEntry,
 };
@@ -484,6 +484,56 @@ fn resolve_to_tree<'repo>(repo: &'repo gix::Repository, oid: &Oid) -> Result<gix
 /// its `data.len()` -- content itself is dropped immediately, never
 /// collected, so memory use stays one file at a time regardless of
 /// repository size.
+#[derive(Default)]
+struct GrepState {
+    hits: Vec<GrepHit>,
+    read_bytes: u64,
+    done: bool,
+}
+
+/// Depth-first, in tree order (git keeps entries sorted), so a search is repeatable.
+fn grep_tree_walk(tree: &gix::Tree<'_>, prefix: &str, needle: &str, limits: &GrepLimits, state: &mut GrepState) -> Result<()> {
+    for entry in tree.iter() {
+        if state.done {
+            return Ok(());
+        }
+        let entry = entry.map_err(|e| Error::Other(format!("failed to decode a tree entry under {prefix:?}: {e}")))?;
+        let name = entry.filename().to_string();
+        let full_path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+        // Decided before the object is loaded: an excluded directory costs nothing.
+        if limits.exclude_prefixes.iter().any(|excluded| full_path == *excluded || full_path.starts_with(&format!("{excluded}/"))) {
+            continue;
+        }
+        if entry.mode().is_tree() {
+            let object = entry.object().map_err(|e| Error::Other(format!("failed to load the tree at {full_path:?}: {e}")))?;
+            let subtree = object.try_into_tree().map_err(|e| Error::Other(format!("object at {full_path:?} is not a real tree: {e}")))?;
+            grep_tree_walk(&subtree, &full_path, needle, limits, state)?;
+        } else if entry.mode().is_blob() {
+            let object = entry.object().map_err(|e| Error::Other(format!("failed to load the object at {full_path:?}: {e}")))?;
+            let data = &object.data;
+            if data.len() as u64 > limits.max_file_bytes || looks_binary(&full_path, data) {
+                continue;
+            }
+            state.read_bytes += data.len() as u64;
+            if state.read_bytes > limits.max_total_bytes {
+                state.done = true;
+                return Ok(());
+            }
+            for (line_number, line) in data.split(|byte| *byte == b'\n').enumerate() {
+                let text = String::from_utf8_lossy(line);
+                if text.contains(needle) {
+                    state.hits.push(GrepHit { path: full_path.clone(), line: line_number, text: text.trim_end_matches('\r').chars().take(240).collect() });
+                    if state.hits.len() >= limits.max_hits {
+                        state.done = true;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_files_with_sizes(tree: &gix::Tree<'_>, prefix: &str, out: &mut Vec<(String, u64)>) -> Result<()> {
     for entry in tree.iter() {
         let entry = entry.map_err(|e| Error::Other(format!("failed to decode a tree entry under {prefix:?}: {e}")))?;
@@ -1113,6 +1163,18 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
             });
         }
         Ok(Some(entries))
+    }
+
+    async fn grep_tree(&self, id: RepoId, commit_or_tree: Oid, needle: &str, limits: &GrepLimits) -> Result<Vec<GrepHit>> {
+        if needle.is_empty() {
+            return Err(Error::InvalidInput("grep_tree needs a non-empty needle".into()));
+        }
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+        let root_tree = resolve_to_tree(&repo, &commit_or_tree)?;
+        let mut state = GrepState::default();
+        grep_tree_walk(&root_tree, "", needle, limits, &mut state)?;
+        Ok(state.hits)
     }
 
     async fn list_files_with_sizes(&self, id: RepoId, commit_or_tree: Oid) -> Result<Vec<(String, u64)>> {
@@ -4133,6 +4195,73 @@ mod tests {
         std::mem::forget(root);
         std::mem::forget(work);
         (backend, id, c1)
+    }
+
+    // ------------------------------------------------------------------
+    // grep_tree (agent-coding-iteration REQ-ACI-009)
+    // ------------------------------------------------------------------
+
+    fn limits() -> GrepLimits {
+        GrepLimits { exclude_prefixes: vec!["vendor".into()], max_hits: 100, max_file_bytes: 1024, max_total_bytes: 1 << 20 }
+    }
+
+    async fn grep_fixture_repo() -> (GitBinaryBackend<LocalFilesystemRepositoryStorage>, RepoId, Oid) {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        for (path, bytes) in [
+            ("src/a.rs", b"// head\npub fn needle_fn() {}\nlet x = needle_fn();\n".to_vec()),
+            ("src/b.rs", b"nothing here\n".to_vec()),
+            ("vendor/dep/lib.rs", b"fn needle_fn() {}\n".to_vec()),
+            ("src/blob.bin", b"needle_fn\0\x01\x02".to_vec()),
+            ("src/huge.rs", format!("needle_fn\n{}", "x".repeat(4096)).into_bytes()),
+        ] {
+            let full = w.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, bytes).unwrap();
+        }
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = Oid::new(rev_parse(w, "main").await).unwrap();
+        std::mem::forget(root);
+        std::mem::forget(work);
+        (backend, id, c1)
+    }
+
+    #[tokio::test]
+    async fn grep_tree_finds_every_line_with_its_path_and_zero_based_line_number() {
+        let (backend, id, c1) = grep_fixture_repo().await;
+        let hits = backend.grep_tree(id, c1, "needle_fn", &limits()).await.unwrap();
+        let found: Vec<_> = hits.iter().map(|h| (h.path.as_str(), h.line, h.text.as_str())).collect();
+        assert_eq!(found, vec![("src/a.rs", 1, "pub fn needle_fn() {}"), ("src/a.rs", 2, "let x = needle_fn();")]);
+    }
+
+    /// Excluded prefixes, binary files and files over the size limit are not searched, even
+    /// though each of them contains the needle.
+    #[tokio::test]
+    async fn grep_tree_skips_excluded_prefixes_binary_files_and_oversized_files() {
+        let (backend, id, c1) = grep_fixture_repo().await;
+        let hits = backend.grep_tree(id, c1.clone(), "needle_fn", &limits()).await.unwrap();
+        assert!(hits.iter().all(|h| h.path == "src/a.rs"), "{hits:?}");
+        let with_vendor = backend.grep_tree(id, c1, "needle_fn", &GrepLimits { exclude_prefixes: Vec::new(), ..limits() }).await.unwrap();
+        assert!(with_vendor.iter().any(|h| h.path == "vendor/dep/lib.rs"), "the exclusion, not the search, hid vendor: {with_vendor:?}");
+    }
+
+    #[tokio::test]
+    async fn grep_tree_stops_at_max_hits_and_refuses_an_empty_needle() {
+        let (backend, id, c1) = grep_fixture_repo().await;
+        let capped = backend.grep_tree(id, c1.clone(), "needle_fn", &GrepLimits { max_hits: 1, ..limits() }).await.unwrap();
+        assert_eq!(capped.len(), 1);
+        assert!(matches!(backend.grep_tree(id, c1, "", &limits()).await, Err(Error::InvalidInput(_))));
     }
 
     #[tokio::test]

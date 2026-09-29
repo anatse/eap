@@ -128,6 +128,83 @@ pub fn excerpt(text: &str, anchor_lines: &[usize], budget: usize) -> FileExcerpt
     FileExcerpt { content, line_ranges, total_lines, truncated: true }
 }
 
+/// Most files one symbol contributes from a text search, and most lines per file.
+pub const MAX_SEARCH_FILES_PER_SYMBOL: usize = 3;
+pub const MAX_SEARCH_LINES_PER_FILE: usize = 3;
+
+/// A line of the repository that contains the searched name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineHit {
+    pub path: String,
+    /// 0-based.
+    pub line: usize,
+    pub text: String,
+}
+
+/// Where a text search puts a symbol: a file and the lines worth showing in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Located {
+    pub path: String,
+    pub lines: Vec<usize>,
+}
+
+/// Turns raw substring hits for `name` into the few files the task most likely means.
+/// A line that defines the name (`fn name`, `struct name`, `class name` …) beats a line that
+/// uses it as a whole word, which beats a line that merely contains it inside a longer
+/// identifier. Ties break by path, so the same hits always give the same answer.
+pub fn locate(name: &str, hits: &[LineHit]) -> Vec<Located> {
+    use std::collections::BTreeMap;
+    // Per file: its lines with a score each. BTreeMap keeps paths sorted -- the tie-break.
+    let mut files: BTreeMap<&str, Vec<(u8, usize)>> = BTreeMap::new();
+    for hit in hits {
+        files.entry(hit.path.as_str()).or_default().push((line_score(name, &hit.text), hit.line));
+    }
+    type ScoredLines = Vec<(u8, usize)>;
+    let mut ranked: Vec<(u8, &str, ScoredLines)> = files
+        .into_iter()
+        .map(|(path, mut lines)| {
+            // Best score first, then the earlier line.
+            lines.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            (lines[0].0, path, lines)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    // A name inside longer identifiers only counts when the name appears nowhere on its own.
+    if ranked.first().is_some_and(|best| best.0 >= 2) {
+        ranked.retain(|entry| entry.0 >= 2);
+    }
+    ranked
+        .into_iter()
+        .take(MAX_SEARCH_FILES_PER_SYMBOL)
+        .map(|(_, path, lines)| {
+            let mut kept: Vec<usize> = lines.into_iter().take(MAX_SEARCH_LINES_PER_FILE).map(|(_, line)| line).collect();
+            kept.sort_unstable();
+            Located { path: path.to_owned(), lines: kept }
+        })
+        .collect()
+}
+
+/// 3: the line defines `name`; 2: `name` stands as a whole word; 1: only inside a longer identifier.
+fn line_score(name: &str, text: &str) -> u8 {
+    const DEFINERS: &[&str] = &["fn", "struct", "enum", "trait", "type", "const", "static", "mod", "class", "function", "def", "interface", "let", "macro_rules!"];
+    let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
+    let mut best = 0;
+    for (at, _) in text.match_indices(name) {
+        let before = &text[..at];
+        let after = &text[at + name.len()..];
+        let whole = !before.chars().next_back().is_some_and(is_word_char) && !after.chars().next().is_some_and(is_word_char);
+        if !whole {
+            best = best.max(1);
+            continue;
+        }
+        let defining = before.split_whitespace().next_back().is_some_and(|word| DEFINERS.contains(&word)) && before.trim_end() != before;
+        // `let` only binds a name, it does not define a symbol worth opening a file for.
+        let is_let = before.split_whitespace().next_back() == Some("let");
+        best = best.max(if defining && !is_let { 3 } else { 2 });
+    }
+    best
+}
+
 /// `REQ-<PREFIX>-<NNN>` tokens of `text`, in order of appearance.
 fn requirement_ids(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
@@ -242,6 +319,56 @@ mod tests {
         let text = numbered(500);
         let excerpt = excerpt(&text, &[9_999], 1_000);
         assert!(excerpt.truncated && excerpt.content.starts_with("line 00001\n"));
+    }
+
+    fn hit(path: &str, line: usize, text: &str) -> LineHit {
+        LineHit { path: path.into(), line, text: text.into() }
+    }
+
+    #[test]
+    fn a_defining_line_beats_a_use_and_a_use_beats_a_longer_identifier() {
+        let hits = [
+            hit("a/uses.rs", 5, "let r = publish_explore_result(x);"),
+            hit("b/longer.rs", 1, "fn publish_explore_result_v2() {}"),
+            hit("c/defines.rs", 40, "    pub async fn publish_explore_result(&self) {"),
+        ];
+        let located = locate("publish_explore_result", &hits);
+        assert_eq!(located.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["c/defines.rs", "a/uses.rs"]);
+        assert_eq!(located[0].lines, vec![40]);
+    }
+
+    #[test]
+    fn when_nothing_is_a_whole_word_the_substring_hits_are_all_there_is() {
+        let hits = [hit("x.rs", 2, "fn model_id_of() {}"), hit("y.rs", 0, "let a_model_id_b = 1;")];
+        let located = locate("model_id", &hits);
+        assert_eq!(located.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["x.rs", "y.rs"]);
+    }
+
+    #[test]
+    fn the_definition_kinds_of_the_languages_in_the_repository_are_recognised() {
+        for line in ["struct Foo {", "pub(crate) enum Foo", "trait Foo:", "const Foo: u8 = 1;", "export const Foo = () =>", "export function Foo(", "class Foo:", "def Foo(", "interface Foo {", "type Foo = u8;", "macro_rules! Foo {"] {
+            let located = locate("Foo", &[hit("other.rs", 9, "let x = Foo;"), hit("def.rs", 3, line)]);
+            assert_eq!(located[0].path, "def.rs", "{line} must count as a definition");
+        }
+    }
+
+    #[test]
+    fn files_and_lines_are_capped_and_the_best_lines_of_a_file_come_first() {
+        let mut hits: Vec<LineHit> = (0..10).map(|n| hit(&format!("f{n}.rs"), n, "call(name);")).collect();
+        hits.push(hit("f9.rs", 99, "fn name() {}"));
+        for extra in 0..6 {
+            hits.push(hit("f0.rs", 100 + extra, "name();"));
+        }
+        let located = locate("name", &hits);
+        assert_eq!(located.len(), MAX_SEARCH_FILES_PER_SYMBOL);
+        assert_eq!(located[0].path, "f9.rs", "the file with the definition leads");
+        let f0 = located.iter().find(|l| l.path == "f0.rs").expect("f0 is the next by path among equal uses");
+        assert_eq!(f0.lines.len(), MAX_SEARCH_LINES_PER_FILE);
+    }
+
+    #[test]
+    fn no_hits_locate_nothing() {
+        assert!(locate("x", &[]).is_empty());
     }
 
     #[test]

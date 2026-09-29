@@ -3079,6 +3079,28 @@ impl AgentGateway {
                     None => wanted.push((occurrence.relative_path, format!("symbol:{name}"), vec![anchor])),
                 }
             }
+            // The code index is built on demand and may be empty or stale; a symbol it does not
+            // know is looked for as text in the commit's own files instead (REQ-ACI-009).
+            if taken == 0 {
+                let limits = git::GrepLimits {
+                    exclude_prefixes: [".git", "target", "vendor", "node_modules", "dist"].map(str::to_owned).to_vec(),
+                    max_hits: 2_000,
+                    max_file_bytes: 2 * 1024 * 1024,
+                    max_total_bytes: 64 * 1024 * 1024,
+                };
+                let hits: Vec<edit_scope::LineHit> = self.git_backend.grep_tree(repo_id, commit.clone(), &name, &limits).await
+                    .map_err(|e| McpError::internal_error(format!("failed to search the repository for {name}: {e}"), None))?
+                    .into_iter()
+                    .filter(|hit| edit_scope::repository_relative(&hit.path))
+                    .map(|hit| edit_scope::LineHit { path: hit.path, line: hit.line, text: hit.text })
+                    .collect();
+                for located in edit_scope::locate(&name, &hits) {
+                    match wanted.iter_mut().find(|(path, _, _)| *path == located.path) {
+                        Some((_, _, anchors)) => anchors.extend(located.lines),
+                        None => wanted.push((located.path, format!("search:{name}"), located.lines)),
+                    }
+                }
+            }
         }
         wanted.truncate(edit_scope::MAX_SCOPE_PATHS);
         let mut scope = Vec::new();
