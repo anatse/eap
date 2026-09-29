@@ -1432,6 +1432,7 @@
     "admission_checks": "Valid proposals in a row: {{passed}} of {{required}}. Admission needs all of them.",
     "admission_diagnostic": "Model response excerpt from this run",
     "admission_diagnostic_meta": "Rounds: {{rounds}}; finish_reason: {{finish}}. This excerpt is shown here only and is not stored.",
+    "admission_diagnostic_tool_shape": "Argument keys: {{keys}} · {{bytes}} bytes; values are hidden.",
     "admission_provider_round": "Round {{round}} · HTTP {{status}} · generation {{generation}}",
     "admission_stream_shape": "choices {{choices}} · frames {{frames}} · tool fragments {{fragments}} · reasoning chars {{reasoning}} · fields {{fields}}",
     "admission_usage": "Usage: {{usage}}"

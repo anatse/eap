@@ -3284,7 +3284,7 @@ export interface ProposeModelDiagnostic {
   rounds: number;
   finish_reason: string | null;
   response_text: string;
-  tool_calls: Array<{ name: string; arguments: string }>;
+  tool_calls: Array<{ name: string; argument_keys: string[]; argument_bytes: number }>;
   provider_rounds?: Array<{
     round: number;
     http_status: number;
