@@ -780,11 +780,23 @@ impl McpBridge {
 /// `failed`, which is the outcome the retry chain continues from (REQ-ACI-001, REQ-ACI-005): a Job
 /// that merely exits with an error is recorded by the controller as `job_failed`, and that stops the chain.
 #[derive(Debug)]
-struct AttemptFailure(String);
+struct AttemptFailure {
+    /// One of the platform's failure classes (REQ-ACI-011), decided from evidence.
+    class: &'static str,
+    text: String,
+    /// Evidence the next attempt may quote; small by construction.
+    data: Value,
+}
+
+impl AttemptFailure {
+    fn new(class: &'static str, text: String, data: Value) -> Self {
+        Self { class, text, data }
+    }
+}
 
 impl std::fmt::Display for AttemptFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
@@ -792,7 +804,73 @@ impl std::error::Error for AttemptFailure {}
 
 /// The terminal report the worker owes the platform for `error`, if it is the attempt's own failure.
 fn terminal_failure_report(error: &anyhow::Error) -> Option<(&'static str, String, &'static str)> {
-    error.downcast_ref::<AttemptFailure>().map(|failure| ("failed", truncate(&failure.0), "failed"))
+    error.downcast_ref::<AttemptFailure>().map(|failure| ("failed", truncate(&failure.text), "failed"))
+}
+
+/// The arguments of the worker's terminal `transition_agent_run`; the typed failure travels in the
+/// same call as the `failed` status, so a run is never `failed` without its class (REQ-ACI-011).
+fn terminal_arguments(repository_id: &str, run_id: &str, status: &str, summary: &str, outcome: &str, failure: Option<(&str, Value)>) -> Value {
+    let mut arguments = json!({
+        "repo_id": repository_id,
+        "run_id": run_id,
+        "status": status,
+        "summary": summary,
+        "outcome": outcome
+    });
+    if let Some((class, data)) = failure {
+        arguments["failure"] = json!({ "class": class, "data": data });
+    }
+    arguments
+}
+
+/// What a failed attempt gives the next one: the class and its evidence, or nothing for a failure
+/// of the environment.
+fn attempt_failure_of(error: &anyhow::Error) -> Option<&AttemptFailure> {
+    error.downcast_ref::<AttemptFailure>()
+}
+
+/// What the edit stage saw of its own tool calls; the classification of a failed check reads it.
+#[derive(Debug, Default)]
+struct EditSignals {
+    /// Calls of an edit tool the tool itself refused (an anchor that is not in the file, a bad path).
+    refused_edit_calls: usize,
+    last_refusal: Option<String>,
+    /// The model was still calling tools when the round budget ran out.
+    rounds_exhausted: bool,
+}
+
+const MAX_FAILURE_EVIDENCE: usize = 4000;
+
+/// The last `limit` bytes of `text`, cut at a character boundary: the end of a build log holds the error.
+fn tail(text: &str, limit: usize) -> &str {
+    let mut start = text.len().saturating_sub(limit);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// The output of a failed check names a compiler error, as opposed to a test that ran and failed.
+/// A heuristic on the log (rustc, cargo and tsc markers); an unknown log is `test_failed`.
+fn check_output_is_compile_error(output: &str) -> bool {
+    output.contains("error[E") || output.contains("could not compile") || output.contains("error: aborting") || output.contains("error TS")
+}
+
+/// REQ-ACI-011: the class of an attempt whose check failed, from what the attempt did. Nothing edited
+/// says why (refused calls, an exhausted budget, or simply no call); something edited is judged by
+/// the log of the check.
+fn classify_failed_check(edited: bool, signals: &EditSignals, exit_code: i32, output: &str) -> (&'static str, Value) {
+    if !edited {
+        if signals.refused_edit_calls > 0 {
+            return ("invalid_call", json!({ "refused_calls": signals.refused_edit_calls, "last_refusal": signals.last_refusal }));
+        }
+        if signals.rounds_exhausted {
+            return ("stuck", json!({ "rounds": MAX_MODEL_ROUNDS }));
+        }
+        return ("no_edit", json!({}));
+    }
+    let class = if check_output_is_compile_error(output) { "compile_error" } else { "test_failed" };
+    (class, json!({ "exit_code": exit_code, "output_tail": tail(output, MAX_FAILURE_EVIDENCE) }))
 }
 
 pub struct Worker {
@@ -832,7 +910,8 @@ impl Worker {
         if let Some((status, summary, outcome)) = result.as_ref().err().and_then(terminal_failure_report) {
             // Best effort: the platform may be unreachable, and the original error is what the
             // Job's log must show either way.
-            if let Err(report_error) = self.report_terminal(status, &summary, outcome).await {
+            let failure = result.as_ref().err().and_then(attempt_failure_of).map(|failure| (failure.class, failure.data.clone()));
+            if let Err(report_error) = self.report_terminal_with(status, &summary, outcome, failure).await {
                 eprintln!("{}", json!({ "event": "terminal_report_failed", "error": format!("{report_error:#}") }));
             }
         }
@@ -869,7 +948,7 @@ impl Worker {
         // The built-in process until a profile's `process_ref` reaches the worker
         // (REQ-ACI-018); the executor walks it, the host below gives stages effect.
         let process = agent_controller_core::ProcessDefinition::built_in_default();
-        let mut host = CodingStages { worker: self, messages: Vec::new(), tools, total_usage: None, changed: false, verified: false };
+        let mut host = CodingStages { worker: self, messages: Vec::new(), tools, total_usage: None, changed: false, verified: false, signals: EditSignals::default() };
         let trace = agent_controller_core::stages::run_stages(&process, &mut host).await.map_err(|error| match error {
             agent_controller_core::stages::StageRunError::Host(error) => error,
             agent_controller_core::stages::StageRunError::UnknownPrimitive(name) => anyhow!("process stage {name:?} names no registered platform primitive"),
@@ -1068,17 +1147,14 @@ impl Worker {
     }
 
     async fn report_terminal(&mut self, status: &str, summary: &str, outcome: &str) -> Result<()> {
+        self.report_terminal_with(status, summary, outcome, None).await
+    }
+
+    /// The terminal transition, with the typed failure of the attempt when there is one (REQ-ACI-011).
+    async fn report_terminal_with(&mut self, status: &str, summary: &str, outcome: &str, failure: Option<(&str, Value)>) -> Result<()> {
+        let arguments = terminal_arguments(&self.config.repository_id, &self.config.agent_run_id, status, summary, outcome, failure);
         self.mcp
-            .call(
-                "mcp__transition_agent_run",
-                json!({
-                    "repo_id": self.config.repository_id,
-                    "run_id": self.config.agent_run_id,
-                    "status": status,
-                    "summary": summary,
-                    "outcome": outcome
-                }),
-            )
+            .call("mcp__transition_agent_run", arguments)
             .await
             .map(|_| ())
             .context("report terminal managed worker outcome")
@@ -1458,6 +1534,7 @@ struct CodingStages<'a> {
     changed: bool,
     /// `verify` ran and passed: publishing needs it.
     verified: bool,
+    signals: EditSignals,
 }
 
 /// Skill variants this worker can turn into a prompt today. A `model` stage naming none of them
@@ -1504,9 +1581,18 @@ impl CodingStages<'_> {
                 problems
             }
         };
+        // A plan that names more places than the limit says the task is too big for one attempt.
+        let too_large = problems.iter().find_map(|problem| match problem {
+            PlanProblem::TooManyPlaces { found, max } => Some(json!({ "places": found, "max": max })),
+            _ => None,
+        });
         let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
         self.worker.emit(HarnessEvent::PlanInvalid { problems: problems.clone() });
-        Err(AttemptFailure(format!("plan_invalid: {}", problems.join("; "))).into())
+        let (class, data) = match too_large {
+            Some(data) => ("task_too_large", data),
+            None => ("plan_invalid", json!({ "problems": problems })),
+        };
+        Err(AttemptFailure::new(class, format!("{class}: {}", problems.join("; ")), data).into())
     }
 }
 
@@ -1529,11 +1615,15 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
                 }
                 let (check_exit, check_output) = self.worker.run_check().await?;
                 if check_exit != 0 {
-                    return Err(AttemptFailure(format!("check command failed with exit code {check_exit}: {}", truncate(&check_output))).into());
+                    // A workspace that cannot say whether it changed must not hide the failed check.
+                    let edited = self.changed || self.worker.has_changes().await.unwrap_or(false);
+                    let (class, data) = classify_failed_check(edited, &self.signals, check_exit, &check_output);
+                    let text = format!("check command failed with exit code {check_exit}: {}", truncate(&check_output));
+                    return Err(AttemptFailure::new(class, text, data).into());
                 }
                 self.verified = true;
             }
-            // Failure classification lands with task 3.3; nothing to classify yet.
+            // A failed attempt is classified where it fails (plan, verify), with the evidence at hand.
             PlatformPrimitive::Classify => {}
         }
         Ok(StageFlow::Continue)
@@ -1550,6 +1640,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
         if skill == "plan" {
             return self.plan_stage().await;
         }
+        let mut ended = false;
         for round in 0..MAX_MODEL_ROUNDS {
             self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
             let turn = self.worker.model.stream_chat(&self.messages, &self.tools, None).await?;
@@ -1579,6 +1670,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
                 "tool_calls": assistant_tool_calls
             }));
             if turn.tool_calls.is_empty() {
+                ended = true;
                 break;
             }
             for call in turn.tool_calls {
@@ -1646,8 +1738,13 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
                     });
                     return Ok(StageFlow::Finish);
                 }
-                if matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file") && ok {
-                    self.changed = true;
+                if matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file") {
+                    if ok {
+                        self.changed = true;
+                    } else {
+                        self.signals.refused_edit_calls += 1;
+                        self.signals.last_refusal = error.clone();
+                    }
                 }
                 if ok && matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file" | "workspace__run_command") {
                     self.worker.checkpoint_workspace(&format!("completed tool {}", call.name)).await?;
@@ -1665,6 +1762,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
                 }));
             }
         }
+        self.signals.rounds_exhausted = !ended;
         Ok(StageFlow::Continue)
     }
 }
@@ -1672,7 +1770,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        terminal_failure_report, AttemptFailure, CodingStages,
+        terminal_failure_report, attempt_failure_of, classify_failed_check, tail, terminal_arguments, AttemptFailure, CodingStages, EditSignals,
         bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
         parse_command, parse_ollama_json_tool_call, truncate, worker_mcp_tool_allowed, ModelToolCallMode,
         OpenAiCompatibleAdapter, Worker, WorkerConfig, WorkerMode,
@@ -1980,22 +2078,24 @@ mod tests {
         let verify_only = process_of(vec![stage_of("verify", Platform, &[])]);
 
         let mut passing = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
-        let mut host = CodingStages { worker: &mut passing, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false };
+        let mut host = CodingStages { worker: &mut passing, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false, signals: EditSignals::default() };
         run_stages(&verify_only, &mut host).await.unwrap();
         assert!(host.verified);
 
         let mut failing = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "echo BROKEN; exit 3".into()]);
-        let mut host = CodingStages { worker: &mut failing, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false };
+        let mut host = CodingStages { worker: &mut failing, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false, signals: EditSignals::default() };
         let error = run_stages(&verify_only, &mut host).await.unwrap_err();
         assert!(!host.verified);
         assert!(format!("{error:?}").contains("check command failed with exit code 3"), "{error:?}");
         // The attempt's own failure is one the worker reports as `failed`, so the chain (3.2) may go on.
         let agent_controller_core::stages::StageRunError::Host(failure) = error else { panic!("a host error was expected") };
         assert_eq!(terminal_failure_report(&failure).map(|(status, _, outcome)| (status, outcome)), Some(("failed", "failed")));
+        // Nothing was edited and the check fails: the class says so, and keeps no log to quote.
+        assert_eq!(attempt_failure_of(&failure).map(|failure| failure.class), Some("no_edit"));
 
         // A process without a verify stage never marks the work verified.
         let mut none = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
-        let mut host = CodingStages { worker: &mut none, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false };
+        let mut host = CodingStages { worker: &mut none, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false, signals: EditSignals::default() };
         run_stages(&process_of(vec![stage_of("classify", Platform, &[])]), &mut host).await.unwrap();
         assert!(!host.verified);
         fs::remove_dir_all(workspace).unwrap();
@@ -2008,13 +2108,67 @@ mod tests {
     fn only_a_failure_of_the_attempts_own_work_is_reported_as_failed() {
         let infrastructure = anyhow!("git clone failed: connection refused");
         assert_eq!(terminal_failure_report(&infrastructure), None);
-        let own = anyhow::Error::new(AttemptFailure("plan_invalid: symbol x does not exist".into()));
+        let own = anyhow::Error::new(AttemptFailure::new("plan_invalid", "plan_invalid: symbol x does not exist".into(), json!({})));
         let (status, summary, outcome) = terminal_failure_report(&own).unwrap();
         assert_eq!((status, outcome), ("failed", "failed"));
         assert_eq!(summary, "plan_invalid: symbol x does not exist");
         // The report survives an error chain built with `.context(...)`.
         let wrapped = own.context("while running the plan stage");
         assert!(terminal_failure_report(&wrapped).is_some());
+    }
+
+    /// REQ-ACI-011: every failed check gets exactly one class, decided from what the attempt did.
+    #[test]
+    fn a_failed_check_gets_one_class_from_the_evidence_of_the_attempt() {
+        let quiet = EditSignals::default();
+        let refused = EditSignals { refused_edit_calls: 2, last_refusal: Some("old_string not found".into()), rounds_exhausted: true };
+        let exhausted = EditSignals { rounds_exhausted: true, ..EditSignals::default() };
+        let rustc = "error[E0308]: mismatched types\n  --> src/a.rs:1:1";
+        let cases: [(&str, bool, &EditSignals, &str, &str); 7] = [
+            ("nothing edited, nothing said", false, &quiet, "test result: FAILED", "no_edit"),
+            ("edit calls refused (outranks the exhausted budget)", false, &refused, "", "invalid_call"),
+            ("budget exhausted without an edit", false, &exhausted, "", "stuck"),
+            ("edited, rustc error", true, &quiet, rustc, "compile_error"),
+            ("edited, cargo could not compile", true, &quiet, "error: could not compile `x`", "compile_error"),
+            ("edited, a test failed", true, &quiet, "test a::b ... FAILED\ntest result: FAILED. 1 failed", "test_failed"),
+            ("edited, a log nobody knows", true, &exhausted, "boom", "test_failed"),
+        ];
+        for (what, edited, signals, output, expected) in cases {
+            let (class, data) = classify_failed_check(edited, signals, 101, output);
+            assert_eq!(class, expected, "{what}");
+            assert!(metadata::FAILURE_CLASSES.contains(&class), "{what}: {class} is not a class the platform accepts");
+            assert!(data.is_object(), "{what}");
+            assert!(serde_json::to_vec(&data).unwrap().len() <= metadata::MAX_FAILURE_DATA_BYTES, "{what}");
+        }
+        let (_, data) = classify_failed_check(false, &refused, 1, "");
+        assert_eq!(data["refused_calls"], 2);
+        assert_eq!(data["last_refusal"], "old_string not found");
+        let (_, data) = classify_failed_check(true, &quiet, 101, rustc);
+        assert_eq!(data["exit_code"], 101);
+        assert!(data["output_tail"].as_str().unwrap().contains("E0308"));
+    }
+
+    /// The evidence of a huge build log is its end, cut at a character boundary and under the platform's limit.
+    #[test]
+    fn the_evidence_of_a_huge_log_is_its_tail_and_never_splits_a_character() {
+        let log = format!("{}ЗАВЕРШЕНИЕ error[E0308]", "я".repeat(20_000));
+        let (_, data) = classify_failed_check(true, &EditSignals::default(), 1, &log);
+        let kept = data["output_tail"].as_str().unwrap();
+        assert!(kept.ends_with("error[E0308]") && kept.len() <= 4000, "{}", kept.len());
+        assert!(serde_json::to_vec(&data).unwrap().len() <= metadata::MAX_FAILURE_DATA_BYTES);
+        assert_eq!(tail("abc", 10), "abc");
+        assert_eq!(tail("яя", 3), "я");
+    }
+
+    /// The worker's last word carries the class in the very call that says `failed`.
+    #[test]
+    fn the_failed_transition_carries_the_class_and_a_success_carries_none() {
+        let failed = terminal_arguments("repo", "run", "failed", "why", "failed", Some(("compile_error", json!({ "exit_code": 101 }))));
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["outcome"], "failed");
+        assert_eq!(failed["failure"], json!({ "class": "compile_error", "data": { "exit_code": 101 } }));
+        let done = terminal_arguments("repo", "run", "completed", "ok", "verified_noop", None);
+        assert!(done.get("failure").is_none(), "{done}");
     }
 
     /// A model server that answers the next request with the next reply (one SSE stream each) and
@@ -2041,7 +2195,12 @@ mod tests {
                     }
                 }
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let body = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{"content": reply}}]}));
+                // A reply that is a JSON object with `tool_calls` is streamed as that delta, any other as text.
+                let delta = match serde_json::from_str::<serde_json::Value>(&reply) {
+                    Ok(delta) if delta.get("tool_calls").is_some() => delta,
+                    _ => json!({ "content": reply }),
+                };
+                let body = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta": delta}]}));
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
                 let _ = socket.write_all(response.as_bytes()).await;
             }
@@ -2075,7 +2234,7 @@ mod tests {
         worker.scope_paths = vec!["src/a.rs".into()];
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         worker.sink = Some(events.clone());
-        let mut host = CodingStages { worker: &mut worker, messages: vec![json!({"role":"user","content":"task"})], tools: Vec::new(), total_usage: None, changed: false, verified: false };
+        let mut host = CodingStages { worker: &mut worker, messages: vec![json!({"role":"user","content":"task"})], tools: Vec::new(), total_usage: None, changed: false, verified: false, signals: EditSignals::default() };
 
         let error = run_stages(&plan_and_edit(), &mut host).await.unwrap_err();
 
@@ -2093,6 +2252,57 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// The plan check's own words become the class and the evidence: an unknown symbol is
+    /// `plan_invalid` with the problems listed, a plan over the limit is `task_too_large`.
+    #[tokio::test]
+    async fn a_refused_plan_carries_its_class_and_its_problems() {
+        use agent_controller_core::stages::run_stages;
+        for (plan, class, key) in [
+            (r#"[{"file":"src/a.rs","symbol":"ghost_function","change":"rename it"}]"#.to_owned(), "plan_invalid", "problems"),
+            (format!("[{}]", [r#"{"file":"src/a.rs","symbol":"real","change":"x"}"#; 9].join(",")), "task_too_large", "places"),
+        ] {
+            let workspace = unique_workspace("plan-class");
+            fs::create_dir_all(workspace.join("src")).unwrap();
+            fs::write(workspace.join("src/a.rs"), "fn real() {}\n").unwrap();
+            let (url, _) = mock_model(vec![plan]).await;
+            let mut worker = worker_talking_to(workspace.clone(), &url);
+            worker.scope_paths = vec!["src/a.rs".into()];
+            let mut host = CodingStages { worker: &mut worker, messages: vec![json!({"role":"user","content":"task"})], tools: Vec::new(), total_usage: None, changed: false, verified: false, signals: EditSignals::default() };
+            let agent_controller_core::stages::StageRunError::Host(failure) = run_stages(&plan_and_edit(), &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+            let failure = attempt_failure_of(&failure).expect("the attempt's own failure");
+            assert_eq!(failure.class, class);
+            assert!(failure.data.get(key).is_some(), "{class}: {}", failure.data);
+            assert!(failure.text.starts_with(class), "{}", failure.text);
+            fs::remove_dir_all(workspace).unwrap();
+        }
+    }
+
+    /// The edit loop's own evidence reaches the class: a model whose only edit call is refused ends
+    /// with `invalid_call` and the refusal, not with the `no_edit` of a model that did not try.
+    #[tokio::test]
+    async fn an_edit_the_tool_refuses_makes_the_failed_check_invalid_call() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = unique_workspace("edit-refused");
+        fs::create_dir_all(&workspace).unwrap();
+        let call = json!({ "tool_calls": [{ "index": 0, "id": "c1", "type": "function", "function": {
+            "name": "workspace__edit_file",
+            "arguments": json!({ "path": "src/ghost.rs", "old_string": "a", "new_string": "b" }).to_string() } }] }).to_string();
+        let (url, _) = mock_model(vec![call, "I cannot edit it".to_owned()]).await;
+        let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "exit 1".into()]);
+        worker.config.model_url = url;
+        worker.model = OpenAiCompatibleAdapter::new(&worker.config).unwrap();
+        let mut host = CodingStages { worker: &mut worker, messages: vec![json!({"role":"user","content":"task"})], tools: Vec::new(), total_usage: None, changed: false, verified: false, signals: EditSignals::default() };
+        let process = process_of(vec![stage_of("edit", Model, &["edit"]), stage_of("verify", Platform, &[])]);
+
+        let agent_controller_core::stages::StageRunError::Host(failure) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+
+        let failure = attempt_failure_of(&failure).expect("the attempt's own failure");
+        assert_eq!(failure.class, "invalid_call", "{}", failure.data);
+        assert_eq!(failure.data["refused_calls"], 1);
+        assert!(!failure.data["last_refusal"].is_null(), "{}", failure.data);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     #[tokio::test]
     async fn a_verified_plan_is_handed_to_the_edit_stage() {
         use agent_controller_core::stages::run_stages;
@@ -2105,7 +2315,7 @@ mod tests {
         worker.scope_paths = vec!["src/a.rs".into()];
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         worker.sink = Some(events.clone());
-        let mut host = CodingStages { worker: &mut worker, messages: vec![json!({"role":"user","content":"task"})], tools: Vec::new(), total_usage: None, changed: false, verified: false };
+        let mut host = CodingStages { worker: &mut worker, messages: vec![json!({"role":"user","content":"task"})], tools: Vec::new(), total_usage: None, changed: false, verified: false, signals: EditSignals::default() };
 
         let trace = run_stages(&plan_and_edit(), &mut host).await.unwrap();
 
@@ -2129,7 +2339,7 @@ mod tests {
         let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         worker.sink = Some(events.clone());
-        let mut host = CodingStages { worker: &mut worker, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false };
+        let mut host = CodingStages { worker: &mut worker, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false, signals: EditSignals::default() };
         let trace = run_stages(&process_of(vec![stage_of("second-look", Model, &["review"])]), &mut host).await.unwrap();
         assert_eq!(trace.ran, ["second-look"]);
         assert!(!host.changed && host.messages.is_empty());
