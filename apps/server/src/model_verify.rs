@@ -854,7 +854,7 @@ pub(crate) mod tests {
     async fn transient_provider_errors_inside_successful_sse_responses_are_temporary() {
         for status in [408, 429, 502, 503, 504] {
             let event = json!({"error":{"code":status,"message":"upstream temporarily unavailable"}});
-            let body = format!("data: {event}\\n\\ndata: [DONE]\\n\\n");
+            let body = format!("data: {event}\n\ndata: [DONE]\n\n");
             let url = serve(behaviour(&["m"], Some(body))).await;
 
             let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
@@ -867,7 +867,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn payment_error_inside_a_successful_sse_response_remains_permanent() {
         let event = json!({"error":{"code":402,"message":"payment required"} });
-        let body = format!("data: {event}\\n\\ndata: [DONE]\\n\\n");
+        let body = format!("data: {event}\n\ndata: [DONE]\n\n");
         let url = serve(behaviour(&["m"], Some(body))).await;
 
         let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
