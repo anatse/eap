@@ -590,7 +590,9 @@ async fn reserve_retry_in_db(
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         return Ok(ReserveManagedRetryResponse { decision: if existing.state == "exhausted" { "exhausted" } else { "retry_reserved" }.into(), retry: Some(existing.into()) });
     }
-    if task_status != "in_progress" || run_status != "failed" || !matches!(outcome.as_deref(), Some("failed" | "verified_noop")) {
+    // A verified no-op is non-retryable until task evidence can distinguish a
+    // legitimate no-op from a coding failure (ACI23 / REQ-ACI-022).
+    if task_status != "in_progress" || run_status != "failed" || outcome.as_deref() != Some("failed") {
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         return Ok(ReserveManagedRetryResponse { decision: "not_retryable".into(), retry: None });
     }
@@ -991,6 +993,26 @@ mod managed_retry_tests {
         assert_eq!(task_status, "in_progress");
     }
 
+    #[tokio::test]
+    async fn verified_noop_is_not_retryable_until_task_evidence_classifies_it() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        sqlx::query("UPDATE agent_run SET outcome = 'verified_noop' WHERE id = $1")
+            .bind(parent_run_id)
+            .execute(&pool)
+            .await?;
+
+        let result = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None).await?;
+
+        assert_eq!(result.decision, "not_retryable");
+        assert!(result.retry.is_none());
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1")
+            .bind(intent_id)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(rows, 0);
+        Ok(())
+    }
 }
 
 pub async fn get_dispatch_evaluation(
