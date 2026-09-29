@@ -5963,7 +5963,7 @@ rules:
     /// REQ-AAP-005: when the conversation does not say enough, the agent asks; it does not
     /// invent scope, and no merge request exists until a person has answered.
     #[tokio::test]
-    async fn an_agent_that_lacks_what_it_needs_asks_in_the_conversation_and_writes_no_proposal() {
+    async fn an_agent_that_lacks_what_it_needs_asks_in_the_conversation_and_writes_no_proposal() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = proposal_fixture(true).await;
         let asked = call_as_run(&fixture, "request_proposal_input", serde_json::json!({
             "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "agent_run_id": fixture.run_id, "client_event_id": "input-1",
@@ -5971,13 +5971,14 @@ rules:
         })).await;
         let asked = output(&asked);
         assert_eq!(asked["run_outcome"], "needs_input", "{asked}");
-        let (questions,): (serde_json::Value,) = sqlx::query_as("SELECT payload->'questions' FROM conversation_event WHERE session_id = $1 AND client_event_id = 'input-1' AND kind = 'request'").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
-        assert_eq!(questions.as_array().unwrap().len(), 2, "the questions are in the conversation, typed as a request: {questions}");
-        let (status, outcome): (String, Option<String>) = sqlx::query_as("SELECT status, outcome FROM agent_run WHERE id = $1").bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
+        let (questions,): (serde_json::Value,) = sqlx::query_as("SELECT payload->'questions' FROM conversation_event WHERE session_id = $1 AND client_event_id = 'input-1' AND kind = 'request'").bind(fixture.session_id).fetch_one(&fixture.pool).await?;
+        let questions = questions.as_array().ok_or_else(|| std::io::Error::other("request questions must be a JSON array"))?;
+        assert_eq!(questions.len(), 2, "the questions are in the conversation, typed as a request");
+        let (status, outcome): (String, Option<String>) = sqlx::query_as("SELECT status, outcome FROM agent_run WHERE id = $1").bind(fixture.run_id).fetch_one(&fixture.pool).await?;
         assert_eq!((status.as_str(), outcome.as_deref()), ("completed", Some("needs_input")));
         let (task_status, claimed_by): (String, Option<String>) = sqlx::query_as(
             "SELECT task.status, task.claimed_by FROM agent_task task JOIN agent_run run ON run.agent_task_id = task.id WHERE run.id = $1",
-        ).bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
+        ).bind(fixture.run_id).fetch_one(&fixture.pool).await?;
         assert_eq!((task_status.as_str(), claimed_by.as_deref()), ("blocked", None), "a request for human input must release the task claim");
         assert_eq!(proposal_merge_requests(&fixture).await, 0);
 
@@ -5990,6 +5991,7 @@ rules:
         let refused = submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await;
         assert!(refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true), "{refused}");
         assert_eq!(proposal_merge_requests(&fixture).await, 0);
+        Ok(())
     }
 
     #[tokio::test]
