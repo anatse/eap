@@ -382,6 +382,7 @@ pub struct StoredSpecs {
 type CapabilityRow = (Uuid, String, Option<String>, Option<String>, i32);
 type RequirementRow = (Uuid, Uuid, String, bool, String, String, i32);
 type ScenarioRow = (Uuid, String, String, i32);
+type ExecutionPlanRow = (Uuid, Uuid, Uuid, String, String, String, DateTime<Utc>);
 
 #[derive(Clone)]
 pub struct SpecStore {
@@ -1092,7 +1093,7 @@ impl SpecStore {
     /// approved-proposal path; a missing row is therefore a hard blocker,
     /// never an invitation to recreate the adoption boundary.
     pub async fn get_execution_plan(&self, spec_change_id: Uuid) -> Result<Option<StoredExecutionPlan>> {
-        let row: Option<(Uuid, Uuid, Uuid, String, String, String, DateTime<Utc>)> = sqlx::query_as(
+        let row: Option<ExecutionPlanRow> = sqlx::query_as(
             "SELECT id, spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha, created_at
              FROM spec_execution_plan WHERE spec_change_id = $1",
         )

@@ -149,6 +149,8 @@ pub struct Scenario {
 pub struct ScenarioVerification {
     pub context: String,
     pub command: Option<String>,
+    /// Requiredness is opt-in so descriptive scenarios remain non-blocking.
+    pub required: bool,
 }
 
 /// Extracts platform verification contracts from a scenario body. Invalid
@@ -160,6 +162,7 @@ pub struct ScenarioVerification {
 /// `<!-- verify: context=ci/build; command=cargo test --locked -->`
 pub fn scenario_verifications(text: &str) -> Vec<ScenarioVerification> {
     let mut result = Vec::new();
+    let required = scenario_requires_verification(text);
     for line in text.lines() {
         let Some(captures) = VERIFY_COMMENT.captures(line.trim()) else { continue };
         let mut context = None;
@@ -176,10 +179,21 @@ pub fn scenario_verifications(text: &str) -> Vec<ScenarioVerification> {
         if let Some(context) = context
             && !result.iter().any(|contract: &ScenarioVerification| contract.context == context && contract.command == command)
         {
-            result.push(ScenarioVerification { context, command });
+            result.push(ScenarioVerification {
+                context,
+                command,
+                required,
+            });
         }
     }
     result
+}
+
+/// Whether a scenario explicitly opts into blocking acceptance checks.
+/// Absence preserves legacy scenarios as descriptive, non-required examples.
+pub fn scenario_requires_verification(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.trim() == "<!-- acceptance: required -->")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

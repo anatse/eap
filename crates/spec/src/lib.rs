@@ -40,6 +40,7 @@
 mod change;
 mod config;
 mod parser;
+mod task_graph;
 mod proposal_check;
 mod render;
 mod store;
@@ -50,9 +51,10 @@ pub use change::{
     ParsedProposal, MAX_PROPOSAL_BYTES, MAX_TASKS, MAX_TASKS_BYTES,
 };
 pub use parser::{
-    check_unique_ids, parse, scenario_verifications, Capability, DuplicateId, Finding, FindingKind, ParseError, Requirement, RequirementId, Scenario,
+    check_unique_ids, parse, scenario_requires_verification, scenario_verifications, Capability, DuplicateId, Finding, FindingKind, ParseError, Requirement, RequirementId, Scenario,
     ScenarioVerification, MAX_FILE_BYTES, MAX_REQUIREMENTS, MAX_SCENARIOS_PER_REQUIREMENT,
 };
+pub use task_graph::{bind_scenario_tasks, parse_repository_task_graph, RepositoryTask, RepositoryTaskGraph, ScenarioTaskBinding, TaskBindingError, TaskBindingStatus};
 pub use proposal_check::{check_proposal, check_sources, requirement_ids_in, ProposalFiles, ProposalProblem, SourceLedger};
 pub use render::render;
 pub use store::{

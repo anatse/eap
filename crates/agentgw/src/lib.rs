@@ -638,7 +638,7 @@ fn effective_agent_run_action_budget(
         | (Some((_, _, Some(value))), metadata::RiskClass::High) => Some(value),
         _ => None,
     };
-    configured.unwrap_or_else(|| match risk_class {
+    configured.unwrap_or(match risk_class {
         metadata::RiskClass::Low => defaults.low_actions,
         metadata::RiskClass::Medium => defaults.medium_actions,
         metadata::RiskClass::High => defaults.high_actions,
@@ -3445,23 +3445,6 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
     )
 }
 
-#[derive(Debug, Deserialize)]
-struct ValidationTaskFile {
-    tasks: Vec<ValidationTask>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ValidationTask {
-    id: String,
-    #[serde(rename = "type")]
-    task_type: String,
-    #[serde(default)]
-    depends_on: Vec<String>,
-    command: Vec<String>,
-    #[serde(default)]
-    runner: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 struct ValidationCommand {
     id: String,
@@ -3473,65 +3456,17 @@ struct ValidationCommand {
 /// only validates the stable platform contract; command meaning remains in
 /// the repository and is executed by the isolated runner.
 fn parse_validation_task_graph(bytes: &[u8]) -> Result<Vec<ValidationCommand>, String> {
-    let file: ValidationTaskFile = serde_yaml::from_slice(bytes).map_err(|e| e.to_string())?;
-    if file.tasks.is_empty() {
-        return Err("tasks must not be empty".into());
-    }
-    let mut by_id = std::collections::BTreeMap::new();
-    for task in file.tasks {
-        if task.id.is_empty() || !task.id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
-            return Err(format!("task id {:?} is invalid", task.id));
-        }
-        if !matches!(task.task_type.as_str(), "build" | "test" | "lint" | "package") {
-            return Err(format!("task {} has unknown type {:?}", task.id, task.task_type));
-        }
-        if task.runner.as_deref().is_some_and(|runner| runner != "local") {
-            return Err(format!("task {} uses unsupported runner {:?}", task.id, task.runner));
-        }
-        if task.command.is_empty() || task.command[0].is_empty() {
-            return Err(format!("task {} command must not be empty", task.id));
-        }
-        if by_id.insert(task.id.clone(), task).is_some() {
-            return Err("duplicate task id".into());
-        }
-    }
-
-    fn visit(
-        id: &str,
-        by_id: &std::collections::BTreeMap<String, ValidationTask>,
-        states: &mut std::collections::BTreeMap<String, u8>,
-        ordered: &mut Vec<String>,
-    ) -> Result<(), String> {
-        match states.get(id).copied().unwrap_or(0) {
-            1 => return Err(format!("dependency cycle includes task {id}")),
-            2 => return Ok(()),
-            _ => {}
-        }
-        let task = by_id.get(id).ok_or_else(|| format!("unknown dependency {id:?}"))?;
-        states.insert(id.to_owned(), 1);
-        for dependency in &task.depends_on {
-            if !by_id.contains_key(dependency) {
-                return Err(format!("task {} depends on unknown task {dependency:?}", task.id));
-            }
-            visit(dependency, by_id, states, ordered)?;
-        }
-        states.insert(id.to_owned(), 2);
-        ordered.push(id.to_owned());
-        Ok(())
-    }
-
-    let mut states = std::collections::BTreeMap::new();
-    let mut ordered = Vec::new();
-    for id in by_id.keys() {
-        visit(id, &by_id, &mut states, &mut ordered)?;
-    }
-    Ok(ordered
-        .into_iter()
-        .map(|id| {
-            let task = &by_id[&id];
-            ValidationCommand { id: task.id.clone(), task_type: task.task_type.clone(), command: task.command.clone() }
-        })
-        .collect())
+    spec::parse_repository_task_graph(bytes).map(|graph| {
+        graph
+            .tasks
+            .into_iter()
+            .map(|task| ValidationCommand {
+                id: task.id,
+                task_type: task.task_type,
+                command: task.command,
+            })
+            .collect()
+    })
 }
 
 fn validation_commands_script(commands: &[ValidationCommand]) -> String {
@@ -6278,7 +6213,7 @@ pub fn pilot_agent_run_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) ->
         None => Some(AGENT_RUN_TOOLS.iter().map(|tool| (*tool).to_string()).collect()),
     };
     let repo_ids = match &caller.repo_ids {
-        Some(requested) if requested.iter().any(|id| *id == repo_id) => vec![repo_id],
+        Some(requested) if requested.contains(&repo_id) => vec![repo_id],
         Some(_) => Vec::new(),
         None => vec![repo_id],
     };
@@ -9587,7 +9522,8 @@ impl AgentGateway {
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
         let limit = params.limit.unwrap_or(CONVERSATION_HISTORY_DEFAULT_LIMIT).clamp(1, CONVERSATION_HISTORY_MAX_LIMIT);
         // Ok(Ok(..)): history; Ok(Err(reason)): a refusal to record; Err: a failure.
-        let outcome: Result<Result<(Uuid, Uuid, Vec<metadata::ExploreTurn>), &'static str>, McpError> = async {
+        type HistoryOutcome = Result<Result<(Uuid, Uuid, Vec<metadata::ExploreTurn>), &'static str>, McpError>;
+        let outcome: HistoryOutcome = async {
             let Some(task_id) = run.agent_task_id else {
                 return Ok(Err("this run is not answering a conversation question"));
             };

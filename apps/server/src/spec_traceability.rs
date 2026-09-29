@@ -455,6 +455,7 @@ mod tests {
         let contract = spec::ScenarioVerification {
             context: "ci/build".to_string(),
             command: Some("cargo test".to_string()),
+            required: false,
         };
         let evidence = build_scenario_evidence("REQ-DEMO-001", "Build passes", &contract, &checks);
         assert_eq!(evidence.state, "missing");
