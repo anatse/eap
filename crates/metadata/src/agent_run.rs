@@ -145,6 +145,38 @@ pub struct AgentRun {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The classes of REQ-ACI-011, the only ones a failure may carry. The database repeats the list in a
+/// `CHECK`, so the two cannot drift apart unnoticed (a test inserts outside the list).
+pub const FAILURE_CLASSES: [&str; 8] = ["no_edit", "invalid_call", "plan_invalid", "compile_error", "test_failed", "stuck", "unclear_task", "task_too_large"];
+
+/// Most bytes of a failure's data; the database bounds it the same way.
+pub const MAX_FAILURE_DATA_BYTES: usize = 16 * 1024;
+
+/// Checks a failure report before anything is stored, so a caller can refuse it while it can still
+/// refuse the transition that goes with it.
+pub fn validate_failure(class: &str, data: &serde_json::Value) -> Result<()> {
+    if !FAILURE_CLASSES.contains(&class) {
+        return Err(Error::InvalidInput(format!("unknown failure class {class:?}")));
+    }
+    if !data.is_object() {
+        return Err(Error::InvalidInput("failure data must be a JSON object".into()));
+    }
+    let size = data.to_string().len();
+    if size > MAX_FAILURE_DATA_BYTES {
+        return Err(Error::InvalidInput(format!("failure data is {size} bytes, at most {MAX_FAILURE_DATA_BYTES} are allowed")));
+    }
+    Ok(())
+}
+
+/// Why one attempt failed, for the next attempt of the chain (REQ-ACI-002, REQ-ACI-011).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRunFailure {
+    pub run_id: Uuid,
+    pub class: String,
+    pub data: serde_json::Value,
+    pub recorded_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewAgentRun {
     pub id: Uuid,
@@ -206,6 +238,11 @@ pub trait AgentRunRepository: Send + Sync {
         outcome: Option<&str>,
         usage: &AgentRunUsageReport,
     ) -> Result<AgentRun>;
+    /// Records why a `failed` run failed. One failure per run: a second report is a `Conflict`
+    /// and does not overwrite the first. `class` must be one of [`FAILURE_CLASSES`] and `data` a
+    /// JSON object of at most [`MAX_FAILURE_DATA_BYTES`] -- structured evidence, never free text.
+    async fn record_failure(&self, run_id: Uuid, subject: &str, class: &str, data: &serde_json::Value) -> Result<AgentRunFailure>;
+    async fn failure_of(&self, run_id: Uuid) -> Result<Option<AgentRunFailure>>;
 }
 
 pub struct PostgresAgentRunRepository {
@@ -415,6 +452,38 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             row.ok_or_else(|| Error::Conflict(format!("agent run {id} changed concurrently")))?,
         )
     }
+
+    async fn record_failure(&self, run_id: Uuid, subject: &str, class: &str, data: &serde_json::Value) -> Result<AgentRunFailure> {
+        validate_failure(class, data)?;
+        let run = self.get(run_id).await?;
+        if run.subject != subject {
+            return Err(Error::Forbidden(format!("agent run {run_id} belongs to another subject")));
+        }
+        if run.status != AgentRunStatus::Failed {
+            return Err(Error::Conflict(format!("agent run {run_id} is {}, only a failed run has a failure to record", run.status.as_str())));
+        }
+        let row: Option<(Uuid, String, serde_json::Value, DateTime<Utc>)> = sqlx::query_as(
+            "INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, $2, $3) ON CONFLICT (run_id) DO NOTHING RETURNING run_id, class, data, recorded_at",
+        )
+        .bind(run_id)
+        .bind(class)
+        .bind(data)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+        let (run_id, class, data, recorded_at) = row.ok_or_else(|| Error::Conflict(format!("agent run {run_id} already has a recorded failure")))?;
+        Ok(AgentRunFailure { run_id, class, data, recorded_at })
+    }
+
+    async fn failure_of(&self, run_id: Uuid) -> Result<Option<AgentRunFailure>> {
+        let row: Option<(Uuid, String, serde_json::Value, DateTime<Utc>)> =
+            sqlx::query_as("SELECT run_id, class, data, recorded_at FROM agent_run_failure WHERE run_id = $1")
+                .bind(run_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?;
+        Ok(row.map(|(run_id, class, data, recorded_at)| AgentRunFailure { run_id, class, data, recorded_at }))
+    }
 }
 
 #[cfg(test)]
@@ -434,6 +503,78 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    async fn failed_run(repository: &PostgresAgentRunRepository, repo_id: RepoId, subject: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        repository
+            .create(NewAgentRun {
+                id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+                subject: subject.to_owned(), token_kind: "agent".to_owned(), harness: "claude".to_owned(), provider: None, model_id: None,
+                profile_id: None, profile_version: None, deployment_id: None, deployment_version: None,
+                model_secret_store: None, model_secret_name: None, model_secret_version: None,
+            })
+            .await
+            .unwrap();
+        repository.transition(id, subject, AgentRunStatus::Failed, Some("boom"), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
+        id
+    }
+
+    /// agent-coding-iteration REQ-ACI-011: a failed attempt has exactly one class from the fixed list,
+    /// with data (not free text) for the next attempt.
+    #[tokio::test]
+    async fn a_failed_run_keeps_one_typed_failure_that_reads_back() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let repository = PostgresAgentRunRepository::new(pool.clone());
+        let run_id = failed_run(&repository, repo_id, "agent-a").await;
+        assert_eq!(repository.failure_of(run_id).await.unwrap(), None, "no failure before one is recorded");
+
+        let data = serde_json::json!({"stage": "verify", "output": "error[E0308]: mismatched types"});
+        let recorded = repository.record_failure(run_id, "agent-a", "compile_error", &data).await.unwrap();
+        assert_eq!((recorded.run_id, recorded.class.as_str(), &recorded.data), (run_id, "compile_error", &data));
+        assert_eq!(repository.failure_of(run_id).await.unwrap().unwrap().data, data);
+
+        // One failure per run: a second report does not overwrite the first.
+        let again = repository.record_failure(run_id, "agent-a", "test_failed", &serde_json::json!({})).await;
+        assert!(matches!(again, Err(Error::Conflict(_))), "{again:?}");
+        assert_eq!(repository.failure_of(run_id).await.unwrap().unwrap().class, "compile_error");
+    }
+
+    #[tokio::test]
+    async fn a_failure_needs_a_known_class_a_failed_run_and_its_own_subject() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let repository = PostgresAgentRunRepository::new(pool.clone());
+        let run_id = failed_run(&repository, repo_id, "agent-a").await;
+
+        let unknown = repository.record_failure(run_id, "agent-a", "the_model_was_sad", &serde_json::json!({})).await;
+        assert!(matches!(unknown, Err(Error::InvalidInput(_))), "{unknown:?}");
+        let foreign = repository.record_failure(run_id, "agent-b", "no_edit", &serde_json::json!({})).await;
+        assert!(matches!(foreign, Err(Error::Forbidden(_))), "{foreign:?}");
+        let too_big = repository.record_failure(run_id, "agent-a", "no_edit", &serde_json::json!({"output": "x".repeat(20_000)})).await;
+        assert!(matches!(too_big, Err(Error::InvalidInput(_))), "{too_big:?}");
+        let not_an_object = repository.record_failure(run_id, "agent-a", "no_edit", &serde_json::json!("free text")).await;
+        assert!(matches!(not_an_object, Err(Error::InvalidInput(_))), "{not_an_object:?}");
+        assert_eq!(repository.failure_of(run_id).await.unwrap(), None, "nothing was stored by the refused reports");
+
+        // The database itself refuses a class outside the list, whatever the code above does.
+        let raw = sqlx::query("INSERT INTO agent_run_failure (run_id, class) VALUES ($1, 'whatever')").bind(run_id).execute(&pool).await;
+        assert!(raw.is_err(), "the CHECK on class must hold at the database");
+
+        // A run that has not failed has nothing to classify.
+        let live = Uuid::new_v4();
+        repository
+            .create(NewAgentRun {
+                id: live, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+                subject: "agent-a".to_owned(), token_kind: "agent".to_owned(), harness: "claude".to_owned(), provider: None, model_id: None,
+                profile_id: None, profile_version: None, deployment_id: None, deployment_version: None,
+                model_secret_store: None, model_secret_name: None, model_secret_version: None,
+            })
+            .await
+            .unwrap();
+        let early = repository.record_failure(live, "agent-a", "no_edit", &serde_json::json!({})).await;
+        assert!(matches!(early, Err(Error::Conflict(_))), "{early:?}");
     }
 
     #[test]

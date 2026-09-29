@@ -6224,12 +6224,30 @@ pub struct GetAgentRunParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FailureReport {
+    /// One of `no_edit`, `invalid_call`, `plan_invalid`, `compile_error`, `test_failed`, `stuck`,
+    /// `unclear_task`, `task_too_large`.
+    pub class: String,
+    /// Structured evidence for the next attempt: a JSON object, at most 16 KiB.
+    #[serde(default = "empty_failure_data")]
+    pub data: serde_json::Value,
+}
+
+fn empty_failure_data() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TransitionAgentRunParams {
     pub repo_id: Uuid,
     pub run_id: Uuid,
     pub status: String,
     #[serde(default)] pub summary: Option<String>,
     #[serde(default)] pub outcome: Option<String>,
+    /// agent-coding-iteration REQ-ACI-011: why an attempt failed, as one class from a fixed list plus
+    /// structured data. Only with `status = failed`, and sent in the call that ends the run: that call
+    /// revokes the run's grant, so there is no later one. A report the platform refuses refuses the call.
+    #[serde(default)] pub failure: Option<FailureReport>,
     /// `agent-run-usage-reporting` (REQ-AOBS-003): a harness's own
     /// self-report of what this run cost -- the server cannot compute
     /// this itself. All four optional; `COALESCE`d onto the run rather
@@ -10817,6 +10835,13 @@ impl AgentGateway {
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, current.id)?;
         let next = AgentRunStatus::parse(&params.status).map_err(Self::map_agent_run_error)?;
+        // Refused before the run is touched: a bad report must not end the run without its reason.
+        if let Some(failure) = &params.failure {
+            if next != AgentRunStatus::Failed {
+                return Err(McpError::invalid_request("a failure can only be reported with status failed", None));
+            }
+            metadata::validate_failure(&failure.class, &failure.data).map_err(Self::map_agent_run_error)?;
+        }
         let usage = metadata::AgentRunUsageReport {
             input_tokens: params.input_tokens,
             output_tokens: params.output_tokens,
@@ -10824,6 +10849,9 @@ impl AgentGateway {
             usage_source: params.usage_source.clone(),
         };
         let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref(), &usage).await.map_err(Self::map_agent_run_error)?;
+        if let Some(failure) = &params.failure {
+            self.agent_runs.record_failure(run.id, &claims.subject, &failure.class, &failure.data).await.map_err(Self::map_agent_run_error)?;
+        }
         if next.is_terminal()
             && let Some(grant_id) = run.grant_id
         {
