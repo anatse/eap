@@ -6427,6 +6427,34 @@ rules:
         assert!(events.iter().all(|e| e.payload["action"] != "proposal_failed"), "{events:?}");
     }
 
+    /// agent-coding-iteration REQ-ACI-011: a failed attempt reports why, as one class from the fixed list
+    /// plus data, in the same call that ends the run (its grant is revoked by that call, so there is no
+    /// later one). A report the platform would refuse must not end the run either.
+    #[tokio::test]
+    async fn a_failed_transition_carries_the_typed_failure_of_the_attempt() {
+        let fixture = proposal_fixture(false).await;
+        let transition = |extra: serde_json::Value| {
+            let mut arguments = serde_json::json!({"repo_id": fixture.repo_id.as_uuid(), "run_id": fixture.run_id});
+            arguments.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let fixture = &fixture;
+            async move { call_as_run(fixture, "transition_agent_run", arguments).await }
+        };
+        let refused = |reply: &serde_json::Value| reply["error"].is_object() || reply["result"]["isError"] == serde_json::json!(true);
+        let status = || sqlx::query_scalar::<_, String>("SELECT status FROM agent_run WHERE id = $1").bind(fixture.run_id).fetch_one(&fixture.pool);
+
+        let unknown = transition(serde_json::json!({"status": "failed", "outcome": "failed", "failure": {"class": "the_model_was_sad", "data": {}}})).await;
+        assert!(refused(&unknown), "{unknown}");
+        let wrong_status = transition(serde_json::json!({"status": "running", "failure": {"class": "no_edit", "data": {}}})).await;
+        assert!(refused(&wrong_status), "a failure belongs to a failed run: {wrong_status}");
+        assert_ne!(status().await.unwrap(), "failed", "a refused report must not end the run");
+
+        let ok = transition(serde_json::json!({"status": "failed", "outcome": "failed", "summary": "check failed", "failure": {"class": "compile_error", "data": {"stage": "verify", "output": "error[E0308]"}}})).await;
+        assert!(output(&ok).is_object(), "{ok}");
+        assert_eq!(status().await.unwrap(), "failed");
+        let (class, data): (String, serde_json::Value) = sqlx::query_as("SELECT class, data FROM agent_run_failure WHERE run_id = $1").bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!((class.as_str(), data["output"].as_str()), ("compile_error", Some("error[E0308]")));
+    }
+
     /// Live stand 2026-09-26: the proposal an agent wrote was approved and merged, and adoption answered
     /// "proposal queue is blocked: change has no repository scope": the change came without `scope.yaml`.
     /// A proposal, whoever wrote it, names the repository it is implemented in, and the file is one the
