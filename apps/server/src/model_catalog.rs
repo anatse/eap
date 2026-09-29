@@ -755,6 +755,97 @@ pub(crate) async fn admitted_for_propose(state: &AppState, entities: &[CatalogEn
     Ok(admitted)
 }
 
+/// Admits a deployment to the `coding` role the same way `verify_propose`
+/// admits one to `propose` (agent-coding-iteration REQ-ACI-024): the model is
+/// asked to make one valid `workspace__edit_file` call on a fixture file,
+/// repeatedly, through the same platform check a real edit is held to
+/// (`hold_to_the_coding_fixture`, REQ-ACI-012's unambiguity contract). The run
+/// `1c237fa8` that prompted this requirement made zero edit calls and still
+/// reported completion; this fixture would have refused it before dispatch.
+pub async fn verify_coding(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, request: Option<Json<VerifyProposeRequest>>) -> Result<Json<AdmissionResponse>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let entity = state.model_catalog.get(id).await.map_err(error_response)?;
+    let claims = require_admin(&state, claims, entity.org_id, Some(&entity)).await?;
+    if entity.kind != CatalogKind::Deployment {
+        return Err(error_response(Error::InvalidInput("only a deployment can be admitted to a role".into())));
+    }
+    let provider = provider_body(&state, entity.org_id, &entity.body).await?;
+    let hash = verification_hash(&entity.body, &provider);
+    let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
+    let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
+    let result = crate::model_verify::probe_coding_repeated(
+        provider["base_url"].as_str().unwrap_or_default(),
+        api_key.as_deref(),
+        entity.body["model_id"].as_str().unwrap_or_default(),
+        entity.body["compatibility_profile"].as_str().unwrap_or_default(),
+        required,
+        PROBE_TIMEOUT,
+    )
+    .await;
+    let status = if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
+    let diagnostic = result.diagnostic;
+    let problems = Value::Array(result.problems);
+    let (checked_at, admitted, required, passed): (chrono::DateTime<chrono::Utc>, bool, i32, i32) = sqlx::query_as(
+        "INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed, status) VALUES ($1, $2, 'coding', $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (entity_id, config_hash, role) DO UPDATE SET \
+           ok = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.ok ELSE EXCLUDED.ok END, \
+           problems = EXCLUDED.problems, checked_by = EXCLUDED.checked_by, \
+           required = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.required ELSE EXCLUDED.required END, \
+           passed = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.passed ELSE EXCLUDED.passed END, \
+           status = EXCLUDED.status, checked_at = now() \
+         RETURNING checked_at, ok, required, passed",
+    )
+    .bind(entity.id)
+    .bind(&hash)
+    .bind(result.ok)
+    .bind(&problems)
+    .bind(&claims.subject)
+    .bind(result.required as i32)
+    .bind(result.passed as i32)
+    .bind(status)
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|e| error_response(Error::Other(e.to_string())))?;
+    record(&state, entity.org_id, Some(&entity), match status { "admitted" => "admitted_coding", "temporarily_unavailable" => "admission_probe_unavailable_coding", _ => "admission_refused_coding" }, &claims.subject).await;
+    Ok(Json(AdmissionResponse { role: "coding", status, admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note, diagnostic }))
+}
+
+/// The standing admission of a deployment's current configuration to `coding`, if any.
+pub async fn coding_admission(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Option<AdmissionResponse>>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let entity = state.model_catalog.get(id).await.map_err(error_response)?;
+    require_admin(&state, claims, entity.org_id, Some(&entity)).await?;
+    if entity.kind != CatalogKind::Deployment {
+        return Ok(Json(None));
+    }
+    let provider = provider_body(&state, entity.org_id, &entity.body).await?;
+    let hash = verification_hash(&entity.body, &provider);
+    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String, i32, i32, String)> =
+        sqlx::query_as("SELECT ok, problems, checked_at, checked_by, required, passed, status FROM catalog_role_admission WHERE entity_id = $1 AND config_hash = $2 AND role = 'coding'")
+            .bind(entity.id)
+            .bind(&hash)
+            .fetch_optional(&state.db_pool)
+            .await
+            .map_err(|e| error_response(Error::Other(e.to_string())))?;
+    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "coding", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None, diagnostic: None })))
+}
+
+/// Deployments (by entity id) admitted to `coding` for their current
+/// configuration -- the same shape as [`admitted_for_propose`].
+pub(crate) async fn admitted_for_coding(state: &AppState, entities: &[CatalogEntity]) -> Result<std::collections::HashSet<Uuid>, sqlx::Error> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT entity_id, config_hash FROM catalog_role_admission WHERE role = 'coding' AND ok").fetch_all(&state.db_pool).await?;
+    let mut admitted = std::collections::HashSet::new();
+    for deployment in entities.iter().filter(|e| e.kind == CatalogKind::Deployment) {
+        let slug = deployment.body["provider"].as_str().unwrap_or_default();
+        let Some(provider) = entities.iter().find(|p| p.kind == CatalogKind::Provider && p.org_id == deployment.org_id && p.slug == slug) else { continue };
+        let hash = verification_hash(&deployment.body, &provider.body);
+        if rows.iter().any(|(id, h)| *id == deployment.id && *h == hash) {
+            admitted.insert(deployment.id);
+        }
+    }
+    Ok(admitted)
+}
+
 /// Deployments whose current provider/model configuration has passed its
 /// readiness probe, or has an explicit administrator acceptance. A verification
 /// for an older configuration hash never makes the current deployment ready.

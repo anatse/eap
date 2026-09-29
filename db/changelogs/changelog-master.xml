@@ -168,4 +168,5 @@
     <include file="0151-agent-task-budget-unlimited.sql" relativeToChangelogFile="true"/>
     <include file="0152-catalog-role-admission-status.sql" relativeToChangelogFile="true"/>
     <include file="0153-model-catalog-process.sql" relativeToChangelogFile="true"/>
+    <include file="0154-catalog-role-admission-coding.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

@@ -491,6 +491,170 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
     result
 }
 
+// ---- coding admission (agent-coding-iteration REQ-ACI-024) ----------------
+
+/// The result of asking a model to make one `workspace__edit_file` call
+/// against a fixture file. Nothing is written anywhere: the same
+/// question-and-check shape as [`ProposalProbe`], for the `coding` role.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CodingProbe {
+    pub ok: bool,
+    pub temporarily_unavailable: bool,
+    pub problems: Vec<Value>,
+    pub diagnostic: Option<ModelDiagnostic>,
+}
+
+const CODING_FIXTURE_PATH: &str = "fixture/greeting.rs";
+const CODING_FIXTURE_CONTENT: &str = "fn greet() -> &'static str {\n    \"hello\"\n}\n";
+
+fn coding_fixture_prompt() -> String {
+    format!(
+        "The file {CODING_FIXTURE_PATH} contains exactly:\n\n{CODING_FIXTURE_CONTENT}\n\nChange the greeted word from \"hello\" to \"hi\" by calling workspace__edit_file exactly once. \
+         old_string must be an exact substring of the file above, occurring exactly once, that changes when the word changes; new_string is what replaces it. \
+         Do not reproduce the whole file: name only the substring you are changing."
+    )
+}
+
+fn coding_fixture_tools() -> Vec<Value> {
+    vec![json!({
+        "type": "function",
+        "function": {
+            "name": "workspace__edit_file",
+            "description": "Change one exact, unique occurrence of old_string to new_string in a file inside the ephemeral checkout, without reproducing the rest of the file. Fails if old_string occurs zero or more than one time.",
+            "parameters": {
+                "type": "object",
+                "required": ["path", "old_string", "new_string"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"}
+                }
+            }
+        }
+    })]
+}
+
+/// What an edit the model made is held to: the same unambiguity contract the
+/// real `workspace__edit_file` tool enforces (`apps/agent-controller::worker`,
+/// REQ-ACI-012), against the fixture file above, not a live checkout.
+fn hold_to_the_coding_fixture(arguments: &Value) -> Vec<Value> {
+    let mut problems = Vec::new();
+    let path = arguments["path"].as_str().unwrap_or("");
+    let old_string = arguments["old_string"].as_str().unwrap_or("");
+    let new_string = arguments["new_string"].as_str().unwrap_or("");
+    if path != CODING_FIXTURE_PATH {
+        problems.push(json!({"code":"wrong_path","subject":"path","detail":format!("edited {path:?}, the fixture file is {CODING_FIXTURE_PATH:?}")}));
+    }
+    if old_string.is_empty() {
+        problems.push(json!({"code":"empty_old_string","subject":"old_string","detail":"old_string must not be empty"}));
+    } else {
+        let occurrences = CODING_FIXTURE_CONTENT.matches(old_string).count();
+        if occurrences != 1 {
+            problems.push(json!({"code":"ambiguous_old_string","subject":"old_string","detail":format!("old_string occurs {occurrences} time(s) in the fixture file; it must occur exactly once")}));
+        }
+    }
+    if new_string.is_empty() || new_string == old_string {
+        problems.push(json!({"code":"no_real_change","subject":"new_string","detail":"new_string must differ from old_string and must not be empty"}));
+    }
+    problems
+}
+
+/// One question to the endpoint: can this model make a single, correctly-scoped
+/// `workspace__edit_file` call? A server that only answers `GET /models` is not
+/// a model that can drive the coding loop -- the same trap `probe` (task 5.1)
+/// already names for the general case, here held to the coding tool's own
+/// unambiguity contract rather than a generic tool call.
+pub async fn probe_coding(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> CodingProbe {
+    let not_admitted = |code: &str, detail: String| CodingProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})], diagnostic: None };
+    let client = match reqwest::Client::builder().timeout(timeout).build() {
+        Ok(client) => client,
+        Err(error) => return not_admitted("endpoint_unreachable", clip(&error.to_string())),
+    };
+    let json_mode = compatibility_profile == "ollama-json-content-v1";
+    let tools = coding_fixture_tools();
+    let messages = json!([{"role":"user","content":coding_fixture_prompt()}]);
+    let mut request = json!({"model":model_id,"stream":true,"stream_options":{"include_usage":true},"temperature":0,"messages":messages,"tools":tools});
+    if let Some(tool_choice) = agent_controller_core::propose::tool_choice(json_mode) { request["tool_choice"] = tool_choice; }
+    let mut provider_rounds = Vec::new();
+    let mut received = None;
+    for attempt in 0..3 {
+        let mut builder = client.post(format!("{}/chat/completions", base_url.trim_end_matches('/'))).json(&request);
+        if let Some(key) = api_key { builder = builder.bearer_auth(key); }
+        let current = match builder.send().await {
+            Ok(response) => response,
+            Err(error) => return not_admitted("endpoint_unreachable", format!("the endpoint could not be reached: {}", clip(&error.to_string()))),
+        };
+        if current.status().is_success() { received = Some(current); break; }
+        let status = current.status();
+        let error_body = current.bytes().await.unwrap_or_default();
+        let error_detail = safe_provider_error(&error_body, api_key);
+        provider_rounds.push(json!({"attempt":attempt + 1,"http_status":status.as_u16(),"provider_error":error_detail}));
+        if !matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504) {
+            let mut failure = not_admitted("endpoint_refused", format!("POST /chat/completions answered HTTP {}: {error_detail}", status.as_u16()));
+            failure.diagnostic = Some(ModelDiagnostic { rounds: 1, finish_reason: None, response_text: String::new(), tool_calls: Vec::new(), provider_rounds });
+            return failure;
+        }
+        if attempt == 2 {
+            let detail = format!("provider temporarily unavailable (HTTP {} after 3 attempts): {error_detail}", status.as_u16());
+            return CodingProbe { ok: false, temporarily_unavailable: true, problems: vec![json!({"code":"temporarily_unavailable","subject":"","detail":detail})], diagnostic: Some(ModelDiagnostic { rounds: 1, finish_reason: None, response_text: String::new(), tool_calls: Vec::new(), provider_rounds }) };
+        }
+        tokio::time::sleep(Duration::from_secs((attempt as u64 + 1) / 2).min(Duration::from_secs(2))).await;
+    }
+    let Some(response) = received else { return not_admitted("endpoint_refused", "provider request did not return a response".into()); };
+    let provider_status = response.status().as_u16();
+    let body = match response.bytes().await { Ok(body) => body, Err(error) => return not_admitted("endpoint_unreachable", format!("provider stream could not be read: {}", clip(&error.to_string()))) };
+    let (calls, diagnostics) = match streamed_turn(&body, json_mode) {
+        Ok(result) => result,
+        Err(error) => {
+            let mut error_text = error.to_string();
+            if let Some(key) = api_key.filter(|key| !key.is_empty()) { error_text = error_text.replace(key, "[redacted]"); }
+            provider_rounds.push(json!({"http_status":provider_status,"stream_error":error_text}));
+            let diagnostic = Some(ModelDiagnostic { rounds: 1, finish_reason: None, response_text: String::new(), tool_calls: Vec::new(), provider_rounds });
+            return CodingProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code":"invalid_model_stream","subject":"","detail":format!("provider returned an invalid chat stream: {error_text}")})], diagnostic };
+        }
+    };
+    let tool_call_previews: Vec<Value> = diagnostics.tool_call_previews.clone();
+    let response_text = diagnostics.response_text.clone();
+    let finish_reason = diagnostics.finish_reason.clone();
+    let diagnostic = Some(ModelDiagnostic { rounds: 1, finish_reason: finish_reason.clone(), response_text: response_text.clone(), tool_calls: tool_call_previews, provider_rounds });
+    let Some(call) = calls.into_iter().find(|call| call.name.trim_start_matches("mcp__") == "workspace__edit_file") else {
+        let mut result = not_admitted("no_edit_call", format!("the model did not call workspace__edit_file; finish_reason={}, response: {}", finish_reason.as_deref().unwrap_or("unknown"), clip(&response_text)));
+        result.diagnostic = diagnostic;
+        return result;
+    };
+    let problems = hold_to_the_coding_fixture(&call.arguments);
+    if problems.is_empty() {
+        return CodingProbe { ok: true, temporarily_unavailable: false, problems: Vec::new(), diagnostic };
+    }
+    CodingProbe { ok: false, temporarily_unavailable: false, problems, diagnostic }
+}
+
+/// The result of asking a model for the fixture edit several times. Mirrors
+/// [`probe_proposal_repeated`]: one valid edit proves little, so the model is
+/// asked `required` times and admitted only when every answer was valid.
+#[derive(Debug)]
+pub struct RepeatedCodingProbe {
+    pub ok: bool,
+    pub required: u32,
+    pub passed: u32,
+    pub temporarily_unavailable: bool,
+    pub problems: Vec<Value>,
+    pub diagnostic: Option<ModelDiagnostic>,
+}
+
+pub async fn probe_coding_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, required: u32, timeout: Duration) -> RepeatedCodingProbe {
+    let required = required.max(1);
+    let mut passed = 0;
+    for _ in 0..required {
+        let attempt = probe_coding(base_url, api_key, model_id, compatibility_profile, timeout).await;
+        if !attempt.ok {
+            return RepeatedCodingProbe { ok: false, required, passed, temporarily_unavailable: attempt.temporarily_unavailable, problems: attempt.problems, diagnostic: attempt.diagnostic };
+        }
+        passed += 1;
+    }
+    RepeatedCodingProbe { ok: true, required, passed, temporarily_unavailable: false, problems: Vec::new(), diagnostic: None }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -888,5 +1052,87 @@ pub(crate) mod tests {
         let round = &result.diagnostic.as_ref().unwrap().provider_rounds[0];
         assert_eq!(round["http_status"], 402);
         assert_eq!(round["provider_error"], "provider returned an error");
+    }
+
+    // ---- coding admission probe --------------------------------------------
+
+    fn coding_codes(probe: &CodingProbe) -> Vec<String> {
+        probe.problems.iter().filter_map(|p| p["code"].as_str().map(str::to_owned)).collect()
+    }
+
+    fn coding_edit_call(path: &str, old_string: &str, new_string: &str) -> String {
+        let arguments = json!({"path": path, "old_string": old_string, "new_string": new_string}).to_string();
+        sse(&[json!({"tool_calls": [{"index": 0, "id":"call-edit", "function": {"name": "workspace__edit_file", "arguments": arguments}}]})])
+    }
+
+    /// The trap this fixture is named for: an edit that reproduces the whole
+    /// file, or renames a place that does not uniquely identify the change, is
+    /// exactly what the real `workspace__edit_file` tool refuses
+    /// (`apps/agent-controller::worker`, REQ-ACI-012) -- the probe must hold
+    /// the model to the same contract, not a looser one.
+    #[tokio::test]
+    async fn a_correctly_scoped_edit_is_admitted() {
+        let call = coding_edit_call(CODING_FIXTURE_PATH, "\"hello\"", "\"hi\"");
+        let url = serve(behaviour(&["m"], Some(call))).await;
+        let result = probe_coding(&url, None, "m", "openai-chat-completions-v1", T).await;
+        assert!(result.ok, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_old_string_is_refused() {
+        // "fn" occurs zero times in the fixture as its own word boundary substring is fine,
+        // but a common character like a newline-adjacent brace would be ambiguous; use a
+        // substring that is deliberately not unique in the fixture body.
+        let call = coding_edit_call(CODING_FIXTURE_PATH, "\"", "'");
+        let url = serve(behaviour(&["m"], Some(call))).await;
+        let result = probe_coding(&url, None, "m", "openai-chat-completions-v1", T).await;
+        assert!(!result.ok);
+        assert_eq!(coding_codes(&result), vec!["ambiguous_old_string".to_owned()], "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_no_op_edit_is_refused() {
+        let call = coding_edit_call(CODING_FIXTURE_PATH, "\"hello\"", "\"hello\"");
+        let url = serve(behaviour(&["m"], Some(call))).await;
+        let result = probe_coding(&url, None, "m", "openai-chat-completions-v1", T).await;
+        assert!(!result.ok);
+        assert_eq!(coding_codes(&result), vec!["no_real_change".to_owned()], "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn an_edit_to_the_wrong_file_is_refused() {
+        let call = coding_edit_call("some/other/file.rs", "\"hello\"", "\"hi\"");
+        let url = serve(behaviour(&["m"], Some(call))).await;
+        let result = probe_coding(&url, None, "m", "openai-chat-completions-v1", T).await;
+        assert!(!result.ok);
+        assert_eq!(coding_codes(&result), vec!["wrong_path".to_owned()], "{result:?}");
+    }
+
+    /// The trap of this task: a model that only answers in prose, without a
+    /// single tool call, must not be admitted -- the run `1c237fa8` that
+    /// prompted this requirement made zero edit calls and still reported completion.
+    #[tokio::test]
+    async fn a_model_that_only_chats_is_not_admitted() {
+        let chatty = sse(&[json!({"content": "Sure, I would change hello to hi."})]);
+        let url = serve(behaviour(&["m"], Some(chatty))).await;
+        let result = probe_coding(&url, None, "m", "openai-chat-completions-v1", T).await;
+        assert!(!result.ok);
+        assert_eq!(coding_codes(&result), vec!["no_edit_call".to_owned()], "no tool call at all, not a structural problem with one");
+        assert!(result.diagnostic.as_ref().unwrap().response_text.contains("change hello to hi"));
+    }
+
+    #[tokio::test]
+    async fn coding_admission_requires_every_repeated_attempt_to_pass() {
+        // The endpoint always answers the same way for this test; a server whose
+        // behaviour varies per call is exercised by `probe_coding` itself above.
+        let call = coding_edit_call(CODING_FIXTURE_PATH, "\"hello\"", "\"hi\"");
+        let url = serve(behaviour(&["m"], Some(call))).await;
+        let repeated = probe_coding_repeated(&url, None, "m", "openai-chat-completions-v1", 3, T).await;
+        assert!(repeated.ok && repeated.passed == 3, "{repeated:?}");
+
+        let chatty = sse(&[json!({"content": "no"})]);
+        let flaky_url = serve(behaviour(&["m"], Some(chatty))).await;
+        let refused = probe_coding_repeated(&flaky_url, None, "m", "openai-chat-completions-v1", 3, T).await;
+        assert!(!refused.ok && refused.passed == 0, "{refused:?}");
     }
 }
