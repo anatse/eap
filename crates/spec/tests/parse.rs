@@ -17,7 +17,11 @@ fn scenario_verification_contracts_are_extracted_without_affecting_openspec_text
     let text = "- **WHEN** a session expires\n<!-- verify: context=ci/session; command=cargo test --locked -p auth -->\n";
     assert_eq!(
         scenario_verifications(text),
-        vec![spec::ScenarioVerification { context: "ci/session".to_string(), command: Some("cargo test --locked -p auth".to_string()) }]
+        vec![spec::ScenarioVerification {
+            context: "ci/session".to_string(),
+            command: Some("cargo test --locked -p auth".to_string()),
+            required: false,
+        }]
     );
     assert!(scenario_verifications("<!-- verify: context=bad context -->").is_empty());
     assert_eq!(scenario_verifications("<!-- an ordinary comment -->"), Vec::new());

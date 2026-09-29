@@ -174,10 +174,10 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
                 problems.push(problem("task_dependency_cycle", start.clone(), format!("task {start} depends, directly or through others, on itself")));
                 break;
             }
-            if seen.insert(next) {
-                if let Some(more) = depends_on.get(next) {
-                    stack.extend(more.iter());
-                }
+            if seen.insert(next)
+                && let Some(more) = depends_on.get(next)
+            {
+                stack.extend(more.iter());
             }
         }
     }
