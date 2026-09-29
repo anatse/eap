@@ -401,6 +401,7 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                 return Err(invalid("a process definition must name at least one stage"));
             }
             let mut names = std::collections::HashSet::new();
+            let mut references = Vec::new();
             for stage in &body.stages {
                 non_empty("stages[].name", &stage.name)?;
                 if !names.insert(stage.name.clone()) {
@@ -416,11 +417,20 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                         if stage.skills.is_empty() {
                             return Err(invalid(format!("model stage {} must name at least one skill variant", stage.name)));
                         }
+                        // REQ-ACI-019: a skill variant names an existing skill
+                        // set, checked here by `require_references` the same
+                        // way `skills.set` already is; whether a named tool
+                        // or a `platform` stage name exists is checked by the
+                        // server, which owns those registries (agentgw's tool
+                        // list, the controller's primitive list).
+                        for skill in &stage.skills {
+                            references.push((CatalogKind::Skillset, skill.clone()));
+                        }
                     }
                     other => return Err(invalid(format!("stage {} kind must be platform or model, got {other}", stage.name))),
                 }
             }
-            Ok(Vec::new())
+            Ok(references)
         }
         CatalogKind::Assignment => {
             let body: AssignmentBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid assignment: {e}")))?;
@@ -908,11 +918,18 @@ mod tests {
         reset(&pool).await;
         let org = org(&pool).await;
         let repo = PostgresModelCatalogRepository::new(pool.clone());
+        repo.create(org, CatalogKind::Skillset, "plan-v1", &json!({"display_name": "Plan v1"}), "alice").await?;
         let good = json!({"display_name": "Default coding cycle", "stages": [
             {"name": "locate", "kind": "platform"},
             {"name": "plan", "kind": "model", "skills": ["plan-v1"]},
         ]});
         let created = repo.create(org, CatalogKind::Process, "weak-model-cycle", &good, "alice").await?;
+
+        // REQ-ACI-019: a skill variant that names no real skill set is
+        // rejected the same way a dangling `process_ref` is below.
+        let dangling_skill = json!({"display_name": "x", "stages": [{"name": "plan", "kind": "model", "skills": ["no-such-skillset"]}]});
+        let error = repo.create(org, CatalogKind::Process, "dangling-skill-cycle", &dangling_skill, "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)));
         assert_eq!((created.kind, created.version), (CatalogKind::Process, 1));
         assert_eq!(CatalogKind::parse("process")?, CatalogKind::Process);
         let edited = repo.new_version(created.id, 1, &json!({"display_name": "Default coding cycle", "stages": [{"name": "locate", "kind": "platform"}]}), "alice").await?;
