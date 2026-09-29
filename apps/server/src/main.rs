@@ -8850,7 +8850,9 @@ rules:
         };
         write("openspec/changes/ctx-change/proposal.md", "# Proposal\nAPPROVED-PROPOSAL-TEXT\n");
         write("openspec/changes/ctx-change/design.md", "# Design\nAPPROVED-DESIGN-TEXT\n");
-        write("openspec/changes/ctx-change/specs/cap-a/spec.md", "## ADDED Requirements\nAPPROVED-DELTA-TEXT\n");
+        // REQ-ACI-009: the requirement the second task cites names the file it edits.
+        write("openspec/changes/ctx-change/specs/cap-a/spec.md", "## ADDED Requirements\nAPPROVED-DELTA-TEXT\n\n### Requirement: Scope\n<!-- id: REQ-CTX-001 -->\nThe platform MUST find it.\nИсточник: message:1, file:crates/scope/src/lib.rs, file:missing/nowhere.rs\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n");
+        write("crates/scope/src/lib.rs", "// SCOPE-AT-APPROVAL\n");
         run_git(&["add", "."], dir).await;
         run_git(&["commit", "-m", "the approved change"], dir).await;
         run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
@@ -8862,7 +8864,7 @@ rules:
         let spec_change_id = Uuid::new_v4();
         sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'ctx-change', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(&approved_sha).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) VALUES ($1, $2, 'cap-a', 'REQ-CTX-001', 'ADDED', 'A', 'x', 0)").bind(Uuid::new_v4()).bind(spec_change_id).execute(&pool).await.unwrap();
-        for (position, number, text) in [(0, "1.1", "First step (proof: the first proof; trap: the first trap)"), (1, "2.1", "Second step (proof: SECOND-PROOF; trap: SECOND-TRAP)")] {
+        for (position, number, text) in [(0, "1.1", "First step (proof: the first proof; trap: the first trap)"), (1, "2.1", "Second step (REQ-CTX-001; proof: SECOND-PROOF; trap: SECOND-TRAP)")] {
             sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Work', $3, $4, false, $5)").bind(Uuid::new_v4()).bind(spec_change_id).bind(number).bind(text).bind(position).execute(&pool).await.unwrap();
         }
         sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(Uuid::new_v4()).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
@@ -8898,8 +8900,14 @@ rules:
 
         // The branch moves after the approval: the text under it changes.
         write("openspec/changes/ctx-change/proposal.md", "# Proposal\nREWRITTEN-AFTER-APPROVAL\n");
+        write("crates/scope/src/lib.rs", "// SCOPE-AT-SNAPSHOT\n");
         run_git(&["commit", "-am", "rewritten after approval"], dir).await;
         run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
+        // The repository snapshot of the run is a real later commit: the code the
+        // attempt edits is read at the pack's own source commit, the change text
+        // stays pinned to the approval.
+        let snapshot_sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(dir).output().await.unwrap().stdout).unwrap().trim().to_owned();
+        sqlx::query("UPDATE spec_change_snapshot SET base_sha = $1 WHERE spec_change_id = $2").bind(&snapshot_sha).bind(spec_change_id).execute(&pool).await.unwrap();
 
         // The blocking task is done before the dependent one can be claimed.
         for (tool, task) in [("claim_task", first), ("complete_task", first)] {
@@ -8934,6 +8942,15 @@ rules:
         let dependencies = mine["dependencies"].as_array().unwrap();
         assert_eq!((dependencies.len(), dependencies[0]["task_id"].as_str()), (1, Some(first.to_string().as_str())), "{dependencies:?}");
         assert!(dependencies[0]["status"].is_string(), "{dependencies:?}");
+
+        // REQ-ACI-009: the file the task's requirement names is in the pack as
+        // content, read at the pack's source commit, before any model call; a
+        // named file that does not exist is reported, not silently dropped.
+        let scope = manifest["authoritative"]["edit_scope"].as_array().unwrap_or_else(|| panic!("no edit_scope in {manifest}"));
+        assert_eq!(scope.len(), 2, "{scope:?}");
+        assert_eq!((scope[0]["path"].as_str(), scope[0]["found"].as_bool(), scope[0]["source_sha"].as_str()), (Some("crates/scope/src/lib.rs"), Some(true), Some(snapshot_sha.as_str())), "{scope:?}");
+        assert!(scope[0]["content"].as_str().unwrap().contains("SCOPE-AT-SNAPSHOT"), "{scope:?}");
+        assert_eq!((scope[1]["path"].as_str(), scope[1]["found"].as_bool()), (Some("missing/nowhere.rs"), Some(false)), "{scope:?}");
     }
 
     /// `conversation-dialogue` task 4.1 (REQ-CDM-005): the same dependent
