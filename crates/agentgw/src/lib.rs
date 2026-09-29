@@ -3059,8 +3059,25 @@ impl AgentGateway {
             .filter(|file| file.get("path").and_then(serde_json::Value::as_str).is_some_and(|path| path.contains("/specs/")))
             .filter_map(|file| file.get("content").and_then(serde_json::Value::as_str)).collect();
         let Ok(commit) = common::Oid::new(source_sha.to_owned()) else { return Ok(Vec::new()) };
+        // Where each path came from: the requirements' own `Источник:` first, then the files
+        // that define the symbols the task names (exact name only -- the index matches by
+        // substring, and a neighbour of the name is not the thing the task means).
+        let mut wanted: Vec<(String, String)> = edit_scope::source_file_paths(task_text, &spec_texts).into_iter().map(|path| (path, "source".to_owned())).collect();
+        for name in edit_scope::symbol_names(task_text) {
+            let found = self.code_intel.find_occurrences(repo_id, &name, true).await
+                .map_err(|e| McpError::internal_error(format!("failed to query the code index: {e}"), None))?;
+            let mut taken = 0;
+            for occurrence in found {
+                let exact = occurrence.display_name.as_deref().is_some_and(|shown| shown.trim_end_matches(['(', ')', '#', '.']) == name);
+                if exact && taken < 3 && edit_scope::repository_relative(&occurrence.relative_path) && !wanted.iter().any(|(path, _)| *path == occurrence.relative_path) {
+                    wanted.push((occurrence.relative_path, format!("symbol:{name}")));
+                    taken += 1;
+                }
+            }
+        }
+        wanted.truncate(edit_scope::MAX_SCOPE_PATHS);
         let mut scope = Vec::new();
-        for path in edit_scope::source_file_paths(task_text, &spec_texts) {
+        for (path, via) in wanted {
             let in_scope = claims.agent_scope.path_globs.as_ref().is_none_or(|globs| globs.iter().any(|glob| path_glob_matches(&path, glob)));
             let blob = if in_scope {
                 self.git_backend.read_blob_at_path(repo_id, commit.clone(), &path).await.map_err(|e| McpError::internal_error(format!("failed to read {path}: {e}"), None))?
@@ -3068,9 +3085,9 @@ impl AgentGateway {
             scope.push(match blob {
                 Some(bytes) => {
                     let truncated = bytes.len() > MAX_FILE_BYTES;
-                    serde_json::json!({ "path": path, "found": true, "source_sha": source_sha, "truncated": truncated, "content": String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_FILE_BYTES)]) })
+                    serde_json::json!({ "path": path, "via": via, "found": true, "source_sha": source_sha, "truncated": truncated, "content": String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_FILE_BYTES)]) })
                 }
-                None => serde_json::json!({ "path": path, "found": false, "source_sha": source_sha, "reason": if in_scope { "not_found" } else { "path_scope" } }),
+                None => serde_json::json!({ "path": path, "via": via, "found": false, "source_sha": source_sha, "reason": if in_scope { "not_found" } else { "path_scope" } }),
             });
         }
         Ok(scope)

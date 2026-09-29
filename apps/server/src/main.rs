@@ -8864,7 +8864,7 @@ rules:
         let spec_change_id = Uuid::new_v4();
         sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'ctx-change', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(&approved_sha).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) VALUES ($1, $2, 'cap-a', 'REQ-CTX-001', 'ADDED', 'A', 'x', 0)").bind(Uuid::new_v4()).bind(spec_change_id).execute(&pool).await.unwrap();
-        for (position, number, text) in [(0, "1.1", "First step (proof: the first proof; trap: the first trap)"), (1, "2.1", "Second step (REQ-CTX-001; proof: SECOND-PROOF; trap: SECOND-TRAP)")] {
+        for (position, number, text) in [(0, "1.1", "First step (proof: the first proof; trap: the first trap)"), (1, "2.1", "Second step (REQ-CTX-001; edit `scope_symbol`; proof: SECOND-PROOF; trap: SECOND-TRAP)")] {
             sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Work', $3, $4, false, $5)").bind(Uuid::new_v4()).bind(spec_change_id).bind(number).bind(text).bind(position).execute(&pool).await.unwrap();
         }
         sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(Uuid::new_v4()).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
@@ -8901,13 +8901,22 @@ rules:
         // The branch moves after the approval: the text under it changes.
         write("openspec/changes/ctx-change/proposal.md", "# Proposal\nREWRITTEN-AFTER-APPROVAL\n");
         write("crates/scope/src/lib.rs", "// SCOPE-AT-SNAPSHOT\n");
-        run_git(&["commit", "-am", "rewritten after approval"], dir).await;
+        write("crates/scope/src/symbol_home.rs", "// SYMBOL-DEF-FILE\n");
+        write("crates/scope/src/noise.rs", "// NOISE-FILE\n");
+        run_git(&["add", "."], dir).await;
+        run_git(&["commit", "-m", "rewritten after approval"], dir).await;
         run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
         // The repository snapshot of the run is a real later commit: the code the
         // attempt edits is read at the pack's own source commit, the change text
         // stays pinned to the approval.
         let snapshot_sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(dir).output().await.unwrap().stdout).unwrap().trim().to_owned();
         sqlx::query("UPDATE spec_change_snapshot SET base_sha = $1 WHERE spec_change_id = $2").bind(&snapshot_sha).bind(spec_change_id).execute(&pool).await.unwrap();
+        // The code index knows `scope_symbol` is defined in symbol_home.rs; `scope_symbol_extra`
+        // (a substring hit of the index's own matching) lives elsewhere and must not be pulled in.
+        for (symbol, name, path) in [("s scope_symbol().", "scope_symbol", "crates/scope/src/symbol_home.rs"), ("s scope_symbol_extra().", "scope_symbol_extra", "crates/scope/src/noise.rs")] {
+            sqlx::query("INSERT INTO code_symbol_occurrence (repo_id, commit_sha, symbol, display_name, relative_path, is_definition, start_line, start_char, end_line, end_char) VALUES ($1, $2, $3, $4, $5, true, 0, 0, 0, 5)")
+                .bind(repo_id.as_uuid()).bind(&snapshot_sha).bind(symbol).bind(name).bind(path).execute(&pool).await.unwrap();
+        }
 
         // The blocking task is done before the dependent one can be claimed.
         for (tool, task) in [("claim_task", first), ("complete_task", first)] {
@@ -8947,7 +8956,13 @@ rules:
         // content, read at the pack's source commit, before any model call; a
         // named file that does not exist is reported, not silently dropped.
         let scope = manifest["authoritative"]["edit_scope"].as_array().unwrap_or_else(|| panic!("no edit_scope in {manifest}"));
-        assert_eq!(scope.len(), 2, "{scope:?}");
+        assert_eq!(scope.len(), 3, "{scope:?}");
+        // REQ-ACI-009: a symbol the task names is resolved through the code index to the file
+        // that defines it -- exactly that symbol, not the index's substring neighbours.
+        assert_eq!((scope[2]["path"].as_str(), scope[2]["found"].as_bool(), scope[2]["via"].as_str()), (Some("crates/scope/src/symbol_home.rs"), Some(true), Some("symbol:scope_symbol")), "{scope:?}");
+        assert!(scope[2]["content"].as_str().unwrap().contains("SYMBOL-DEF-FILE"), "{scope:?}");
+        assert!(!scope.iter().any(|entry| entry["path"] == "crates/scope/src/noise.rs"), "a substring neighbour of the symbol was pulled in: {scope:?}");
+        assert_eq!(scope[0]["via"], "source", "{scope:?}");
         assert_eq!((scope[0]["path"].as_str(), scope[0]["found"].as_bool(), scope[0]["source_sha"].as_str()), (Some("crates/scope/src/lib.rs"), Some(true), Some(snapshot_sha.as_str())), "{scope:?}");
         assert!(scope[0]["content"].as_str().unwrap().contains("SCOPE-AT-SNAPSHOT"), "{scope:?}");
         assert_eq!((scope[1]["path"].as_str(), scope[1]["found"].as_bool()), (Some("missing/nowhere.rs"), Some(false)), "{scope:?}");

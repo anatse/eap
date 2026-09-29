@@ -37,6 +37,30 @@ pub fn source_file_paths(task_text: &str, spec_texts: &[&str]) -> Vec<String> {
     paths
 }
 
+/// Most symbols looked up in the code index for one attempt.
+pub const MAX_SCOPE_SYMBOLS: usize = 8;
+
+/// Identifiers the task's text puts in backticks -- the symbols it names. Only
+/// plain identifiers qualify (ASCII letters, digits, `_`, 3..=64 long, not
+/// starting with a digit): a backticked path, command or phrase is not a symbol.
+pub fn symbol_names(task_text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (index, part) in task_text.split('`').enumerate() {
+        // Odd segments are the ones between a pair of backticks.
+        if index % 2 == 0 {
+            continue;
+        }
+        let plain = (3..=64).contains(&part.len())
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !part.as_bytes()[0].is_ascii_digit();
+        if plain && !names.iter().any(|known| known == part) {
+            names.push(part.to_owned());
+        }
+    }
+    names.truncate(MAX_SCOPE_SYMBOLS);
+    names
+}
+
 /// `REQ-<PREFIX>-<NNN>` tokens of `text`, in order of appearance.
 fn requirement_ids(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
@@ -55,7 +79,7 @@ fn requirement_ids(text: &str) -> Vec<String> {
 
 /// A path the platform may read from the repository: relative, forward
 /// slashes, no `..` -- a requirement's `Источник:` is data, not authority.
-fn repository_relative(path: &str) -> bool {
+pub fn repository_relative(path: &str) -> bool {
     !path.is_empty() && !path.starts_with('/') && !path.contains('\\') && path.split('/').all(|part| !part.is_empty() && part != "..")
 }
 
@@ -85,6 +109,19 @@ mod tests {
         let spec = "### Requirement: R\n<!-- id: REQ-Y-001 -->\nMUST.\n\
 Источник: file:../etc/passwd, file:/abs/path, file:a/b.rs, file:a/b.rs, file:a\\b.rs, file:\n";
         assert_eq!(source_file_paths("REQ-Y-001", &[spec]), vec!["a/b.rs"]);
+    }
+
+    #[test]
+    fn backticked_identifiers_are_the_symbols_a_task_names() {
+        let text = "Use `render_task_context` and `Worker::run`, see `crates/x/lib.rs` and `cargo test`; `ab`, `9lives`, `render_task_context`, `edit_file`.";
+        assert_eq!(symbol_names(text), vec!["render_task_context", "edit_file"]);
+    }
+
+    #[test]
+    fn the_symbol_list_is_capped_and_non_ascii_names_are_not_symbols() {
+        let many = (0..20).map(|n| format!("`sym_{n}`")).collect::<Vec<_>>().join(" ");
+        assert_eq!(symbol_names(&many).len(), MAX_SCOPE_SYMBOLS);
+        assert!(symbol_names("`Источник`").is_empty());
     }
 
     #[test]
