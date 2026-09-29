@@ -629,7 +629,7 @@ pub async fn probe_coding(base_url: &str, api_key: Option<&str>, model_id: &str,
             return CodingProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code":"invalid_model_stream","subject":"","detail":format!("provider returned an invalid chat stream: {error_text}")})], diagnostic };
         }
     };
-    let tool_call_previews: Vec<Value> = diagnostics.tool_call_previews.clone();
+    let tool_call_previews: Vec<ModelToolCallDiagnostic> = diagnostics.tool_call_previews.clone();
     let response_text = diagnostics.response_text.clone();
     let finish_reason = diagnostics.finish_reason.clone();
     let diagnostic = Some(ModelDiagnostic { rounds: 1, finish_reason: finish_reason.clone(), response_text: response_text.clone(), tool_calls: tool_call_previews, provider_rounds });
