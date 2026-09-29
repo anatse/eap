@@ -254,7 +254,7 @@ export function RepoConversationPage() {
       }
       if (stopped) return;
       setRequestStatus({ status, sinceMs: Date.now() - started });
-      if (status === "done" || status === "cancelled") return;
+      if (status === "done" || status === "cancelled" || status === "blocked") return;
       timer = window.setTimeout(() => void poll(), 4000);
     };
     let timer = window.setTimeout(() => void poll(), 0);
@@ -266,7 +266,7 @@ export function RepoConversationPage() {
 
   // The agent is still on an earlier request: a message written now is added to the dialogue and read at the
   // next request, not asked for again (two runs over one conversation would only race).
-  const agentBusy = agentProposal.taskId !== null && !(requestStatus && (requestStatus.status === "done" || requestStatus.status === "cancelled"));
+  const agentBusy = agentProposal.taskId !== null && !(requestStatus && (requestStatus.status === "done" || requestStatus.status === "cancelled" || requestStatus.status === "blocked"));
   const [notice, setNotice] = useState<string | null>(null);
 
   // In an intent conversation an answer is a turn of the dialogue with the agent: what is typed goes into the
