@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod openai_stream;
+pub mod plan;
 pub mod propose;
 pub mod stages;
 
