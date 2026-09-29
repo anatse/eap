@@ -1,0 +1,5 @@
+tasks:
+  - id: acceptance-link
+    type: test
+    contexts: [ci/ase/identity]
+    command: ["cargo", "test", "--locked", "-p", "spec", "--test", "acceptance_execution_artifacts"]

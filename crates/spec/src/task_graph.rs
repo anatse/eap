@@ -334,7 +334,7 @@ pub fn select_scenario_tasks(
     Ok(ScenarioTaskExecution { binding, tasks })
 }
 
-fn scenario_key(
+pub fn scenario_key(
     requirement_id: &str,
     requirement_text: &str,
     scenario_name: &str,

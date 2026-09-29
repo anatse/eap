@@ -907,6 +907,22 @@ pub(crate) async fn evaluate_merge_gate_for(state: &AppState, mr: &MergeRequest)
 
     let mut decision = merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false, &blocking_check_contexts);
 
+    // Required OpenSpec acceptance is an objective gate in its own right;
+    // it does not depend on an operator remembering to add a generic check
+    // context to branch protection. Optional scenarios never enter this list.
+    for blocker in crate::spec_traceability::required_scenario_blockers(
+        &state.db_pool,
+        state.check_runs.as_ref(),
+        mr.id,
+        mr.source_repo_id,
+        &source_tip_for_gate,
+    )
+    .await?
+    {
+        decision.allowed = false;
+        decision.reasons.push(blocker);
+    }
+
     // Backlog item 10 (tasks/improve_25-08.md): a reviewer's own linked
     // follow-up task blocks the merge exactly like a failing required
     // check or a missing approval -- appended here, not folded into

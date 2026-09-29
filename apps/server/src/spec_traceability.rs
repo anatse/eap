@@ -68,6 +68,8 @@ pub struct RequirementCoverage {
 pub struct ScenarioEvidence {
     pub requirement: String,
     pub scenario: String,
+    pub scenario_key: String,
+    pub required: bool,
     pub context: String,
     pub command: Option<String>,
     pub state: String,
@@ -107,30 +109,117 @@ fn scenario_evidence_state(check: Option<&CheckRun>) -> &'static str {
 /// require `spec/traceability`; once that context is required, publishing a
 /// failure is what makes the existing Merge Gate enforce the evidence.
 fn scenario_evidence_blocks_merge_gate(evidence: &[ScenarioEvidence]) -> bool {
-    evidence.iter().any(|item| item.state != "passed")
+    evidence.iter().any(|item| item.required && item.state != "passed")
 }
 
 fn build_scenario_evidence(
     requirement: &str,
+    requirement_text: &str,
     scenario: &str,
+    scenario_text: &str,
     verification: &spec::ScenarioVerification,
     checks: &[CheckRun],
+    historical_checks: &[CheckRun],
 ) -> ScenarioEvidence {
+    let scenario_key = spec::scenario_key(requirement, requirement_text, scenario, scenario_text);
+    let context = format!("acceptance/{scenario_key}/{}", verification.context);
     let check = checks
         .iter()
-        .find(|run| run.context == verification.context);
+        .find(|run| run.context == context);
+    let valid_runner_evidence = check.is_some_and(|run| {
+        run.details.get("implementation_sha").and_then(serde_json::Value::as_str) == Some(run.sha.as_str())
+            && run.details.get("requirement_id").and_then(serde_json::Value::as_str) == Some(requirement)
+            && run.details.get("scenario_key").and_then(serde_json::Value::as_str) == Some(scenario_key.as_str())
+            && run.details.get("verification_context").and_then(serde_json::Value::as_str) == Some(verification.context.as_str())
+            && run.details.get("task_id").and_then(serde_json::Value::as_str).is_some_and(|value| !value.is_empty())
+    });
+    let state = if check.is_some_and(|run| run.status != CheckStatus::Completed) {
+        "pending"
+    } else if check.is_some() && !valid_runner_evidence {
+        "failed"
+    } else if check.is_none() && historical_checks.iter().any(|run| run.context == context) {
+        "stale"
+    } else {
+        scenario_evidence_state(check)
+    };
     ScenarioEvidence {
         requirement: requirement.to_string(),
         scenario: scenario.to_string(),
-        context: verification.context.clone(),
+        scenario_key,
+        required: verification.required,
+        context,
         command: verification.command.clone(),
-        state: scenario_evidence_state(check).to_string(),
+        state: state.to_string(),
         check_status: check.map(|run| run.status.as_str().to_string()),
         check_conclusion: check.and_then(|run| {
             run.conclusion
                 .map(|conclusion| conclusion.as_str().to_string())
         }),
     }
+}
+
+/// Computes the live required acceptance blockers for one MR. The same
+/// versioned delta text and provenance validation feed the traceability
+/// check and the synchronous merge gate.
+pub async fn required_scenario_blockers(
+    db_pool: &PgPool,
+    check_runs: &dyn CheckRunRepository,
+    mr_id: Uuid,
+    repo_id: RepoId,
+    sha: &Oid,
+) -> Result<Vec<String>> {
+    type Delta = (String, String, String, String, String);
+    let deltas: Vec<Delta> = sqlx::query_as(
+        "SELECT DISTINCT d.capability_key, d.requirement_key, d.name, d.text, d.operation \
+         FROM agent_provenance ap \
+         JOIN repository_change rc ON rc.id = ap.repository_change_id \
+         JOIN spec_change sc ON sc.id = rc.spec_change_id \
+         JOIN spec_change_delta d ON d.spec_change_id = sc.id \
+         WHERE ap.merge_request_id = $1 AND rc.repo_id = $2 AND d.operation != 'REMOVED' \
+         ORDER BY d.capability_key, d.requirement_key",
+    )
+    .bind(mr_id)
+    .bind(repo_id.as_uuid())
+    .fetch_all(db_pool)
+    .await
+    .map_err(|e| common::Error::Other(format!("failed to load required acceptance scenarios for MR {mr_id}: {e}")))?;
+
+    let current = check_runs.list_check_runs(repo_id, sha).await?;
+    let history = check_runs.list_check_runs_by_context_prefix(repo_id, "acceptance/").await?;
+    let mut blockers = Vec::new();
+    for (capability, requirement, name, text, _operation) in deltas {
+        let document = format!("## Requirements\n### Requirement: {name}\n<!-- id: {requirement} -->\n{text}\n");
+        let parsed = spec::parse(&capability, &document).map_err(|error| {
+            common::Error::Other(format!("failed to parse acceptance contract for MR {mr_id}: {error}"))
+        })?;
+        for req in parsed.requirements {
+            for scenario in req.scenarios {
+                if !spec::scenario_requires_verification(&scenario.text) {
+                    continue;
+                }
+                let verifications = spec::scenario_verifications(&scenario.text);
+                if verifications.is_empty() {
+                    blockers.push(format!("required scenario {:?} ({requirement}) has missing verification", scenario.name));
+                    continue;
+                }
+                for verification in verifications.into_iter().filter(|item| item.required) {
+                    let evidence = build_scenario_evidence(
+                        &requirement,
+                        &req.text,
+                        &scenario.name,
+                        &scenario.text,
+                        &verification,
+                        &current,
+                        &history,
+                    );
+                    if evidence.state != "passed" {
+                        blockers.push(format!("required scenario {:?} ({requirement}) acceptance evidence is {}", scenario.name, evidence.state));
+                    }
+                }
+            }
+        }
+    }
+    Ok(blockers)
 }
 
 fn status_is_at_least(status: &str, threshold: &str) -> bool {
@@ -198,6 +287,7 @@ pub async fn run_and_publish(
 
     let mut changes = Vec::with_capacity(rows.len());
     let checks = deps.check_runs.list_check_runs(repo_id, sha).await?;
+    let historical_acceptance_checks = deps.check_runs.list_check_runs_by_context_prefix(repo_id, "acceptance/").await?;
     for (repository_change_id, spec_change_id, slug, status) in rows {
         let requirements: Vec<(String, String)> = sqlx::query_as(
             "SELECT requirement_key, operation FROM spec_change_delta \
@@ -243,31 +333,50 @@ pub async fn run_and_publish(
         // implementation repository and the exact commit being checked.
         // The LEFT JOIN keeps an ADDED delta visible even before its new
         // requirement has reached the current spec projection.
-        type ScenarioRow = (String, Option<String>, Option<String>);
-        let scenario_rows: Vec<ScenarioRow> = sqlx::query_as(
-            "SELECT d.requirement_key, s.name, s.text \
-             FROM spec_change_delta d \
-             JOIN spec_change sc ON sc.id = d.spec_change_id \
-             LEFT JOIN spec_requirement r ON r.repo_id = sc.repo_id AND r.requirement_key = d.requirement_key \
-             LEFT JOIN spec_scenario s ON s.requirement_id = r.id \
-             WHERE d.spec_change_id = $1 ORDER BY d.position, s.position",
+        type DeltaRow = (String, String, String, String, String);
+        let deltas: Vec<DeltaRow> = sqlx::query_as(
+            "SELECT capability_key, requirement_key, name, text, operation \
+             FROM spec_change_delta WHERE spec_change_id = $1 AND operation != 'REMOVED' ORDER BY position",
         )
         .bind(spec_change_id)
         .fetch_all(&deps.db_pool)
         .await
         .map_err(|e| common::Error::Other(format!("failed to load scenario verification contracts for spec change {slug:?}: {e}")))?;
         let mut scenario_evidence = Vec::new();
-        for (requirement, scenario, text) in scenario_rows {
-            let (Some(scenario), Some(text)) = (scenario, text) else {
+        for (capability, requirement, name, text, _operation) in deltas {
+            let document = format!("## Requirements\n### Requirement: {name}\n<!-- id: {requirement} -->\n{text}\n");
+            let Ok(parsed) = spec::parse(&capability, &document) else {
                 continue;
             };
-            for verification in spec::scenario_verifications(&text) {
-                scenario_evidence.push(build_scenario_evidence(
-                    &requirement,
-                    &scenario,
-                    &verification,
-                    &checks,
-                ));
+            for req in parsed.requirements {
+                for scenario in req.scenarios {
+                    let verifications = spec::scenario_verifications(&scenario.text);
+                    if spec::scenario_requires_verification(&scenario.text) && verifications.is_empty() {
+                        scenario_evidence.push(ScenarioEvidence {
+                            requirement: requirement.clone(),
+                            scenario: scenario.name.clone(),
+                            scenario_key: spec::scenario_key(&requirement, &req.text, &scenario.name, &scenario.text),
+                            required: true,
+                            context: String::new(),
+                            command: None,
+                            state: "missing".to_string(),
+                            check_status: None,
+                            check_conclusion: None,
+                        });
+                        continue;
+                    }
+                    for verification in verifications {
+                        scenario_evidence.push(build_scenario_evidence(
+                            &requirement,
+                            &req.text,
+                            &scenario.name,
+                            &scenario.text,
+                            &verification,
+                            &checks,
+                            &historical_acceptance_checks,
+                        ));
+                    }
+                }
             }
         }
 
@@ -291,7 +400,7 @@ pub async fn run_and_publish(
         coverage.extend(coverage_for_change(change));
         scenario_evidence.extend(change.scenario_evidence.clone());
         for evidence in &change.scenario_evidence {
-            if evidence.state != "passed" {
+            if evidence.required && evidence.state != "passed" {
                 findings.push(TraceabilityFinding {
                     kind: format!("scenario_evidence_{}", evidence.state),
                     requirement: Some(evidence.requirement.clone()),
@@ -379,8 +488,12 @@ pub async fn run_and_publish(
     let scenario_evidence_blocks_merge_gate = scenario_evidence_incomplete && context_is_required;
     let details = serde_json::json!({
         "check": "spec-traceability",
-        "version": 1,
+        "version": 2,
         "scenario_evidence_incomplete": scenario_evidence_incomplete,
+        "acceptance_gate": {
+            "required_scenarios": true,
+            "blocking": scenario_evidence_incomplete,
+        },
         "blocking": scenario_evidence_blocks_merge_gate,
         "scope": {
             "repository_changes": changes.len(),
@@ -391,7 +504,7 @@ pub async fn run_and_publish(
         "findings": findings,
         "limitations": [
             "coverage is change-level because the current model does not yet map individual requirement deltas to source files or tests",
-            "scenario verification contracts become Merge Gate blockers when spec/traceability is configured as a required branch check",
+            "the synchronous Merge Gate blocks only explicitly required acceptance scenarios; the structural traceability check remains governed by branch protection",
             "semantic implementation verification is intentionally not part of structural Phase 9f",
         ],
     });
@@ -457,10 +570,10 @@ mod tests {
             command: Some("cargo test".to_string()),
             required: false,
         };
-        let evidence = build_scenario_evidence("REQ-DEMO-001", "Build passes", &contract, &checks);
+        let evidence = build_scenario_evidence("REQ-DEMO-001", "requirement", "Build passes", "scenario", &contract, &checks, &[]);
         assert_eq!(evidence.state, "missing");
         assert_eq!(evidence.command.as_deref(), Some("cargo test"));
-        assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
+        assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
     }
 
     #[test]
@@ -468,6 +581,8 @@ mod tests {
         let passed = ScenarioEvidence {
             requirement: "REQ-DEMO-001".to_string(),
             scenario: "Build passes".to_string(),
+            scenario_key: "scenario-key".to_string(),
+            required: true,
             context: "ci/build".to_string(),
             command: Some("cargo test".to_string()),
             state: "passed".to_string(),
@@ -475,6 +590,88 @@ mod tests {
             check_conclusion: Some("success".to_string()),
         };
         assert!(!scenario_evidence_blocks_merge_gate(&[passed]));
+    }
+
+    #[test]
+    fn optional_scenarios_do_not_block_and_manual_success_is_not_runner_evidence() {
+        let optional = ScenarioEvidence {
+            requirement: "REQ-DEMO-001".to_string(),
+            scenario: "Documented only".to_string(),
+            scenario_key: "scenario-key".to_string(),
+            required: false,
+            context: "acceptance/scenario-key/ci/build".to_string(),
+            command: None,
+            state: "missing".to_string(),
+            check_status: None,
+            check_conclusion: None,
+        };
+        assert!(!scenario_evidence_blocks_merge_gate(&[optional]));
+
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha = Oid::new("2222222222222222222222222222222222222222".to_string()).unwrap();
+        let key = spec::scenario_key("REQ-DEMO-001", "requirement", "Build passes", "scenario");
+        let check = CheckRun {
+            id: Uuid::new_v4(), repo_id, sha,
+            context: format!("acceptance/{key}/ci/build"),
+            status: CheckStatus::Completed,
+            conclusion: Some(CheckConclusion::Success),
+            details: serde_json::json!({ "implementation_sha": "2222222222222222222222222222222222222222" }),
+            target_url: None, annotations: Vec::new(), created_at: chrono::Utc::now(), updated_at: chrono::Utc::now(),
+        };
+        let contract = spec::ScenarioVerification { context: "ci/build".to_string(), command: None, required: true };
+        let evidence = build_scenario_evidence("REQ-DEMO-001", "requirement", "Build passes", "scenario", &contract, &[check], &[]);
+        assert_eq!(evidence.state, "failed");
+        assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
+
+    #[test]
+    fn evidence_only_on_another_sha_is_stale() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let old_sha = Oid::new("3333333333333333333333333333333333333333".to_string()).unwrap();
+        let contract = spec::ScenarioVerification { context: "ci/build".to_string(), command: None, required: true };
+        let key = spec::scenario_key("REQ-DEMO-001", "requirement", "Build passes", "scenario");
+        let historic = CheckRun {
+            id: Uuid::new_v4(), repo_id, sha: old_sha,
+            context: format!("acceptance/{key}/ci/build"),
+            status: CheckStatus::Completed,
+            conclusion: Some(CheckConclusion::Success),
+            details: serde_json::json!({}), target_url: None, annotations: Vec::new(),
+            created_at: chrono::Utc::now(), updated_at: chrono::Utc::now(),
+        };
+        let evidence = build_scenario_evidence("REQ-DEMO-001", "requirement", "Build passes", "scenario", &contract, &[], &[historic]);
+        assert_eq!(evidence.state, "stale");
+        assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
+
+    #[test]
+    fn runner_success_for_the_exact_scenario_and_sha_passes() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "scenario";
+        let verification_context = "ci/build";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let check = CheckRun {
+            id: Uuid::new_v4(), repo_id, sha,
+            context: format!("acceptance/{key}/{verification_context}"),
+            status: CheckStatus::Completed,
+            conclusion: Some(CheckConclusion::Success),
+            details: serde_json::json!({
+                "implementation_sha": sha_text,
+                "requirement_id": requirement,
+                "scenario_key": key,
+                "verification_context": verification_context,
+                "task_id": "test-build"
+            }),
+            target_url: None, annotations: Vec::new(), created_at: chrono::Utc::now(), updated_at: chrono::Utc::now(),
+        };
+        let contract = spec::ScenarioVerification { context: verification_context.to_string(), command: None, required: true };
+        let evidence = build_scenario_evidence(requirement, requirement_text, scenario_name, scenario_text, &contract, &[check], &[]);
+        assert_eq!(evidence.state, "passed");
+        assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
     }
 
     #[test]

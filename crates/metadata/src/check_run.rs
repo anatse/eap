@@ -133,6 +133,10 @@ pub trait CheckRunRepository: Send + Sync {
     /// Every check run reported against `sha`, most recently updated
     /// first — what a Merge Gate (P2-9) or an MR detail view reads.
     async fn list_check_runs(&self, repo_id: RepoId, sha: &Oid) -> Result<Vec<CheckRun>>;
+
+    /// Check runs under a stable context prefix, across revisions. Used to
+    /// distinguish missing evidence from evidence that only exists on an old SHA.
+    async fn list_check_runs_by_context_prefix(&self, repo_id: RepoId, prefix: &str) -> Result<Vec<CheckRun>>;
 }
 
 pub struct PostgresCheckRunRepository {
@@ -246,6 +250,24 @@ impl CheckRunRepository for PostgresCheckRunRepository {
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
 
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            let annotations = load_annotations(&self.pool, row.0).await?;
+            result.push(row_to_check_run(row, annotations)?);
+        }
+        Ok(result)
+    }
+
+    async fn list_check_runs_by_context_prefix(&self, repo_id: RepoId, prefix: &str) -> Result<Vec<CheckRun>> {
+        let rows: Vec<CheckRow> = sqlx::query_as(
+            "SELECT DISTINCT ON (context) id, repo_id, sha, context, status, conclusion, details_json, target_url, created_at, updated_at \
+             FROM mr_status_check WHERE repo_id = $1 AND context LIKE $2 ORDER BY context, updated_at DESC, created_at DESC",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(format!("{prefix}%"))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
         let mut result = Vec::with_capacity(rows.len());
         for row in rows {
             let annotations = load_annotations(&self.pool, row.0).await?;
