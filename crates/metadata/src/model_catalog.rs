@@ -22,6 +22,13 @@ pub enum CatalogKind {
     Assignment,
     /// A named set of notes and tools for a model (`skill-sets`).
     Skillset,
+    /// A named, versioned sequence of coding-attempt stages
+    /// (`agent-coding-iteration`, REQ-ACI-018): the stage list itself, kept
+    /// out of controller code the same way `Skillset` kept per-model prompts
+    /// out of it. A profile refers to one by slug (`process_ref`); the
+    /// numeric attempt/escalation/advisor limits stay on the profile
+    /// (REQ-ACI-004, decided 2026-09-28) and are not part of this entity.
+    Process,
 }
 
 impl CatalogKind {
@@ -33,6 +40,7 @@ impl CatalogKind {
             Self::Profile => "profile",
             Self::Assignment => "assignment",
             Self::Skillset => "skillset",
+            Self::Process => "process",
         }
     }
 
@@ -44,6 +52,7 @@ impl CatalogKind {
             "profile" => Ok(Self::Profile),
             "assignment" => Ok(Self::Assignment),
             "skillset" => Ok(Self::Skillset),
+            "process" => Ok(Self::Process),
             other => Err(Error::InvalidInput(format!("unknown catalog kind {other}"))),
         }
     }
@@ -141,6 +150,33 @@ struct SkillsetBody {
     tools: Option<Vec<String>>,
 }
 
+/// A named, versioned stage sequence for the `coding` role's attempt cycle
+/// (`agent-coding-iteration`, REQ-ACI-018). Whether a named skill/tool or a
+/// `platform` stage name actually exists is checked against the platform's
+/// registries by the server (REQ-ACI-019), the same division `SkillsetBody`
+/// above already draws for `tools`; the shape and structural rules are
+/// checked here.
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessDefinitionBody {
+    #[serde(default)]
+    display_name: String,
+    stages: Vec<ProcessStageBody>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessStageBody {
+    name: String,
+    kind: String,
+    #[serde(default)]
+    skills: Vec<String>,
+    #[serde(default)]
+    tools: Vec<String>,
+}
+
 /// Who may use a worker profile: an organization or one repository, allow or deny.
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
@@ -191,6 +227,13 @@ struct ProfileBody {
     escalation_depth: u32,
     #[serde(default = "default_profile_advisor_consultations_per_attempt")]
     advisor_consultations_per_attempt: u32,
+    /// REQ-ACI-018: the stage sequence this profile's cycle uses, by slug of
+    /// a `Process` entity. Absent means the controller's built-in default
+    /// sequence. Deliberately separate from `max_attempts`/`escalation_depth`/
+    /// `advisor_consultations_per_attempt` above, which stay the profile's
+    /// own fields (2026-09-28) and are not part of the referenced process.
+    #[serde(default)]
+    process_ref: Option<String>,
 }
 
 /// Shape-only: the fields are read by serde into a validated type, not by callers.
@@ -228,6 +271,18 @@ fn skill_set_reference(skills: Option<&Value>) -> Result<Option<String>> {
         return Err(invalid("skills.set cannot be combined with skills.notes or skills.tools: use a skill set or the deployment's own fields, not both"));
     }
     Ok(Some(set.to_owned()))
+}
+
+/// REQ-ACI-018: a profile's optional reference to a `Process` entity, the
+/// same shape `skill_set_reference` above already gives `skills.set`.
+fn process_reference(process_ref: &Option<String>) -> Result<Option<String>> {
+    let Some(process_ref) = process_ref.as_deref().filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if !valid_slug(process_ref) {
+        return Err(invalid("process_ref must be the slug of a process definition"));
+    }
+    Ok(Some(process_ref.to_owned()))
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -333,6 +388,37 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.escalation_depth > 1 {
                 return Err(invalid("escalation_depth must not exceed 1"));
+            }
+            let mut references = Vec::new();
+            if let Some(process) = process_reference(&body.process_ref)? {
+                references.push((CatalogKind::Process, process));
+            }
+            Ok(references)
+        }
+        CatalogKind::Process => {
+            let body: ProcessDefinitionBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid process definition: {e}")))?;
+            if body.stages.is_empty() {
+                return Err(invalid("a process definition must name at least one stage"));
+            }
+            let mut names = std::collections::HashSet::new();
+            for stage in &body.stages {
+                non_empty("stages[].name", &stage.name)?;
+                if !names.insert(stage.name.clone()) {
+                    return Err(invalid(format!("stage name {} is repeated", stage.name)));
+                }
+                match stage.kind.as_str() {
+                    "platform" => {
+                        if !stage.skills.is_empty() || !stage.tools.is_empty() {
+                            return Err(invalid(format!("platform stage {} must not name skills or tools: it is a deterministic primitive", stage.name)));
+                        }
+                    }
+                    "model" => {
+                        if stage.skills.is_empty() {
+                            return Err(invalid(format!("model stage {} must name at least one skill variant", stage.name)));
+                        }
+                    }
+                    other => return Err(invalid(format!("stage {} kind must be platform or model, got {other}", stage.name))),
+                }
             }
             Ok(Vec::new())
         }
@@ -810,6 +896,39 @@ mod tests {
         assert_eq!(repo.list(Some(two), None).await?.len(), 1);
         Ok(())
     }
+
+    /// REQ-ACI-018: a process definition is a versioned catalog entity like a
+    /// skill set (this also proves the migration: the table refuses a kind
+    /// its constraint does not list), and a profile's `process_ref` to a
+    /// nonexistent one is rejected the same way an unknown `skills.set` is.
+    #[tokio::test]
+    async fn a_process_definition_is_a_versioned_entity_a_profile_may_reference() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let good = json!({"display_name": "Default coding cycle", "stages": [
+            {"name": "locate", "kind": "platform"},
+            {"name": "plan", "kind": "model", "skills": ["plan-v1"]},
+        ]});
+        let created = repo.create(org, CatalogKind::Process, "weak-model-cycle", &good, "alice").await?;
+        assert_eq!((created.kind, created.version), (CatalogKind::Process, 1));
+        assert_eq!(CatalogKind::parse("process")?, CatalogKind::Process);
+        let edited = repo.new_version(created.id, 1, &json!({"display_name": "Default coding cycle", "stages": [{"name": "locate", "kind": "platform"}]}), "alice").await?;
+        assert_eq!(edited.version, 2);
+        assert!(repo.list(Some(org), Some(CatalogKind::Process)).await?.iter().any(|e| e.slug == "weak-model-cycle"));
+
+        let mut profile_body = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        profile_body["process_ref"] = json!("weak-model-cycle");
+        repo.create(org, CatalogKind::Profile, "worker", &profile_body, "alice").await?;
+
+        let mut dangling = profile_body;
+        dangling["process_ref"] = json!("no-such-process");
+        let error = repo.create(org, CatalogKind::Profile, "worker-2", &dangling, "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -845,5 +964,48 @@ mod role_tests {
         let mut too_deep = valid;
         too_deep["escalation_depth"] = json!(2);
         assert!(matches!(validate_body(CatalogKind::Profile, &too_deep), Err(Error::InvalidInput(_))));
+    }
+
+    /// REQ-ACI-018: the stage list is structurally validated the same way a
+    /// skill set's shape is (this crate), while whether a named skill/tool/
+    /// platform-primitive actually exists is checked by the server
+    /// (REQ-ACI-019, `agent_catalog.rs`), not here.
+    #[test]
+    fn process_definition_stages_are_validated() {
+        let good = json!({"display_name": "Default coding cycle", "stages": [
+            {"name": "locate", "kind": "platform"},
+            {"name": "plan", "kind": "model", "skills": ["plan-v1"]},
+            {"name": "edit", "kind": "model", "skills": ["edit-v1"], "tools": ["workspace__edit_file"]},
+            {"name": "verify", "kind": "platform"},
+            {"name": "classify", "kind": "platform"},
+        ]});
+        assert!(validate_body(CatalogKind::Process, &good).is_ok());
+
+        for (label, body) in [
+            ("no stages", json!({"stages": []})),
+            ("a repeated stage name", json!({"stages": [{"name": "locate", "kind": "platform"}, {"name": "locate", "kind": "platform"}]})),
+            ("an unknown stage kind", json!({"stages": [{"name": "locate", "kind": "carrier-pigeon"}]})),
+            ("a model stage without a skill", json!({"stages": [{"name": "plan", "kind": "model", "skills": []}]})),
+            ("a platform stage naming a skill", json!({"stages": [{"name": "locate", "kind": "platform", "skills": ["x"]}]})),
+            ("an empty stage name", json!({"stages": [{"name": "  ", "kind": "platform"}]})),
+        ] {
+            assert!(matches!(validate_body(CatalogKind::Process, &body), Err(Error::InvalidInput(_))), "{label} must be refused");
+        }
+    }
+
+    /// REQ-ACI-018: `process_ref` is validated as a slug the same way
+    /// `skills.set` already is, not as free text.
+    #[test]
+    fn profile_process_ref_is_validated_as_a_slug() {
+        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        assert!(validate_body(CatalogKind::Profile, &base).is_ok(), "process_ref is optional");
+
+        let mut with_ref = base.clone();
+        with_ref["process_ref"] = json!("weak-model-cycle");
+        assert!(validate_body(CatalogKind::Profile, &with_ref).is_ok());
+
+        let mut bad_ref = base;
+        bad_ref["process_ref"] = json!("Not A Slug");
+        assert!(matches!(validate_body(CatalogKind::Profile, &bad_ref), Err(Error::InvalidInput(_))));
     }
 }

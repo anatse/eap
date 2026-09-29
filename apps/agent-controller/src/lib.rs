@@ -3672,6 +3672,7 @@ mod tests {
             max_attempts: 3,
             escalation_depth: 1,
             advisor_consultations_per_attempt: 0,
+            process_ref: None,
         };
         let selection = agent_controller_core::ProfileSelection {
             profile,
@@ -4017,6 +4018,7 @@ mod tests {
                 max_attempts: 3,
                 escalation_depth: 1,
                 advisor_consultations_per_attempt: 0,
+                process_ref: None,
             },
             excluded: Vec::new(),
             unmatched_optional_capabilities: Vec::new(),
@@ -4125,7 +4127,9 @@ mod tests {
                 max_attempts: 3,
                 escalation_depth: 1,
                 advisor_consultations_per_attempt: 0,
+                process_ref: None,
             }],
+            processes: Vec::new(),
             deployments: vec![agent_controller_core::ModelDeployment {
                 id: "model".into(),
                 version: 1,
