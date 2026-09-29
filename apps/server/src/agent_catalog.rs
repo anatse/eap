@@ -113,6 +113,7 @@ pub fn build_catalog(
             max_attempts: number_or(&e.body, "max_attempts", 3) as u32,
             escalation_depth: number_or(&e.body, "escalation_depth", 1) as u32,
             advisor_consultations_per_attempt: number_or(&e.body, "advisor_consultations_per_attempt", 1) as u32,
+            process_ref: e.body.get("process_ref").and_then(Value::as_str).map(str::to_owned),
         })
         .collect();
 
@@ -191,7 +192,19 @@ pub fn build_catalog(
         })
         .collect();
 
-    DispatchCatalog { profiles, deployments, runtimes, assignments }
+    // agent-coding-iteration REQ-ACI-018: named stage sequences, projected
+    // the same structural way a skill set's `tools` already is -- a
+    // malformed body cannot reach this point (the repository's
+    // `validate_body` refused it at write time), so a stage list that fails
+    // to parse here is left out rather than panicking the feed.
+    let processes = of(CatalogKind::Process)
+        .filter_map(|e| {
+            let stages: Vec<agent_controller_core::ProcessStage> = serde_json::from_value(e.body.get("stages")?.clone()).ok()?;
+            Some(agent_controller_core::ProcessDefinition { id: e.slug.clone(), version: e.version as u32, stages })
+        })
+        .collect();
+
+    DispatchCatalog { profiles, deployments, runtimes, assignments, processes }
 }
 
 /// The ETag: a digest of exactly what this caller would be served -- the
@@ -408,6 +421,43 @@ mod tests {
         assert_eq!(skills.tools.as_deref(), Some(&["mcp__semantic_search_specifications".to_owned(), "mcp__get_requirement".to_owned()][..]));
         assert_eq!((skills.max_chars, skills.form), (4000, agent_controller_core::SkillForm::JsonCall), "the budget and form stay the deployment's own");
         assert!(catalog.deployments[0].ready);
+        // The document parses in the controller exactly as before.
+        let document = serde_json::to_vec(&catalog).unwrap();
+        assert!(DispatchCatalog::from_json(&document).is_ok());
+    }
+
+    /// REQ-ACI-018: a `process-definition` entity feeds the controller
+    /// document with its stages intact, and a profile that names one gets
+    /// `process_ref`; a profile that does not names none (the controller
+    /// falls back to its own built-in default -- `DispatchCatalog::process_for`,
+    /// not this projection).
+    #[test]
+    fn a_process_definition_reaches_the_controller_and_a_profile_may_name_it() {
+        let entities = vec![
+            entity(CatalogKind::Provider, "ollama", 1, json!({"display_name": "o", "kind": "openai-compatible", "base_url": "http://x/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})),
+            entity(CatalogKind::Process, "weak-model-cycle", 2, json!({"display_name": "Weak model cycle", "stages": [
+                {"name": "locate", "kind": "platform"},
+                {"name": "plan", "kind": "model", "skills": ["plan-v1", "plan-v2"], "tools": ["find_code_references"]},
+            ]})),
+            entity(CatalogKind::Deployment, "qwen", 3, json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true})),
+            entity(CatalogKind::Profile, "with-process", 1, json!({"ready": true, "capabilities": [], "allowed_tools": [], "isolation": "standard", "image_digest": "img@sha256:a", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "process_ref": "weak-model-cycle"})),
+            entity(CatalogKind::Profile, "without-process", 1, json!({"ready": true, "capabilities": [], "allowed_tools": [], "isolation": "standard", "image_digest": "img@sha256:b", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
+        ];
+        let catalog = build_test_catalog(&entities, &HashSet::new());
+
+        let process = catalog.processes.iter().find(|p| p.id == "weak-model-cycle").expect("the process definition reaches the catalog");
+        assert_eq!(process.version, 2);
+        assert_eq!(process.stages.len(), 2);
+        assert_eq!(process.stages[0].name, "locate");
+        assert_eq!(process.stages[0].kind, agent_controller_core::ProcessStageKind::Platform);
+        assert_eq!(process.stages[1].skills, vec!["plan-v1", "plan-v2"]);
+        assert_eq!(process.stages[1].tools, vec!["find_code_references"]);
+
+        let with = catalog.profiles.iter().find(|p| p.id == "with-process").unwrap();
+        assert_eq!(with.process_ref.as_deref(), Some("weak-model-cycle"));
+        let without = catalog.profiles.iter().find(|p| p.id == "without-process").unwrap();
+        assert_eq!(without.process_ref, None);
+
         // The document parses in the controller exactly as before.
         let document = serde_json::to_vec(&catalog).unwrap();
         assert!(DispatchCatalog::from_json(&document).is_ok());

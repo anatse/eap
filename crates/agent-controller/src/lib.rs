@@ -278,6 +278,70 @@ pub struct AgentProfile {
     pub escalation_depth: u32,
     #[serde(default = "profile_default_advisor_consultations_per_attempt")]
     pub advisor_consultations_per_attempt: u32,
+    /// agent-coding-iteration REQ-ACI-018: the stage sequence this profile's
+    /// cycle uses, by slug of a `ProcessDefinition` in the same
+    /// `DispatchCatalog`. `None` means the built-in default sequence
+    /// (`ProcessDefinition::built_in_default`). Deliberately separate from
+    /// `max_attempts`/`escalation_depth`/`advisor_consultations_per_attempt`
+    /// above, which stay this profile's own fields (decided 2026-09-28) and
+    /// are not part of the referenced process.
+    #[serde(default)]
+    pub process_ref: Option<String>,
+}
+
+/// agent-coding-iteration REQ-ACI-018: a named, versioned sequence of
+/// coding-attempt stages, catalog data the controller executes generically
+/// instead of a fixed sequence of match arms. `id`/`version` mirror
+/// `AgentProfile`'s own identity fields.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessDefinition {
+    pub id: String,
+    pub version: u32,
+    pub stages: Vec<ProcessStage>,
+}
+
+/// One stage of a process definition. `kind: Platform` names one of the
+/// controller's own deterministic primitives (REQ-ACI-009/013/011) and MUST
+/// NOT carry skills or tools (checked by the server, REQ-ACI-019, since only
+/// it knows the primitive registry); `kind: Model` names the variants of
+/// skill this stage may use and the tools its run-scope offers.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessStage {
+    pub name: String,
+    pub kind: ProcessStageKind,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessStageKind {
+    Platform,
+    Model,
+}
+
+impl ProcessDefinition {
+    /// REQ-ACI-018: what a profile without `process_ref` uses -- the same
+    /// stage sequence ACI8 already describes in prose, now also expressed as
+    /// data so it can be diffed against a named `process-definition` and so
+    /// a named one can be compared against it.
+    pub fn built_in_default() -> Self {
+        Self {
+            id: "built-in-default".into(),
+            version: 0,
+            stages: vec![
+                ProcessStage { name: "locate".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new() },
+                ProcessStage { name: "plan".into(), kind: ProcessStageKind::Model, skills: vec!["plan".into()], tools: Vec::new() },
+                ProcessStage { name: "edit".into(), kind: ProcessStageKind::Model, skills: vec!["edit".into()], tools: Vec::new() },
+                ProcessStage { name: "verify".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new() },
+                ProcessStage { name: "classify".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new() },
+            ],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -590,11 +654,29 @@ pub struct DispatchCatalog {
     pub runtimes: Vec<ProfileRuntime>,
     #[serde(default)]
     pub assignments: Vec<ProfileAssignment>,
+    /// agent-coding-iteration REQ-ACI-018: named stage sequences a profile
+    /// may reference by `process_ref`.
+    #[serde(default)]
+    pub processes: Vec<ProcessDefinition>,
 }
 
 impl DispatchCatalog {
     pub fn from_json(payload: &[u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(payload)
+    }
+
+    /// REQ-ACI-018: the process a profile's cycle actually uses -- the named
+    /// one if `process_ref` resolves in this catalog, the built-in default
+    /// otherwise (an absent `process_ref`, or -- defensively -- one that does
+    /// not resolve, though the platform's own reference check makes that
+    /// case unreachable through ordinary catalog writes).
+    pub fn process_for(&self, profile: &AgentProfile) -> std::borrow::Cow<'_, ProcessDefinition> {
+        profile
+            .process_ref
+            .as_deref()
+            .and_then(|slug| self.processes.iter().find(|process| process.id == slug))
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| std::borrow::Cow::Owned(ProcessDefinition::built_in_default()))
     }
 
     /// Select a coding worker for the managed controller's current request.
@@ -1350,6 +1432,7 @@ mod tests {
             max_attempts: 3,
             escalation_depth: 1,
             advisor_consultations_per_attempt: 1,
+            process_ref: None,
         }
     }
 
@@ -1385,6 +1468,7 @@ mod tests {
     #[test]
     fn dispatch_requires_assignment_and_capacity_ready_model_deployment() {
         let catalog = DispatchCatalog {
+            processes: Vec::new(),
             profiles: vec![profile("coding", 1, true, IsolationClass::Standard)],
             deployments: vec![ModelDeployment {
                 id: "local-model".into(),
@@ -1440,6 +1524,7 @@ mod tests {
     #[test]
     fn dispatch_exposes_capacity_and_scope_denials_without_fallback() {
         let mut catalog = DispatchCatalog {
+            processes: Vec::new(),
             profiles: vec![profile("coding", 1, true, IsolationClass::Standard)],
             deployments: vec![ModelDeployment {
                 id: "local-model".into(),
@@ -1528,6 +1613,7 @@ mod tests {
             capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
         };
         let catalog = DispatchCatalog {
+            processes: Vec::new(),
             profiles: vec![profile("coding", 1, true, IsolationClass::Standard), profile("explore", 1, true, IsolationClass::Standard)],
             deployments: vec![deployment("coding-model", "coding-model"), deployment("explore-model", "explore-model")],
             runtimes: vec![
@@ -1563,6 +1649,7 @@ mod tests {
         };
         let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
         let catalog = DispatchCatalog {
+            processes: Vec::new(),
             profiles: vec![profile("coding", 1, true, IsolationClass::Standard), profile("explore", 1, true, IsolationClass::Standard), profile("propose", 1, true, IsolationClass::Standard)],
             deployments: vec![deployment("coding"), deployment("explore"), deployment("propose")],
             runtimes: vec![runtime("coding", ProfileRole::Coding, "coding"), runtime("explore", ProfileRole::Explore, "explore"), runtime("propose", ProfileRole::Propose, "propose")],
@@ -1805,6 +1892,49 @@ mod tests {
         assert_eq!(profile["max_attempts"], 5);
         assert_eq!(profile["escalation_depth"], 0);
         assert_eq!(profile["advisor_consultations_per_attempt"], 2);
+    }
+
+    /// REQ-ACI-018: the built-in default is the same five-stage sequence
+    /// ACI8 already describes in prose (locate → plan → edit → verify →
+    /// classify), just also expressed as data.
+    #[test]
+    fn built_in_default_process_matches_the_documented_five_stage_sequence() {
+        let process = ProcessDefinition::built_in_default();
+        let names: Vec<&str> = process.stages.iter().map(|stage| stage.name.as_str()).collect();
+        assert_eq!(names, vec!["locate", "plan", "edit", "verify", "classify"]);
+        let kind_of = |name: &str| process.stages.iter().find(|s| s.name == name).unwrap().kind;
+        assert_eq!(kind_of("locate"), ProcessStageKind::Platform);
+        assert_eq!(kind_of("plan"), ProcessStageKind::Model);
+        assert_eq!(kind_of("edit"), ProcessStageKind::Model);
+        assert_eq!(kind_of("verify"), ProcessStageKind::Platform);
+        assert_eq!(kind_of("classify"), ProcessStageKind::Platform);
+    }
+
+    /// REQ-ACI-018: a profile without `process_ref` gets the built-in
+    /// default; a profile with `process_ref` gets the named process from the
+    /// same catalog, not the default.
+    #[test]
+    fn a_profile_resolves_its_named_process_or_falls_back_to_the_built_in_default() {
+        let named = ProcessDefinition {
+            id: "weak-model-cycle".into(),
+            version: 3,
+            stages: vec![ProcessStage { name: "locate".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new() }],
+        };
+        let catalog = DispatchCatalog {
+            profiles: Vec::new(),
+            deployments: Vec::new(),
+            runtimes: Vec::new(),
+            assignments: Vec::new(),
+            processes: vec![named.clone()],
+        };
+        let without_ref = profile("coding", 1, true, IsolationClass::Standard);
+        assert_eq!(catalog.process_for(&without_ref).into_owned(), ProcessDefinition::built_in_default());
+
+        let with_ref = AgentProfile { process_ref: Some("weak-model-cycle".into()), ..profile("coding", 1, true, IsolationClass::Standard) };
+        assert_eq!(catalog.process_for(&with_ref).into_owned(), named);
+
+        let dangling = AgentProfile { process_ref: Some("no-such-process".into()), ..profile("coding", 1, true, IsolationClass::Standard) };
+        assert_eq!(catalog.process_for(&dangling).into_owned(), ProcessDefinition::built_in_default(), "a dangling reference falls back defensively, though ordinary catalog writes cannot produce one");
     }
 
     #[test]
