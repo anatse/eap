@@ -1669,6 +1669,32 @@ impl AgentGateway {
         Ok(session)
     }
 
+    /// Park the exact proposal task that asked for clarification. This clears the active claim
+    /// and publishes its blocked status so the human can answer and start a fresh proposal task.
+    /// Replaying the input request is safe: an already-blocked task is a no-op.
+    async fn block_proposal_task_for_input(&self, repo_id: RepoId, session_id: Uuid, run_id: Uuid, subject: &str) -> Result<(), McpError> {
+        let run = self.agent_runs.get(run_id).await.map_err(Self::map_agent_run_error)?;
+        if run.repo_id != repo_id || run.subject != subject {
+            return Err(McpError::invalid_request("proposal run does not belong to this subject and repository", None));
+        }
+        let task_id = run.agent_task_id.ok_or_else(|| McpError::invalid_request("proposal run has no task", None))?;
+        let request = metadata::conversation::proposal_request_for_task(&self.db_pool, task_id)
+            .await.map_err(Self::map_conversation_error)?;
+        if request.as_ref().map(|request| request.session_id) != Some(session_id) {
+            return Err(McpError::invalid_request("proposal run does not carry a request for this conversation", None));
+        }
+        let task = self.owned_task(repo_id, task_id).await?;
+        match task.status {
+            AgentTaskStatus::InProgress => {
+                let blocked = self.agent_tasks.block(task_id, subject).await.map_err(Self::map_task_error)?;
+                self.publish_task_status_changed(&blocked, AgentTaskStatus::InProgress.as_str()).await;
+            }
+            AgentTaskStatus::Blocked => {}
+            _ => return Err(McpError::invalid_request("proposal task is not active", None)),
+        }
+        Ok(())
+    }
+
     /// Whether this run's own task is the proposal request of that session. A run writes into a
     /// conversation it does not own only through this link (`agent-authored-proposal`), never
     /// through anything it states about itself.
@@ -9364,6 +9390,7 @@ impl AgentGateway {
         let action_of = |event: &metadata::ConversationEvent| event.payload.get("action").and_then(serde_json::Value::as_str).map(str::to_owned);
         if let Some(existing) = events.iter().find(|event| event.client_event_id == params.client_event_id) {
             if action_of(existing).as_deref() == Some("proposal_input_needed") && existing.payload.get("agent_run_id").and_then(serde_json::Value::as_str) == Some(run.as_str()) {
+                self.block_proposal_task_for_input(repo_id, params.session_id, params.agent_run_id, &claims.subject).await?;
                 return Ok(Json(RequestProposalInputOutput { event_id: existing.id, run_outcome: "needs_input".into() }));
             }
             return Err(McpError::invalid_request("client_event_id was already used for another event", None));
@@ -9398,9 +9425,12 @@ impl AgentGateway {
             })
             .await
             .map_err(Self::map_conversation_error)?;
+        // Release the proposal task's active claim as a blocked task while a person supplies
+        // the missing scope. The event is durable first; a retry repairs this transition
+        // through the idempotent branch above if this write fails.
+        self.block_proposal_task_for_input(repo_id, params.session_id, params.agent_run_id, &claims.subject).await?;
         // A run that never reported `running` (the worker did, a test may not) goes through it:
         // `created` cannot complete.
-        let _ = self.agent_runs.transition(params.agent_run_id, &claims.subject, AgentRunStatus::Running, None, None, &metadata::AgentRunUsageReport::default()).await;
         if let Err(error) = self
             .agent_runs
             .transition(params.agent_run_id, &claims.subject, AgentRunStatus::Completed, Some("the conversation does not say enough to write a proposal; the questions are in it"), Some("needs_input"), &metadata::AgentRunUsageReport::default())

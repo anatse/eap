@@ -5975,6 +5975,10 @@ rules:
         assert_eq!(questions.as_array().unwrap().len(), 2, "the questions are in the conversation, typed as a request: {questions}");
         let (status, outcome): (String, Option<String>) = sqlx::query_as("SELECT status, outcome FROM agent_run WHERE id = $1").bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
         assert_eq!((status.as_str(), outcome.as_deref()), ("completed", Some("needs_input")));
+        let (task_status, claimed_by): (String, Option<String>) = sqlx::query_as(
+            "SELECT task.status, task.claimed_by FROM agent_task task JOIN agent_run run ON run.agent_task_id = task.id WHERE run.id = $1",
+        ).bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!((task_status.as_str(), claimed_by.as_deref()), ("blocked", None), "a request for human input must release the task claim");
         assert_eq!(proposal_merge_requests(&fixture).await, 0);
 
         // A retry returns the request already made, and the run that asked writes no proposal.
