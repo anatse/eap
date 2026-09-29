@@ -8900,7 +8900,10 @@ rules:
 
         // The branch moves after the approval: the text under it changes.
         write("openspec/changes/ctx-change/proposal.md", "# Proposal\nREWRITTEN-AFTER-APPROVAL\n");
-        write("crates/scope/src/lib.rs", "// SCOPE-AT-SNAPSHOT\n");
+        // The file the requirement names (`Источник:`) is large too, and the symbol the task names is
+        // *used* deep inside it: the excerpt must sit on that use, not on the head.
+        let pinned: String = (0..6_000).map(|n| if n == 0 { "// SCOPE-AT-SNAPSHOT\n".to_owned() } else if n == 3_000 { "let v = text_only_symbol; // PINNED-USE\n".to_owned() } else { format!("// pinned filler {n:05} padding padding padding\n") }).collect();
+        write("crates/scope/src/lib.rs", &pinned);
         // A file far larger than the pack takes (6000 lines, ~130 KB): the definition sits at
         // line 4001, nowhere near the head.
         let big: String = (0..6_000).map(|n| if n == 4_000 { "fn scope_symbol() {} // SYMBOL-DEF-FILE\n".to_owned() } else { format!("// filler line {n:05} padding padding padding\n") }).collect();
@@ -8911,6 +8914,9 @@ rules:
         let searched: String = (0..6_000).map(|n| if n == 5_000 { "pub fn text_only_symbol() {} // TEXT-DEF-FILE\n".to_owned() } else if n == 100 { "// text_only_symbol is mentioned in a comment\n".to_owned() } else { format!("// other line {n:05} padding padding padding\n") }).collect();
         write("crates/scope/src/searched.rs", &searched);
         write("vendor/dep/lib.rs", "pub fn text_only_symbol() {} // VENDOR-COPY\n");
+        // Two more whole-word uses at the same score: code must be shown before documentation.
+        write("crates/scope/src/user.rs", "let a = text_only_symbol(); // CODE-USE\n");
+        write("ARCHITECTURE.md", "The text_only_symbol is described here. DOC-USE\n");
         run_git(&["add", "."], dir).await;
         run_git(&["commit", "-m", "rewritten after approval"], dir).await;
         run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
@@ -8964,7 +8970,7 @@ rules:
         // content, read at the pack's source commit, before any model call; a
         // named file that does not exist is reported, not silently dropped.
         let scope = manifest["authoritative"]["edit_scope"].as_array().unwrap_or_else(|| panic!("no edit_scope in {manifest}"));
-        assert_eq!(scope.len(), 4, "{scope:?}");
+        assert_eq!(scope.len(), 6, "{scope:?}");
         // REQ-ACI-009: a symbol the task names is resolved through the code index to the file
         // that defines it -- exactly that symbol, not the index's substring neighbours.
         assert_eq!((scope[2]["path"].as_str(), scope[2]["found"].as_bool(), scope[2]["via"].as_str()), (Some("crates/scope/src/symbol_home.rs"), Some(true), Some("symbol:scope_symbol")), "{scope:?}");
@@ -8988,7 +8994,15 @@ rules:
         assert!(found["line_ranges"].as_array().unwrap().iter().any(|range| range[0].as_u64().unwrap() <= 5_001 && range[1].as_u64().unwrap() >= 5_001), "{found:?}");
         assert!(!scope.iter().any(|entry| entry["path"].as_str().unwrap_or_default().starts_with("vendor/")), "vendor/ must not be searched: {scope:?}");
         assert_eq!((scope[0]["path"].as_str(), scope[0]["found"].as_bool(), scope[0]["source_sha"].as_str()), (Some("crates/scope/src/lib.rs"), Some(true), Some(snapshot_sha.as_str())), "{scope:?}");
-        assert!(scope[0]["content"].as_str().unwrap().contains("SCOPE-AT-SNAPSHOT"), "{scope:?}");
+        // The file named by `Источник:` is large: the text search anchored a window on the line that
+        // uses the symbol, so the model sees that place and not the head of the file.
+        assert_eq!(scope[0]["via"], "source", "{scope:?}");
+        let pinned_excerpt = scope[0]["content"].as_str().unwrap();
+        assert!(pinned_excerpt.contains("PINNED-USE") && !pinned_excerpt.contains("SCOPE-AT-SNAPSHOT"), "the named file must be cut to the symbol's use, not shown from its head");
+        assert!(scope[0]["line_ranges"].as_array().unwrap().iter().any(|range| range[0].as_u64().unwrap() <= 3_001 && range[1].as_u64().unwrap() >= 3_001), "{scope:?}");
+        // Same score, so code comes before documentation, and both after the definition.
+        let order: Vec<&str> = scope.iter().map(|entry| entry["path"].as_str().unwrap()).collect();
+        assert_eq!(&order[3..], ["crates/scope/src/searched.rs", "crates/scope/src/user.rs", "ARCHITECTURE.md"], "{order:?}");
         assert_eq!((scope[1]["path"].as_str(), scope[1]["found"].as_bool()), (Some("missing/nowhere.rs"), Some(false)), "{scope:?}");
     }
 

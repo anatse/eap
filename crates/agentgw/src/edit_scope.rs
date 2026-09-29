@@ -152,36 +152,43 @@ pub struct Located {
 /// A line that defines the name (`fn name`, `struct name`, `class name` …) beats a line that
 /// uses it as a whole word, which beats a line that merely contains it inside a longer
 /// identifier. Ties break by path, so the same hits always give the same answer.
-pub fn locate(name: &str, hits: &[LineHit]) -> Vec<Located> {
+pub fn locate(name: &str, hits: &[LineHit], pinned: &[String]) -> Vec<Located> {
     use std::collections::BTreeMap;
-    // Per file: its lines with a score each. BTreeMap keeps paths sorted -- the tie-break.
+    // Per file: its lines with a score each. BTreeMap keeps paths sorted -- the last tie-break.
     let mut files: BTreeMap<&str, Vec<(u8, usize)>> = BTreeMap::new();
     for hit in hits {
         files.entry(hit.path.as_str()).or_default().push((line_score(name, &hit.text), hit.line));
     }
-    type ScoredLines = Vec<(u8, usize)>;
-    let mut ranked: Vec<(u8, &str, ScoredLines)> = files
-        .into_iter()
-        .map(|(path, mut lines)| {
-            // Best score first, then the earlier line.
-            lines.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            (lines[0].0, path, lines)
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    let best_lines = |mut lines: Vec<(u8, usize)>| -> (u8, Vec<usize>) {
+        // Best score first, then the earlier line.
+        lines.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let score = lines[0].0;
+        let mut kept: Vec<usize> = lines.into_iter().take(MAX_SEARCH_LINES_PER_FILE).map(|(_, line)| line).collect();
+        kept.sort_unstable();
+        (score, kept)
+    };
+    // The files the task's own requirements name lead, whatever the search scored in them, and
+    // they do not use up one of the places for other files.
+    let mut located: Vec<Located> = Vec::new();
+    for path in pinned {
+        if let Some(lines) = files.remove(path.as_str()) {
+            located.push(Located { path: path.clone(), lines: best_lines(lines).1 });
+        }
+    }
+    let mut ranked: Vec<(u8, &str, Vec<usize>)> = files.into_iter().map(|(path, lines)| { let (score, kept) = best_lines(lines); (score, path, kept) }).collect();
+    // Score, then code before documentation, then path.
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(is_documentation(a.1).cmp(&is_documentation(b.1))).then(a.1.cmp(b.1)));
     // A name inside longer identifiers only counts when the name appears nowhere on its own.
     if ranked.first().is_some_and(|best| best.0 >= 2) {
         ranked.retain(|entry| entry.0 >= 2);
     }
-    ranked
-        .into_iter()
-        .take(MAX_SEARCH_FILES_PER_SYMBOL)
-        .map(|(_, path, lines)| {
-            let mut kept: Vec<usize> = lines.into_iter().take(MAX_SEARCH_LINES_PER_FILE).map(|(_, line)| line).collect();
-            kept.sort_unstable();
-            Located { path: path.to_owned(), lines: kept }
-        })
-        .collect()
+    located.extend(ranked.into_iter().take(MAX_SEARCH_FILES_PER_SYMBOL).map(|(_, path, lines)| Located { path: path.to_owned(), lines }));
+    located
+}
+
+/// Prose and configuration mention a name far more often than they define anything worth editing.
+fn is_documentation(path: &str) -> bool {
+    matches!(path.rsplit('.').next(), Some("md" | "txt" | "rst" | "adoc" | "yaml" | "yml" | "json" | "toml" | "lock" | "csv"))
 }
 
 /// 3: the line defines `name`; 2: `name` stands as a whole word; 1: only inside a longer identifier.
@@ -332,7 +339,7 @@ mod tests {
             hit("b/longer.rs", 1, "fn publish_explore_result_v2() {}"),
             hit("c/defines.rs", 40, "    pub async fn publish_explore_result(&self) {"),
         ];
-        let located = locate("publish_explore_result", &hits);
+        let located = locate("publish_explore_result", &hits, &[]);
         assert_eq!(located.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["c/defines.rs", "a/uses.rs"]);
         assert_eq!(located[0].lines, vec![40]);
     }
@@ -340,14 +347,14 @@ mod tests {
     #[test]
     fn when_nothing_is_a_whole_word_the_substring_hits_are_all_there_is() {
         let hits = [hit("x.rs", 2, "fn model_id_of() {}"), hit("y.rs", 0, "let a_model_id_b = 1;")];
-        let located = locate("model_id", &hits);
+        let located = locate("model_id", &hits, &[]);
         assert_eq!(located.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["x.rs", "y.rs"]);
     }
 
     #[test]
     fn the_definition_kinds_of_the_languages_in_the_repository_are_recognised() {
         for line in ["struct Foo {", "pub(crate) enum Foo", "trait Foo:", "const Foo: u8 = 1;", "export const Foo = () =>", "export function Foo(", "class Foo:", "def Foo(", "interface Foo {", "type Foo = u8;", "macro_rules! Foo {"] {
-            let located = locate("Foo", &[hit("other.rs", 9, "let x = Foo;"), hit("def.rs", 3, line)]);
+            let located = locate("Foo", &[hit("other.rs", 9, "let x = Foo;"), hit("def.rs", 3, line)], &[]);
             assert_eq!(located[0].path, "def.rs", "{line} must count as a definition");
         }
     }
@@ -359,7 +366,7 @@ mod tests {
         for extra in 0..6 {
             hits.push(hit("f0.rs", 100 + extra, "name();"));
         }
-        let located = locate("name", &hits);
+        let located = locate("name", &hits, &[]);
         assert_eq!(located.len(), MAX_SEARCH_FILES_PER_SYMBOL);
         assert_eq!(located[0].path, "f9.rs", "the file with the definition leads");
         let f0 = located.iter().find(|l| l.path == "f0.rs").expect("f0 is the next by path among equal uses");
@@ -367,8 +374,34 @@ mod tests {
     }
 
     #[test]
+    fn at_equal_score_code_comes_before_documentation() {
+        let hits = [hit("ARCHITECTURE.md", 4, "the model_id is stored"), hit("docs/x.yaml", 1, "model_id: a"), hit("src/a.rs", 9, "let m = model_id;")];
+        let located = locate("model_id", &hits, &[]);
+        assert_eq!(located.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["src/a.rs", "ARCHITECTURE.md", "docs/x.yaml"]);
+    }
+
+    /// A file the task's own requirement names is the file being edited: what the search finds inside
+    /// it is shown even when the search finds better-scored lines elsewhere, and it does not use up one
+    /// of the places for other files.
+    #[test]
+    fn a_pinned_file_is_always_located_and_does_not_count_against_the_cap() {
+        let mut hits: Vec<LineHit> = (0..5).map(|n| hit(&format!("a{n}.rs"), 1, "fn name() {}")).collect();
+        hits.push(hit("crates/z/pinned.rs", 700, "let v = name;"));
+        let located = locate("name", &hits, &["crates/z/pinned.rs".to_owned()]);
+        assert_eq!(located[0].path, "crates/z/pinned.rs", "pinned files lead");
+        assert_eq!(located[0].lines, vec![700]);
+        assert_eq!(located.len(), 1 + MAX_SEARCH_FILES_PER_SYMBOL, "the cap counts the other files only");
+    }
+
+    #[test]
+    fn a_pinned_file_the_search_did_not_hit_is_not_invented() {
+        let located = locate("name", &[hit("a.rs", 1, "fn name() {}")], &["never/hit.rs".to_owned()]);
+        assert_eq!(located.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["a.rs"]);
+    }
+
+    #[test]
     fn no_hits_locate_nothing() {
-        assert!(locate("x", &[]).is_empty());
+        assert!(locate("x", &[], &[]).is_empty());
     }
 
     #[test]
