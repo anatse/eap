@@ -220,6 +220,8 @@ pub enum HarnessEvent {
     MergeRequestOpened { id: String, commit: String },
     NoOp { reason: String },
     StageSkipped { stage: String, reason: String },
+    PlanAccepted { places: usize },
+    PlanInvalid { problems: Vec<String> },
     Finished { outcome: String },
     /// One explore tool call with its arguments and how many sources it
     /// actually returned -- the trace a reader needs to see that the answer
@@ -777,6 +779,9 @@ pub struct Worker {
     config: WorkerConfig,
     model: OpenAiCompatibleAdapter,
     mcp: McpBridge,
+    /// The area the platform found for this task (REQ-ACI-009), filled when the context is fetched;
+    /// the plan stage checks a plan against it (REQ-ACI-010).
+    scope_paths: Vec<String>,
     /// Tests read the harness events back instead of scraping stdout.
     #[cfg(test)]
     sink: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
@@ -790,6 +795,7 @@ impl Worker {
             config,
             model,
             mcp,
+            scope_paths: Vec::new(),
             #[cfg(test)]
             sink: None,
         })
@@ -1422,10 +1428,56 @@ struct CodingStages<'a> {
     verified: bool,
 }
 
-/// Skill variants this worker can turn into a prompt today. A `model` stage
-/// naming none of them has nothing to run yet and is skipped visibly: `plan`
-/// arrives with task 4.2, and registering its skill here is all it takes.
-const RUNNABLE_STAGE_SKILLS: &[&str] = &["edit"];
+/// Skill variants this worker can turn into a prompt today. A `model` stage naming none of them
+/// has nothing to run and is skipped visibly; registering a skill here is all a new one takes.
+const RUNNABLE_STAGE_SKILLS: &[&str] = &["plan", "edit"];
+
+/// What the `plan` stage asks of the model (REQ-ACI-010): a structured list of places, nothing else.
+const PLAN_STAGE_INSTRUCTION: &str = "Before any edit, write the plan of this task. Reply with ONLY a JSON array; each element is an object with exactly three string fields: \"file\" (a path that exists in the repository, relative to it), \"symbol\" (a function, type or constant that already exists in that file, where the change is made or next to which code is added) and \"change\" (one sentence: what to change there). Use only files from the context above. Do not split the task, do not change its wording, do not add other fields. At most 8 places.";
+
+/// Reads files of the checkout for the platform's check of a plan.
+struct WorkspaceView<'a>(&'a Worker);
+
+impl agent_controller_core::plan::SourceView for WorkspaceView<'_> {
+    fn read(&self, file: &str) -> Option<String> {
+        let path = self.0.safe_path(file).ok()?;
+        std::fs::read_to_string(path).ok()
+    }
+}
+
+impl CodingStages<'_> {
+    /// REQ-ACI-008/010: ask the model for a plan without tools, let the platform check it against
+    /// the area it found, and only then let the edit stage run. An unverifiable plan ends the
+    /// attempt with the class `plan_invalid` in its error, never an edit on a guess.
+    async fn plan_stage(&mut self) -> Result<StageFlow> {
+        use agent_controller_core::plan::{check_plan, parse_plan, PlanProblem};
+        let mut asked = self.messages.clone();
+        asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
+        let turn = self.worker.model.stream_chat(&asked, &[], None).await?;
+        self.total_usage = turn.usage.or(self.total_usage.take());
+        if !turn.text.is_empty() {
+            self.worker.emit(HarnessEvent::ModelText { text: turn.text.clone() });
+        }
+        let problems: Vec<PlanProblem> = match parse_plan(&turn.text) {
+            Err(problem) => vec![problem],
+            Ok(places) => {
+                let problems = check_plan(&places, &self.worker.scope_paths, &WorkspaceView(self.worker));
+                if problems.is_empty() {
+                    self.worker.emit(HarnessEvent::PlanAccepted { places: places.len() });
+                    // The edit stage sees the plan the platform verified, not the model's raw reply.
+                    self.messages.push(json!({ "role": "assistant", "content": serde_json::to_string(&places)? }));
+                    self.messages.push(json!({ "role": "user", "content": "The platform checked this plan: every file and symbol exists inside the area found for the task. Carry it out place by place with workspace__edit_file, and change nothing outside these places." }));
+                    return Ok(StageFlow::Continue);
+                }
+                problems
+            }
+        };
+        let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        self.worker.emit(HarnessEvent::PlanInvalid { problems: problems.clone() });
+        bail!("plan_invalid: {}", problems.join("; "))
+    }
+}
+
 
 impl agent_controller_core::stages::StageHost for CodingStages<'_> {
     type Error = anyhow::Error;
@@ -1456,12 +1508,15 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
     }
 
     async fn model(&mut self, stage: &agent_controller_core::ProcessStage) -> Result<StageFlow> {
-        if !stage.skills.iter().any(|skill| RUNNABLE_STAGE_SKILLS.contains(&skill.as_str())) {
+        let Some(skill) = stage.skills.iter().find(|skill| RUNNABLE_STAGE_SKILLS.contains(&skill.as_str())) else {
             self.worker.emit(HarnessEvent::StageSkipped {
                 stage: stage.name.clone(),
-                reason: "no runnable skill variant for this stage yet".into(),
+                reason: "no runnable skill variant for this stage".into(),
             });
             return Ok(StageFlow::Continue);
+        };
+        if skill == "plan" {
+            return self.plan_stage().await;
         }
         for round in 0..MAX_MODEL_ROUNDS {
             self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
@@ -1597,6 +1652,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
     use std::path::PathBuf;
+    use serde_json::json;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
@@ -1909,6 +1965,103 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// A model server that answers the next request with the next reply (one SSE stream each) and
+    /// counts the requests it got, so a test can tell "the model was called" from "was not".
+    async fn mock_model(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::AsyncReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                // Read the whole request (headers, then the body its Content-Length announces).
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(read) = socket.read(&mut chunk).await {
+                    if read == 0 { break }
+                    request.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                        let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                        if request.len() >= end + 4 + length { break }
+                    }
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{"content": reply}}]}));
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, hits)
+    }
+
+    fn worker_talking_to(workspace: PathBuf, model_url: &str) -> Worker {
+        let mut worker = worker_with_check_stages(workspace, Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
+        worker.config.model_url = model_url.to_owned();
+        worker.model = OpenAiCompatibleAdapter::new(&worker.config).unwrap();
+        worker
+    }
+
+    fn plan_and_edit() -> agent_controller_core::ProcessDefinition {
+        use agent_controller_core::ProcessStageKind::Model;
+        process_of(vec![stage_of("plan", Model, &["plan"]), stage_of("edit", Model, &["edit"])])
+    }
+
+    /// REQ-ACI-008/010: the edit stage does not start on a plan the platform cannot verify. The
+    /// model is asked exactly once -- for the plan -- and the run ends with the class in its error.
+    #[tokio::test]
+    async fn a_plan_naming_a_symbol_the_file_lacks_is_refused_and_the_edit_stage_never_runs() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = unique_workspace("plan-invalid");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/a.rs"), "fn real() {}\n").unwrap();
+        let plan = r#"[{"file":"src/a.rs","symbol":"ghost_function","change":"rename it"}]"#;
+        let (url, hits) = mock_model(vec![plan.to_owned(), "the edit stage must not ask for this".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.scope_paths = vec!["src/a.rs".into()];
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages { worker: &mut worker, messages: vec![json!({"role":"user","content":"task"})], tools: Vec::new(), total_usage: None, changed: false, verified: false };
+
+        let error = run_stages(&plan_and_edit(), &mut host).await.unwrap_err();
+
+        let text = format!("{error:?}");
+        assert!(text.contains("plan_invalid") && text.contains("ghost_function"), "{text}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "only the plan was asked for");
+        let seen = events.lock().unwrap().clone();
+        assert!(seen.iter().any(|e| e["event"] == "plan_invalid"), "{seen:?}");
+        assert!(!seen.iter().any(|e| e["event"] == "model_turn_started"), "the edit loop must not have started: {seen:?}");
+        assert!(!host.changed);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_verified_plan_is_handed_to_the_edit_stage() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = unique_workspace("plan-valid");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/a.rs"), "fn real() {}\n").unwrap();
+        let plan = r#"{"places":[{"file":"src/a.rs","symbol":"real","change":"make it return 1"}]}"#;
+        let (url, hits) = mock_model(vec![plan.to_owned(), "nothing more to do".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.scope_paths = vec!["src/a.rs".into()];
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages { worker: &mut worker, messages: vec![json!({"role":"user","content":"task"})], tools: Vec::new(), total_usage: None, changed: false, verified: false };
+
+        let trace = run_stages(&plan_and_edit(), &mut host).await.unwrap();
+
+        assert_eq!(trace.ran, ["plan", "edit"]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "one request for the plan, one for the edit stage");
+        let handed = host.messages.iter().map(|m| m["content"].to_string()).collect::<Vec<_>>().join("\n");
+        assert!(handed.contains("make it return 1") && handed.contains("src/a.rs"), "the edit stage must see the verified plan: {handed}");
+        let seen = events.lock().unwrap().clone();
+        assert!(seen.iter().any(|e| e["event"] == "plan_accepted" && e["places"] == 1), "{seen:?}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     /// A `model` stage none of whose skill variants the worker can run yet is skipped
     /// visibly and never reaches the model (the test worker's model URL is unreachable,
     /// so a call would fail the run).
@@ -1921,11 +2074,11 @@ mod tests {
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         worker.sink = Some(events.clone());
         let mut host = CodingStages { worker: &mut worker, messages: Vec::new(), tools: Vec::new(), total_usage: None, changed: false, verified: false };
-        let trace = run_stages(&process_of(vec![stage_of("plan", Model, &["plan"])]), &mut host).await.unwrap();
-        assert_eq!(trace.ran, ["plan"]);
+        let trace = run_stages(&process_of(vec![stage_of("second-look", Model, &["review"])]), &mut host).await.unwrap();
+        assert_eq!(trace.ran, ["second-look"]);
         assert!(!host.changed && host.messages.is_empty());
         let seen = events.lock().unwrap().clone();
-        assert!(seen.iter().any(|event| event["event"] == "stage_skipped" && event["stage"] == "plan"), "{seen:?}");
+        assert!(seen.iter().any(|event| event["event"] == "stage_skipped" && event["stage"] == "second-look"), "{seen:?}");
         fs::remove_dir_all(workspace).unwrap();
     }
 
