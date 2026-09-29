@@ -3094,7 +3094,8 @@ impl AgentGateway {
                     .filter(|hit| edit_scope::repository_relative(&hit.path))
                     .map(|hit| edit_scope::LineHit { path: hit.path, line: hit.line, text: hit.text })
                     .collect();
-                for located in edit_scope::locate(&name, &hits) {
+                let pinned: Vec<String> = wanted.iter().map(|(path, _, _)| path.clone()).collect();
+                for located in edit_scope::locate(&name, &hits, &pinned) {
                     match wanted.iter_mut().find(|(path, _, _)| *path == located.path) {
                         Some((_, _, anchors)) => anchors.extend(located.lines),
                         None => wanted.push((located.path, format!("search:{name}"), located.lines)),
