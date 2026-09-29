@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -41,6 +41,13 @@ pub struct ScenarioTaskBinding {
     pub required: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScenarioTaskExecution {
+    pub binding: ScenarioTaskBinding,
+    /// The bound task and its dependencies, in repository task graph order.
+    pub tasks: Vec<RepositoryTask>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskBindingStatus {
     NotRequired,
@@ -56,6 +63,14 @@ pub enum TaskBindingError {
     InvalidGraph(String),
     #[error("implementation SHA must be a full 40- or 64-character hexadecimal object id")]
     InvalidSha,
+    #[error("scenario verification declaration was not found")]
+    VerificationNotFound,
+    #[error("scenario verification declaration is not required")]
+    VerificationNotRequired,
+    #[error("scenario verification declaration is ambiguous")]
+    AmbiguousVerification,
+    #[error("scenario verification has no resolved repository task: {0:?}")]
+    UnresolvedVerification(TaskBindingStatus),
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,6 +276,62 @@ pub fn bind_scenario_tasks(
         }
     }
     Ok(bindings)
+}
+
+/// Select a required scenario verification and its task dependency closure from
+/// the repository task graph supplied for the same implementation SHA.
+pub fn select_scenario_tasks(
+    capability: &Capability,
+    task_graph: &[u8],
+    implementation_sha: &str,
+    requirement_id: &str,
+    scenario_key: &str,
+    verification_context: &str,
+) -> Result<ScenarioTaskExecution, TaskBindingError> {
+    let bindings = bind_scenario_tasks(capability, task_graph, implementation_sha)?;
+    let matches: Vec<_> = bindings
+        .into_iter()
+        .filter(|binding| {
+            binding.requirement_id == requirement_id
+                && binding.scenario_key == scenario_key
+                && binding.context.as_deref() == Some(verification_context)
+        })
+        .collect();
+    let binding = match matches.as_slice() {
+        [] => return Err(TaskBindingError::VerificationNotFound),
+        [binding] => binding.clone(),
+        _ => return Err(TaskBindingError::AmbiguousVerification),
+    };
+    if !binding.required {
+        return Err(TaskBindingError::VerificationNotRequired);
+    }
+    if binding.status != TaskBindingStatus::Resolved {
+        return Err(TaskBindingError::UnresolvedVerification(binding.status));
+    }
+    let task_id = binding
+        .task_id
+        .as_deref()
+        .ok_or(TaskBindingError::UnresolvedVerification(binding.status))?;
+    let graph = parse_repository_task_graph(task_graph).map_err(TaskBindingError::InvalidGraph)?;
+    let mut included = BTreeSet::new();
+    included.insert(task_id.to_owned());
+    loop {
+        let previous_count = included.len();
+        for task in &graph.tasks {
+            if included.contains(&task.id) {
+                included.extend(task.depends_on.iter().cloned());
+            }
+        }
+        if included.len() == previous_count {
+            break;
+        }
+    }
+    let tasks = graph
+        .tasks
+        .into_iter()
+        .filter(|task| included.contains(&task.id))
+        .collect();
+    Ok(ScenarioTaskExecution { binding, tasks })
 }
 
 fn scenario_key(

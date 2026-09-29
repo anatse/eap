@@ -3355,7 +3355,16 @@ impl AgentGateway {
             tracing::warn!(error = %e, job_name, "failed to delete the finished validation Job (ttlSecondsAfterFinished will still clean it up)");
         }
 
-        Ok(ValidateProposedChangeOutput { succeeded: outcome == "completed", outcome: outcome.to_string(), logs: truncated_logs, sandbox_profile: sandbox_profile.to_string() })
+        Ok(ValidateProposedChangeOutput {
+            succeeded: outcome == "completed",
+            outcome: outcome.to_string(),
+            logs: truncated_logs,
+            sandbox_profile: sandbox_profile.to_string(),
+            implementation_sha: None,
+            check_context: None,
+            evidence_url: None,
+            task_id: None,
+        })
     }
 
     /// NF-20: a real, macro-maintained enumeration of every registered
@@ -3452,6 +3461,14 @@ struct ValidationCommand {
     command: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct AcceptanceEvidence {
+    requirement_id: String,
+    scenario_key: String,
+    verification_context: String,
+    task_id: String,
+}
+
 /// Parse and topologically order the repository-owned task graph. The gateway
 /// only validates the stable platform contract; command meaning remains in
 /// the repository and is executed by the isolated runner.
@@ -3467,6 +3484,17 @@ fn parse_validation_task_graph(bytes: &[u8]) -> Result<Vec<ValidationCommand>, S
             })
             .collect()
     })
+}
+
+fn valid_acceptance_spec_path(path: &str, capability_id: &str) -> bool {
+    let segments: Vec<_> = path.split('/').collect();
+    match segments.as_slice() {
+        ["openspec", "specs", capability, "spec.md"] => *capability == capability_id,
+        ["openspec", "changes", change, "specs", capability, "spec.md"] => {
+            spec::is_valid_slug(change) && *capability == capability_id
+        }
+        _ => false,
+    }
 }
 
 fn validation_commands_script(commands: &[ValidationCommand]) -> String {
@@ -3499,6 +3527,84 @@ fn validation_shell_command(command: &[String]) -> String {
 #[cfg(test)]
 fn validation_command_script(command: &[String]) -> String {
     validation_commands_script(&[ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: command.to_vec() }])
+}
+
+#[cfg(test)]
+mod required_acceptance_runner_tests {
+    use super::*;
+
+    const SPEC: &str = include_str!(
+        "../../../openspec/changes/spec-driven-acceptance-execution/specs/acceptance-scenario-execution/spec.md"
+    );
+    const TASKS: &[u8] = include_bytes!("../../spec/tests/fixtures/acceptance-repo/.platform/tasks.yaml");
+
+    #[test]
+    fn runner_script_contains_only_the_required_scenario_task_from_repository_artifacts(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let untrusted_annotation = SPEC.replace(
+            "command=cargo test --locked -p spec",
+            "command=touch /tmp/verify-injected",
+        );
+        let capability = spec::parse("acceptance-scenario-execution", &untrusted_annotation)?;
+        let bindings = spec::bind_scenario_tasks(
+            &capability,
+            TASKS,
+            "0123456789abcdef0123456789abcdef01234567",
+        )?;
+        let binding = bindings
+            .iter()
+            .find(|binding| binding.requirement_id == "REQ-ASE-001" && binding.required)
+            .ok_or("required fixture binding is missing")?;
+        let execution = spec::select_scenario_tasks(
+            &capability,
+            TASKS,
+            "0123456789abcdef0123456789abcdef01234567",
+            &binding.requirement_id,
+            &binding.scenario_key,
+            binding
+                .context
+                .as_deref()
+                .ok_or("required binding has no context")?,
+        )?;
+        let selected: Vec<_> = execution
+            .tasks
+            .into_iter()
+            .map(|task| ValidationCommand {
+                id: task.id,
+                task_type: task.task_type,
+                command: task.command,
+            })
+            .collect();
+
+        let script = validation_commands_script(&selected);
+        assert!(script.contains("TASK_RESULT id=%s type=%s status=started"));
+        assert!(script.contains("'cargo' 'test' '--locked' '-p' 'spec'"));
+        assert!(!script.contains("unrelated-check"));
+        assert!(!script.contains("cargo clippy"));
+        assert!(!script.contains("touch /tmp/verify-injected"));
+        assert!(!script.contains("verify: context="));
+        Ok(())
+    }
+
+    #[test]
+    fn acceptance_spec_path_is_limited_to_capability_locations() {
+        assert!(valid_acceptance_spec_path(
+            "openspec/specs/acceptance-scenario-execution/spec.md",
+            "acceptance-scenario-execution"
+        ));
+        assert!(valid_acceptance_spec_path(
+            "openspec/changes/spec-driven-acceptance-execution/specs/acceptance-scenario-execution/spec.md",
+            "acceptance-scenario-execution"
+        ));
+        assert!(!valid_acceptance_spec_path(
+            "openspec/changes/../spec.md",
+            "acceptance-scenario-execution"
+        ));
+        assert!(!valid_acceptance_spec_path(
+            "openspec/specs/other-capability/spec.md",
+            "acceptance-scenario-execution"
+        ));
+    }
 }
 
 /// Stable UI destination for a validation result after its Kubernetes Job is
@@ -4847,6 +4953,29 @@ pub struct ValidateProposedChangeParams {
     pub prompt_hash: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RunRequiredAcceptanceParams {
+    pub repo_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
+    /// Branch/tag short name or a raw commit SHA. The resolved SHA is
+    /// recorded and used to load both the specification and task graph.
+    #[serde(default)]
+    pub r#ref: String,
+    pub image: String,
+    /// Exact OpenSpec spec path in the selected commit. Supported locations
+    /// are the canonical capability spec and a change's capability delta.
+    pub spec_path: String,
+    pub capability_id: String,
+    pub requirement_id: String,
+    pub scenario_key: String,
+    pub verification_context: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ValidateProposedChangeOutput {
     pub succeeded: bool,
@@ -4860,6 +4989,18 @@ pub struct ValidateProposedChangeOutput {
     /// Job. This makes the isolation level visible to an agent and to the
     /// resulting `agent/validate` Check Run.
     pub sandbox_profile: String,
+    /// Exact immutable commit checked by the validation Job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implementation_sha: Option<String>,
+    /// Check Run context that identifies the validation evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_context: Option<String>,
+    /// Stable commit URL for the bounded validation evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_url: Option<String>,
+    /// Repository task selected by the required scenario declaration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 /// NF-23: one file operation inside a `propose_file_change` call.
@@ -6229,7 +6370,7 @@ pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope)
         "get_working_agreement",
         "get_context_pack", "get_checkpoint", "list_checkpoints", "list_agent_runs",
         "get_agent_run", "transition_agent_run", "create_checkpoint",
-        "propose_file_change", "open_merge_request", "validate_proposed_change",
+        "propose_file_change", "open_merge_request", "validate_proposed_change", "run_required_acceptance",
         "record_decision", "list_open_tasks", "claim_task", "complete_task", "mark_ready",
     ];
     let base = pilot_agent_run_scope(repo_id, caller);
@@ -6771,7 +6912,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
     "publish_explore_result", "get_tool_skills", "get_conversation_history",
     "request_clarification", "submit_proposal", "request_proposal_input",
-    "validate_proposed_change", "resolve_task_references",
+    "validate_proposed_change", "run_required_acceptance", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
     "submit_review", "get_diff", "list_comments", "list_review_task_history", "transition_review_task", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
@@ -7775,6 +7916,86 @@ impl AgentGateway {
         }))
     }
 
+    /// Run one required OpenSpec scenario's repository-declared task at the
+    /// resolved commit SHA and preserve its bounded Check Run evidence.
+    #[tool(
+        name = "run_required_acceptance",
+        description = "Run one required OpenSpec scenario's repository-declared task at an exact commit in the isolated Kubernetes validation Job"
+    )]
+    async fn run_required_acceptance(
+        &self,
+        Parameters(params): Parameters<RunRequiredAcceptanceParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ValidateProposedChangeOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(
+            &claims,
+            repo_id,
+            Action::Write,
+            "run_required_acceptance",
+            None,
+        )
+        .await?;
+        self.validate_agent_run(
+            repo_id,
+            params.agent_run_id,
+            &claims.subject,
+            claims.agent_scope.agent_run_id,
+        )
+        .await?;
+        if let Some(agent_run_id) = params.agent_run_id {
+            self.enforce_run_policy(
+                agent_run_id,
+                &claims.subject,
+                "run_required_acceptance",
+                &[],
+                false,
+                false,
+                false,
+            )
+            .await?;
+        }
+        let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let (commands, evidence) = self.resolve_required_acceptance_commands(
+            repo_id,
+            &sha,
+            &params.spec_path,
+            &params.capability_id,
+            &params.requirement_id,
+            &params.scenario_key,
+            &params.verification_context,
+        )
+        .await?;
+        let check_context = format!(
+            "acceptance/{}/{}",
+            evidence.scenario_key, evidence.verification_context
+        );
+        let meta = ProvenanceMeta {
+            model_id: params.model_id.clone(),
+            session_id: Self::session_id_header(&parts),
+            prompt_hash: params.prompt_hash.clone(),
+            agent_run_id: params.agent_run_id,
+            ..Default::default()
+        };
+        self.run_validation_with_commands(
+            repo_id,
+            sha,
+            &params.image,
+            &[],
+            None,
+            &claims.subject,
+            kind,
+            "run_required_acceptance",
+            &meta,
+            Some(commands),
+            &check_context,
+            Some(evidence),
+        )
+        .await
+        .map(Json)
+    }
+
     /// Phase 7, 7F (`ARCHITECTURE.md` §4.13's Ephemeral Agent Workspace:
     /// "An agent gets a sandbox to validate a proposed change... before
     /// opening an MR, and it touches nothing shared"). A real,
@@ -7848,6 +8069,90 @@ impl AgentGateway {
         }
     }
 
+    async fn resolve_required_acceptance_commands(
+        &self,
+        repo_id: RepoId,
+        sha: &common::Oid,
+        spec_path: &str,
+        capability_id: &str,
+        requirement_id: &str,
+        scenario_key: &str,
+        verification_context: &str,
+    ) -> Result<(Vec<ValidationCommand>, AcceptanceEvidence), McpError> {
+        if !spec::is_valid_slug(capability_id)
+            || !valid_acceptance_spec_path(spec_path, capability_id)
+        {
+            return Err(McpError::invalid_request(
+                "spec_path must identify this capability's canonical spec or a change spec",
+                None,
+            ));
+        }
+        let spec_bytes = self
+            .git_backend
+            .read_blob_at_path(repo_id, sha.clone(), spec_path)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to read {spec_path}: {error}"), None)
+            })?
+            .ok_or_else(|| {
+                McpError::invalid_request(
+                    format!("specification {spec_path} does not exist at the requested commit"),
+                    None,
+                )
+            })?;
+        let spec_text = String::from_utf8(spec_bytes).map_err(|error| {
+            McpError::invalid_request(format!("{spec_path} is not UTF-8: {error}"), None)
+        })?;
+        let capability = spec::parse(capability_id, &spec_text)
+            .map_err(|error| McpError::invalid_request(format!("invalid {spec_path}: {error}"), None))?;
+        let tasks_path = ".platform/tasks.yaml";
+        let task_graph = self
+            .git_backend
+            .read_blob_at_path(repo_id, sha.clone(), tasks_path)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to read {tasks_path}: {error}"), None)
+            })?
+            .ok_or_else(|| {
+                McpError::invalid_request(
+                    format!("{tasks_path} does not exist at the requested commit"),
+                    None,
+                )
+            })?;
+        let execution = spec::select_scenario_tasks(
+            &capability,
+            &task_graph,
+            sha.as_str(),
+            requirement_id,
+            scenario_key,
+            verification_context,
+        )
+        .map_err(|error| McpError::invalid_request(error.to_string(), None))?;
+        let task_id = execution
+            .binding
+            .task_id
+            .clone()
+            .ok_or_else(|| McpError::invalid_request("scenario has no resolved task", None))?;
+        let commands = execution
+            .tasks
+            .into_iter()
+            .map(|task| ValidationCommand {
+                id: task.id,
+                task_type: task.task_type,
+                command: task.command,
+            })
+            .collect();
+        Ok((
+            commands,
+            AcceptanceEvidence {
+                requirement_id: requirement_id.to_string(),
+                scenario_key: scenario_key.to_string(),
+                verification_context: verification_context.to_string(),
+                task_id,
+            },
+        ))
+    }
+
     /// NF-24: the real allowlist-enforcement + job-running +
     /// outcome-recording logic `validate_proposed_change` itself uses,
     /// factored out so `apps/server`'s own automatic-trigger consumer
@@ -7873,6 +8178,39 @@ impl AgentGateway {
         action: &str,
         meta: &ProvenanceMeta,
     ) -> Result<ValidateProposedChangeOutput, McpError> {
+        self.run_validation_with_commands(
+            repo_id,
+            sha,
+            image,
+            command,
+            _timeout_seconds,
+            subject,
+            kind,
+            action,
+            meta,
+            None,
+            "agent/validate",
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_validation_with_commands(
+        &self,
+        repo_id: RepoId,
+        sha: common::Oid,
+        image: &str,
+        command: &[String],
+        _timeout_seconds: Option<u64>,
+        subject: &str,
+        kind: auth::pat::TokenKind,
+        action: &str,
+        meta: &ProvenanceMeta,
+        selected_commands: Option<Vec<ValidationCommand>>,
+        check_context: &str,
+        acceptance: Option<AcceptanceEvidence>,
+    ) -> Result<ValidateProposedChangeOutput, McpError> {
         if !image_is_allowed(image, &self.image_allowlist) {
             return Err(McpError::invalid_request(format!("image {image:?} is not on the configured validation image allowlist"), None));
         }
@@ -7896,9 +8234,10 @@ impl AgentGateway {
         let _validation_slot = try_acquire_validation_slot(&self.validation_in_flight, subject)
             .ok_or_else(|| McpError::invalid_request("a validation is already running for this principal; wait for it to finish before starting another", None))?;
         let clone_url = self.git_clone_url(repo_id).await?;
-        let commands = self
-            .resolve_validation_commands(repo_id, &sha, command)
-            .await?;
+        let commands = match selected_commands {
+            Some(commands) => commands,
+            None => self.resolve_validation_commands(repo_id, &sha, command).await?,
+        };
 
         // A fresh, minutes-lived credential for this one job -- never
         // the caller's own longer-lived PAT, which would otherwise sit
@@ -7919,7 +8258,23 @@ impl AgentGateway {
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
 
-        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), image, &commands, &sandbox_profile).await;
+        let mut result = self
+            .run_validation_job(
+                &clone_url,
+                &job_pat.token,
+                sha.as_str(),
+                image,
+                &commands,
+                &sandbox_profile,
+            )
+            .await;
+        let target_url = validation_target_url(repo_id, &sha);
+        if let Ok(output) = &mut result {
+            output.implementation_sha = Some(sha.to_string());
+            output.check_context = Some(check_context.to_string());
+            output.evidence_url = Some(target_url.clone());
+            output.task_id = acceptance.as_ref().map(|evidence| evidence.task_id.clone());
+        }
 
         if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id, subject).await {
             tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
@@ -7947,12 +8302,28 @@ impl AgentGateway {
         // validation Job that already ran.
         let (check_status, check_conclusion) = validation_outcome_to_check(&outcome);
         let details = match &result {
-            Ok(output) => serde_json::json!({ "outcome": outcome, "sandbox_profile": output.sandbox_profile, "logs": output.logs }),
-            Err(_) => serde_json::json!({ "outcome": outcome }),
+            Ok(output) => {
+                let mut details = serde_json::json!({
+                    "outcome": outcome,
+                    "sandbox_profile": output.sandbox_profile,
+                    "logs": output.logs,
+                    "implementation_sha": sha.to_string()
+                });
+                if let Some(evidence) = &acceptance {
+                    details["requirement_id"] = serde_json::json!(evidence.requirement_id);
+                    details["scenario_key"] = serde_json::json!(evidence.scenario_key);
+                    details["verification_context"] = serde_json::json!(evidence.verification_context);
+                    details["task_id"] = serde_json::json!(evidence.task_id);
+                }
+                details
+            }
+            Err(_) => serde_json::json!({
+                "outcome": outcome,
+                "implementation_sha": sha.to_string()
+            }),
         };
-        let target_url = validation_target_url(repo_id, &sha);
-        if let Err(e) = self.check_runs.upsert_check_run(repo_id, &sha, "agent/validate", check_status, Some(check_conclusion), details, Some(&target_url), &[]).await {
-            tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "failed to record the agent/validate check run");
+        if let Err(e) = self.check_runs.upsert_check_run(repo_id, &sha, check_context, check_status, Some(check_conclusion), details, Some(&target_url), &[]).await {
+            tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, context = check_context, "failed to record the validation Check Run");
         }
 
         result

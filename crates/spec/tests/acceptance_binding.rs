@@ -3,7 +3,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use spec::{ScenarioTaskBinding, TaskBindingStatus, bind_scenario_tasks, parse};
+use spec::{
+    ScenarioTaskBinding, TaskBindingStatus, bind_scenario_tasks, parse, select_scenario_tasks,
+};
 use tempfile::TempDir;
 
 const SPEC: &str = include_str!(
@@ -131,10 +133,70 @@ fn missing_and_ambiguous_contexts_are_reported_without_selecting_a_task()
         assert_eq!(binding.status, expected);
         assert!(binding.task_id.is_none());
         assert!(binding.required);
+        assert!(matches!(
+            select_scenario_tasks(
+                &capability,
+                &task_graph,
+                &sha,
+                &binding.requirement_id,
+                &binding.scenario_key,
+                binding.context.as_deref().ok_or("missing context")?,
+            ),
+            Err(spec::TaskBindingError::UnresolvedVerification(status)) if status == expected
+        ));
         if expected == TaskBindingStatus::Ambiguous {
             assert_eq!(binding.candidate_task_ids.len(), 2);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn required_scenario_execution_selects_only_the_bound_task_from_the_exact_commit()
+-> Result<(), Box<dyn Error>> {
+    let (repository, sha) = committed_fixture(SPEC, TASKS)?;
+    let spec_text = committed_spec(repository.path(), &sha, SPEC_PATH)?;
+    let task_graph = committed_blob(repository.path(), &sha, TASKS_PATH)?;
+    let capability = parse("acceptance-scenario-execution", &spec_text)?;
+    let bindings = bind_scenario_tasks(&capability, &task_graph, &sha)?;
+    let binding = find_binding(&bindings, "Сценарий изменён после проверки")?;
+
+    let execution = select_scenario_tasks(
+        &capability,
+        &task_graph,
+        &sha,
+        &binding.requirement_id,
+        &binding.scenario_key,
+        binding
+            .context
+            .as_deref()
+            .ok_or("required scenario has no context")?,
+    )?;
+
+    assert_eq!(execution.binding.implementation_sha, sha);
+    assert_eq!(execution.binding.task_id.as_deref(), Some("acceptance-link"));
+    assert_eq!(
+        execution
+            .tasks
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["acceptance-link"]
+    );
+    assert_eq!(
+        execution
+            .tasks
+            .iter()
+            .map(|task| task.command.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![
+            "cargo".to_string(),
+            "test".to_string(),
+            "--locked".to_string(),
+            "-p".to_string(),
+            "spec".to_string(),
+        ]]
+    );
     Ok(())
 }
 
@@ -179,6 +241,18 @@ fn reimport_and_archive_keep_scenario_identity_but_spec_edits_and_commits_do_not
     let archived = find_binding(&archived_bindings, "Сценарий изменён после проверки")?;
     assert_eq!(first.scenario_key, archived.scenario_key);
     assert_ne!(first.implementation_sha, archived.implementation_sha);
+    let archived_execution = select_scenario_tasks(
+        &archived_capability,
+        &archived_tasks,
+        &archived_sha,
+        &archived.requirement_id,
+        &first.scenario_key,
+        archived
+            .context
+            .as_deref()
+            .ok_or("archived scenario has no context")?,
+    )?;
+    assert_eq!(archived_execution.binding.implementation_sha, archived_sha);
 
     let changed_spec =
         archived_spec.replace("публикует новую версию", "публикует изменённую версию");
@@ -203,6 +277,20 @@ fn reimport_and_archive_keep_scenario_identity_but_spec_edits_and_commits_do_not
     let changed = find_binding(&changed_bindings, "Сценарий изменён после проверки")?;
     assert_ne!(first.scenario_key, changed.scenario_key);
     assert_ne!(archived.implementation_sha, changed.implementation_sha);
+    assert!(matches!(
+        select_scenario_tasks(
+            &changed_capability,
+            &changed_tasks,
+            &changed_sha,
+            &changed.requirement_id,
+            &first.scenario_key,
+            changed
+                .context
+                .as_deref()
+                .ok_or("changed scenario has no context")?,
+        ),
+        Err(spec::TaskBindingError::VerificationNotFound)
+    ));
 
     let changed_requirement = archived_spec.replace(
         "Платформа MUST сохранять связь обязательного сценария OpenSpec с его требованием,",
