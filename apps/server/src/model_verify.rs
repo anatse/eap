@@ -425,7 +425,7 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
                 provider_rounds.push(json!({"round":round,"http_status":provider_status,"generation_id":generation_id,"stream_error":error_text}));
                 let diagnostic = Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:None, response_text:transcript_text, tool_calls:transcript_calls, provider_rounds });
                 let (code, detail, temporarily_unavailable) = match error {
-                    StreamError::ProviderError { code:Some(ref code) } if code == "429" => ("temporarily_unavailable", "provider emitted an in-stream rate-limit error".to_owned(), true),
+                    StreamError::ProviderError { code:Some(ref code) } if matches!(code.as_str(), "408" | "429" | "502" | "503" | "504") => ("temporarily_unavailable", "provider emitted a transient in-stream error".to_owned(), true),
                     StreamError::ProviderError { code:Some(ref code) } if code == "402" => ("endpoint_refused", "provider emitted an in-stream payment/credit error (HTTP 402)".to_owned(), false),
                     _ => ("invalid_model_stream", format!("provider returned an invalid chat stream: {error_text}"), false),
                 };
@@ -848,6 +848,32 @@ pub(crate) mod tests {
         let refused = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
         assert!(!refused.ok && refused.problems[0]["detail"].as_str().unwrap().contains("401"), "{refused:?}");
         assert_eq!(received.lock().unwrap().len(), 1, "permanent authorization failures must not be retried");
+    }
+
+    #[tokio::test]
+    async fn transient_provider_errors_inside_successful_sse_responses_are_temporary() {
+        for status in [408, 429, 502, 503, 504] {
+            let event = json!({"error":{"code":status,"message":"upstream temporarily unavailable"}});
+            let body = format!("data: {event}\\n\\ndata: [DONE]\\n\\n");
+            let url = serve(behaviour(&["m"], Some(body))).await;
+
+            let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
+
+            assert!(result.temporarily_unavailable, "an upstream {status} is not evidence that the model cannot propose: {result:?}");
+            assert_eq!(codes(&result), ["temporarily_unavailable"], "unexpected classification for upstream {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn payment_error_inside_a_successful_sse_response_remains_permanent() {
+        let event = json!({"error":{"code":402,"message":"payment required"} });
+        let body = format!("data: {event}\\n\\ndata: [DONE]\\n\\n");
+        let url = serve(behaviour(&["m"], Some(body))).await;
+
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
+
+        assert!(!result.temporarily_unavailable);
+        assert_eq!(codes(&result), ["endpoint_refused"]);
     }
 
     #[tokio::test]
