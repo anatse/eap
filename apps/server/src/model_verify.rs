@@ -192,9 +192,16 @@ pub struct ModelDiagnostic {
     pub rounds: u32,
     pub finish_reason: Option<String>,
     pub response_text: String,
-    pub tool_calls: Vec<Value>,
+    pub tool_calls: Vec<ModelToolCallDiagnostic>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_rounds: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ModelToolCallDiagnostic {
+    pub name: String,
+    pub argument_keys: Vec<String>,
+    pub argument_bytes: usize,
 }
 
 const FIXTURE_IDS: [&str; 2] = ["REQ-FIX-001", "REQ-FIX-002"];
@@ -240,7 +247,7 @@ struct ProposalCallDiagnostics {
     argument_sizes: Vec<usize>,
     refusal: bool,
     response_text: String,
-    tool_call_previews: Vec<Value>,
+    tool_call_previews: Vec<ModelToolCallDiagnostic>,
     frames: usize,
     choices: usize,
     delta_fields: std::collections::BTreeSet<String>,
@@ -276,8 +283,18 @@ fn streamed_turn(body: &[u8], json_mode: bool) -> Result<(Vec<ProposalToolCall>,
             None => serde_json::from_str::<Value>(&call.arguments_text).map_err(|_| StreamError::InvalidToolArguments { index: call.index })?,
         };
         if diagnostics.tool_call_previews.len() < 4 {
-            let clipped: String = arguments.to_string().chars().take(2000).collect();
-            diagnostics.tool_call_previews.push(json!({"name":call.name,"arguments":clipped}));
+            let argument_keys = arguments
+                .as_object()
+                .into_iter()
+                .flat_map(|object| object.keys())
+                .take(32)
+                .map(|key| key.chars().take(80).collect())
+                .collect();
+            diagnostics.tool_call_previews.push(ModelToolCallDiagnostic {
+                name: call.name.chars().take(100).collect(),
+                argument_keys,
+                argument_bytes: arguments.to_string().len(),
+            });
         }
         parsed.push(ProposalToolCall { id: call.id, name: call.name, arguments });
     }
@@ -443,8 +460,7 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
         }
         for preview in &diagnostics.tool_call_previews {
             if transcript_calls.len() >= 10 { break; }
-            let clipped = preview["arguments"].as_str().unwrap_or("").chars().take(1000).collect::<String>();
-            transcript_calls.push(json!({"name":preview["name"],"arguments":clipped}));
+            transcript_calls.push(preview.clone());
         }
         last_diagnostics = diagnostics;
         if calls.is_empty() {
@@ -971,6 +987,27 @@ pub(crate) mod tests {
         let detail = result.problems[0]["detail"].as_str().unwrap();
         assert!(detail.contains("tool_calls") && detail.contains("other_tool") && detail.contains("argument_sizes") && detail.contains("true"), "{detail}");
         assert!(!detail.contains("private refusal text") && !detail.contains("SECRET ARGUMENTS"), "sensitive model output leaked: {detail}");
+        let tool_call_diagnostic = result
+            .diagnostic
+            .as_ref()
+            .and_then(|diagnostic| serde_json::to_string(&diagnostic.tool_calls).ok());
+        assert!(tool_call_diagnostic.as_deref().is_some_and(|text| text.contains("other_tool")), "tool name should be visible: {tool_call_diagnostic:?}");
+        assert!(tool_call_diagnostic.as_deref().is_some_and(|text| text.contains("secret") && text.contains("argument_bytes")), "argument shape should remain visible: {tool_call_diagnostic:?}");
+        assert!(tool_call_diagnostic.as_deref().is_some_and(|text| !text.contains("SECRET ARGUMENTS")), "tool argument values must not be returned: {tool_call_diagnostic:?}");
+    }
+
+    #[tokio::test]
+    async fn no_submit_diagnostic_preserves_length_finish_reason_and_partial_text() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"The model began a proposal but ran out of tokens\"},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned();
+        let url = serve(behaviour(&["m"], Some(body))).await;
+        let result = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
+        let diagnostic = result.diagnostic.as_ref();
+        assert!(diagnostic.is_some_and(|value| value.finish_reason.as_deref() == Some("length")), "length completion must be visible: {diagnostic:?}");
+        assert!(diagnostic.is_some_and(|value| value.response_text.contains("ran out of tokens")), "partial output must be visible: {diagnostic:?}");
     }
 
     #[tokio::test]
