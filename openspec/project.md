@@ -235,6 +235,12 @@ multi-region, автослияние и несколько реализаций 
 вне MVP; подключение собственных моделей через единый OpenAI-compatible
 transport входит в MVP.
 
+После MVP предложен change
+[`spec-driven-acceptance-execution`](changes/spec-driven-acceptance-execution/proposal.md):
+сценарии остаются частью `spec.md`, а объявленные обязательные проверки должны
+исполняться на точном SHA и определять объективную готовность к человеческой
+приёмке. Текущие AAP/MVP-прогоны не зависят от будущего runner.
+
 ### Audit & Improvements — аудит 26.09.2026
 
 Предложение [audit-improvements](changes/audit-improvements/proposal.md)

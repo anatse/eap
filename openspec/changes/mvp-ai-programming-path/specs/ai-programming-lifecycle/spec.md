@@ -198,7 +198,9 @@ MVP MUST считаться достигнутым только после dogfo
 explore-чата до archive с внутренним OpenAI-compatible model endpoint, реальным
 managed coding Job, repository checks, Dev verification, review/rework и human
 acceptance. Приёмочный тест MUST наблюдаться красным при отключении ключевого
-механизма и MUST исполнять реальные артефакты, а не их копии.
+механизма и MUST исполнять реальные артефакты, а не их копии. Прогон MUST сохранять
+устойчивые ID, точные SHA и ссылки на evidence для каждого перехода; отсутствие
+любого обязательного звена MUST давать явный отказ, а не обобщённый `completed`.
 
 #### Scenario: Транспорт работает, а coding harness отключён
 - **WHEN** controller создаёт Job и получает terminal callback без запуска harness
@@ -207,7 +209,12 @@ acceptance. Приёмочный тест MUST наблюдаться красн
 
 #### Scenario: Полный прогон завершён
 - **WHEN** человек начинает с новой explore session и не запускает агента или перенос контекста вручную
-- **THEN** lifecycle достигает archive со всеми требуемыми артефактами и evidence
+- **THEN** сохраняется связная цепочка session → explore request/task/run → ответ →
+  `agent-authored` proposal/MR → одобрение точных intent/spec SHA → execution plan →
+  coding task/run/Job с Context Pack → полезный diff/MR → checks → Dev actual versions →
+  review/rework → human acceptance → archive
+- **AND** на этом пути один versioned clarification блокирует старую постановку до нового
+  одобрения, а одно blocking review item блокирует приёмку до независимого resolve
 - **AND** повтор событий и один kill/restart не создают дубликатов
 
 #### Scenario: Отдельные API работают, но сквозной переход разорван
@@ -215,6 +222,22 @@ acceptance. Приёмочный тест MUST наблюдаться красн
   либо принятый proposal требует ручного adoption или запуска Job
 - **THEN** dogfood остаётся красным и называет конкретный разорванный переход
 - **AND** наличие несвязанного Agent Run или отдельно успешного Job не считается evidence
+
+#### Scenario: Несовместимый model endpoint не подменяется успешным ответом
+- **WHEN** внутренний endpoint не выполняет обязательный streaming/tool-call contract
+- **THEN** приёмка остаётся красной с причиной несовместимости и без публичного fallback
+
+#### Scenario: Повторное событие не создаёт второй план
+- **WHEN** событие merge одобренного proposal MR доставлено повторно
+- **THEN** остаются один execution plan, один набор адоптированных задач и один dispatch
+
+#### Scenario: Dev проверил не тот SHA
+- **WHEN** repository checks зелёные, но фактически развёрнутый SHA отличается от принятого
+- **THEN** приёмка остаётся красной, даже если Dev-тест завершился успешно
+
+#### Scenario: Blocking review item ещё открыт
+- **WHEN** все проверки зелёные, но blocking review item не разрешён независимо
+- **THEN** человеческая приёмка и archive заблокированы
 
 ### Requirement: Чат является долговечным протоколом человека и агента
 <!-- id: REQ-AIP-010 -->
