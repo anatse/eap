@@ -151,6 +151,7 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
     validate_profile_identity(kind, &request.body)?;
     require_platform_secret(&state, org_id, kind, &request.body).await?;
     require_known_skill_tools(kind, &request.body)?;
+    require_known_process_stages(kind, &request.body)?;
     check_assignment(&state, org_id, kind, &request.body).await?;
     let gate = verification_gate(&state, org_id, kind, None, &request.body, request.accept_unverified).await?;
     // An assignment has no name of its own worth typing: it is named by what it says.
@@ -177,6 +178,7 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     validate_profile_identity(current.kind, &request.body)?;
     require_platform_secret(&state, current.org_id, current.kind, &request.body).await?;
     require_known_skill_tools(current.kind, &request.body)?;
+    require_known_process_stages(current.kind, &request.body)?;
     check_assignment(&state, current.org_id, current.kind, &request.body).await?;
     let gate = verification_gate(&state, current.org_id, current.kind, Some(&current), &request.body, request.accept_unverified).await?;
     let entity = state.model_catalog.new_version(id, request.expected_version, &request.body, &claims.subject).await.map_err(error_response)?;
@@ -385,6 +387,52 @@ pub(crate) fn require_known_skill_tools(kind: CatalogKind, body: &Value) -> Resu
     };
     let registered: Vec<String> = agentgw::AgentGateway::registered_tool_names().into_iter().map(|tool| tool.name).collect();
     match skill_tool_problem(&subject, &registered) {
+        Some(problem) => Err(error_response(Error::InvalidInput(problem))),
+        None => Ok(()),
+    }
+}
+
+/// agent-coding-iteration REQ-ACI-019: a `process-definition`'s stages name a
+/// `platform` primitive or `model` tools the platform really has -- the
+/// cross-reference check `metadata::model_catalog::validate_body` cannot do
+/// itself (it does not know the controller's primitive list or agentgw's
+/// tool registry, the same crate-boundary reason `skill_tool_problem` above
+/// is a server-side check, not a metadata one). Whether a stage's `skills`
+/// name an existing skill set is checked already, by `require_references`
+/// (the same mechanism `skills.set` uses), not here.
+pub(crate) fn process_stage_problem(body: &Value, registered_tools: &[String]) -> Option<String> {
+    let stages = body.get("stages")?.as_array()?;
+    for stage in stages {
+        let name = stage.get("name").and_then(Value::as_str).unwrap_or("");
+        if stage.get("kind").and_then(Value::as_str) == Some("platform")
+            && !agent_controller_core::KNOWN_PLATFORM_STAGE_NAMES.contains(&name)
+        {
+            return Some(format!(
+                "stage {name} names a platform primitive the controller does not have (known: {})",
+                agent_controller_core::KNOWN_PLATFORM_STAGE_NAMES.join(", ")
+            ));
+        }
+        let Some(tools) = stage.get("tools").and_then(Value::as_array) else { continue };
+        for tool in tools {
+            let Some(tool_name) = tool.as_str() else {
+                return Some(format!("stage {name} names a tool that is not text"));
+            };
+            let known = tool_name.strip_prefix("mcp__").is_some_and(|bare| registered_tools.iter().any(|r| r == bare));
+            if !known {
+                return Some(format!("stage {name} names {tool_name}, which is not a tool of this platform (write tools as mcp__<name>)"));
+            }
+        }
+    }
+    None
+}
+
+/// Applies [`process_stage_problem`] to a `process-definition` about to be written.
+pub(crate) fn require_known_process_stages(kind: CatalogKind, body: &Value) -> Result<(), Response> {
+    if kind != CatalogKind::Process {
+        return Ok(());
+    }
+    let registered: Vec<String> = agentgw::AgentGateway::registered_tool_names().into_iter().map(|tool| tool.name).collect();
+    match process_stage_problem(body, &registered) {
         Some(problem) => Err(error_response(Error::InvalidInput(problem))),
         None => Ok(()),
     }
@@ -956,5 +1004,33 @@ mod skill_tool_tests {
         assert!(skill_tool_problem(&json!({"skills": {"max_chars": 4000, "form": "json-call", "tools": null}}), &registered()).is_none(), "no list is fine");
         assert!(skill_tool_problem(&json!({"skills": null}), &registered()).is_none());
         assert!(skill_tool_problem(&json!({"model_id": "m"}), &registered()).is_none());
+    }
+
+    /// agent-coding-iteration REQ-ACI-019: a `platform` stage names a
+    /// primitive the controller really has, and a `model` stage's tools are
+    /// written the way the worker matches them, the same cross-reference
+    /// check `only_registered_tools_written_in_the_workers_form_are_accepted`
+    /// above already gives a deployment's `skills.tools`.
+    #[test]
+    fn process_stages_name_only_primitives_and_tools_the_platform_has() {
+        let ok = json!({"stages": [
+            {"name": "locate", "kind": "platform"},
+            {"name": "plan", "kind": "model", "skills": ["plan-v1"], "tools": ["mcp__find_code_references"]},
+        ]});
+        assert!(process_stage_problem(&ok, &registered()).is_none());
+
+        let unknown_primitive = json!({"stages": [{"name": "guess", "kind": "platform"}]});
+        let problem = process_stage_problem(&unknown_primitive, &registered()).expect("an unknown platform primitive must be refused");
+        assert!(problem.contains("guess"), "{problem}");
+
+        let unknown_tool = json!({"stages": [{"name": "plan", "kind": "model", "skills": ["plan-v1"], "tools": ["mcp__no_such_tool"]}]});
+        let problem = process_stage_problem(&unknown_tool, &registered()).expect("an unknown tool must be refused");
+        assert!(problem.contains("mcp__no_such_tool"), "{problem}");
+
+        let bare_tool = json!({"stages": [{"name": "plan", "kind": "model", "skills": ["plan-v1"], "tools": ["find_code_references"]}]});
+        assert!(process_stage_problem(&bare_tool, &registered()).is_some(), "a bare registry name (no mcp__ prefix) is refused");
+
+        assert!(process_stage_problem(&json!({"model_id": "m"}), &registered()).is_none(), "not a process body at all");
+        assert!(process_stage_problem(&json!({"stages": [{"name": "plan", "kind": "model", "skills": ["plan-v1"]}]}), &registered()).is_none(), "a model stage without tools is fine");
     }
 }

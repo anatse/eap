@@ -324,6 +324,15 @@ pub enum ProcessStageKind {
     Model,
 }
 
+/// REQ-ACI-019: the controller's deterministic stage primitives that exist
+/// today -- the single source of truth a `platform`-kind stage's `name` is
+/// checked against when a `process-definition` version is published
+/// (`apps/server::model_catalog::process_stage_problem`). Adding a name here
+/// is exactly the code change REQ-ACI-019 says a genuinely new `platform`
+/// primitive still requires; a `model`-kind stage names a skill variant
+/// instead and is not bound by this list.
+pub const KNOWN_PLATFORM_STAGE_NAMES: &[&str] = &["locate", "verify", "classify"];
+
 impl ProcessDefinition {
     /// REQ-ACI-018: what a profile without `process_ref` uses -- the same
     /// stage sequence ACI8 already describes in prose, now also expressed as
