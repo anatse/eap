@@ -775,6 +775,26 @@ impl McpBridge {
     }
 }
 
+/// A failure of the attempt's own work (the plan could not be verified, the check failed), as opposed
+/// to one of its environment (no checkout, no provider). Only this kind is reported to the platform as
+/// `failed`, which is the outcome the retry chain continues from (REQ-ACI-001, REQ-ACI-005): a Job
+/// that merely exits with an error is recorded by the controller as `job_failed`, and that stops the chain.
+#[derive(Debug)]
+struct AttemptFailure(String);
+
+impl std::fmt::Display for AttemptFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AttemptFailure {}
+
+/// The terminal report the worker owes the platform for `error`, if it is the attempt's own failure.
+fn terminal_failure_report(error: &anyhow::Error) -> Option<(&'static str, String, &'static str)> {
+    error.downcast_ref::<AttemptFailure>().map(|failure| ("failed", truncate(&failure.0), "failed"))
+}
+
 pub struct Worker {
     config: WorkerConfig,
     model: OpenAiCompatibleAdapter,
@@ -808,6 +828,18 @@ impl Worker {
         if self.config.mode == WorkerMode::Propose {
             return self.run_propose().await;
         }
+        let result = self.run_coding().await;
+        if let Some((status, summary, outcome)) = result.as_ref().err().and_then(terminal_failure_report) {
+            // Best effort: the platform may be unreachable, and the original error is what the
+            // Job's log must show either way.
+            if let Err(report_error) = self.report_terminal(status, &summary, outcome).await {
+                eprintln!("{}", json!({ "event": "terminal_report_failed", "error": format!("{report_error:#}") }));
+            }
+        }
+        result
+    }
+
+    async fn run_coding(&mut self) -> Result<()> {
         self.emit(HarnessEvent::Started {
             model: self.config.model_id.clone(),
             workspace: self.config.workspace.display().to_string(),
@@ -837,7 +869,7 @@ impl Worker {
         // The built-in process until a profile's `process_ref` reaches the worker
         // (REQ-ACI-018); the executor walks it, the host below gives stages effect.
         let process = agent_controller_core::ProcessDefinition::built_in_default();
-        let mut host = CodingStages { worker: &mut self, messages: Vec::new(), tools, total_usage: None, changed: false, verified: false };
+        let mut host = CodingStages { worker: self, messages: Vec::new(), tools, total_usage: None, changed: false, verified: false };
         let trace = agent_controller_core::stages::run_stages(&process, &mut host).await.map_err(|error| match error {
             agent_controller_core::stages::StageRunError::Host(error) => error,
             agent_controller_core::stages::StageRunError::UnknownPrimitive(name) => anyhow!("process stage {name:?} names no registered platform primitive"),
@@ -1474,7 +1506,7 @@ impl CodingStages<'_> {
         };
         let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
         self.worker.emit(HarnessEvent::PlanInvalid { problems: problems.clone() });
-        bail!("plan_invalid: {}", problems.join("; "))
+        Err(AttemptFailure(format!("plan_invalid: {}", problems.join("; "))).into())
     }
 }
 
@@ -1497,7 +1529,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
                 }
                 let (check_exit, check_output) = self.worker.run_check().await?;
                 if check_exit != 0 {
-                    bail!("check command failed with exit code {check_exit}: {}", truncate(&check_output));
+                    return Err(AttemptFailure(format!("check command failed with exit code {check_exit}: {}", truncate(&check_output))).into());
                 }
                 self.verified = true;
             }
@@ -1640,7 +1672,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CodingStages,
+        terminal_failure_report, AttemptFailure, CodingStages,
         bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
         parse_command, parse_ollama_json_tool_call, truncate, worker_mcp_tool_allowed, ModelToolCallMode,
         OpenAiCompatibleAdapter, Worker, WorkerConfig, WorkerMode,
@@ -1652,6 +1684,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
     use std::path::PathBuf;
+    use anyhow::anyhow;
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
@@ -1956,6 +1989,9 @@ mod tests {
         let error = run_stages(&verify_only, &mut host).await.unwrap_err();
         assert!(!host.verified);
         assert!(format!("{error:?}").contains("check command failed with exit code 3"), "{error:?}");
+        // The attempt's own failure is one the worker reports as `failed`, so the chain (3.2) may go on.
+        let agent_controller_core::stages::StageRunError::Host(failure) = error else { panic!("a host error was expected") };
+        assert_eq!(terminal_failure_report(&failure).map(|(status, _, outcome)| (status, outcome)), Some(("failed", "failed")));
 
         // A process without a verify stage never marks the work verified.
         let mut none = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
@@ -1963,6 +1999,22 @@ mod tests {
         run_stages(&process_of(vec![stage_of("classify", Platform, &[])]), &mut host).await.unwrap();
         assert!(!host.verified);
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// What the worker tells the platform when it stops with an error. Only a failure of the attempt's
+    /// own work is `failed` (the chain may retry it); anything else -- a checkout that could not be made,
+    /// a provider that is down -- is left to the controller, which records the Job's failure.
+    #[test]
+    fn only_a_failure_of_the_attempts_own_work_is_reported_as_failed() {
+        let infrastructure = anyhow!("git clone failed: connection refused");
+        assert_eq!(terminal_failure_report(&infrastructure), None);
+        let own = anyhow::Error::new(AttemptFailure("plan_invalid: symbol x does not exist".into()));
+        let (status, summary, outcome) = terminal_failure_report(&own).unwrap();
+        assert_eq!((status, outcome), ("failed", "failed"));
+        assert_eq!(summary, "plan_invalid: symbol x does not exist");
+        // The report survives an error chain built with `.context(...)`.
+        let wrapped = own.context("while running the plan stage");
+        assert!(terminal_failure_report(&wrapped).is_some());
     }
 
     /// A model server that answers the next request with the next reply (one SSE stream each) and
@@ -2029,6 +2081,10 @@ mod tests {
 
         let text = format!("{error:?}");
         assert!(text.contains("plan_invalid") && text.contains("ghost_function"), "{text}");
+        let agent_controller_core::stages::StageRunError::Host(failure) = error else { panic!("a host error was expected") };
+        let (status, summary, outcome) = terminal_failure_report(&failure).expect("an unverifiable plan is the attempt's own failure");
+        assert_eq!((status, outcome), ("failed", "failed"));
+        assert!(summary.contains("plan_invalid") && summary.contains("ghost_function"), "{summary}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "only the plan was asked for");
         let seen = events.lock().unwrap().clone();
         assert!(seen.iter().any(|e| e["event"] == "plan_invalid"), "{seen:?}");
