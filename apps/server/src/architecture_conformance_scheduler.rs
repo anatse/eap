@@ -234,6 +234,10 @@ mod tests {
         async fn list_check_runs(&self, repo_id: RepoId, sha: &Oid) -> Result<Vec<CheckRun>> {
             self.inner.list_check_runs(repo_id, sha).await
         }
+
+        async fn list_check_runs_by_context_prefix(&self, repo_id: RepoId, prefix: &str) -> Result<Vec<CheckRun>> {
+            self.inner.list_check_runs_by_context_prefix(repo_id, prefix).await
+        }
     }
 
     async fn run_git(args: &[&str], cwd: &std::path::Path) {
