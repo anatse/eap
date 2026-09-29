@@ -1422,6 +1422,8 @@ fn build_app(state: AppState) -> Router {
         .route("/model-catalog/{id}/verify", post(model_catalog::verify))
         .route("/model-catalog/{id}/verify-propose", post(model_catalog::verify_propose))
         .route("/model-catalog/{id}/propose-admission", get(model_catalog::propose_admission))
+        .route("/model-catalog/{id}/verify-coding", post(model_catalog::verify_coding))
+        .route("/model-catalog/{id}/coding-admission", get(model_catalog::coding_admission))
         .route("/repos/{id}/agent-runs/{run_id}/model-credential", post(model_catalog::model_credential))
         .route("/model-catalog/{id}/verification", get(model_catalog::verification))
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
@@ -7969,6 +7971,23 @@ rules:
         assert_eq!(summary["created"].as_array().unwrap().len(), 7, "1 provider + 2 profiles + 2 deployments + 2 runtimes: {summary}");
         assert!(summary["updated"].as_array().unwrap().is_empty() && summary["unchanged"].as_array().unwrap().is_empty());
 
+        // agent-coding-iteration REQ-ACI-024: this test is about the import
+        // round trip, not about the coding admission fixture itself (that
+        // has its own tests, `model_verify::tests`), so admission is set up
+        // directly rather than through the real probe.
+        {
+            let (deployment_id, deployment_body): (Uuid, serde_json::Value) =
+                sqlx::query_as("SELECT e.id, v.body FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version WHERE e.org_id = $1 AND e.kind = 'deployment' AND e.slug = $2")
+                    .bind(org.as_uuid()).bind("qwen-coder").fetch_one(&pool).await.unwrap();
+            let provider_slug: String = deployment_body["provider"].as_str().unwrap().to_owned();
+            let provider_body: serde_json::Value =
+                sqlx::query_scalar("SELECT v.body FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version WHERE e.org_id = $1 AND e.kind = 'provider' AND e.slug = $2")
+                    .bind(org.as_uuid()).bind(&provider_slug).fetch_one(&pool).await.unwrap();
+            let hash = model_catalog::verification_hash(&deployment_body, &provider_body);
+            sqlx::query("INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed, status) VALUES ($1, $2, 'coding', true, '[]', 'test', 1, 1, 'admitted')")
+                .bind(deployment_id).bind(&hash).execute(&pool).await.unwrap();
+        }
+
         // What the controller reads back is the same catalog.
         let (_, etag, bytes) = feed(admin.clone(), None).await;
         let original = DispatchCatalog::from_json(stand.to_string().as_bytes()).unwrap();
@@ -8348,6 +8367,21 @@ rules:
         make("deployment", format!("dep-{s}"), serde_json::json!({"provider": provider_slug, "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true})).await;
         for (slug, profile_id, role) in [(format!("rt-e-{s}"), &explore_profile, "explore"), (format!("rt-c-{s}"), &coding_profile, "coding")] {
             make("runtime", slug, serde_json::json!({"profile_id": profile_id, "profile_version": 1, "role": role, "deployment": format!("dep-{s}"), "priority": 100, "max_concurrency": 1, "allowed_networks": [], "enabled": true})).await;
+        }
+        // agent-coding-iteration REQ-ACI-024: this test is about assignment
+        // scoping, not about the coding admission fixture itself (that has
+        // its own tests, `model_verify::tests`), so the deployment's
+        // admission is set up directly rather than through the real probe.
+        {
+            let (deployment_id, deployment_body): (Uuid, serde_json::Value) =
+                sqlx::query_as("SELECT e.id, v.body FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version WHERE e.org_id = $1 AND e.kind = 'deployment' AND e.slug = $2")
+                    .bind(org.as_uuid()).bind(format!("dep-{s}")).fetch_one(&pool).await.unwrap();
+            let provider_body: serde_json::Value =
+                sqlx::query_scalar("SELECT v.body FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version WHERE e.org_id = $1 AND e.kind = 'provider' AND e.slug = $2")
+                    .bind(org.as_uuid()).bind(&provider_slug).fetch_one(&pool).await.unwrap();
+            let hash = model_catalog::verification_hash(&deployment_body, &provider_body);
+            sqlx::query("INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed, status) VALUES ($1, $2, 'coding', true, '[]', 'test', 1, 1, 'admitted')")
+                .bind(deployment_id).bind(&hash).execute(&pool).await.unwrap();
         }
 
         let feed = || {

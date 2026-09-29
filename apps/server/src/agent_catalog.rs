@@ -83,6 +83,7 @@ pub(crate) fn resolve_skill_set(skills: Option<&Value>, sets: &BTreeMap<&str, &C
 pub fn build_catalog(
     entities: &[CatalogEntity],
     admitted_for_propose: &HashSet<Uuid>,
+    admitted_for_coding: &HashSet<Uuid>,
     ready_deployments: &HashSet<Uuid>,
 ) -> DispatchCatalog {
     let of = |kind: CatalogKind| entities.iter().filter(move |e| e.kind == kind);
@@ -160,7 +161,12 @@ pub fn build_catalog(
                 "explore" => ProfileRole::Explore,
                 "propose" if admitted_for_propose.contains(&deployment.id) => ProfileRole::Propose,
                 "propose" => return None,
-                _ => ProfileRole::Coding,
+                // agent-coding-iteration REQ-ACI-024: coding, like propose,
+                // dispatches only an admitted deployment -- run `1c237fa8`
+                // (7B, zero edit calls, still reported completion) is exactly
+                // what this fixture refuses before dispatch, not after.
+                _ if admitted_for_coding.contains(&deployment.id) => ProfileRole::Coding,
+                _ => return None,
             };
             Some(ProfileRuntime {
                 profile_id: text(&e.body, "profile_id"),
@@ -219,10 +225,13 @@ pub fn build_catalog(
 fn etag(
     scoped: &[CatalogEntity],
     admitted_for_propose: &HashSet<Uuid>,
+    admitted_for_coding: &HashSet<Uuid>,
     ready_deployments: &HashSet<Uuid>,
 ) -> String {
     let mut admitted: Vec<Uuid> = scoped.iter().map(|e| e.id).filter(|id| admitted_for_propose.contains(id)).collect();
     admitted.sort();
+    let mut admitted_coding: Vec<Uuid> = scoped.iter().map(|e| e.id).filter(|id| admitted_for_coding.contains(id)).collect();
+    admitted_coding.sort();
     let mut keys: Vec<(Uuid, i32, String)> = scoped.iter().map(|e| (e.id, e.version, e.body.to_string())).collect();
     keys.sort();
     let mut hasher = Sha256::new();
@@ -233,6 +242,10 @@ fn etag(
     }
     for id in admitted {
         hasher.update(b"propose");
+        hasher.update(id.as_bytes());
+    }
+    for id in admitted_coding {
+        hasher.update(b"coding");
         hasher.update(id.as_bytes());
     }
     let mut ready: Vec<Uuid> = scoped
@@ -266,10 +279,11 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
     let scoped: Vec<CatalogEntity> = all.into_iter().filter(|e| visible.contains(&e.org_id)).collect();
     let expanded = expand_subtree_assignments(&state, scoped).await?;
     let admitted = crate::model_catalog::admitted_for_propose(&state, &expanded).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    let admitted_coding = crate::model_catalog::admitted_for_coding(&state, &expanded).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
     let ready = crate::model_catalog::ready_deployments(&state, &expanded).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
-    let tag = etag(&expanded, &admitted, &ready);
+    let tag = etag(&expanded, &admitted, &admitted_coding, &ready);
     let matches = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v == tag);
-    let mut response = if matches { StatusCode::NOT_MODIFIED.into_response() } else { Json(build_catalog(&expanded, &admitted, &ready)).into_response() };
+    let mut response = if matches { StatusCode::NOT_MODIFIED.into_response() } else { Json(build_catalog(&expanded, &admitted, &admitted_coding, &ready)).into_response() };
     response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&tag).expect("an ETag is ASCII"));
     Ok(response)
 }
@@ -331,7 +345,7 @@ mod tests {
             .filter(|entity| entity.kind == CatalogKind::Deployment)
             .map(|entity| entity.id)
             .collect();
-        build_catalog(entities, admitted, &ready)
+        build_catalog(entities, admitted, &HashSet::new(), &ready)
     }
 
     fn entity(kind: CatalogKind, slug: &str, version: i32, body: Value) -> CatalogEntity {
@@ -363,7 +377,7 @@ mod tests {
             changed_at: chrono::Utc::now(),
         };
         let no_admissions = HashSet::new();
-        assert_ne!(etag(&[make(Uuid::new_v4())], &no_admissions, &no_admissions), etag(&[make(Uuid::new_v4())], &no_admissions, &no_admissions));
+        assert_ne!(etag(&[make(Uuid::new_v4())], &no_admissions, &no_admissions, &no_admissions), etag(&[make(Uuid::new_v4())], &no_admissions, &no_admissions, &no_admissions));
     }
 
     fn catalog_after_a_profile_edit() -> Vec<CatalogEntity> {
@@ -478,7 +492,7 @@ mod tests {
         assert_eq!((old_catalog.profiles[0].max_attempts, old_catalog.profiles[0].escalation_depth, old_catalog.profiles[0].advisor_consultations_per_attempt), (3, 1, 1));
         assert_eq!((new_catalog.profiles[0].max_attempts, new_catalog.profiles[0].escalation_depth, new_catalog.profiles[0].advisor_consultations_per_attempt), (5, 0, 2));
         assert_eq!(old_catalog.deployments[0].version, new_catalog.deployments[0].version, "editing the profile does not require a deployment edit");
-        assert_ne!(etag(&before, &HashSet::new(), &HashSet::new()), etag(&after, &HashSet::new(), &HashSet::new()), "the controller's next conditional poll must observe the new profile version");
+        assert_ne!(etag(&before, &HashSet::new(), &HashSet::new(), &HashSet::new()), etag(&after, &HashSet::new(), &HashSet::new(), &HashSet::new()), "the controller's next conditional poll must observe the new profile version");
         let document = serde_json::to_vec(&new_catalog).unwrap();
         let parsed = DispatchCatalog::from_json(&document).expect("the live controller accepts the updated profile");
         assert_eq!(parsed.profiles[0].max_attempts, 5);
@@ -488,13 +502,13 @@ mod tests {
     fn only_a_deployment_verified_for_its_current_configuration_is_dispatch_ready() {
         let entities = catalog_after_a_profile_edit();
         let deployment_id = entities.iter().find(|entity| entity.kind == CatalogKind::Deployment).unwrap().id;
-        let not_verified = build_catalog(&entities, &HashSet::new(), &HashSet::new());
+        let not_verified = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &HashSet::new());
         assert!(!not_verified.deployments[0].ready);
-        let verified = build_catalog(&entities, &HashSet::new(), &HashSet::from([deployment_id]));
+        let verified = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &HashSet::from([deployment_id]));
         assert!(verified.deployments[0].ready);
         assert_ne!(
-            etag(&entities, &HashSet::new(), &HashSet::new()),
-            etag(&entities, &HashSet::new(), &HashSet::from([deployment_id])),
+            etag(&entities, &HashSet::new(), &HashSet::new(), &HashSet::new()),
+            etag(&entities, &HashSet::new(), &HashSet::new(), &HashSet::from([deployment_id])),
             "verification changes the controller feed even when no catalog entity changed",
         );
     }
@@ -514,7 +528,7 @@ mod tests {
         assert_eq!(a.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("Old words."));
         assert_eq!(b.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("New words."));
         assert_eq!(a.deployments[0].version, b.deployments[0].version, "the deployment itself was not edited");
-        assert_ne!(etag(&before, &HashSet::new(), &HashSet::new()), etag(&after, &HashSet::new(), &HashSet::new()), "a controller polling with the old validator must fetch again");
+        assert_ne!(etag(&before, &HashSet::new(), &HashSet::new(), &HashSet::new()), etag(&after, &HashSet::new(), &HashSet::new(), &HashSet::new()), "a controller polling with the old validator must fetch again");
     }
 
     /// A reference to a set the feed does not contain must be visible, not a
@@ -569,6 +583,6 @@ mod tests {
     fn an_admission_moves_the_etag_although_no_entity_changed() {
         let entities = propose_catalog();
         let deployment = entities.iter().find(|e| e.kind == CatalogKind::Deployment).unwrap().id;
-        assert_ne!(etag(&entities, &HashSet::new(), &HashSet::new()), etag(&entities, &HashSet::from([deployment]), &HashSet::new()));
+        assert_ne!(etag(&entities, &HashSet::new(), &HashSet::new(), &HashSet::new()), etag(&entities, &HashSet::from([deployment]), &HashSet::new(), &HashSet::new()));
     }
 }
