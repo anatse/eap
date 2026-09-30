@@ -143,7 +143,7 @@ mod tests {
     }
 
     fn stage(name: &str, kind: ProcessStageKind, skills: &[&str]) -> ProcessStage {
-        ProcessStage { name: name.into(), kind, skills: skills.iter().map(|s| s.to_string()).collect(), tools: Vec::new() }
+        ProcessStage { name: name.into(), kind, skills: skills.iter().map(|s| s.to_string()).collect(), tools: Vec::new(), variants: Default::default(), notes: Default::default() }
     }
 
     #[test]

@@ -205,7 +205,16 @@ pub fn build_catalog(
     // to parse here is left out rather than panicking the feed.
     let processes = of(CatalogKind::Process)
         .filter_map(|e| {
-            let stages: Vec<agent_controller_core::ProcessStage> = serde_json::from_value(e.body.get("stages")?.clone()).ok()?;
+            let mut stages: Vec<agent_controller_core::ProcessStage> = serde_json::from_value(e.body.get("stages")?.clone()).ok()?;
+            // REQ-ACI-003/020: a stage carries the notes of the skill-sets it names, so the document a
+            // chain is pinned to holds the exact text its attempts walk.
+            for stage in &mut stages {
+                stage.notes = stage
+                    .skills
+                    .iter()
+                    .filter_map(|slug| Some((slug.clone(), skillsets.get(slug.as_str())?.body.get("notes")?.as_str()?.to_owned())))
+                    .collect();
+            }
             Some(agent_controller_core::ProcessDefinition { id: e.slug.clone(), version: e.version as u32, stages })
         })
         .collect();
@@ -438,6 +447,23 @@ mod tests {
         // The document parses in the controller exactly as before.
         let document = serde_json::to_vec(&catalog).unwrap();
         assert!(DispatchCatalog::from_json(&document).is_ok());
+    }
+
+    /// REQ-ACI-003/020: a stage's variants reach the controller with the notes of the skill-sets they name,
+    /// so the document a chain is pinned to holds the text its attempts walk.
+    #[test]
+    fn a_process_stage_carries_its_variants_and_their_notes() {
+        let entities = vec![
+            entity(CatalogKind::Skillset, "edit-plain", 1, json!({"display_name": "plain", "notes": "just edit"})),
+            entity(CatalogKind::Skillset, "edit-compiler", 1, json!({"display_name": "compiler", "notes": "read the compiler output first"})),
+            entity(CatalogKind::Process, "weak-model-cycle", 1, json!({"display_name": "p", "stages": [
+                {"name": "edit", "kind": "model", "skills": ["edit-plain", "edit-compiler"], "variants": {"compile_error": "edit-compiler"}},
+            ]})),
+        ];
+        let catalog = build_test_catalog(&entities, &HashSet::new());
+        let stage = &catalog.processes[0].stages[0];
+        assert_eq!(stage.variant_for(Some("compile_error")), Some(("edit-compiler", "read the compiler output first")));
+        assert_eq!(stage.variant_for(Some("test_failed")), Some(("edit-plain", "just edit")));
     }
 
     /// REQ-ACI-018: a `process-definition` entity feeds the controller

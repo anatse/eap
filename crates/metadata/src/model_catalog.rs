@@ -175,6 +175,9 @@ struct ProcessStageBody {
     skills: Vec<String>,
     #[serde(default)]
     tools: Vec<String>,
+    /// REQ-ACI-003: failure class -> the skill variant (one of `skills`) the next attempt gets.
+    #[serde(default)]
+    variants: std::collections::BTreeMap<String, String>,
 }
 
 /// Who may use a worker profile: an organization or one repository, allow or deny.
@@ -409,6 +412,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                 }
                 match stage.kind.as_str() {
                     "platform" => {
+                        if !stage.variants.is_empty() {
+                            return Err(invalid(format!("platform stage {} must not name skill variants", stage.name)));
+                        }
                         if !stage.skills.is_empty() || !stage.tools.is_empty() {
                             return Err(invalid(format!("platform stage {} must not name skills or tools: it is a deterministic primitive", stage.name)));
                         }
@@ -425,6 +431,16 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                         // list, the controller's primitive list).
                         for skill in &stage.skills {
                             references.push((CatalogKind::Skillset, skill.clone()));
+                        }
+                        // REQ-ACI-003: a class names a real failure class, and its variant is one this
+                        // stage lists -- a variant elsewhere in the catalog is not this stage's to use.
+                        for (class, variant) in &stage.variants {
+                            if !crate::agent_run::FAILURE_CLASSES.contains(&class.as_str()) {
+                                return Err(invalid(format!("stage {}: {class} is not a failure class", stage.name)));
+                            }
+                            if !stage.skills.contains(variant) {
+                                return Err(invalid(format!("stage {}: variant {variant} for {class} is not one of the stage's skills", stage.name)));
+                            }
                         }
                     }
                     other => return Err(invalid(format!("stage {} kind must be platform or model, got {other}", stage.name))),
@@ -1007,6 +1023,22 @@ mod role_tests {
             ("an empty stage name", json!({"stages": [{"name": "  ", "kind": "platform"}]})),
         ] {
             assert!(matches!(validate_body(CatalogKind::Process, &body), Err(Error::InvalidInput(_))), "{label} must be refused");
+        }
+    }
+
+    /// REQ-ACI-003: a stage maps a failure class to one of its own skill variants; a class that is not a
+    /// failure class, a variant the stage does not list, and variants on a platform stage are refused.
+    #[test]
+    fn stage_variants_name_real_classes_and_the_stages_own_skills() {
+        let body = |stage: serde_json::Value| json!({"display_name": "p", "stages": [stage]});
+        let model = |variants: serde_json::Value| json!({"name": "edit", "kind": "model", "skills": ["edit-plain", "edit-compiler"], "variants": variants});
+        assert!(validate_body(CatalogKind::Process, &body(model(json!({"compile_error": "edit-compiler"})))).is_ok());
+        for (label, stage) in [
+            ("an unknown class", model(json!({"compile_failure": "edit-compiler"}))),
+            ("a variant the stage does not list", model(json!({"compile_error": "edit-elsewhere"}))),
+            ("variants on a platform stage", json!({"name": "locate", "kind": "platform", "variants": {"compile_error": "edit-compiler"}})),
+        ] {
+            assert!(matches!(validate_body(CatalogKind::Process, &body(stage)), Err(Error::InvalidInput(_))), "{label} must be refused");
         }
     }
 

@@ -250,6 +250,8 @@ pub enum HarnessEvent {
     MergeRequestOpened { id: String, commit: String },
     NoOp { reason: String },
     StageSkipped { stage: String, reason: String },
+    /// REQ-ACI-003: the skill variant a model stage took for the failure class of the previous attempt.
+    SkillVariant { stage: String, variant: String, failure_class: Option<String> },
     PlanAccepted { places: usize },
     PlanInvalid { problems: Vec<String> },
     EvidenceTestNamed { package: String, name: String },
@@ -2010,6 +2012,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
             });
             return Ok(StageFlow::Continue);
         };
+        self.put_skill_variant(stage);
         if skill == "plan" {
             return self.plan_stage().await;
         }
@@ -2022,6 +2025,16 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
 }
 
 impl CodingStages<'_> {
+    /// REQ-ACI-003: the stage's skill variant for how the previous attempt failed, put before the stage
+    /// asks the model anything. Only its notes go in: the tools the run offers are the same on every
+    /// attempt of a chain, so a change of variant never widens or narrows what the model may do.
+    fn put_skill_variant(&mut self, stage: &agent_controller_core::ProcessStage) {
+        let failure_class = self.worker.previous_failure.as_ref().map(|failure| failure.class.as_str());
+        let Some((variant, notes)) = stage.variant_for(failure_class) else { return };
+        self.messages.push(json!({ "role": "user", "content": format!("Notes for the {} stage:\n{notes}", stage.name) }));
+        self.worker.emit(HarnessEvent::SkillVariant { stage: stage.name.clone(), variant: variant.to_owned(), failure_class: failure_class.map(str::to_owned) });
+    }
+
     /// The model's tool loop of a stage: turns until the model stops calling tools. Returns how the
     /// stage ended and the model's last text.
     async fn tool_loop(&mut self) -> Result<(StageFlow, String)> {
@@ -2454,7 +2467,7 @@ mod tests {
     }
 
     fn stage_of(name: &str, kind: agent_controller_core::ProcessStageKind, skills: &[&str]) -> agent_controller_core::ProcessStage {
-        agent_controller_core::ProcessStage { name: name.into(), kind, skills: skills.iter().map(|s| s.to_string()).collect(), tools: Vec::new() }
+        agent_controller_core::ProcessStage { name: name.into(), kind, skills: skills.iter().map(|s| s.to_string()).collect(), tools: Vec::new(), variants: Default::default(), notes: Default::default() }
     }
 
     /// REQ-ACI-018: the `verify` primitive is the worker's own check, run through
@@ -2768,6 +2781,42 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// REQ-ACI-003: after `compile_error` the edit stage gets the variant assigned to that class, after
+    /// `test_failed` the one assigned to that, and on neither attempt do the tools it is offered change.
+    #[tokio::test]
+    async fn the_edit_stage_takes_the_variant_of_the_previous_failure_with_the_same_tools() {
+        use agent_controller_core::{stages::run_stages, ProcessStage, ProcessStageKind::Model};
+        let stage = ProcessStage {
+            name: "edit".into(), kind: Model, skills: vec!["edit".into(), "edit-compiler".into(), "edit-tests".into()], tools: Vec::new(),
+            variants: [("compile_error".to_owned(), "edit-compiler".to_owned()), ("test_failed".to_owned(), "edit-tests".to_owned())].into(),
+            notes: [("edit-compiler", "COMPILER-NOTES"), ("edit-tests", "TEST-NOTES")].map(|(slug, notes)| (slug.to_owned(), notes.to_owned())).into(),
+        };
+        let tools = vec![json!({"type": "function", "function": {"name": "workspace__edit_file", "parameters": {}}})];
+        let mut seen = Vec::new();
+        for class in ["compile_error", "test_failed", "compile_error"] {
+            let workspace = unique_workspace("variant");
+            fs::create_dir_all(&workspace).unwrap();
+            let (url, _hits) = mock_model(vec!["nothing more to do".to_owned()]).await;
+            let mut worker = worker_talking_to(workspace.clone(), &url);
+            worker.previous_failure = Some(PreviousFailure { class: class.into(), run_id: "previous".into() });
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            worker.sink = Some(events.clone());
+            let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], tools.clone());
+
+            run_stages(&process_of(vec![stage.clone()]), &mut host).await.unwrap();
+
+            let handed = host.messages.iter().map(|m| m["content"].to_string()).collect::<Vec<_>>().join("\n");
+            let (mine, other) = if class == "compile_error" { ("COMPILER-NOTES", "TEST-NOTES") } else { ("TEST-NOTES", "COMPILER-NOTES") };
+            assert!(handed.contains(mine) && !handed.contains(other), "{class}: the stage must get the variant assigned to it: {handed}");
+            assert_eq!(host.tools, tools, "{class}: a variant never changes the tools the run is offered");
+            let events = events.lock().unwrap().clone();
+            assert!(events.iter().any(|e| e["event"] == "skill_variant" && e["failure_class"] == class), "{events:?}");
+            seen.push(handed.contains("COMPILER-NOTES"));
+            fs::remove_dir_all(workspace).unwrap();
+        }
+        assert_eq!(seen, [true, false, true], "the third attempt, after compile_error again, takes the compiler variant again: no rotation");
+    }
+
     /// REQ-ACI-018: the worker walks the process the controller resolved, not a copy of its own. A
     /// document that adds a stage the release never heard of runs it (visibly skipped here: no skill of
     /// its own), and one that cannot be read stops the worker at start.
@@ -2779,8 +2828,8 @@ mod tests {
         assert!(parse_process("not json").is_err());
         assert!(parse_process(r#"{"id":"empty","version":1,"stages":[]}"#).is_err(), "a process with no stage is refused");
         let given = ProcessDefinition { id: "weak-model-cycle".into(), version: 2, stages: vec![
-            ProcessStage { name: "second-look".into(), kind: Model, skills: vec!["review".into()], tools: Vec::new() },
-            ProcessStage { name: "verify".into(), kind: Platform, skills: Vec::new(), tools: Vec::new() },
+            ProcessStage { name: "second-look".into(), kind: Model, skills: vec!["review".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default() },
+            ProcessStage { name: "verify".into(), kind: Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() },
         ] };
         let text = serde_json::to_string(&given).unwrap();
         let parsed = parse_process(&text).unwrap().expect("a given process is used");
