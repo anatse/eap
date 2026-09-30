@@ -33,11 +33,8 @@ export function RepoChangeViewPage() {
 
   const accept = async () => {
     const session = view.conversations[0];
-    const artifact = view.artifacts.find((item) => item.commit_sha);
-    if (!session || !artifact?.commit_sha) {
-      setAcceptanceMessage("Нужны conversation session и commit из provenance.");
-      return;
-    }
+    const artifact = view.artifacts.filter((item) => item.commit_sha && item.merge_request_id).at(-1);
+    if (!session || !artifact?.commit_sha) return;
     setAccepting(true);
     setAcceptanceMessage(null);
     try {
@@ -49,7 +46,7 @@ export function RepoChangeViewPage() {
         commit_sha: artifact.commit_sha,
         client_event_id: crypto.randomUUID(),
       });
-      setAcceptanceMessage(result.accepted ? "Acceptance зафиксирован." : `Acceptance заблокирован: ${result.missing.join(", ")}`);
+      setAcceptanceMessage(result.accepted ? "Решение записано: эта версия принята, change архивирован." : `Пока нельзя принять. Не выполнено: ${result.missing.join(", ")}.`);
     } catch (reason) {
       setAcceptanceMessage(String(reason));
     } finally {
@@ -60,10 +57,15 @@ export function RepoChangeViewPage() {
   return (
     <main className="mx-auto max-w-5xl space-y-4 p-6">
       <div><h1 className="text-2xl font-semibold">Change {view.id}</h1><p className="text-sm text-muted-foreground">{view.kind} · {view.status}</p></div>
-      <Card><CardHeader><CardTitle>Human acceptance</CardTitle></CardHeader><CardContent className="space-y-2">
-        <p className="text-sm text-muted-foreground">Кнопка вызывает тот же backend gate, что и прямой REST-запрос.</p>
-        <button type="button" className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50" disabled={accepting} onClick={() => void accept()}>
-          {accepting ? "Проверяем…" : "Принять точную версию"}
+      <Card><CardHeader><CardTitle>Приёмка результата</CardTitle></CardHeader><CardContent className="space-y-2">
+        <p className="text-sm text-muted-foreground">Подтверждение проверит, что работа по change подтверждена реальными данными, и запишет ваше решение для конкретной версии кода. При успешной приёмке change будет архивирован.</p>
+        {view.conversations.length > 0 && <p className="text-sm">Беседа: {view.conversations[0].title ?? "Без названия"}</p>}
+        {view.artifacts.filter((item) => item.commit_sha && item.merge_request_id).at(-1)?.commit_sha
+          ? <p className="break-all text-sm">Проверяемая версия кода: <code>{view.artifacts.filter((item) => item.commit_sha && item.merge_request_id).at(-1)?.commit_sha}</code></p>
+          : <p className="text-sm text-muted-foreground">Версия кода пока не связана с provenance и Merge Request; приёмка станет доступна, когда агент опубликует такую связь.</p>}
+        {view.conversations.length === 0 && <p className="text-sm text-muted-foreground">Не найдена беседа, связанная с этим change. Приёмка станет доступна после связи беседы с задачей change.</p>}
+        <button type="button" className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50" disabled={accepting || view.conversations.length === 0 || !view.artifacts.some((item) => item.commit_sha && item.merge_request_id)} onClick={() => void accept()}>
+          {accepting ? "Проверяем результат…" : "Подтвердить приёмку этой версии"}
         </button>
         {acceptanceMessage && <p className="text-sm">{acceptanceMessage}</p>}
       </CardContent></Card>

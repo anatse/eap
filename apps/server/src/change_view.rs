@@ -236,10 +236,17 @@ pub async fn get_change_view(
     let sessions: Vec<Value> = match sqlx::query_as::<_, (Uuid, Option<String>, String, String)>(
         "SELECT s.id, s.title, s.status, s.updated_at::text FROM conversation_session s
          WHERE s.repo_id = $1
-           AND EXISTS (
-               SELECT 1 FROM conversation_event e
-               WHERE e.session_id = s.id
-                 AND e.payload @> jsonb_build_object('repository_change_id', $2::text)
+           AND (
+               EXISTS (
+                   SELECT 1 FROM conversation_event e
+                   WHERE e.session_id = s.id
+                     AND e.payload @> jsonb_build_object('repository_change_id', $2::text)
+               )
+               OR EXISTS (
+                   SELECT 1 FROM conversation_proposal_request pr
+                   JOIN agent_task t ON t.id = pr.agent_task_id
+                   WHERE pr.session_id = s.id AND t.repository_change_id = $2
+               )
            )
          ORDER BY s.updated_at DESC, s.id",
     ).bind(repo_id.as_uuid()).bind(id).fetch_all(&state.db_pool).await {
