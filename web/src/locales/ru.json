@@ -1461,6 +1461,17 @@
     "admission_diagnostic_tool_shape": "Ключи аргументов: {{keys}} · {{bytes}} байт; значения скрыты.",
     "admission_provider_round": "Раунд {{round}} · HTTP {{status}} · generation {{generation}}",
     "admission_stream_shape": "choices {{choices}} · кадров {{frames}} · фрагментов tool call {{fragments}} · символов reasoning {{reasoning}} · поля {{fields}}",
+    "admit_coding": "Допустить к coding",
+    "readmit_coding": "Перепроверить coding",
+    "admit_coding_hint": "Модель делает одну правку workspace__edit_file в тестовом файле; допускается только при валидной правке в каждой попытке",
+    "coding_admitted": "coding: допущено",
+    "coding_not_admitted_yet": "coding: не проверено",
+    "coding_refused": "coding: отказ",
+    "coding_temporarily_unavailable": "coding: провайдер временно недоступен",
+    "coding_admission_of": "Допуск {{slug}} к роли coding",
+    "coding_admission_passed": "Допущено: модель сделала правку, которая прошла проверку платформы.",
+    "coding_admission_not_passed": "Не допущено: модель не сделала валидной правки.",
+    "coding_admission_checks": "Валидных правок подряд: {{passed}} из {{required}}. Допуск даётся, только если валидны все.",
     "admission_usage": "Использование: {{usage}}"
   }
 }

@@ -1439,6 +1439,17 @@
     "admission_diagnostic_tool_shape": "Argument keys: {{keys}} · {{bytes}} bytes; values are hidden.",
     "admission_provider_round": "Round {{round}} · HTTP {{status}} · generation {{generation}}",
     "admission_stream_shape": "choices {{choices}} · frames {{frames}} · tool fragments {{fragments}} · reasoning chars {{reasoning}} · fields {{fields}}",
+    "admit_coding": "Admit to coding",
+    "readmit_coding": "Re-check coding",
+    "admit_coding_hint": "The model makes one workspace__edit_file edit on a fixture file; admitted only if every attempt is a valid edit",
+    "coding_admitted": "coding: admitted",
+    "coding_not_admitted_yet": "coding: not checked",
+    "coding_refused": "coding: refused",
+    "coding_temporarily_unavailable": "coding: provider temporarily unavailable",
+    "coding_admission_of": "Admission of {{slug}} to the coding role",
+    "coding_admission_passed": "Admitted: the model made an edit that passed the platform's check.",
+    "coding_admission_not_passed": "Not admitted: the model did not make a valid edit.",
+    "coding_admission_checks": "Valid edits in a row: {{passed}} of {{required}}. Admission needs all of them.",
     "admission_usage": "Usage: {{usage}}"
   }
 }
