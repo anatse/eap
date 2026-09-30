@@ -802,9 +802,44 @@ impl std::fmt::Display for AttemptFailure {
 
 impl std::error::Error for AttemptFailure {}
 
+/// How the attempt this one continues failed, read from the Context Pack.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PreviousFailure {
+    class: String,
+    run_id: String,
+}
+
+/// REQ-ACI-017: a task the platform cannot get a plan for is a defect of its wording, not of the
+/// attempt. One `task_too_large`, or a second `plan_invalid` in a row, ends the chain.
+fn returns_to_design(class: &str, previous: Option<&PreviousFailure>) -> bool {
+    class == "task_too_large" || (class == "plan_invalid" && previous.is_some_and(|previous| previous.class == "plan_invalid"))
+}
+
+/// The outcome that stops the chain: the controller continues only from `failed` (and `verified_noop`),
+/// so any other outcome on a failed run leaves the task honestly unfinished (REQ-ACI-005).
+const NEEDS_DECOMPOSITION: &str = "needs_decomposition";
+
+/// The request to split the task, worded for the person who reads the run: what happened and the trace.
+fn decomposition_request(failure: &AttemptFailure, run_id: &str, previous: Option<&PreviousFailure>) -> String {
+    let trace = match previous {
+        Some(previous) => format!("эта попытка {run_id}, предыдущая {}", previous.run_id),
+        None => format!("эта попытка {run_id}"),
+    };
+    let why = if failure.class == "task_too_large" {
+        "план назвал больше мест правки, чем допускает одна попытка"
+    } else {
+        "две попытки подряд не смогли составить план, который проходит проверку по найденной области"
+    };
+    format!("Задача слишком крупна или неточно описана для одной попытки: {why}. Цепочка остановлена, оставшиеся попытки не расходуются. Разбейте задачу на части, каждую из которых можно проверить отдельно. Трасса: {trace}. Причина: {}", failure.text)
+}
+
 /// The terminal report the worker owes the platform for `error`, if it is the attempt's own failure.
-fn terminal_failure_report(error: &anyhow::Error) -> Option<(&'static str, String, &'static str)> {
-    error.downcast_ref::<AttemptFailure>().map(|failure| ("failed", truncate(&failure.text), "failed"))
+fn terminal_failure_report(error: &anyhow::Error, run_id: &str, previous: Option<&PreviousFailure>) -> Option<(&'static str, String, &'static str)> {
+    let failure = error.downcast_ref::<AttemptFailure>()?;
+    if returns_to_design(failure.class, previous) {
+        return Some(("failed", truncate(&decomposition_request(failure, run_id, previous)), NEEDS_DECOMPOSITION));
+    }
+    Some(("failed", truncate(&failure.text), "failed"))
 }
 
 /// The arguments of the worker's terminal `transition_agent_run`; the typed failure travels in the
@@ -880,6 +915,8 @@ pub struct Worker {
     /// The area the platform found for this task (REQ-ACI-009), filled when the context is fetched;
     /// the plan stage checks a plan against it (REQ-ACI-010).
     scope_paths: Vec<String>,
+    /// How the previous attempt of this task failed, filled with the context (REQ-ACI-011).
+    previous_failure: Option<PreviousFailure>,
     /// Tests read the harness events back instead of scraping stdout.
     #[cfg(test)]
     sink: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
@@ -894,6 +931,7 @@ impl Worker {
             model,
             mcp,
             scope_paths: Vec::new(),
+            previous_failure: None,
             #[cfg(test)]
             sink: None,
         })
@@ -907,7 +945,7 @@ impl Worker {
             return self.run_propose().await;
         }
         let result = self.run_coding().await;
-        if let Some((status, summary, outcome)) = result.as_ref().err().and_then(terminal_failure_report) {
+        if let Some((status, summary, outcome)) = result.as_ref().err().and_then(|error| terminal_failure_report(error, &self.config.agent_run_id, self.previous_failure.as_ref())) {
             // Best effort: the platform may be unreachable, and the original error is what the
             // Job's log must show either way.
             let failure = result.as_ref().err().and_then(attempt_failure_of).map(|failure| (failure.class, failure.data.clone()));
@@ -1770,7 +1808,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        terminal_failure_report, attempt_failure_of, classify_failed_check, tail, terminal_arguments, AttemptFailure, CodingStages, EditSignals,
+        terminal_failure_report, attempt_failure_of, classify_failed_check, tail, terminal_arguments, AttemptFailure, CodingStages, EditSignals, PreviousFailure, NEEDS_DECOMPOSITION,
         bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
         parse_command, parse_ollama_json_tool_call, truncate, worker_mcp_tool_allowed, ModelToolCallMode,
         OpenAiCompatibleAdapter, Worker, WorkerConfig, WorkerMode,
@@ -2089,7 +2127,7 @@ mod tests {
         assert!(format!("{error:?}").contains("check command failed with exit code 3"), "{error:?}");
         // The attempt's own failure is one the worker reports as `failed`, so the chain (3.2) may go on.
         let agent_controller_core::stages::StageRunError::Host(failure) = error else { panic!("a host error was expected") };
-        assert_eq!(terminal_failure_report(&failure).map(|(status, _, outcome)| (status, outcome)), Some(("failed", "failed")));
+        assert_eq!(terminal_failure_report(&failure, "run", None).map(|(status, _, outcome)| (status, outcome)), Some(("failed", "failed")));
         // Nothing was edited and the check fails: the class says so, and keeps no log to quote.
         assert_eq!(attempt_failure_of(&failure).map(|failure| failure.class), Some("no_edit"));
 
@@ -2107,14 +2145,14 @@ mod tests {
     #[test]
     fn only_a_failure_of_the_attempts_own_work_is_reported_as_failed() {
         let infrastructure = anyhow!("git clone failed: connection refused");
-        assert_eq!(terminal_failure_report(&infrastructure), None);
+        assert_eq!(terminal_failure_report(&infrastructure, "run", None), None);
         let own = anyhow::Error::new(AttemptFailure::new("plan_invalid", "plan_invalid: symbol x does not exist".into(), json!({})));
-        let (status, summary, outcome) = terminal_failure_report(&own).unwrap();
+        let (status, summary, outcome) = terminal_failure_report(&own, "run", None).unwrap();
         assert_eq!((status, outcome), ("failed", "failed"));
         assert_eq!(summary, "plan_invalid: symbol x does not exist");
         // The report survives an error chain built with `.context(...)`.
         let wrapped = own.context("while running the plan stage");
-        assert!(terminal_failure_report(&wrapped).is_some());
+        assert!(terminal_failure_report(&wrapped, "run", None).is_some());
     }
 
     /// REQ-ACI-011: every failed check gets exactly one class, decided from what the attempt did.
@@ -2169,6 +2207,49 @@ mod tests {
         assert_eq!(failed["failure"], json!({ "class": "compile_error", "data": { "exit_code": 101 } }));
         let done = terminal_arguments("repo", "run", "completed", "ok", "verified_noop", None);
         assert!(done.get("failure").is_none(), "{done}");
+    }
+
+    fn previous(class: &str) -> PreviousFailure {
+        PreviousFailure { class: class.into(), run_id: "previous-run".into() }
+    }
+
+    /// REQ-ACI-017: which failures send the task back to design instead of using up the attempts left.
+    #[test]
+    fn only_a_second_plan_invalid_in_a_row_or_a_too_large_task_ends_the_chain() {
+        let cases: [(&str, Option<PreviousFailure>, &str); 8] = [
+            ("plan_invalid", None, "failed"),
+            ("plan_invalid", Some(previous("plan_invalid")), NEEDS_DECOMPOSITION),
+            ("plan_invalid", Some(previous("compile_error")), "failed"),
+            ("compile_error", Some(previous("plan_invalid")), "failed"),
+            ("task_too_large", None, NEEDS_DECOMPOSITION),
+            ("task_too_large", Some(previous("test_failed")), NEEDS_DECOMPOSITION),
+            ("no_edit", Some(previous("no_edit")), "failed"),
+            ("test_failed", None, "failed"),
+        ];
+        for (class, before, expected) in cases {
+            let error = anyhow::Error::new(AttemptFailure::new(match class {
+                "plan_invalid" => "plan_invalid", "compile_error" => "compile_error", "task_too_large" => "task_too_large",
+                "no_edit" => "no_edit", _ => "test_failed",
+            }, format!("{class}: the reason"), json!({})));
+            let (status, _, outcome) = terminal_failure_report(&error, "this-run", before.as_ref()).unwrap();
+            assert_eq!((status, outcome), ("failed", expected), "{class} after {before:?}");
+        }
+    }
+
+    /// The request a person reads names what happened, asks for a split and carries the trace of the chain.
+    #[test]
+    fn the_request_to_split_the_task_carries_the_reason_and_the_trace() {
+        let error = anyhow::Error::new(AttemptFailure::new("plan_invalid", "plan_invalid: symbol ghost does not exist in a.rs".into(), json!({})));
+        let (_, summary, outcome) = terminal_failure_report(&error, "this-run", Some(&previous("plan_invalid"))).unwrap();
+        // The wire value, not the constant: the controller continues a chain only from these outcomes.
+        assert_eq!(outcome, "needs_decomposition");
+        assert!(!["failed", "verified_noop"].contains(&outcome), "the controller would go on with {outcome}");
+        for wanted in ["Разбейте задачу", "оставшиеся попытки не расходуются", "эта попытка this-run, предыдущая previous-run", "symbol ghost does not exist in a.rs"] {
+            assert!(summary.contains(wanted), "{wanted} missing: {summary}");
+        }
+        let error = anyhow::Error::new(AttemptFailure::new("task_too_large", "task_too_large: the plan names 9 places, at most 8 are allowed".into(), json!({})));
+        let (_, summary, _) = terminal_failure_report(&error, "this-run", None).unwrap();
+        assert!(summary.contains("эта попытка this-run.") && summary.contains("больше мест правки"), "{summary}");
     }
 
     /// A model server that answers the next request with the next reply (one SSE stream each) and
@@ -2241,7 +2322,7 @@ mod tests {
         let text = format!("{error:?}");
         assert!(text.contains("plan_invalid") && text.contains("ghost_function"), "{text}");
         let agent_controller_core::stages::StageRunError::Host(failure) = error else { panic!("a host error was expected") };
-        let (status, summary, outcome) = terminal_failure_report(&failure).expect("an unverifiable plan is the attempt's own failure");
+        let (status, summary, outcome) = terminal_failure_report(&failure, "run", None).expect("an unverifiable plan is the attempt's own failure");
         assert_eq!((status, outcome), ("failed", "failed"));
         assert!(summary.contains("plan_invalid") && summary.contains("ghost_function"), "{summary}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "only the plan was asked for");
