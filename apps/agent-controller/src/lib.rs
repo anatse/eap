@@ -1343,6 +1343,17 @@ fn job_manifest_with_recovery_context(
     serde_json::from_value(job).expect("job manifest is constructed from a valid typed spec")
 }
 
+/// The chain goes to the server's retry decision after a failed run, and after a `verified_noop`, which
+/// the worker reports as `completed` (REQ-ACI-022): the server judges it by the task's evidence, and
+/// only it can tell a legitimate no-op from an attempt that did nothing.
+fn continues_after_run(run: &AgentRunStatusResponse) -> bool {
+    match run.outcome.as_deref() {
+        Some("failed") => run.status == "failed",
+        Some("verified_noop") => matches!(run.status.as_str(), "failed" | "completed"),
+        _ => false,
+    }
+}
+
 fn is_terminal_agent_run(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled" | "timed_out")
 }
@@ -2375,9 +2386,7 @@ async fn reconcile_managed_intents(
             if let Some(run_id) = intent.run_id.as_deref() {
                 let run = client.agent_run_status(&intent.repo_id, run_id).await?;
                 if is_terminal_agent_run(&run.status) {
-                    if run.status == "failed"
-                        && matches!(run.outcome.as_deref(), Some("failed" | "verified_noop"))
-                    {
+                    if continues_after_run(&run) {
                         let retry_context = ManagedJobRetry {
                             id: String::new(), intent_id: intent.id.clone(), repo_id: intent.repo_id.clone(),
                             task_id: intent.task_id.clone(), attempt: intent.attempt,
@@ -2399,6 +2408,11 @@ async fn reconcile_managed_intents(
                             decision = %reservation.decision,
                             "terminal managed run retry decision reconciled"
                         );
+                        if reservation.decision == "not_retryable" {
+                            // The chain ends here (a legitimate no-op): leave the intent as any finished run does.
+                            let note = format!("terminal run status={} outcome={:?} ends the chain", run.status, run.outcome);
+                            client.update_managed_intent(&intent.repo_id, &intent.id, "blocked", Some(run_id), Some(&note)).await?;
+                        }
                     } else {
                         let error = format!(
                             "terminal run status={} outcome={:?} is not retryable",
@@ -2694,7 +2708,7 @@ async fn reconcile_managed_retries(
         if retry.state == "job_created" {
             let run = client.agent_run_status(&retry.repo_id, &retry.child_run_id).await?;
             if is_terminal_agent_run(&run.status) {
-                if run.status == "failed" && matches!(run.outcome.as_deref(), Some("failed" | "verified_noop")) {
+                if continues_after_run(&run) {
                     let escalation = escalation_candidate(client, catalog, &retry).await?;
                     let root_depth = catalog.profiles.iter()
                         .find(|profile| profile.id == retry.root_profile_id && profile.version == retry.root_profile_version)
@@ -2707,6 +2721,10 @@ async fn reconcile_managed_retries(
                         tracing::info!(intent_id = %retry.intent_id, parent_run_id = %retry.child_run_id, "bounded managed retry reserved");
                     } else {
                         tracing::warn!(intent_id = %retry.intent_id, parent_run_id = %retry.child_run_id, decision = %reservation.decision, "managed retry chain did not continue");
+                        if reservation.decision == "not_retryable" {
+                            let note = format!("terminal run status={} outcome={:?} ends the chain", run.status, run.outcome);
+                            client.update_managed_retry(&retry.repo_id, &retry.id, "finished", Some(&note)).await?;
+                        }
                     }
                 } else {
                     let state = if run.status == "completed" { "finished" } else { "blocked" };
@@ -3343,6 +3361,19 @@ impl std::error::Error for ConfigError {}
 
 #[cfg(test)]
 mod tests {
+    /// REQ-ACI-022: the worker reports `verified_noop` as `completed`; the controller must still ask the
+    /// server, or an attempt that did nothing would end the chain as a success.
+    #[test]
+    fn a_completed_verified_noop_goes_to_the_server_for_its_decision() {
+        let run = |status: &str, outcome: Option<&str>| AgentRunStatusResponse { status: status.into(), outcome: outcome.map(str::to_owned) };
+        assert!(continues_after_run(&run("completed", Some("verified_noop"))));
+        assert!(continues_after_run(&run("failed", Some("verified_noop"))));
+        assert!(continues_after_run(&run("failed", Some("failed"))));
+        assert!(!continues_after_run(&run("completed", Some("failed"))));
+        assert!(!continues_after_run(&run("completed", None)));
+        assert!(!continues_after_run(&run("failed", Some("needs_decomposition"))));
+    }
+
     use super::*;
 
     /// A platform stand-in that answers by "METHOD path" and records what it was asked.

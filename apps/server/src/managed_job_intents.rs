@@ -649,9 +649,52 @@ impl From<RetryRow> for ManagedJobRetryResponse {
 /// The run outcome that ends a coding chain because its task is too large for one attempt.
 const NEEDS_DECOMPOSITION: &str = "needs_decomposition";
 
+/// The outcome a worker reports for an attempt that verified the task was already done.
+const VERIFIED_NOOP: &str = "verified_noop";
+
+/// ACI28 / REQ-ACI-022: whether a `verified_noop` attempt is a legitimate result. It is when every check
+/// the task declares (the required scenarios of the requirements its text names, bound to
+/// `.platform/tasks.yaml`) has a Check Run the platform recorded on the commit the attempt started from,
+/// completed green, with a passing test in its log. The worker's report says nothing here: the commit is the
+/// one the platform's own `prove_task_evidence` call left in provenance, and `acceptance/*` Check Runs cannot
+/// be written by any caller who reports checks. No such call, no declared check, or one that is not green is
+/// not legitimate -- the attempt is a `no_edit` failure.
+pub(crate) async fn verified_noop_is_legitimate(state: &AppState, repo_id: RepoId, run_id: Uuid) -> Result<bool, Error> {
+    let base: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
+        "SELECT run.agent_task_id,
+                (SELECT p.resource_ref FROM agent_provenance p
+                  WHERE p.agent_run_id = run.id AND p.repo_id = run.repo_id AND p.action = 'prove_task_evidence'
+                  ORDER BY p.created_at, p.id LIMIT 1)
+           FROM agent_run run WHERE run.id = $1 AND run.repo_id = $2",
+    ).bind(run_id).bind(repo_id.as_uuid()).fetch_optional(&state.db_pool).await.map_err(|e| Error::Other(e.to_string()))?;
+    let Some((Some(task_id), Some(base_sha))) = base else { return Ok(false) };
+    let sha = common::Oid::new(base_sha).map_err(|e| Error::Other(format!("provenance holds an invalid base sha: {e}")))?;
+    let declared = match agentgw::declared_task_checks_at(state.git_backend.as_ref(), &state.db_pool, repo_id, task_id, &sha).await {
+        Ok(agentgw::DeclaredTaskChecks::Declared(checks)) => checks,
+        Ok(_) => return Ok(false),
+        Err(e) => return Err(Error::Other(format!("the task's declared checks could not be read: {e}"))),
+    };
+    let recorded = state.check_runs.list_check_runs(repo_id, &sha).await?;
+    let detail = |run: &metadata::CheckRun, key: &str| run.details.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+    Ok(declared.iter().all(|execution| {
+        let binding = &execution.binding;
+        let context = format!("{}{}/{}", agentgw::ACCEPTANCE_CHECK_PREFIX, binding.scenario_key, binding.context.clone().unwrap_or_default());
+        recorded.iter().find(|run| run.context == context).is_some_and(|run| {
+            run.status == metadata::CheckStatus::Completed
+                && run.conclusion == Some(metadata::CheckConclusion::Success)
+                && detail(run, "implementation_sha").as_deref() == Some(sha.as_str())
+                && detail(run, "scenario_key").as_deref() == Some(binding.scenario_key.as_str())
+                && detail(run, "requirement_id").as_deref() == Some(binding.requirement_id.as_str())
+                && detail(run, "task_id").as_deref().is_some_and(|id| !id.is_empty() && Some(id) == binding.task_id.as_deref())
+                && matches!(agent_controller_core::evidence::evidence_verdict(0, detail(run, "logs").as_deref().unwrap_or("")), agent_controller_core::evidence::EvidenceVerdict::Green(_))
+        })
+    }))
+}
+
 async fn reserve_retry_in_db(
     pool: &sqlx::PgPool, repo_id: RepoId, intent_id: Uuid, expected_run_id: Uuid,
     max_attempts: u32, escalation_depth: u32, escalation_profile: Option<&RetryEscalationProfile>,
+    noop_is_legitimate: bool,
 ) -> Result<ReserveManagedRetryResponse, Error> {
     if max_attempts == 0 || max_attempts > 100 { return Err(Error::InvalidInput("max_attempts must be between 1 and 100".into())); }
     if escalation_depth > 1 { return Err(Error::InvalidInput("escalation_depth must be between 0 and 1".into())); }
@@ -689,11 +732,19 @@ async fn reserve_retry_in_db(
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         return Ok(ReserveManagedRetryResponse { decision: NEEDS_DECOMPOSITION.into(), retry: None, blocked_task: None });
     }
-    // A verified no-op is non-retryable until task evidence can distinguish a
-    // legitimate no-op from a coding failure (ACI23 / REQ-ACI-022).
-    if task_status != "in_progress" || run_status != "failed" || outcome.as_deref() != Some("failed") {
+    // A verified no-op is judged by the task's evidence (REQ-ACI-022): legitimate, it ends the chain;
+    // otherwise the attempt did nothing and is the failure `no_edit`, and the chain goes on as after `failed`.
+    let noop = outcome.as_deref() == Some(VERIFIED_NOOP) && matches!(run_status.as_str(), "completed" | "failed");
+    let failed = run_status == "failed" && outcome.as_deref() == Some("failed");
+    if task_status != "in_progress" || !(failed || noop) || (noop && noop_is_legitimate) {
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         return Ok(ReserveManagedRetryResponse { decision: "not_retryable".into(), retry: None, blocked_task: None });
+    }
+    if noop {
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'no_edit', $2) ON CONFLICT (run_id) DO NOTHING")
+            .bind(expected_run_id)
+            .bind(serde_json::json!({ "reclassified_from": VERIFIED_NOOP, "reason": "no Check Run the platform recorded shows the task's declared check passing on the attempt's base commit" }))
+            .execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     }
     let prior: Option<(i32, i32, String, i32, Uuid)> = sqlx::query_as(
         "SELECT profile_attempt, escalation_level, root_profile_id, root_profile_version, parent_run_id FROM managed_job_retry WHERE intent_id = $1 AND child_run_id = $2"
@@ -790,6 +841,16 @@ pub async fn reserve_retry(
     if let Err(response) = authorize(&state, &headers, repo_id).await {
         return response;
     }
+    let noop_is_legitimate = match sqlx::query_scalar::<_, Option<String>>("SELECT outcome FROM agent_run WHERE id = $1 AND repo_id = $2")
+        .bind(request.expected_run_id).bind(repo_id.as_uuid()).fetch_optional(&state.db_pool).await
+    {
+        Ok(Some(Some(outcome))) if outcome == VERIFIED_NOOP => match verified_noop_is_legitimate(&state, repo_id, request.expected_run_id).await {
+            Ok(legitimate) => legitimate,
+            Err(error) => return error_response(error),
+        },
+        Ok(_) => false,
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
     match reserve_retry_in_db(
         &state.db_pool,
         repo_id,
@@ -798,6 +859,7 @@ pub async fn reserve_retry(
         request.max_attempts,
         request.escalation_depth,
         request.escalation_profile.as_ref(),
+        noop_is_legitimate,
     )
     .await
     {
@@ -1067,8 +1129,8 @@ mod managed_retry_tests {
     async fn retry_reservation_is_durable_idempotent_and_keeps_the_task_claimed() {
         let pool = test_support::ephemeral_db_pool().await;
         let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
-        let first = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None).await.unwrap();
-        let second = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None).await.unwrap();
+        let first = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
+        let second = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
 
         assert_eq!(first.decision, "retry_reserved");
         assert_eq!(second.decision, "retry_reserved");
@@ -1120,7 +1182,7 @@ mod managed_retry_tests {
         ).bind(first_retry.id).execute(&pool).await.unwrap();
 
         let successor = reserve_retry_in_db(
-            &pool, repo_id, intent_id, first_retry.child_run_id, 3, 0, None,
+            &pool, repo_id, intent_id, first_retry.child_run_id, 3, 0, None, false,
         ).await.unwrap();
         assert_eq!(successor.decision, "retry_reserved");
         assert_eq!(successor.retry.as_ref().unwrap().attempt, 3);
@@ -1139,50 +1201,53 @@ mod managed_retry_tests {
         assert_eq!(task_status, "in_progress");
     }
 
+    async fn make_run_a_completed_noop(pool: &PgPool, run_id: Uuid) {
+        let update = sqlx::query("UPDATE agent_run SET status = 'completed', outcome = 'verified_noop' WHERE id = $1").bind(run_id).execute(pool).await.unwrap();
+        assert_eq!(update.rows_affected(), 1, "fixture run must represent the worker's persisted verified no-op");
+    }
+
+    /// REQ-ACI-022, the legitimate half: the platform found the task's declared check green on the base, so
+    /// the no-op ends the chain -- no next attempt, no failure recorded against the run.
     #[tokio::test]
-    async fn completed_verified_noop_is_not_retryable_in_the_database_reservation() {
+    async fn a_legitimate_verified_noop_ends_the_chain() {
         let pool = test_support::ephemeral_db_pool().await;
         let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
-        let update = sqlx::query(
-            "UPDATE agent_run SET status = 'completed', outcome = 'verified_noop' WHERE id = $1",
-        )
-        .bind(parent_run_id)
-        .execute(&pool)
-        .await;
-        assert!(
-            matches!(update, Ok(result) if result.rows_affected() == 1),
-            "fixture run must represent the worker's persisted verified no-op"
-        );
+        make_run_a_completed_noop(&pool, parent_run_id).await;
 
-        let result =
-            reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None).await;
-        assert!(
-            result.is_ok(),
-            "reservation query must complete for a terminal no-op"
-        );
-        let Ok(reservation) = result else {
-            return;
-        };
+        let reservation = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, true).await.unwrap();
+
         assert_eq!(reservation.decision, "not_retryable");
         assert!(reservation.retry.is_none());
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0, "a legitimate no-op must not reserve a retry row");
+        let failures: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run_failure WHERE run_id = $1").bind(parent_run_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(failures, 0, "a legitimate no-op is not a failure");
+    }
 
-        let rows = sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM managed_job_retry WHERE intent_id = $1",
-        )
-        .bind(intent_id)
-        .fetch_one(&pool)
-        .await;
-        assert!(
-            matches!(rows, Ok(0)),
-            "a verified no-op must not reserve a retry row"
-        );
+    /// REQ-ACI-022, the other half: a `verified_noop` the platform cannot vouch for did nothing. It is the
+    /// failure `no_edit`, and the chain goes on exactly as after `failed`.
+    #[tokio::test]
+    async fn a_verified_noop_without_platform_evidence_is_no_edit_and_the_chain_continues() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        make_run_a_completed_noop(&pool, parent_run_id).await;
+
+        let reservation = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
+
+        assert_eq!(reservation.decision, "retry_reserved");
+        assert_eq!(reservation.retry.as_ref().map(|retry| retry.attempt), Some(2));
+        let (class, data): (String, serde_json::Value) = sqlx::query_as("SELECT class, data FROM agent_run_failure WHERE run_id = $1").bind(parent_run_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(class, "no_edit");
+        assert_eq!(data["reclassified_from"], "verified_noop");
+        let again = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
+        assert_eq!((again.decision.as_str(), again.retry.map(|retry| retry.attempt)), ("retry_reserved", Some(2)), "a repeated call reserves nothing more");
     }
 
     #[tokio::test]
     async fn exhausted_retry_chain_blocks_the_intent_without_reopening_the_task() {
         let pool = test_support::ephemeral_db_pool().await;
         let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
-        let result = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 1, 0, None).await.unwrap();
+        let result = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 1, 0, None, false).await.unwrap();
         assert_eq!(result.decision, "exhausted");
         assert!(result.retry.is_none());
         let (intent_state, task_status): (String, String) = sqlx::query_as(
@@ -1203,7 +1268,7 @@ mod managed_retry_tests {
         let expected = [("test-profile", 2, 0), ("profile-b", 1, 1), ("profile-b", 2, 1)];
         let mut parent_id = parent_run_id;
         for (idx, (profile_id, profile_attempt, level)) in expected.into_iter().enumerate() {
-            let reserved = reserve_retry_in_db(&pool, repo_id, intent_id, parent_id, 2, 1, Some(&escalation)).await.unwrap();
+            let reserved = reserve_retry_in_db(&pool, repo_id, intent_id, parent_id, 2, 1, Some(&escalation), false).await.unwrap();
             assert_eq!(reserved.decision, "retry_reserved");
             let retry = reserved.retry.unwrap();
             assert_eq!(retry.profile_id, profile_id);
@@ -1230,7 +1295,7 @@ mod managed_retry_tests {
             parent_run_id = parent_id;
             assert_eq!(idx as i32 + 2, retry.attempt);
         }
-        let terminal = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 2, 1, Some(&escalation)).await.unwrap();
+        let terminal = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 2, 1, Some(&escalation), false).await.unwrap();
         assert_eq!(terminal.decision, "exhausted");
         assert!(terminal.retry.is_none());
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1")
@@ -1277,12 +1342,12 @@ mod managed_retry_tests {
         classify_root(&pool, root_run, "plan_invalid").await;
         let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 3 };
 
-        let second = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation)).await.unwrap();
+        let second = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation), false).await.unwrap();
         let second = second.retry.expect("one refused plan is not yet two in a row");
         assert_eq!((second.profile_id.as_str(), second.profile_attempt), ("test-profile", 2));
         fail_reserved_child(&pool, repo_id, intent_id, &second, "plan_invalid").await;
 
-        let next = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 1, Some(&escalation)).await.unwrap();
+        let next = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 1, Some(&escalation), false).await.unwrap();
         assert_eq!(next.decision, "retry_reserved");
         let next = next.retry.unwrap();
         assert_eq!((next.profile_id.as_str(), next.profile_attempt, next.escalation_level), ("profile-b", 1, 1), "the third attempt of the weak profile is not spent");
@@ -1295,10 +1360,10 @@ mod managed_retry_tests {
         let pool = test_support::ephemeral_db_pool().await;
         let (repo_id, intent_id, root_run) = fixture(&pool).await;
         classify_root(&pool, root_run, "plan_invalid").await;
-        let second = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 0, None).await.unwrap().retry.unwrap();
+        let second = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 0, None, false).await.unwrap().retry.unwrap();
         fail_reserved_child(&pool, repo_id, intent_id, &second, "plan_invalid").await;
 
-        let stop = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 0, None).await.unwrap();
+        let stop = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 0, None, false).await.unwrap();
         assert_eq!(stop.decision, "needs_decomposition");
         assert!(stop.retry.is_none());
         let (task_status, reason, claimed_by): (String, Option<String>, Option<String>) =
@@ -1314,7 +1379,7 @@ mod managed_retry_tests {
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 1, "the remaining attempt of the profile is not reserved");
 
-        let again = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 0, None).await.unwrap();
+        let again = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 0, None, false).await.unwrap();
         assert_eq!((again.decision.as_str(), again.retry.is_none()), ("needs_decomposition", true), "a repeated call is the same decision");
     }
 
@@ -1326,11 +1391,11 @@ mod managed_retry_tests {
         let (repo_id, intent_id, root_run) = fixture(&pool).await;
         classify_root(&pool, root_run, "plan_invalid").await;
         let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 2 };
-        let first_of_b = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 1, 1, Some(&escalation)).await.unwrap().retry.unwrap();
+        let first_of_b = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 1, 1, Some(&escalation), false).await.unwrap().retry.unwrap();
         assert_eq!((first_of_b.profile_id.as_str(), first_of_b.profile_attempt), ("profile-b", 1));
         fail_reserved_child(&pool, repo_id, intent_id, &first_of_b, "plan_invalid").await;
 
-        let next = reserve_retry_in_db(&pool, repo_id, intent_id, first_of_b.child_run_id, 2, 1, Some(&escalation)).await.unwrap();
+        let next = reserve_retry_in_db(&pool, repo_id, intent_id, first_of_b.child_run_id, 2, 1, Some(&escalation), false).await.unwrap();
         assert_eq!(next.decision, "retry_reserved");
         let next = next.retry.unwrap();
         assert_eq!((next.profile_id.as_str(), next.profile_attempt), ("profile-b", 2));
@@ -1345,31 +1410,10 @@ mod managed_retry_tests {
         classify_root(&pool, root_run, "task_too_large").await;
         let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 2 };
 
-        let result = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation)).await.unwrap();
+        let result = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation), false).await.unwrap();
         assert_eq!((result.decision.as_str(), result.retry.is_none()), ("needs_decomposition", true));
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 0);
-    }
-
-    #[tokio::test]
-    async fn verified_noop_is_not_retryable_until_task_evidence_classifies_it() -> Result<(), Box<dyn std::error::Error>> {
-        let pool = test_support::ephemeral_db_pool().await;
-        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
-        sqlx::query("UPDATE agent_run SET outcome = 'verified_noop' WHERE id = $1")
-            .bind(parent_run_id)
-            .execute(&pool)
-            .await?;
-
-        let result = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None).await?;
-
-        assert_eq!(result.decision, "not_retryable");
-        assert!(result.retry.is_none());
-        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1")
-            .bind(intent_id)
-            .fetch_one(&pool)
-            .await?;
-        assert_eq!(rows, 0);
-        Ok(())
     }
 }
 
