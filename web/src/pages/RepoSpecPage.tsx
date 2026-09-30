@@ -824,12 +824,12 @@ function SpecChangeDetail({
   // per-repository queue (`adoptedTasks`, real `agent_task` rows) straight
   // into the "Задачи реализации" list itself instead, joined by the real
   // `spec_change_task` id both sides carry.
-  const adoptedByTaskId = new Map<string, { repoId: string; task: SpecChangeAdoptedTask }[]>();
+  const adoptedByTaskId = new Map<string, { repoId: string; repositoryChangeId: string; task: SpecChangeAdoptedTask }[]>();
   for (const repo of adoptedTasks?.repositories ?? []) {
     for (const task of repo.tasks) {
       if (!task.spec_change_task_id) continue;
       const existing = adoptedByTaskId.get(task.spec_change_task_id);
-      const entry = { repoId: repo.repo_id, task };
+      const entry = { repoId: repo.repo_id, repositoryChangeId: repo.repository_change_id, task };
       if (existing) existing.push(entry);
       else adoptedByTaskId.set(task.spec_change_task_id, [entry]);
     }
@@ -918,12 +918,15 @@ function SpecChangeDetail({
                   </div>
                   {adopted && adopted.length > 0 && (
                     <ul className="ml-5 flex flex-col gap-1">
-                      {adopted.map(({ repoId, task: adoptedTask }) => (
+                      {adopted.map(({ repoId, repositoryChangeId, task: adoptedTask }) => (
                         <li key={adoptedTask.id} className="flex flex-wrap items-center gap-2 text-muted-foreground">
                           <AdoptedTaskStatusIcon status={adoptedTask.status} />
                           <Badge variant="outline" className="text-[10px]">{adoptedTask.status}</Badge>
                           <Link to={`/repos/${repoId}/agent-activity?task=${encodeURIComponent(adoptedTask.id)}`} className="text-primary hover:underline">
                             {t("repo_spec_page.open_in_agent_activity")}
+                          </Link>
+                          <Link to={`/repos/${repoId}/changes/${repositoryChangeId}/view`} className="text-primary hover:underline">
+                            {t("repo_spec_page.open_change_view")}
                           </Link>
                         </li>
                       ))}
