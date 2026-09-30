@@ -329,6 +329,8 @@ ConfigMap/Secrets и перезапускает Deployment; новые знач�
 | `APP_WORKER_CHECK_COMMAND` | обязательна | Команда проверки checkout. |
 | `APP_WORKER_TASK_PROMPT` | пусто | Дополнительная инструкция worker; не секрет. |
 | `APP_WORKER_ALLOWED_COMMANDS` | `cargo,git` | Разрешённые команды worker. Ограничить до нужд проекта. |
+| `APP_WORKER_VALIDATION_IMAGE` | пусто | Образ validation Job, в котором платформа запускает объявленные проверки задачи на базовом коммите попытки (`prove_task_evidence`). Нужен, если сценарии требований задачи несут `acceptance: required` и `verify`; без него такая попытка завершается ошибкой окружения. Образ должен быть в `APP_VALIDATION_IMAGE_ALLOWLIST`, если список задан. |
+| `APP_WORKER_EVIDENCE_TEST_COMMAND` | пусто (`cargo test -p {package} {name}`) | Как worker запускает тест доказательства, который попытка написала и назвала сама. `{package}` и `{name}` подставляются. Первая программа должна быть в `APP_WORKER_ALLOWED_COMMANDS`. |
 | `APP_WORKER_COMMAND_TIMEOUT_SECONDS` | `300` | Лимит времени команды проверки. |
 | `APP_WORKER_TLS_INSECURE` | `true` | Разрешить недоверенный TLS для локальной разработки; для доверенного/prod контура использовать `false` и корректные сертификаты. |
 | `APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL` | `https://<InternalIP>:8080` | URL платформы, достижимый из worker pod; скрипт выводит его из первой Kubernetes-ноды, при необходимости переопределить. |

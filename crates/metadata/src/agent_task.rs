@@ -260,6 +260,12 @@ pub trait AgentTaskRepository: Send + Sync {
     /// a task already blocked for decomposition.
     async fn block_for_decomposition(&self, id: Uuid) -> Result<AgentTask>;
 
+    /// `in_progress -> blocked` with the reason `clarification`, clearing the active claim: a coding
+    /// chain stopped because the task's declared evidence proves nothing (ACI28, `evidence_invalid`).
+    /// Like [`Self::block_for_decomposition`], the caller has already tied the stopping run to the
+    /// task. The way out is the clarification one ([`Self::reopen_for_new_attempt`]).
+    async fn block_for_clarification(&self, id: Uuid) -> Result<AgentTask>;
+
     /// `blocked (decomposition) -> open`: a person decided the task can be
     /// attempted again, typically after rewriting its text. The only way
     /// such a task returns to dispatch; callers admit human credentials only.
@@ -707,6 +713,18 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         }
     }
 
+    async fn block_for_clarification(&self, id: Uuid) -> Result<AgentTask> {
+        let query = format!(
+            "UPDATE agent_task SET status = 'blocked', blocked_reason = 'clarification', claimed_by = NULL, claimed_at = NULL, updated_at = now() \
+             WHERE id = $1 AND (status = 'in_progress' OR (status = 'blocked' AND blocked_reason = 'clarification')) RETURNING {TASK_COLUMNS}"
+        );
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_task(row),
+            None => Err(claim_conflict_reason(&self.pool, id, "", "be blocked for clarification").await),
+        }
+    }
+
     async fn reopen_after_decomposition(&self, id: Uuid) -> Result<AgentTask> {
         let query = format!(
             "UPDATE agent_task SET status = 'open', blocked_reason = NULL, updated_at = now() \
@@ -1140,6 +1158,27 @@ mod tests {
         assert_eq!((reopened.status, reopened.blocked_reason), (AgentTaskStatus::Open, None));
         assert!(matches!(tasks.reopen_after_decomposition(t.id).await.unwrap_err(), Error::Conflict(_)));
         tasks.claim(t.id, "controller").await.unwrap();
+    }
+
+    /// ACI28: a chain stopped on declared evidence that proves nothing leaves the task blocked for
+    /// clarification, off dispatch until the clarification way out reopens it.
+    #[tokio::test]
+    async fn a_task_blocked_for_clarification_by_its_chain_leaves_dispatch() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Evidence proves nothing", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        assert!(matches!(tasks.block_for_clarification(t.id).await.unwrap_err(), Error::Conflict(_)), "an open task has no chain to stop");
+        tasks.claim(t.id, "controller").await.unwrap();
+
+        let blocked = tasks.block_for_clarification(t.id).await.unwrap();
+        assert_eq!((blocked.status, blocked.blocked_reason), (AgentTaskStatus::Blocked, Some(AgentTaskBlockedReason::Clarification)));
+        assert!(blocked.claimed_by.is_none() && blocked.claimed_at.is_none());
+        assert_eq!(tasks.block_for_clarification(t.id).await.unwrap().status, AgentTaskStatus::Blocked, "a repeated stop is harmless");
+        assert!(matches!(tasks.claim(t.id, "controller").await.unwrap_err(), Error::Conflict(_)));
+
+        let reopened = tasks.reopen_for_new_attempt(t.id).await.unwrap();
+        assert_eq!((reopened.status, reopened.blocked_reason), (AgentTaskStatus::Open, None));
     }
 
     /// A task blocked by its dependencies is not the person's to reopen as a decomposition, and a

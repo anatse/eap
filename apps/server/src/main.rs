@@ -472,6 +472,7 @@ async fn build_state(
         mcp_rate_limit_config: agentgw::RateLimitConfig::default(),
         agent_run_budget_config: agentgw::AgentRunBudgetConfig::default(),
         agent_run_path_policy_config: agentgw::AgentRunPathPolicyConfig::default(),
+        validation_job_runner: None,
         authorizer,
         keycloak,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
@@ -1733,7 +1734,8 @@ fn build_app(state: AppState) -> Router {
             )
             .with_rate_limit_config(state.mcp_rate_limit_config)
             .with_agent_run_budget_config(state.agent_run_budget_config)
-            .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone()),
+            .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone())
+            .with_validation_job_runner_if(state.validation_job_runner.clone()),
                 state.mcp_allowed_hosts.clone(),
             ),
         )
@@ -8926,6 +8928,159 @@ rules:
         // The adopted task is really in the repository's queue, linked to its checklist line.
         let (linked,): (i64,) = sqlx::query_as("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND spec_change_task_id IS NOT NULL").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
         assert_eq!(linked, 1);
+    }
+
+    /// agent-coding-iteration ACI28 path B (task 3.7, REQ-ACI-015, REQ-ACI-022): the declared check
+    /// of a task's requirement runs on the attempt's base in the validation Job, leaves its Check Run
+    /// on that exact SHA, and its verdict is read from the Job's log: red, green, or no test at all.
+    /// A task whose requirements declare nothing gets no check (path A). A chain stopped on a check
+    /// that proves nothing blocks its task for clarification.
+    #[tokio::test]
+    async fn the_declared_check_of_a_task_runs_on_its_base_and_its_log_decides_the_verdict() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        // The validation Job, without a cluster: the answer check reports what `answer_log` holds,
+        // the empty check's filter matches no test and exits 0.
+        let answer_log = Arc::new(std::sync::Mutex::new((false, "test answer_is_exact ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out\n")));
+        let jobs = Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<Vec<String>>)>::new()));
+        let (log, seen) = (answer_log.clone(), jobs.clone());
+        state.validation_job_runner = Some(Arc::new(move |sha: String, _image: String, commands: Vec<agentgw::ValidationCommand>| {
+            let commands: Vec<Vec<String>> = commands.into_iter().map(|command| command.command).collect();
+            seen.lock().unwrap().push((sha, commands.clone()));
+            let (succeeded, logs) = if commands.iter().flatten().any(|part| part == "answer_is_exact") {
+                *log.lock().unwrap()
+            } else {
+                (true, "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out\n")
+            };
+            Box::pin(async move {
+                Ok(agentgw::ValidateProposedChangeOutput {
+                    succeeded,
+                    outcome: if succeeded { "completed".into() } else { "job failed".into() },
+                    logs: logs.to_owned(),
+                    sandbox_profile: "isolated".into(),
+                    implementation_sha: None,
+                    check_context: None,
+                    evidence_url: None,
+                    task_id: None,
+                })
+            })
+        }));
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Decl Org", common::OrgSlug::new(format!("decl_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("decl-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let bare = state.storage.repo_dir(repo_id);
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().to_str().unwrap();
+        for args in [&["init", "--initial-branch=main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "T"]] {
+            run_git(args, dir).await;
+        }
+        let write = |path: &str, text: &str| {
+            let full = work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        write("openspec/changes/decl-change/proposal.md", "# Proposal\n");
+        write(
+            "openspec/changes/decl-change/specs/demo/spec.md",
+            "## ADDED Requirements\n\n### Requirement: Answer\n<!-- id: REQ-DECL-001 -->\nThe answer MUST be 42.\n\n#### Scenario: Answer checked\n<!-- acceptance: required -->\n<!-- verify: context=ci/decl/answer -->\n- **WHEN** asked\n- **THEN** 42\n\n\
+             ### Requirement: Empty\n<!-- id: REQ-DECL-002 -->\nEmpty MUST hold.\n\n#### Scenario: Empty checked\n<!-- acceptance: required -->\n<!-- verify: context=ci/decl/empty -->\n- **WHEN** e\n- **THEN** e\n\n\
+             ### Requirement: Loose\n<!-- id: REQ-DECL-003 -->\nLoose MUST hold.\n\n#### Scenario: Loose described\n- **WHEN** l\n- **THEN** l\n",
+        );
+        write(
+            ".platform/tasks.yaml",
+            "tasks:\n  - id: answer\n    type: test\n    contexts: [ci/decl/answer]\n    command: [\"cargo\", \"test\", \"-p\", \"demo\", \"answer_is_exact\"]\n  - id: empty\n    type: test\n    contexts: [ci/decl/empty]\n    command: [\"cargo\", \"test\", \"-p\", \"demo\", \"ghost\"]\n",
+        );
+        run_git(&["add", "."], dir).await;
+        run_git(&["commit", "-m", "the change"], dir).await;
+        run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
+        let base_sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(dir).output().await.unwrap().stdout).unwrap().trim().to_owned();
+
+        let system_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("decl-system-{system_id}")).bind(format!("decl_sys_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(repo_id.as_uuid()).bind(system_id).bind(&base_sha).execute(&pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'decl-change', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(&base_sha).execute(&pool).await.unwrap();
+        for (position, number, text) in [(0, "1.1", "Make the answer exact (Sonnet; REQ-DECL-001; proof: the declared check)"), (1, "1.2", "Keep empty (Sonnet; REQ-DECL-002; proof: the declared check)"), (2, "1.3", "Loosen (Sonnet; REQ-DECL-003; proof: a test the attempt writes)")] {
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Work', $3, $4, false, $5)").bind(Uuid::new_v4()).bind(spec_change_id).bind(number).bind(text).bind(position).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(Uuid::new_v4()).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+
+        let subject = format!("decl-agent-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, common::OrgId::new(system_id), &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let agent = format!("Bearer {}", auth::pat::create_agent(&pool, &subject, "decl agent", None).await.unwrap().token);
+        let app = build_app(state);
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let adopted = call(agent.clone(), "adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "decl-change", "repo_id": repo_id.as_uuid()})).await;
+        let repository_change_id = adopted["result"]["structuredContent"]["repository_change_id"].as_str().unwrap_or_else(|| panic!("adoption failed: {adopted}")).to_owned();
+        let attempt = |number: &'static str| {
+            let (pool, call, agent, repository_change_id) = (pool.clone(), call.clone(), agent.clone(), repository_change_id.clone());
+            async move {
+                let task: Uuid = sqlx::query_scalar("SELECT t.id FROM agent_task t JOIN spec_change_task s ON s.id = t.spec_change_task_id WHERE t.repo_id = $1 AND s.number = $2 AND s.spec_change_id = $3").bind(repo_id.as_uuid()).bind(number).bind(spec_change_id).fetch_one(&pool).await.unwrap();
+                let claimed = call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo_id.as_uuid(), "task_id": task})).await;
+                assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
+                let created = call(agent, "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "decl-test", "repository_change_id": repository_change_id, "agent_task_id": task})).await;
+                let run = created["result"]["structuredContent"].clone();
+                let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("run must be created: {created}")));
+                (task, run["id"].as_str().unwrap().to_owned(), grant)
+            }
+        };
+        let prove = |grant: String, run_id: String, image: Option<&'static str>| call(grant, "prove_task_evidence", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "ref": "main", "image": image}));
+
+        // 1.1: the declared check fails on the base -- red, recorded on that exact SHA.
+        let (_, run_id, grant) = attempt("1.1").await;
+        let missing_image = prove(grant.clone(), run_id.clone(), None).await;
+        assert!(missing_image["error"]["message"].as_str().is_some_and(|message| message.contains("needs a validation image")), "a declared check cannot run without an image: {missing_image}");
+        let red_reply = prove(grant.clone(), run_id.clone(), Some("validation:latest")).await;
+        let red = &red_reply["result"]["structuredContent"];
+        assert!(red.is_object(), "{red_reply}");
+        assert_eq!(red["sha"], base_sha.as_str(), "{red}");
+        let checks = red["checks"].as_array().unwrap_or_else(|| panic!("{red}"));
+        assert_eq!(checks.len(), 1, "only the task's own requirement is checked: {red}");
+        assert_eq!((checks[0]["verdict"].as_str(), checks[0]["tests_run"].as_u64(), checks[0]["requirement_id"].as_str()), (Some("red"), Some(1), Some("REQ-DECL-001")), "{red}");
+        assert_eq!(checks[0]["commands"], serde_json::json!([["cargo", "test", "-p", "demo", "answer_is_exact"]]));
+        let context = checks[0]["check_context"].as_str().unwrap().to_owned();
+        assert!(context.starts_with("acceptance/") && context.ends_with("/ci/decl/answer"), "{context}");
+        let (recorded_sha, conclusion): (String, Option<String>) = sqlx::query_as("SELECT sha, conclusion FROM mr_status_check WHERE repo_id = $1 AND context = $2").bind(repo_id.as_uuid()).bind(&context).fetch_one(&pool).await.unwrap();
+        assert_eq!(recorded_sha, base_sha, "the platform's own Check Run sits on the base SHA");
+        assert_ne!(conclusion.as_deref(), Some("success"));
+        assert!(jobs.lock().unwrap().iter().all(|(sha, _)| sha == &base_sha));
+
+        // The same check passing on the base: green (a legitimate no-op for the worker).
+        *answer_log.lock().unwrap() = (true, "test answer_is_exact ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out\n");
+        let green = prove(grant, run_id, Some("validation:latest")).await;
+        assert_eq!(green["result"]["structuredContent"]["checks"][0]["verdict"], "green", "{green}");
+
+        // 1.2: the declared filter matches no test and the Job exits 0 -- not green.
+        let (empty_task, run_id, grant) = attempt("1.2").await;
+        let empty = prove(grant.clone(), run_id.clone(), Some("validation:latest")).await;
+        assert_eq!(empty["result"]["structuredContent"]["checks"][0]["verdict"], "no_tests", "{empty}");
+        // Its chain stops for clarification, and only with the class that justifies it.
+        for (class, accepted) in [("test_failed", false), ("evidence_invalid", true)] {
+            let stopped = call(grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "failed", "summary": "the declared check ran no test", "outcome": "needs_clarification", "failure": {"class": class, "data": {}}})).await;
+            assert_eq!(stopped["result"]["structuredContent"].is_object(), accepted, "{class}: {stopped}");
+        }
+        let (status, reason): (String, Option<String>) = sqlx::query_as("SELECT status, blocked_reason FROM agent_task WHERE id = $1").bind(empty_task).fetch_one(&pool).await.unwrap();
+        assert_eq!((status.as_str(), reason.as_deref()), ("blocked", Some("clarification")));
+
+        // 1.3: its requirement declares nothing -- no check, no Job, path A.
+        let jobs_before = jobs.lock().unwrap().len();
+        let (_, run_id, grant) = attempt("1.3").await;
+        let none = prove(grant, run_id, None).await;
+        let none = &none["result"]["structuredContent"];
+        assert_eq!((none["checks"].as_array().map(Vec::len), none.get("invalid")), (Some(0), None), "{none}");
+        assert_eq!(jobs.lock().unwrap().len(), jobs_before);
     }
 
     /// `agent-authored-proposal` task 4.1 (REQ-AAP-009): the run of an adopted task

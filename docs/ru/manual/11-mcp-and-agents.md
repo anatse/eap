@@ -312,6 +312,7 @@ refuse"), но чинить это уже после пуша — лишний �
 список становится одним атомарным коммитом на новой ветке. Это не отдельный
 Git-примитив и не последовательность частичных коммитов.
 | `validate_proposed_change` | `repo_id`, `ref?`, `image`, `command[]`, `timeout_seconds?` (устаревшее поле для совместимости и не ограничивает Job), `model_id?`, `prompt_hash?` | `{succeeded, outcome, logs}` — реальный прогон в изолированном k8s Job; ожидание продолжается до terminal-состояния Job. | **Write** (несмотря на собственный doc-комментарий инструмента в коде, который называет его Read-подобным — фактическая проверка в `authorize_tool` требует именно `Action::Write`) |
+| `prove_task_evidence` | `repo_id`, `agent_run_id`, `ref?`, `image?` | `{sha, checks[], invalid?}` — объявленные проверки задачи run'а: обязательные сценарии (`acceptance: required` + `verify`) требований, названных в тексте задачи, из дельты её изменения, связанные с задачами `.platform/tasks.yaml` на базовом SHA. Каждая идёт в том же k8s Job, что и `validate_proposed_change`, пишет Check Run `acceptance/<scenario_key>/<context>` на этот SHA и получает вердикт по логу: `red`, `green`, `no_tests`, `compile_error`, `unproven`. `checks: []` — задача ничего не объявляет; `invalid` — объявленную проверку нельзя разрешить. `image` нужен, только если проверки есть. | **Write** |
 
 ### Работа с Merge Request
 

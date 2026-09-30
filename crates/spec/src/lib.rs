@@ -55,7 +55,7 @@ pub use parser::{
     ScenarioVerification, MAX_FILE_BYTES, MAX_REQUIREMENTS, MAX_SCENARIOS_PER_REQUIREMENT,
 };
 pub use task_graph::{
-    bind_scenario_tasks, parse_repository_task_graph, scenario_key, select_scenario_tasks, RepositoryTask,
+    bind_scenario_tasks, declared_task_checks, parse_repository_task_graph, DeclaredCheckError, scenario_key, select_scenario_tasks, RepositoryTask,
     RepositoryTaskGraph, ScenarioTaskBinding, ScenarioTaskExecution, TaskBindingError,
     TaskBindingStatus,
 };

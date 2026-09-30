@@ -163,6 +163,8 @@ up() {
         --from-literal=worker-task-prompt="${APP_WORKER_TASK_PROMPT:-}" \
         --from-literal=worker-check-command="$APP_WORKER_CHECK_COMMAND" \
         --from-literal=worker-allowed-commands="${APP_WORKER_ALLOWED_COMMANDS:-cargo,git}" \
+        --from-literal=worker-validation-image="${APP_WORKER_VALIDATION_IMAGE:-}" \
+        --from-literal=worker-evidence-test-command="${APP_WORKER_EVIDENCE_TEST_COMMAND:-}" \
         --from-literal=worker-command-timeout-seconds="${APP_WORKER_COMMAND_TIMEOUT_SECONDS:-300}" \
         --from-literal=worker-tls-insecure="${APP_WORKER_TLS_INSECURE:-true}" \
         --dry-run=client -o yaml | kubectl apply -f -

@@ -268,6 +268,12 @@ struct ManagedWorkerConfig {
     /// Character budget for conversation history, from the deployment's
     /// `history` profile. None: the worker receives no history variable.
     history_max_chars: Option<usize>,
+    /// ACI28 path B: the image the platform runs a task's declared checks in
+    /// (`APP_WORKER_VALIDATION_IMAGE`). None: the worker receives no variable.
+    validation_image: Option<String>,
+    /// ACI28 path A: how the worker runs the evidence test the attempt names
+    /// (`APP_WORKER_EVIDENCE_TEST_COMMAND`). None: the worker's own default.
+    evidence_test_command: Option<String>,
     deployment_trace: Option<String>,
 }
 
@@ -387,6 +393,8 @@ impl ManagedWorkerConfig {
             worker_mode: "coding".into(),
             skills: None,
             history_max_chars: None,
+            validation_image: env("APP_WORKER_VALIDATION_IMAGE").filter(|image| !image.trim().is_empty()),
+            evidence_test_command: env("APP_WORKER_EVIDENCE_TEST_COMMAND").filter(|command| !command.trim().is_empty()),
             deployment_trace: None,
         };
         if let Some(deployment) = deployment {
@@ -1177,6 +1185,8 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_MODEL_TOOL_CALL_MODE", "value": worker_config.model_tool_call_mode},
             {"name": "AGENT_WORKER_SKILLS", "value": worker_config.skills},
             {"name": "AGENT_WORKER_HISTORY_MAX_CHARS", "value": worker_config.history_max_chars.map(|n| n.to_string())},
+            {"name": "AGENT_WORKER_VALIDATION_IMAGE", "value": worker_config.validation_image},
+            {"name": "AGENT_WORKER_EVIDENCE_TEST_COMMAND", "value": worker_config.evidence_test_command},
             {"name": "AGENT_WORKER_MODE", "value": worker_config.worker_mode},
             {
                 "name": "AGENT_WORKER_MODEL_API_KEY",
@@ -1208,6 +1218,11 @@ fn job_manifest_for_run(
             .expect("managed Job environment is an array");
         env.retain(|entry| entry["name"] != "AGENT_WORKER_HISTORY_MAX_CHARS");
     }
+    // An unset optional variable is left out, so the worker's own default applies.
+    body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_array_mut()
+        .expect("managed Job environment is an array")
+        .retain(|entry| !(entry["value"].is_null() && matches!(entry["name"].as_str(), Some("AGENT_WORKER_VALIDATION_IMAGE" | "AGENT_WORKER_EVIDENCE_TEST_COMMAND"))));
     if let Some(deployment) = &worker_config.deployment_trace {
         body.metadata
             .annotations
@@ -3875,6 +3890,8 @@ mod tests {
             worker_mode: "coding".into(),
             skills: None,
             history_max_chars: None,
+            validation_image: None,
+            evidence_test_command: None,
             deployment_trace: None,
         }
     }
@@ -4011,6 +4028,8 @@ mod tests {
             worker_mode: "coding".into(),
             skills: None,
             history_max_chars: None,
+            validation_image: None,
+            evidence_test_command: None,
             deployment_trace: None,
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
@@ -4072,6 +4091,8 @@ mod tests {
             manifest["metadata"]["annotations"]["platform.example/skills-profile"],
             "none"
         );
+        // Unset: the worker applies its own defaults (ACI28).
+        assert!(!env.iter().any(|entry| entry["name"] == "AGENT_WORKER_VALIDATION_IMAGE" || entry["name"] == "AGENT_WORKER_EVIDENCE_TEST_COMMAND"));
     }
 
     #[test]
@@ -4103,6 +4124,8 @@ mod tests {
             worker_mode: "explore".into(),
             skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
             history_max_chars: None,
+            validation_image: Some("registry.internal/validation:1".into()),
+            evidence_test_command: Some("cargo test -p {package} {name} -- --exact".into()),
             deployment_trace: Some("qwen-explorer@1".into()),
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
@@ -4122,6 +4145,9 @@ mod tests {
             entry["name"] == "AGENT_WORKER_SKILLS"
                 && entry["value"] == r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#
         }));
+        // Set by the deployment: the worker gets both as given (ACI28).
+        assert!(env.iter().any(|entry| entry["name"] == "AGENT_WORKER_VALIDATION_IMAGE" && entry["value"] == "registry.internal/validation:1"));
+        assert!(env.iter().any(|entry| entry["name"] == "AGENT_WORKER_EVIDENCE_TEST_COMMAND" && entry["value"] == "cargo test -p {package} {name} -- --exact"));
         assert_eq!(
             manifest["metadata"]["annotations"]["platform.example/model-deployment"],
             "qwen-explorer@1"

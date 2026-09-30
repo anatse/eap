@@ -166,6 +166,19 @@ spec:
                 configMapKeyRef:
                   name: agent-controller-config
                   key: worker-allowed-commands
+            # ACI28: empty or absent -- the worker's own default applies.
+            - name: APP_WORKER_VALIDATION_IMAGE
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-validation-image
+                  optional: true
+            - name: APP_WORKER_EVIDENCE_TEST_COMMAND
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-evidence-test-command
+                  optional: true
             - name: APP_WORKER_COMMAND_TIMEOUT_SECONDS
               valueFrom:
                 configMapKeyRef:

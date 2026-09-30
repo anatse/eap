@@ -968,6 +968,8 @@ pub struct AgentGateway {
     /// per MCP session, `Arc` makes every clone see the same map). See
     /// [`try_acquire_validation_slot`] for the acquire/release mechanics.
     validation_in_flight: Arc<Mutex<HashMap<String, ()>>>,
+    /// `None`: validation Jobs run on Kubernetes (see [`ValidationJobRunner`]).
+    validation_job_runner: Option<ValidationJobRunner>,
     /// NF-6 (`tasks/new_features_plan.md`): where `validate_proposed_change`
     /// posts its outcome as a real `mr_status_check` row -- the exact
     /// same trait `apps/server::check_runs`'s own inbound REST route
@@ -1366,7 +1368,15 @@ impl AgentGateway {
             agent_run_budget_config: AgentRunBudgetConfig::default(),
             agent_run_path_policy_config: AgentRunPathPolicyConfig::default(),
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
+            validation_job_runner: None,
         }
+    }
+
+    /// Replaces the Kubernetes validation Job, for a composition root that has no cluster; `None`
+    /// keeps the Job.
+    pub fn with_validation_job_runner_if(mut self, runner: Option<ValidationJobRunner>) -> Self {
+        self.validation_job_runner = runner;
+        self
     }
 
     /// Applies operator-provided rate limits before the gateway is mounted.
@@ -3505,11 +3515,21 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
 }
 
 #[derive(Debug, Clone)]
-struct ValidationCommand {
-    id: String,
-    task_type: String,
-    command: Vec<String>,
+pub struct ValidationCommand {
+    pub id: String,
+    pub task_type: String,
+    pub command: Vec<String>,
 }
+
+/// Runs a validation Job's commands on one exact commit (sha, image, commands) and returns its
+/// bounded result. The gateway uses the Kubernetes Job unless a composition root without a
+/// cluster (a test fixture) supplies its own runner; everything around the Job -- resolution,
+/// the Check Run, provenance -- stays the same code either way.
+pub type ValidationJobRunner = Arc<
+    dyn Fn(String, String, Vec<ValidationCommand>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ValidateProposedChangeOutput, McpError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Debug, Clone)]
 struct AcceptanceEvidence {
@@ -6245,6 +6265,49 @@ fn empty_failure_data() -> serde_json::Value {
 /// attempt (REQ-ACI-017); the run's task is then blocked for decomposition.
 pub const NEEDS_DECOMPOSITION: &str = "needs_decomposition";
 
+/// The outcome of a coding attempt that ends its chain because the task's declared evidence proves
+/// nothing (ACI28, class `evidence_invalid`); the run's task is then blocked for clarification.
+pub const NEEDS_CLARIFICATION: &str = "needs_clarification";
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProveTaskEvidenceParams {
+    pub repo_id: Uuid,
+    /// The coding attempt whose task's declared checks are run.
+    pub agent_run_id: Uuid,
+    /// The attempt's base: a branch/tag short name or a commit SHA. The checks run on the resolved SHA.
+    #[serde(default)]
+    pub r#ref: String,
+    /// The validation image for the declared checks. Needed only when the task declares one.
+    #[serde(default)]
+    pub image: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DeclaredCheckOutput {
+    pub requirement_id: String,
+    pub scenario_key: String,
+    pub verification_context: String,
+    /// The Check Run context the platform recorded for this run on `sha`.
+    pub check_context: String,
+    /// The repository task and its dependencies, in order.
+    pub commands: Vec<Vec<String>>,
+    /// `red`, `green`, `no_tests`, `compile_error` or `unproven` (REQ-ACI-015).
+    pub verdict: String,
+    pub tests_run: u64,
+    pub logs_tail: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ProveTaskEvidenceOutput {
+    /// The exact commit the checks ran on.
+    pub sha: String,
+    /// Empty when the task declares no check: the attempt proves itself with a test it writes (ACI28 path A).
+    pub checks: Vec<DeclaredCheckOutput>,
+    /// Why the task's declared checks cannot be run on `sha`; the attempt ends as `evidence_invalid`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalid: Option<String>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TransitionAgentRunParams {
     pub repo_id: Uuid,
@@ -6252,7 +6315,8 @@ pub struct TransitionAgentRunParams {
     pub status: String,
     #[serde(default)] pub summary: Option<String>,
     /// `needs_decomposition` ends the chain and blocks the run's task for decomposition; it needs
-    /// `status = failed` and a `failure` of class `task_too_large`.
+    /// `status = failed` and a `failure` of class `task_too_large`. `needs_clarification` ends it
+    /// and blocks the task for clarification; it needs a `failure` of class `evidence_invalid`.
     #[serde(default)] pub outcome: Option<String>,
     /// agent-coding-iteration REQ-ACI-011: why an attempt failed, as one class from a fixed list plus
     /// structured data. Only with `status = failed`, and sent in the call that ends the run: that call
@@ -6445,7 +6509,7 @@ pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope)
         "get_context_pack", "get_checkpoint", "list_checkpoints", "list_agent_runs",
         "get_agent_run", "transition_agent_run", "create_checkpoint",
         "propose_file_change", "open_merge_request", "validate_proposed_change", "run_required_acceptance",
-        "record_decision", "list_open_tasks", "claim_task", "complete_task", "mark_ready",
+        "prove_task_evidence", "record_decision", "list_open_tasks", "claim_task", "complete_task", "mark_ready",
     ];
     let base = pilot_agent_run_scope(repo_id, caller);
     let tool_allowlist = base.tool_allowlist.map(|tools| {
@@ -6992,7 +7056,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
     "publish_explore_result", "get_tool_skills", "get_conversation_history",
     "request_clarification", "submit_proposal", "request_proposal_input",
-    "validate_proposed_change", "run_required_acceptance", "resolve_task_references",
+    "validate_proposed_change", "run_required_acceptance", "prove_task_evidence", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
     "submit_review", "get_diff", "list_comments", "list_review_task_history", "transition_review_task", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
@@ -8011,6 +8075,120 @@ impl AgentGateway {
         }))
     }
 
+    /// agent-coding-iteration ACI28 path B (REQ-ACI-015, REQ-ACI-022): run the declared checks of
+    /// a coding attempt's task on the attempt's base commit, before the model is called. The
+    /// checks are the required, verified scenarios of the requirements the task names; each runs in
+    /// the validation Job and leaves its Check Run on the exact SHA, as for Merge Gate. The verdict
+    /// of each is read from its log by the same reading the worker uses for its own runs.
+    #[tool(
+        name = "prove_task_evidence",
+        description = "Run the declared checks of a coding attempt's task on the attempt's base commit in the validation Job, recording their Check Runs, and report whether each was red, green or proved nothing"
+    )]
+    async fn prove_task_evidence(
+        &self,
+        Parameters(params): Parameters<ProveTaskEvidenceParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ProveTaskEvidenceOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "prove_task_evidence", None).await?;
+        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
+        self.enforce_run_policy(params.agent_run_id, &claims.subject, "prove_task_evidence", &[], false, false, false).await?;
+        let run = self.agent_runs.get(params.agent_run_id).await.map_err(Self::map_agent_run_error)?;
+        let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let mut output = ProveTaskEvidenceOutput { sha: sha.to_string(), checks: Vec::new(), invalid: None };
+        let Some(task_id) = run.agent_task_id else { return Ok(Json(output)) };
+        let linkage: Option<(String, String)> = sqlx::query_as(
+            "SELECT sc.slug, sct.text FROM agent_task t \
+             JOIN spec_change_task sct ON sct.id = t.spec_change_task_id \
+             JOIN spec_change sc ON sc.id = sct.spec_change_id \
+             WHERE t.id = $1 AND t.repo_id = $2",
+        )
+        .bind(task_id)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to read the task's specification linkage: {e}"), None))?;
+        // An ad-hoc task, or one naming no requirement, declares nothing: the attempt proves itself (path A).
+        let Some((slug, task_text)) = linkage else { return Ok(Json(output)) };
+        let requirement_ids = spec::requirement_ids_in(&task_text);
+        if requirement_ids.is_empty() || !spec::is_valid_slug(&slug) {
+            return Ok(Json(output));
+        }
+        let specs_dir = format!("openspec/changes/{slug}/specs");
+        let capabilities = match self.git_backend.list_tree(repo_id, sha.clone(), &specs_dir).await {
+            Ok(Some(entries)) => entries.into_iter().filter(|entry| entry.is_dir).map(|entry| entry.name).collect::<Vec<_>>(),
+            Ok(None) => Vec::new(),
+            Err(e) => return Err(McpError::internal_error(format!("failed to list {specs_dir}: {e}"), None)),
+        };
+        let task_graph = self
+            .git_backend
+            .read_blob_at_path(repo_id, sha.clone(), ".platform/tasks.yaml")
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read .platform/tasks.yaml: {e}"), None))?;
+        let mut declared = Vec::new();
+        for capability_id in capabilities {
+            let spec_path = format!("{specs_dir}/{capability_id}/spec.md");
+            let Some(bytes) = self.git_backend.read_blob_at_path(repo_id, sha.clone(), &spec_path).await.map_err(|e| McpError::internal_error(format!("failed to read {spec_path}: {e}"), None))? else {
+                continue;
+            };
+            let parsed = String::from_utf8(bytes).map_err(|e| e.to_string()).and_then(|text| spec::parse(&capability_id, &text).map_err(|e| e.to_string()));
+            let capability = match parsed {
+                Ok(capability) => capability,
+                Err(error) => {
+                    output.invalid = Some(format!("{spec_path} cannot be read as a specification: {error}"));
+                    return Ok(Json(output));
+                }
+            };
+            match spec::declared_task_checks(&capability, task_graph.as_deref(), sha.as_str(), &requirement_ids) {
+                Ok(checks) => declared.extend(checks),
+                Err(error) => {
+                    output.invalid = Some(format!("{spec_path}: {error}"));
+                    return Ok(Json(output));
+                }
+            }
+        }
+        if declared.is_empty() {
+            return Ok(Json(output));
+        }
+        let Some(image) = params.image.as_deref().filter(|image| !image.is_empty()) else {
+            return Err(McpError::invalid_request("the task declares checks, and running them needs a validation image", None));
+        };
+        let meta = ProvenanceMeta { agent_run_id: Some(run.id), ..Default::default() };
+        for execution in declared {
+            let binding = execution.binding;
+            let verification_context = binding.context.clone().unwrap_or_default();
+            let check_context = format!("acceptance/{}/{}", binding.scenario_key, verification_context);
+            let commands: Vec<ValidationCommand> = execution
+                .tasks
+                .into_iter()
+                .map(|task| ValidationCommand { id: task.id, task_type: task.task_type, command: task.command })
+                .collect();
+            let evidence = AcceptanceEvidence {
+                requirement_id: binding.requirement_id.clone(),
+                scenario_key: binding.scenario_key.clone(),
+                verification_context: verification_context.clone(),
+                task_id: binding.task_id.clone().unwrap_or_default(),
+            };
+            let ran = self
+                .run_validation_with_commands(repo_id, sha.clone(), image, &[], None, &claims.subject, kind, "prove_task_evidence", &meta, Some(commands.clone()), &check_context, Some(evidence))
+                .await?;
+            let verdict = agent_controller_core::evidence::evidence_verdict(if ran.succeeded { 0 } else { 1 }, &ran.logs);
+            let tail_start = ran.logs.char_indices().rev().nth(3_999).map_or(0, |(index, _)| index);
+            output.checks.push(DeclaredCheckOutput {
+                requirement_id: binding.requirement_id,
+                scenario_key: binding.scenario_key,
+                verification_context,
+                check_context,
+                commands: commands.into_iter().map(|command| command.command).collect(),
+                verdict: verdict.name().to_owned(),
+                tests_run: verdict.tests_run(),
+                logs_tail: ran.logs[tail_start..].to_owned(),
+            });
+        }
+        Ok(Json(output))
+    }
+
     /// Run one required OpenSpec scenario's repository-declared task at the
     /// resolved commit SHA and preserve its bounded Check Run evidence.
     #[tool(
@@ -8353,16 +8531,20 @@ impl AgentGateway {
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
 
-        let mut result = self
-            .run_validation_job(
-                &clone_url,
-                &job_pat.token,
-                sha.as_str(),
-                image,
-                &commands,
-                &sandbox_profile,
-            )
-            .await;
+        let mut result = match &self.validation_job_runner {
+            Some(runner) => runner(sha.to_string(), image.to_owned(), commands.clone()).await,
+            None => {
+                self.run_validation_job(
+                    &clone_url,
+                    &job_pat.token,
+                    sha.as_str(),
+                    image,
+                    &commands,
+                    &sandbox_profile,
+                )
+                .await
+            }
+        };
         let target_url = validation_target_url(repo_id, &sha);
         if let Ok(output) = &mut result {
             output.implementation_sha = Some(sha.to_string());
@@ -10878,6 +11060,13 @@ impl AgentGateway {
         // that justifies it. Two `plan_invalid` in a row are the platform's call when it reserves the
         // next attempt (it knows whether escalation remains), not the run's.
         let stops_for_decomposition = params.outcome.as_deref() == Some(NEEDS_DECOMPOSITION);
+        // ACI28: a chain stops for clarification only on declared evidence that proves nothing.
+        let stops_for_clarification = params.outcome.as_deref() == Some(NEEDS_CLARIFICATION);
+        if stops_for_clarification
+            && (next != AgentRunStatus::Failed || !params.failure.as_ref().is_some_and(|failure| failure.class == "evidence_invalid"))
+        {
+            return Err(McpError::invalid_request("outcome needs_clarification requires status failed and a failure of class evidence_invalid", None));
+        }
         if stops_for_decomposition
             && (next != AgentRunStatus::Failed || !params.failure.as_ref().is_some_and(|failure| failure.class == "task_too_large"))
         {
@@ -10907,6 +11096,18 @@ impl AgentGateway {
                 },
                 Ok(before) => tracing::warn!(run_id = %run.id, %task_id, status = before.status.as_str(), "a chain stopped for decomposition on a task that is not in progress"),
                 Err(error) => tracing::warn!(%error, run_id = %run.id, %task_id, "a chain stopped for decomposition but its task could not be read"),
+            }
+        }
+        if stops_for_clarification
+            && let Some(task_id) = run.agent_task_id
+        {
+            match self.agent_tasks.get(task_id).await {
+                Ok(before) if before.status == AgentTaskStatus::InProgress => match self.agent_tasks.block_for_clarification(task_id).await {
+                    Ok(blocked) => self.publish_task_status_changed(&blocked, before.status.as_str()).await,
+                    Err(error) => tracing::warn!(%error, run_id = %run.id, %task_id, "a chain stopped for clarification but its task could not be blocked"),
+                },
+                Ok(before) => tracing::warn!(run_id = %run.id, %task_id, status = before.status.as_str(), "a chain stopped for clarification on a task that is not in progress"),
+                Err(error) => tracing::warn!(%error, run_id = %run.id, %task_id, "a chain stopped for clarification but its task could not be read"),
             }
         }
         if next.is_terminal()
