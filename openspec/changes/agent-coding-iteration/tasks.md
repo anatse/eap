@@ -174,12 +174,17 @@
   `a_run_stopped_for_decomposition_reserves_no_attempt`,
   `escalation_is_offered_before_the_profile_attempts_are_spent` (контроллер),
   `a_chain_stopped_for_decomposition_blocks_its_task_until_a_person_reopens_it` (отказ `plan_invalid`).
-- [ ] 4.7 Живой прогон возврата в проектирование на стенде (Sonnet; зависит от 4.5; REQ-ACI-017;
+- [x] 4.7 Живой прогон возврата в проектирование на стенде (Sonnet; зависит от 4.5; REQ-ACI-017;
   доказательство: протокол `evidence/4.5-live-run-<дата>.md` — цепочка на реальной модели,
   допущенной к `coding`, остановлена `task_too_large` или двумя `plan_invalid` подряд, задача в
   `blocked`, запрос со ссылкой на run виден на странице изменения; встроенный процесс, без
   `process_ref`, 7.1 и 8.7; ловушка: остановку показывают тестом или заглушкой модели вместо
   прогона).
+  Статус 2026-09-30: прогон на `google/gemma-4-26b-a4b-it` (допущена к `coding`), встроенный
+  процесс — задача из десяти проверяемых мест остановлена `task_too_large` с первой попытки, задача
+  `blocked (decomposition)`, ретраев 0, блокер с `summary` и `run_id` на странице изменения;
+  протокол `evidence/4.5-live-run-2026-09-30.md`. Ветка «два `plan_invalid` подряд» на стенде не
+  воспроизводилась (модель дала валидный план) — доказана тестами 4.6.
 
 ## 5. Наблюдаемость
 
