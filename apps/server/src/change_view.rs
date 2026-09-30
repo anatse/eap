@@ -234,9 +234,13 @@ pub async fn get_change_view(
         Vec::new()
     };
     let sessions: Vec<Value> = match sqlx::query_as::<_, (Uuid, Option<String>, String, String)>(
-        "SELECT DISTINCT s.id, s.title, s.status, s.updated_at::text FROM conversation_session s
-         JOIN conversation_event e ON e.session_id = s.id
-         WHERE s.repo_id = $1 AND e.payload @> jsonb_build_object('repository_change_id', $2::text)
+        "SELECT s.id, s.title, s.status, s.updated_at::text FROM conversation_session s
+         WHERE s.repo_id = $1
+           AND EXISTS (
+               SELECT 1 FROM conversation_event e
+               WHERE e.session_id = s.id
+                 AND e.payload @> jsonb_build_object('repository_change_id', $2::text)
+           )
          ORDER BY s.updated_at DESC, s.id",
     ).bind(repo_id.as_uuid()).bind(id).fetch_all(&state.db_pool).await {
         Ok(rows) => rows.into_iter().map(|(session_id, title, session_status, updated_at)| json!({
