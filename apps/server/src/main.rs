@@ -9126,13 +9126,26 @@ rules:
 
         // 1.3: its requirement declares nothing -- no check, no Job, path A.
         let jobs_before = jobs.lock().unwrap().len();
-        let (_, run_id, grant) = attempt("1.3").await;
+        let (loose_task, run_id, grant) = attempt("1.3").await;
         assert!(!legitimate(&run_id).await, "an attempt the platform never proved anything for has no legitimate no-op");
-        let none = prove(grant, run_id.clone(), None).await;
+        let none = prove(grant.clone(), run_id.clone(), None).await;
         let none = &none["result"]["structuredContent"];
         assert_eq!((none["checks"].as_array().map(Vec::len), none.get("invalid")), (Some(0), None), "{none}");
         assert_eq!(jobs.lock().unwrap().len(), jobs_before);
         assert!(!legitimate(&run_id).await, "a task that declares no check has nothing the platform could have proved");
+
+        // Path A's other end (task 3.6): the attempt could not express the task's proof as a test. Its
+        // chain stops for a person -- and only with the class that justifies it -- and the task text is untouched.
+        let description_before: String = sqlx::query_scalar("SELECT description FROM agent_task WHERE id = $1").bind(loose_task).fetch_one(&pool).await.unwrap();
+        for (class, accepted) in [("no_edit", false), ("unclear_task", true)] {
+            let stopped = call(grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "failed", "summary": "the proof is a page a person looks at", "outcome": "needs_clarification", "failure": {"class": class, "data": {"reason": "not a test"}}})).await;
+            assert_eq!(stopped["result"]["structuredContent"].is_object(), accepted, "{class}: {stopped}");
+        }
+        let (status, reason, description): (String, Option<String>, String) = sqlx::query_as("SELECT status, blocked_reason, description FROM agent_task WHERE id = $1").bind(loose_task).fetch_one(&pool).await.unwrap();
+        assert_eq!((status.as_str(), reason.as_deref()), ("blocked", Some("clarification")));
+        assert_eq!(description, description_before, "asking a person never rewrites the task");
+        let (class, outcome): (String, Option<String>) = sqlx::query_as("SELECT f.class, r.outcome FROM agent_run r JOIN agent_run_failure f ON f.run_id = r.id WHERE r.id = $1").bind(run_id.parse::<Uuid>().unwrap()).fetch_one(&pool).await.unwrap();
+        assert_eq!((class.as_str(), outcome.as_deref()), ("unclear_task", Some("needs_clarification")));
     }
 
     /// REQ-ACI-022: `acceptance/*` Check Runs are what the platform's own validation records, and a

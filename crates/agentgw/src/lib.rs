@@ -6383,7 +6383,7 @@ pub struct TransitionAgentRunParams {
     #[serde(default)] pub summary: Option<String>,
     /// `needs_decomposition` ends the chain and blocks the run's task for decomposition; it needs
     /// `status = failed` and a `failure` of class `task_too_large`. `needs_clarification` ends it
-    /// and blocks the task for clarification; it needs a `failure` of class `evidence_invalid`.
+    /// and blocks the task for clarification; it needs a `failure` of class `evidence_invalid` or `unclear_task`.
     #[serde(default)] pub outcome: Option<String>,
     /// agent-coding-iteration REQ-ACI-011: why an attempt failed, as one class from a fixed list plus
     /// structured data. Only with `status = failed`, and sent in the call that ends the run: that call
@@ -11094,12 +11094,13 @@ impl AgentGateway {
         // that justifies it. Two `plan_invalid` in a row are the platform's call when it reserves the
         // next attempt (it knows whether escalation remains), not the run's.
         let stops_for_decomposition = params.outcome.as_deref() == Some(NEEDS_DECOMPOSITION);
-        // ACI28: a chain stops for clarification only on declared evidence that proves nothing.
+        // ACI28: a chain stops for clarification only when a person must answer: declared evidence that
+        // proves nothing, or a task whose proof is not a test.
         let stops_for_clarification = params.outcome.as_deref() == Some(NEEDS_CLARIFICATION);
         if stops_for_clarification
-            && (next != AgentRunStatus::Failed || !params.failure.as_ref().is_some_and(|failure| failure.class == "evidence_invalid"))
+            && (next != AgentRunStatus::Failed || !params.failure.as_ref().is_some_and(|failure| matches!(failure.class.as_str(), "evidence_invalid" | "unclear_task")))
         {
-            return Err(McpError::invalid_request("outcome needs_clarification requires status failed and a failure of class evidence_invalid", None));
+            return Err(McpError::invalid_request("outcome needs_clarification requires status failed and a failure of class evidence_invalid or unclear_task", None));
         }
         if stops_for_decomposition
             && (next != AgentRunStatus::Failed || !params.failure.as_ref().is_some_and(|failure| failure.class == "task_too_large"))

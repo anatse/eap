@@ -845,7 +845,8 @@ fn decomposition_request(failure: &AttemptFailure, run_id: &str, previous: Optio
     format!("Задача слишком крупна или неточно описана для одной попытки: {why}. Цепочка остановлена, оставшиеся попытки не расходуются. Разбейте задачу на части, каждую из которых можно проверить отдельно. Трасса: {trace}. Причина: {}", failure.text)
 }
 
-/// ACI28: the outcome that stops the chain on declared evidence that proves nothing; the platform
+/// ACI28: the outcome that stops the chain when a person must answer -- declared evidence that proves
+/// nothing (`evidence_invalid`) or a task whose proof is not a test (`unclear_task`); the platform
 /// blocks the task for clarification.
 const NEEDS_CLARIFICATION: &str = "needs_clarification";
 
@@ -857,6 +858,10 @@ fn terminal_failure_report(error: &anyhow::Error, run_id: &str, previous: Option
     }
     if failure.class == "evidence_invalid" {
         let request = format!("Объявленная проверка задачи ничего не доказывает на базовом коммите, цепочка остановлена. Поправьте сценарий или задачу репозитория, на которую он ссылается. Попытка {run_id}. Причина: {}", failure.text);
+        return Some(("failed", truncate(&request), NEEDS_CLARIFICATION));
+    }
+    if failure.class == "unclear_task" {
+        let request = format!("Не удалось выразить доказательство задачи автоматическим тестом, цепочка остановлена и попытки не расходуются. Уточните, что считается выполнением задачи, или назовите проверку. Попытка {run_id}. Причина: {}", failure.text);
         return Some(("failed", truncate(&request), NEEDS_CLARIFICATION));
     }
     Some(("failed", truncate(&failure.text), "failed"))
@@ -3067,6 +3072,8 @@ mod tests {
             let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
 
             assert_eq!(attempt_failure_of(&error).map(|failure| failure.class), Some(class), "{reply}");
+            let outcome = terminal_failure_report(&error, "run", None).map(|(_, _, outcome)| outcome);
+            assert_eq!(outcome, Some(if class == "unclear_task" { "needs_clarification" } else { "failed" }), "{reply}: only a reasoned `test: null` asks a person; an empty answer is a plain failure");
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "{reply}: the edit stage must not run");
             fs::remove_dir_all(workspace).unwrap();
         }
