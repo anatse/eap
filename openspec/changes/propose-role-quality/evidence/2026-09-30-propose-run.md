@@ -21,7 +21,7 @@
 `semantic_search_specifications`, `semantic_search_files`, один `get_file_content`,
 `submit_proposal`.
 
-## Наблюдения (источник требований `REQ-AAP-011…014`)
+## Наблюдения (источник требований `REQ-AAP-011…015`)
 
 1. Код диалогов (`apps/server/src/conversations.rs`, миграция `0125-conversation.sql`) не читался.
    Задача 1.1 предложила «новую схему для полного логирования сообщений», хотя таблица
@@ -33,6 +33,11 @@
 4. `proposal.md` — один абзац на английском без разделов `Why`, `What changes`, `Impact`.
 5. Ловушки задач: «button is placed incorrectly or doesn't trigger log view», «log view is messy
    or doesn't show all messages» — оценки, а не ложные успехи.
+
+6. Событие 13 беседы (05:43:34): `kind=request`, `action=clarification`, текст «Ты же не посмотрел
+   реальный код…». Run не запустился. Тот же текст обычным сообщением (событие 14, 05:45:19)
+   запустил run `3b67481b…` (событие 15 `proposal_started`). Единственный потребитель
+   `clarification` в коде — `approval` (`apps/server/src/conversations.rs`, `clarification_event_id`).
 
 ## Побочная находка: не относится к роли
 
