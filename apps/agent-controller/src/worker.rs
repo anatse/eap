@@ -100,6 +100,9 @@ pub struct WorkerConfig {
     /// The deployment's history budget in characters
     /// (`AGENT_WORKER_HISTORY_MAX_CHARS`); `None` means it declares none.
     pub history_max_chars: Option<usize>,
+    /// REQ-ACI-018: the process definition a coding run walks (`AGENT_WORKER_PROCESS`, JSON, put there by
+    /// the controller from the profile's `process_ref`); `None` means the built-in default.
+    pub process: Option<agent_controller_core::ProcessDefinition>,
 }
 
 impl WorkerConfig {
@@ -183,8 +186,24 @@ impl WorkerConfig {
             tls_insecure: env::var("AGENT_WORKER_TLS_INSECURE").is_ok_and(|value| value == "true"),
             skills: skills::parse_skills_profile(&env::var("AGENT_WORKER_SKILLS").unwrap_or_default())?,
             history_max_chars: history::parse_history_budget(&env::var("AGENT_WORKER_HISTORY_MAX_CHARS").unwrap_or_default())?,
+            process: parse_process(&env::var("AGENT_WORKER_PROCESS").unwrap_or_default())?,
         })
     }
+}
+
+/// Reads `AGENT_WORKER_PROCESS`. An unset variable is the built-in default; a set one that does not read
+/// as a process definition stops the worker at start, so a run never walks a process other than the
+/// one the controller resolved for it.
+fn parse_process(text: &str) -> Result<Option<agent_controller_core::ProcessDefinition>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let process: agent_controller_core::ProcessDefinition = serde_json::from_str(text).context("AGENT_WORKER_PROCESS is not a process definition")?;
+    if process.stages.is_empty() {
+        bail!("AGENT_WORKER_PROCESS names no stage");
+    }
+    Ok(Some(process))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1035,6 +1054,11 @@ pub struct Worker {
 }
 
 impl Worker {
+    /// The process this run walks: the one the controller gave it, the built-in default otherwise.
+    fn process(&self) -> agent_controller_core::ProcessDefinition {
+        self.config.process.clone().unwrap_or_else(agent_controller_core::ProcessDefinition::built_in_default)
+    }
+
     pub fn new(config: WorkerConfig) -> Result<Self> {
         let model = OpenAiCompatibleAdapter::new(&config)?;
         let mcp = McpBridge::new(&config)?;
@@ -1095,9 +1119,9 @@ impl Worker {
             .chain(mcp_tools)
             .collect::<Vec<_>>();
 
-        // The built-in process until a profile's `process_ref` reaches the worker
-        // (REQ-ACI-018); the executor walks it, the host below gives stages effect.
-        let process = agent_controller_core::ProcessDefinition::built_in_default();
+        // The process the controller resolved from the profile's `process_ref` (REQ-ACI-018), the
+        // built-in default when it sent none; the executor walks it, the host below gives stages effect.
+        let process = self.process();
         let mut host = CodingStages::new(self, Vec::new(), tools);
         let trace = agent_controller_core::stages::run_stages(&process, &mut host).await.map_err(|error| match error {
             agent_controller_core::stages::StageRunError::Host(error) => error,
@@ -2314,7 +2338,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
-            history_max_chars: None,
+            history_max_chars: None, process: None,
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
@@ -2343,7 +2367,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
-            history_max_chars: None,
+            history_max_chars: None, process: None,
         };
         Worker::new(config).unwrap()
     }
@@ -2376,7 +2400,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
-            history_max_chars: None,
+            history_max_chars: None, process: None,
         };
         Worker::new(config).unwrap()
     }
@@ -2741,6 +2765,36 @@ mod tests {
         assert!(handed.contains("make it return 1") && handed.contains("src/a.rs"), "the edit stage must see the verified plan: {handed}");
         let seen = events.lock().unwrap().clone();
         assert!(seen.iter().any(|e| e["event"] == "plan_accepted" && e["places"] == 1), "{seen:?}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-018: the worker walks the process the controller resolved, not a copy of its own. A
+    /// document that adds a stage the release never heard of runs it (visibly skipped here: no skill of
+    /// its own), and one that cannot be read stops the worker at start.
+    #[tokio::test]
+    async fn the_worker_walks_the_process_it_is_given() {
+        use super::parse_process;
+        use agent_controller_core::{stages::run_stages, ProcessDefinition, ProcessStage, ProcessStageKind::{Model, Platform}};
+        assert_eq!(parse_process("").unwrap(), None, "no variable, the built-in default");
+        assert!(parse_process("not json").is_err());
+        assert!(parse_process(r#"{"id":"empty","version":1,"stages":[]}"#).is_err(), "a process with no stage is refused");
+        let given = ProcessDefinition { id: "weak-model-cycle".into(), version: 2, stages: vec![
+            ProcessStage { name: "second-look".into(), kind: Model, skills: vec!["review".into()], tools: Vec::new() },
+            ProcessStage { name: "verify".into(), kind: Platform, skills: Vec::new(), tools: Vec::new() },
+        ] };
+        let text = serde_json::to_string(&given).unwrap();
+        let parsed = parse_process(&text).unwrap().expect("a given process is used");
+        assert_eq!(parsed, given);
+
+        let workspace = unique_workspace("given-process");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
+        worker.config.process = Some(parsed);
+        let process = worker.process();
+        let mut host = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        let trace = run_stages(&process, &mut host).await.unwrap();
+        assert_eq!(trace.ran, ["second-look", "verify"], "the stages of the given document, in its order, not the built-in seven");
+        assert_ne!(process, ProcessDefinition::built_in_default());
         fs::remove_dir_all(workspace).unwrap();
     }
 
@@ -3200,7 +3254,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
-            history_max_chars: None,
+            history_max_chars: None, process: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();
@@ -3230,7 +3284,7 @@ mod tests {
             repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard,
-            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, history_max_chars: None,
+            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, history_max_chars: None, process: None,
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
         assert_eq!(turn.tool_calls.len(), 1);
@@ -3278,7 +3332,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
-            history_max_chars: None,
+            history_max_chars: None, process: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();

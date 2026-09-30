@@ -274,6 +274,9 @@ struct ManagedWorkerConfig {
     /// ACI28 path A: how the worker runs the evidence test the attempt names
     /// (`APP_WORKER_EVIDENCE_TEST_COMMAND`). None: the worker's own default.
     evidence_test_command: Option<String>,
+    /// REQ-ACI-018: the process definition the run walks (`AGENT_WORKER_PROCESS`, JSON). None: the
+    /// worker receives no variable and walks its built-in default.
+    process: Option<String>,
     deployment_trace: Option<String>,
 }
 
@@ -288,6 +291,9 @@ struct ManagedCreateRequest<'a> {
     task_prompt: Option<&'a str>,
     worker_platform_base_url: &'a str,
     role: agent_controller_core::ProfileRole,
+    /// The stage list a coding run walks (REQ-ACI-018), serialized: what the profile's `process_ref`
+    /// resolved to in the catalog, or the built-in default. `None` for roles that walk no process.
+    process: Option<String>,
     /// Where a key held in the platform's SecretStore is fetched from.
     platform: &'a PlatformTaskClient,
 }
@@ -395,6 +401,7 @@ impl ManagedWorkerConfig {
             history_max_chars: None,
             validation_image: env("APP_WORKER_VALIDATION_IMAGE").filter(|image| !image.trim().is_empty()),
             evidence_test_command: env("APP_WORKER_EVIDENCE_TEST_COMMAND").filter(|command| !command.trim().is_empty()),
+            process: None,
             deployment_trace: None,
         };
         if let Some(deployment) = deployment {
@@ -776,6 +783,7 @@ impl KubernetesJobClient {
             task_prompt,
             worker_platform_base_url,
             role,
+            process,
             platform,
         } = request;
         if task_id.trim().is_empty() {
@@ -793,6 +801,7 @@ impl KubernetesJobClient {
             deployment,
         )?;
         worker_config.worker_mode = worker_mode_for(role).into();
+        worker_config.process = process;
         let key_in_platform = deployment.credential_ref.store == "platform";
         let observed = self.list_by_operation_key(&spec.operation_key).await?;
         if observed.len() > 1 {
@@ -1130,6 +1139,19 @@ fn dispatch_explanation(
     })
 }
 
+/// REQ-ACI-018: the process a coding run walks, as the worker receives it -- the catalog's document
+/// the profile names, or the built-in default. Other roles walk no process.
+fn process_for_run(
+    catalog: &agent_controller_core::DispatchCatalog,
+    profile: &agent_controller_core::AgentProfile,
+    role: agent_controller_core::ProfileRole,
+) -> anyhow::Result<Option<String>> {
+    if role != agent_controller_core::ProfileRole::Coding {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(&*catalog.process_for(profile))?))
+}
+
 fn worker_mode_for(role: agent_controller_core::ProfileRole) -> &'static str {
     match role {
         agent_controller_core::ProfileRole::Coding => "coding",
@@ -1187,6 +1209,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_HISTORY_MAX_CHARS", "value": worker_config.history_max_chars.map(|n| n.to_string())},
             {"name": "AGENT_WORKER_VALIDATION_IMAGE", "value": worker_config.validation_image},
             {"name": "AGENT_WORKER_EVIDENCE_TEST_COMMAND", "value": worker_config.evidence_test_command},
+            {"name": "AGENT_WORKER_PROCESS", "value": worker_config.process},
             {"name": "AGENT_WORKER_MODE", "value": worker_config.worker_mode},
             {
                 "name": "AGENT_WORKER_MODEL_API_KEY",
@@ -1222,7 +1245,7 @@ fn job_manifest_for_run(
     body.data["spec"]["template"]["spec"]["containers"][0]["env"]
         .as_array_mut()
         .expect("managed Job environment is an array")
-        .retain(|entry| !(entry["value"].is_null() && matches!(entry["name"].as_str(), Some("AGENT_WORKER_VALIDATION_IMAGE" | "AGENT_WORKER_EVIDENCE_TEST_COMMAND"))));
+        .retain(|entry| !(entry["value"].is_null() && matches!(entry["name"].as_str(), Some("AGENT_WORKER_VALIDATION_IMAGE" | "AGENT_WORKER_EVIDENCE_TEST_COMMAND" | "AGENT_WORKER_PROCESS"))));
     if let Some(deployment) = &worker_config.deployment_trace {
         body.metadata
             .annotations
@@ -2576,6 +2599,7 @@ async fn reconcile_managed_intents(
                     task_prompt: task_prompt.as_deref(),
                     worker_platform_base_url,
                     role: selection.runtime.role,
+                    process: process_for_run(catalog, &selection.profile, selection.runtime.role)?,
                     platform: &client,
                 },
             )
@@ -2765,7 +2789,9 @@ async fn reconcile_managed_retries(
             repo_id: &retry.repo_id, run_id: &run.id, task_id: &retry.task_id,
             repository_change_id, grant_token: run.grant_token.as_deref(),
             task_prompt: Some(&task.description), worker_platform_base_url,
-            role: selection.runtime.role, platform: client,
+            role: selection.runtime.role,
+            process: process_for_run(catalog, &selection.profile, selection.runtime.role)?,
+            platform: client,
         }).await {
             Ok(()) => {
                 client.update_managed_retry(&retry.repo_id, &retry.id, "job_created", None).await?;
@@ -3275,6 +3301,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                         task_prompt: task_prompt.as_deref(),
                                         worker_platform_base_url: &worker_url,
                                         role: dispatch_role(&plan.skill_tags),
+                                        process: process_for_run(catalog, &selection.profile, dispatch_role(&plan.skill_tags))?,
                                         platform: &client,
                                     },
                                 )
@@ -3921,6 +3948,7 @@ mod tests {
             worker_mode: "coding".into(),
             skills: None,
             history_max_chars: None,
+            process: None,
             validation_image: None,
             evidence_test_command: None,
             deployment_trace: None,
@@ -4059,6 +4087,7 @@ mod tests {
             worker_mode: "coding".into(),
             skills: None,
             history_max_chars: None,
+            process: None,
             validation_image: None,
             evidence_test_command: None,
             deployment_trace: None,
@@ -4155,6 +4184,7 @@ mod tests {
             worker_mode: "explore".into(),
             skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
             history_max_chars: None,
+            process: None,
             validation_image: Some("registry.internal/validation:1".into()),
             evidence_test_command: Some("cargo test -p {package} {name} -- --exact".into()),
             deployment_trace: Some("qwen-explorer@1".into()),
@@ -4236,6 +4266,39 @@ mod tests {
         let env = env_names(&deployment);
         let entry = env.iter().find(|e| e["name"] == "AGENT_WORKER_HISTORY_MAX_CHARS").expect("the budget must reach the Job");
         assert_eq!(entry["value"], "6000");
+    }
+
+    /// REQ-ACI-018: the Job carries the process its profile names -- the catalog's document, not the
+    /// worker's built-in one -- and the built-in default for a profile that names none; a role that walks
+    /// no process gets no variable. The worker reads exactly what the controller resolved.
+    #[test]
+    fn a_coding_job_gets_the_process_its_profile_names() {
+        use agent_controller_core::{ProcessDefinition, ProcessStage, ProcessStageKind::{Model, Platform}, ProfileRole};
+        let stage = |name: &str, kind| ProcessStage { name: name.into(), kind, skills: Vec::new(), tools: Vec::new() };
+        let weak_cycle = ProcessDefinition { id: "weak-model-cycle".into(), version: 3, stages: vec![stage("locate", Platform), stage("second-look", Model), stage("edit", Model)] };
+        let profile = |process_ref: Option<&str>| agent_controller_core::AgentProfile {
+            id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
+            isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: process_ref.map(str::to_owned),
+        };
+        let catalog = agent_controller_core::DispatchCatalog { processes: vec![weak_cycle.clone()], ..Default::default() };
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "managed-job-process".into(), operation_key: "managed:repo:process".into(), image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(), runtime_class: None, cpu_limit: "100m".into(), memory_limit: "256Mi".into(), deadline_seconds: 60,
+        };
+        let variable = |process: Option<String>| {
+            let mut config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("ollama-json-content-v1"), &stale_env).unwrap();
+            config.process = process;
+            let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
+            manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().iter().find(|e| e["name"] == "AGENT_WORKER_PROCESS").map(|e| e["value"].as_str().unwrap().to_owned())
+        };
+
+        let named = variable(process_for_run(&catalog, &profile(Some("weak-model-cycle")), ProfileRole::Coding).unwrap()).expect("the named process must reach the Job");
+        assert_eq!(serde_json::from_str::<ProcessDefinition>(&named).unwrap(), weak_cycle);
+        let default = variable(process_for_run(&catalog, &profile(None), ProfileRole::Coding).unwrap()).expect("a profile naming none still gets the process it walks");
+        assert_eq!(serde_json::from_str::<ProcessDefinition>(&default).unwrap(), ProcessDefinition::built_in_default());
+        assert_eq!(variable(process_for_run(&catalog, &profile(Some("weak-model-cycle")), ProfileRole::Explore).unwrap()), None, "an explore run walks no process");
     }
 
     #[test]
