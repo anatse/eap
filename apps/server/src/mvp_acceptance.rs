@@ -32,6 +32,22 @@ use git::{FileMode, FileOp, Signature};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+const EXACT_IMPLEMENTATION_PROVENANCE_QUERY: &str = r#"SELECT p.commit_sha
+FROM agent_provenance p
+WHERE p.repository_change_id = $1 AND p.commit_sha = $2
+  AND EXISTS (
+      SELECT 1
+      FROM agent_provenance mr_provenance
+      JOIN merge_request mr ON mr.id = mr_provenance.merge_request_id
+      WHERE mr_provenance.repository_change_id = p.repository_change_id
+        AND mr_provenance.agent_task_id = p.agent_task_id
+        AND mr_provenance.repo_id = p.repo_id
+        AND mr.target_repo_id = p.repo_id
+        AND mr.source_branch = p.resource_ref
+  )
+ORDER BY p.created_at DESC, p.id DESC
+LIMIT 1"#;
+
 /// One fact REQ-AIP-009's own acceptance scenario requires. Each variant
 /// name matches the requirement's own list verbatim so a missing-items
 /// report reads the same as the requirement text it enforces.
@@ -298,9 +314,7 @@ pub async fn evaluate_human_acceptance(
     }
 
     let exact_provenance: Option<String> = sqlx::query_scalar(
-        "SELECT commit_sha FROM agent_provenance
-         WHERE repository_change_id = $1 AND commit_sha = $2 AND merge_request_id IS NOT NULL
-         ORDER BY created_at DESC LIMIT 1",
+        EXACT_IMPLEMENTATION_PROVENANCE_QUERY,
     )
     .bind(repository_change_id)
     .bind(target.commit_sha.trim())
@@ -592,6 +606,66 @@ mod tests {
             .await
             .expect("failed to register repo fixture in metadata");
         repo_id
+    }
+
+    #[tokio::test]
+    async fn change_view_links_the_proposal_conversation_and_split_commit_mr_provenance() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = mvp_test_state(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let repo_id = create_test_repo(&state, &format!("acceptance-links-{}", Uuid::new_v4().simple())).await;
+        let system_id = Uuid::new_v4();
+        state
+            .organizations
+            .create_organization(common::OrgId::new(system_id), None, "Acceptance Links Org", common::OrgSlug::new(format!("accept_links_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')")
+            .bind(repo_id.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'acceptance-links', 'deadbeef')")
+            .bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')")
+            .bind(change_id).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+
+        let proposal_mr = Uuid::new_v4();
+        let source_branch = "agent/acceptance-links";
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject) VALUES ($1, $2, $2, 'main', $3, 'Approved proposal', 'alice')")
+            .bind(proposal_mr).bind(repo_id.as_uuid()).bind(source_branch).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_execution_plan (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha) VALUES ($1, $2, 'intent-sha', 'spec-sha', 'proposal-sha')")
+            .bind(spec_change_id).bind(proposal_mr).execute(&pool).await.unwrap();
+        let session_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO conversation_session (id, repo_id, subject, title) VALUES ($1, $2, 'alice', 'Proposal conversation')")
+            .bind(session_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO conversation_event (session_id, sequence, client_event_id, kind, actor_subject, payload) VALUES ($1, 1, 'proposal-created', 'provenance', 'alice', $2)")
+            .bind(session_id).bind(serde_json::json!({"action":"proposal_created", "merge_request_id":proposal_mr.to_string()})).execute(&pool).await.unwrap();
+
+        let task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'implementation', 'alice', 'done', $3)")
+            .bind(task_id).bind(repo_id.as_uuid()).bind(change_id).execute(&pool).await.unwrap();
+        let commit_sha = "0123456789abcdef0123456789abcdef01234567";
+        let implementation_mr = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject) VALUES ($1, $2, $2, 'main', $3, 'Implementation', 'alice')")
+            .bind(implementation_mr).bind(repo_id.as_uuid()).bind(source_branch).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha) VALUES ($1, 'alice', 'agent', 'propose_file_change', $2, $3, $4, $5)")
+            .bind(repo_id.as_uuid()).bind(source_branch).bind(change_id).bind(task_id).bind(commit_sha).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'alice', 'agent', 'open_merge_request', $2, $3, $4, $5)")
+            .bind(repo_id.as_uuid()).bind(implementation_mr.to_string()).bind(change_id).bind(task_id).bind(implementation_mr).execute(&pool).await.unwrap();
+
+        let artifacts: Vec<(Uuid, Option<Uuid>, Option<String>, Option<String>, String)> = sqlx::query_as(crate::change_view::CHANGE_VIEW_ARTIFACTS_QUERY)
+            .bind(change_id).fetch_all(&pool).await.unwrap();
+        assert!(artifacts.iter().any(|(_, linked_task, sha, mr, _)| {
+            *linked_task == Some(task_id) && sha.as_deref() == Some(commit_sha) && mr.as_deref() == Some(implementation_mr.to_string().as_str())
+        }), "the change view must project the MR beside its matching branch commit");
+
+        let conversations: Vec<(Uuid, Option<String>, String, String)> = sqlx::query_as(crate::change_view::CHANGE_VIEW_CONVERSATIONS_QUERY)
+            .bind(repo_id.as_uuid()).bind(change_id).fetch_all(&pool).await.unwrap();
+        assert!(conversations.iter().any(|(id, ..)| *id == session_id), "the adopted proposal MR must resolve its source conversation");
+
+        let accepted_commit: Option<String> = sqlx::query_scalar(EXACT_IMPLEMENTATION_PROVENANCE_QUERY)
+            .bind(change_id).bind(commit_sha).fetch_optional(&pool).await.unwrap();
+        assert_eq!(accepted_commit.as_deref(), Some(commit_sha), "acceptance must recognize the same paired commit and MR");
     }
 
     /// REQ-AIP-009's own "Транспорт работает, а coding harness отключён"
