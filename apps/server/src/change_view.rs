@@ -18,6 +18,53 @@ use common::RepoId;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+pub(crate) const CHANGE_VIEW_ARTIFACTS_QUERY: &str = r#"SELECT p.id, p.agent_task_id, p.commit_sha,
+       COALESCE(p.merge_request_id, linked.merge_request_id)::text, p.action
+FROM agent_provenance p
+LEFT JOIN LATERAL (
+    SELECT mr_provenance.merge_request_id
+    FROM agent_provenance mr_provenance
+    JOIN merge_request mr ON mr.id = mr_provenance.merge_request_id
+    WHERE p.commit_sha IS NOT NULL
+      AND mr_provenance.repository_change_id = p.repository_change_id
+      AND mr_provenance.agent_task_id = p.agent_task_id
+      AND mr_provenance.repo_id = p.repo_id
+      AND mr.target_repo_id = p.repo_id
+      AND mr.source_branch = p.resource_ref
+    ORDER BY mr_provenance.created_at DESC, mr_provenance.id DESC
+    LIMIT 1
+) linked ON TRUE
+WHERE p.repository_change_id = $1
+ORDER BY p.created_at, p.id"#;
+
+pub(crate) const CHANGE_VIEW_CONVERSATIONS_QUERY: &str = r#"SELECT s.id, s.title, s.status, s.updated_at::text
+FROM conversation_session s
+WHERE s.repo_id = $1
+  AND (
+      EXISTS (
+          SELECT 1 FROM conversation_event e
+          WHERE e.session_id = s.id
+            AND e.payload @> jsonb_build_object('repository_change_id', $2::text)
+      )
+      OR EXISTS (
+          SELECT 1 FROM conversation_proposal_request pr
+          JOIN agent_task t ON t.id = pr.agent_task_id
+          WHERE pr.session_id = s.id AND t.repository_change_id = $2
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM repository_change rc
+          JOIN spec_execution_plan plan ON plan.spec_change_id = rc.spec_change_id
+          JOIN conversation_event proposal
+            ON proposal.session_id = s.id
+           AND proposal.kind = 'provenance'
+           AND proposal.payload->>'action' = 'proposal_created'
+           AND proposal.payload->>'merge_request_id' = plan.proposal_merge_request_id::text
+          WHERE rc.id = $2 AND rc.repo_id = $1
+      )
+  )
+ORDER BY s.updated_at DESC, s.id"#;
+
 pub async fn get_change_view(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -125,8 +172,7 @@ pub async fn get_change_view(
         _,
         (Uuid, Option<Uuid>, Option<String>, Option<String>, String),
     >(
-        "SELECT id, agent_task_id, commit_sha, merge_request_id::text, action FROM agent_provenance
-         WHERE repository_change_id = $1 ORDER BY created_at, id",
+        CHANGE_VIEW_ARTIFACTS_QUERY,
     )
     .bind(id)
     .fetch_all(&state.db_pool)
@@ -234,21 +280,7 @@ pub async fn get_change_view(
         Vec::new()
     };
     let sessions: Vec<Value> = match sqlx::query_as::<_, (Uuid, Option<String>, String, String)>(
-        "SELECT s.id, s.title, s.status, s.updated_at::text FROM conversation_session s
-         WHERE s.repo_id = $1
-           AND (
-               EXISTS (
-                   SELECT 1 FROM conversation_event e
-                   WHERE e.session_id = s.id
-                     AND e.payload @> jsonb_build_object('repository_change_id', $2::text)
-               )
-               OR EXISTS (
-                   SELECT 1 FROM conversation_proposal_request pr
-                   JOIN agent_task t ON t.id = pr.agent_task_id
-                   WHERE pr.session_id = s.id AND t.repository_change_id = $2
-               )
-           )
-         ORDER BY s.updated_at DESC, s.id",
+        CHANGE_VIEW_CONVERSATIONS_QUERY,
     ).bind(repo_id.as_uuid()).bind(id).fetch_all(&state.db_pool).await {
         Ok(rows) => rows.into_iter().map(|(session_id, title, session_status, updated_at)| json!({
             "id": session_id, "title": title, "status": session_status, "updated_at": updated_at
