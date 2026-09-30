@@ -704,6 +704,7 @@
     "open_artifact_commit": "Open commit",
     "open_artifact_mr": "Open Merge Request",
     "repository_change": "Repository change",
+    "open_change_view": "Open Change View",
     "agent_task": "Agent task",
     "technical_details": "Technical details",
     "action": "Tool",

@@ -800,7 +800,7 @@ function ActivityEntryDetail({
             )}
           </div>
           <div className="mt-2 grid gap-1 text-xs text-muted-foreground sm:grid-cols-[auto_1fr] sm:gap-x-3">
-            {entry.repository_change_id && <><span>{t("agent_activity_page.repository_change")}</span><span className="break-all font-mono">{entry.repository_change_id}</span></>}
+            {entry.repository_change_id && <><span>{t("agent_activity_page.repository_change")}</span><Link to={`/repos/${repoId}/changes/${entry.repository_change_id}/view`} title={entry.repository_change_id} className="text-primary hover:underline">{t("agent_activity_page.open_change_view")}</Link></>}
             {entry.agent_task_id && <><span>{t("agent_activity_page.agent_task")}</span><span className="break-all font-mono">{entry.agent_task_id}</span></>}
           </div>
         </div>
