@@ -10895,6 +10895,18 @@ impl AgentGateway {
         {
             match sqlx::query_scalar::<_, Uuid>("SELECT session_id FROM conversation_proposal_request WHERE agent_task_id = $1").bind(task_id).fetch_optional(&self.db_pool).await {
                 Ok(Some(session_id)) => {
+                    // This proposal attempt has ended permanently. Close its queue item so the
+                    // conversation can accept a new request instead of treating the failed run as active.
+                    match self.agent_tasks.get(task_id).await {
+                        Ok(task) if task.repo_id == repo_id && matches!(task.status, AgentTaskStatus::Open | AgentTaskStatus::InProgress) => {
+                            match self.agent_tasks.cancel(task_id).await {
+                                Ok(cancelled) => self.publish_task_status_changed(&cancelled, task.status.as_str()).await,
+                                Err(error) => tracing::warn!(%error, %task_id, run_id = %run.id, "failed proposal left its conversation task open"),
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => tracing::warn!(%error, %task_id, run_id = %run.id, "failed proposal task could not be read"),
+                    }
                     let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
                     let payload = serde_json::json!({ "action": "proposal_failed", "agent_run_id": run.id.to_string(), "task_id": task_id.to_string(), "outcome": params.outcome, "summary": params.summary });
                     if let Err(error) = conversations

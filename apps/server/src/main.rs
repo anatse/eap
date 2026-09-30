@@ -6413,6 +6413,19 @@ rules:
         sqlx::query("UPDATE agent_run SET agent_task_id = $2 WHERE id = $1").bind(fixture.run_id).bind(task_id).execute(&fixture.pool).await.unwrap();
         let ended = call_as_run(&fixture, "transition_agent_run", serde_json::json!({"repo_id": fixture.repo_id.as_uuid(), "run_id": fixture.run_id, "status": "failed", "summary": "the model wrote no proposal; its last words: I will think", "outcome": "no_proposal"})).await;
         assert!(output(&ended).is_object(), "{ended}");
+        let task_status: String = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1")
+            .bind(task_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(task_status, "cancelled", "a failed proposal attempt must not keep its conversation busy");
+        let (retry_status, retry) = post_json_as(
+            &fixture.app,
+            Some(&human),
+            &format!("/repos/{}/conversations/{}/proposal-request", fixture.repo_id, fixture.session_id),
+            serde_json::json!({"client_event_id": "ask-2", "instruction": "Try again"}),
+        ).await;
+        assert_eq!(retry_status, StatusCode::CREATED, "{retry}");
         let events = fixture.state.conversations.list_events(fixture.session_id, 0, 100).await.unwrap();
         let failed: Vec<_> = events.iter().filter(|e| e.payload["action"] == "proposal_failed").collect();
         assert_eq!(failed.len(), 1, "{events:?}");
