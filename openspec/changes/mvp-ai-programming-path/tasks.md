@@ -53,6 +53,7 @@ Job или mock не закрывает её. Каждая проверка ис
 - [ ] 6.1 Добавить единую change-витрину этапов, blockers, conversation, task DAG, attempts, MR/checks, Dev evidence и агрегированного usage/cost (Sonnet; зависит от 4.1,4.3,5.3; REQ-AIP-008,010; доказательство: один API/UI read объясняет текущий blocker и сумму всех attempts, unknown не становится нулём; ловушка: UI склеивает несвязанные объекты по названию).
 - [ ] 6.2 Разрешать human acceptance только для точной версии при merged scope, зелёных required checks, совпавших Dev versions и разрешённых blocking items (Opus → Sonnet; зависит от 6.1; REQ-AIP-007,010; доказательство: каждый отсутствующий факт отдельно блокирует прямой REST и UI; ловушка: кнопка скрыта, но backend принимает).
 - [ ] 6.3 Выполнять OpenSpec sync/archive после acceptance идемпотентно и сохранять все ссылки/evidence после переноса change (Sonnet; зависит от 6.2; REQ-AIP-007; доказательство: повтор после crash не дублирует archive и старые URL/ID разрешаются; ловушка: каталог перенесён, а принятая spec или trace потеряны).
+  - Сделано (2026-09-30): sync вливает дельты в `openspec/specs/` тем же commit, что и archive (`spec::apply_change_delta`, `mvp_acceptance::sync_capability`); неприменимая дельта даёт 409 и ничего не пишет. Доказано на реальном архиве 877b912a6 (побайтовое совпадение с ручным слиянием) и на `spec-driven-acceptance-execution`, который платформа заархивировала без sync. Осталось: разрешимость старых URL/ID после переноса не проверена.
 
 ## 7. Финальное доказательство
 
