@@ -704,6 +704,7 @@
     "open_artifact_commit": "Открыть коммит",
     "open_artifact_mr": "Открыть Merge Request",
     "repository_change": "Изменение репозитория",
+    "open_change_view": "Открыть Change View",
     "agent_task": "Задача агента",
     "technical_details": "Технические детали",
     "action": "Инструмент",
