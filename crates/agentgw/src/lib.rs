@@ -1293,20 +1293,6 @@ impl From<ConversationEvent> for ConversationEventOutput {
 }
 
 impl AgentGateway {
-    /// Returns the build identity of the backend process serving this MCP
-    /// session. Authentication and the token tool allowlist are checked even
-    /// though this is a read-only diagnostic call.
-    #[tool(name = "get_backend_build_info", description = "Get the running backend build and database schema metadata")]
-    async fn get_backend_build_info(
-        &self,
-        Parameters(GetBackendBuildInfoParams {}): Parameters<GetBackendBuildInfoParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<BackendBuildInfo>, McpError> {
-        let claims = self.authenticate(&parts).await?;
-        self.check_tool_allowed(&claims, "get_backend_build_info")?;
-        Ok(Json(backend_build_info()))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db_pool: PgPool,
@@ -6984,6 +6970,8 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
 const AGENT_RUN_TOOLS: &[&str] = &[
     "list_repositories", "get_repo_tree", "get_file_content", "search_commits",
     "get_working_agreement",
+    // Read-only: which build and schema this backend runs, so a run can tell a stale server from a bug.
+    "get_backend_build_info",
     "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
     "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
@@ -7248,6 +7236,20 @@ impl From<AgentTask> for AgentTaskOutput {
 // `#[tool_handler(instructions = ...)]` impl below).
 #[tool_router]
 impl AgentGateway {
+    /// Returns the build identity of the backend process serving this MCP
+    /// session. Authentication and the token tool allowlist are checked even
+    /// though this is a read-only diagnostic call.
+    #[tool(name = "get_backend_build_info", description = "Get the running backend build and database schema metadata")]
+    async fn get_backend_build_info(
+        &self,
+        Parameters(GetBackendBuildInfoParams {}): Parameters<GetBackendBuildInfoParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<BackendBuildInfo>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "get_backend_build_info")?;
+        Ok(Json(backend_build_info()))
+    }
+
     /// Reserve one or more real, collision-free OpenSpec requirement ids
     /// (`REQ-<PREFIX>-<NNN>`) for a System before writing a new `### Requirement:`
     /// heading in any `spec.md` or change delta -- never hand-write one. Call
