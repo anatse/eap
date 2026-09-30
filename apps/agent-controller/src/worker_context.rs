@@ -238,6 +238,8 @@ mod tests {
             (json!({ "class": "stuck", "data": { "rounds": 32 } }), "used every round", "(class stuck)"),
             (json!({ "class": "task_too_large", "data": { "places": 9, "max": 8 } }), "more places than one attempt", "(class task_too_large)"),
             (json!({ "class": "unclear_task", "data": {} }), "could not tell what the task asks", "(class unclear_task)"),
+            (json!({ "class": "test_not_red", "data": { "name": "answer_is_forty_two", "verdict": "green", "output_tail": "test result: ok. 1 passed" } }), "must fail on the current code", "> test result: ok. 1 passed"),
+            (json!({ "class": "evidence_invalid", "data": { "command": "cargo test -p x ghost" } }), "declared check of the task ran no test", "(class evidence_invalid)"),
         ];
         for (previous, lesson, detail) in cases {
             let class = previous["class"].as_str().unwrap().to_owned();
@@ -416,7 +418,7 @@ mod tests {
             model_tool_call_mode: ModelToolCallMode::Standard,
             task_prompt: "implement 2.1".into(),
             check_command: Vec::new(),
-            proof_stages: Vec::new(),
+            proof_stages: Vec::new(), evidence_test_command: Vec::new(),
             allowed_commands: Vec::new(),
             max_command_seconds: 60,
             tls_insecure: false,

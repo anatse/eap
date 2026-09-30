@@ -50,6 +50,11 @@ pub fn previous_attempt_block(previous: &Value) -> Option<String> {
         "stuck" => ("It used every round without finishing. Make the first edit early and check it, instead of reading further.".to_owned(), None),
         "task_too_large" => ("Its plan named more places than one attempt may change. Take the smallest part of the task that can be checked on its own.".to_owned(), None),
         "unclear_task" => ("It could not tell what the task asks for.".to_owned(), None),
+        "test_not_red" => (
+            "Its evidence test was not seen failing before the edit. Write a test that checks what the task asks for and must fail on the current code; name it exactly.".to_owned(),
+            data["output_tail"].as_str().map(quoted),
+        ),
+        "evidence_invalid" => ("The declared check of the task ran no test, so it proves nothing; the task needs a person to fix that check.".to_owned(), None),
         other => (format!("It failed with the class {}.", clip(other, 40)), None),
     };
     let head = format!("The previous attempt of this task failed (class {}). {lesson}", clip(class, 40));

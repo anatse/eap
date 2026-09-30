@@ -172,4 +172,5 @@
     <include file="0155-agent-run-failure.sql" relativeToChangelogFile="true"/>
     <include file="0156-agent-task-blocked-reason.sql" relativeToChangelogFile="true"/>
     <include file="0157-repository-change-acceptance.sql" relativeToChangelogFile="true"/>
+    <include file="0158-agent-run-failure-evidence-classes.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
