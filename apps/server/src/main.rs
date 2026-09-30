@@ -9217,6 +9217,53 @@ rules:
         assert!(status.is_client_error(), "a process that is not a document is refused: {status} {body}");
     }
 
+    /// REQ-ACI-021 (task 8.6): a chain cannot publish its own delta of the process. The grant of an Agent
+    /// Run -- minted for the very subject who administers the catalog -- is refused on every catalog write,
+    /// so what a chain learned can only become a process through a person, never by the chain itself.
+    #[tokio::test]
+    async fn a_runs_own_grant_cannot_publish_a_version_of_the_process_it_walks() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Own Delta Org", common::OrgSlug::new(format!("own_delta_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("own-delta-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "catalog-admin", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "catalog-admin").await;
+        let run = state.agent_runs.create(metadata::NewAgentRun {
+            id: Uuid::new_v4(), repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+            subject: "catalog-admin".into(), token_kind: "agent".into(), harness: "claude".into(), provider: None, model_id: None, profile_id: None, profile_version: None,
+            deployment_id: None, deployment_version: None, model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap();
+        let grant = auth::pat::create_agent_scoped(&pool, "catalog-admin", "run grant", None, auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: Some(run.id) }).await.unwrap();
+        use base64::Engine;
+        let grant = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", grant.token)));
+        let app = build_app(state);
+        let uri = format!("/orgs/{}/model-catalog", org_id.as_uuid());
+        let process = |name: &str| serde_json::json!({"display_name": "p", "stages": [{"name": name, "kind": "platform"}]});
+
+        // The same subject, as a person, publishes the process: the catalog is theirs to write.
+        let (status, created) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "process", "slug": "weak-model-cycle", "body": process("locate")})).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let entity_uri = format!("/model-catalog/{}", created["id"].as_str().unwrap());
+
+        // The grant is a working credential for the repository it is scoped to...
+        let (status, body) = get_json_as(&app, Some(&grant), &format!("/repos/{repo_id}/commits/{}/check-runs", "a".repeat(40))).await;
+        assert!(status.is_success(), "the control: the run's grant reads its own repository: {status} {body}");
+
+        // ...and, for the same subject, can neither add an entity nor a version of the process.
+        let (status, body) = post_json_as(&app, Some(&grant), &uri, serde_json::json!({"kind": "process", "slug": "chain-made", "body": process("locate")})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a run's grant must not create a catalog entity: {body}");
+        let (status, body) = put_json_as(&app, Some(&grant), &entity_uri, serde_json::json!({"expected_version": 1, "body": process("classify")})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a run's grant must not version the process it walks: {body}");
+        let (_, history) = get_json_as(&app, Some(&admin), &format!("{entity_uri}/history")).await;
+        assert_eq!(history.as_array().map(Vec::len), Some(1), "a refused publication changed nothing: {history}");
+        let (_, listed) = get_json_as(&app, Some(&admin), &uri).await;
+        assert_eq!(listed.as_array().map(Vec::len), Some(1), "no entity made by the chain: {listed}");
+    }
+
     /// `agent-authored-proposal` task 4.1 (REQ-AAP-009): the run of an adopted task
     /// is given the change's text, its own task with proof and trap, and what the
     /// tasks it waits for produced -- all of it as of the commit the change was
