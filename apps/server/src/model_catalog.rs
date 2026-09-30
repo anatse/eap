@@ -1018,11 +1018,15 @@ pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap,
                 let profile = profiles.iter().find(|p| p.slug == profile_id && p.version == profile_version)
                     .filter(|p| p.body["ready"] == true)
                     .ok_or_else(|| error_response(Error::Conflict("the run's profile was revoked or changed".into())))?;
+                // A runtime names its profile by slug and follows its current version, as the agent
+                // catalog serves it (`agent_catalog::build_catalog`); the version stored when the
+                // runtime was written is not a revocation of later profile versions (live stand
+                // 2026-09-30: every run of an edited profile was refused its key). The profile check
+                // above already pins the run to a current, ready version.
                 let runtimes = state.model_catalog.list(Some(deployment.org_id), Some(CatalogKind::Runtime)).await.map_err(error_response)?;
                 if !runtimes.iter().any(|runtime| {
                     runtime.body["enabled"] == true
                         && runtime.body["profile_id"] == profile.slug
-                        && runtime.body["profile_version"].as_i64() == Some(i64::from(profile_version))
                         && runtime.body["deployment"] == deployment.slug
                 }) {
                     return Err(error_response(Error::Conflict("the run's profile/deployment runtime was revoked".into())));
