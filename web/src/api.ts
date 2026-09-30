@@ -1229,6 +1229,10 @@ export interface AgentTaskInfo {
   /// agent-task-orchestration task 2.1: free-text labels a harness
   /// interprets on its own. Always present, `[]` when untagged.
   skill_tags: string[];
+  /// Why a `blocked` task waits (REQ-ACI-017). `decomposition`: a coding
+  /// chain stopped because the task is too large for one attempt; only a
+  /// person returns it to the queue (`reopenTask`) or cancels it.
+  blocked_reason?: "dependencies" | "clarification" | "decomposition";
 }
 
 export interface AgentTaskOpenSpecLinkage {
@@ -1289,7 +1293,7 @@ export async function deleteTask(repoId: string, taskId: string): Promise<void> 
   await expectOk(await apiMutate(`/repos/${repoId}/tasks/${taskId}`, "DELETE"), "DELETE task");
 }
 
-async function taskAction(repoId: string, taskId: string, action: "claim" | "release" | "complete" | "cancel"): Promise<AgentTaskInfo> {
+async function taskAction(repoId: string, taskId: string, action: "claim" | "release" | "complete" | "cancel" | "reopen"): Promise<AgentTaskInfo> {
   const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/${action}`, "POST", {});
   await expectOk(res, `POST task ${action}`);
   return (await res.json()) as AgentTaskInfo;
@@ -1299,6 +1303,8 @@ export const claimTask = (repoId: string, taskId: string) => taskAction(repoId, 
 export const releaseTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "release");
 export const completeTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "complete");
 export const cancelTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "cancel");
+/// REQ-ACI-017: a person returns a task stopped for decomposition to the queue; agent tokens are refused.
+export const reopenTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "reopen");
 
 /// agent-task-orchestration task 1.3 (REQ-AEP-004): a blocker or
 /// dependent task -- deliberately narrower than `AgentTaskInfo`, just
@@ -2103,14 +2109,15 @@ export interface ChangeViewInfo {
   spec_change_id: string | null;
   kind: string;
   status: string;
-  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string }>;
+  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string; blocked_reason: string | null }>;
   task_dependencies: Array<{ blocked_task_id: string; blocking_task_id: string; blocking_status: string }>;
   runs: Array<{ id: string; agent_task_id: string | null; parent_run_id: string | null; status: string; harness: string; model_id: string | null; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; usage_source: string | null }>;
   artifacts: Array<{ id: string; agent_task_id: string | null; commit_sha: string | null; merge_request_id: string | null; action: string }>;
   merge_requests: Array<{ id: string; title: string; status: string; target_branch: string; source_branch: string; merge_commit_oid: string | null }>;
   checkpoints: Array<{ id: string; run_id: string; task_id: string; state: string; manifest_hash: string; created_at: string }>;
   conversations: Array<{ id: string; title: string | null; status: string; updated_at: string }>;
-  blockers: Array<{ kind: string; id: string; reason: string }>;
+  /// `run_id`: for a task stopped for decomposition, the run whose summary is the `reason`.
+  blockers: Array<{ kind: string; id: string; reason: string; run_id: string | null }>;
   usage: { attempts: number; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; input_tokens_reported: boolean; output_tokens_reported: boolean; cost_reported: boolean };
   checks: Array<{ id: string; sha: string; context: string; status: string; conclusion: string | null }>;
   dev_evidence: Array<{ id: string; execution_plan_id: string; environment: string; status: string; desired_versions: unknown; actual_versions: unknown; desired_parameters: unknown; evidence: unknown }>;

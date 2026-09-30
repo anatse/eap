@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import { acceptChange, getChangeView, getConversationSession, type ChangeViewInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -67,7 +67,7 @@ export function RepoChangeViewPage() {
         </button>
         {acceptanceMessage && <p className="text-sm">{acceptanceMessage}</p>}
       </CardContent></Card>
-      {view.blockers.length > 0 && <Alert variant="destructive"><AlertTitle>Текущие блокеры</AlertTitle><AlertDescription><ul className="list-disc pl-5">{view.blockers.map((blocker) => <li key={`${blocker.kind}-${blocker.id}`}>{blocker.reason} ({blocker.id})</li>)}</ul></AlertDescription></Alert>}
+      {view.blockers.length > 0 && <Alert variant="destructive"><AlertTitle>Текущие блокеры</AlertTitle><AlertDescription><ul className="list-disc pl-5">{view.blockers.map((blocker) => <li key={`${blocker.kind}-${blocker.id}`}>{blocker.reason} ({blocker.id}){blocker.run_id && <> · <Link className="underline" to={`/repos/${repoId}/agent-activity?run=${encodeURIComponent(blocker.run_id)}`}>попытка {blocker.run_id}</Link></>}</li>)}</ul></AlertDescription></Alert>}
       <Card><CardHeader><CardTitle>Usage и стоимость</CardTitle></CardHeader><CardContent className="flex flex-wrap gap-2"><Badge variant="secondary">attempts: {view.usage.attempts}</Badge><Badge variant="secondary">{metric(view.usage.input_tokens, "input")}</Badge><Badge variant="secondary">{metric(view.usage.output_tokens, "output")}</Badge><Badge variant="secondary">{metric(view.usage.reported_cost_micros, "cost micros")}</Badge></CardContent></Card>
       <div className="grid gap-4 md:grid-cols-2">
         <Card><CardHeader><CardTitle>Задачи и DAG</CardTitle></CardHeader><CardContent><ul className="space-y-2">{view.tasks.map((task) => <li key={task.id} className="text-sm"><Badge variant="outline">{task.status}</Badge> <span>{task.title}</span><div className="text-xs text-muted-foreground">{task.id}</div></li>)}</ul></CardContent></Card>

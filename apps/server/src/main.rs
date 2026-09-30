@@ -1400,6 +1400,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/tasks/{task_id}/release", post(agent_tasks::release_task))
         .route("/repos/{id}/tasks/{task_id}/complete", post(agent_tasks::complete_task))
         .route("/repos/{id}/tasks/{task_id}/cancel", post(agent_tasks::cancel_task))
+        .route("/repos/{id}/tasks/{task_id}/reopen", post(agent_tasks::reopen_task))
         // `agent-task-orchestration` task 1.3 (REQ-AEP-004): the
         // dependency graph's REST surface, cross-repository by design.
         .route(
@@ -6510,6 +6511,60 @@ rules:
 
         let again = mcp_call_tool(&fixture.app, &sid, Some(&human), "cancel_task", args).await;
         assert!(again["error"].is_object() || again["result"]["isError"] == serde_json::json!(true), "a cancelled task cannot be cancelled again: {again}");
+    }
+
+    /// `agent-coding-iteration` REQ-ACI-017 (ACI27): a chain that stops because the task is too large
+    /// takes the task out of dispatch as `blocked` for decomposition, shows the request its run wrote
+    /// on the change page with that run, and only a person -- not an agent token -- returns it to the
+    /// queue. A bare `needs_decomposition` without the refused plan's class is refused.
+    #[tokio::test]
+    async fn a_chain_stopped_for_decomposition_blocks_its_task_until_a_person_reopens_it() {
+        let fixture = proposal_fixture(false).await;
+        let repo = fixture.repo_id.as_uuid();
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let agent = fixture.agent_bearer.clone();
+        let operations = call(agent.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await;
+        let change_id = output(&operations)["repository_change_id"].as_str().unwrap().to_owned();
+        let created = call(agent.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "rewrite everything", "repository_change_id": change_id})).await;
+        let task_id: Uuid = output(&created)["id"].as_str().unwrap().parse().unwrap();
+        output(&call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+        let run = output(&call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "aci-test", "repository_change_id": change_id, "agent_task_id": task_id})).await);
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap());
+        let run_id = run["id"].as_str().unwrap().to_owned();
+        output(&call(grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo, "run_id": run_id, "status": "running"})).await);
+
+        let bare = call(grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo, "run_id": run_id, "status": "failed", "summary": "x", "outcome": "needs_decomposition", "failure": {"class": "no_edit", "data": {}}})).await;
+        assert!(bare["error"].is_object() || bare["result"]["isError"] == serde_json::json!(true), "{bare}");
+        let task_status = || sqlx::query_as::<_, (String, Option<String>, Option<String>)>("SELECT status, blocked_reason, claimed_by FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&fixture.pool);
+        assert_eq!(task_status().await.unwrap().0, "in_progress", "a refused report changes nothing");
+
+        let request = "Задача слишком велика для одной попытки: план назвал 9 мест правки. Разбейте задачу.";
+        let stopped = call(grant, "transition_agent_run", serde_json::json!({"repo_id": repo, "run_id": run_id, "status": "failed", "summary": request, "outcome": "needs_decomposition", "failure": {"class": "task_too_large", "data": {"places": 9, "max": 8}}})).await;
+        assert_eq!(output(&stopped)["status"], "failed", "{stopped}");
+        assert_eq!(task_status().await.unwrap(), ("blocked".to_owned(), Some("decomposition".to_owned()), None), "the stopped task leaves dispatch and its claim is cleared");
+
+        // REST takes a PAT as git-style Basic credentials.
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let human = basic(&auth::pat::create(&fixture.pool, &fixture.subject, "a person", None).await.unwrap().token);
+        let agent_rest = basic(agent.strip_prefix("Bearer ").unwrap());
+        let (status, view) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/changes/{change_id}/view")).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        let blocker = view["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "task" && b["id"] == serde_json::json!(task_id.to_string())).unwrap_or_else(|| panic!("the stopped task must be a blocker: {view}"));
+        assert_eq!((blocker["reason"].as_str(), blocker["run_id"].as_str()), (Some(request), Some(run_id.as_str())), "{blocker}");
+
+        let reopen = format!("/repos/{repo}/tasks/{task_id}/reopen");
+        let (status, body) = post_json_as(&fixture.app, Some(&agent_rest), &reopen, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent token must not undo the stop: {body}");
+        assert_eq!(task_status().await.unwrap().0, "blocked");
+        let (status, body) = post_json_as(&fixture.app, Some(&human), &reopen, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!((body["status"].as_str(), body.get("blocked_reason")), (Some("open"), None), "{body}");
     }
 
     /// The person approves what the agent wrote, and exactly that: the session names the version the

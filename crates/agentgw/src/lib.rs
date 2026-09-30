@@ -6241,12 +6241,18 @@ fn empty_failure_data() -> serde_json::Value {
     serde_json::json!({})
 }
 
+/// The outcome of a coding attempt that ends its chain because the task is too large for one
+/// attempt (REQ-ACI-017); the run's task is then blocked for decomposition.
+pub const NEEDS_DECOMPOSITION: &str = "needs_decomposition";
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TransitionAgentRunParams {
     pub repo_id: Uuid,
     pub run_id: Uuid,
     pub status: String,
     #[serde(default)] pub summary: Option<String>,
+    /// `needs_decomposition` ends the chain and blocks the run's task for decomposition; it needs
+    /// `status = failed` and a `failure` of class `task_too_large` or `plan_invalid`.
     #[serde(default)] pub outcome: Option<String>,
     /// agent-coding-iteration REQ-ACI-011: why an attempt failed, as one class from a fixed list plus
     /// structured data. Only with `status = failed`, and sent in the call that ends the run: that call
@@ -6782,6 +6788,10 @@ pub struct AgentTaskOutput {
     /// task 2.1: free-text labels a harness interprets on its own. `[]`
     /// when untagged, always present.
     pub skill_tags: Vec<String>,
+    /// Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task
+    /// blocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
 }
 
 fn default_task_priority() -> String {
@@ -7223,6 +7233,7 @@ impl From<AgentTask> for AgentTaskOutput {
             repository_change_id: t.repository_change_id,
             merge_request_id: t.merge_request_id,
             skill_tags: t.skill_tags,
+            blocked_reason: t.blocked_reason.map(|reason| reason.as_str().to_owned()),
         }
     }
 }
@@ -10862,6 +10873,14 @@ impl AgentGateway {
             }
             metadata::validate_failure(&failure.class, &failure.data).map_err(Self::map_agent_run_error)?;
         }
+        // REQ-ACI-017: a chain stops for decomposition only on a plan the platform refused, never on
+        // a bare word: the outcome blocks the task, so it must carry the class that justifies it.
+        let stops_for_decomposition = params.outcome.as_deref() == Some(NEEDS_DECOMPOSITION);
+        if stops_for_decomposition
+            && (next != AgentRunStatus::Failed || !params.failure.as_ref().is_some_and(|failure| matches!(failure.class.as_str(), "task_too_large" | "plan_invalid")))
+        {
+            return Err(McpError::invalid_request("outcome needs_decomposition requires status failed and a failure of class task_too_large or plan_invalid", None));
+        }
         let usage = metadata::AgentRunUsageReport {
             input_tokens: params.input_tokens,
             output_tokens: params.output_tokens,
@@ -10871,6 +10890,22 @@ impl AgentGateway {
         let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref(), &usage).await.map_err(Self::map_agent_run_error)?;
         if let Some(failure) = &params.failure {
             self.agent_runs.record_failure(run.id, &claims.subject, &failure.class, &failure.data).await.map_err(Self::map_agent_run_error)?;
+        }
+        // The stopped task leaves dispatch until a person reopens or cancels it; the run's summary
+        // carries the request to split it (ACI27).
+        if stops_for_decomposition
+            && let Some(task_id) = run.agent_task_id
+        {
+            // The run is already terminal, so a task that cannot be blocked (a person cancelled it
+            // meanwhile) is logged, not turned into a failed call the worker cannot repeat.
+            match self.agent_tasks.get(task_id).await {
+                Ok(before) if before.status == AgentTaskStatus::InProgress => match self.agent_tasks.block_for_decomposition(task_id).await {
+                    Ok(blocked) => self.publish_task_status_changed(&blocked, before.status.as_str()).await,
+                    Err(error) => tracing::warn!(%error, run_id = %run.id, %task_id, "a chain stopped for decomposition but its task could not be blocked"),
+                },
+                Ok(before) => tracing::warn!(run_id = %run.id, %task_id, status = before.status.as_str(), "a chain stopped for decomposition on a task that is not in progress"),
+                Err(error) => tracing::warn!(%error, run_id = %run.id, %task_id, "a chain stopped for decomposition but its task could not be read"),
+            }
         }
         if next.is_terminal()
             && let Some(grant_id) = run.grant_id

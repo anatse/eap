@@ -55,16 +55,16 @@ pub async fn get_change_view(
             .into_response();
     };
 
-    let tasks: Vec<Value> = match sqlx::query_as::<_, (Uuid, String, String, Option<String>, Option<Uuid>, Option<String>)>(
-        "SELECT t.id, t.title, t.status, t.claimed_by, t.merge_request_id, t.description
+    let tasks: Vec<Value> = match sqlx::query_as::<_, (Uuid, String, String, Option<String>, Option<Uuid>, Option<String>, Option<String>)>(
+        "SELECT t.id, t.title, t.status, t.claimed_by, t.merge_request_id, t.description, t.blocked_reason
          FROM agent_task t WHERE t.repository_change_id = $1 ORDER BY t.created_at, t.id",
     )
     .bind(id)
     .fetch_all(&state.db_pool)
     .await
     {
-        Ok(rows) => rows.into_iter().map(|(task_id, title, task_status, claimed_by, mr_id, description)|
-            json!({"id": task_id, "title": title, "status": task_status, "claimed_by": claimed_by, "merge_request_id": mr_id, "description": description})
+        Ok(rows) => rows.into_iter().map(|(task_id, title, task_status, claimed_by, mr_id, description, blocked_reason)|
+            json!({"id": task_id, "title": title, "status": task_status, "claimed_by": claimed_by, "merge_request_id": mr_id, "description": description, "blocked_reason": blocked_reason})
         ).collect(),
         Err(error) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     };
@@ -248,11 +248,23 @@ pub async fn get_change_view(
         })).collect(),
         Err(error) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     };
-    let mut blockers: Vec<Value> = match sqlx::query_as::<_, (String, String, String)>(
-        "SELECT 'task'::text, t.id::text, 'task status is ' || t.status
-         FROM agent_task t WHERE t.repository_change_id = $1 AND t.status IN ('open', 'in_progress')
+    // A task stopped for decomposition (REQ-ACI-017) is shown with the request its chain wrote --
+    // the summary of the run that stopped it -- and that run, so a person can read the trace.
+    let mut blockers: Vec<Value> = match sqlx::query_as::<_, (String, String, String, Option<Uuid>)>(
+        "SELECT 'task'::text, t.id::text,
+                CASE WHEN t.status = 'blocked' AND t.blocked_reason = 'decomposition' THEN COALESCE(stop.summary, 'task needs decomposition')
+                     WHEN t.status = 'blocked' THEN 'task is blocked: ' || t.blocked_reason
+                     ELSE 'task status is ' || t.status END,
+                stop.id
+         FROM agent_task t
+         LEFT JOIN LATERAL (
+             SELECT r.id, r.summary FROM agent_run r
+             WHERE r.agent_task_id = t.id AND r.outcome = 'needs_decomposition'
+             ORDER BY r.created_at DESC, r.id DESC LIMIT 1
+         ) stop ON t.blocked_reason = 'decomposition'
+         WHERE t.repository_change_id = $1 AND t.status IN ('open', 'in_progress', 'blocked')
          UNION ALL
-         SELECT 'review'::text, c.id::text, 'unresolved blocking review item'
+         SELECT 'review'::text, c.id::text, 'unresolved blocking review item', NULL::uuid
          FROM commit_comment c JOIN agent_task t ON t.merge_request_id = c.mr_id
          WHERE t.repository_change_id = $1 AND c.category = 'issue' AND c.severity = 'blocking'
            AND (c.review_state IS NULL OR c.review_state IN ('open', 'addressed'))
@@ -264,7 +276,7 @@ pub async fn get_change_view(
     {
         Ok(rows) => rows
             .into_iter()
-            .map(|(kind, ref_id, reason)| json!({"kind": kind, "id": ref_id, "reason": reason}))
+            .map(|(kind, ref_id, reason, run_id)| json!({"kind": kind, "id": ref_id, "reason": reason, "run_id": run_id}))
             .collect(),
         Err(error) => {
             return (
