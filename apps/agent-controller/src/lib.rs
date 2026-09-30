@@ -4301,7 +4301,7 @@ mod tests {
     #[test]
     fn a_coding_job_gets_the_process_its_profile_names() {
         use agent_controller_core::{ProcessDefinition, ProcessStage, ProcessStageKind::{Model, Platform}, ProfileRole};
-        let stage = |name: &str, kind| ProcessStage { name: name.into(), kind, skills: Vec::new(), tools: Vec::new() };
+        let stage = |name: &str, kind| ProcessStage { name: name.into(), kind, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() };
         let weak_cycle = ProcessDefinition { id: "weak-model-cycle".into(), version: 3, stages: vec![stage("locate", Platform), stage("second-look", Model), stage("edit", Model)] };
         let profile = |process_ref: Option<&str>| agent_controller_core::AgentProfile {
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
@@ -4334,7 +4334,7 @@ mod tests {
     #[test]
     fn a_pinned_chain_keeps_its_process_when_the_catalog_moves() {
         use agent_controller_core::{ProcessDefinition, ProcessStage, ProcessStageKind::{Model, Platform}, ProfileRole};
-        let stage = |name: &str, kind| ProcessStage { name: name.into(), kind, skills: Vec::new(), tools: Vec::new() };
+        let stage = |name: &str, kind| ProcessStage { name: name.into(), kind, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() };
         let version = |version, stages| ProcessDefinition { id: "weak-model-cycle".into(), version, stages };
         let first = version(1, vec![stage("locate", Platform), stage("edit", Model)]);
         let second = version(2, vec![stage("locate", Platform), stage("second-look", Model), stage("edit", Model)]);
