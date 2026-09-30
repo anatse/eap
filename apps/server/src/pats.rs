@@ -117,8 +117,10 @@ pub struct PatSummaryResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct ListPatsQuery {
-    /// `all`, `human`, or `agent_run`. Classification is by durable run binding,
-    /// not by the mutable/display-oriented token kind.
+    /// `all`, `human`, or `agent_run`. The UI's human/agent sources are
+    /// classified by persisted token kind;
+    /// `agent_run` is retained as the public source name and includes all agent
+    /// credentials, both run-bound and short-lived unbound worker tokens.
     #[serde(default = "default_pat_source")]
     pub source: String,
     pub search: Option<String>,
@@ -209,7 +211,7 @@ async fn fetch_pat_page(
             "SELECT id, name, kind, created_at, expires_at, revoked_at,
                     scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id
              FROM personal_access_token
-             WHERE subject = $1 AND agent_run_id IS NULL
+             WHERE subject = $1 AND kind = 'human'
                AND ($2::text IS NULL OR position(lower($2) in lower(name)) > 0)
                AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
              ORDER BY created_at DESC, id DESC
@@ -219,7 +221,7 @@ async fn fetch_pat_page(
             "SELECT id, name, kind, created_at, expires_at, revoked_at,
                     scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id
              FROM personal_access_token
-             WHERE subject = $1 AND agent_run_id IS NOT NULL
+             WHERE subject = $1 AND kind = 'agent'
                AND ($2::text IS NULL OR position(lower($2) in lower(name)) > 0)
                AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
              ORDER BY created_at DESC, id DESC
@@ -543,6 +545,9 @@ mod pagination_tests {
         let second = auth::pat::create(&pool, &subject, "Beta", None)
             .await
             .unwrap();
+        let third = auth::pat::create(&pool, &subject, "Gamma", None)
+            .await
+            .unwrap();
         let outsider = auth::pat::create(&pool, &other_subject, "Needle outsider", None)
             .await
             .unwrap();
@@ -573,24 +578,56 @@ mod pagination_tests {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE personal_access_token SET created_at = CASE id WHEN $1 THEN now() - interval '3 seconds' WHEN $2 THEN now() - interval '2 seconds' ELSE now() - interval '1 second' END WHERE id = ANY($3)")
+        // Reproduce the real mix on a busy owner account: many short-lived,
+        // unbound agent credentials (such as validate_proposed_change's Job
+        // PAT) are newer than the owner's human credentials and are revoked.
+        // They must not fill the first page of the Personal credentials tab.
+        let mut ephemeral_agent_grants = Vec::new();
+        for index in 0..26 {
+            ephemeral_agent_grants.push(
+                auth::pat::create_agent_scoped(
+                    &pool,
+                    &subject,
+                    &format!("validate_proposed_change (ephemeral) {index}"),
+                    None,
+                    auth::pat::AgentScope::default(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        for grant in &ephemeral_agent_grants {
+            auth::pat::revoke(&pool, grant.id, &subject).await.unwrap();
+        }
+        let mut ordered_ids = vec![first.id, second.id, third.id, run_grant.id];
+        ordered_ids.extend(ephemeral_agent_grants.iter().map(|grant| grant.id));
+        sqlx::query("UPDATE personal_access_token SET created_at = CASE id WHEN $1 THEN now() - interval '4 seconds' WHEN $2 THEN now() - interval '3 seconds' WHEN $3 THEN now() - interval '2 seconds' WHEN $4 THEN now() - interval '1 second' ELSE now() + interval '1 second' END WHERE id = ANY($5)")
             .bind(first.id)
             .bind(second.id)
-            .bind(vec![first.id, second.id, run_grant.id, outsider.id])
+            .bind(third.id)
+            .bind(run_grant.id)
+            .bind(ordered_ids)
             .execute(&pool)
             .await
             .unwrap();
 
-        let human = fetch_pat_page(&pool, &subject, "human", None, None, 10)
+        let human = fetch_pat_page(&pool, &subject, "human", None, None, 25)
             .await
             .unwrap();
-        assert_eq!(human.len(), 2);
-        assert!(human.iter().all(|pat| pat.agent_run_id.is_none()));
-        let run_bound = fetch_pat_page(&pool, &subject, "agent_run", None, None, 10)
+        assert_eq!(human.len(), 3);
+        assert!(human.iter().all(|pat| pat.kind == "human"));
+        assert!(human.iter().any(|pat| pat.id == first.id));
+        assert!(human.iter().any(|pat| pat.id == second.id));
+        assert!(human.iter().any(|pat| pat.id == third.id));
+        let agent_grants = fetch_pat_page(&pool, &subject, "agent_run", None, None, 30)
             .await
             .unwrap();
-        assert_eq!(run_bound.len(), 1);
-        assert_eq!(run_bound[0].id, run_grant.id);
+        assert_eq!(agent_grants.len(), 27);
+        assert!(agent_grants.iter().all(|pat| pat.kind == "agent"));
+        assert!(agent_grants.iter().any(|pat| pat.id == run_grant.id));
+        assert!(ephemeral_agent_grants
+            .iter()
+            .all(|grant| agent_grants.iter().any(|pat| pat.id == grant.id)));
         let matching = fetch_pat_page(&pool, &subject, "all", Some("nEeDlE"), None, 10)
             .await
             .unwrap();
@@ -599,7 +636,7 @@ mod pagination_tests {
             vec![first.id]
         );
 
-        let mut page_one = fetch_pat_page(&pool, &subject, "all", None, None, 2)
+        let mut page_one = fetch_pat_page(&pool, &subject, "human", None, None, 2)
             .await
             .unwrap();
         assert_eq!(
@@ -612,7 +649,7 @@ mod pagination_tests {
             created_at: page_one[1].created_at,
             id: page_one[1].id,
         };
-        let page_two = fetch_pat_page(&pool, &subject, "all", None, Some(&cursor), 2)
+        let page_two = fetch_pat_page(&pool, &subject, "human", None, Some(&cursor), 2)
             .await
             .unwrap();
         assert_eq!(page_two.len(), 1);
