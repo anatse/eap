@@ -9175,6 +9175,48 @@ rules:
         assert!(status.is_success(), "an ordinary context is still reportable: {status} {body}");
     }
 
+    /// REQ-ACI-020: the process definition a chain is reserved under is kept with its intent. A redelivered
+    /// reservation, even one carrying a newer document, keeps the original; a task a person reopens starts
+    /// a new chain, which takes the document it is then reserved with.
+    #[tokio::test]
+    async fn a_chain_is_pinned_to_the_process_of_its_first_reservation() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Pin Org", common::OrgSlug::new(format!("pin_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("pin-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "pinned chain", "task text", metadata::AgentTaskPriority::Normal, "controller", None, None, &[]).await.unwrap();
+        let controller = authenticated_as(&pool, "controller").await;
+        bind_and_invalidate(&state, org_id, "controller", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let uri = format!("/repos/{repo_id}/managed-job-intents");
+        let process = |version: u32| serde_json::json!({"id": "weak-model-cycle", "version": version, "stages": [{"name": "locate", "kind": "platform"}]});
+        let reserve = |process: serde_json::Value| {
+            let (app, uri, controller) = (app.clone(), uri.clone(), controller.clone());
+            async move {
+                let (status, body) = post_json_as(&app, Some(&controller), &uri, serde_json::json!({"dedup_key": "pin-chain", "task_id": task.id, "profile_id": "coding", "profile_version": 1, "process": process})).await;
+                assert!(status.is_success(), "{status} {body}");
+                body
+            }
+        };
+
+        let first = reserve(process(1)).await;
+        assert_eq!((first["attempt"].as_i64(), &first["process"]), (Some(1), &process(1)));
+        let redelivered = reserve(process(2)).await;
+        assert_eq!((redelivered["attempt"].as_i64(), &redelivered["process"]), (Some(1), &process(1)), "a newer document must not replace the chain's pinned one");
+
+        // A person's reopen of a blocked chain begins a new one.
+        sqlx::query("UPDATE managed_job_intent SET state = 'blocked' WHERE id = $1").bind(Uuid::parse_str(first["id"].as_str().unwrap()).unwrap()).execute(&pool).await.unwrap();
+        let reopened = reserve(process(2)).await;
+        assert_eq!((reopened["attempt"].as_i64(), &reopened["process"]), (Some(2), &process(2)), "a new chain takes the document it is reserved with");
+
+        let (status, body) = post_json_as(&app, Some(&controller), &uri, serde_json::json!({"dedup_key": "pin-other", "task_id": task.id, "profile_id": "coding", "profile_version": 1, "process": "not an object"})).await;
+        assert!(status.is_client_error(), "a process that is not a document is refused: {status} {body}");
+    }
+
     /// `agent-authored-proposal` task 4.1 (REQ-AAP-009): the run of an adopted task
     /// is given the change's text, its own task with proof and trap, and what the
     /// tasks it waits for produced -- all of it as of the commit the change was

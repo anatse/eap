@@ -507,6 +507,10 @@ pub struct ManagedJobIntent {
     pub selection_explanation: Option<serde_json::Value>,
     #[serde(default)]
     pub lease_owner: Option<String>,
+    /// REQ-ACI-020: the process definition this chain is pinned to, kept by the platform when the first
+    /// attempt was reserved. Absent for a chain begun before pinning.
+    #[serde(default)]
+    pub process: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -527,6 +531,9 @@ pub struct ManagedJobRetry {
     pub root_profile_version: u32,
     pub state: String,
     pub last_error: Option<String>,
+    /// The process definition the chain is pinned to (REQ-ACI-020), as its intent holds it.
+    #[serde(default)]
+    pub process: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1139,15 +1146,23 @@ fn dispatch_explanation(
     })
 }
 
-/// REQ-ACI-018: the process a coding run walks, as the worker receives it -- the catalog's document
-/// the profile names, or the built-in default. Other roles walk no process.
+/// REQ-ACI-018/020: the process a coding run walks, as the worker receives it. A chain that already holds
+/// its pinned document (`pinned`, kept by the platform when the first attempt was reserved) walks that one,
+/// whatever the catalog holds now; a chain with none yet takes the catalog's document the profile names, or
+/// the built-in default. Other roles walk no process.
 fn process_for_run(
     catalog: &agent_controller_core::DispatchCatalog,
     profile: &agent_controller_core::AgentProfile,
     role: agent_controller_core::ProfileRole,
+    pinned: Option<&serde_json::Value>,
 ) -> anyhow::Result<Option<String>> {
     if role != agent_controller_core::ProfileRole::Coding {
         return Ok(None);
+    }
+    if let Some(pinned) = pinned {
+        let process: agent_controller_core::ProcessDefinition = serde_json::from_value(pinned.clone())
+            .map_err(|error| anyhow::anyhow!("the chain's pinned process definition is unreadable: {error}"))?;
+        return Ok(Some(serde_json::to_string(&process)?));
     }
     Ok(Some(serde_json::to_string(&*catalog.process_for(profile))?))
 }
@@ -1545,7 +1560,9 @@ impl PlatformTaskClient {
         profile: &agent_controller_core::AgentProfile,
         max_concurrency: u32,
         selection_explanation: &serde_json::Value,
+        process: Option<&str>,
     ) -> anyhow::Result<ManagedJobIntent> {
+        let process: Option<serde_json::Value> = process.map(serde_json::from_str).transpose()?;
         let url = format!("{}/repos/{}/managed-job-intents", self.base_url, plan.repo_id);
         let response = self.http.post(url)
             .basic_auth("git", Some(&self.bearer_token))
@@ -1556,6 +1573,7 @@ impl PlatformTaskClient {
                 "profile_version": profile.version,
                 "max_concurrency": max_concurrency,
                 "selection_explanation": selection_explanation,
+                "process": process,
             }))
             .send().await?;
         let status = response.status();
@@ -2417,7 +2435,7 @@ async fn reconcile_managed_intents(
                             operation_key: intent.operation_key.clone(), profile_id: selection.profile.id.clone(),
                             profile_version: selection.profile.version, profile_attempt: 1, escalation_level: 0,
                             root_profile_id: selection.profile.id.clone(), root_profile_version: selection.profile.version,
-                            state: intent.state.clone(), last_error: intent.last_error.clone(),
+                            state: intent.state.clone(), last_error: intent.last_error.clone(), process: None,
                         };
                         let escalation = escalation_candidate(client, catalog, &retry_context).await?;
                         let reservation = client.reserve_managed_retry(
@@ -2599,7 +2617,7 @@ async fn reconcile_managed_intents(
                     task_prompt: task_prompt.as_deref(),
                     worker_platform_base_url,
                     role: selection.runtime.role,
-                    process: process_for_run(catalog, &selection.profile, selection.runtime.role)?,
+                    process: process_for_run(catalog, &selection.profile, selection.runtime.role, intent.process.as_ref())?,
                     platform: &client,
                 },
             )
@@ -2707,7 +2725,7 @@ async fn reconcile_managed_retries(
             operation_key: retry.operation_key.clone(), profile_id: retry.profile_id.clone(),
             profile_version: retry.profile_version, attempt: retry.attempt,
             run_id: Some(retry.child_run_id.clone()), state: retry.state.clone(),
-            last_error: retry.last_error.clone(), selection_explanation: None, lease_owner: None,
+            last_error: retry.last_error.clone(), selection_explanation: None, lease_owner: None, process: None,
         };
         let selection = match persisted_profile_selection(catalog, &intent) {
             Ok(value) => value,
@@ -2790,7 +2808,7 @@ async fn reconcile_managed_retries(
             repository_change_id, grant_token: run.grant_token.as_deref(),
             task_prompt: Some(&task.description), worker_platform_base_url,
             role: selection.runtime.role,
-            process: process_for_run(catalog, &selection.profile, selection.runtime.role)?,
+            process: process_for_run(catalog, &selection.profile, selection.runtime.role, retry.process.as_ref())?,
             platform: client,
         }).await {
             Ok(()) => {
@@ -3133,12 +3151,21 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                         if capacity_wait > Duration::ZERO {
                             tracing::debug!(task_id = %plan.task_id, wait_secs = capacity_wait.as_secs(), "an explore dispatch waits up to this long for a free slot");
                         }
+                        let process_to_pin = match process_for_run(catalog, &selection.profile, role, None) {
+                            Ok(process) => process,
+                            Err(error) => {
+                                metrics.blocked();
+                                tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: the profile's process could not be resolved");
+                                continue;
+                            }
+                        };
                         let intent = match wait_for_capacity(
                             || client.reserve_managed_intent(
                                 &plan,
                                 &selection.profile,
                                 max_concurrency,
                                 &explanation,
+                                process_to_pin.as_deref(),
                             ),
                             Duration::from_secs(5),
                             capacity_wait,
@@ -3301,7 +3328,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                         task_prompt: task_prompt.as_deref(),
                                         worker_platform_base_url: &worker_url,
                                         role: dispatch_role(&plan.skill_tags),
-                                        process: process_for_run(catalog, &selection.profile, dispatch_role(&plan.skill_tags))?,
+                                        process: process_for_run(catalog, &selection.profile, dispatch_role(&plan.skill_tags), intent.process.as_ref())?,
                                         platform: &client,
                                     },
                                 )
@@ -3535,7 +3562,7 @@ mod tests {
             id: "retry-1".into(), intent_id: "i".into(), repo_id: "r".into(), task_id: "t".into(), attempt: 2,
             parent_run_id: "run-1".into(), child_run_id: "run-2".into(), operation_key: "o".into(),
             profile_id: "weak".into(), profile_version: 1, profile_attempt: 2, escalation_level: 0,
-            root_profile_id: "weak".into(), root_profile_version: 1, state: "job_created".into(), last_error: None,
+            root_profile_id: "weak".into(), root_profile_version: 1, state: "job_created".into(), last_error: None, process: None,
         };
         let offered = escalation_candidate(&client, &catalog, &retry).await.unwrap();
         assert_eq!(offered.map(|(id, version, _)| (id, version)), Some(("strong".to_owned(), 1)));
@@ -3711,11 +3738,11 @@ mod tests {
         let plan = |repo: &str| agent_controller_core::DispatchPlan { repo_id: repo.into(), task_id: "t".into(), operation_key: "k".into(), decision: agent_controller_core::DispatchDecision::ManagedWorker, skill_tags: vec!["explore".into()] };
         let profile: agent_controller_core::AgentProfile = serde_json::from_value(serde_json::json!({"id": "p", "version": 1, "ready": true, "capabilities": ["explore"], "isolation": "standard", "image_digest": "i", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).unwrap();
         let explanation = serde_json::json!({});
-        let full = client.reserve_managed_intent(&plan("full"), &profile, 1, &explanation).await.unwrap_err();
+        let full = client.reserve_managed_intent(&plan("full"), &profile, 1, &explanation, None).await.unwrap_err();
         assert!(full.downcast_ref::<ProfileAtCapacity>().is_some(), "a 409 that says the profile is at capacity: {full}");
-        let other = client.reserve_managed_intent(&plan("other"), &profile, 1, &explanation).await.unwrap_err();
+        let other = client.reserve_managed_intent(&plan("other"), &profile, 1, &explanation, None).await.unwrap_err();
         assert!(other.downcast_ref::<ProfileAtCapacity>().is_none(), "another 409 must not be waited on: {other}");
-        assert!(client.reserve_managed_intent(&plan("ok"), &profile, 1, &explanation).await.is_ok());
+        assert!(client.reserve_managed_intent(&plan("ok"), &profile, 1, &explanation, None).await.is_ok());
     }
 
     #[tokio::test]
@@ -4294,11 +4321,37 @@ mod tests {
             manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().iter().find(|e| e["name"] == "AGENT_WORKER_PROCESS").map(|e| e["value"].as_str().unwrap().to_owned())
         };
 
-        let named = variable(process_for_run(&catalog, &profile(Some("weak-model-cycle")), ProfileRole::Coding).unwrap()).expect("the named process must reach the Job");
+        let named = variable(process_for_run(&catalog, &profile(Some("weak-model-cycle")), ProfileRole::Coding, None).unwrap()).expect("the named process must reach the Job");
         assert_eq!(serde_json::from_str::<ProcessDefinition>(&named).unwrap(), weak_cycle);
-        let default = variable(process_for_run(&catalog, &profile(None), ProfileRole::Coding).unwrap()).expect("a profile naming none still gets the process it walks");
+        let default = variable(process_for_run(&catalog, &profile(None), ProfileRole::Coding, None).unwrap()).expect("a profile naming none still gets the process it walks");
         assert_eq!(serde_json::from_str::<ProcessDefinition>(&default).unwrap(), ProcessDefinition::built_in_default());
-        assert_eq!(variable(process_for_run(&catalog, &profile(Some("weak-model-cycle")), ProfileRole::Explore).unwrap()), None, "an explore run walks no process");
+        assert_eq!(variable(process_for_run(&catalog, &profile(Some("weak-model-cycle")), ProfileRole::Explore, None).unwrap()), None, "an explore run walks no process");
+    }
+
+    /// REQ-ACI-020: a chain walks the process it was pinned to when its first attempt was reserved. A
+    /// newer version published to the catalog since changes nothing for it; a pinned document that cannot
+    /// be read is an error, never a quiet fall back to the catalog's current one.
+    #[test]
+    fn a_pinned_chain_keeps_its_process_when_the_catalog_moves() {
+        use agent_controller_core::{ProcessDefinition, ProcessStage, ProcessStageKind::{Model, Platform}, ProfileRole};
+        let stage = |name: &str, kind| ProcessStage { name: name.into(), kind, skills: Vec::new(), tools: Vec::new() };
+        let version = |version, stages| ProcessDefinition { id: "weak-model-cycle".into(), version, stages };
+        let first = version(1, vec![stage("locate", Platform), stage("edit", Model)]);
+        let second = version(2, vec![stage("locate", Platform), stage("second-look", Model), stage("edit", Model)]);
+        let profile = agent_controller_core::AgentProfile {
+            id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
+            isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: Some("weak-model-cycle".into()),
+        };
+        // The chain began under version 1; the catalog now serves version 2.
+        let catalog = agent_controller_core::DispatchCatalog { processes: vec![second.clone()], ..Default::default() };
+        let pinned = serde_json::to_value(&first).unwrap();
+
+        let of = |text: Option<String>| serde_json::from_str::<ProcessDefinition>(&text.unwrap()).unwrap();
+        assert_eq!(of(process_for_run(&catalog, &profile, ProfileRole::Coding, Some(&pinned)).unwrap()), first, "a later attempt walks the pinned version");
+        assert_eq!(of(process_for_run(&catalog, &profile, ProfileRole::Coding, None).unwrap()), second, "a chain not yet pinned takes the catalog's current version");
+        assert!(process_for_run(&catalog, &profile, ProfileRole::Coding, Some(&serde_json::json!({"id": "x"}))).is_err(), "an unreadable pin is refused, not replaced");
     }
 
     #[test]
@@ -4553,7 +4606,7 @@ mod tests {
             state: "run_created".into(),
             last_error: Some("pod restarted".into()),
             selection_explanation: None,
-            lease_owner: None,
+            lease_owner: None, process: None,
         };
         let selection = persisted_profile_selection(&catalog, &intent).unwrap();
         assert_eq!(selection.profile.id, "rust");

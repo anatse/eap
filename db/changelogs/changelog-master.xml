@@ -174,4 +174,5 @@
     <include file="0157-repository-change-acceptance.sql" relativeToChangelogFile="true"/>
     <include file="0158-agent-run-failure-evidence-classes.sql" relativeToChangelogFile="true"/>
     <include file="0159-managed-job-intent-lease.sql" relativeToChangelogFile="true"/>
+    <include file="0160-managed-chain-process.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
