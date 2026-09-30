@@ -10,6 +10,19 @@ function metric(value: number | null, label: string): string {
   return value === null ? `${label}: unknown` : `${label}: ${value}`;
 }
 
+function acceptanceMissing(items: string[]): string {
+  const labels: Record<string, string> = {
+    real_code_diff: "реальный diff на выбранном SHA",
+    merged_scope: "слитый Merge Request для выбранной версии",
+    scenario_checks_passed: "успешные обязательные сценарии на выбранном SHA",
+    checks_green: "успешные проверки выбранной версии",
+    durable_chat: "сохранённая беседа",
+    intent_version: "версия намерения",
+    generated_proposal: "версия спецификации",
+  };
+  return items.map((item) => labels[item] ?? item).join(", ");
+}
+
 /// AIP-008: a single human-readable projection of one repository change.
 /// Every relationship is rendered from the backend's stable ids, while
 /// missing usage remains visibly unknown instead of becoming zero.
@@ -34,19 +47,19 @@ export function RepoChangeViewPage() {
   const accept = async () => {
     const session = view.conversations[0];
     const artifact = view.artifacts.filter((item) => item.commit_sha && item.merge_request_id).at(-1);
-    if (!session || !artifact?.commit_sha) return;
+    if (!artifact?.commit_sha) return;
     setAccepting(true);
     setAcceptanceMessage(null);
     try {
-      const conversation = await getConversationSession(repoId, session.id);
+      const conversation = session ? await getConversationSession(repoId, session.id) : null;
       const result = await acceptChange(repoId, changeId, {
-        conversation_session_id: session.id,
-        intent_sha: conversation.intent_sha ?? "",
-        spec_sha: conversation.spec_sha ?? "",
+        ...(session ? { conversation_session_id: session.id } : {}),
+        ...(conversation?.intent_sha ? { intent_sha: conversation.intent_sha } : {}),
+        ...(conversation?.spec_sha ? { spec_sha: conversation.spec_sha } : {}),
         commit_sha: artifact.commit_sha,
         client_event_id: crypto.randomUUID(),
       });
-      setAcceptanceMessage(result.accepted ? "Решение записано: эта версия принята, change архивирован." : `Пока нельзя принять. Не выполнено: ${result.missing.join(", ")}.`);
+      setAcceptanceMessage(result.accepted ? "Решение записано: эта версия принята, change архивирован." : `Пока нельзя принять. Не выполнено: ${acceptanceMissing(result.missing)}.`);
     } catch (reason) {
       setAcceptanceMessage(String(reason));
     } finally {
@@ -63,8 +76,8 @@ export function RepoChangeViewPage() {
         {view.artifacts.filter((item) => item.commit_sha && item.merge_request_id).at(-1)?.commit_sha
           ? <p className="break-all text-sm">Проверяемая версия кода: <code>{view.artifacts.filter((item) => item.commit_sha && item.merge_request_id).at(-1)?.commit_sha}</code></p>
           : <p className="text-sm text-muted-foreground">Версия кода пока не связана с provenance и Merge Request; приёмка станет доступна, когда агент опубликует такую связь.</p>}
-        {view.conversations.length === 0 && <p className="text-sm text-muted-foreground">Не найдена беседа, связанная с этим change. Приёмка станет доступна после связи беседы с задачей change.</p>}
-        <button type="button" className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50" disabled={accepting || view.conversations.length === 0 || !view.artifacts.some((item) => item.commit_sha && item.merge_request_id)} onClick={() => void accept()}>
+        {view.conversations.length === 0 && <p className="text-sm text-muted-foreground">Этот change принят напрямую, без беседы. Решение будет записано для выбранного SHA.</p>}
+        <button type="button" className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50" disabled={accepting || !view.artifacts.some((item) => item.commit_sha && item.merge_request_id)} onClick={() => void accept()}>
           {accepting ? "Проверяем результат…" : "Подтвердить приёмку этой версии"}
         </button>
         {acceptanceMessage && <p className="text-sm">{acceptanceMessage}</p>}

@@ -85,6 +85,8 @@ pub enum AcceptanceItem {
     MergedScope,
     /// The spec_change this repository_change belongs to has been archived.
     Archived,
+    /// Required OpenSpec scenarios passed on the exact implementation SHA.
+    ScenarioChecksPassed,
 }
 
 impl AcceptanceItem {
@@ -99,6 +101,7 @@ impl AcceptanceItem {
             Self::ReviewResolved => "review_resolved",
             Self::MergedScope => "merged_scope",
             Self::Archived => "archived",
+            Self::ScenarioChecksPassed => "scenario_checks_passed",
         }
     }
 }
@@ -271,11 +274,65 @@ pub async fn evaluate(state: &AppState, repo_id: RepoId, repository_change_id: U
 }
 
 
+async fn evaluate_spec_human_acceptance(
+    state: &AppState,
+    repo_id: RepoId,
+    repository_change_id: Uuid,
+    target: &HumanAcceptanceRequest,
+) -> Result<AcceptanceVerdict> {
+    let mut missing = Vec::new();
+    let commit_sha = target.commit_sha.trim();
+    let exact_provenance: Option<String> = sqlx::query_scalar(EXACT_IMPLEMENTATION_PROVENANCE_QUERY)
+        .bind(repository_change_id).bind(commit_sha).fetch_optional(&state.db_pool).await
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let commit = exact_provenance.as_deref().and_then(|sha| Oid::new(sha.to_string()).ok());
+    let real_diff = if let Some(oid) = commit {
+        match state.git_backend.commit_log_page(repo_id, oid.clone(), 1).await {
+            Ok(mut commits) => match commits.pop().and_then(|commit| commit.parents.first().cloned()) {
+                Some(parent) => state.git_backend.diff_tree(repo_id, parent, oid, git::DiffBudget::new(0)).await
+                    .map(|diff| !diff.files.is_empty()).unwrap_or(false),
+                None => false,
+            },
+            Err(_) => false,
+        }
+    } else { false };
+    if !real_diff { missing.push(AcceptanceItem::RealCodeDiff); }
+
+    let merged_mr = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM agent_provenance p
+             JOIN agent_provenance mr_provenance ON mr_provenance.repository_change_id = p.repository_change_id
+                AND mr_provenance.agent_task_id = p.agent_task_id AND mr_provenance.repo_id = p.repo_id
+             JOIN merge_request mr ON mr.id = mr_provenance.merge_request_id
+             WHERE p.repository_change_id = $1 AND p.commit_sha = $2
+               AND mr.target_repo_id = p.repo_id AND mr.source_branch = p.resource_ref AND mr.status = 'merged'
+         )"
+    ).bind(repository_change_id).bind(commit_sha).fetch_one(&state.db_pool).await
+        .map_err(|e| Error::Other(e.to_string()))?;
+    if !merged_mr { missing.push(AcceptanceItem::MergedScope); }
+
+    let required_scenarios = sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(SUM((length(text) - length(replace(text, '<!-- acceptance: required -->', ''))) / length('<!-- acceptance: required -->')), 0)
+         FROM spec_change_delta WHERE spec_change_id = (SELECT spec_change_id FROM repository_change WHERE id = $1 AND repo_id = $2)"
+    ).bind(repository_change_id).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let (passed, not_passed): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE status = 'completed' AND conclusion = 'success' AND details_json ? 'scenario_key'),
+                count(*) FILTER (WHERE status <> 'completed' OR conclusion IS DISTINCT FROM 'success' OR NOT (details_json ? 'scenario_key'))
+         FROM mr_status_check WHERE repo_id = $1 AND sha = $2 AND context LIKE 'acceptance/%'"
+    ).bind(repo_id.as_uuid()).bind(commit_sha).fetch_one(&state.db_pool).await
+        .map_err(|e| Error::Other(e.to_string()))?;
+    if required_scenarios == 0 || passed != required_scenarios || not_passed != 0 {
+        missing.push(AcceptanceItem::ScenarioChecksPassed);
+    }
+    Ok(AcceptanceVerdict { missing })
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct HumanAcceptanceRequest {
-    pub conversation_session_id: Uuid,
-    pub intent_sha: String,
-    pub spec_sha: String,
+    pub conversation_session_id: Option<Uuid>,
+    pub intent_sha: Option<String>,
+    pub spec_sha: Option<String>,
     pub commit_sha: String,
     pub client_event_id: String,
 }
@@ -293,7 +350,10 @@ pub async fn evaluate_human_acceptance(
     repository_change_id: Uuid,
     target: &HumanAcceptanceRequest,
 ) -> Result<AcceptanceVerdict> {
-    let mut verdict = evaluate(state, repo_id, repository_change_id, Some(target.conversation_session_id)).await?;
+    let Some(session_id) = target.conversation_session_id else {
+        return evaluate_spec_human_acceptance(state, repo_id, repository_change_id, target).await;
+    };
+    let mut verdict = evaluate(state, repo_id, repository_change_id, Some(session_id)).await?;
     verdict.missing.retain(|item| !matches!(
         item,
         AcceptanceItem::Archived | AcceptanceItem::DevEvidence | AcceptanceItem::ChecksGreen | AcceptanceItem::ReviewResolved
@@ -304,12 +364,12 @@ pub async fn evaluate_human_acceptance(
         }
     };
 
-    let session = state.conversations.get_session(target.conversation_session_id).await.ok();
+    let session = state.conversations.get_session(session_id).await.ok();
     if session.as_ref().is_none_or(|s| s.repo_id != repo_id) {
         add_missing(AcceptanceItem::DurableChat);
-    } else if session.as_ref().is_none_or(|s| s.intent_sha.as_deref() != Some(target.intent_sha.as_str())) {
+    } else if session.as_ref().is_none_or(|s| s.intent_sha.as_deref() != target.intent_sha.as_deref()) {
         add_missing(AcceptanceItem::IntentVersion);
-    } else if session.as_ref().is_none_or(|s| s.spec_sha.as_deref() != Some(target.spec_sha.as_str())) {
+    } else if session.as_ref().is_none_or(|s| s.spec_sha.as_deref() != target.spec_sha.as_deref()) {
         add_missing(AcceptanceItem::GeneratedProposal);
     }
 
@@ -394,17 +454,23 @@ pub async fn accept_change(
     if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await {
         return crate::authn::forbidden(error);
     }
-    if request.client_event_id.trim().is_empty()
-        || request.intent_sha.trim().is_empty()
-        || request.spec_sha.trim().is_empty()
-        || request.commit_sha.trim().is_empty()
+    if request.client_event_id.trim().is_empty() || request.commit_sha.trim().is_empty()
+        || (request.conversation_session_id.is_some()
+            && (request.intent_sha.as_deref().is_none_or(str::is_empty)
+                || request.spec_sha.as_deref().is_none_or(str::is_empty)))
     {
-        return (StatusCode::BAD_REQUEST, "acceptance requires client_event_id, intent_sha, spec_sha and commit_sha").into_response();
+        return (StatusCode::BAD_REQUEST, "acceptance requires a client_event_id and commit_sha; intent/spec SHAs are required when a conversation is supplied").into_response();
     }
-    if let Ok(events) = state.conversations.list_events(request.conversation_session_id, 0, 500).await {
-        if let Some(existing) = events.into_iter().find(|event| event.client_event_id == request.client_event_id) {
-            return (StatusCode::OK, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(existing.id) })).into_response();
+    if let Some(session_id) = request.conversation_session_id {
+        if let Ok(events) = state.conversations.list_events(session_id, 0, 500).await {
+            if let Some(existing) = events.into_iter().find(|event| event.client_event_id == request.client_event_id) {
+                return (StatusCode::OK, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(existing.id) })).into_response();
+            }
         }
+    } else if let Some(existing_id) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM repository_change_acceptance WHERE repo_id = $1 AND client_event_id = $2",
+    ).bind(repo_id.as_uuid()).bind(&request.client_event_id).fetch_optional(&state.db_pool).await.ok().flatten() {
+        return (StatusCode::OK, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(existing_id) })).into_response();
     }
     let verdict = match evaluate_human_acceptance(&state, repo_id, change_id, &request).await {
         Ok(verdict) => verdict,
@@ -422,24 +488,42 @@ pub async fn accept_change(
     if let Err(error) = sync_and_archive_spec_change(&state, change_id, repo_id).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
-    let payload = serde_json::json!({
-        "action": "acceptance",
-        "repository_change_id": change_id,
-        "intent_sha": request.intent_sha,
-        "spec_sha": request.spec_sha,
-        "commit_sha": request.commit_sha,
-    });
-    let (event, _) = match state.conversations.append_event(metadata::NewConversationEvent {
-        session_id: request.conversation_session_id,
-        client_event_id: request.client_event_id,
-        kind: "request".to_string(),
-        actor_subject: claims.subject,
-        payload,
-    }).await {
-        Ok(result) => result,
-        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    let event_id = if let Some(session_id) = request.conversation_session_id {
+        let payload = serde_json::json!({
+            "action": "acceptance", "repository_change_id": change_id,
+            "intent_sha": request.intent_sha, "spec_sha": request.spec_sha,
+            "commit_sha": request.commit_sha,
+        });
+        match state.conversations.append_event(metadata::NewConversationEvent {
+            session_id, client_event_id: request.client_event_id,
+            kind: "request".to_string(), actor_subject: claims.subject.clone(), payload,
+        }).await {
+            Ok((event, _)) => event.id,
+            Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+        }
+    } else {
+        let inserted: Option<Uuid> = match sqlx::query_scalar(
+            "INSERT INTO repository_change_acceptance (repository_change_id, repo_id, commit_sha, accepted_by, client_event_id)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (repository_change_id, commit_sha) DO NOTHING
+             RETURNING id",
+        ).bind(change_id).bind(repo_id.as_uuid()).bind(request.commit_sha.trim())
+         .bind(&claims.subject).bind(&request.client_event_id)
+         .fetch_optional(&state.db_pool).await {
+            Ok(id) => id,
+            Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+        };
+        match inserted {
+            Some(id) => id,
+            None => match sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM repository_change_acceptance WHERE repository_change_id = $1 AND commit_sha = $2",
+            ).bind(change_id).bind(request.commit_sha.trim()).fetch_one(&state.db_pool).await {
+                Ok(id) => id,
+                Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+            },
+        }
     };
-    (StatusCode::CREATED, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(event.id) })).into_response()
+    (StatusCode::CREATED, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(event_id) })).into_response()
 }
 
 /// Move an accepted OpenSpec change into the archive on the SPEC repository.
