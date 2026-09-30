@@ -86,6 +86,15 @@ pub struct UpdateIntentRequest {
     pub run_id: Option<Uuid>,
     #[serde(default)]
     pub last_error: Option<String>,
+    pub lease_owner: Uuid,
+    pub expected_state: String,
+    #[serde(default)]
+    pub expected_run_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AcquireIntentLeaseRequest {
+    pub lease_owner: Uuid,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +118,7 @@ pub struct ManagedJobIntentResponse {
     pub state: String,
     pub last_error: Option<String>,
     pub selection_explanation: serde_json::Value,
+    pub lease_owner: Option<Uuid>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -125,6 +135,8 @@ struct IntentRow {
     state: String,
     last_error: Option<String>,
     selection_explanation: serde_json::Value,
+    #[sqlx(default)]
+    lease_owner: Option<Uuid>,
 }
 
 impl From<IntentRow> for ManagedJobIntentResponse {
@@ -142,8 +154,39 @@ impl From<IntentRow> for ManagedJobIntentResponse {
             state: row.state,
             last_error: row.last_error,
             selection_explanation: row.selection_explanation,
+            lease_owner: row.lease_owner,
         }
     }
+}
+
+async fn list_due_intents(pool: &sqlx::PgPool, lease_owner: Uuid) -> Result<Vec<IntentRow>, sqlx::Error> {
+    sqlx::query_as::<_, IntentRow>(
+        "WITH due AS (
+            SELECT intent.id
+              FROM managed_job_intent intent
+             WHERE (intent.lease_expires_at IS NULL OR intent.lease_expires_at <= now())
+               AND (intent.state IN ('pending', 'run_created')
+                    OR (intent.state = 'job_created' AND EXISTS (
+                        SELECT 1 FROM agent_run
+                         WHERE agent_run.id = intent.run_id
+                           AND agent_run.status IN ('created', 'running', 'completed', 'failed', 'cancelled', 'timed_out')
+                    )))
+             ORDER BY intent.updated_at, intent.id
+             LIMIT 100
+             FOR UPDATE OF intent SKIP LOCKED
+         )
+         UPDATE managed_job_intent intent
+            SET lease_owner = $1, lease_expires_at = now() + interval '2 minutes'
+           FROM due
+          WHERE intent.id = due.id
+         RETURNING intent.id, intent.repo_id, intent.task_id, intent.dedup_key,
+                   intent.operation_key, intent.profile_id, intent.profile_version,
+                   intent.attempt, intent.run_id, intent.state, intent.last_error,
+                   intent.selection_explanation, intent.lease_owner",
+    )
+    .bind(lease_owner)
+    .fetch_all(pool)
+    .await
 }
 
 pub async fn reserve(
@@ -408,21 +451,67 @@ pub async fn update(
             SET state = $3,
                 run_id = COALESCE($4, run_id),
                 last_error = $5,
+                lease_owner = CASE WHEN $3 IN ('job_created', 'blocked') THEN NULL ELSE lease_owner END,
+                lease_expires_at = CASE WHEN $3 IN ('job_created', 'blocked') THEN NULL ELSE now() + interval '2 minutes' END,
                 updated_at = now()
           WHERE id = $1 AND repo_id = $2
+            AND lease_owner = $6 AND lease_expires_at > now()
+            AND state = $7 AND run_id IS NOT DISTINCT FROM $8
       RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                        profile_version, attempt, run_id, state, last_error, selection_explanation",
+                        profile_version, attempt, run_id, state, last_error, selection_explanation, lease_owner",
     )
     .bind(intent_id)
     .bind(repo_id.as_uuid())
     .bind(request.state)
     .bind(request.run_id)
     .bind(request.last_error)
+    .bind(request.lease_owner)
+    .bind(request.expected_state)
+    .bind(request.expected_run_id)
     .fetch_optional(&state.db_pool)
     .await
     {
         Ok(Some(row)) => row,
-        Ok(None) => return error_response(Error::NotFound("managed Job intent not found".into())),
+        Ok(None) => return error_response(Error::Conflict("managed Job intent lease or expected state is stale".into())),
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    Json(ManagedJobIntentResponse::from(row)).into_response()
+}
+
+pub async fn acquire_lease(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_uuid, intent_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<AcquireIntentLeaseRequest>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+    let row = match sqlx::query_as::<_, IntentRow>(
+        "UPDATE managed_job_intent
+            SET lease_owner = $3, lease_expires_at = now() + interval '2 minutes'
+          WHERE id = $1 AND repo_id = $2 AND state IN ('pending', 'run_created', 'job_created')
+            AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+      RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
+                profile_version, attempt, run_id, state, last_error, selection_explanation, lease_owner",
+    )
+    .bind(intent_id)
+    .bind(repo_id.as_uuid())
+    .bind(request.lease_owner)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_job_intent WHERE id = $1 AND repo_id = $2)")
+                .bind(intent_id).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap_or(false);
+            return if exists {
+                error_response(Error::Conflict("managed Job intent is already leased or no longer claimable".into()))
+            } else {
+                error_response(Error::NotFound("managed Job intent not found".into()))
+            };
+        }
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
     Json(ManagedJobIntentResponse::from(row)).into_response()
@@ -432,26 +521,7 @@ pub async fn list_due(State(state): State<AppState>, headers: HeaderMap) -> Resp
     if let Err(response) = authn::authenticate(&state, &headers).await {
         return response;
     }
-    match sqlx::query_as::<_, IntentRow>(
-        "SELECT id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                profile_version, attempt, run_id, state, last_error, selection_explanation
-           FROM managed_job_intent
-          WHERE state IN ('pending', 'run_created')
-             OR (
-                state = 'job_created'
-                AND EXISTS (
-                    SELECT 1
-                      FROM agent_run
-                     WHERE agent_run.id = managed_job_intent.run_id
-                       AND agent_run.status IN ('created', 'running', 'completed', 'failed', 'cancelled', 'timed_out')
-                )
-             )
-          ORDER BY updated_at, id
-          LIMIT 100",
-    )
-    .fetch_all(&state.db_pool)
-    .await
-    {
+    match list_due_intents(&state.db_pool, Uuid::new_v4()).await {
         Ok(rows) => Json(
             rows.into_iter()
                 .map(ManagedJobIntentResponse::from)
@@ -919,6 +989,78 @@ mod managed_retry_tests {
         .bind(format!("retry-dedup-{intent_id}")).bind(format!("retry-op-{intent_id}"))
         .bind(run_id).execute(pool).await.unwrap();
         (repo_id, intent_id, run_id)
+    }
+
+    async fn pending_intent_fixture(pool: &PgPool) -> (RepoId, Uuid, Uuid) {
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("managed-lease-{repo_id}"))
+            .bind(format!("/tmp/managed-lease-{repo_id}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        let task = PostgresAgentTaskRepository::new(pool.clone())
+            .create(Uuid::new_v4(), repo_id, "managed lease test", "pending fixture", AgentTaskPriority::Normal, "author", None, None, &[])
+            .await
+            .unwrap();
+        let intent_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO managed_job_intent
+                (id, repo_id, task_id, dedup_key, operation_key, profile_id,
+                 profile_version, attempt, state, selection_explanation)
+             VALUES ($1, $2, $3, $4, $5, 'test-profile', 1, 1, 'pending', '{}')",
+        )
+        .bind(intent_id)
+        .bind(repo_id.as_uuid())
+        .bind(task.id)
+        .bind(format!("lease-dedup-{intent_id}"))
+        .bind(format!("lease-op-{intent_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        (repo_id, task.id, intent_id)
+    }
+
+    #[tokio::test]
+    async fn concurrent_due_readers_reserve_one_intent_for_exactly_one_executor() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, task_id, intent_id) = pending_intent_fixture(&pool).await;
+        let repo_uuid = repo_id.as_uuid();
+        let dispatch = |lease_owner| {
+            let pool = pool.clone();
+            async move {
+                let due = list_due_intents(&pool, lease_owner).await.unwrap();
+                if !due.iter().any(|intent| intent.id == intent_id) {
+                    return None;
+                }
+                let run_id = Uuid::new_v4();
+                PostgresAgentRunRepository::new(pool.clone()).create(NewAgentRun {
+                    id: run_id, repo_id: RepoId::new(repo_uuid), system_id: None, spec_change_id: None,
+                    agent_task_id: Some(task_id), repository_change_id: None, parent_run_id: None,
+                    subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
+                    provider: None, model_id: None, profile_id: Some("test-profile".into()),
+                    profile_version: Some(1), deployment_id: None, deployment_version: None,
+                    model_secret_store: None, model_secret_name: None, model_secret_version: None,
+                }).await.unwrap();
+                PostgresAgentTaskRepository::new(pool).claim(task_id, "controller").await.unwrap();
+                Some(run_id)
+            }
+        };
+        let (first_run, second_run) = tokio::join!(dispatch(Uuid::new_v4()), dispatch(Uuid::new_v4()));
+        assert_ne!(first_run.is_some(), second_run.is_some(), "exactly one executor prepares a run and claims the task");
+        let run_count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE agent_task_id = $1")
+            .bind(task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(run_count, 1, "the losing executor must not create another Agent Run");
+        let task_status: String = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1")
+            .bind(task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(task_status, "in_progress", "one executor owns the task claim");
+        let state: String = sqlx::query_scalar("SELECT state FROM managed_job_intent WHERE id = $1")
+            .bind(intent_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_ne!(state, "blocked", "a losing executor must not block the intent");
     }
 
     #[tokio::test]

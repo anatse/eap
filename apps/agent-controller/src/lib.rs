@@ -17,8 +17,9 @@ use rdbroker::consumer::{Consumer, StreamConsumer};
 use rdbroker::message::Message;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Configuration loaded by the controller process.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -230,6 +231,7 @@ pub struct PlatformTaskClient {
     http: reqwest::Client,
     base_url: String,
     bearer_token: String,
+    intent_leases: Arc<Mutex<std::collections::HashMap<String, ManagedJobIntent>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -488,6 +490,8 @@ pub struct ManagedJobIntent {
     pub last_error: Option<String>,
     #[serde(default)]
     pub selection_explanation: Option<serde_json::Value>,
+    #[serde(default)]
+    pub lease_owner: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1385,12 +1389,18 @@ impl PlatformTaskClient {
             http,
             base_url: base_url.trim_end_matches('/').into(),
             bearer_token,
+            intent_leases: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
     }
 
     /// A client for a given platform, for callers that do not read the environment.
     pub fn new(base_url: &str, bearer_token: &str) -> anyhow::Result<Self> {
-        Ok(Self { http: reqwest::Client::builder().build()?, base_url: base_url.trim_end_matches('/').into(), bearer_token: bearer_token.into() })
+        Ok(Self {
+            http: reqwest::Client::builder().build()?,
+            base_url: base_url.trim_end_matches('/').into(),
+            bearer_token: bearer_token.into(),
+            intent_leases: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        })
     }
 
     /// The organization a repository belongs to. Dispatch needs it to apply
@@ -1464,6 +1474,17 @@ impl PlatformTaskClient {
         Ok(response.json().await?)
     }
 
+    async fn current_subject(&self) -> anyhow::Result<String> {
+        let response = self.http.get(format!("{}/me", self.base_url))
+            .basic_auth("git", Some(&self.bearer_token))
+            .send().await?;
+        let status = response.status();
+        if !status.is_success() { anyhow::bail!("platform identity lookup returned HTTP {status}"); }
+        let body: serde_json::Value = response.json().await?;
+        body.get("subject").and_then(serde_json::Value::as_str).map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("platform identity response has no subject"))
+    }
+
     pub async fn task_status(&self, repo_id: &str, task_id: &str) -> anyhow::Result<String> {
         Ok(self.task_details(repo_id, task_id).await?.status)
     }
@@ -1534,14 +1555,54 @@ impl PlatformTaskClient {
         run_id: Option<&str>,
         last_error: Option<&str>,
     ) -> anyhow::Result<ManagedJobIntent> {
+        let guard = self
+            .intent_leases
+            .lock()
+            .map_err(|_| anyhow::anyhow!("managed intent lease cache is poisoned"))?
+            .get(intent_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("managed intent {intent_id} has no lease held by this controller"))?;
+        let lease_owner = guard.lease_owner.as_deref().ok_or_else(|| anyhow::anyhow!("managed intent {intent_id} lease has expired"))?;
         let url = format!("{}/repos/{repo_id}/managed-job-intents/{intent_id}", self.base_url);
         let response = self.http.post(url)
             .basic_auth("git", Some(&self.bearer_token))
-            .json(&serde_json::json!({"state": state, "run_id": run_id, "last_error": last_error}))
+            .json(&serde_json::json!({
+                "state": state,
+                "run_id": run_id,
+                "last_error": last_error,
+                "lease_owner": lease_owner,
+                "expected_state": guard.state,
+                "expected_run_id": guard.run_id,
+            }))
             .send().await?;
         let status = response.status();
         if !status.is_success() { anyhow::bail!("platform managed Job intent update returned HTTP {status}"); }
-        Ok(response.json().await?)
+        let updated: ManagedJobIntent = response.json().await?;
+        let mut leases = self.intent_leases.lock().map_err(|_| anyhow::anyhow!("managed intent lease cache is poisoned"))?;
+        if updated.lease_owner.is_some() {
+            leases.insert(intent_id.to_owned(), updated.clone());
+        } else {
+            leases.remove(intent_id);
+        }
+        Ok(updated)
+    }
+
+    pub async fn acquire_managed_intent_lease(&self, intent: ManagedJobIntent) -> anyhow::Result<ManagedJobIntent> {
+        let url = format!("{}/repos/{}/managed-job-intents/{}/lease", self.base_url, intent.repo_id, intent.id);
+        let response = self.http.post(url)
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({"lease_owner": Uuid::new_v4()}))
+            .send().await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::CONFLICT {
+            anyhow::bail!("managed Job intent is already leased by another dispatch");
+        }
+        if !status.is_success() { anyhow::bail!("platform managed Job intent lease returned HTTP {status}"); }
+        let leased: ManagedJobIntent = response.json().await?;
+        self.intent_leases.lock()
+            .map_err(|_| anyhow::anyhow!("managed intent lease cache is poisoned"))?
+            .insert(leased.id.clone(), leased.clone());
+        Ok(leased)
     }
 
     pub async fn reserve_managed_retry(
@@ -1609,7 +1670,14 @@ impl PlatformTaskClient {
         if !status.is_success() {
             anyhow::bail!("platform due-managed-job-intents list returned HTTP {status}");
         }
-        Ok(response.json().await?)
+        let intents: Vec<ManagedJobIntent> = response.json().await?;
+        let mut leases = self.intent_leases.lock().map_err(|_| anyhow::anyhow!("managed intent lease cache is poisoned"))?;
+        for intent in &intents {
+            if intent.lease_owner.is_some() {
+                leases.insert(intent.id.clone(), intent.clone());
+            }
+        }
+        Ok(intents)
     }
 
     /// Requests a cold continuation through the platform-owned atomic resume
@@ -1888,6 +1956,10 @@ impl PlatformTaskClient {
         // Somebody else holds it (an agent claimed it through MCP): no run is created
         // for a dispatch that cannot succeed.
         if task.status != "open" {
+            let current_subject = self.current_subject().await?;
+            if task.claimed_by.as_deref() == Some(current_subject.as_str()) {
+                anyhow::bail!("task is already claimed by this controller; leave its managed intent retryable for recovery");
+            }
             return Err(anyhow::Error::new(ClaimConflict));
         }
         let repository_change_id = task.repository_change_id.as_deref().ok_or_else(|| {
@@ -2582,7 +2654,7 @@ async fn reconcile_managed_retries(
             operation_key: retry.operation_key.clone(), profile_id: retry.profile_id.clone(),
             profile_version: retry.profile_version, attempt: retry.attempt,
             run_id: Some(retry.child_run_id.clone()), state: retry.state.clone(),
-            last_error: retry.last_error.clone(), selection_explanation: None,
+            last_error: retry.last_error.clone(), selection_explanation: None, lease_owner: None,
         };
         let selection = match persisted_profile_selection(catalog, &intent) {
             Ok(value) => value,
@@ -3041,6 +3113,14 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             );
                             continue;
                         }
+                        let intent = match client.acquire_managed_intent_lease(intent).await {
+                            Ok(intent) => intent,
+                            Err(error) => {
+                                metrics.redelivery();
+                                tracing::debug!(task_id = %plan.task_id, %error, "managed intent is already being reconciled by another controller");
+                                continue;
+                            }
+                        };
                         let (
                             run_id,
                             grant_token,
@@ -3280,6 +3360,7 @@ mod tests {
 
     const TASK_OPEN: &str = r#"{"id":"t","status":"open","claimed_by":null,"repository_change_id":"c","description":"d"}"#;
     const TASK_TAKEN: &str = r#"{"id":"t","status":"in_progress","claimed_by":"somebody","repository_change_id":"c","description":"d"}"#;
+    const TASK_OWN_CLAIM: &str = r#"{"id":"t","status":"in_progress","claimed_by":"controller","repository_change_id":"c","description":"d"}"#;
     const RUN: &str = r#"{"id":"run-1","status":"created","grant_id":"g","grant_token":"tok"}"#;
 
     fn test_deployment() -> agent_controller_core::ModelDeployment {
@@ -3310,11 +3391,24 @@ mod tests {
     /// not dispatched, and no run is created for it.
     #[tokio::test]
     async fn a_task_that_is_already_taken_gets_no_run_and_is_reported_as_a_claim_conflict() {
-        let (base, seen) = recording_platform(vec![("GET /repos/r/tasks/t", "200 OK", TASK_TAKEN), ("POST /repos/r/agent-runs", "201 Created", RUN)]).await;
+        let (base, seen) = recording_platform(vec![("GET /repos/r/tasks/t", "200 OK", TASK_TAKEN), ("GET /me", "200 OK", r#"{"subject":"controller"}"#), ("POST /repos/r/agent-runs", "201 Created", RUN)]).await;
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
         let error = client.prepare_managed_run("r", "t", "p", 1, &test_deployment()).await.unwrap_err();
         assert!(error.downcast_ref::<ClaimConflict>().is_some(), "{error}");
         assert!(!seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/agent-runs"), "no run for a task somebody else holds: {:?}", seen.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_controller_does_not_classify_its_own_task_claim_as_a_claim_conflict() {
+        let (base, seen) = recording_platform(vec![
+            ("GET /repos/r/tasks/t", "200 OK", TASK_OWN_CLAIM),
+            ("GET /me", "200 OK", r#"{"subject":"controller"}"#),
+            ("POST /repos/r/agent-runs", "201 Created", RUN),
+        ]).await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let error = client.prepare_managed_run("r", "t", "p", 1, &test_deployment()).await.unwrap_err();
+        assert!(error.downcast_ref::<ClaimConflict>().is_none(), "the current controller owns this claim: {error}");
+        assert!(!seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/agent-runs"), "do not create a duplicate run for an existing own claim");
     }
 
     #[tokio::test]
@@ -3377,7 +3471,13 @@ mod tests {
     const INTENT: &str = r#"{"id":"i","repo_id":"r","task_id":"t","dedup_key":"d","operation_key":"o","profile_id":"p","profile_version":1,"attempt":1,"run_id":"run-1","state":"blocked","last_error":"x"}"#;
 
     fn intent_with_run() -> ManagedJobIntent {
-        serde_json::from_str(&INTENT.replace(r#""state":"blocked""#, r#""state":"run_created""#)).unwrap()
+        let mut intent: ManagedJobIntent = serde_json::from_str(&INTENT.replace(r#""state":"blocked""#, r#""state":"run_created""#)).unwrap();
+        intent.lease_owner = Some("lease".into());
+        intent
+    }
+
+    fn cache_intent_lease(client: &PlatformTaskClient, intent: ManagedJobIntent) {
+        client.intent_leases.lock().unwrap().insert(intent.id.clone(), intent);
     }
 
     /// Live stand 2026-09-30: a run created two minutes before a controller restart never got its
@@ -3391,7 +3491,9 @@ mod tests {
             ("POST /repos/r/managed-job-intents/i", "200 OK", INTENT),
         ]).await;
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
-        assert!(end_intent_whose_run_cannot_start(&client, &intent_with_run(), "run-1", None).await.unwrap());
+        let intent = intent_with_run();
+        cache_intent_lease(&client, intent.clone());
+        assert!(end_intent_whose_run_cannot_start(&client, &intent, "run-1", None).await.unwrap());
         assert!(seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/managed-job-intents/i"), "{:?}", seen.lock().unwrap());
 
         let (base, seen) = recording_platform(vec![("GET /repos/r/agent-runs/run-1", "200 OK", r#"{"status":"created"}"#)]).await;
@@ -3409,6 +3511,7 @@ mod tests {
             ("POST /repos/r/managed-job-intents/i", "200 OK", INTENT),
         ]).await;
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        cache_intent_lease(&client, intent_with_run());
         let lost = anyhow::Error::new(GrantLostAfterRestart).context("create managed Job");
         assert!(end_intent_whose_run_cannot_start(&client, &intent_with_run(), "run-1", Some(&lost)).await.unwrap());
         let seen = seen.lock().unwrap().clone();
@@ -3438,6 +3541,7 @@ mod tests {
         )])
         .await;
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        cache_intent_lease(&client, intent_with_run());
         assert!(block_intent_on_claim_conflict(&client, "r", "i", &anyhow::Error::new(ClaimConflict)).await);
         assert_eq!(seen.lock().unwrap().iter().filter(|r| *r == "POST /repos/r/managed-job-intents/i").count(), 1, "the intent is moved to blocked");
         assert!(!block_intent_on_claim_conflict(&client, "r", "i", &anyhow::anyhow!("HTTP 500")).await, "another error is not handled here");
@@ -4329,6 +4433,7 @@ mod tests {
             state: "run_created".into(),
             last_error: Some("pod restarted".into()),
             selection_explanation: None,
+            lease_owner: None,
         };
         let selection = persisted_profile_selection(&catalog, &intent).unwrap();
         assert_eq!(selection.profile.id, "rust");

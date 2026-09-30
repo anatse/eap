@@ -1445,6 +1445,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/managed-job-intents", post(managed_job_intents::reserve))
         .route("/repos/{id}/tasks/{task_id}/dispatch-evaluation", post(managed_job_intents::record_dispatch_evaluation).get(managed_job_intents::get_dispatch_evaluation))
         .route("/repos/{id}/managed-job-intents/{intent_id}", post(managed_job_intents::update))
+        .route("/repos/{id}/managed-job-intents/{intent_id}/lease", post(managed_job_intents::acquire_lease))
         .route("/repos/{id}/managed-job-intents/{intent_id}/retry", post(managed_job_intents::reserve_retry))
         .route("/repos/{id}/managed-job-retries/{retry_id}", post(managed_job_intents::update_retry))
         .route("/managed-job-intents/due", get(managed_job_intents::list_due))
@@ -2482,7 +2483,8 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/managed-job-intents", body: Some(r#"{"dedup_key":"managed:repo:task","task_id":"00000000-0000-0000-0000-000000000000","profile_id":"worker","profile_version":1}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/dispatch-evaluation", body: Some(r#"{"dedup_key":"managed:repo:task","state":"waiting","explanation":{"excluded_candidates":[]}}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/tasks/{task_id}/dispatch-evaluation", body: None },
-        RouteSpec { method: "POST", path: "/repos/{id}/managed-job-intents/{intent_id}", body: Some(r#"{"state":"run_created"}"#) },
+        RouteSpec { method: "POST", path: "/repos/{id}/managed-job-intents/{intent_id}", body: Some(r#"{"state":"run_created","lease_owner":"00000000-0000-0000-0000-000000000000","expected_state":"pending","expected_run_id":null}"#) },
+        RouteSpec { method: "POST", path: "/repos/{id}/managed-job-intents/{intent_id}/lease", body: Some(r#"{"lease_owner":"00000000-0000-0000-0000-000000000000"}"#) },
         RouteSpec { method: "GET", path: "/managed-job-intents/due", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/context-pack", body: None },
