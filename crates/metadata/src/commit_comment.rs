@@ -943,8 +943,11 @@ mod tests {
         assert_ne!(from_first.grant_name_snapshot, from_second.grant_name_snapshot);
     }
 
+    /// REQ-APA-009 (migration 0136): a comment keeps its grant's name after the grant row is gone
+    /// and `grant_id` is cleared, so a snapshot without a grant is the retained attribution; a
+    /// grant without its name snapshot is still refused.
     #[tokio::test]
-    async fn the_database_itself_refuses_a_grant_name_snapshot_without_a_grant_id_and_vice_versa() {
+    async fn the_database_keeps_a_grant_name_snapshot_without_a_grant_id_but_refuses_a_grant_without_one() {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let mr_id = make_mr(&pool, repo_id).await;
@@ -957,7 +960,7 @@ mod tests {
         .bind(mr_id)
         .execute(&pool)
         .await;
-        assert!(name_without_grant.is_err(), "a grant_name_snapshot with no grant_id should violate commit_comment_grant_snapshot_chk");
+        assert!(name_without_grant.is_ok(), "a snapshot must outlive its revoked grant: {name_without_grant:?}");
 
         let grant_without_name = sqlx::query(
             "INSERT INTO commit_comment (id, repo_id, mr_id, author_subject, body, author_kind, grant_id) VALUES ($1, $2, $3, 'alice', 'x', 'agent', $4)",

@@ -173,4 +173,5 @@
     <include file="0156-agent-task-blocked-reason.sql" relativeToChangelogFile="true"/>
     <include file="0157-repository-change-acceptance.sql" relativeToChangelogFile="true"/>
     <include file="0158-agent-run-failure-evidence-classes.sql" relativeToChangelogFile="true"/>
+    <include file="0159-managed-job-intent-lease.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

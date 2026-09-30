@@ -9,7 +9,7 @@ use spec::{
 use tempfile::TempDir;
 
 const SPEC: &str = include_str!(
-    "../../../openspec/changes/spec-driven-acceptance-execution/specs/acceptance-scenario-execution/spec.md"
+    "../../../openspec/specs/acceptance-scenario-execution/spec.md"
 );
 const ARCHIVED_SPEC: &str = include_str!(
     "fixtures/acceptance-repo/openspec/archived/acceptance-scenario-execution.spec.md"

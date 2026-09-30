@@ -3604,7 +3604,7 @@ mod required_acceptance_runner_tests {
     use super::*;
 
     const SPEC: &str = include_str!(
-        "../../../openspec/changes/spec-driven-acceptance-execution/specs/acceptance-scenario-execution/spec.md"
+        "../../../openspec/specs/acceptance-scenario-execution/spec.md"
     );
     const TASKS: &[u8] = include_bytes!("../../spec/tests/fixtures/acceptance-repo/.platform/tasks.yaml");
 
@@ -10047,6 +10047,12 @@ impl AgentGateway {
         self.block_proposal_task_for_input(repo_id, params.session_id, params.agent_run_id, &claims.subject).await?;
         // A run that never reported `running` (the worker did, a test may not) goes through it:
         // `created` cannot complete.
+        if let Ok(run) = self.agent_runs.get(params.agent_run_id).await
+            && run.status == AgentRunStatus::Created
+            && let Err(error) = self.agent_runs.transition(params.agent_run_id, &claims.subject, AgentRunStatus::Running, None, None, &metadata::AgentRunUsageReport::default()).await
+        {
+            tracing::warn!(%error, run_id = %params.agent_run_id, "could not start the run that asked for input");
+        }
         if let Err(error) = self
             .agent_runs
             .transition(params.agent_run_id, &claims.subject, AgentRunStatus::Completed, Some("the conversation does not say enough to write a proposal; the questions are in it"), Some("needs_input"), &metadata::AgentRunUsageReport::default())
