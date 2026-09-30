@@ -485,8 +485,10 @@ pub async fn accept_change(
     }
     // Archive before recording acceptance so a crash cannot leave a durable
     // acceptance event whose OpenSpec change was never synchronized.
-    if let Err(error) = sync_and_archive_spec_change(&state, change_id, repo_id).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    match sync_and_archive_spec_change(&state, change_id, repo_id).await {
+        Ok(_) => {}
+        Err(error @ Error::InvalidInput(_)) => return (StatusCode::CONFLICT, error.to_string()).into_response(),
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
     let event_id = if let Some(session_id) = request.conversation_session_id {
         let payload = serde_json::json!({
@@ -526,7 +528,26 @@ pub async fn accept_change(
     (StatusCode::CREATED, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(event_id) })).into_response()
 }
 
-/// Move an accepted OpenSpec change into the archive on the SPEC repository.
+/// The `openspec/specs/<capability>/spec.md` write that folds one of the
+/// change's delta files into the capability, in the same commit that
+/// archives the change: an archive without it loses the accepted
+/// requirements. A delta that does not apply is `InvalidInput` -- the
+/// change's text must be fixed, and nothing is archived meanwhile.
+async fn sync_capability(state: &AppState, spec_repo_id: RepoId, tip: &Oid, slug: &str, capability: &str, delta: &[u8]) -> Result<FileOp> {
+    let path = format!("openspec/specs/{capability}/spec.md");
+    let as_text = |bytes: Vec<u8>, what: &str| String::from_utf8(bytes).map_err(|_| Error::InvalidInput(format!("{what} is not UTF-8")));
+    let delta = as_text(delta.to_vec(), &format!("delta for capability {capability:?}"))?;
+    let base = match state.git_backend.read_blob_at_path(spec_repo_id, tip.clone(), &path).await? {
+        Some(bytes) => Some(as_text(bytes, &path)?),
+        None => None,
+    };
+    let synced = spec::apply_change_delta(capability, base.as_deref(), &delta, slug)
+        .map_err(|e| Error::InvalidInput(format!("OpenSpec change {slug:?} cannot be synced into {path}: {e}")))?;
+    Ok(FileOp::Write { path, mode: FileMode::Regular, content: synced.into_bytes() })
+}
+
+/// Sync an accepted OpenSpec change into `openspec/specs/` and move it into
+/// the archive on the SPEC repository, as one commit.
 async fn sync_and_archive_spec_change(state: &AppState, repository_change_id: Uuid, implementation_repo_id: RepoId) -> Result<Oid> {
     let row: Option<(Uuid, String)> = sqlx::query_as(
         "SELECT sc.repo_id, sc.slug
@@ -601,6 +622,9 @@ async fn sync_and_archive_spec_change(state: &AppState, repository_change_id: Uu
             .ok_or_else(|| Error::Other(format!("OpenSpec file disappeared while archiving: {path}")))?;
         let relative = path.strip_prefix(&active_prefix_with_slash)
             .ok_or_else(|| Error::Other(format!("invalid OpenSpec active path: {path}")))?;
+        if let Some(capability) = relative.strip_prefix("specs/").and_then(|rest| rest.strip_suffix("/spec.md")).filter(|c| !c.contains('/')) {
+            operations.push(sync_capability(state, spec_repo_id, &tip, &slug, capability, &content).await?);
+        }
         operations.push(FileOp::Write {
             path: format!("{archive_dir}/{relative}"),
             mode: FileMode::Regular,
@@ -690,6 +714,101 @@ mod tests {
             .await
             .expect("failed to register repo fixture in metadata");
         repo_id
+    }
+
+    /// Pushes one commit of `files` as the empty bare repository's `main`
+    /// through a real git client, returning the new tip.
+    async fn push_files(state: &AppState, repo_id: RepoId, files: &[(&str, &str)]) -> Oid {
+        let work = tempfile::tempdir().unwrap();
+        let bare = state.storage.repo_dir(repo_id);
+        let git = |args: Vec<String>| {
+            let dir = work.path().to_path_buf();
+            async move {
+                let out = tokio::process::Command::new("git").args(&args).current_dir(dir).output().await.unwrap();
+                assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+        };
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        git(s(&["init", "-q", "--initial-branch=main"])).await;
+        for (path, content) in files {
+            let full = work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        }
+        git(s(&["add", "-A"])).await;
+        git(s(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "seed"])).await;
+        git(vec!["push".into(), "-q".into(), bare.to_string_lossy().into_owned(), "main".into()]).await;
+        crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main").await.unwrap()
+    }
+
+    async fn read(state: &AppState, repo_id: RepoId, at: &Oid, path: &str) -> Option<String> {
+        state.git_backend.read_blob_at_path(repo_id, at.clone(), path).await.unwrap().map(|b| String::from_utf8(b).unwrap())
+    }
+
+    /// REQ-AIP-007, task 6.3's own trap: "каталог перенесён, а принятая
+    /// spec потеряна". Archiving an accepted change on a real repository
+    /// must land its deltas in `openspec/specs/` in the same commit -- an
+    /// existing capability gains its ADDED requirement, a new capability
+    /// is created -- and a repeat must not archive or sync twice. A delta
+    /// that does not apply refuses the archive and leaves the branch alone.
+    #[tokio::test]
+    async fn archiving_an_accepted_change_syncs_its_deltas_into_the_specs() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = mvp_test_state(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let repo_id = create_test_repo(&state, &format!("archive-sync-{}", Uuid::new_v4().simple())).await;
+        let system_id = Uuid::new_v4();
+        state
+            .organizations
+            .create_organization(common::OrgId::new(system_id), None, "Archive Sync Org", common::OrgSlug::new(format!("archive_sync_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')")
+            .bind(repo_id.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+        let mut changes = Vec::new();
+        for slug in ["ship-widgets", "fold-widgets"] {
+            let spec_change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, $4, 'deadbeef')")
+                .bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(slug).execute(&pool).await.unwrap();
+            let change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')")
+                .bind(change_id).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+            changes.push(change_id);
+        }
+
+        let widgets = "# widgets Specification\n\n## Purpose\n\nWidgets exist.\n\n## Requirements\n\n### Requirement: Make widgets\n<!-- id: REQ-WID-001 -->\nThe system SHALL make widgets.\n";
+        let ship = "## ADDED Requirements\n\n### Requirement: Ship widgets\n<!-- id: REQ-WID-002 -->\nThe system SHALL ship widgets.\n\n#### Scenario: Shipped\n<!-- acceptance: required -->\n<!-- verify: context=ci/wid/ship -->\n- **THEN** it ships\n";
+        let gadgets = "## Purpose\n\nGadgets exist.\n\n## ADDED Requirements\n\n### Requirement: Make gadgets\n<!-- id: REQ-GAD-001 -->\nThe system SHALL make gadgets.\n";
+        let fold = "## MODIFIED Requirements\n\n### Requirement: Fold widgets\n<!-- id: REQ-WID-009 -->\nThe system SHALL fold widgets.\n";
+        let seeded = push_files(&state, repo_id, &[
+            ("openspec/specs/widgets/spec.md", widgets),
+            ("openspec/changes/ship-widgets/proposal.md", "## Why\nShip.\n"),
+            ("openspec/changes/ship-widgets/specs/widgets/spec.md", ship),
+            ("openspec/changes/ship-widgets/specs/gadgets/spec.md", gadgets),
+            ("openspec/changes/fold-widgets/proposal.md", "## Why\nFold.\n"),
+            ("openspec/changes/fold-widgets/specs/widgets/spec.md", fold),
+        ]).await;
+
+        let archived = sync_and_archive_spec_change(&state, changes[0], repo_id).await.expect("an applicable change archives");
+        let synced_widgets = read(&state, repo_id, &archived, "openspec/specs/widgets/spec.md").await.unwrap();
+        assert_eq!(synced_widgets, format!("{widgets}\n{}", ship.trim_start_matches("## ADDED Requirements\n\n")), "the ADDED requirement lands verbatim after the existing ones");
+        let synced_gadgets = read(&state, repo_id, &archived, "openspec/specs/gadgets/spec.md").await.expect("a capability the change introduces is created");
+        assert!(synced_gadgets.starts_with("# gadgets Specification\n\n## Purpose\n\nGadgets exist.\n"), "{synced_gadgets}");
+        assert!(synced_gadgets.contains("<!-- id: REQ-GAD-001 -->"));
+        assert!(read(&state, repo_id, &archived, "openspec/changes/ship-widgets/specs/widgets/spec.md").await.is_none(), "the change leaves the active set");
+        let archive_dir = format!("openspec/changes/archive/{}-ship-widgets", Utc::now().date_naive().format("%Y-%m-%d"));
+        assert_eq!(read(&state, repo_id, &archived, &format!("{archive_dir}/specs/widgets/spec.md")).await.as_deref(), Some(ship), "the archive keeps the delta as written");
+        let parents = state.git_backend.commit_log_page(repo_id, archived.clone(), 1).await.unwrap().remove(0).parents;
+        assert_eq!(parents, vec![seeded.clone()], "sync and archive are one commit on top of the accepted tip");
+
+        let again = sync_and_archive_spec_change(&state, changes[0], repo_id).await.expect("a repeated acceptance is idempotent");
+        assert_eq!(again, archived, "a repeat neither archives nor syncs twice");
+
+        let error = sync_and_archive_spec_change(&state, changes[1], repo_id).await.expect_err("modifying a requirement the spec lacks must refuse");
+        assert!(matches!(error, Error::InvalidInput(ref m) if m.contains("Fold widgets")), "{error}");
+        let tip = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main").await.unwrap();
+        assert_eq!(tip, archived, "a refused sync writes nothing");
+        assert!(read(&state, repo_id, &tip, "openspec/changes/fold-widgets/specs/widgets/spec.md").await.is_some(), "the refused change stays active for its author to fix");
     }
 
     #[tokio::test]

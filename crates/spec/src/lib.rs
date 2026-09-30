@@ -37,6 +37,7 @@
 //!   a [`Finding`] rather than silently binding it to the wrong
 //!   requirement.
 
+mod archive;
 mod change;
 mod config;
 mod parser;
@@ -45,6 +46,7 @@ mod proposal_check;
 mod render;
 mod store;
 
+pub use archive::{apply_change_delta, SyncError};
 pub use config::{parse_config, resolve_agreement, resolve_agreement_layered, AgreementChannel, AgreementLayer, AgreementLevel, AgreementProvenance, AvailableArtifactType, ConfigParseError, ResolvedAgreement, ResolvedRule, WorkingAgreementConfig, MAX_CONFIG_BYTES, NO_AGREEMENT_DECLARED};
 pub use change::{
     is_valid_slug, parse_archived_dir_name, parse_delta_file, parse_proposal, parse_tasks, ChangeDelta, ChangeOperation, ChangeParseError, ChangeTask,
