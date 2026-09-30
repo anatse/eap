@@ -6230,7 +6230,7 @@ pub struct GetAgentRunParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct FailureReport {
     /// One of `no_edit`, `invalid_call`, `plan_invalid`, `compile_error`, `test_failed`, `stuck`,
-    /// `unclear_task`, `task_too_large`.
+    /// `unclear_task`, `task_too_large`, `test_not_red`, `evidence_invalid`.
     pub class: String,
     /// Structured evidence for the next attempt: a JSON object, at most 16 KiB.
     #[serde(default = "empty_failure_data")]

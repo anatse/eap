@@ -334,7 +334,7 @@ pub enum ProcessStageKind {
 /// is exactly the code change REQ-ACI-019 says a genuinely new `platform`
 /// primitive still requires; a `model`-kind stage names a skill variant
 /// instead and is not bound by this list.
-pub const KNOWN_PLATFORM_STAGE_NAMES: &[&str] = &["locate", "verify", "classify"];
+pub const KNOWN_PLATFORM_STAGE_NAMES: &[&str] = &["locate", "prove_red", "verify", "classify"];
 
 impl ProcessDefinition {
     /// REQ-ACI-018: what a profile without `process_ref` uses -- the same
@@ -347,6 +347,10 @@ impl ProcessDefinition {
             version: 0,
             stages: vec![
                 ProcessStage { name: "locate".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new() },
+                // ACI28 path A: the attempt writes the task's evidence test and the platform sees it
+                // fail before any product code is edited (REQ-ACI-015).
+                ProcessStage { name: "write_test".into(), kind: ProcessStageKind::Model, skills: vec!["write_test".into()], tools: Vec::new() },
+                ProcessStage { name: "prove_red".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new() },
                 ProcessStage { name: "plan".into(), kind: ProcessStageKind::Model, skills: vec!["plan".into()], tools: Vec::new() },
                 ProcessStage { name: "edit".into(), kind: ProcessStageKind::Model, skills: vec!["edit".into()], tools: Vec::new() },
                 ProcessStage { name: "verify".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new() },
@@ -1874,16 +1878,19 @@ mod tests {
         assert_eq!(profile["advisor_consultations_per_attempt"], 2);
     }
 
-    /// REQ-ACI-018: the built-in default is the same five-stage sequence
-    /// ACI8 already describes in prose (locate → plan → edit → verify →
-    /// classify), just also expressed as data.
+    /// REQ-ACI-018: the built-in default is the sequence ACI8 describes in
+    /// prose, with the task's evidence test written and seen red before the
+    /// edit (ACI28, REQ-ACI-015): locate → write_test → prove_red → plan →
+    /// edit → verify → classify.
     #[test]
-    fn built_in_default_process_matches_the_documented_five_stage_sequence() {
+    fn built_in_default_process_matches_the_documented_stage_sequence() {
         let process = ProcessDefinition::built_in_default();
         let names: Vec<&str> = process.stages.iter().map(|stage| stage.name.as_str()).collect();
-        assert_eq!(names, vec!["locate", "plan", "edit", "verify", "classify"]);
+        assert_eq!(names, vec!["locate", "write_test", "prove_red", "plan", "edit", "verify", "classify"]);
         let kind_of = |name: &str| process.stages.iter().find(|s| s.name == name).unwrap().kind;
         assert_eq!(kind_of("locate"), ProcessStageKind::Platform);
+        assert_eq!(kind_of("write_test"), ProcessStageKind::Model);
+        assert_eq!(kind_of("prove_red"), ProcessStageKind::Platform);
         assert_eq!(kind_of("plan"), ProcessStageKind::Model);
         assert_eq!(kind_of("edit"), ProcessStageKind::Model);
         assert_eq!(kind_of("verify"), ProcessStageKind::Platform);

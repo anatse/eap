@@ -147,7 +147,9 @@ pub struct AgentRun {
 
 /// The classes of REQ-ACI-011, the only ones a failure may carry. The database repeats the list in a
 /// `CHECK`, so the two cannot drift apart unnoticed (a test inserts outside the list).
-pub const FAILURE_CLASSES: [&str; 8] = ["no_edit", "invalid_call", "plan_invalid", "compile_error", "test_failed", "stuck", "unclear_task", "task_too_large"];
+pub const FAILURE_CLASSES: [&str; 10] = [
+    "no_edit", "invalid_call", "plan_invalid", "compile_error", "test_failed", "stuck", "unclear_task", "task_too_large", "test_not_red", "evidence_invalid",
+];
 
 /// Most bytes of a failure's data; the database bounds it the same way.
 pub const MAX_FAILURE_DATA_BYTES: usize = 16 * 1024;
@@ -539,6 +541,21 @@ mod tests {
         let again = repository.record_failure(run_id, "agent-a", "test_failed", &serde_json::json!({})).await;
         assert!(matches!(again, Err(Error::Conflict(_))), "{again:?}");
         assert_eq!(repository.failure_of(run_id).await.unwrap().unwrap().class, "compile_error");
+    }
+
+    /// The code's list and the database's `CHECK` are one list: every class the code accepts is
+    /// stored, including those of the evidence test (REQ-ACI-011, REQ-ACI-015).
+    #[tokio::test]
+    async fn every_class_the_code_accepts_the_database_stores() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let repository = PostgresAgentRunRepository::new(pool.clone());
+        assert!(super::FAILURE_CLASSES.contains(&"test_not_red") && super::FAILURE_CLASSES.contains(&"evidence_invalid"));
+        for class in super::FAILURE_CLASSES {
+            let run_id = failed_run(&repository, repo_id, "agent-a").await;
+            let recorded = repository.record_failure(run_id, "agent-a", class, &serde_json::json!({})).await;
+            assert!(recorded.is_ok(), "{class}: {recorded:?}");
+        }
     }
 
     #[tokio::test]

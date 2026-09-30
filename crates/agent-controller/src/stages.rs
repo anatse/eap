@@ -14,23 +14,27 @@ use crate::{ProcessDefinition, ProcessStage, ProcessStageKind};
 /// (REQ-ACI-018): a document version says which primitives run in which
 /// order, this says what a primitive of that name means. Bump it when a
 /// primitive's contract changes.
-pub const PLATFORM_PRIMITIVES_VERSION: u32 = 1;
+pub const PLATFORM_PRIMITIVES_VERSION: u32 = 2;
 
-/// The controller's deterministic stage primitives (REQ-ACI-009/013/011).
+/// The controller's deterministic stage primitives (REQ-ACI-009/013/011/015).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlatformPrimitive {
     Locate,
+    /// Runs the task's evidence test before the edit; only a run in which a test
+    /// ran and failed lets the attempt go on (REQ-ACI-015).
+    ProveRed,
     Verify,
     Classify,
 }
 
 impl PlatformPrimitive {
     /// The single registry: published `platform` stage names resolve here.
-    pub const ALL: [PlatformPrimitive; 3] = [Self::Locate, Self::Verify, Self::Classify];
+    pub const ALL: [PlatformPrimitive; 4] = [Self::Locate, Self::ProveRed, Self::Verify, Self::Classify];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Locate => "locate",
+            Self::ProveRed => "prove_red",
             Self::Verify => "verify",
             Self::Classify => "classify",
         }
@@ -146,8 +150,8 @@ mod tests {
     fn the_built_in_default_runs_every_stage_in_document_order() {
         let mut host = Recorder::default();
         let trace = block_on(run_stages(&ProcessDefinition::built_in_default(), &mut host)).unwrap();
-        assert_eq!(host.calls, ["platform:locate", "model:plan:plan", "model:edit:edit", "platform:verify", "platform:classify"]);
-        assert_eq!(trace.ran, ["locate", "plan", "edit", "verify", "classify"]);
+        assert_eq!(host.calls, ["platform:locate", "model:write_test:write_test", "platform:prove_red", "model:plan:plan", "model:edit:edit", "platform:verify", "platform:classify"]);
+        assert_eq!(trace.ran, ["locate", "write_test", "prove_red", "plan", "edit", "verify", "classify"]);
         assert!(!trace.finished_early);
     }
 
@@ -175,7 +179,7 @@ mod tests {
     fn a_stage_that_finishes_the_run_stops_the_later_stages() {
         let mut host = Recorder { finish_at: Some("model:plan:plan"), ..Recorder::default() };
         let trace = block_on(run_stages(&ProcessDefinition::built_in_default(), &mut host)).unwrap();
-        assert_eq!(trace.ran, ["locate", "plan"]);
+        assert_eq!(trace.ran, ["locate", "write_test", "prove_red", "plan"]);
         assert!(trace.finished_early);
     }
 
