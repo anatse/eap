@@ -809,10 +809,12 @@ struct PreviousFailure {
     run_id: String,
 }
 
-/// REQ-ACI-017: a task the platform cannot get a plan for is a defect of its wording, not of the
-/// attempt. One `task_too_large`, or a second `plan_invalid` in a row, ends the chain.
-fn returns_to_design(class: &str, previous: Option<&PreviousFailure>) -> bool {
-    class == "task_too_large" || (class == "plan_invalid" && previous.is_some_and(|previous| previous.class == "plan_invalid"))
+/// REQ-ACI-017: a verified plan too long for one attempt is a signal of the task, not of the model,
+/// and ends the chain here. Two `plan_invalid` in a row are the model's signal and are counted by the
+/// platform within one profile when it reserves the next attempt (task 4.6): the worker cannot see
+/// whether escalation is still available.
+fn returns_to_design(class: &str) -> bool {
+    class == "task_too_large"
 }
 
 /// The outcome that stops the chain: the controller continues only from `failed` (and `verified_noop`),
@@ -825,18 +827,14 @@ fn decomposition_request(failure: &AttemptFailure, run_id: &str, previous: Optio
         Some(previous) => format!("эта попытка {run_id}, предыдущая {}", previous.run_id),
         None => format!("эта попытка {run_id}"),
     };
-    let why = if failure.class == "task_too_large" {
-        "план назвал больше мест правки, чем допускает одна попытка"
-    } else {
-        "две попытки подряд не смогли составить план, который проходит проверку по найденной области"
-    };
+    let why = "план, каждое место которого прошло проверку, назвал больше мест правки, чем допускает одна попытка";
     format!("Задача слишком крупна или неточно описана для одной попытки: {why}. Цепочка остановлена, оставшиеся попытки не расходуются. Разбейте задачу на части, каждую из которых можно проверить отдельно. Трасса: {trace}. Причина: {}", failure.text)
 }
 
 /// The terminal report the worker owes the platform for `error`, if it is the attempt's own failure.
 fn terminal_failure_report(error: &anyhow::Error, run_id: &str, previous: Option<&PreviousFailure>) -> Option<(&'static str, String, &'static str)> {
     let failure = error.downcast_ref::<AttemptFailure>()?;
-    if returns_to_design(failure.class, previous) {
+    if returns_to_design(failure.class) {
         return Some(("failed", truncate(&decomposition_request(failure, run_id, previous)), NEEDS_DECOMPOSITION));
     }
     Some(("failed", truncate(&failure.text), "failed"))
@@ -2214,12 +2212,13 @@ mod tests {
         PreviousFailure { class: class.into(), run_id: "previous-run".into() }
     }
 
-    /// REQ-ACI-017: which failures send the task back to design instead of using up the attempts left.
+    /// REQ-ACI-017: only a too-large task ends the chain in the worker; a second `plan_invalid` in a
+    /// row is reported as `failed` and the platform decides between escalation and a stop (4.6).
     #[test]
-    fn only_a_second_plan_invalid_in_a_row_or_a_too_large_task_ends_the_chain() {
+    fn only_a_too_large_task_ends_the_chain_in_the_worker() {
         let cases: [(&str, Option<PreviousFailure>, &str); 8] = [
             ("plan_invalid", None, "failed"),
-            ("plan_invalid", Some(previous("plan_invalid")), NEEDS_DECOMPOSITION),
+            ("plan_invalid", Some(previous("plan_invalid")), "failed"),
             ("plan_invalid", Some(previous("compile_error")), "failed"),
             ("compile_error", Some(previous("plan_invalid")), "failed"),
             ("task_too_large", None, NEEDS_DECOMPOSITION),
@@ -2240,12 +2239,12 @@ mod tests {
     /// The request a person reads names what happened, asks for a split and carries the trace of the chain.
     #[test]
     fn the_request_to_split_the_task_carries_the_reason_and_the_trace() {
-        let error = anyhow::Error::new(AttemptFailure::new("plan_invalid", "plan_invalid: symbol ghost does not exist in a.rs".into(), json!({})));
-        let (_, summary, outcome) = terminal_failure_report(&error, "this-run", Some(&previous("plan_invalid"))).unwrap();
+        let error = anyhow::Error::new(AttemptFailure::new("task_too_large", "task_too_large: the plan names 9 places, at most 8 are allowed".into(), json!({})));
+        let (_, summary, outcome) = terminal_failure_report(&error, "this-run", Some(&previous("test_failed"))).unwrap();
         // The wire value, not the constant: the controller continues a chain only from these outcomes.
         assert_eq!(outcome, "needs_decomposition");
         assert!(!["failed", "verified_noop"].contains(&outcome), "the controller would go on with {outcome}");
-        for wanted in ["Разбейте задачу", "оставшиеся попытки не расходуются", "эта попытка this-run, предыдущая previous-run", "symbol ghost does not exist in a.rs"] {
+        for wanted in ["Разбейте задачу", "оставшиеся попытки не расходуются", "эта попытка this-run, предыдущая previous-run", "the plan names 9 places"] {
             assert!(summary.contains(wanted), "{wanted} missing: {summary}");
         }
         let error = anyhow::Error::new(AttemptFailure::new("task_too_large", "task_too_large: the plan names 9 places, at most 8 are allowed".into(), json!({})));

@@ -6252,7 +6252,7 @@ pub struct TransitionAgentRunParams {
     pub status: String,
     #[serde(default)] pub summary: Option<String>,
     /// `needs_decomposition` ends the chain and blocks the run's task for decomposition; it needs
-    /// `status = failed` and a `failure` of class `task_too_large` or `plan_invalid`.
+    /// `status = failed` and a `failure` of class `task_too_large`.
     #[serde(default)] pub outcome: Option<String>,
     /// agent-coding-iteration REQ-ACI-011: why an attempt failed, as one class from a fixed list plus
     /// structured data. Only with `status = failed`, and sent in the call that ends the run: that call
@@ -10873,13 +10873,15 @@ impl AgentGateway {
             }
             metadata::validate_failure(&failure.class, &failure.data).map_err(Self::map_agent_run_error)?;
         }
-        // REQ-ACI-017: a chain stops for decomposition only on a plan the platform refused, never on
-        // a bare word: the outcome blocks the task, so it must carry the class that justifies it.
+        // REQ-ACI-017: a run stops its chain for decomposition only on a verified plan too long for
+        // one attempt, never on a bare word: the outcome blocks the task, so it must carry the class
+        // that justifies it. Two `plan_invalid` in a row are the platform's call when it reserves the
+        // next attempt (it knows whether escalation remains), not the run's.
         let stops_for_decomposition = params.outcome.as_deref() == Some(NEEDS_DECOMPOSITION);
         if stops_for_decomposition
-            && (next != AgentRunStatus::Failed || !params.failure.as_ref().is_some_and(|failure| matches!(failure.class.as_str(), "task_too_large" | "plan_invalid")))
+            && (next != AgentRunStatus::Failed || !params.failure.as_ref().is_some_and(|failure| failure.class == "task_too_large"))
         {
-            return Err(McpError::invalid_request("outcome needs_decomposition requires status failed and a failure of class task_too_large or plan_invalid", None));
+            return Err(McpError::invalid_request("outcome needs_decomposition requires status failed and a failure of class task_too_large", None));
         }
         let usage = metadata::AgentRunUsageReport {
             input_tokens: params.input_tokens,

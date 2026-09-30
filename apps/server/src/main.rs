@@ -6539,8 +6539,12 @@ rules:
         let run_id = run["id"].as_str().unwrap().to_owned();
         output(&call(grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo, "run_id": run_id, "status": "running"})).await);
 
-        let bare = call(grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo, "run_id": run_id, "status": "failed", "summary": "x", "outcome": "needs_decomposition", "failure": {"class": "no_edit", "data": {}}})).await;
-        assert!(bare["error"].is_object() || bare["result"]["isError"] == serde_json::json!(true), "{bare}");
+        // Neither an unrelated class nor `plan_invalid` lets the run stop its own chain: two refused
+        // plans are the platform's call when it reserves the next attempt (task 4.6).
+        for class in ["no_edit", "plan_invalid"] {
+            let bare = call(grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo, "run_id": run_id, "status": "failed", "summary": "x", "outcome": "needs_decomposition", "failure": {"class": class, "data": {}}})).await;
+            assert!(bare["error"].is_object() || bare["result"]["isError"] == serde_json::json!(true), "{class}: {bare}");
+        }
         let task_status = || sqlx::query_as::<_, (String, Option<String>, Option<String>)>("SELECT status, blocked_reason, claimed_by FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&fixture.pool);
         assert_eq!(task_status().await.unwrap().0, "in_progress", "a refused report changes nothing");
 
