@@ -73,6 +73,10 @@ pub struct ReserveIntentRequest {
     pub selection_explanation: serde_json::Value,
     #[serde(default)]
     pub max_concurrency: Option<u32>,
+    /// REQ-ACI-020: the process definition a new chain walks, as the controller resolved it. Kept with
+    /// the intent when its first attempt is reserved; a redelivered reservation keeps the original.
+    #[serde(default)]
+    pub process: Option<serde_json::Value>,
 }
 
 fn empty_explanation() -> serde_json::Value {
@@ -119,6 +123,8 @@ pub struct ManagedJobIntentResponse {
     pub last_error: Option<String>,
     pub selection_explanation: serde_json::Value,
     pub lease_owner: Option<Uuid>,
+    /// The process definition this chain is pinned to (REQ-ACI-020); `None` for a chain begun before pinning.
+    pub process: Option<serde_json::Value>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -137,6 +143,8 @@ struct IntentRow {
     selection_explanation: serde_json::Value,
     #[sqlx(default)]
     lease_owner: Option<Uuid>,
+    #[sqlx(default)]
+    process: Option<serde_json::Value>,
 }
 
 impl From<IntentRow> for ManagedJobIntentResponse {
@@ -155,6 +163,7 @@ impl From<IntentRow> for ManagedJobIntentResponse {
             last_error: row.last_error,
             selection_explanation: row.selection_explanation,
             lease_owner: row.lease_owner,
+            process: row.process,
         }
     }
 }
@@ -182,7 +191,7 @@ async fn list_due_intents(pool: &sqlx::PgPool, lease_owner: Uuid) -> Result<Vec<
          RETURNING intent.id, intent.repo_id, intent.task_id, intent.dedup_key,
                    intent.operation_key, intent.profile_id, intent.profile_version,
                    intent.attempt, intent.run_id, intent.state, intent.last_error,
-                   intent.selection_explanation, intent.lease_owner",
+                   intent.selection_explanation, intent.lease_owner, intent.process",
     )
     .bind(lease_owner)
     .fetch_all(pool)
@@ -231,6 +240,11 @@ pub async fn reserve(
         return error_response(Error::InvalidInput(
             "selection_explanation must identify the reserved profile and version".into(),
         ));
+    }
+    if let Some(process) = &request.process
+        && !(process.is_object() && process.to_string().len() <= 16_384)
+    {
+        return error_response(Error::InvalidInput("process must be an object no larger than 16 KiB".into()));
     }
     let task_repo: Option<Uuid> = match sqlx::query_scalar(
         "SELECT repo_id FROM agent_task WHERE id = $1",
@@ -320,11 +334,11 @@ pub async fn reserve(
     // row under the same transaction lock below.
     let inserted = match sqlx::query_as::<_, IntentRow>(
         "INSERT INTO managed_job_intent
-            (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation)
-         VALUES ($1, $2, $3, $3, $4, $5, $6)
+            (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation, process)
+         VALUES ($1, $2, $3, $3, $4, $5, $6, $7)
          ON CONFLICT (repo_id, dedup_key) DO NOTHING
          RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                   profile_version, attempt, run_id, state, last_error, selection_explanation",
+                   profile_version, attempt, run_id, state, last_error, selection_explanation, process",
     )
     .bind(repo_id.as_uuid())
     .bind(request.task_id)
@@ -332,6 +346,7 @@ pub async fn reserve(
     .bind(request.profile_id.trim())
     .bind(request.profile_version as i32)
     .bind(&selection_explanation)
+    .bind(&request.process)
     .fetch_optional(&mut *transaction)
     .await
     {
@@ -342,7 +357,7 @@ pub async fn reserve(
         Some(row) => Some(row),
         None => match sqlx::query_as::<_, IntentRow>(
             "SELECT id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                    profile_version, attempt, run_id, state, last_error, selection_explanation
+                    profile_version, attempt, run_id, state, last_error, selection_explanation, process
                FROM managed_job_intent
               WHERE repo_id = $1 AND dedup_key = $2
               FOR UPDATE",
@@ -390,10 +405,10 @@ pub async fn reserve(
                 "UPDATE managed_job_intent
                     SET operation_key = $2, profile_id = $3, profile_version = $4,
                         attempt = $5, run_id = NULL, state = 'pending',
-                        last_error = NULL, selection_explanation = $6, updated_at = now()
+                        last_error = NULL, selection_explanation = $6, process = $7, updated_at = now()
                   WHERE id = $1
               RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                        profile_version, attempt, run_id, state, last_error, selection_explanation",
+                        profile_version, attempt, run_id, state, last_error, selection_explanation, process",
             )
             .bind(row.id)
             .bind(operation_key)
@@ -401,6 +416,7 @@ pub async fn reserve(
             .bind(request.profile_version as i32)
             .bind(attempt)
             .bind(&selection_explanation)
+            .bind(&request.process)
             .fetch_one(&mut *transaction)
             .await
             {
@@ -575,6 +591,10 @@ pub struct ManagedJobRetryResponse {
     pub root_profile_version: u32,
     pub state: String,
     pub last_error: Option<String>,
+    /// The process definition the chain is pinned to (REQ-ACI-020): the intent's, so every retry of the
+    /// chain walks the one the first attempt did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -621,6 +641,8 @@ struct RetryRow {
     root_profile_version: i32,
     state: String,
     last_error: Option<String>,
+    #[sqlx(default)]
+    process: Option<serde_json::Value>,
 }
 
 impl From<RetryRow> for ManagedJobRetryResponse {
@@ -642,6 +664,7 @@ impl From<RetryRow> for ManagedJobRetryResponse {
             root_profile_version: row.root_profile_version as u32,
             state: row.state,
             last_error: row.last_error,
+            process: row.process,
         }
     }
 }
@@ -933,15 +956,12 @@ pub async fn update_retry(
     Json(ManagedJobRetryResponse::from(row)).into_response()
 }
 
-pub async fn list_due_retries(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = authn::authenticate(&state, &headers).await {
-        return response;
-    }
-    match sqlx::query_as::<_, RetryRow>(
-        "SELECT retry.id, retry.intent_id, retry.repo_id, retry.task_id, retry.attempt,
+/// The retries the controller reconciles, each with the process its chain is pinned to (REQ-ACI-020).
+const LIST_DUE_RETRIES_SQL: &str = "SELECT retry.id, retry.intent_id, retry.repo_id, retry.task_id, retry.attempt,
                 retry.parent_run_id, retry.child_run_id, retry.operation_key,
                 retry.profile_id, retry.profile_version, retry.profile_attempt, retry.escalation_level,
-                retry.root_profile_id, retry.root_profile_version, retry.state, retry.last_error
+                retry.root_profile_id, retry.root_profile_version, retry.state, retry.last_error,
+                (SELECT intent.process FROM managed_job_intent intent WHERE intent.id = retry.intent_id) AS process
            FROM managed_job_retry retry
           WHERE retry.state IN ('reserved', 'run_created')
              OR (retry.state = 'job_created' AND EXISTS (
@@ -949,8 +969,13 @@ pub async fn list_due_retries(State(state): State<AppState>, headers: HeaderMap)
                      WHERE agent_run.id = retry.child_run_id
                        AND agent_run.status IN ('created', 'running', 'completed', 'failed', 'cancelled', 'timed_out')
                 ))
-          ORDER BY retry.updated_at, retry.id LIMIT 100"
-    )
+          ORDER BY retry.updated_at, retry.id LIMIT 100";
+
+pub async fn list_due_retries(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authn::authenticate(&state, &headers).await {
+        return response;
+    }
+    match sqlx::query_as::<_, RetryRow>(LIST_DUE_RETRIES_SQL)
     .fetch_all(&state.db_pool)
     .await {
         Ok(rows) => Json(rows.into_iter().map(ManagedJobRetryResponse::from).collect::<Vec<_>>()).into_response(),
@@ -1216,6 +1241,22 @@ mod managed_retry_tests {
         assert_eq!((result.decision.as_str(), result.retry.is_none()), ("not_retryable", true));
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// REQ-ACI-020: every retry of a chain reaches the controller with the process document the chain's
+    /// intent was pinned to, however the catalog has moved since.
+    #[tokio::test]
+    async fn a_retry_carries_the_process_its_chain_was_pinned_to() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        let pinned = serde_json::json!({"id": "weak-model-cycle", "version": 1, "stages": [{"name": "locate", "kind": "platform"}, {"name": "edit", "kind": "model", "skills": ["edit-v1"]}]});
+        sqlx::query("UPDATE managed_job_intent SET process = $2 WHERE id = $1").bind(intent_id).bind(&pinned).execute(&pool).await.unwrap();
+        let reservation = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
+        assert_eq!(reservation.decision, "retry_reserved");
+
+        let due: Vec<RetryRow> = sqlx::query_as(LIST_DUE_RETRIES_SQL).fetch_all(&pool).await.unwrap();
+        let retry = due.into_iter().find(|retry| retry.intent_id == intent_id).expect("the reserved retry is due");
+        assert_eq!(retry.process.as_ref(), Some(&pinned), "the retry must carry the chain's pinned document");
     }
 
     async fn make_run_a_completed_noop(pool: &PgPool, run_id: Uuid) {
