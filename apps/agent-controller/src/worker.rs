@@ -88,6 +88,9 @@ pub struct WorkerConfig {
     /// ACI28 path A: how the task's evidence test named by the `write_test` stage is run, with
     /// `{package}` and `{name}` put in place (`AGENT_WORKER_EVIDENCE_TEST_COMMAND`).
     pub evidence_test_command: Vec<String>,
+    /// ACI28 path B: the validation image the platform runs the task's declared checks in
+    /// (`AGENT_WORKER_VALIDATION_IMAGE`); `None` when the deployment names none.
+    pub validation_image: Option<String>,
     pub allowed_commands: Vec<String>,
     pub max_command_seconds: u64,
     pub tls_insecure: bool,
@@ -171,6 +174,7 @@ impl WorkerConfig {
             check_command,
             proof_stages,
             evidence_test_command,
+            validation_image: env::var("AGENT_WORKER_VALIDATION_IMAGE").ok().filter(|image| !image.trim().is_empty()),
             allowed_commands,
             max_command_seconds: env::var("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS")
                 .unwrap_or_else(|_| "300".into())
@@ -231,6 +235,7 @@ pub enum HarnessEvent {
     PlanInvalid { problems: Vec<String> },
     EvidenceTestNamed { package: String, name: String },
     EvidenceRed { command: Vec<String>, failed: u64 },
+    DeclaredCheck { context: String, verdict: String },
     Finished { outcome: String },
     /// One explore tool call with its arguments and how many sources it
     /// actually returned -- the trace a reader needs to see that the answer
@@ -840,11 +845,19 @@ fn decomposition_request(failure: &AttemptFailure, run_id: &str, previous: Optio
     format!("Задача слишком крупна или неточно описана для одной попытки: {why}. Цепочка остановлена, оставшиеся попытки не расходуются. Разбейте задачу на части, каждую из которых можно проверить отдельно. Трасса: {trace}. Причина: {}", failure.text)
 }
 
+/// ACI28: the outcome that stops the chain on declared evidence that proves nothing; the platform
+/// blocks the task for clarification.
+const NEEDS_CLARIFICATION: &str = "needs_clarification";
+
 /// The terminal report the worker owes the platform for `error`, if it is the attempt's own failure.
 fn terminal_failure_report(error: &anyhow::Error, run_id: &str, previous: Option<&PreviousFailure>) -> Option<(&'static str, String, &'static str)> {
     let failure = error.downcast_ref::<AttemptFailure>()?;
     if returns_to_design(failure.class) {
         return Some(("failed", truncate(&decomposition_request(failure, run_id, previous)), NEEDS_DECOMPOSITION));
+    }
+    if failure.class == "evidence_invalid" {
+        let request = format!("Объявленная проверка задачи ничего не доказывает на базовом коммите, цепочка остановлена. Поправьте сценарий или задачу репозитория, на которую он ссылается. Попытка {run_id}. Причина: {}", failure.text);
+        return Some(("failed", truncate(&request), NEEDS_CLARIFICATION));
     }
     Some(("failed", truncate(&failure.text), "failed"))
 }
@@ -892,11 +905,7 @@ fn tail(text: &str, limit: usize) -> &str {
     &text[start..]
 }
 
-/// The output of a failed check names a compiler error, as opposed to a test that ran and failed.
-/// A heuristic on the log (rustc, cargo and tsc markers); an unknown log is `test_failed`.
-fn check_output_is_compile_error(output: &str) -> bool {
-    output.contains("error[E") || output.contains("could not compile") || output.contains("error: aborting") || output.contains("error TS")
-}
+use agent_controller_core::evidence::{check_output_is_compile_error, evidence_verdict, EvidenceVerdict};
 
 /// REQ-ACI-011: the class of an attempt whose check failed, from what the attempt did. Nothing edited
 /// says why (refused calls, an exhausted budget, or simply no call); something edited is judged by
@@ -923,6 +932,40 @@ pub const DEFAULT_EVIDENCE_TEST_COMMAND: &str = "cargo test -p {package} {name}"
 struct EvidenceTest {
     package: String,
     name: String,
+}
+
+/// One declared check of the task as the platform ran it on the attempt's base (ACI28 path B).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DeclaredCheck {
+    context: String,
+    /// The repository task and its dependencies, in order; after the edit they run in the sandbox.
+    commands: Vec<Vec<String>>,
+    verdict: String,
+    logs_tail: String,
+}
+
+/// Reads the platform's `prove_task_evidence` answer: the checks, or why they cannot run.
+fn parse_declared_checks(result: &Value) -> std::result::Result<Vec<DeclaredCheck>, String> {
+    if let Some(invalid) = result.get("invalid").and_then(Value::as_str) {
+        return Err(invalid.to_owned());
+    }
+    let commands_of = |check: &Value| -> Option<Vec<Vec<String>>> {
+        check["commands"].as_array()?.iter().map(|command| command.as_array()?.iter().map(|part| part.as_str().map(ToOwned::to_owned)).collect()).collect()
+    };
+    result["checks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|check| {
+            Ok(DeclaredCheck {
+                context: check["check_context"].as_str().unwrap_or_default().to_owned(),
+                commands: commands_of(check).filter(|commands| !commands.is_empty()).ok_or_else(|| format!("declared check {} names no command", check["check_context"]))?,
+                verdict: check["verdict"].as_str().unwrap_or_default().to_owned(),
+                logs_tail: check["logs_tail"].as_str().unwrap_or_default().to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// What the `write_test` stage's last reply says about the evidence test.
@@ -970,80 +1013,6 @@ fn parse_evidence_naming(text: &str) -> EvidenceNaming {
 /// The deployment's evidence command with the named test put in place.
 fn evidence_command(template: &[String], test: &EvidenceTest) -> Vec<String> {
     template.iter().map(|part| part.replace("{package}", &test.package).replace("{name}", &test.name)).collect()
-}
-
-/// Tests that ran according to libtest's summary lines, summed over every test binary.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct TestTally {
-    passed: u64,
-    failed: u64,
-}
-
-impl TestTally {
-    fn ran(self) -> u64 {
-        self.passed + self.failed
-    }
-}
-
-/// `None` when the output has no `test result:` line at all (the tests never ran, or the runner is
-/// not libtest): such a run proves nothing either way.
-fn libtest_tally(output: &str) -> Option<TestTally> {
-    let mut tally = None::<TestTally>;
-    for line in output.lines() {
-        let Some((_, summary)) = line.split_once("test result:") else { continue };
-        let counted = tally.get_or_insert_with(TestTally::default);
-        for part in summary.split(';') {
-            let words: Vec<&str> = part.split_whitespace().collect();
-            let [.., count, label] = words.as_slice() else { continue };
-            let Ok(count) = count.parse::<u64>() else { continue };
-            match *label {
-                "passed" => counted.passed += count,
-                "failed" => counted.failed += count,
-                _ => {}
-            }
-        }
-    }
-    tally
-}
-
-/// What one run of the evidence test showed (REQ-ACI-015). Red and green both need at least one test
-/// that ran: `cargo test <filter>` matching nothing exits 0 and is neither.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EvidenceVerdict {
-    Red(TestTally),
-    Green(TestTally),
-    NoTests,
-    CompileError,
-    Unproven,
-}
-
-impl EvidenceVerdict {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Red(_) => "red",
-            Self::Green(_) => "green",
-            Self::NoTests => "no_tests",
-            Self::CompileError => "compile_error",
-            Self::Unproven => "unproven",
-        }
-    }
-
-    fn tests_run(self) -> u64 {
-        match self {
-            Self::Red(tally) | Self::Green(tally) => tally.ran(),
-            _ => 0,
-        }
-    }
-}
-
-fn evidence_verdict(exit_code: i32, output: &str) -> EvidenceVerdict {
-    match libtest_tally(output) {
-        Some(tally) if tally.failed > 0 && exit_code != 0 => EvidenceVerdict::Red(tally),
-        Some(tally) if tally.ran() > 0 && tally.failed == 0 && exit_code == 0 => EvidenceVerdict::Green(tally),
-        Some(tally) if tally.ran() == 0 => EvidenceVerdict::NoTests,
-        None if exit_code != 0 && check_output_is_compile_error(output) => EvidenceVerdict::CompileError,
-        _ => EvidenceVerdict::Unproven,
-    }
 }
 
 pub struct Worker {
@@ -1520,15 +1489,24 @@ impl Worker {
     /// The task's evidence test (ACI28) is the stage between the build and the full check. It
     /// passes only green with at least one test run; any other verdict is returned with it and a
     /// non-zero exit code, even when the runner itself exited 0 on a filter that matched nothing.
-    async fn run_check(&self, evidence: Option<&[String]>) -> Result<(i32, String, Option<EvidenceVerdict>)> {
+    /// Each evidence entry is one test with the commands it needs (a declared check's repository
+    /// task and its dependencies), run in order; every entry must be green.
+    async fn run_check(&self, evidence: &[Vec<Vec<String>>]) -> Result<(i32, String, Option<EvidenceVerdict>)> {
         for stage in &self.config.proof_stages {
             let (exit_code, output) = self.run_check_stage(stage).await?;
             if exit_code != 0 {
                 return Ok((exit_code, output, None));
             }
         }
-        if let Some(command) = evidence {
-            let (exit_code, output) = self.run_check_stage(command).await?;
+        for commands in evidence {
+            let (mut exit_code, mut output) = (0, String::new());
+            for command in commands {
+                let (code, text) = self.run_check_stage(command).await?;
+                (exit_code, output) = (code, output + &text);
+                if code != 0 {
+                    break;
+                }
+            }
             let verdict = evidence_verdict(exit_code, &output);
             if !matches!(verdict, EvidenceVerdict::Green(_)) {
                 return Ok((if exit_code == 0 { 1 } else { exit_code }, output, Some(verdict)));
@@ -1734,6 +1712,9 @@ struct CodingStages<'a> {
     writing_test: bool,
     /// The `write_test` stage changed the workspace.
     test_written: bool,
+    /// ACI28 path B: the task's declared checks as the platform ran them on the base, once asked.
+    /// Empty: the task declares none and the attempt proves itself (path A).
+    declared: Option<Vec<DeclaredCheck>>,
 }
 
 impl<'a> CodingStages<'a> {
@@ -1750,6 +1731,7 @@ impl<'a> CodingStages<'a> {
             red_seen: false,
             writing_test: false,
             test_written: false,
+            declared: None,
         }
     }
 }
@@ -1778,6 +1760,10 @@ impl CodingStages<'_> {
     /// ACI28 path A: the model writes the task's evidence test and names it. Its edits are the test,
     /// not the task's change, and the name it gives is what `prove_red` and `verify` run.
     async fn write_test_stage(&mut self) -> Result<StageFlow> {
+        if !self.ensure_declared().await?.is_empty() {
+            self.worker.emit(HarnessEvent::StageSkipped { stage: "write_test".into(), reason: "the task declares its evidence check".into() });
+            return Ok(StageFlow::Continue);
+        }
         self.messages.push(json!({ "role": "user", "content": WRITE_TEST_STAGE_INSTRUCTION }));
         self.writing_test = true;
         let looped = self.tool_loop().await;
@@ -1804,9 +1790,60 @@ impl CodingStages<'_> {
         }
     }
 
+    /// ACI28 path B: asks the platform, once per attempt and before any model call, to run the
+    /// task's declared checks on the attempt's base. A declared check the base cannot run ends the
+    /// attempt as `evidence_invalid`.
+    async fn ensure_declared(&mut self) -> Result<&[DeclaredCheck]> {
+        if self.declared.is_none() {
+            let config = &self.worker.config;
+            let arguments = json!({ "repo_id": config.repository_id, "agent_run_id": config.agent_run_id, "ref": config.base_ref, "image": config.validation_image });
+            let result = self.worker.mcp.call("mcp__prove_task_evidence", arguments).await.context("run the task's declared checks on the base")?;
+            let checks = parse_declared_checks(structured_result(&result)).map_err(|reason| {
+                AttemptFailure::new("evidence_invalid", format!("evidence_invalid: {reason}"), json!({ "reason": tail(&reason, 1_000) }))
+            })?;
+            for check in &checks {
+                self.worker.emit(HarnessEvent::DeclaredCheck { context: check.context.clone(), verdict: check.verdict.clone() });
+            }
+            self.declared = Some(checks);
+        }
+        Ok(self.declared.as_deref().unwrap_or_default())
+    }
+
+    /// ACI28 path B: the declared checks decide before the edit. Any that proves nothing (no test,
+    /// no build, an unreadable log) is `evidence_invalid`; all green is the legitimate no-op of
+    /// REQ-ACI-022, reported without a model call; otherwise at least one is red.
+    async fn prove_declared_red(&mut self) -> Result<StageFlow> {
+        let declared = self.declared.clone().unwrap_or_default();
+        if let Some(broken) = declared.iter().find(|check| !matches!(check.verdict.as_str(), "red" | "green")) {
+            return Err(AttemptFailure::new(
+                "evidence_invalid",
+                format!("evidence_invalid: the declared check {} was {} on the base", broken.context, broken.verdict),
+                json!({ "context": broken.context, "verdict": broken.verdict, "output_tail": tail(&broken.logs_tail, MAX_FAILURE_EVIDENCE) }),
+            )
+            .into());
+        }
+        if declared.iter().all(|check| check.verdict == "green") {
+            let contexts: Vec<&str> = declared.iter().map(|check| check.context.as_str()).collect();
+            let reason = format!("the task's declared checks already pass on the base commit: {}", contexts.join(", "));
+            self.worker.emit(HarnessEvent::NoOp { reason: reason.clone() });
+            self.worker.report_terminal("completed", &reason, "verified_noop").await?;
+            self.worker.emit(HarnessEvent::Finished { outcome: "verified_noop".into() });
+            return Ok(StageFlow::Finish);
+        }
+        self.red_seen = true;
+        let red: Vec<&str> = declared.iter().filter(|check| check.verdict == "red").map(|check| check.context.as_str()).collect();
+        self.messages.push(json!({ "role": "user", "content": format!(
+            "The platform ran the task's declared checks on the current code: {} fail, as they must. Change the product code so that they pass. Do not weaken, rename or delete their tests.",
+            red.join(", ")) }));
+        Ok(StageFlow::Continue)
+    }
+
     /// REQ-ACI-015: the evidence test must be seen failing before the edit. Only a run in which a
     /// test ran and failed counts; a compile error of the test is the test's `compile_error`.
     async fn prove_red(&mut self) -> Result<StageFlow> {
+        if self.evidence.is_none() && !self.ensure_declared().await?.is_empty() {
+            return self.prove_declared_red().await;
+        }
         let Some(test) = self.evidence.clone() else {
             return Err(AttemptFailure::new("test_not_red", "test_not_red: no evidence test was named before the edit".to_owned(), json!({ "reason": "no test named" })).into());
         };
@@ -1895,15 +1932,20 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
                         text: format!("usage={}", serde_json::to_string(&self.total_usage)?),
                     });
                 }
-                let evidence = self.evidence.as_ref().map(|test| evidence_command(&self.worker.config.evidence_test_command, test));
-                let (check_exit, check_output, verdict) = self.worker.run_check(evidence.as_deref()).await?;
+                let evidence: Vec<Vec<Vec<String>>> = match (self.declared.as_deref(), self.evidence.as_ref()) {
+                    (Some(declared), _) if !declared.is_empty() => declared.iter().map(|check| check.commands.clone()).collect(),
+                    (_, Some(test)) => vec![vec![evidence_command(&self.worker.config.evidence_test_command, test)]],
+                    _ => Vec::new(),
+                };
+                let (check_exit, check_output, verdict) = self.worker.run_check(&evidence).await?;
                 if check_exit != 0 {
                     // A workspace that cannot say whether it changed must not hide the failed check;
                     // once a test was written, only the edit stage's own calls count as the change.
                     let edited = self.changed || (!self.test_written && self.worker.has_changes().await.unwrap_or(false));
                     let (class, mut data) = classify_failed_check(edited, &self.signals, check_exit, &check_output);
-                    if let (Some(verdict), Some(test)) = (verdict, self.evidence.as_ref()) {
-                        data["evidence_test"] = json!({ "package": test.package, "name": test.name, "verdict": verdict.name(), "tests_run": verdict.tests_run() });
+                    if let Some(verdict) = verdict {
+                        let named = self.evidence.as_ref().map(|test| format!("{}::{}", test.package, test.name));
+                        data["evidence_test"] = json!({ "name": named, "verdict": verdict.name(), "tests_run": verdict.tests_run() });
                     }
                     let text = match verdict {
                         Some(verdict) => format!("the evidence test was {} after the edit, not green: {}", verdict.name(), truncate(&check_output)),
@@ -2262,7 +2304,7 @@ mod tests {
             model_tool_call_mode: ModelToolCallMode::Standard,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
-            proof_stages: Vec::new(), evidence_test_command: Vec::new(),
+            proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
             tls_insecure: false,
@@ -2291,7 +2333,7 @@ mod tests {
             model_tool_call_mode: ModelToolCallMode::Standard,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
-            proof_stages: Vec::new(), evidence_test_command: Vec::new(),
+            proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
             tls_insecure: false,
@@ -2324,7 +2366,7 @@ mod tests {
             task_prompt: "change a file".into(),
             check_command,
             proof_stages,
-            evidence_test_command: Vec::new(),
+            evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["sh".into()],
             max_command_seconds: 300,
             tls_insecure: false,
@@ -2352,7 +2394,7 @@ mod tests {
             vec!["sh".into(), "-c".into(), "echo SHOULD_NOT_RUN".into()],
         );
 
-        let (exit_code, output, _) = worker.run_check(None).await.unwrap();
+        let (exit_code, output, _) = worker.run_check(&[]).await.unwrap();
 
         assert_eq!(exit_code, 1);
         assert!(output.contains("BUILD_ERROR"), "{output}");
@@ -2371,7 +2413,7 @@ mod tests {
             vec!["sh".into(), "-c".into(), "echo ALL_GOOD".into()],
         );
 
-        let (exit_code, output, _) = worker.run_check(None).await.unwrap();
+        let (exit_code, output, _) = worker.run_check(&[]).await.unwrap();
 
         assert_eq!(exit_code, 0);
         assert!(output.contains("ALL_GOOD"), "{output}");
@@ -2720,7 +2762,7 @@ mod tests {
     /// libtest's own summary lines decide red and green; a filter that matches nothing is neither.
     #[test]
     fn the_evidence_verdict_counts_only_tests_that_ran() {
-        use super::{evidence_verdict, libtest_tally, EvidenceVerdict, TestTally};
+        use agent_controller_core::evidence::{evidence_verdict, libtest_tally, EvidenceVerdict, TestTally};
         let nothing_matched = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s\n";
         assert_eq!(libtest_tally(nothing_matched), Some(TestTally { passed: 0, failed: 0 }));
         assert_eq!(evidence_verdict(0, nothing_matched), EvidenceVerdict::NoTests);
@@ -2769,9 +2811,16 @@ mod tests {
 
     /// A platform that accepts every MCP call: the attempt checkpoints after each edit.
     async fn mock_platform() -> String {
+        mock_platform_answering(json!({ "id": "checkpoint" })).await.0
+    }
+
+    /// A platform whose `prove_task_evidence` answers `declared`; every call is recorded.
+    async fn mock_platform_answering(declared: serde_json::Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use tokio::io::AsyncReadExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut request = Vec::new();
@@ -2786,13 +2835,15 @@ mod tests {
                         if request.len() >= end + 4 + length { break request[end + 4..].to_vec() }
                     }
                 };
-                let id = serde_json::from_slice::<serde_json::Value>(&body).map(|request| request["id"].clone()).unwrap_or_default();
-                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "structuredContent": { "id": "checkpoint" } } }).to_string();
+                let request = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+                let content = if request["params"]["name"] == "prove_task_evidence" { declared.clone() } else { json!({ "id": "checkpoint" }) };
+                recorded.lock().unwrap().push(request["params"].clone());
+                let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "structuredContent": content } }).to_string();
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply);
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
-        url
+        (url, calls)
     }
 
     async fn evidence_worker_with_platform(workspace: PathBuf, model_url: &str) -> Worker {
@@ -2914,6 +2965,91 @@ mod tests {
         assert!(host.changed && !host.verified);
         assert_eq!(attempt_failure_of(&error).map(|failure| failure.class), Some("test_not_red"));
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    fn declared(verdict: &str) -> serde_json::Value {
+        json!({ "sha": "b".repeat(40), "checks": [{ "check_context": "acceptance/k/ci/demo/answer", "verdict": verdict, "tests_run": 1,
+            "commands": [["cargo", "test", "-p", "fixture", "answer_is_forty_two"]], "logs_tail": "test result: ..." }] })
+    }
+
+    fn full_process() -> agent_controller_core::ProcessDefinition {
+        use agent_controller_core::ProcessStageKind::{Model, Platform};
+        process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[]), stage_of("edit", Model, &["edit"]), stage_of("verify", Platform, &[])])
+    }
+
+    /// ACI28 path B: a task that declares its check never writes its own test. The check the
+    /// platform saw red on the base is what the sandbox runs after the edit.
+    #[tokio::test]
+    async fn a_declared_check_red_on_the_base_is_the_test_the_edit_must_turn_green() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = cargo_fixture("declared-red", &FIXTURE_LIB.replace("    // evidence tests go here", EVIDENCE_TEST));
+        let (url, hits) = mock_model(vec![edit_call("e1", "    41\n", "    42\n"), "Done.".to_owned()]).await;
+        let mut worker = evidence_worker(workspace.clone(), &url);
+        let (platform, calls) = mock_platform_answering(declared("red")).await;
+        worker.config.platform_url = platform;
+        worker.config.validation_image = Some("validation:latest".into());
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make answer() return 42"})], Vec::new());
+
+        run_stages(&full_process(), &mut host).await.unwrap();
+
+        assert!(host.red_seen && host.verified && host.evidence.is_none() && !host.test_written);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "the model is asked only by the edit stage");
+        let asked: Vec<serde_json::Value> = calls.lock().unwrap().iter().filter(|call| call["name"] == "prove_task_evidence").cloned().collect();
+        assert_eq!(asked.len(), 1, "the platform runs the declared checks once per attempt: {asked:?}");
+        assert_eq!((asked[0]["arguments"]["ref"].as_str(), asked[0]["arguments"]["image"].as_str()), (Some("master"), Some("validation:latest")));
+        let seen = events.lock().unwrap().clone();
+        assert!(seen.iter().any(|e| e["event"] == "stage_skipped" && e["stage"] == "write_test"), "{seen:?}");
+        assert!(seen.iter().any(|e| e["event"] == "check_finished" && e["command"] == json!(["cargo", "test", "-p", "fixture", "answer_is_forty_two"]) && e["exit_code"] == 0), "{seen:?}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-022: every declared check green on the base is a legitimate no-op, reported to the
+    /// platform before a single model call.
+    #[tokio::test]
+    async fn declared_checks_green_on_the_base_end_the_attempt_as_a_no_op_without_the_model() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = cargo_fixture("declared-green", FIXTURE_LIB);
+        let (url, hits) = mock_model(vec!["the model must not be asked".to_owned()]).await;
+        let mut worker = evidence_worker(workspace.clone(), &url);
+        let (platform, calls) = mock_platform_answering(declared("green")).await;
+        worker.config.platform_url = platform;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        let mut host = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+
+        let trace = run_stages(&full_process(), &mut host).await.unwrap();
+
+        assert!(trace.finished_early && !host.verified);
+        assert_eq!(trace.ran, ["write_test", "prove_red"]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let reported: Vec<serde_json::Value> = calls.lock().unwrap().iter().filter(|call| call["name"] == "transition_agent_run").cloned().collect();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!((reported[0]["arguments"]["status"].as_str(), reported[0]["arguments"]["outcome"].as_str()), (Some("completed"), Some("verified_noop")));
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// ACI28: a declared check that proves nothing on the base, or one the base cannot run, stops
+    /// the chain for clarification -- the attempt never falls back to a test of its own.
+    #[tokio::test]
+    async fn a_declared_check_that_proves_nothing_is_evidence_invalid_and_asks_for_clarification() {
+        use agent_controller_core::stages::run_stages;
+        for answer in [declared("no_tests"), declared("compile_error"), json!({ "sha": "b".repeat(40), "checks": [], "invalid": "scenario \"Answer\" declares check ci/demo/answer, which resolves to no single repository task (MissingTask)" })] {
+            let workspace = cargo_fixture("declared-invalid", FIXTURE_LIB);
+            let (url, hits) = mock_model(vec!["the model must not be asked".to_owned()]).await;
+            let mut worker = evidence_worker(workspace.clone(), &url);
+            worker.config.platform_url = mock_platform_answering(answer.clone()).await.0;
+            worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+            let mut host = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+
+            let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&full_process(), &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+
+            assert_eq!(attempt_failure_of(&error).map(|failure| failure.class), Some("evidence_invalid"), "{answer}");
+            assert_eq!(terminal_failure_report(&error, "run", None).map(|(status, _, outcome)| (status, outcome)), Some(("failed", "needs_clarification")), "{answer}");
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "{answer}");
+            fs::remove_dir_all(workspace).unwrap();
+        }
     }
 
     /// The `write_test` stage's answer decides its class: a reasoned `test: null` is `unclear_task`,
@@ -3052,7 +3188,7 @@ mod tests {
             model_tool_call_mode: ModelToolCallMode::Standard,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
-            proof_stages: Vec::new(), evidence_test_command: Vec::new(),
+            proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
             tls_insecure: false,
@@ -3087,7 +3223,7 @@ mod tests {
             repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard,
-            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, history_max_chars: None,
+            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, history_max_chars: None,
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
         assert_eq!(turn.tool_calls.len(), 1);
@@ -3130,7 +3266,7 @@ mod tests {
             model_tool_call_mode: ModelToolCallMode::OllamaJsonContent,
             task_prompt: "read a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
-            proof_stages: Vec::new(), evidence_test_command: Vec::new(),
+            proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
             tls_insecure: false,

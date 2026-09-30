@@ -210,6 +210,8 @@ pub fn evaluate(facts: &RiskFacts) -> RiskDecision {
                 "commit_workspace_changes".to_string(),
                 "open_merge_request".to_string(),
                 "validate_proposed_change".to_string(),
+                // ACI28: the attempt's own task's declared checks, on its base, in the same Job.
+                "prove_task_evidence".to_string(),
                 "submit_review".to_string(),
                 "post_check_run".to_string(),
             ]

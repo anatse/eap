@@ -167,6 +167,9 @@ pub struct AppState {
     /// configurable because the repository is a monorepo and production
     /// deployments may use a different source layout.
     pub agent_run_path_policy_config: agentgw::AgentRunPathPolicyConfig,
+    /// `None` in production: the gateway runs validation Jobs on Kubernetes. A test without a
+    /// cluster supplies its own runner here (ACI28 declared checks).
+    pub validation_job_runner: Option<agentgw::ValidationJobRunner>,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
     /// Answers "may this identity do this to this resource" (P1-5,

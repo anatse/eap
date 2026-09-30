@@ -418,7 +418,7 @@ mod tests {
             model_tool_call_mode: ModelToolCallMode::Standard,
             task_prompt: "implement 2.1".into(),
             check_command: Vec::new(),
-            proof_stages: Vec::new(), evidence_test_command: Vec::new(),
+            proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: Vec::new(),
             max_command_seconds: 60,
             tls_insecure: false,

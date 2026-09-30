@@ -334,6 +334,71 @@ pub fn select_scenario_tasks(
     Ok(ScenarioTaskExecution { binding, tasks })
 }
 
+/// Why the declared checks of a task cannot be resolved on a commit (agent-coding-iteration ACI28):
+/// the spec declares a check the base cannot run, which is `evidence_invalid`, never "no check".
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DeclaredCheckError {
+    #[error("{0}")]
+    Graph(TaskBindingError),
+    #[error("scenario {scenario_name:?} of {requirement_id} declares a required check, but the commit has no repository task graph")]
+    MissingTaskGraph { requirement_id: String, scenario_name: String },
+    #[error("scenario {scenario_name:?} of {requirement_id} declares check {context:?}, which resolves to no single repository task ({status:?})")]
+    Unresolved { requirement_id: String, scenario_name: String, context: Option<String>, status: TaskBindingStatus },
+}
+
+/// agent-coding-iteration ACI28 path B: the declared checks of a task that names `requirement_ids`
+/// are the required, verified scenarios of those requirements, each with its repository task and
+/// that task's dependencies. A task whose requirements declare no required scenario has none; a
+/// required scenario that cannot be resolved is an error, so the caller never falls back to a test
+/// the attempt writes itself where the spec's author declared one.
+pub fn declared_task_checks(
+    capability: &Capability,
+    task_graph: Option<&[u8]>,
+    implementation_sha: &str,
+    requirement_ids: &BTreeSet<String>,
+) -> Result<Vec<ScenarioTaskExecution>, DeclaredCheckError> {
+    let named = |requirement: &crate::Requirement| match &requirement.id {
+        RequirementId::Stable(value) | RequirementId::Provisional(value) => requirement_ids.contains(value),
+    };
+    let Some(task_graph) = task_graph else {
+        let declared = capability.requirements.iter().filter(|requirement| named(requirement)).find_map(|requirement| {
+            requirement
+                .scenarios
+                .iter()
+                .find(|scenario| crate::scenario_requires_verification(&scenario.text))
+                .map(|scenario| (requirement, scenario))
+        });
+        return match declared {
+            Some((requirement, scenario)) => Err(DeclaredCheckError::MissingTaskGraph {
+                requirement_id: match &requirement.id {
+                    RequirementId::Stable(value) | RequirementId::Provisional(value) => value.clone(),
+                },
+                scenario_name: scenario.name.clone(),
+            }),
+            None => Ok(Vec::new()),
+        };
+    };
+    let mut checks = Vec::new();
+    for binding in bind_scenario_tasks(capability, task_graph, implementation_sha).map_err(DeclaredCheckError::Graph)? {
+        if !binding.required || !requirement_ids.contains(&binding.requirement_id) {
+            continue;
+        }
+        let Some(context) = binding.context.clone().filter(|_| binding.status == TaskBindingStatus::Resolved) else {
+            return Err(DeclaredCheckError::Unresolved {
+                requirement_id: binding.requirement_id,
+                scenario_name: binding.scenario_name,
+                context: binding.context,
+                status: binding.status,
+            });
+        };
+        checks.push(
+            select_scenario_tasks(capability, task_graph, implementation_sha, &binding.requirement_id, &binding.scenario_key, &context)
+                .map_err(DeclaredCheckError::Graph)?,
+        );
+    }
+    Ok(checks)
+}
+
 pub fn scenario_key(
     requirement_id: &str,
     requirement_text: &str,
