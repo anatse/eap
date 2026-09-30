@@ -134,6 +134,12 @@ struct DeploymentBody {
     enabled: bool,
     #[serde(default)]
     verification: Option<Value>,
+    #[serde(default)]
+    token_limit: Option<i64>,
+    #[serde(default)]
+    token_window_seconds: Option<i64>,
+    #[serde(default)]
+    max_output_tokens: Option<i64>,
 }
 
 /// A named set of notes and tools for a model (`skill-sets`, REQ-SKS-001). The
@@ -332,6 +338,24 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
         CatalogKind::Deployment => {
             let body: DeploymentBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid deployment: {e}")))?;
             non_empty("model_id", &body.model_id)?;
+            match (body.token_limit, body.token_window_seconds) {
+                (None, None) => {}
+                (Some(limit), Some(window)) => {
+                    if limit <= 0 {
+                        return Err(invalid("token_limit must be greater than 0"));
+                    }
+                    if window <= 0 {
+                        return Err(invalid("token_window_seconds must be greater than 0"));
+                    }
+                    if body.max_output_tokens.is_none() {
+                        return Err(invalid("max_output_tokens must be set when token quota is enabled"));
+                    }
+                }
+                _ => return Err(invalid("token_limit and token_window_seconds must be set together")),
+            }
+            if body.max_output_tokens.is_some_and(|limit| limit <= 0) {
+                return Err(invalid("max_output_tokens must be greater than 0"));
+            }
             if !matches!(body.compatibility_profile.as_str(), "openai-chat-completions-v1" | "ollama-json-content-v1") {
                 return Err(invalid(format!("unknown compatibility_profile {}", body.compatibility_profile)));
             }
@@ -687,6 +711,48 @@ mod tests {
 
     fn deployment(provider: &str, model: &str) -> Value {
         json!({"provider": provider, "model_id": model, "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})
+    }
+
+    #[tokio::test]
+    async fn deployment_quota_is_validated_and_round_trips_through_catalog() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+
+        let mut configured = deployment("ollama", "qwen");
+        configured["token_limit"] = json!(10_000);
+        configured["token_window_seconds"] = json!(3600);
+        configured["max_output_tokens"] = json!(512);
+        let created = repo.create(org, CatalogKind::Deployment, "qwen", &configured, "alice").await?;
+        assert_eq!(created.body["token_limit"], 10_000);
+        assert_eq!(created.body["token_window_seconds"], 3600);
+        assert_eq!(created.body["max_output_tokens"], 512);
+        assert_eq!(repo.get(created.id).await?.body, configured);
+
+        let disabled = deployment("ollama", "qwen");
+        assert!(validate_body(CatalogKind::Deployment, &disabled).is_ok());
+
+        for (label, invalid_body) in [
+            ("partial quota", json!({"token_limit": 100})),
+            ("partial window", json!({"token_window_seconds": 60})),
+            ("zero limit", json!({"token_limit": 0, "token_window_seconds": 60, "max_output_tokens": 10})),
+            ("negative limit", json!({"token_limit": -1, "token_window_seconds": 60, "max_output_tokens": 10})),
+            ("zero window", json!({"token_limit": 100, "token_window_seconds": 0, "max_output_tokens": 10})),
+            ("negative window", json!({"token_limit": 100, "token_window_seconds": -1, "max_output_tokens": 10})),
+            ("missing output cap", json!({"token_limit": 100, "token_window_seconds": 60})),
+            ("zero output cap", json!({"token_limit": 100, "token_window_seconds": 60, "max_output_tokens": 0})),
+            ("negative output cap", json!({"max_output_tokens": -1})),
+            ("fractional limit", json!({"token_limit": 100.5, "token_window_seconds": 60, "max_output_tokens": 10})),
+            ("integer overflow", json!({"token_limit": 9223372036854775808_u64, "token_window_seconds": 60, "max_output_tokens": 10})),
+        ] {
+            let mut body = deployment("ollama", "qwen");
+            body.as_object_mut().unwrap().extend(invalid_body.as_object().unwrap().clone());
+            assert!(validate_body(CatalogKind::Deployment, &body).is_err(), "{label} must be rejected");
+        }
+        Ok(())
     }
 
     #[tokio::test]
