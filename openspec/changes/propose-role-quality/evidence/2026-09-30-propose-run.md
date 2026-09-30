@@ -39,6 +39,30 @@
    запустил run `3b67481b…` (событие 15 `proposal_started`). Единственный потребитель
    `clarification` в коде — `approval` (`apps/server/src/conversations.rs`, `clarification_event_id`).
 
+## Run после уточнения: читал ли он код
+
+Run `3b67481b…` (05:45:25–05:45:53, обычное сообщение с просьбой посмотреть реальный код), исход
+`needs_input`. Пути прочитанных файлов в трассе run'а в платформе не видны (`resource_ref`
+пустой у `get_file_content`), они взяты из лога Job'а воркера (`propose_tool`):
+
+| Раунд | Инструмент | Аргумент |
+|---|---|---|
+| 2 | `semantic_search_files` | «dialogs conversation logs agent interaction database schema» |
+| 3 | `get_file_content` | `db/changelogs/0125-conversation.sql` |
+| 4 | `get_file_content` | `db/changelogs/0111-agent-checkpoint-retention.sql` |
+| 5 | `semantic_search_files` | «agent interactions API handlers React components conversation logging» |
+| 6 | `get_file_content` | `crates/metadata/src/conversation.rs` |
+| 7 | `get_file_content` | `web/src/pages/RepoConversationPage.tsx` |
+
+Итог: после прямого указания агент прочитал схему, репозиторий метаданных и страницу беседы и
+задал вопросы по существу (у `agent_checkpoint` есть `expires_at`, у `conversation_event`
+очистки нет). Не прочитаны `apps/server/src/conversations.rs` (API диалогов) и код, который
+пишет обмен воркера с моделью, то есть «реализация взаимодействия с ИИ агентом». Вопрос о сроке
+хранения повторяет тот, на который человек ответил в событии 5. Наблюдение для `REQ-AAP-012`:
+чтение кода началось только после явной просьбы человека, сам агент в первых трёх run'ах его не
+начинал. Наблюдение по трассе: путь прочитанного файла должен быть виден в трассе run'а, иначе
+`REQ-AAP-011` и `REQ-AAP-012` нельзя проверить, не открывая лог Job'а.
+
 ## Побочная находка: не относится к роли
 
 Первый запрос диалога завис: run `9b55a685…` остался в `created`, потому что сервер вернул 500 на
