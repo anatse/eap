@@ -1201,6 +1201,23 @@ mod managed_retry_tests {
         assert_eq!(task_status, "in_progress");
     }
 
+    /// REQ-ACI-011: a chain stopped for clarification (`unclear_task`, `evidence_invalid`) reserves no
+    /// next attempt, however many the profile still allows -- a person answers first.
+    #[tokio::test]
+    async fn a_run_stopped_for_clarification_reserves_no_attempt() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query("UPDATE agent_run SET outcome = 'needs_clarification' WHERE id = $1").bind(root_run).execute(&pool).await.unwrap();
+        classify_root(&pool, root_run, "unclear_task").await;
+        let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 2 };
+
+        let result = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation), false).await.unwrap();
+
+        assert_eq!((result.decision.as_str(), result.retry.is_none()), ("not_retryable", true));
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0);
+    }
+
     async fn make_run_a_completed_noop(pool: &PgPool, run_id: Uuid) {
         let update = sqlx::query("UPDATE agent_run SET status = 'completed', outcome = 'verified_noop' WHERE id = $1").bind(run_id).execute(pool).await.unwrap();
         assert_eq!(update.rows_affected(), 1, "fixture run must represent the worker's persisted verified no-op");
