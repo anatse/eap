@@ -2135,7 +2135,7 @@ export interface HumanAcceptanceResponse {
 export async function acceptChange(
   repoId: string,
   changeId: string,
-  request: { conversation_session_id: string; intent_sha: string; spec_sha: string; commit_sha: string; client_event_id: string },
+  request: { conversation_session_id?: string; intent_sha?: string; spec_sha?: string; commit_sha: string; client_event_id: string },
 ): Promise<HumanAcceptanceResponse> {
   const res = await apiMutate(`/repos/${repoId}/changes/${changeId}/acceptance`, "POST", request);
   if (res.status !== 409) await expectOk(res, "POST change acceptance");

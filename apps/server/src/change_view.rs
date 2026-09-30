@@ -325,8 +325,11 @@ pub async fn get_change_view(
                 .into_response();
         }
     };
-    blockers.extend(checks.iter().filter(|check| check.get("conclusion").and_then(Value::as_str).is_some_and(|conclusion| conclusion != "success"))
-        .map(|check| json!({"kind": "check", "id": check["id"], "reason": format!("required check {} is {}", check["context"].as_str().unwrap_or("unknown"), check["conclusion"].as_str().unwrap_or("pending"))})));
+    let candidate_sha = artifacts.iter().rev().find_map(|artifact| artifact.get("commit_sha").and_then(Value::as_str));
+    blockers.extend(checks.iter().filter(|check| {
+        check.get("sha").and_then(Value::as_str) == candidate_sha
+            && check.get("conclusion").and_then(Value::as_str).is_some_and(|conclusion| conclusion != "success")
+    }).map(|check| json!({"kind": "check", "id": check["id"], "reason": format!("required check {} is {}", check["context"].as_str().unwrap_or("unknown"), check["conclusion"].as_str().unwrap_or("pending"))})));
 
     Json(json!({
         "id": id, "repo_id": repo_id.as_uuid(), "spec_change_id": spec_change_id,

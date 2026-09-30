@@ -664,9 +664,9 @@ pub async fn submit_action(
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "acceptance requires commit_sha").into_response())?
             .to_owned();
         let target = crate::mvp_acceptance::HumanAcceptanceRequest {
-            conversation_session_id: session_id,
-            intent_sha: request.intent_sha.clone(),
-            spec_sha: request.spec_sha.clone(),
+            conversation_session_id: Some(session_id),
+            intent_sha: Some(request.intent_sha.clone()),
+            spec_sha: Some(request.spec_sha.clone()),
             commit_sha,
             client_event_id: request.client_event_id.clone(),
         };
