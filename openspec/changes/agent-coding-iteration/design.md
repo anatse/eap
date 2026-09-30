@@ -379,8 +379,9 @@ OpenSpec-документ, а не код; у каждой стадии — св
     последнем профиле останавливают цепочку. Решает сервер при резервировании попытки — там уже
     есть `profile_attempt`, `escalation_level` и классы из `agent_run_failure`; воркер не знает,
     доступна ли эскалация. Это слой retry-механизма (`reserve_retry_in_db` и
-    `escalation_candidate`, задача 4.6). Пока 4.6 не сделана, воркер сохраняет текущее правило:
-    оно останавливается раньше, но видимо.
+    `escalation_candidate`, задача 4.6). С задачей 4.6 правило воркера снято: воркер сам
+    останавливает цепочку только по `task_too_large`, а `needs_decomposition` с классом
+    `plan_invalid` от run'а отклоняется.
   - Остановленная задача переходит в `blocked` с причиной `decomposition` (поле
     `agent_task.blocked_reason`: `dependencies`, `clarification`, `decomposition`). Закрытие или
     снятие зависимости открывает только `dependencies`: иначе `try_open_if_unblocked` вернула бы

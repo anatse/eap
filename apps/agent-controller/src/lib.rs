@@ -2248,7 +2248,7 @@ async fn reconcile_managed_intents(
                             root_profile_id: selection.profile.id.clone(), root_profile_version: selection.profile.version,
                             state: intent.state.clone(), last_error: intent.last_error.clone(),
                         };
-                        let escalation = escalation_candidate(client, catalog, &retry_context, selection.profile.max_attempts).await?;
+                        let escalation = escalation_candidate(client, catalog, &retry_context).await?;
                         let reservation = client.reserve_managed_retry(
                             &intent.repo_id, &intent.id, run_id, selection.profile.max_attempts,
                             selection.profile.escalation_depth,
@@ -2463,14 +2463,15 @@ async fn escalation_candidate(
     client: &PlatformTaskClient,
     catalog: &agent_controller_core::DispatchCatalog,
     retry: &ManagedJobRetry,
-    current_max_attempts: u32,
 ) -> anyhow::Result<Option<(String, u32, u32)>> {
     let root = catalog.profiles.iter().find(|profile| {
         profile.id == retry.root_profile_id && profile.version == retry.root_profile_version
     });
     let Some(root) = root else { return Ok(None) };
-    if root.escalation_depth == 0 || retry.escalation_level >= root.escalation_depth as i32
-        || retry.profile_attempt < current_max_attempts as i32 {
+    // Offered with every reservation, not only once the current profile's attempts are spent: the
+    // platform also ends a profile early on two refused plans in a row (REQ-ACI-017, task 4.6) and
+    // alone decides whether the candidate is used.
+    if root.escalation_depth == 0 || retry.escalation_level >= root.escalation_depth as i32 {
         return Ok(None);
     }
     let task = client.task_details(&retry.repo_id, &retry.task_id).await?;
@@ -2535,7 +2536,7 @@ async fn reconcile_managed_retries(
             let run = client.agent_run_status(&retry.repo_id, &retry.child_run_id).await?;
             if is_terminal_agent_run(&run.status) {
                 if run.status == "failed" && matches!(run.outcome.as_deref(), Some("failed" | "verified_noop")) {
-                    let escalation = escalation_candidate(client, catalog, &retry, selection.profile.max_attempts).await?;
+                    let escalation = escalation_candidate(client, catalog, &retry).await?;
                     let root_depth = catalog.profiles.iter()
                         .find(|profile| profile.id == retry.root_profile_id && profile.version == retry.root_profile_version)
                         .map(|profile| profile.escalation_depth).unwrap_or(0);
@@ -3257,6 +3258,48 @@ mod tests {
         let error = client.prepare_managed_run("r", "t", "p", 1, &test_deployment()).await.unwrap_err();
         assert!(error.downcast_ref::<ClaimConflict>().is_some(), "a 409 on the claim is a claim conflict: {error}");
         assert!(seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/agent-runs/run-1/transition"), "the run created for the lost race is cancelled: {:?}", seen.lock().unwrap());
+    }
+
+    /// agent-coding-iteration 4.6 (REQ-ACI-017): the platform may end a profile's share of the chain
+    /// early -- two refused plans in a row -- so the controller offers the escalation profile with
+    /// every reservation, not only once the current profile's attempts are spent.
+    #[tokio::test]
+    async fn escalation_is_offered_before_the_profile_attempts_are_spent() {
+        let profile = |id: &str, depth: u32| agent_controller_core::AgentProfile {
+            id: id.into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
+            isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, process_ref: None,
+        };
+        let runtime = |id: &str, priority: i32| agent_controller_core::ProfileRuntime {
+            profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Coding,
+            deployment_id: "model".into(), deployment_version: 1, priority, max_concurrency: 1, allowed_networks: Vec::new(),
+        };
+        let catalog = agent_controller_core::DispatchCatalog {
+            profiles: vec![profile("weak", 1), profile("strong", 0)],
+            processes: Vec::new(),
+            deployments: vec![agent_controller_core::ModelDeployment {
+                id: "model".into(), version: 1, provider: "openai-compatible".into(), model_id: "model".into(),
+                base_url: "https://model.internal/v1".into(), compatibility_profile: "openai-chat-completions-v1".into(),
+                credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "model-credentials".into(), version: Some(1) },
+                capabilities: vec!["streaming".into(), "tool_calling".into()], ready: true, max_concurrency: 1, skills: None, history: None,
+            }],
+            runtimes: vec![runtime("weak", 1), runtime("strong", 2)],
+            assignments: Vec::new(),
+        };
+        let (base, _) = recording_platform(vec![
+            ("GET /repos/r/tasks/t", "200 OK", TASK_TAKEN),
+            ("GET /repos/r", "200 OK", r#"{"id":"r","org_id":null}"#),
+        ]).await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let retry = ManagedJobRetry {
+            id: "retry-1".into(), intent_id: "i".into(), repo_id: "r".into(), task_id: "t".into(), attempt: 2,
+            parent_run_id: "run-1".into(), child_run_id: "run-2".into(), operation_key: "o".into(),
+            profile_id: "weak".into(), profile_version: 1, profile_attempt: 2, escalation_level: 0,
+            root_profile_id: "weak".into(), root_profile_version: 1, state: "job_created".into(), last_error: None,
+        };
+        let offered = escalation_candidate(&client, &catalog, &retry).await.unwrap();
+        assert_eq!(offered.map(|(id, version, _)| (id, version)), Some(("strong".to_owned(), 1)));
     }
 
     #[tokio::test]

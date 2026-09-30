@@ -509,8 +509,28 @@ pub struct ManagedJobRetryResponse {
 
 #[derive(Debug, Serialize)]
 pub struct ReserveManagedRetryResponse {
+    /// `retry_reserved`, `exhausted`, `not_retryable`, or `needs_decomposition`: the chain stopped
+    /// because the task is too large for one attempt and its task is blocked (REQ-ACI-017).
     pub decision: String,
     pub retry: Option<ManagedJobRetryResponse>,
+    /// The task this call blocked for decomposition, so the caller can announce the transition.
+    #[serde(skip)]
+    pub blocked_task: Option<Uuid>,
+}
+
+/// The request to split the task that the platform writes into the run that stopped the chain on
+/// two refused plans in a row on its last profile (ACI27): what happened and the trace.
+fn decomposition_request(previous_run: Uuid, run: Uuid, last_error: Option<&str>) -> String {
+    let mut text = format!(
+        "Задача возвращена в проектирование: две попытки подряд на последнем профиле цепочки не смогли составить план, \
+         который проходит проверку по найденной области (предыдущая попытка {previous_run}, эта попытка {run}). \
+         Разбейте задачу или уточните её текст и верните её в очередь."
+    );
+    if let Some(error) = last_error.filter(|error| !error.trim().is_empty()) {
+        text.push_str(" Последняя ошибка: ");
+        text.extend(error.chars().take(2_000));
+    }
+    text
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -556,6 +576,9 @@ impl From<RetryRow> for ManagedJobRetryResponse {
     }
 }
 
+/// The run outcome that ends a coding chain because its task is too large for one attempt.
+const NEEDS_DECOMPOSITION: &str = "needs_decomposition";
+
 async fn reserve_retry_in_db(
     pool: &sqlx::PgPool, repo_id: RepoId, intent_id: Uuid, expected_run_id: Uuid,
     max_attempts: u32, escalation_depth: u32, escalation_profile: Option<&RetryEscalationProfile>,
@@ -566,17 +589,17 @@ async fn reserve_retry_in_db(
         return Err(Error::InvalidInput("escalation profile identity and max_attempts are invalid".into()));
     }
     let mut tx = pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
-    let current = sqlx::query_as::<_, (Uuid, Uuid, String, i32, Option<Uuid>, String, String, Option<String>, String, i32)>(
+    let current = sqlx::query_as::<_, (Uuid, Uuid, String, i32, Option<Uuid>, String, String, Option<String>, String, i32, Option<String>)>(
         "SELECT intent.repo_id, intent.task_id, intent.dedup_key, intent.attempt, intent.run_id,
                 task.status, run.status, run.outcome, COALESCE(run.profile_id, intent.profile_id),
-                COALESCE(run.profile_version, intent.profile_version)
+                COALESCE(run.profile_version, intent.profile_version), run.summary
            FROM managed_job_intent intent JOIN agent_task task ON task.id = intent.task_id
            JOIN agent_run run ON run.id = $3
           WHERE intent.id = $1 AND intent.repo_id = $2 AND run.repo_id = $2 FOR UPDATE OF intent"
     ).bind(intent_id).bind(repo_id.as_uuid()).bind(expected_run_id)
      .fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?
      .ok_or_else(|| Error::NotFound("managed Job intent or terminal run not found".into()))?;
-    let (found_repo, task_id, dedup_key, initial_attempt, latest_run_id, task_status, run_status, outcome, current_profile_id, current_profile_version) = current;
+    let (found_repo, task_id, dedup_key, initial_attempt, latest_run_id, task_status, run_status, outcome, current_profile_id, current_profile_version, run_summary) = current;
     if found_repo != repo_id.as_uuid() || latest_run_id != Some(expected_run_id) {
         return Err(Error::Conflict("managed retry parent is no longer the intent's latest run".into()));
     }
@@ -588,24 +611,39 @@ async fn reserve_retry_in_db(
     ).bind(intent_id).bind(expected_run_id)
         .fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))? {
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
-        return Ok(ReserveManagedRetryResponse { decision: if existing.state == "exhausted" { "exhausted" } else { "retry_reserved" }.into(), retry: Some(existing.into()) });
+        return Ok(ReserveManagedRetryResponse { decision: if existing.state == "exhausted" { "exhausted" } else { "retry_reserved" }.into(), retry: Some(existing.into()), blocked_task: None });
+    }
+    // A chain already stopped for decomposition -- by the worker (`task_too_large`) or by an
+    // earlier call of this function -- reserves nothing, including escalation (REQ-ACI-017).
+    if outcome.as_deref() == Some(NEEDS_DECOMPOSITION) {
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        return Ok(ReserveManagedRetryResponse { decision: NEEDS_DECOMPOSITION.into(), retry: None, blocked_task: None });
     }
     // A verified no-op is non-retryable until task evidence can distinguish a
     // legitimate no-op from a coding failure (ACI23 / REQ-ACI-022).
     if task_status != "in_progress" || run_status != "failed" || outcome.as_deref() != Some("failed") {
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
-        return Ok(ReserveManagedRetryResponse { decision: "not_retryable".into(), retry: None });
+        return Ok(ReserveManagedRetryResponse { decision: "not_retryable".into(), retry: None, blocked_task: None });
     }
-    let prior: Option<(i32, i32, String, i32)> = sqlx::query_as(
-        "SELECT profile_attempt, escalation_level, root_profile_id, root_profile_version FROM managed_job_retry WHERE intent_id = $1 AND child_run_id = $2"
+    let prior: Option<(i32, i32, String, i32, Uuid)> = sqlx::query_as(
+        "SELECT profile_attempt, escalation_level, root_profile_id, root_profile_version, parent_run_id FROM managed_job_retry WHERE intent_id = $1 AND child_run_id = $2"
     ).bind(intent_id).bind(expected_run_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-    let (profile_attempt, escalation_level, root_profile_id, root_profile_version) =
-        prior.unwrap_or((1, 0, current_profile_id.clone(), current_profile_version));
+    let parent_run_id = prior.as_ref().map(|prior| prior.4);
+    let (profile_attempt, escalation_level, root_profile_id, root_profile_version) = prior
+        .map(|(attempt, level, root_id, root_version, _)| (attempt, level, root_id, root_version))
+        .unwrap_or((1, 0, current_profile_id.clone(), current_profile_version));
+    // REQ-ACI-017 / ACI27: two refused plans in a row count within one profile. The run is not the
+    // first attempt of its profile, so its parent ran on the same profile; the first attempt of an
+    // escalation profile never continues a streak from the weaker one.
+    let plan_invalid_in_a_row = match parent_run_id {
+        Some(parent) if profile_attempt >= 2 => sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM agent_run_failure WHERE run_id IN ($1, $2) AND class = 'plan_invalid'"
+        ).bind(expected_run_id).bind(parent).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))? == 2,
+        _ => false,
+    };
     let global_attempt: i32 = sqlx::query_scalar("SELECT GREATEST($2, COALESCE(max(attempt), $2)) FROM managed_job_retry WHERE intent_id = $1")
         .bind(intent_id).bind(initial_attempt).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-    let next = if profile_attempt < max_attempts as i32 {
-        Some((current_profile_id, current_profile_version, profile_attempt + 1, escalation_level))
-    } else if escalation_level < escalation_depth as i32 {
+    let escalation = if escalation_level < escalation_depth as i32 {
         match escalation_profile {
             Some(profile) if profile.profile_id.trim() != current_profile_id && profile.profile_id.trim() != root_profile_id => {
                 Some((profile.profile_id.trim().to_owned(), profile.profile_version as i32, 1, escalation_level + 1))
@@ -614,6 +652,29 @@ async fn reserve_retry_in_db(
             None => None,
         }
     } else { None };
+    // Two refused plans in a row end this profile's share of the chain without spending the rest.
+    let next = if plan_invalid_in_a_row {
+        escalation
+    } else if profile_attempt < max_attempts as i32 {
+        Some((current_profile_id, current_profile_version, profile_attempt + 1, escalation_level))
+    } else { escalation };
+    if next.is_none() && plan_invalid_in_a_row {
+        // On the last profile the streak says the task, not the model, is the problem: stop the
+        // chain, block the task for decomposition and leave the request in the run's summary.
+        let request = decomposition_request(parent_run_id.unwrap_or(expected_run_id), expected_run_id, run_summary.as_deref());
+        sqlx::query("UPDATE agent_run SET outcome = $2, summary = $3, updated_at = now() WHERE id = $1")
+            .bind(expected_run_id).bind(NEEDS_DECOMPOSITION).bind(&request).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let blocked = sqlx::query(
+            "UPDATE agent_task SET status = 'blocked', blocked_reason = 'decomposition', claimed_by = NULL, claimed_at = NULL, updated_at = now() \
+             WHERE id = $1 AND status = 'in_progress'"
+        ).bind(task_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?.rows_affected() == 1;
+        sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = 'two refused plans in a row on the last profile: the task needs decomposition', updated_at = now() WHERE id = $1 AND repo_id = $2")
+            .bind(intent_id).bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        sqlx::query("UPDATE managed_job_retry SET state = 'exhausted', updated_at = now() WHERE intent_id = $1 AND child_run_id = $2")
+            .bind(intent_id).bind(expected_run_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        return Ok(ReserveManagedRetryResponse { decision: NEEDS_DECOMPOSITION.into(), retry: None, blocked_task: blocked.then_some(task_id) });
+    }
     let Some((next_profile_id, next_profile_version, next_profile_attempt, next_escalation)) = next else {
         sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = 'managed retry profile attempt and escalation limits exhausted', updated_at = now() WHERE id = $1 AND repo_id = $2")
             .bind(intent_id).bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
@@ -622,7 +683,7 @@ async fn reserve_retry_in_db(
             sqlx::query("UPDATE managed_job_retry SET state = 'exhausted', updated_at = now() WHERE id = $1").bind(prev).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         }
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
-        return Ok(ReserveManagedRetryResponse { decision: "exhausted".into(), retry: None });
+        return Ok(ReserveManagedRetryResponse { decision: "exhausted".into(), retry: None, blocked_task: None });
     };
     if global_attempt >= 100 { return Err(Error::Conflict("managed retry global safety limit exhausted".into())); }
     let attempt = global_attempt + 1;
@@ -646,7 +707,7 @@ async fn reserve_retry_in_db(
     sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = 'managed retry is tracked by the durable retry ledger', updated_at = now() WHERE id = $1 AND repo_id = $2")
         .bind(intent_id).bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
-    Ok(ReserveManagedRetryResponse { decision: "retry_reserved".into(), retry: Some(retry.into()) })
+    Ok(ReserveManagedRetryResponse { decision: "retry_reserved".into(), retry: Some(retry.into()), blocked_task: None })
 }
 
 pub async fn reserve_retry(
@@ -670,7 +731,15 @@ pub async fn reserve_retry(
     )
     .await
     {
-        Ok(response) => Json(response).into_response(),
+        Ok(response) => {
+            if let Some(task_id) = response.blocked_task {
+                match state.agent_tasks.get(task_id).await {
+                    Ok(task) => crate::agent_tasks::publish_task_status_changed(&state, &task, "in_progress").await,
+                    Err(error) => tracing::warn!(%error, %task_id, "a task blocked for decomposition could not be read to announce it"),
+                }
+            }
+            Json(response).into_response()
+        }
         Err(error) => error_response(error),
     }
 }
@@ -1030,6 +1099,114 @@ mod managed_retry_tests {
         ).bind(intent_id).fetch_one(&pool).await.unwrap();
         assert_eq!(state, "blocked");
         assert_eq!(task_status, "in_progress");
+    }
+
+    /// Materializes a reserved child as a failed run of the given class, as the controller and the
+    /// worker do, and makes it the intent's latest run.
+    async fn fail_reserved_child(pool: &PgPool, repo_id: RepoId, intent_id: Uuid, retry: &ManagedJobRetryResponse, class: &str) {
+        let runs = PostgresAgentRunRepository::new(pool.clone());
+        runs.create(NewAgentRun {
+            id: retry.child_run_id, repo_id, system_id: None, spec_change_id: None,
+            agent_task_id: Some(retry.task_id), repository_change_id: None, parent_run_id: Some(retry.parent_run_id),
+            subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
+            provider: None, model_id: None, profile_id: Some(retry.profile_id.clone()),
+            profile_version: Some(retry.profile_version as i32), deployment_id: None,
+            deployment_version: None, model_secret_store: None, model_secret_name: None,
+            model_secret_version: None,
+        }).await.unwrap();
+        runs.transition(retry.child_run_id, "controller", AgentRunStatus::Failed,
+            Some(&format!("{class}: fixture")), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
+        runs.record_failure(retry.child_run_id, "controller", class, &serde_json::json!({})).await.unwrap();
+        sqlx::query("UPDATE managed_job_intent SET run_id = $2, attempt = $3, state = 'blocked' WHERE id = $1")
+            .bind(intent_id).bind(retry.child_run_id).bind(retry.attempt).execute(pool).await.unwrap();
+        sqlx::query("UPDATE managed_job_retry SET state = 'job_created' WHERE id = $1").bind(retry.id).execute(pool).await.unwrap();
+    }
+
+    async fn classify_root(pool: &PgPool, run_id: Uuid, class: &str) {
+        PostgresAgentRunRepository::new(pool.clone()).record_failure(run_id, "controller", class, &serde_json::json!({})).await.unwrap();
+    }
+
+    /// REQ-ACI-017 / ACI27: two refused plans in a row on the first profile are the weak model's
+    /// signal -- the chain skips the rest of that profile and goes to escalation, starting it fresh.
+    #[tokio::test]
+    async fn two_plan_invalid_in_a_row_on_a_profile_with_escalation_escalate() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        classify_root(&pool, root_run, "plan_invalid").await;
+        let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 3 };
+
+        let second = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation)).await.unwrap();
+        let second = second.retry.expect("one refused plan is not yet two in a row");
+        assert_eq!((second.profile_id.as_str(), second.profile_attempt), ("test-profile", 2));
+        fail_reserved_child(&pool, repo_id, intent_id, &second, "plan_invalid").await;
+
+        let next = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 1, Some(&escalation)).await.unwrap();
+        assert_eq!(next.decision, "retry_reserved");
+        let next = next.retry.unwrap();
+        assert_eq!((next.profile_id.as_str(), next.profile_attempt, next.escalation_level), ("profile-b", 1, 1), "the third attempt of the weak profile is not spent");
+    }
+
+    /// On the last profile the same two refusals stop the chain: an outcome other than `exhausted`,
+    /// the task blocked for decomposition, the request in the stopping run's summary.
+    #[tokio::test]
+    async fn two_plan_invalid_in_a_row_on_the_last_profile_stop_the_chain_for_decomposition() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        classify_root(&pool, root_run, "plan_invalid").await;
+        let second = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 0, None).await.unwrap().retry.unwrap();
+        fail_reserved_child(&pool, repo_id, intent_id, &second, "plan_invalid").await;
+
+        let stop = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 0, None).await.unwrap();
+        assert_eq!(stop.decision, "needs_decomposition");
+        assert!(stop.retry.is_none());
+        let (task_status, reason, claimed_by): (String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT status, blocked_reason, claimed_by FROM agent_task WHERE id = $1").bind(second.task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!((task_status.as_str(), reason.as_deref(), claimed_by), ("blocked", Some("decomposition"), None));
+        let (outcome, summary): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT outcome, summary FROM agent_run WHERE id = $1").bind(second.child_run_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(outcome.as_deref(), Some("needs_decomposition"));
+        let summary = summary.unwrap();
+        assert!(summary.contains(&root_run.to_string()) && summary.contains(&second.child_run_id.to_string()), "{summary}");
+        let intent_state: String = sqlx::query_scalar("SELECT state FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(intent_state, "blocked");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 1, "the remaining attempt of the profile is not reserved");
+
+        let again = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 0, None).await.unwrap();
+        assert_eq!((again.decision.as_str(), again.retry.is_none()), ("needs_decomposition", true), "a repeated call is the same decision");
+    }
+
+    /// The last refusal of one profile and the first of the next are not in a row: the stronger
+    /// model gets its attempts.
+    #[tokio::test]
+    async fn plan_invalid_on_two_profiles_is_not_in_a_row() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        classify_root(&pool, root_run, "plan_invalid").await;
+        let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 2 };
+        let first_of_b = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 1, 1, Some(&escalation)).await.unwrap().retry.unwrap();
+        assert_eq!((first_of_b.profile_id.as_str(), first_of_b.profile_attempt), ("profile-b", 1));
+        fail_reserved_child(&pool, repo_id, intent_id, &first_of_b, "plan_invalid").await;
+
+        let next = reserve_retry_in_db(&pool, repo_id, intent_id, first_of_b.child_run_id, 2, 1, Some(&escalation)).await.unwrap();
+        assert_eq!(next.decision, "retry_reserved");
+        let next = next.retry.unwrap();
+        assert_eq!((next.profile_id.as_str(), next.profile_attempt), ("profile-b", 2));
+    }
+
+    /// A run that the worker already stopped for decomposition reserves nothing.
+    #[tokio::test]
+    async fn a_run_stopped_for_decomposition_reserves_no_attempt() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query("UPDATE agent_run SET outcome = 'needs_decomposition' WHERE id = $1").bind(root_run).execute(&pool).await.unwrap();
+        classify_root(&pool, root_run, "task_too_large").await;
+        let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 2 };
+
+        let result = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation)).await.unwrap();
+        assert_eq!((result.decision.as_str(), result.retry.is_none()), ("needs_decomposition", true));
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[tokio::test]

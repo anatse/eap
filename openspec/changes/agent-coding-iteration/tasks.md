@@ -150,7 +150,7 @@
   `transition_agent_run` и без проверки вида токена. Не сделано здесь: счёт `plan_invalid` по
   профилю (4.6) и живой прогон (4.7). Задачи, остановленные до миграции, остаются `in_progress`:
   миграция не угадывает их по `outcome`.
-- [ ] 4.6 Два `plan_invalid` подряд считаются внутри профиля и ведут к эскалации (слой
+- [x] 4.6 Два `plan_invalid` подряд считаются внутри профиля и ведут к эскалации (слой
   retry-механизма: `apps/server/src/managed_job_intents.rs`, `apps/agent-controller/src/lib.rs`,
   design.md §11) (Sonnet; зависит от 4.5, 3.2; REQ-ACI-017, REQ-ACI-004; доказательство: тест на реальной БД через `reserve_retry_in_db` —
   два `plan_invalid` подряд на исходном профиле при доступной эскалации резервируют попытку на
@@ -158,6 +158,22 @@
   `exhausted`, и блокировку задачи; `plan_invalid` на профиле A и затем на профиле B не считаются
   подряд; исход `needs_decomposition` не резервирует попытку; ловушка: решение остаётся у
   воркера по прямому родителю без профиля, и слабая модель лишает задачу эскалации).
+  Статус 2026-09-30: `reserve_retry_in_db` считает два `plan_invalid` подряд, только если run — не
+  первая попытка своего профиля (`profile_attempt >= 2`), а он и его родитель из журнала ретраев
+  оба классифицированы `plan_invalid`. При доступной эскалации резервируется профиль эскалации с
+  `profile_attempt = 1`, остаток лимита слабого профиля не тратится. На последнем профиле решение
+  `needs_decomposition` (не `exhausted`): исход и `summary` run'а — запрос разбить задачу с обеими
+  попытками, задача `blocked (decomposition)`, intent `blocked`, событие `task_status_changed`.
+  Run с исходом `needs_decomposition` ничего не резервирует. `escalation_candidate` предлагает
+  профиль эскалации при каждом резервировании, а не только после исчерпания лимита профиля.
+  Воркер останавливает цепочку сам только по `task_too_large`; `transition_agent_run` принимает
+  `needs_decomposition` только с этим классом. Доказательство (все увидены красными):
+  `two_plan_invalid_in_a_row_on_a_profile_with_escalation_escalate`,
+  `two_plan_invalid_in_a_row_on_the_last_profile_stop_the_chain_for_decomposition`,
+  `plan_invalid_on_two_profiles_is_not_in_a_row` (красный при счёте без учёта профиля),
+  `a_run_stopped_for_decomposition_reserves_no_attempt`,
+  `escalation_is_offered_before_the_profile_attempts_are_spent` (контроллер),
+  `a_chain_stopped_for_decomposition_blocks_its_task_until_a_person_reopens_it` (отказ `plan_invalid`).
 - [ ] 4.7 Живой прогон возврата в проектирование на стенде (Sonnet; зависит от 4.5; REQ-ACI-017;
   доказательство: протокол `evidence/4.5-live-run-<дата>.md` — цепочка на реальной модели,
   допущенной к `coding`, остановлена `task_too_large` или двумя `plan_invalid` подряд, задача в
