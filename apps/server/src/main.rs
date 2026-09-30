@@ -8670,6 +8670,13 @@ rules:
             "model_secret_store": "platform", "model_secret_name": format!("key-{s}"), "model_secret_version": 1
         })).await;
         assert_eq!(status, StatusCode::CREATED, "a run of the edited profile version must be created: {after_edit}");
+        // Live stand 2026-09-30: and it must get its key. The runtime still names profile version 1;
+        // the feed already follows the profile by slug, the key issue must not refuse the same run
+        // as "the run's profile/deployment runtime was revoked" (409).
+        let edited_run = after_edit["id"].as_str().expect("the run of the edited profile has its id").to_owned();
+        let (status, _, issued) = issue(controller.clone(), repos[0], edited_run, format!("dep-held-{s}")).await;
+        assert_eq!(status, StatusCode::OK, "a run of the edited profile version must get its key: {issued}");
+        assert_eq!(issued["value"], key);
 
         // Rotating the SecretStore name removes its previous version. A live
         // run stays pinned to v1 and must not silently receive the new value.
@@ -8687,7 +8694,7 @@ rules:
         // Every resolution is audited, with the run and actor and never the value.
         let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY created_at, id").bind(events::MODEL_CATALOG_CHANGED_TOPIC).bind(org.as_uuid()).fetch_all(&pool).await.unwrap();
         let resolved: Vec<&serde_json::Value> = rows.iter().map(|(p,)| p).filter(|p| p["action"] == "secret_resolved").collect();
-        assert_eq!(resolved.len(), 2, "both successful resolutions have distinct audit records: {rows:?}");
+        assert_eq!(resolved.len(), 3, "every successful resolution has its own audit record: {rows:?}");
         assert_eq!((resolved[0]["run_id"].as_str(), resolved[0]["actor"].as_str()), (Some(run_id.as_str()), Some("ctl")));
         assert!(!serde_json::to_string(&rows).unwrap().contains(key));
     }
