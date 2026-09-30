@@ -181,6 +181,10 @@ pub struct AgentTaskResponse {
     /// task 2.1: free-text labels a harness interprets on its own.
     /// `[]` when untagged, always present (not `Option`).
     pub skill_tags: Vec<String>,
+    /// Why a `blocked` task waits: `dependencies`, `clarification` or
+    /// `decomposition` (REQ-ACI-017). Absent for any other status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<&'static str>,
     /// task-webhooks (REQ-TWH-004): the same identifying information
     /// `RepoSpecPage.tsx` already shows from the spec side, resolved
     /// server-side so the task list itself can show it without a
@@ -219,6 +223,7 @@ impl From<AgentTask> for AgentTaskResponse {
             repository_change_id: t.repository_change_id,
             merge_request_id: t.merge_request_id,
             skill_tags: t.skill_tags,
+            blocked_reason: t.blocked_reason.map(|reason| reason.as_str()),
             openspec: None,
         }
     }
@@ -560,6 +565,32 @@ pub async fn cancel_task(State(state): State<AppState>, headers: HeaderMap, Path
         Err(e) => return error_response(e),
     };
     match state.agent_tasks.cancel(task_id).await {
+        Ok(task) => {
+            publish_task_status_changed(&state, &task, existing.status.as_str()).await;
+            Json(AgentTaskResponse::from(task)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// `POST /repos/{id}/tasks/{task_id}/reopen` -- `write`, human credentials
+/// only (REQ-ACI-017). The one way a task blocked for decomposition returns
+/// to dispatch: a person decided it can be attempted again, typically after
+/// rewriting its text. An agent token is refused -- a chain must not be able
+/// to undo its own stop. Not exposed as an MCP tool for the same reason.
+pub async fn reopen_task(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Write).await {
+        return response;
+    }
+    if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
+        return (StatusCode::FORBIDDEN, "only a person may return a task stopped for decomposition to the queue").into_response();
+    }
+    let existing = match get_owned(&state, repo_id, task_id).await {
+        Ok(task) => task,
+        Err(e) => return error_response(e),
+    };
+    match state.agent_tasks.reopen_after_decomposition(task_id).await {
         Ok(task) => {
             publish_task_status_changed(&state, &task, existing.status.as_str()).await;
             Json(AgentTaskResponse::from(task)).into_response()

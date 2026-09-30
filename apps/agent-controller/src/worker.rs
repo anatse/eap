@@ -1619,11 +1619,12 @@ impl CodingStages<'_> {
                 problems
             }
         };
-        // A plan that names more places than the limit says the task is too big for one attempt.
-        let too_large = problems.iter().find_map(|problem| match problem {
-            PlanProblem::TooManyPlaces { found, max } => Some(json!({ "places": found, "max": max })),
+        // Only a plan whose every place checks out and that is merely too long says the task is too
+        // big for one attempt (ACI27); an over-limit plan with any other problem is the model's.
+        let too_large = match problems.as_slice() {
+            [PlanProblem::TooManyPlaces { found, max }] => Some(json!({ "places": found, "max": max })),
             _ => None,
-        });
+        };
         let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
         self.worker.emit(HarnessEvent::PlanInvalid { problems: problems.clone() });
         let (class, data) = match too_large {
@@ -2334,13 +2335,19 @@ mod tests {
     }
 
     /// The plan check's own words become the class and the evidence: an unknown symbol is
-    /// `plan_invalid` with the problems listed, a plan over the limit is `task_too_large`.
+    /// `plan_invalid` with the problems listed, a plan over the limit whose every place checks out
+    /// is `task_too_large`, and an over-limit plan with any other problem is `plan_invalid` (ACI27).
     #[tokio::test]
     async fn a_refused_plan_carries_its_class_and_its_problems() {
         use agent_controller_core::stages::run_stages;
         for (plan, class, key) in [
             (r#"[{"file":"src/a.rs","symbol":"ghost_function","change":"rename it"}]"#.to_owned(), "plan_invalid", "problems"),
             (format!("[{}]", [r#"{"file":"src/a.rs","symbol":"real","change":"x"}"#; 9].join(",")), "task_too_large", "places"),
+            (
+                format!("[{},{}]", [r#"{"file":"src/a.rs","symbol":"real","change":"x"}"#; 8].join(","), r#"{"file":"src/a.rs","symbol":"ghost_function","change":"x"}"#),
+                "plan_invalid",
+                "problems",
+            ),
         ] {
             let workspace = unique_workspace("plan-class");
             fs::create_dir_all(workspace.join("src")).unwrap();

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Activity, AlertCircle, Bot, CircleCheck, CircleDashed, CircleX, FileText, Loader2, Lock, Pencil, Play, Plus, Search, Trash2, Undo2 } from "lucide-react";
+import { Activity, AlertCircle, Bot, CircleCheck, CircleDashed, CircleX, FileText, Loader2, Lock, Pencil, Play, Plus, RotateCcw, Search, Trash2, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import {
@@ -16,6 +16,7 @@ import {
   listAgentRuns,
   listTasks,
   releaseTask,
+  reopenTask,
   updateTask,
 } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -308,7 +309,10 @@ export function RepoTasksPage() {
                         </Badge>
                       </Link>
                     )}
-                    {task.status === "blocked" && <BlockedByBadge repoId={repoId} taskId={task.id} />}
+                    {task.status === "blocked" && task.blocked_reason === "decomposition" && (
+                      <Badge variant="outline" title={t("repo_tasks_page.needs_decomposition_title")}>{t("repo_tasks_page.needs_decomposition")}</Badge>
+                    )}
+                    {task.status === "blocked" && task.blocked_reason !== "decomposition" && <BlockedByBadge repoId={repoId} taskId={task.id} />}
                     <BlockingBadge repoId={repoId} taskId={task.id} />
                     {task.claimed_by && (
                       <span className="text-xs text-muted-foreground">
@@ -335,7 +339,12 @@ export function RepoTasksPage() {
                       </Button>
                     </>
                   )}
-                  {(task.status === "open" || task.status === "in_progress") && (
+                  {task.status === "blocked" && task.blocked_reason === "decomposition" && (
+                    <Button variant="ghost" size="sm" title={t("repo_tasks_page.reopen")} disabled={pending === task.id} onClick={() => void run(task.id, reopenTask)}>
+                      <RotateCcw className="size-3.5" />
+                    </Button>
+                  )}
+                  {(task.status === "open" || task.status === "in_progress" || task.status === "blocked") && (
                     <Button variant="ghost" size="sm" title={t("repo_tasks_page.cancel")} disabled={pending === task.id} onClick={() => void run(task.id, cancelTask)}>
                       <CircleX className="size-3.5" />
                     </Button>

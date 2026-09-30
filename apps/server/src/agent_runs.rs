@@ -529,7 +529,7 @@ async fn record_grant_revocation(state: &AppState, repo_id: RepoId, subject: &st
 /// Returns the actual PAT kind for REST callers when the credential is a PAT.
 /// JWT and SSH-backed callers are human by default here; they do not carry the
 /// PAT kind marker, while MCP uses its transport-side `verify_with_kind` path.
-async fn token_kind(state: &AppState, headers: &HeaderMap) -> &'static str {
+pub(crate) async fn token_kind(state: &AppState, headers: &HeaderMap) -> &'static str {
     let presented = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())

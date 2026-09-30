@@ -654,7 +654,7 @@ impl ConversationRepository for PostgresConversationRepository {
             return Err(Error::Conflict("an agent is still working on this conversation; delete it when the agent has finished".to_string()));
         }
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE agent_task SET status = 'cancelled', updated_at = now() WHERE id IN ({LINKED}) AND status IN ('open', 'in_progress', 'blocked')"
+            "UPDATE agent_task SET status = 'cancelled', blocked_reason = NULL, updated_at = now() WHERE id IN ({LINKED}) AND status IN ('open', 'in_progress', 'blocked')"
         )))
         .bind(session_id)
         .execute(&mut *tx)

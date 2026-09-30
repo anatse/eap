@@ -62,6 +62,38 @@ impl AgentTaskStatus {
     }
 }
 
+/// Why a task is `blocked` (`agent-coding-iteration` REQ-ACI-017, ACI27). Only
+/// `Dependencies` is lifted by the dependency graph; the other two wait for a
+/// person, since reopening them automatically would dispatch the same text
+/// again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTaskBlockedReason {
+    Dependencies,
+    Clarification,
+    /// A coding chain stopped because the task is too large for one attempt
+    /// and must be split before anyone works on it again.
+    Decomposition,
+}
+
+impl AgentTaskBlockedReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentTaskBlockedReason::Dependencies => "dependencies",
+            AgentTaskBlockedReason::Clarification => "clarification",
+            AgentTaskBlockedReason::Decomposition => "decomposition",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "dependencies" => Ok(AgentTaskBlockedReason::Dependencies),
+            "clarification" => Ok(AgentTaskBlockedReason::Clarification),
+            "decomposition" => Ok(AgentTaskBlockedReason::Decomposition),
+            other => Err(Error::Other(format!("unknown agent_task.blocked_reason {other:?} in a stored row"))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentTaskPriority {
     Low,
@@ -123,6 +155,9 @@ pub struct AgentTask {
     /// not `Option<Vec<String>>`, since "no tags" and "empty list" are
     /// the same state here, unlike `merge_request_id`'s real absence.
     pub skill_tags: Vec<String>,
+    /// Present exactly when `status` is `blocked` (a database CHECK holds
+    /// the two together).
+    pub blocked_reason: Option<AgentTaskBlockedReason>,
 }
 
 #[async_trait]
@@ -212,8 +247,23 @@ pub trait AgentTaskRepository: Send + Sync {
 
     /// `blocked -> open` for a human-approved new intent/spec attempt. The
     /// old run remains historical; only a task explicitly named by the
-    /// approval can become claimable again.
+    /// approval can become claimable again. Only a task blocked for
+    /// clarification: a task waiting for decomposition is reopened by
+    /// [`Self::reopen_after_decomposition`], one waiting for its
+    /// dependencies by the dependency graph.
     async fn reopen_for_new_attempt(&self, id: Uuid) -> Result<AgentTask>;
+
+    /// `in_progress -> blocked` with the reason `decomposition`, clearing
+    /// the active claim (REQ-ACI-017): a coding chain stopped because the
+    /// task is too large for one attempt. No claimant restriction -- the
+    /// caller has already tied the stopping run to this task. Idempotent for
+    /// a task already blocked for decomposition.
+    async fn block_for_decomposition(&self, id: Uuid) -> Result<AgentTask>;
+
+    /// `blocked (decomposition) -> open`: a person decided the task can be
+    /// attempted again, typically after rewriting its text. The only way
+    /// such a task returns to dispatch; callers admit human credentials only.
+    async fn reopen_after_decomposition(&self, id: Uuid) -> Result<AgentTask>;
 
     /// `in_progress -> open`, clearing `claimed_by`/`claimed_at`.
     /// `Conflict` if not `in_progress`, or if `claimed_by` isn't
@@ -225,8 +275,9 @@ pub trait AgentTaskRepository: Send + Sync {
     /// restriction as [`Self::release`].
     async fn complete(&self, id: Uuid, claimant: &str) -> Result<AgentTask>;
 
-    /// `{open, in_progress} -> cancelled`. No claimant restriction --
-    /// see this module's own doc.
+    /// `{open, in_progress, blocked} -> cancelled`. No claimant restriction --
+    /// see this module's own doc. A blocked task is cancellable so that a
+    /// person can drop a task replaced by the tasks of its decomposition.
     async fn cancel(&self, id: Uuid) -> Result<AgentTask>;
 
     async fn delete(&self, id: Uuid) -> Result<()>;
@@ -286,48 +337,52 @@ impl PostgresAgentTaskRepository {
     }
 }
 
-type Row = (
-    Uuid,
-    Uuid,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    String,
-    DateTime<Utc>,
-    DateTime<Utc>,
-    Option<Uuid>,
-    Option<Uuid>,
-    Option<Uuid>,
-    Vec<String>,
-);
+/// One `agent_task` row as `TASK_COLUMNS` selects it.
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    repo_id: Uuid,
+    title: String,
+    description: String,
+    status: String,
+    priority: String,
+    claimed_by: Option<String>,
+    claimed_at: Option<DateTime<Utc>>,
+    completed_at: Option<DateTime<Utc>>,
+    author_subject: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    spec_change_task_id: Option<Uuid>,
+    repository_change_id: Option<Uuid>,
+    merge_request_id: Option<Uuid>,
+    skill_tags: Vec<String>,
+    blocked_reason: Option<String>,
+}
 
 fn row_to_task(row: Row) -> Result<AgentTask> {
     Ok(AgentTask {
-        id: row.0,
-        repo_id: RepoId::new(row.1),
-        title: row.2,
-        description: row.3,
-        status: AgentTaskStatus::parse(&row.4)?,
-        priority: AgentTaskPriority::parse(&row.5)?,
-        claimed_by: row.6,
-        claimed_at: row.7,
-        completed_at: row.8,
-        author_subject: row.9,
-        created_at: row.10,
-        updated_at: row.11,
-        spec_change_task_id: row.12,
-        repository_change_id: row.13,
-        merge_request_id: row.14,
-        skill_tags: row.15,
+        id: row.id,
+        repo_id: RepoId::new(row.repo_id),
+        title: row.title,
+        description: row.description,
+        status: AgentTaskStatus::parse(&row.status)?,
+        priority: AgentTaskPriority::parse(&row.priority)?,
+        claimed_by: row.claimed_by,
+        claimed_at: row.claimed_at,
+        completed_at: row.completed_at,
+        author_subject: row.author_subject,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        spec_change_task_id: row.spec_change_task_id,
+        repository_change_id: row.repository_change_id,
+        merge_request_id: row.merge_request_id,
+        skill_tags: row.skill_tags,
+        blocked_reason: row.blocked_reason.as_deref().map(AgentTaskBlockedReason::parse).transpose()?,
     })
 }
 
 const TASK_COLUMNS: &str =
-    "id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id, skill_tags";
+    "id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id, skill_tags, blocked_reason";
 
 /// Qualifies every column with a table alias, so `TASK_COLUMNS` can be
 /// reused in the joined reads without `id`/`status`/`created_at` turning
@@ -389,12 +444,14 @@ async fn unfinished_blocker_count(pool: &PgPool, id: Uuid) -> i64 {
 /// has flipped to `open`, a second attempt (a duplicate event redelivery,
 /// or `unblock_dependents` revisiting a task another blocker already
 /// freed) matches nothing and returns `Ok(None)`, not a second open row
-/// and not an error.
+/// and not an error. Only a task blocked by its dependencies moves: one
+/// waiting for clarification or decomposition waits for a person
+/// (REQ-ACI-017), whatever happens to its edges.
 async fn try_open_if_unblocked(pool: &PgPool, blocked: Uuid) -> Result<Option<AgentTask>> {
     let unblocked = unblocked_predicate();
     let query = format!(
-        "UPDATE agent_task SET status = 'open', updated_at = now() \
-         WHERE id = $1 AND status = 'blocked' AND {unblocked} \
+        "UPDATE agent_task SET status = 'open', blocked_reason = NULL, updated_at = now() \
+         WHERE id = $1 AND status = 'blocked' AND blocked_reason = 'dependencies' AND {unblocked} \
          RETURNING {TASK_COLUMNS}"
     );
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(blocked).fetch_optional(pool).await.map_err(|e| Error::Other(e.to_string()))?;
@@ -613,7 +670,9 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
     }
 
     async fn block(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
-        let query = format!("UPDATE agent_task SET status = 'blocked', claimed_by = NULL, claimed_at = NULL, updated_at = now() \
+        // A repeated call on an already-blocked task keeps the reason it was blocked for.
+        let query = format!("UPDATE agent_task SET status = 'blocked', blocked_reason = COALESCE(blocked_reason, 'clarification'), \
+             claimed_by = NULL, claimed_at = NULL, updated_at = now() \
              WHERE id = $1 AND ((status = 'in_progress' AND claimed_by = $2) OR status = 'blocked') \
              RETURNING {TASK_COLUMNS}");
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
@@ -625,14 +684,42 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
 
     async fn reopen_for_new_attempt(&self, id: Uuid) -> Result<AgentTask> {
         let query = format!(
-            "UPDATE agent_task SET status = 'open', claimed_by = NULL, claimed_at = NULL, updated_at = now() WHERE id = $1 AND status = 'blocked' RETURNING {TASK_COLUMNS}"
+            "UPDATE agent_task SET status = 'open', blocked_reason = NULL, claimed_by = NULL, claimed_at = NULL, updated_at = now() \
+             WHERE id = $1 AND status = 'blocked' AND blocked_reason = 'clarification' RETURNING {TASK_COLUMNS}"
         );
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(id)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
-        row_to_task(row.ok_or_else(|| Error::Conflict(format!("agent task {id} is not blocked")))?)
+        row_to_task(row.ok_or_else(|| Error::Conflict(format!("agent task {id} is not blocked for clarification")))?)
+    }
+
+    async fn block_for_decomposition(&self, id: Uuid) -> Result<AgentTask> {
+        let query = format!(
+            "UPDATE agent_task SET status = 'blocked', blocked_reason = 'decomposition', claimed_by = NULL, claimed_at = NULL, updated_at = now() \
+             WHERE id = $1 AND (status = 'in_progress' OR (status = 'blocked' AND blocked_reason = 'decomposition')) RETURNING {TASK_COLUMNS}"
+        );
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_task(row),
+            None => Err(claim_conflict_reason(&self.pool, id, "", "be blocked for decomposition").await),
+        }
+    }
+
+    async fn reopen_after_decomposition(&self, id: Uuid) -> Result<AgentTask> {
+        let query = format!(
+            "UPDATE agent_task SET status = 'open', blocked_reason = NULL, updated_at = now() \
+             WHERE id = $1 AND status = 'blocked' AND blocked_reason = 'decomposition' RETURNING {TASK_COLUMNS}"
+        );
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_task(row),
+            None => {
+                let task = self.get(id).await?;
+                Err(Error::Conflict(format!("agent task {id} is not blocked for decomposition (status {})", task.status.as_str())))
+            }
+        }
     }
 
     async fn release(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
@@ -658,8 +745,8 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
     }
 
     async fn cancel(&self, id: Uuid) -> Result<AgentTask> {
-        let query = format!("UPDATE agent_task SET status = 'cancelled', updated_at = now() \
-             WHERE id = $1 AND status IN ('open', 'in_progress') \
+        let query = format!("UPDATE agent_task SET status = 'cancelled', blocked_reason = NULL, updated_at = now() \
+             WHERE id = $1 AND status IN ('open', 'in_progress', 'blocked') \
              RETURNING {TASK_COLUMNS}");
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
@@ -667,7 +754,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             // A missing actor is safe here: the CAS above already
             // accepts every state `claim_conflict_reason`'s own
             // claimant-mismatch branch could otherwise fire for
-            // (`open`, `in_progress`), so reaching this arm means the
+            // (`open`, `in_progress`, `blocked`), so reaching this arm means the
             // real row is `done`/`cancelled` -- always the plain
             // state-conflict message, actor unused.
             None => Err(claim_conflict_reason(&self.pool, id, "", "be cancelled").await),
@@ -750,7 +837,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         // about a task that is no longer waiting to start.
         let unblocked = unblocked_predicate();
         let query = format!(
-            "UPDATE agent_task SET status = 'blocked', updated_at = now() \
+            "UPDATE agent_task SET status = 'blocked', blocked_reason = 'dependencies', updated_at = now() \
              WHERE id = $1 AND status = 'open' AND NOT {unblocked} \
              RETURNING {TASK_COLUMNS}"
         );
@@ -1017,6 +1104,68 @@ mod tests {
         assert_eq!(repeated.status, AgentTaskStatus::Blocked);
     }
 
+    /// REQ-ACI-017: a chain stopped for decomposition leaves the task `blocked` with that reason,
+    /// and neither closing nor removing a dependency, nor a clarification approval, reopens it --
+    /// only the person's own reopen does.
+    #[tokio::test]
+    async fn a_task_blocked_for_decomposition_waits_for_a_person() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let done_blocker = tasks.create(Uuid::new_v4(), repo_id, "Done first", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        tasks.claim(done_blocker.id, "bob").await.unwrap();
+        tasks.complete(done_blocker.id, "bob").await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Too large", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        tasks.add_dependency(t.id, done_blocker.id, "alice").await.unwrap();
+        tasks.claim(t.id, "controller").await.unwrap();
+
+        let blocked = tasks.block_for_decomposition(t.id).await.unwrap();
+        assert_eq!((blocked.status, blocked.blocked_reason), (AgentTaskStatus::Blocked, Some(AgentTaskBlockedReason::Decomposition)));
+        assert!(blocked.claimed_by.is_none() && blocked.claimed_at.is_none());
+        assert_eq!(tasks.block_for_decomposition(t.id).await.unwrap().status, AgentTaskStatus::Blocked, "a repeated stop is harmless");
+
+        // A new blocker that later closes, and an edge that is removed: neither opens the task.
+        let later = tasks.create(Uuid::new_v4(), repo_id, "Later", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        tasks.add_dependency(t.id, later.id, "alice").await.unwrap();
+        tasks.claim(later.id, "bob").await.unwrap();
+        tasks.complete(later.id, "bob").await.unwrap();
+        assert!(tasks.unblock_dependents(later.id).await.unwrap().is_empty());
+        let after_removal = tasks.remove_dependency(t.id, done_blocker.id).await.unwrap();
+        assert_eq!(after_removal.status, AgentTaskStatus::Blocked);
+        assert!(matches!(tasks.claim(t.id, "controller").await.unwrap_err(), Error::Conflict(_)));
+        assert!(matches!(tasks.reopen_for_new_attempt(t.id).await.unwrap_err(), Error::Conflict(_)), "a clarification approval is not the person's reopen");
+        assert_eq!(tasks.get(t.id).await.unwrap().blocked_reason, Some(AgentTaskBlockedReason::Decomposition));
+
+        let reopened = tasks.reopen_after_decomposition(t.id).await.unwrap();
+        assert_eq!((reopened.status, reopened.blocked_reason), (AgentTaskStatus::Open, None));
+        assert!(matches!(tasks.reopen_after_decomposition(t.id).await.unwrap_err(), Error::Conflict(_)));
+        tasks.claim(t.id, "controller").await.unwrap();
+    }
+
+    /// A task blocked by its dependencies is not the person's to reopen as a decomposition, and a
+    /// clarification-blocked task is not opened by its dependencies either.
+    #[tokio::test]
+    async fn each_blocked_reason_has_its_own_way_out() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let waiting = tasks.create(Uuid::new_v4(), repo_id, "Waits", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let blocked = tasks.add_dependency(waiting.id, blocker.id, "alice").await.unwrap();
+        assert_eq!(blocked.blocked_reason, Some(AgentTaskBlockedReason::Dependencies));
+        assert!(matches!(tasks.reopen_after_decomposition(waiting.id).await.unwrap_err(), Error::Conflict(_)));
+
+        let asked = tasks.create(Uuid::new_v4(), repo_id, "Asks", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        tasks.claim(asked.id, "agent-a").await.unwrap();
+        assert_eq!(tasks.block(asked.id, "agent-a").await.unwrap().blocked_reason, Some(AgentTaskBlockedReason::Clarification));
+        assert_eq!(tasks.remove_dependency(waiting.id, blocker.id).await.unwrap().status, AgentTaskStatus::Open);
+        assert_eq!(tasks.reopen_for_new_attempt(asked.id).await.unwrap().blocked_reason, None);
+
+        // The database holds status and reason together: a `blocked` row without a reason is refused.
+        let refused = sqlx::query("UPDATE agent_task SET status = 'blocked' WHERE id = $1").bind(asked.id).execute(&pool).await;
+        assert!(refused.is_err(), "a blocked task without a reason must not be stored");
+    }
+
     #[tokio::test]
     async fn claim_of_an_already_done_task_is_a_state_conflict_not_a_claimant_one() {
         let pool = test_support::ephemeral_db_pool().await;
@@ -1098,6 +1247,13 @@ mod tests {
         tasks.claim(t2.id, "agent-a").await.unwrap();
         let cancelled2 = tasks.cancel(t2.id).await.unwrap();
         assert_eq!(cancelled2.status, AgentTaskStatus::Cancelled);
+
+        // A task replaced by the tasks of its decomposition is dropped by cancelling it.
+        let t3 = tasks.create(Uuid::new_v4(), repo_id, "Task 3", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        tasks.claim(t3.id, "controller").await.unwrap();
+        tasks.block_for_decomposition(t3.id).await.unwrap();
+        let cancelled3 = tasks.cancel(t3.id).await.unwrap();
+        assert_eq!((cancelled3.status, cancelled3.blocked_reason), (AgentTaskStatus::Cancelled, None));
     }
 
     #[tokio::test]
@@ -1259,7 +1415,7 @@ mod tests {
         // Force the row back to `open` while the edge stays live -- the
         // exact drift the claim CAS exists to survive. Were claimability
         // read off the status column, this row would be handed out.
-        sqlx::query("UPDATE agent_task SET status = 'open' WHERE id = $1").bind(dependent.id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET status = 'open', blocked_reason = NULL WHERE id = $1").bind(dependent.id).execute(&pool).await.unwrap();
 
         let err = tasks.claim(dependent.id, "bob").await.unwrap_err();
         assert!(matches!(&err, Error::Conflict(m) if m.contains("blocking task(s) are not done")), "{err:?}");
