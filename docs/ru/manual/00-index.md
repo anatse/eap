@@ -47,13 +47,16 @@ MCP — с реестром инструментов, UI — с `web/src/App.tsx
 11. [ИИ-агенты и MCP](11-mcp-and-agents.md) — Agent Gateway, группы
     инструментов и получение актуальных схем, Agent Run, provenance,
     ограничения и взаимодействие с человеком.
+    Для настройки managed worker, моделей, профилей, runtime и skills
+    начните с [быстрого маршрута в главе 13](13-devops-and-deployment.md#с-чего-начать-настройку-агента).
     Демонстрационные use cases собраны в [сценариях агентной разработки](../AGENT_DEMO_SCENARIOS.md).
     Презентация продукта: [Markdown-deck](../product-presentation.md).
 12. [Администрирование и наблюдаемость](12-admin-and-observability.md) —
     аудит-лог, кластер, распределённая трассировка, дашборды.
 13. [DevOps: конфигурация и развёртывание](13-devops-and-deployment.md) —
+    [пошаговая настройка managed и внешних агентов](13-devops-and-deployment.md#с-чего-начать-настройку-агента),
     параметры сервера, фронтенда, managed-agent controller/worker, поставщиков
-    моделей, профилей, runtime, skills и внешних MCP-клиентов; локальный стенд,
+    моделей, профилей, runtime, skills и MCP-клиентов; локальный стенд,
     Compose, Kubernetes, persistent data, Kata и sizing.
 14. [Сценарий AI Programming](14-ai-programming.md) — доступные части
     диалога, уточнения, proposal, исполнения, ревью и границы текущего MVP.
