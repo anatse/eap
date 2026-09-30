@@ -9043,7 +9043,13 @@ rules:
         bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
         bind_and_invalidate(&state, common::OrgId::new(system_id), &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
         let agent = format!("Bearer {}", auth::pat::create_agent(&pool, &subject, "decl agent", None).await.unwrap().token);
+        let judge = state.clone();
         let app = build_app(state);
+        // ACI28 / REQ-ACI-022 (task 9.1): whether the platform vouches for a run's `verified_noop`.
+        let legitimate = |run_id: &str| {
+            let (judge, run_id) = (judge.clone(), run_id.parse::<Uuid>().unwrap());
+            async move { managed_job_intents::verified_noop_is_legitimate(&judge, repo_id, run_id).await.unwrap() }
+        };
         let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
             let app = app.clone();
             async move {
@@ -9085,16 +9091,31 @@ rules:
         assert_eq!(recorded_sha, base_sha, "the platform's own Check Run sits on the base SHA");
         assert_ne!(conclusion.as_deref(), Some("success"));
         assert!(jobs.lock().unwrap().iter().all(|(sha, _)| sha == &base_sha));
+        assert!(!legitimate(&run_id).await, "a declared check that fails on the base does not make a no-op legitimate");
 
         // The same check passing on the base: green (a legitimate no-op for the worker).
         *answer_log.lock().unwrap() = (true, "test answer_is_exact ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out\n");
-        let green = prove(grant, run_id, Some("validation:latest")).await;
+        let green = prove(grant, run_id.clone(), Some("validation:latest")).await;
         assert_eq!(green["result"]["structuredContent"]["checks"][0]["verdict"], "green", "{green}");
+        assert!(legitimate(&run_id).await, "the platform recorded the declared check green on the attempt's base: the no-op is legitimate");
+        // What ties the check to the attempt is the platform's own record that it proved the task on that commit.
+        sqlx::query("DELETE FROM agent_provenance WHERE agent_run_id = $1 AND action = 'prove_task_evidence'").bind(run_id.parse::<Uuid>().unwrap()).execute(&pool).await.unwrap();
+        assert!(!legitimate(&run_id).await, "a green Check Run alone, with no record that the platform proved this attempt's base, is not vouching");
 
         // 1.2: the declared filter matches no test and the Job exits 0 -- not green.
         let (empty_task, run_id, grant) = attempt("1.2").await;
         let empty = prove(grant.clone(), run_id.clone(), Some("validation:latest")).await;
         assert_eq!(empty["result"]["structuredContent"]["checks"][0]["verdict"], "no_tests", "{empty}");
+        assert!(!legitimate(&run_id).await, "a check that exited 0 without running a test is not green evidence");
+        // The worker cannot supply what only the platform may record: `acceptance/*` is closed to callers that report checks.
+        let forged_context = empty["result"]["structuredContent"]["checks"][0]["check_context"].as_str().unwrap().to_owned();
+        let forged = call(grant.clone(), "post_check_run", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "sha": base_sha, "context": forged_context, "status": "completed", "conclusion": "success",
+            "details_json": {"implementation_sha": base_sha, "scenario_key": forged_context.split('/').nth(1).unwrap(), "requirement_id": "REQ-DECL-002", "verification_context": "ci/decl/empty", "task_id": "empty",
+                             "logs": "test ghost ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"},
+        })).await;
+        assert!(forged["error"]["message"].as_str().is_some_and(|message| message.contains("reserved")), "a reported acceptance check must be refused: {forged}");
+        assert!(!legitimate(&run_id).await, "a refused report changes nothing");
         // Its chain stops for clarification, and only with the class that justifies it.
         for (class, accepted) in [("test_failed", false), ("evidence_invalid", true)] {
             let stopped = call(grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "failed", "summary": "the declared check ran no test", "outcome": "needs_clarification", "failure": {"class": class, "data": {}}})).await;
@@ -9106,10 +9127,39 @@ rules:
         // 1.3: its requirement declares nothing -- no check, no Job, path A.
         let jobs_before = jobs.lock().unwrap().len();
         let (_, run_id, grant) = attempt("1.3").await;
-        let none = prove(grant, run_id, None).await;
+        assert!(!legitimate(&run_id).await, "an attempt the platform never proved anything for has no legitimate no-op");
+        let none = prove(grant, run_id.clone(), None).await;
         let none = &none["result"]["structuredContent"];
         assert_eq!((none["checks"].as_array().map(Vec::len), none.get("invalid")), (Some(0), None), "{none}");
         assert_eq!(jobs.lock().unwrap().len(), jobs_before);
+        assert!(!legitimate(&run_id).await, "a task that declares no check has nothing the platform could have proved");
+    }
+
+    /// REQ-ACI-022: `acceptance/*` Check Runs are what the platform's own validation records, and a
+    /// verified no-op is judged by them, so the REST route that reports Check Runs refuses the prefix for
+    /// every caller -- while an ordinary context is still accepted.
+    #[tokio::test]
+    async fn the_rest_check_run_route_refuses_the_platform_only_acceptance_prefix() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Reserved Org", common::OrgSlug::new(format!("reserved_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("reserved-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let sha = "a".repeat(40);
+        let uri = format!("/repos/{repo_id}/commits/{sha}/check-runs");
+        let report = |context: &str| serde_json::json!({ "context": context, "status": "completed", "conclusion": "success", "details_json": {} });
+
+        let (status, body) = post_json_as(&app, Some(&alice), &uri, report("acceptance/abc/ci/x")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.as_str().is_some_and(|message| message.contains("reserved")), "{body}");
+        let (status, body) = post_json_as(&app, Some(&alice), &uri, report("ci/build")).await;
+        assert!(status.is_success(), "an ordinary context is still reportable: {status} {body}");
     }
 
     /// `agent-authored-proposal` task 4.1 (REQ-AAP-009): the run of an adopted task

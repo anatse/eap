@@ -6308,6 +6308,73 @@ pub struct ProveTaskEvidenceOutput {
     pub invalid: Option<String>,
 }
 
+/// The Check Run context prefix only the platform's own validation Job writes (REQ-ACI-022): what carries it
+/// is evidence the platform recorded. A caller who reports checks can never write under it.
+pub const ACCEPTANCE_CHECK_PREFIX: &str = "acceptance/";
+
+/// What one task declares to prove it: the scenario checks of the requirements its text names.
+pub enum DeclaredTaskChecks {
+    /// An ad-hoc task, or one naming no requirement or no required scenario: the attempt proves itself (path A).
+    Nothing,
+    Declared(Vec<spec::ScenarioTaskExecution>),
+    /// The declared checks cannot be resolved on the commit; the attempt ends as `evidence_invalid`.
+    Invalid(String),
+}
+
+/// The checks `task_id` declares, read from the change's delta and the repository's `.platform/tasks.yaml` at
+/// `sha` (ACI28 path B). One reading for the tool that runs them and for the server that later judges them.
+pub async fn declared_task_checks_at(
+    git_backend: &dyn GitBackend,
+    db_pool: &sqlx::PgPool,
+    repo_id: RepoId,
+    task_id: Uuid,
+    sha: &common::Oid,
+) -> Result<DeclaredTaskChecks, McpError> {
+    let linkage: Option<(String, String)> = sqlx::query_as(
+        "SELECT sc.slug, sct.text FROM agent_task t \
+         JOIN spec_change_task sct ON sct.id = t.spec_change_task_id \
+         JOIN spec_change sc ON sc.id = sct.spec_change_id \
+         WHERE t.id = $1 AND t.repo_id = $2",
+    )
+    .bind(task_id)
+    .bind(repo_id.as_uuid())
+    .fetch_optional(db_pool)
+    .await
+    .map_err(|e| McpError::internal_error(format!("failed to read the task's specification linkage: {e}"), None))?;
+    let Some((slug, task_text)) = linkage else { return Ok(DeclaredTaskChecks::Nothing) };
+    let requirement_ids = spec::requirement_ids_in(&task_text);
+    if requirement_ids.is_empty() || !spec::is_valid_slug(&slug) {
+        return Ok(DeclaredTaskChecks::Nothing);
+    }
+    let specs_dir = format!("openspec/changes/{slug}/specs");
+    let capabilities = match git_backend.list_tree(repo_id, sha.clone(), &specs_dir).await {
+        Ok(Some(entries)) => entries.into_iter().filter(|entry| entry.is_dir).map(|entry| entry.name).collect::<Vec<_>>(),
+        Ok(None) => Vec::new(),
+        Err(e) => return Err(McpError::internal_error(format!("failed to list {specs_dir}: {e}"), None)),
+    };
+    let task_graph = git_backend
+        .read_blob_at_path(repo_id, sha.clone(), ".platform/tasks.yaml")
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to read .platform/tasks.yaml: {e}"), None))?;
+    let mut declared = Vec::new();
+    for capability_id in capabilities {
+        let spec_path = format!("{specs_dir}/{capability_id}/spec.md");
+        let Some(bytes) = git_backend.read_blob_at_path(repo_id, sha.clone(), &spec_path).await.map_err(|e| McpError::internal_error(format!("failed to read {spec_path}: {e}"), None))? else {
+            continue;
+        };
+        let parsed = String::from_utf8(bytes).map_err(|e| e.to_string()).and_then(|text| spec::parse(&capability_id, &text).map_err(|e| e.to_string()));
+        let capability = match parsed {
+            Ok(capability) => capability,
+            Err(error) => return Ok(DeclaredTaskChecks::Invalid(format!("{spec_path} cannot be read as a specification: {error}"))),
+        };
+        match spec::declared_task_checks(&capability, task_graph.as_deref(), sha.as_str(), &requirement_ids) {
+            Ok(checks) => declared.extend(checks),
+            Err(error) => return Ok(DeclaredTaskChecks::Invalid(format!("{spec_path}: {error}"))),
+        }
+    }
+    Ok(if declared.is_empty() { DeclaredTaskChecks::Nothing } else { DeclaredTaskChecks::Declared(declared) })
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TransitionAgentRunParams {
     pub repo_id: Uuid,
@@ -8098,56 +8165,14 @@ impl AgentGateway {
         let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
         let mut output = ProveTaskEvidenceOutput { sha: sha.to_string(), checks: Vec::new(), invalid: None };
         let Some(task_id) = run.agent_task_id else { return Ok(Json(output)) };
-        let linkage: Option<(String, String)> = sqlx::query_as(
-            "SELECT sc.slug, sct.text FROM agent_task t \
-             JOIN spec_change_task sct ON sct.id = t.spec_change_task_id \
-             JOIN spec_change sc ON sc.id = sct.spec_change_id \
-             WHERE t.id = $1 AND t.repo_id = $2",
-        )
-        .bind(task_id)
-        .bind(repo_id.as_uuid())
-        .fetch_optional(&self.db_pool)
-        .await
-        .map_err(|e| McpError::internal_error(format!("failed to read the task's specification linkage: {e}"), None))?;
-        // An ad-hoc task, or one naming no requirement, declares nothing: the attempt proves itself (path A).
-        let Some((slug, task_text)) = linkage else { return Ok(Json(output)) };
-        let requirement_ids = spec::requirement_ids_in(&task_text);
-        if requirement_ids.is_empty() || !spec::is_valid_slug(&slug) {
-            return Ok(Json(output));
-        }
-        let specs_dir = format!("openspec/changes/{slug}/specs");
-        let capabilities = match self.git_backend.list_tree(repo_id, sha.clone(), &specs_dir).await {
-            Ok(Some(entries)) => entries.into_iter().filter(|entry| entry.is_dir).map(|entry| entry.name).collect::<Vec<_>>(),
-            Ok(None) => Vec::new(),
-            Err(e) => return Err(McpError::internal_error(format!("failed to list {specs_dir}: {e}"), None)),
-        };
-        let task_graph = self
-            .git_backend
-            .read_blob_at_path(repo_id, sha.clone(), ".platform/tasks.yaml")
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to read .platform/tasks.yaml: {e}"), None))?;
-        let mut declared = Vec::new();
-        for capability_id in capabilities {
-            let spec_path = format!("{specs_dir}/{capability_id}/spec.md");
-            let Some(bytes) = self.git_backend.read_blob_at_path(repo_id, sha.clone(), &spec_path).await.map_err(|e| McpError::internal_error(format!("failed to read {spec_path}: {e}"), None))? else {
-                continue;
-            };
-            let parsed = String::from_utf8(bytes).map_err(|e| e.to_string()).and_then(|text| spec::parse(&capability_id, &text).map_err(|e| e.to_string()));
-            let capability = match parsed {
-                Ok(capability) => capability,
-                Err(error) => {
-                    output.invalid = Some(format!("{spec_path} cannot be read as a specification: {error}"));
-                    return Ok(Json(output));
-                }
-            };
-            match spec::declared_task_checks(&capability, task_graph.as_deref(), sha.as_str(), &requirement_ids) {
-                Ok(checks) => declared.extend(checks),
-                Err(error) => {
-                    output.invalid = Some(format!("{spec_path}: {error}"));
-                    return Ok(Json(output));
-                }
+        let declared = match declared_task_checks_at(self.git_backend.as_ref(), &self.db_pool, repo_id, task_id, &sha).await? {
+            DeclaredTaskChecks::Declared(checks) => checks,
+            DeclaredTaskChecks::Nothing => return Ok(Json(output)),
+            DeclaredTaskChecks::Invalid(reason) => {
+                output.invalid = Some(reason);
+                return Ok(Json(output));
             }
-        }
+        };
         if declared.is_empty() {
             return Ok(Json(output));
         }
@@ -10659,6 +10684,9 @@ impl AgentGateway {
         let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
         if params.context.is_empty() {
             return Err(McpError::invalid_request("context must not be empty", None));
+        }
+        if params.context.starts_with(ACCEPTANCE_CHECK_PREFIX) {
+            return Err(McpError::invalid_request(format!("context {:?} is reserved: {ACCEPTANCE_CHECK_PREFIX}* is written only by the platform's own validation of a declared scenario check", params.context), None));
         }
         let status = CheckStatus::parse(&params.status)
             .map_err(|_| McpError::invalid_request(format!("unknown status {:?} (expected queued, in_progress, or completed)", params.status), None))?;

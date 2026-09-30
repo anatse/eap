@@ -160,6 +160,9 @@ pub async fn report_check_run(
     if req.context.is_empty() {
         return error_response(Error::InvalidInput("context must not be empty".to_string()));
     }
+    if req.context.starts_with(agentgw::ACCEPTANCE_CHECK_PREFIX) {
+        return error_response(Error::InvalidInput(format!("context {:?} is reserved: {}* is written only by the platform's own validation of a declared scenario check", req.context, agentgw::ACCEPTANCE_CHECK_PREFIX)));
+    }
     let status = match CheckStatus::parse(&req.status) {
         Ok(s) => s,
         Err(_) => return error_response(Error::InvalidInput(format!("unknown status {:?} (expected queued, in_progress, or completed)", req.status))),
