@@ -6,11 +6,13 @@ import {
   type AgentTaskInfo,
   type AgentRunInfo,
   type DependencyTaskInfo,
+  type TaskAttempt,
   cancelTask,
   claimTask,
   completeTask,
   createTask,
   deleteTask,
+  listTaskAttempts,
   listTaskBlocked,
   listTaskBlockers,
   listAgentRuns,
@@ -320,6 +322,7 @@ export function RepoTasksPage() {
                       </span>
                     )}
                     <AgentRunBadge repoId={repoId} task={task} run={latestRunByTask.get(task.id)} />
+                    {latestRunByTask.has(task.id) && <AttemptsBadge repoId={repoId} taskId={task.id} />}
                   </div>
                   {task.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p>}
                 </div>
@@ -430,6 +433,78 @@ function AgentRunBadge({ repoId, task, run }: { repoId: string; task: AgentTaskI
 /// обеих сторон... чужой репозиторий не читается в обход ACL"), so an
 /// empty result here is a real, visible gap, not silently treated as
 /// "no blockers" -- distinguished by its own message.
+/// REQ-ACI-005: every attempt of the task as one chain in `parent_run_id` order -- how each
+/// ended and the class the next attempt was taught from -- instead of unrelated run cards.
+/// Fetched on open, like the blockers.
+function AttemptsBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [chains, setChains] = useState<TaskAttempt[][] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open || chains !== null || error !== null) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await listTaskAttempts(repoId, taskId);
+        if (!cancelled) setChains(result);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, chains, error, repoId, taskId]);
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Badge variant="outline" className="cursor-pointer gap-1 text-xs">
+          <Activity className="size-3" />
+          {t("repo_tasks_page.attempts_badge")}
+        </Badge>
+      </PopoverTrigger>
+      <PopoverContent className="w-96">
+        <p className="mb-2 text-xs font-medium text-muted-foreground">{t("repo_tasks_page.attempts_title")}</p>
+        {error && <p className="text-xs text-destructive">{t("repo_tasks_page.attempts_load_error")}</p>}
+        {!error && chains === null && <p className="text-xs text-muted-foreground">{t("repo_tasks_page.attempts_loading")}</p>}
+        {!error && chains !== null && chains.length === 0 && <p className="text-xs text-muted-foreground">{t("repo_tasks_page.attempts_none")}</p>}
+        {!error &&
+          chains?.map((chain, chainIndex) => (
+            <div key={chain[0]?.id ?? chainIndex} className="mb-2 last:mb-0">
+              {chains.length > 1 && <p className="mb-1 text-xs text-muted-foreground">{t("repo_tasks_page.attempts_chain", { n: chainIndex + 1 })}</p>}
+              <ol className="flex flex-col gap-1.5">
+                {chain.map((attempt, index) => (
+                  <li key={attempt.id} className="text-xs">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="font-medium">{index + 1}.</span>
+                      <Badge variant={attempt.status === "failed" || attempt.status === "timed_out" ? "destructive" : "secondary"}>{t(`agent_activity_page.statuses.${attempt.status}`, attempt.status)}</Badge>
+                      {attempt.outcome && <span className="font-mono">{attempt.outcome}</span>}
+                      {attempt.failure && <Badge variant="outline" className="font-mono" title={JSON.stringify(attempt.failure.data)}>{attempt.failure.class}</Badge>}
+                      <Link className="ml-auto underline" to={`/repos/${repoId}/agent-activity?run=${encodeURIComponent(attempt.id)}`}>{t("repo_tasks_page.open_agent_run")}</Link>
+                    </div>
+                    <div className="text-muted-foreground">
+                      {[attempt.profile_id && `${attempt.profile_id} v${attempt.profile_version ?? "?"}`, attempt.model_id].filter(Boolean).join(" · ")}
+                    </div>
+                    {attempt.summary && <p className="line-clamp-3 whitespace-pre-wrap text-muted-foreground">{attempt.summary}</p>}
+                    {attempt.lesson && (
+                      <details className="mt-0.5">
+                        <summary className="cursor-pointer text-muted-foreground">{t("repo_tasks_page.attempts_lesson")}</summary>
+                        <p className="whitespace-pre-wrap">{attempt.lesson}</p>
+                      </details>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          ))}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 function BlockedByBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);

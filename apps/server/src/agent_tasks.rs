@@ -742,6 +742,133 @@ pub async fn list_task_blockers(State(state): State<AppState>, headers: HeaderMa
     }
 }
 
+/// One attempt of a task's chain (`agent-coding-iteration` REQ-ACI-005, ACI6):
+/// what it ran on, how it ended, and the platform's typed reason -- the class
+/// the next attempt was taught from (REQ-ACI-011), not the model's own words.
+#[derive(Debug, Serialize)]
+pub struct AttemptResponse {
+    pub id: Uuid,
+    pub parent_run_id: Option<Uuid>,
+    pub status: String,
+    pub outcome: Option<String>,
+    pub summary: Option<String>,
+    pub profile_id: Option<String>,
+    pub profile_version: Option<i32>,
+    pub model_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub failure: Option<AttemptFailureResponse>,
+    /// What the next attempt is told about this one: the worker's own wording of
+    /// the class and its evidence (`agent_controller_core::lesson`), not a copy.
+    pub lesson: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AttemptFailureResponse {
+    pub class: String,
+    pub data: serde_json::Value,
+}
+
+#[derive(sqlx::FromRow)]
+struct AttemptRow {
+    id: Uuid,
+    parent_run_id: Option<Uuid>,
+    status: String,
+    outcome: Option<String>,
+    summary: Option<String>,
+    profile_id: Option<String>,
+    profile_version: Option<i32>,
+    model_id: Option<String>,
+    created_at: DateTime<Utc>,
+    finished_at: Option<DateTime<Utc>>,
+    failure_class: Option<String>,
+    failure_data: Option<serde_json::Value>,
+}
+
+/// Every run of one task, as chains: each chain starts at a run whose parent is
+/// not a run of this task and follows `parent_run_id` from there, so an attempt
+/// sits after the attempt it continues even if the clock says otherwise. A task
+/// reopened by a person gets a new chain beside the old one, not appended to it.
+pub(crate) async fn task_attempt_chains(pool: &sqlx::PgPool, task_id: Uuid) -> sqlx::Result<Vec<Vec<AttemptResponse>>> {
+    let rows: Vec<AttemptRow> = sqlx::query_as(
+        "SELECT r.id, r.parent_run_id, r.status, r.outcome, r.summary, r.profile_id, r.profile_version, r.model_id,
+                r.created_at, r.finished_at, f.class AS failure_class, f.data AS failure_data
+           FROM agent_run r LEFT JOIN agent_run_failure f ON f.run_id = r.id
+          WHERE r.agent_task_id = $1
+          ORDER BY r.created_at, r.id",
+    )
+    .bind(task_id)
+    .fetch_all(pool)
+    .await?;
+    let attempts: Vec<AttemptResponse> = rows
+        .into_iter()
+        .map(|row| {
+            let failure = row.failure_class.map(|class| AttemptFailureResponse { class, data: row.failure_data.unwrap_or(serde_json::Value::Null) });
+            let lesson = failure.as_ref().and_then(|f| agent_controller_core::lesson::previous_attempt_block(&serde_json::json!({ "class": f.class, "data": f.data })));
+            AttemptResponse {
+            id: row.id,
+            parent_run_id: row.parent_run_id,
+            status: row.status,
+            outcome: row.outcome,
+            summary: row.summary,
+            profile_id: row.profile_id,
+            profile_version: row.profile_version,
+            model_id: row.model_id,
+            created_at: row.created_at,
+            finished_at: row.finished_at,
+            failure,
+            lesson,
+        }})
+        .collect();
+    Ok(chains_by_parent(attempts))
+}
+
+fn chains_by_parent(attempts: Vec<AttemptResponse>) -> Vec<Vec<AttemptResponse>> {
+    let ids: std::collections::HashSet<Uuid> = attempts.iter().map(|a| a.id).collect();
+    let mut children: std::collections::HashMap<Uuid, Vec<usize>> = std::collections::HashMap::new();
+    let mut roots = Vec::new();
+    for (index, attempt) in attempts.iter().enumerate() {
+        match attempt.parent_run_id.filter(|parent| ids.contains(parent)) {
+            Some(parent) => children.entry(parent).or_default().push(index),
+            None => roots.push(index),
+        }
+    }
+    let mut slots: Vec<Option<AttemptResponse>> = attempts.into_iter().map(Some).collect();
+    let mut chains = Vec::new();
+    for root in roots {
+        let mut chain = Vec::new();
+        let mut stack = vec![root];
+        while let Some(index) = stack.pop() {
+            let Some(attempt) = slots[index].take() else { continue };
+            // Children in creation order; a second child of one attempt (not expected
+            // from the retry ledger) still shows, right after its sibling.
+            if let Some(next) = children.get(&attempt.id) {
+                stack.extend(next.iter().rev());
+            }
+            chain.push(attempt);
+        }
+        chains.push(chain);
+    }
+    chains
+}
+
+/// `GET /repos/{id}/tasks/{task_id}/attempts` -- `read`. The task's attempt
+/// chains in `parent_run_id` order (REQ-ACI-005): one view of the whole chain
+/// instead of unrelated run cards.
+pub async fn list_task_attempts(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    match task_attempt_chains(&state.db_pool, task_id).await {
+        Ok(chains) => Json(serde_json::json!({ "task_id": task_id, "chains": chains })).into_response(),
+        Err(e) => error_response(Error::Other(e.to_string())),
+    }
+}
+
 /// `GET /repos/{id}/tasks/{task_id}/blocked` -- `read`. What `task_id`
 /// is holding up -- the reverse direction, so a dependency is visible
 /// from both ends (task 1.3's own DoD), not only from the task that
@@ -758,5 +885,61 @@ pub async fn list_task_blocked(State(state): State<AppState>, headers: HeaderMap
     match state.agent_tasks.list_blocked_by(task_id).await {
         Ok(blocked) => Json(filter_readable(&state, &claims, repo_id, blocked).await).into_response(),
         Err(e) => error_response(e),
+    }
+}
+
+#[cfg(test)]
+mod attempt_chain_tests {
+    use super::*;
+    use metadata::{AgentRunRepository, AgentRunStatus, AgentRunUsageReport, AgentTaskRepository, NewAgentRun, PostgresAgentRunRepository, PostgresAgentTaskRepository};
+
+    async fn run(runs: &PostgresAgentRunRepository, repo_id: RepoId, task_id: Uuid, parent: Option<Uuid>, class: Option<&str>) -> Uuid {
+        let id = Uuid::new_v4();
+        runs.create(NewAgentRun {
+            id, repo_id, system_id: None, spec_change_id: None, agent_task_id: Some(task_id), repository_change_id: None,
+            parent_run_id: parent, subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
+            provider: None, model_id: Some("m".into()), profile_id: Some("p".into()), profile_version: Some(1),
+            deployment_id: None, deployment_version: None, model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap();
+        if let Some(class) = class {
+            runs.transition(id, "controller", AgentRunStatus::Failed, Some("attempt failed"), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
+            runs.record_failure(id, "controller", class, &serde_json::json!({"n": 1})).await.unwrap();
+        }
+        id
+    }
+
+    /// REQ-ACI-005: the chain reads in `parent_run_id` order even when the clock
+    /// disagrees, carries each attempt's class, and a later chain of the same task
+    /// (after a person reopened it) stands beside the first one, not inside it.
+    #[tokio::test]
+    async fn a_tasks_attempts_read_as_chains_in_parent_order() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("attempts-{repo_id}")).bind(format!("/tmp/attempts-{repo_id}"))
+            .execute(&pool).await.unwrap();
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let task = tasks.create(Uuid::new_v4(), repo_id, "chain", "", metadata::AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let other = tasks.create(Uuid::new_v4(), repo_id, "other", "", metadata::AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let runs = PostgresAgentRunRepository::new(pool.clone());
+        let first = run(&runs, repo_id, task.id, None, Some("plan_invalid")).await;
+        let second = run(&runs, repo_id, task.id, Some(first), Some("compile_error")).await;
+        let third = run(&runs, repo_id, task.id, Some(second), None).await;
+        let reopened = run(&runs, repo_id, task.id, None, Some("task_too_large")).await;
+        run(&runs, repo_id, other.id, None, Some("no_edit")).await;
+        // The clock says the third attempt came before the second one; the chain must not.
+        sqlx::query("UPDATE agent_run SET created_at = created_at - interval '1 hour' WHERE id = $1").bind(third).execute(&pool).await.unwrap();
+
+        let chains = task_attempt_chains(&pool, task.id).await.unwrap();
+        let ids: Vec<Vec<Uuid>> = chains.iter().map(|chain| chain.iter().map(|a| a.id).collect()).collect();
+        assert_eq!(ids, vec![vec![first, second, third], vec![reopened]]);
+        let classes: Vec<Option<&str>> = chains[0].iter().map(|a| a.failure.as_ref().map(|f| f.class.as_str())).collect();
+        assert_eq!(classes, vec![Some("plan_invalid"), Some("compile_error"), None]);
+        assert_eq!(chains[0][1].failure.as_ref().unwrap().data, serde_json::json!({"n": 1}));
+        assert_eq!(chains[1][0].failure.as_ref().unwrap().class, "task_too_large");
+        // The lesson is the one the next attempt is given, worded from the class.
+        let lesson = chains[0][0].lesson.as_deref().unwrap_or_default();
+        assert!(lesson.starts_with("The previous attempt of this task failed (class plan_invalid)."), "{lesson}");
+        assert!(chains[0][2].lesson.is_none(), "an attempt without a failure teaches nothing");
     }
 }

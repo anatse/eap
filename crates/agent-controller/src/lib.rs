@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod lesson;
 pub mod openai_stream;
 pub mod plan;
 pub mod propose;

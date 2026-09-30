@@ -1299,6 +1299,31 @@ async function taskAction(repoId: string, taskId: string, action: "claim" | "rel
   return (await res.json()) as AgentTaskInfo;
 }
 
+/// One attempt of a task's chain (agent-coding-iteration REQ-ACI-005): how it ran and
+/// ended, and the platform's typed failure class with its evidence.
+export interface TaskAttempt {
+  id: string;
+  parent_run_id: string | null;
+  status: string;
+  outcome: string | null;
+  summary: string | null;
+  profile_id: string | null;
+  profile_version: number | null;
+  model_id: string | null;
+  created_at: string;
+  finished_at: string | null;
+  failure: { class: string; data: unknown } | null;
+  /// What the next attempt was told about this one, in the worker's own wording.
+  lesson: string | null;
+}
+
+/// The task's attempt chains in `parent_run_id` order; a chain started after a person
+/// reopened the task is a separate chain.
+export async function listTaskAttempts(repoId: string, taskId: string): Promise<TaskAttempt[][]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/tasks/${taskId}/attempts`), "GET task attempts");
+  return ((await res.json()) as { chains: TaskAttempt[][] }).chains;
+}
+
 export const claimTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "claim");
 export const releaseTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "release");
 export const completeTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "complete");

@@ -1412,6 +1412,7 @@ fn build_app(state: AppState) -> Router {
             axum::routing::delete(agent_tasks::remove_task_dependency),
         )
         .route("/repos/{id}/tasks/{task_id}/blocked", get(agent_tasks::list_task_blocked))
+        .route("/repos/{id}/tasks/{task_id}/attempts", get(agent_tasks::list_task_attempts))
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
         .route("/agent-catalog", get(agent_catalog::get))
         .route("/orgs/{id}/model-catalog", get(model_catalog::list).post(model_catalog::create))
