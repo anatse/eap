@@ -1,5 +1,40 @@
 # 13. DevOps: конфигурация и варианты развёртывания
 
+## С чего начать настройку агента
+
+В этой главе описаны два разных способа работы с агентом. Сначала выберите
+нужный сценарий — настройки у них не взаимозаменяемы:
+
+| Что нужно | Где настраивать | Перейти к |
+|---|---|---|
+| Контроллер платформы сам создаёт Kubernetes Job для задачи | Каталог организации: Provider → Deployment → Agent profile → Runtime → Assignment; затем очередь задач репозитория | [Пошаговая настройка managed worker](#1312-поставщики-модели-профили-агента-runtime-и-skills) |
+| Внешняя модель (Ollama, OpenAI API или совместимый gateway) используется внутри Job | Provider и Deployment в том же каталоге; URL должен быть достижим именно из worker Pod | [Примеры Provider и Deployment](#локальная-модель-или-облачный-api--managed-worker) |
+| Человек запускает Claude Code/Codex и подключает инструменты платформы | MCP endpoint `/mcp` и отдельный ограниченный PAT; profile/runtime каталога не используются | [Внешние MCP-клиенты](#внешний-агент-claude-code-и-codex-через-mcp) |
+| ChatGPT подключается как MCP app | Нужны доступный по HTTPS endpoint и OAuth для пользовательской авторизации; текущий MCP принимает PAT, OAuth discovery/flow платформой не реализованы | [Ограничения ChatGPT](#chatgpt-текущая-граница-интеграции) |
+
+### Схема managed worker
+
+```text
+Provider (URL + ссылка на secret)
+  → Deployment (model ID + совместимый протокол + skills)
+  → Agent profile (образ worker + ресурсы + изоляция)
+  → Runtime (роль explore/coding/propose связывает profile и deployment)
+  → Assignment (где profile разрешён)
+  → задача/intent → controller → Kubernetes Job → Agent Run
+```
+
+Быстрый практический порядок: создайте Provider и сохраните credential;
+добавьте Deployment выключенным, выполните **Verify** и включите только после
+успеха; создайте готовый Agent profile с digest worker image; свяжите нужную
+роль через Runtime; добавьте разрешающий Assignment; запустите тестовую задачу
+и проверьте Agent Run и логи Job. Весь каталог находится на странице
+`/orgs/:orgId/models`; для изменения каталога нужен `Admin` организации.
+Точные поля, JSON примеры и ограничения приведены в подразделе 13.1.2.
+
+Для внешнего клиента сначала настройте и проверьте MCP grant по разделу
+[11.1–11.2](11-mcp-and-agents.md#111-подключение-и-аутентификация). Этот PAT
+не является credential модели и не выдаёт разрешение на запуск managed Job.
+
 ### Ноутбук и частая смена Wi-Fi
 
 Локальный single-node kubeadm-кластер dev-стенда нельзя привязывать к DHCP-
@@ -331,6 +366,18 @@ ConfigMap/Secrets и перезапускает Deployment; новые знач�
 | Assignment | Где профиль разрешён или запрещён | организация или конкретный repo |
 | Skillset | Версионируемые заметки и список имён MCP tools для моделей | общий набор `rust-review` |
 
+Слова «скилл» используются здесь для разных механизмов — не смешивайте их:
+
+| Механизм | Где хранится | Как влияет |
+|---|---|---|
+| `Deployment.skills` / Skillset | Организационный model catalog | Формирует подсказки и список MCP tools, которые показываются модели внутри managed Job. Это не разрешение на вызов: фактический список сужают ACL, grant и policy. |
+| `AgentTask.skill_tags` | Задача репозитория | Метки для harness/controller, например `coding` или `review`; сервер проверяет только формат метки и сам не загружает по ней файл skill. |
+| Skills внешнего Claude/Codex | Конфигурация и файлы самого клиента | Загружаются клиентом по его правилам. Платформа не синхронизирует их с Skillset каталога. |
+
+Изменение моделей, профиля или Skillset каталога не перенастраивает внешний
+Claude Code/Codex и не меняет MCP grant. Внешний клиент получает только MCP
+tools, разрешённые его токену и ACL.
+
 Пример настройки из UI:
 
 1. В **Providers** добавьте endpoint. Пример тела сущности для облачного
@@ -395,7 +442,11 @@ ConfigMap/Secrets и перезапускает Deployment; новые знач�
    service account, CPU/RAM limits и deadline. Профиль с `isolation: "kata"`
    требует реально доступный Kata runtime; он не должен незаметно
    понижаться до обычного контейнера. `ready` — операторский readiness gate,
-   не результат проверки модели. Форма, которую сохраняет страница:
+   не результат проверки модели. В профиле также задаются пределы итераций:
+   `max_attempts` (по умолчанию 3), `escalation_depth` (0 или 1, по умолчанию
+   1) и `advisor_consultations_per_attempt` (по умолчанию 1). Роль профиля
+   отдельно назначается Runtime (`explore`, `coding` или `propose`); профиль
+   сам по себе роль не выбирает. Форма, которую сохраняет страница:
 
    ```json
    {
@@ -409,7 +460,10 @@ ConfigMap/Secrets и перезапускает Deployment; новые знач�
      "service_account": "managed-agent-worker",
      "cpu_limit": "2",
      "memory_limit": "8Gi",
-     "deadline_seconds": 1800
+     "deadline_seconds": 1800,
+     "max_attempts": 3,
+     "escalation_depth": 1,
+     "advisor_consultations_per_attempt": 1
    }
    ```
 5. В **Runtimes** свяжите точную версию профиля с ролью `coding`, `explore` или
@@ -432,6 +486,26 @@ ConfigMap/Secrets и перезапускает Deployment; новые знач�
    репозиторию; при необходимости добавьте более узкий `deny`. Assignment не
    выдаёт ACL к репозиторию — права платформы и run policy проверяются отдельно.
    Подбор учитывает capabilities, готовность, isolation и лимиты.
+
+   Например, разрешить coding-профиль одному репозиторию:
+
+   ```json
+   {
+     "profile_id": "coding-worker",
+     "profile_version": 1,
+     "scope": {"kind": "repository", "repo_id": "<repository UUID>"},
+     "effect": "allow",
+     "enabled": true
+   }
+   ```
+
+После настройки запустите задачу и проверьте, что появился Agent Run с
+ожидаемыми `profile_id`, `profile_version`, `deployment_id` и ролью. Если
+профиль не выбран, сначала проверьте: профиль `ready`, deployment `enabled`
+и verified, Runtime включён для нужной роли, Assignment разрешает именно
+этот repository/org, а capabilities задачи входят в capabilities профиля.
+Детали исключения controller видны в сообщении `NoEligibleProfile`/логах
+reconcile.
 
 Skillset содержит, например, `notes: "Для Rust сначала проверьте..."` и
 `tools: ["mcp__get_file_content", "mcp__get_repo_tree"]`. Имена сверяются с
@@ -460,11 +534,12 @@ Job'а, поддерживает нужный формат tool calls и про�
 совместимый endpoint, Deployment содержит точный model ID, API key хранится
 как секрет. Совместимость с Anthropic API напрямую не предполагается: нужен
 OpenAI-compatible gateway/adapter и успешная проверка вызова инструментов.
-Нативные Claude Code/ChatGPT/Codex, подключённые к платформе по MCP, — другой
-вид внешнего агента: они не становятся managed-worker Deployment и не
-настраиваются этими профилями.
+Нативные Claude Code/Codex, подключённые к платформе по MCP, — другой вид
+внешнего агента: они не становятся managed-worker Deployment и не
+настраиваются этими профилями. ChatGPT UI потребует OAuth-поддержку платформы;
+текущая граница описана ниже.
 
-#### Внешний агент: Codex, Claude и ChatGPT через MCP
+#### Внешний агент: Claude Code и Codex через MCP
 
 Для внешнего клиента выпустите отдельный минимально ограниченный PAT:
 укажите `repo_ids`, `tool_allowlist` и при необходимости `path_globs`.
@@ -492,38 +567,82 @@ self-signed сертификатом; для доверенного HTTPS зад
 пользовательский конфиг правами `0600`, не коммитьте его и не вставляйте PAT
 в аргументы процесса.
 
-Claude Code можно подключить как stdio server, указав `python3`, путь к bridge
-и env `EGP_MCP_URL`, `EGP_MCP_BEARER_TOKEN`:
+Claude Code умеет подключаться к Streamable HTTP напрямую. Для доверенного
+HTTPS endpoint используйте transport `http` и заголовок Bearer. Выдайте
+отдельный короткоживущий PAT с минимальными `repo_ids` и `tool_allowlist`;
+значение переменной окружения подставится shell-командой и будет сохранено в
+локальной конфигурации Claude, поэтому не используйте долгоживущий PAT:
 
-```sh
-claude mcp add-json enterprise-git-platform \
-  '{"type":"stdio","command":"python3","args":["/path/to/EnterpriseGitPlatform/demo/mcp_stdio_bridge.py"],"env":{"EGP_MCP_URL":"https://localhost:5173/api/mcp","EGP_MCP_BEARER_TOKEN":"<PAT>","EGP_MCP_INSECURE_TLS":"true"}}'
+```bash
+export EGP_MCP_PAT='<короткоживущий PAT>'
+claude mcp add --transport http --scope user \
+  enterprise-git-platform https://git.example.com/mcp \
+  --header "Authorization: Bearer ${EGP_MCP_PAT}"
+claude mcp list
 ```
 
-Команда записывает PAT в пользовательскую конфигурацию Claude, а буквальный
-секрет в командной строке также может попасть в shell history и список
-процессов. Поэтому `<PAT>` — заглушка, не вставляйте туда долговременный
-секрет: используйте отдельный короткоживущий PAT с минимальным allowlist,
-защищённый конфиг с правами `0600` и ротируйте токен, если он попал в
-историю/логи. При ротации обновите конфигурацию.
-Проверьте соединение командой `claude mcp list`/`/mcp`. Для удалённого HTTPS используйте MCP transport `http`
-(см. [официальное руководство Claude Code](https://code.claude.com/docs/en/mcp)),
-если клиент умеет передать Bearer header. В Claude Desktop remote connector
-добавляется в Settings → Connectors; локальный bridge настраивается как local
-MCP server. UI и доступность зависят от редакции/версии клиента.
+Более безопасный вариант в актуальном Claude Code — хранить токен в локальном
+секрет-хранилище, а в конфигурации оставить `headersHelper`. Helper должен
+выводить JSON объект заголовков и получать короткий токен из секрет-хранилища:
 
-ChatGPT developer-mode MCP app (см. [официальный quickstart](https://developers.openai.com/plugins/build/app-quickstart)) требует endpoint, доступный из ChatGPT по HTTPS:
-локальный `localhost` с ноутбука недоступен. Нужен защищённый публичный HTTPS
-Ingress либо private MCP tunnel. `/mcp` платформы требует Bearer PAT; не
-публикуйте сервер без TLS и не отключайте авторизацию. Developer mode,
-credentials flow и поддержка Bearer auth зависят от workspace. Если клиентский
-экран не передаёт статический Bearer PAT, используйте Responses API MCP client
-с authorization либо поддерживаемый bridge/tunnel; не открывайте анонимный
-доступ к рабочему серверу.
+```json
+{
+  "mcpServers": {
+    "enterprise-git-platform": {
+      "type": "http",
+      "url": "https://git.example.com/mcp",
+      "headersHelper": "/usr/local/bin/egp-mcp-auth-headers"
+    }
+  }
+}
+```
+
+Добавьте запись командой `claude mcp add-json` в user scope или поместите её
+в пользовательскую конфигурацию Claude Code. Подробности транспорта и
+`headersHelper` зависят от версии клиента — см. [официальное руководство
+Claude Code MCP](https://code.claude.com/docs/en/mcp). Для локального
+self-signed dev endpoint можно оставить stdio bridge
+`demo/mcp_stdio_bridge.py` из примера Codex выше и поставить
+`EGP_MCP_INSECURE_TLS=true`; не используйте отключённую проверку TLS вне
+локального стенда. Claude Desktop и Claude Code используют разные места
+хранения настроек; сверяйтесь с документацией выбранного клиента.
+В Claude Code проверьте `/mcp`, затем попросите вызвать
+`get_working_agreement` для repository ID: это подтверждает подключение,
+аутентификацию и доступ к нужному репозиторию.
+
+#### ChatGPT: текущая граница интеграции
+
+В текущей версии платформы MCP `/mcp` принимает платформенный PAT в заголовке
+`Authorization: Bearer ...`; OAuth 2.1 discovery и пользовательский OAuth
+flow для MCP не реализованы. ChatGPT custom MCP apps требуют выбрать
+поддерживаемый механизм аутентификации, а для защищённого пользовательского
+доступа OpenAI описывает OAuth 2.1; произвольный PAT клиента передать нельзя.
+Поэтому **прямое подключение ChatGPT к защищённому MCP платформы сейчас не
+поддерживается**. Не обходите это выключением авторизации или созданием
+анонимного endpoint.
+
+Когда платформа добавит OAuth для MCP, настройка в ChatGPT будет выглядеть
+так: администратор включает Developer mode; затем открыть **Settings → Apps →
+Create**, указать `https://<публичный-host>/mcp`, выбрать OAuth, пройти
+авторизацию и проверить обнаруженный список tools. Названия пунктов и
+доступность Developer mode зависят от тарифа/workspace (сейчас custom MCP
+apps доступны на Business, Enterprise и Edu); см. [официальное
+руководство OpenAI по подключению и тестированию MCP
+app](https://developers.openai.com/plugins/deploy/connect-chatgpt) и
+[требования к OAuth](https://developers.openai.com/plugins/build/auth).
+
+Пока OAuth не реализован, OpenAI-модель можно использовать **внутри managed
+worker** через Provider с `https://api.openai.com/v1`, API key и точным model
+ID (см. предыдущий подраздел); это не подключает пользовательский ChatGPT
+к репозиторию. Внешний собственный клиент на OpenAI Responses API также может
+вызывать remote MCP с Bearer token на своей серверной стороне, но это уже
+самостоятельное приложение с собственным хранением PAT и политикой доступа,
+не настройка ChatGPT UI.
 
 Profile организации и MCP PAT — разные уровни. Profile выбирает controller
-для управляемого Job; внешний Claude/ChatGPT/Codex действует как MCP caller и
-ограничивается PAT, обычными ACL и policy. `AGENTS.md`, Codex `config.toml`,
+для управляемого Job; внешний Claude/Codex действует как MCP caller и
+ограничивается PAT, обычными ACL и policy. Подключение ChatGPT UI появится
+только после поддержки OAuth на платформе. `AGENTS.md`, Codex `config.toml`,
 Claude `CLAUDE.md`/settings, MCP server config и skills клиента принадлежат
 самому внешнему агенту и не загружаются автоматически в каталог платформы.
 Platform Skillsets/model skills — отдельные подсказки managed worker; не
