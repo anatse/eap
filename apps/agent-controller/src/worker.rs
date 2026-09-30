@@ -2817,6 +2817,48 @@ mod tests {
         assert_eq!(seen, [true, false, true], "the third attempt, after compile_error again, takes the compiler variant again: no rotation");
     }
 
+    /// REQ-ACI-003/020, task 8.5: the variant a stage takes comes from that stage's own list of the process
+    /// the profile names, along the whole path the platform uses -- catalog feed, the profile's
+    /// `process_ref`, the document the Job carries, the worker's reading of it -- and not from the
+    /// deployment's common skills profile, which stays in the worker's config beside it.
+    #[tokio::test]
+    async fn a_stage_variant_comes_from_the_stage_list_not_the_deployments_common_skill() {
+        use agent_controller_core::{stages::run_stages, DispatchCatalog, ProcessDefinition, ProcessStage, ProcessStageKind::Model};
+        let edit = ProcessStage {
+            name: "edit".into(), kind: Model, skills: vec!["edit".into(), "edit-compiler".into()], tools: Vec::new(),
+            variants: [("compile_error".to_owned(), "edit-compiler".to_owned())].into(),
+            notes: [("edit-compiler".to_owned(), "STAGE-LIST-VARIANT".to_owned())].into(),
+        };
+        let process = ProcessDefinition { id: "weak-model-cycle".into(), version: 4, stages: vec![edit] };
+        let profile: agent_controller_core::AgentProfile = serde_json::from_value(json!({
+            "id": "coding", "version": 1, "ready": true, "capabilities": [], "allowed_tools": [], "isolation": "standard",
+            "image_digest": "registry.example/agent@sha256:abc", "service_account": "agent-runner", "cpu_limit": "100m",
+            "memory_limit": "256Mi", "deadline_seconds": 60, "process_ref": "weak-model-cycle"
+        })).unwrap();
+        // The controller's feed, as it travels, and what the controller sends the Job for this profile.
+        let feed = serde_json::to_string(&DispatchCatalog { processes: vec![process.clone()], ..Default::default() }).unwrap();
+        let resolved = DispatchCatalog::from_json(feed.as_bytes()).unwrap().process_for(&profile).into_owned();
+        let given = super::parse_process(&serde_json::to_string(&resolved).unwrap()).unwrap().expect("the document reaches the worker");
+        assert_eq!(given, process);
+
+        let workspace = unique_workspace("stage-list-variant");
+        fs::create_dir_all(&workspace).unwrap();
+        let (url, _hits) = mock_model(vec!["nothing more to do".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.config.process = Some(given);
+        worker.config.skills = super::skills::parse_skills_profile(r#"{"max_chars": 4000, "form": "json-call", "notes": "DEPLOYMENT-COMMON-NOTES"}"#).unwrap();
+        worker.previous_failure = Some(PreviousFailure { class: "compile_error".into(), run_id: "previous".into() });
+        let walked = worker.process();
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+
+        run_stages(&walked, &mut host).await.unwrap();
+
+        let handed = host.messages.iter().map(|m| m["content"].to_string()).collect::<Vec<_>>().join("\n");
+        assert!(handed.contains("STAGE-LIST-VARIANT"), "after compile_error the stage takes the variant its own list assigns: {handed}");
+        assert!(!handed.contains("DEPLOYMENT-COMMON-NOTES"), "the deployment's common skill is not the stage's variant: {handed}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     /// REQ-ACI-018: the worker walks the process the controller resolved, not a copy of its own. A
     /// document that adds a stage the release never heard of runs it (visibly skipped here: no skill of
     /// its own), and one that cannot be read stops the worker at start.
