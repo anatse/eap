@@ -804,9 +804,7 @@ impl KubernetesJobClient {
                 }
             }
             Err(error) if is_not_found(&error) => {
-                let grant_token = grant_token.ok_or_else(|| anyhow::anyhow!(
-                    "managed Agent Run grant Secret is missing after controller restart"
-                ))?;
+                let grant_token = grant_token.ok_or_else(|| anyhow::Error::new(GrantLostAfterRestart))?;
                 if grant_token.trim().is_empty() {
                     anyhow::bail!("managed Agent Run did not return a grant token");
                 }
@@ -2172,6 +2170,60 @@ async fn recover_lost_managed_job(
     Ok(true)
 }
 
+/// A run's grant token exists only in the response that created the run. A controller restarted
+/// between creating the run and creating its Job has neither the token nor its Secret, so that Job
+/// can never start.
+#[derive(Debug)]
+struct GrantLostAfterRestart;
+
+impl std::fmt::Display for GrantLostAfterRestart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "managed Agent Run grant Secret is missing after controller restart")
+    }
+}
+
+impl std::error::Error for GrantLostAfterRestart {}
+
+/// An intent whose run exists but whose Job does not stays due only while that run can still start.
+/// A run that already ended, or whose grant was lost with a controller restart, ends the intent
+/// visibly instead of holding the profile's capacity on every sweep (live stand 2026-09-30).
+/// Returns whether the intent was ended.
+async fn end_intent_whose_run_cannot_start(
+    client: &PlatformTaskClient,
+    intent: &ManagedJobIntent,
+    run_id: &str,
+    create_error: Option<&anyhow::Error>,
+) -> anyhow::Result<bool> {
+    if create_error.is_some_and(|error| error.downcast_ref::<GrantLostAfterRestart>().is_some()) {
+        client
+            .transition_agent_run(
+                &intent.repo_id,
+                run_id,
+                "cancelled",
+                "the controller restarted after creating this run and before its Job; the run's grant token cannot be recovered",
+                "grant_lost",
+            )
+            .await?;
+        client
+            .update_managed_intent(
+                &intent.repo_id,
+                &intent.id,
+                "blocked",
+                Some(run_id),
+                Some("the Agent Run's grant was lost with a controller restart before its Job was created; the run is cancelled"),
+            )
+            .await?;
+        return Ok(true);
+    }
+    let run = client.agent_run_status(&intent.repo_id, run_id).await?;
+    if is_terminal_agent_run(&run.status) {
+        let reason = format!("Agent Run {run_id} ended ({}) before its Job was created", run.status);
+        client.update_managed_intent(&intent.repo_id, &intent.id, "blocked", Some(run_id), Some(&reason)).await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 async fn reconcile_managed_intents(
     client: &PlatformTaskClient,
     kubernetes: &KubernetesJobClient,
@@ -2297,6 +2349,19 @@ async fn reconcile_managed_intents(
 
         let (run_id, grant_token, task_id, repository_change_id, task_prompt) =
             if let Some(run_id) = intent.run_id.clone() {
+            match end_intent_whose_run_cannot_start(client, &intent, &run_id, None).await {
+                Ok(true) => {
+                    tracing::warn!(intent_id = %intent.id, %run_id, "managed intent ended: its Agent Run finished before its Job was created");
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    metrics.set_state(ControllerState::Waiting);
+                    metrics.blocked();
+                    tracing::warn!(intent_id = %intent.id, %run_id, %error, "managed intent reconciliation could not read its Agent Run");
+                    continue;
+                }
+            }
             let task = match client.task_details(&intent.repo_id, &intent.task_id).await {
                 Ok(task) => task,
                 Err(error) => {
@@ -2436,6 +2501,13 @@ async fn reconcile_managed_intents(
             Err(error) => {
                 metrics.set_state(ControllerState::Waiting);
                 metrics.blocked();
+                if error.downcast_ref::<GrantLostAfterRestart>().is_some() {
+                    match end_intent_whose_run_cannot_start(client, &intent, &run_id, Some(&error)).await {
+                        Ok(_) => tracing::warn!(intent_id = %intent.id, %run_id, "managed intent ended: its Agent Run grant was lost with a controller restart; the run is cancelled"),
+                        Err(end_error) => tracing::warn!(intent_id = %intent.id, %run_id, %end_error, "a managed intent with a lost grant could not be ended"),
+                    }
+                    continue;
+                }
                 let error_text = error.to_string();
                 let _ = client
                     .update_managed_intent(
@@ -3300,6 +3372,47 @@ mod tests {
         };
         let offered = escalation_candidate(&client, &catalog, &retry).await.unwrap();
         assert_eq!(offered.map(|(id, version, _)| (id, version)), Some(("strong".to_owned(), 1)));
+    }
+
+    const INTENT: &str = r#"{"id":"i","repo_id":"r","task_id":"t","dedup_key":"d","operation_key":"o","profile_id":"p","profile_version":1,"attempt":1,"run_id":"run-1","state":"blocked","last_error":"x"}"#;
+
+    fn intent_with_run() -> ManagedJobIntent {
+        serde_json::from_str(&INTENT.replace(r#""state":"blocked""#, r#""state":"run_created""#)).unwrap()
+    }
+
+    /// Live stand 2026-09-30: a run created two minutes before a controller restart never got its
+    /// Job; its grant token exists only in the response that created the run, so every sweep failed
+    /// with "grant Secret is missing" and the intent held the profile's only slot -- even after a
+    /// person cancelled the run. A run that already ended ends its intent visibly.
+    #[tokio::test]
+    async fn an_intent_whose_run_already_ended_is_blocked_instead_of_retried_forever() {
+        let (base, seen) = recording_platform(vec![
+            ("GET /repos/r/agent-runs/run-1", "200 OK", r#"{"status":"cancelled","outcome":"cancelled"}"#),
+            ("POST /repos/r/managed-job-intents/i", "200 OK", INTENT),
+        ]).await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        assert!(end_intent_whose_run_cannot_start(&client, &intent_with_run(), "run-1", None).await.unwrap());
+        assert!(seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/managed-job-intents/i"), "{:?}", seen.lock().unwrap());
+
+        let (base, seen) = recording_platform(vec![("GET /repos/r/agent-runs/run-1", "200 OK", r#"{"status":"created"}"#)]).await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        assert!(!end_intent_whose_run_cannot_start(&client, &intent_with_run(), "run-1", None).await.unwrap(), "a run that can still start keeps its intent due");
+        assert!(!seen.lock().unwrap().iter().any(|r| r.starts_with("POST")), "{:?}", seen.lock().unwrap());
+    }
+
+    /// The lost grant itself: the run is cancelled and the intent blocked, so the slot is freed on
+    /// the sweep that finds the loss rather than never.
+    #[tokio::test]
+    async fn a_run_whose_grant_was_lost_with_a_restart_is_cancelled_and_its_intent_blocked() {
+        let (base, seen) = recording_platform(vec![
+            ("POST /repos/r/agent-runs/run-1/transition", "200 OK", "{}"),
+            ("POST /repos/r/managed-job-intents/i", "200 OK", INTENT),
+        ]).await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let lost = anyhow::Error::new(GrantLostAfterRestart).context("create managed Job");
+        assert!(end_intent_whose_run_cannot_start(&client, &intent_with_run(), "run-1", Some(&lost)).await.unwrap());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, vec!["POST /repos/r/agent-runs/run-1/transition".to_owned(), "POST /repos/r/managed-job-intents/i".to_owned()]);
     }
 
     #[tokio::test]
