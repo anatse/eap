@@ -61,13 +61,14 @@ mod tests {
 
     /// The restated `4-P1` (§4.1 of the correction doc): a real WASM
     /// dialect adapter and the built-in `properties` dialect produce the
-    /// identical `ConfigDocument` for the identical bytes — proven
-    /// against `web/.env.development`, a real file already committed to
-    /// this repo, not a fabricated fixture.
+    /// identical `ConfigDocument` for the identical bytes — proven against
+    /// the web client's development settings. `web/.env.development` itself
+    /// is ignored by `web/.gitignore`, so the same file is committed as a
+    /// fixture: the test must not depend on one developer's checkout.
     #[test]
     fn a_real_wasm_adapter_and_the_builtin_properties_dialect_agree_on_a_real_env_file() {
         let host = WasmHost::new().unwrap();
-        let content = std::fs::read("../../web/.env.development").expect("read the real web/.env.development fixture");
+        let content = include_bytes!("../tests/fixtures/web.env.development").to_vec();
 
         let native = architecture::decode_dialect("web/.env.development", "properties", &content).unwrap();
         let via_adapter = decode_with_wasm_adapter(&host, REAL_ADAPTER_WASM, "web/.env.development", DocumentFormat::Properties, &content).unwrap();

@@ -162,6 +162,20 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// singleton cannot silently fall back to a repository-specific or
 /// Hugging Face cache. The model files must already be present locally;
 /// the loader fails closed when the bundle is incomplete.
+/// The bundle a state built without configuration loads on its first `embed`. A running server
+/// has already loaded the configured bundle by then (`main` initialises the shared embedder from
+/// `APP_EMBEDDING_MODEL_DIR` before serving), so this path only decides where tests look: the
+/// workspace's own `data/embedding-model`, whatever directory `cargo test` runs them in.
+#[cfg(test)]
+fn unconfigured_embedding_model_dir() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/embedding-model"))
+}
+
+#[cfg(not(test))]
+fn unconfigured_embedding_model_dir() -> PathBuf {
+    PathBuf::from("./data/embedding-model")
+}
+
 fn shared_embedder_with_options(model_dir: &Path, intra_threads: usize, batch_size: usize) -> Arc<dyn intelligence::Embedder> {
     static EMBEDDER: OnceLock<Arc<dyn intelligence::Embedder>> = OnceLock::new();
     EMBEDDER
@@ -426,7 +440,7 @@ async fn build_state(
     // nothing, and a real deployment with `intelligence_enabled = false`
     // (see `main()`'s own gate on `semantic_indexer::spawn_consumer`
     // below) never triggers it in the background either.
-    let embedder: Arc<dyn intelligence::Embedder> = Arc::new(LazyEmbedder { model_dir: PathBuf::from("./data/embedding-model"), intra_threads: 1, batch_size: 1 });
+    let embedder: Arc<dyn intelligence::Embedder> = Arc::new(LazyEmbedder { model_dir: unconfigured_embedding_model_dir(), intra_threads: 1, batch_size: 1 });
     let vector_index = Arc::new(intelligence::PgVectorIndex::new(db_pool.clone()));
     let architecture = Arc::new(architecture::ArchitectureStore::new(db_pool.clone()));
     let spec = Arc::new(spec::SpecStore::new(db_pool.clone()));
@@ -5828,6 +5842,21 @@ rules:
         answer["result"]["structuredContent"].clone()
     }
 
+    /// The run a proposal request dispatches: it carries the request's own task, claimed by the
+    /// agent, as the controller's run would. `request_proposal_input` parks exactly that task.
+    async fn with_a_run_carrying_the_proposal_request(fixture: ProposalFixture) -> ProposalFixture {
+        let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
+        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id).await.unwrap();
+        let sid = mcp_initialize(&fixture.app).await;
+        let claimed = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "claim_task", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "task_id": task.id })).await;
+        assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
+        let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
+        let run = &made["result"]["structuredContent"];
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("run must be created: {made}")));
+        let run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+        ProposalFixture { grant, run_id, ..fixture }
+    }
+
     async fn call_as_run(fixture: &ProposalFixture, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
         let session_id = mcp_initialize(&fixture.app).await;
         mcp_call_tool(&fixture.app, &session_id, Some(&fixture.grant), tool, arguments).await
@@ -5972,7 +6001,7 @@ rules:
     /// invent scope, and no merge request exists until a person has answered.
     #[tokio::test]
     async fn an_agent_that_lacks_what_it_needs_asks_in_the_conversation_and_writes_no_proposal() -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = proposal_fixture(true).await;
+        let fixture = with_a_run_carrying_the_proposal_request(proposal_fixture(true).await).await;
         let asked = call_as_run(&fixture, "request_proposal_input", serde_json::json!({
             "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "agent_run_id": fixture.run_id, "client_event_id": "input-1",
             "questions": ["Для каких ответов нужно показывать модель: только новых или и сохранённых?", "Где показывать: под ответом или в шапке?"],
@@ -7803,7 +7832,7 @@ rules:
         let (profile_slug, provider_slug, deployment_slug, runtime_slug) = (format!("explore-worker-{s}"), format!("local-ollama-{s}"), format!("qwen-explorer-{s}"), format!("explore-{s}"));
         let make = |kind: &'static str, slug: &str, body: serde_json::Value| (kind, slug.to_owned(), body);
         let entities = [
-            make("profile", &profile_slug, serde_json::json!({"ready": true, "capabilities": ["explore", "read-only", "mvp"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900})),
+            make("profile", &profile_slug, serde_json::json!({"display_name": "Explore worker", "purpose": "Answer questions from the repository", "ready": true, "capabilities": ["explore", "read-only", "mvp"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900})),
             make("provider", &provider_slug, serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": "http://qwen-ollama:11434/v1", "secret_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "external": false, "enabled": true})),
             make("deployment", &deployment_slug, serde_json::json!({"provider": provider_slug, "model_id": "qwen2.5-coder:1.5b-instruct", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call", "notes": "For requirements use the requirement search."}, "history": {"max_chars": 6000}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})),
             make("runtime", &runtime_slug, serde_json::json!({"profile_id": profile_slug, "profile_version": 1, "role": "explore", "deployment": deployment_slug, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"], "enabled": true})),
@@ -7841,7 +7870,7 @@ rules:
         let etag = etag.expect("an ETag");
         let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let keys: Vec<&str> = document.as_object().unwrap().keys().map(String::as_str).collect();
-        assert!(keys.iter().all(|k| ["profiles", "deployments", "runtimes", "assignments"].contains(k)), "the body must hold nothing DispatchCatalog denies, got {keys:?}");
+        assert!(keys.iter().all(|k| ["profiles", "deployments", "runtimes", "assignments", "processes"].contains(k)), "the body must hold nothing DispatchCatalog denies, got {keys:?}");
         let catalog = DispatchCatalog::from_json(&bytes).expect("the controller's own parser must accept the feed");
         let request = || DispatchRequest {
             repo_id: "repo".into(),
@@ -8178,7 +8207,7 @@ rules:
                     let (call, h) = (can_call.clone(), hits_chat.clone());
                     async move {
                         h.fetch_add(1, Ordering::SeqCst);
-                        let delta = if call.load(Ordering::SeqCst) { serde_json::json!({"tool_calls": [{"index": 0, "function": {"name": "echo", "arguments": "{\"text\":\"ping\"}"}}]}) } else { serde_json::json!({"content": "Sure! ping"}) };
+                        let delta = if call.load(Ordering::SeqCst) { serde_json::json!({"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "echo", "arguments": "{\"text\":\"ping\"}"}}]}) } else { serde_json::json!({"content": "Sure! ping"}) };
                         ([("content-type", "text/event-stream")], format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices": [{"delta": delta}]})))
                     }
                 }))
@@ -8457,7 +8486,7 @@ rules:
         let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
         let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
         let (explore_profile, coding_profile) = (format!("explore-p-{s}"), format!("coding-p-{s}"));
-        let profile = |cap: &str| serde_json::json!({"ready": true, "capabilities": [cap], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60});
+        let profile = |cap: &str| serde_json::json!({"display_name": format!("{cap} worker"), "purpose": format!("Run {cap} tasks"), "ready": true, "capabilities": [cap], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60});
         let provider_slug = format!("prov-{s}");
         let make = |kind: &'static str, slug: String, body: serde_json::Value| {
             let (app, admin, uri) = (app.clone(), admin.clone(), uri.clone());

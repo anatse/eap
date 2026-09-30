@@ -3157,9 +3157,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address: SocketAddr = listener.local_addr().unwrap();
         let body = concat!(
-            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n",
-            "data: {\"choices\":[],\"usage\":{\"total_tokens\":7}}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"total_tokens\":7}}\n\n",
             "data: [DONE]\n\n"
         );
         let response = format!(
@@ -3207,7 +3207,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address: SocketAddr = listener.local_addr().unwrap();
         let body = concat!(
-            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"submit_proposal\",\"arguments\":{\"slug\":\"sample\",\"title\":\"Sample\"}}}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"submit_proposal\",\"arguments\":{\"slug\":\"sample\",\"title\":\"Sample\"}}}]}}]}\n\n",
             "data: [DONE]\n\n"
         );
         let response = format!(
@@ -3236,8 +3236,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address: SocketAddr = listener.local_addr().unwrap();
         let body = concat!(
-            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"name\\\":\\\"workspace__read_file\\\",\\\"arguments\\\":{\\\"path\\\":\\\"README.md\\\"}}\"}}]}\n",
-            "data: {\"choices\":[],\"usage\":{\"total_tokens\":14}}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"name\\\":\\\"workspace__read_file\\\",\\\"arguments\\\":{\\\"path\\\":\\\"README.md\\\"}}\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"total_tokens\":14}}\n\n",
             "data: [DONE]\n\n"
         );
         let response = format!(

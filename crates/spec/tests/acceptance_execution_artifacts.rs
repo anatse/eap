@@ -1,7 +1,7 @@
 use spec::{TaskBindingStatus, parse, select_scenario_tasks};
 
 const SPEC: &str = include_str!(
-    "../../../openspec/changes/spec-driven-acceptance-execution/specs/acceptance-scenario-execution/spec.md"
+    "../../../openspec/specs/acceptance-scenario-execution/spec.md"
 );
 const TASKS: &[u8] = include_bytes!("../../../.platform/tasks.yaml");
 const IMPLEMENTATION_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -10,7 +10,7 @@ const SCENARIO_KEY: &str = "7fc15de25ff2f98625a7fc1cb3bc35d1db383512060c97d50187
 #[test]
 fn required_identity_scenario_resolves_from_the_checked_out_artifacts() {
     let capability = parse("acceptance-scenario-execution", SPEC)
-        .expect("the checked-out OpenSpec delta parses");
+        .expect("the checked-out OpenSpec capability parses");
     let execution = select_scenario_tasks(
         &capability,
         TASKS,
