@@ -3327,6 +3327,22 @@ export async function admitToPropose(id: string): Promise<ProposeAdmission> {
   return (await res.json()) as ProposeAdmission;
 }
 
+/// A deployment's admission to one role; `coding` has the same shape as `propose`.
+export type AdmissionRole = "propose" | "coding";
+
+/// agent-coding-iteration REQ-ACI-024: asks the model for one valid `workspace__edit_file` call on a
+/// fixture file, repeatedly; only an admitted deployment is offered to the `coding` role.
+export async function admitToCoding(id: string): Promise<ProposeAdmission> {
+  const res = await expectOk(await apiMutate(`/model-catalog/${id}/verify-coding`, "POST", {}), "POST admit deployment to coding");
+  return (await res.json()) as ProposeAdmission;
+}
+
+/// The `coding` admission standing for the deployment's current configuration, or `null`.
+export async function getCodingAdmission(id: string): Promise<ProposeAdmission | null> {
+  const res = await expectOk(await apiFetch(`/model-catalog/${id}/coding-admission`), "GET coding admission");
+  return (await res.json()) as ProposeAdmission | null;
+}
+
 /// The admission standing for the deployment's current configuration, or `null`.
 export async function getProposeAdmission(id: string): Promise<ProposeAdmission | null> {
   const res = await expectOk(await apiFetch(`/model-catalog/${id}/propose-admission`), "GET propose admission");

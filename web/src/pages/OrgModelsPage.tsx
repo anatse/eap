@@ -19,8 +19,11 @@ import {
   updateCatalogEntity,
   type Verification,
   verifyDeployment,
+  admitToCoding,
   admitToPropose,
+  getCodingAdmission,
   getProposeAdmission,
+  type AdmissionRole,
   type ProposeAdmission,
 } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -90,8 +93,10 @@ export function OrgModelsPage() {
   const [enableFor, setEnableFor] = useState<CatalogEntity | null>(null);
   // Which deployments may write proposals (null: none stands for the current configuration).
   const [admissions, setAdmissions] = useState<Record<string, ProposeAdmission | null>>({});
-  const [admitting, setAdmitting] = useState<string | null>(null);
-  const [admissionResult, setAdmissionResult] = useState<{ slug: string; admission: ProposeAdmission } | null>(null);
+  // Which deployments the controller may offer to the `coding` role (REQ-ACI-024).
+  const [codingAdmissions, setCodingAdmissions] = useState<Record<string, ProposeAdmission | null>>({});
+  const [admitting, setAdmitting] = useState<{ id: string; role: AdmissionRole } | null>(null);
+  const [admissionResult, setAdmissionResult] = useState<{ slug: string; role: AdmissionRole; admission: ProposeAdmission } | null>(null);
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [orgDescendants, setOrgDescendants] = useState<OrgSummary[]>([]);
   const [assignOpen, setAssignOpen] = useState(false);
@@ -108,6 +113,10 @@ export function OrgModelsPage() {
         loaded.filter((e) => e.kind === "deployment").map(async (e) => [e.id, await getProposeAdmission(e.id).catch(() => null)] as const),
       );
       setAdmissions(Object.fromEntries(admitted));
+      const admittedCoding = await Promise.all(
+        loaded.filter((e) => e.kind === "deployment").map(async (e) => [e.id, await getCodingAdmission(e.id).catch(() => null)] as const),
+      );
+      setCodingAdmissions(Object.fromEntries(admittedCoding));
       setEntities(loaded);
       // The key registry is a separate endpoint; the page still works without it.
       setSecrets(await listCatalogSecrets(orgId).catch(() => []));
@@ -154,13 +163,13 @@ export function OrgModelsPage() {
     }
   }
 
-  async function runAdmit(entity: CatalogEntity) {
+  async function runAdmit(entity: CatalogEntity, role: AdmissionRole) {
     setError(null);
-    setAdmitting(entity.id);
+    setAdmitting({ id: entity.id, role });
     try {
-      const admission = await admitToPropose(entity.id);
-      setAdmissions((a) => ({ ...a, [entity.id]: admission }));
-      setAdmissionResult({ slug: entity.slug, admission });
+      const admission = role === "coding" ? await admitToCoding(entity.id) : await admitToPropose(entity.id);
+      (role === "coding" ? setCodingAdmissions : setAdmissions)((a) => ({ ...a, [entity.id]: admission }));
+      setAdmissionResult({ slug: entity.slug, role, admission });
     } catch (e) {
       setError(String(e));
     } finally {
@@ -223,9 +232,10 @@ export function OrgModelsPage() {
               <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
                 extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
-                verification={<><VerificationBadge verification={verifications[e.id] ?? null} /><AdmissionBadge admission={admissions[e.id] ?? null} /></>}
+                verification={<><VerificationBadge verification={verifications[e.id] ?? null} /><AdmissionBadge role="propose" admission={admissions[e.id] ?? null} /><AdmissionBadge role="coding" admission={codingAdmissions[e.id] ?? null} /></>}
                 onVerify={() => void runVerify(e)} verifying={verifying === e.id}
-                onAdmit={() => void runAdmit(e)} admitting={admitting === e.id} admitted={admissions[e.id]?.admitted === true} />
+                onAdmit={() => void runAdmit(e, "propose")} admitting={admitting?.id === e.id && admitting.role === "propose"} admitted={admissions[e.id]?.admitted === true}
+                onAdmitCoding={() => void runAdmit(e, "coding")} admittingCoding={admitting?.id === e.id && admitting.role === "coding"} admittedCoding={codingAdmissions[e.id]?.admitted === true} />
             ))}
           </Section>
           <Section title={t("org_models.skillsets")} onAdd={() => setDialog({ kind: "skillset" })}>
@@ -284,7 +294,7 @@ export function OrgModelsPage() {
       {assignOpen && entities && (
         <AssignmentDialog orgId={orgId} org={org} orgDescendants={orgDescendants} profiles={entities.filter((e) => e.kind === "profile")} repos={repos} hasAssignments={entities.some((e) => e.kind === "assignment" && flag(e.body, "enabled"))} onClose={() => setAssignOpen(false)} onSaved={() => { setAssignOpen(false); void load(); }} />
       )}
-      {admissionResult && <AdmissionResultDialog slug={admissionResult.slug} admission={admissionResult.admission} onClose={() => setAdmissionResult(null)} />}
+      {admissionResult && <AdmissionResultDialog slug={admissionResult.slug} role={admissionResult.role} admission={admissionResult.admission} onClose={() => setAdmissionResult(null)} />}
       {result && <VerificationResultDialog slug={result.slug} verification={result.verification} onClose={() => setResult(null)} />}
       {enableFor && (
         <EnableAnywayDialog
@@ -358,7 +368,7 @@ function Section({ title, onAdd, disabled, hint, children }: { title: string; on
   );
 }
 
-function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, verifying, onAdmit, admitting, admitted }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean; onAdmit?: () => void; admitting?: boolean; admitted?: boolean }) {
+function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, verifying, onAdmit, admitting, admitted, onAdmitCoding, admittingCoding, admittedCoding }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean; onAdmit?: () => void; admitting?: boolean; admitted?: boolean; onAdmitCoding?: () => void; admittingCoding?: boolean; admittedCoding?: boolean }) {
   const { t } = useTranslation();
   const enabled = entity.kind === "profile" ? flag(entity.body, "ready") : flag(entity.body, "enabled");
   return (
@@ -386,6 +396,11 @@ function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, 
             {admitting ? t("org_models.admitting") : admitted ? t("org_models.readmit_propose") : t("org_models.admit_propose")}
           </Button>
         )}
+        {onAdmitCoding && (
+          <Button size="sm" variant="outline" onClick={onAdmitCoding} disabled={admittingCoding} title={t("org_models.admit_coding_hint")}>
+            {admittingCoding ? t("org_models.admitting") : admittedCoding ? t("org_models.readmit_coding") : t("org_models.admit_coding")}
+          </Button>
+        )}
         {onToggle && <Button size="sm" variant="ghost" onClick={onToggle}>{enabled ? t("org_models.disable") : t("org_models.enable")}</Button>}
         <Button size="sm" variant="outline" onClick={onEdit}><Pencil className="size-3.5" />{t("org_models.edit")}</Button>
       </div>
@@ -410,28 +425,31 @@ function VerificationBadge({ verification }: { verification: Verification | null
 
 /// Every check with its reason. A passing verdict must show the tool call passed,
 /// not just that the server answered.
-function AdmissionBadge({ admission }: { admission: ProposeAdmission | null }) {
+function AdmissionBadge({ role, admission }: { role: AdmissionRole; admission: ProposeAdmission | null }) {
   const { t } = useTranslation();
-  if (!admission) return <Badge variant="secondary" className="ml-1">{t("org_models.propose_not_admitted_yet")}</Badge>;
+  if (!admission) return <Badge variant="secondary" className="ml-1">{t(`org_models.${role}_not_admitted_yet`)}</Badge>;
   const count = t("org_models.propose_checks", { passed: admission.passed, required: admission.required });
-  if (admission.status === "temporarily_unavailable") return <Badge variant="outline" className="ml-1 border-amber-500 text-amber-700 dark:text-amber-400" title={t("org_models.admission_temporary_detail", { admitted: admission.admitted ? t("org_models.propose_admitted") : t("org_models.propose_not_admitted_yet") })}>{t("org_models.propose_temporarily_unavailable")}</Badge>;
-  return admission.admitted ? <Badge className="ml-1" title={count}>{t("org_models.propose_admitted")} · {count}</Badge> : <Badge variant="destructive" className="ml-1" title={count}>{t("org_models.propose_refused")} · {count}</Badge>;
+  if (admission.status === "temporarily_unavailable") return <Badge variant="outline" className="ml-1 border-amber-500 text-amber-700 dark:text-amber-400" title={t("org_models.admission_temporary_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}>{t(`org_models.${role}_temporarily_unavailable`)}</Badge>;
+  return admission.admitted ? <Badge className="ml-1" title={count}>{t(`org_models.${role}_admitted`)} · {count}</Badge> : <Badge variant="destructive" className="ml-1" title={count}>{t(`org_models.${role}_refused`)} · {count}</Badge>;
 }
 
-function AdmissionResultDialog({ slug, admission, onClose }: { slug: string; admission: ProposeAdmission; onClose: () => void }) {
+function AdmissionResultDialog({ slug, role, admission, onClose }: { slug: string; role: AdmissionRole; admission: ProposeAdmission; onClose: () => void }) {
   const { t } = useTranslation();
+  const passedKey = role === "coding" ? "org_models.coding_admission_passed" : "org_models.admission_passed";
+  const failedKey = role === "coding" ? "org_models.coding_admission_not_passed" : "org_models.admission_not_passed";
+  const checksKey = role === "coding" ? "org_models.coding_admission_checks" : "org_models.admission_checks";
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>{t("org_models.admission_of", { slug })}</DialogTitle>
+          <DialogTitle>{t(role === "coding" ? "org_models.coding_admission_of" : "org_models.admission_of", { slug })}</DialogTitle>
         </DialogHeader>
         <Alert variant={admission.status === "temporarily_unavailable" ? "default" : admission.admitted ? "default" : "destructive"}>
           <AlertCircle />
-          <AlertTitle>{admission.status === "temporarily_unavailable" ? t("org_models.admission_temporary") : admission.admitted ? t("org_models.admission_passed") : t("org_models.admission_not_passed")}</AlertTitle>
-          {admission.status === "temporarily_unavailable" && <AlertDescription>{t("org_models.admission_temporary_detail", { admitted: admission.admitted ? t("org_models.propose_admitted") : t("org_models.propose_not_admitted_yet") })}</AlertDescription>}
+          <AlertTitle>{admission.status === "temporarily_unavailable" ? t("org_models.admission_temporary") : admission.admitted ? t(passedKey) : t(failedKey)}</AlertTitle>
+          {admission.status === "temporarily_unavailable" && <AlertDescription>{t("org_models.admission_temporary_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}</AlertDescription>}
         </Alert>
-        <p className="text-sm" data-testid="admission-checks">{t("org_models.admission_checks", { passed: admission.passed, required: admission.required })}</p>
+        <p className="text-sm" data-testid="admission-checks">{t(checksKey, { passed: admission.passed, required: admission.required })}</p>
         <ul className="flex flex-col gap-2 text-sm" data-testid="admission-problems">
           {admission.problems.map((problem, index) => (
             <li key={`${problem.code}-${index}`} className="flex gap-2">
