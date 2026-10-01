@@ -948,6 +948,7 @@ mod tests {
                 profile_id: None,
                 profile_version: None,
                 deployment_id: None,
+                deployment_catalog_entity_id: None,
                 deployment_version: None,
                 model_secret_store: None,
                 model_secret_name: None,

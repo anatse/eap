@@ -6152,6 +6152,7 @@ pub struct AgentRunOutput {
     pub model_id: Option<String>,
     pub profile_id: Option<String>,
     pub profile_version: Option<i32>,
+    pub deployment_catalog_entity_id: Option<Uuid>,
     pub status: String,
     pub context_pack_id: Option<Uuid>,
     /// Hash of the immutable Context Pack manifest attached to this run.
@@ -7293,7 +7294,7 @@ impl From<AgentRun> for AgentRunOutput {
             repository_change_id: run.repository_change_id, parent_run_id: run.parent_run_id,
             subject: run.subject, token_kind: run.token_kind, harness: run.harness,
             provider: run.provider, model_id: run.model_id, profile_id: run.profile_id,
-            profile_version: run.profile_version, status: run.status.as_str().to_string(),
+            profile_version: run.profile_version, deployment_catalog_entity_id: run.deployment_catalog_entity_id, status: run.status.as_str().to_string(),
             context_pack_id: run.context_pack_id,
             context_pack_manifest_hash: None,
             grant_id: run.grant_id,
@@ -10974,7 +10975,7 @@ impl AgentGateway {
             subject: claims.subject.clone(), token_kind: match kind { auth::pat::TokenKind::Human => "human", auth::pat::TokenKind::Agent => "agent" }.to_string(), harness: params.harness.clone(),
             provider: params.provider, model_id: params.model_id,
             profile_id: params.profile_id, profile_version: params.profile_version,
-            deployment_id: None, deployment_version: None,
+            deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
             model_secret_store: None, model_secret_name: None, model_secret_version: None,
         };
         let run = match self.agent_runs.create(new_run).await {

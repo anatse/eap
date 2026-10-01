@@ -1058,7 +1058,7 @@ mod managed_retry_tests {
             agent_task_id: Some(task.id), repository_change_id: None, parent_run_id: None,
             subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
             provider: None, model_id: None, profile_id: Some("test-profile".into()),
-            profile_version: Some(1), deployment_id: None, deployment_version: None,
+            profile_version: Some(1), deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
             model_secret_store: None, model_secret_name: None, model_secret_version: None,
         }).await.unwrap();
         runs.transition(run_id, "controller", AgentRunStatus::Failed,
@@ -1127,7 +1127,7 @@ mod managed_retry_tests {
                     agent_task_id: Some(task_id), repository_change_id: None, parent_run_id: None,
                     subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
                     provider: None, model_id: None, profile_id: Some("test-profile".into()),
-                    profile_version: Some(1), deployment_id: None, deployment_version: None,
+                    profile_version: Some(1), deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
                     model_secret_store: None, model_secret_name: None, model_secret_version: None,
                 }).await.unwrap();
                 PostgresAgentTaskRepository::new(pool).claim(task_id, "controller").await.unwrap();
@@ -1186,6 +1186,7 @@ mod managed_retry_tests {
             profile_id: Some(first_retry.profile_id.clone()),
             profile_version: Some(first_retry.profile_version as i32),
             deployment_id: None,
+            deployment_catalog_entity_id: None,
             deployment_version: None,
             model_secret_store: None,
             model_secret_name: None,
@@ -1339,7 +1340,7 @@ mod managed_retry_tests {
                 agent_task_id: Some(retry.task_id), repository_change_id: None, parent_run_id: Some(parent_id),
                 subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
                 provider: None, model_id: None, profile_id: Some(retry.profile_id.clone()),
-                profile_version: Some(retry.profile_version as i32), deployment_id: None,
+                profile_version: Some(retry.profile_version as i32), deployment_id: None, deployment_catalog_entity_id: None,
                 deployment_version: None, model_secret_store: None, model_secret_name: None,
                 model_secret_version: None,
             }).await.unwrap();
@@ -1375,7 +1376,7 @@ mod managed_retry_tests {
             agent_task_id: Some(retry.task_id), repository_change_id: None, parent_run_id: Some(retry.parent_run_id),
             subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
             provider: None, model_id: None, profile_id: Some(retry.profile_id.clone()),
-            profile_version: Some(retry.profile_version as i32), deployment_id: None,
+            profile_version: Some(retry.profile_version as i32), deployment_id: None, deployment_catalog_entity_id: None,
             deployment_version: None, model_secret_store: None, model_secret_name: None,
             model_secret_version: None,
         }).await.unwrap();
