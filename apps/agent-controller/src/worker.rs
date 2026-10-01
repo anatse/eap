@@ -246,6 +246,10 @@ pub enum HarnessEvent {
     CheckStarted { command: Vec<String> },
     CheckFinished { command: Vec<String>, exit_code: i32, output: String },
     CheckpointPublished { id: String, reason: String },
+    /// REQ-ACI-014: the attempt began from the best checkpoint of its chain, not from the base tree.
+    CheckpointRestored { id: String, from_run_id: String, rank: usize, files: usize },
+    /// The best checkpoint of the chain was not applied, and why; the attempt began from the base tree.
+    CheckpointNotRestored { id: String, reason: String },
     Committed { sha: String },
     MergeRequestOpened { id: String, commit: String },
     NoOp { reason: String },
@@ -1050,6 +1054,11 @@ pub struct Worker {
     scope_paths: Vec<String>,
     /// How the previous attempt of this task failed, filled with the context (REQ-ACI-011).
     previous_failure: Option<PreviousFailure>,
+    /// REQ-ACI-014: the highest rung of verification this attempt's workspace has passed -- inherited from
+    /// the checkpoint it began from, raised by each check -- and the number of rungs. Stored in every
+    /// checkpoint, so the platform can tell which state of a chain went furthest.
+    check_rank: std::sync::atomic::AtomicUsize,
+    check_tiers: std::sync::atomic::AtomicUsize,
     /// Tests read the harness events back instead of scraping stdout.
     #[cfg(test)]
     sink: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
@@ -1070,6 +1079,8 @@ impl Worker {
             mcp,
             scope_paths: Vec::new(),
             previous_failure: None,
+            check_rank: std::sync::atomic::AtomicUsize::new(0),
+            check_tiers: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             sink: None,
         })
@@ -1104,6 +1115,7 @@ impl Worker {
             reference: self.config.base_ref.clone(),
         });
         self.mcp.initialize().await?;
+        self.restore_best_checkpoint().await?;
         self.checkpoint_workspace("checkout completed").await?;
         let mcp_tools = self
             .mcp
@@ -1313,6 +1325,10 @@ impl Worker {
                 "repository": { "source_sha": source_sha },
                 "task_prompt": self.config.task_prompt,
                 "next_step": reason,
+                "verification": {
+                    "rank": self.check_rank.load(std::sync::atomic::Ordering::SeqCst),
+                    "tiers": self.check_tiers.load(std::sync::atomic::Ordering::SeqCst),
+                },
             },
             "artifacts": artifacts,
         })).await.context("publish managed worker checkpoint")?;
@@ -1320,6 +1336,53 @@ impl Worker {
             .ok_or_else(|| anyhow!("create_checkpoint returned no id"))?;
         self.emit(HarnessEvent::CheckpointPublished { id: id.to_owned(), reason: reason.to_owned() });
         Ok(id.to_owned())
+    }
+
+    /// REQ-ACI-014: begins this attempt from the checkpoint of its chain that passed the highest rung of
+    /// verification, which the platform picks from the earlier attempts, instead of the base tree. An attempt
+    /// that went lower than the best is thereby left behind. Nothing is applied when there is no such
+    /// checkpoint or when it was taken on another base commit.
+    async fn restore_best_checkpoint(&mut self) -> Result<()> {
+        let reply = self.mcp.call("mcp__get_best_checkpoint", json!({
+            "repo_id": self.config.repository_id,
+            "run_id": self.config.agent_run_id,
+        })).await.context("ask the platform for the chain's best checkpoint")?;
+        let reply = structured_result(&reply);
+        let Some(checkpoint) = reply.get("checkpoint").filter(|checkpoint| !checkpoint.is_null()) else { return Ok(()) };
+        let id = checkpoint["id"].as_str().unwrap_or_default().to_owned();
+        let head = self.run_sandbox_command(&["git".into(), "rev-parse".into(), "HEAD".into()]).await?;
+        let head = head["output"].as_str().unwrap_or_default().trim().to_owned();
+        if checkpoint["manifest"]["repository"]["source_sha"].as_str() != Some(head.as_str()) {
+            self.emit(HarnessEvent::CheckpointNotRestored { id, reason: "it was taken on another base commit".into() });
+            return Ok(());
+        }
+        let mut files = 0;
+        for artifact in checkpoint["artifacts"].as_array().into_iter().flatten() {
+            let path = artifact["path"].as_str().context("a checkpoint artifact has no path")?;
+            let relative = std::path::Path::new(path);
+            if relative.is_absolute() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) || relative.starts_with(".git") {
+                bail!("the checkpoint names a path outside the workspace: {path}");
+            }
+            let target = self.config.workspace.join(relative);
+            if artifact["is_deleted"].as_bool() == Some(true) {
+                if fs::try_exists(&target).await? {
+                    fs::remove_file(&target).await?;
+                }
+            } else {
+                let encoded = artifact["content_base64"].as_str().with_context(|| format!("checkpoint artifact {path} has no content"))?;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).with_context(|| format!("checkpoint artifact {path} is not base64"))?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).await?;
+                }
+                fs::write(&target, bytes).await?;
+            }
+            files += 1;
+        }
+        let rank = reply["rank"].as_u64().unwrap_or(0) as usize;
+        self.check_rank.fetch_max(rank, std::sync::atomic::Ordering::SeqCst);
+        let from_run_id = checkpoint["run_id"].as_str().unwrap_or_default().to_owned();
+        self.emit(HarnessEvent::CheckpointRestored { id, from_run_id, rank, files });
+        Ok(())
     }
 
     async fn report_terminal(&mut self, status: &str, summary: &str, outcome: &str) -> Result<()> {
@@ -1523,11 +1586,17 @@ impl Worker {
     /// Each evidence entry is one test with the commands it needs (a declared check's repository
     /// task and its dependencies), run in order; every entry must be green.
     async fn run_check(&self, evidence: &[Vec<Vec<String>>]) -> Result<(i32, String, Option<EvidenceVerdict>)> {
+        use std::sync::atomic::Ordering::SeqCst;
+        // The rungs, lowest first: each proof stage, the evidence tests together, the full check.
+        self.check_tiers.store(self.config.proof_stages.len() + usize::from(!evidence.is_empty()) + 1, SeqCst);
+        let mut passed = 0;
         for stage in &self.config.proof_stages {
             let (exit_code, output) = self.run_check_stage(stage).await?;
             if exit_code != 0 {
+                self.check_rank.fetch_max(passed, SeqCst);
                 return Ok((exit_code, output, None));
             }
+            passed += 1;
         }
         for commands in evidence {
             let (mut exit_code, mut output) = (0, String::new());
@@ -1540,10 +1609,15 @@ impl Worker {
             }
             let verdict = evidence_verdict(exit_code, &output);
             if !matches!(verdict, EvidenceVerdict::Green(_)) {
+                self.check_rank.fetch_max(passed, SeqCst);
                 return Ok((if exit_code == 0 { 1 } else { exit_code }, output, Some(verdict)));
             }
         }
+        if !evidence.is_empty() {
+            passed += 1;
+        }
         let (exit_code, output) = self.run_check_stage(&self.config.check_command).await?;
+        self.check_rank.fetch_max(passed + usize::from(exit_code == 0), SeqCst);
         Ok((exit_code, output, None))
     }
 
@@ -1989,6 +2063,11 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
                     _ => Vec::new(),
                 };
                 let (check_exit, check_output, verdict) = self.worker.run_check(&evidence).await?;
+                // The state this check judged, with the rung it reached: what the next attempt of the chain may
+                // start from (REQ-ACI-014). Losing it only costs the rollback, never the attempt.
+                if let Err(error) = self.worker.checkpoint_workspace("verification").await {
+                    eprintln!("{}", json!({ "event": "verification_checkpoint_failed", "error": format!("{error:#}") }));
+                }
                 if check_exit != 0 {
                     // A workspace that cannot say whether it changed must not hide the failed check;
                     // once a test was written, only the edit stage's own calls count as the change.
@@ -2931,6 +3010,97 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// REQ-ACI-014: a check's rung is how many of its tiers passed, the highest ever reached is kept, and
+    /// every checkpoint carries it -- the verification checkpoint included, which is the state a failed
+    /// check judged.
+    #[tokio::test]
+    async fn a_checkpoint_carries_the_highest_rung_the_workspace_has_passed() {
+        let workspace = cargo_fixture("rank", FIXTURE_LIB);
+        let (platform, calls) = mock_platform_answering(json!({})).await;
+        let ok = || vec!["sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()];
+        let bad = || vec!["sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()];
+        // build passes, tests fail: rung 1 of 3 tiers (build, tests, full check).
+        let mut worker = worker_with_check_stages(workspace.clone(), vec![ok(), bad()], ok());
+        worker.config.platform_url = platform;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        worker.config.allowed_commands = vec!["sh".into(), "git".into()];
+        assert_eq!(worker.run_check(&[]).await.unwrap().0, 1);
+        assert_eq!(worker.check_rank.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A later attempt that breaks the build does not lower what the workspace reached.
+        worker.config.proof_stages = vec![bad(), ok()];
+        assert_eq!(worker.run_check(&[]).await.unwrap().0, 1);
+        assert_eq!(worker.check_rank.load(std::sync::atomic::Ordering::SeqCst), 1, "a worse check never lowers the rung");
+        worker.config.proof_stages = vec![ok(), ok()];
+        assert_eq!(worker.run_check(&[]).await.unwrap().0, 0);
+        assert_eq!(worker.check_rank.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        worker.checkpoint_workspace("verification").await.unwrap();
+        let calls = calls.lock().unwrap().clone();
+        let created = calls.iter().find(|call| call["name"] == "create_checkpoint" || call["name"] == "mcp__create_checkpoint").unwrap_or_else(|| panic!("{calls:?}"));
+        assert_eq!(created["arguments"]["manifest"]["verification"], json!({ "rank": 3, "tiers": 3 }));
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-014: an attempt begins from the checkpoint the platform names as the best of its chain --
+    /// files written, files deleted, the rung inherited -- and not from it when it was taken on another
+    /// base commit or names a path outside the workspace.
+    #[tokio::test]
+    async fn an_attempt_begins_from_the_best_checkpoint_of_its_chain() {
+        let workspace = cargo_fixture("restore", FIXTURE_LIB);
+        let head = String::from_utf8(StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&workspace).output().unwrap().stdout).unwrap().trim().to_owned();
+        use base64::Engine;
+        let encoded = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        let checkpoint = |source_sha: &str, path: &str| json!({ "checkpoint": {
+            "id": "best", "run_id": "attempt-1", "manifest": { "repository": { "source_sha": source_sha }, "verification": { "rank": 2, "tiers": 3 } },
+            "artifacts": [
+                { "path": "src/lib.rs", "is_deleted": false, "content_base64": encoded("pub fn answer() -> u32 {\n    42\n}\n") },
+                { "path": path, "is_deleted": false, "content_base64": encoded("new file") },
+                { "path": ".gitignore", "is_deleted": true, "content_base64": null },
+            ] }, "rank": 2 });
+        let restore = |answer: serde_json::Value| {
+            let workspace = workspace.clone();
+            async move {
+                let (platform, _) = mock_platform_answering_best(json!({}), answer).await;
+                let mut worker = worker_with_check_stages(workspace, Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
+                worker.config.platform_url = platform;
+                worker.config.allowed_commands = vec!["git".into()];
+                worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+                let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                worker.sink = Some(events.clone());
+                let outcome = worker.restore_best_checkpoint().await;
+                let rank = worker.check_rank.load(std::sync::atomic::Ordering::SeqCst);
+                let seen = events.lock().unwrap().clone();
+                (outcome, rank, seen)
+            }
+        };
+
+        // Taken on another base: not applied, said so.
+        let (outcome, rank, seen) = restore(checkpoint(&"0".repeat(40), "notes/new.txt")).await;
+        outcome.unwrap();
+        assert_eq!(rank, 0);
+        assert!(seen.iter().any(|e| e["event"] == "checkpoint_not_restored"), "{seen:?}");
+        assert!(fs::read_to_string(workspace.join("src/lib.rs")).unwrap().contains("41"), "the base tree is untouched");
+
+        // A path that leaves the workspace is refused outright.
+        let (outcome, _, _) = restore(checkpoint(&head, "../escape.txt")).await;
+        assert!(outcome.is_err() && !workspace.parent().unwrap().join("escape.txt").exists());
+
+        // The checkpoint of the best attempt is applied and its rung inherited.
+        let (outcome, rank, seen) = restore(checkpoint(&head, "notes/new.txt")).await;
+        outcome.unwrap();
+        assert_eq!(rank, 2);
+        assert!(fs::read_to_string(workspace.join("src/lib.rs")).unwrap().contains("42"));
+        assert_eq!(fs::read_to_string(workspace.join("notes/new.txt")).unwrap(), "new file");
+        assert!(!workspace.join(".gitignore").exists(), "a deleted file stays deleted");
+        assert!(seen.iter().any(|e| e["event"] == "checkpoint_restored" && e["from_run_id"] == "attempt-1" && e["rank"] == 2), "{seen:?}");
+
+        // No checkpoint beating the base: nothing applied.
+        let (outcome, rank, _) = restore(json!({ "checkpoint": null, "rank": 0 })).await;
+        outcome.unwrap();
+        assert_eq!(rank, 0);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     /// REQ-ACI-018: the worker walks the process the controller resolved, not a copy of its own. A
     /// document that adds a stage the release never heard of runs it (visibly skipped here: no skill of
     /// its own), and one that cannot be read stops the worker at start.
@@ -3038,6 +3208,11 @@ mod tests {
 
     /// A platform whose `prove_task_evidence` answers `declared`; every call is recorded.
     async fn mock_platform_answering(declared: serde_json::Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        mock_platform_answering_best(declared, json!({ "checkpoint": null, "rank": 0 })).await
+    }
+
+    /// [`mock_platform_answering`] whose `get_best_checkpoint` answers `best`.
+    async fn mock_platform_answering_best(declared: serde_json::Value, best: serde_json::Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use tokio::io::AsyncReadExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -3058,7 +3233,11 @@ mod tests {
                     }
                 };
                 let request = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
-                let content = if request["params"]["name"] == "prove_task_evidence" { declared.clone() } else { json!({ "id": "checkpoint" }) };
+                let content = match request["params"]["name"].as_str() {
+                    Some("prove_task_evidence") => declared.clone(),
+                    Some("get_best_checkpoint") => best.clone(),
+                    _ => json!({ "id": "checkpoint" }),
+                };
                 recorded.lock().unwrap().push(request["params"].clone());
                 let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "structuredContent": content } }).to_string();
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply);

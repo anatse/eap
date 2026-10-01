@@ -9317,6 +9317,86 @@ rules:
         assert!(ordinary.len() > first.len() && ordinary.iter().any(|tool| tool == "propose_file_change"), "{ordinary:?}");
     }
 
+    /// REQ-ACI-014 (task 3.4): the next attempt of a chain starts from the checkpoint of its earlier attempts
+    /// that passed the highest rung -- not from the latest -- and the platform picks it from its own record,
+    /// reading only the lineage of the grant's own run.
+    #[tokio::test]
+    async fn the_best_checkpoint_of_a_chain_is_the_highest_rung_and_not_the_latest() {
+        use sha2::Digest;
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Best Org", common::OrgSlug::new(format!("best_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("best-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "chain", "task text", metadata::AgentTaskPriority::Normal, "worker", None, None, &[]).await.unwrap();
+        bind_and_invalidate(&state, org_id, "worker", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let new_run = |parent: Option<Uuid>| metadata::NewAgentRun {
+            id: Uuid::new_v4(), repo_id, system_id: None, spec_change_id: None, agent_task_id: Some(task.id), repository_change_id: None, parent_run_id: parent,
+            subject: "worker".into(), token_kind: "agent".into(), harness: "claude".into(), provider: None, model_id: None, profile_id: None, profile_version: None,
+            deployment_id: None, deployment_version: None, model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        };
+        let (first, second, third, other_chain) = (new_run(None), new_run(None), new_run(None), new_run(None));
+        let mut runs = Vec::new();
+        for (run, parent) in [(first, None), (second, Some(0)), (third, Some(1)), (other_chain, None)] {
+            let mut run = run;
+            run.parent_run_id = parent.map(|index: usize| runs[index]);
+            runs.push(state.agent_runs.create(run).await.unwrap().id);
+        }
+        // attempt 1 got past rung 2 (a state worth keeping), attempt 2 only rung 0 (its build broke) and is the
+        // latest; a run of another chain went to rung 3 and must not be seen.
+        let checkpoint = |run: Uuid, rank: u64, marker: &str| {
+            let manifest = serde_json::json!({"repository": {"source_sha": "a".repeat(40)}, "verification": {"rank": rank, "tiers": 3}, "marker": marker});
+            let hash: String = sha2::Sha256::digest(serde_json::to_vec(&manifest).unwrap()).iter().map(|byte| format!("{byte:02x}")).collect();
+            let state = state.clone();
+            async move {
+                state.checkpoints.create(metadata::NewCheckpoint {
+                    id: Uuid::new_v4(), run_id: run, task_id: task.id, workspace_id: None, context_pack_id: None, schema_version: 1, state: metadata::CheckpointState::Published,
+                    manifest, manifest_hash: hash, expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+                    artifacts: vec![metadata::CheckpointArtifact { path: "src/gone.rs".into(), blob_key: String::new(), sha256: String::new(), size_bytes: 0, file_mode: 0o100644, is_deleted: true, required: true, content_type: None }],
+                }).await.unwrap().id
+            }
+        };
+        let first_early = checkpoint(runs[0], 1, "first-early").await;
+        let first_best = checkpoint(runs[0], 2, "first-best").await;
+        let _second_broken = checkpoint(runs[1], 0, "second-broken").await;
+        let _foreign = checkpoint(runs[3], 3, "foreign").await;
+        let _ = first_early;
+        let grant_of = |run: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let grant = auth::pat::create_agent_scoped(&pool, "worker", "attempt grant", None, auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: Some(run) }).await.unwrap();
+                format!("Bearer {}", grant.token)
+            }
+        };
+        let third_grant = grant_of(runs[2]).await;
+        let first_grant = grant_of(runs[0]).await;
+        let app = build_app(state.clone());
+        let session = mcp_initialize(&app).await;
+        let ask = |grant: String, run: Uuid| {
+            let (app, session) = (app.clone(), session.clone());
+            async move { mcp_call_tool(&app, &session, Some(&grant), "get_best_checkpoint", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run})).await }
+        };
+
+        // Attempt 3 starts from attempt 1's best state, not from the latest (attempt 2's broken build) nor from
+        // the other chain's.
+        let answer = ask(third_grant.clone(), runs[2]).await;
+        let best = &answer["result"]["structuredContent"];
+        assert_eq!(best["rank"], 2, "{answer}");
+        assert_eq!((best["checkpoint"]["id"].as_str(), best["checkpoint"]["manifest"]["marker"].as_str()), (Some(first_best.to_string().as_str()), Some("first-best")), "{answer}");
+        assert_eq!(best["checkpoint"]["artifacts"][0]["path"], "src/gone.rs");
+
+        // The first attempt has no earlier attempt: it starts from the base.
+        let answer = ask(first_grant, runs[0]).await;
+        assert!(answer["result"]["structuredContent"]["checkpoint"].is_null(), "{answer}");
+
+        // A grant reads only its own run's lineage.
+        let answer = ask(third_grant, runs[3]).await;
+        assert!(answer["error"]["message"].as_str().is_some_and(|message| message.contains("bound run")), "{answer}");
+    }
+
     /// `agent-authored-proposal` task 4.1 (REQ-AAP-009): the run of an adopted task
     /// is given the change's text, its own task with proof and trap, and what the
     /// tasks it waits for produced -- all of it as of the commit the change was
