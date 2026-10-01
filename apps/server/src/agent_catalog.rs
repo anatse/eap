@@ -115,7 +115,10 @@ pub fn build_catalog(
             escalation_depth: number_or(&e.body, "escalation_depth", 1) as u32,
             advisor_consultations_per_attempt: number_or(&e.body, "advisor_consultations_per_attempt", 1) as u32,
             process_ref: e.body.get("process_ref").and_then(Value::as_str).map(str::to_owned),
-            advisor_deployment: e.body.get("advisor_deployment").and_then(Value::as_str).filter(|slug| !slug.is_empty()).map(str::to_owned),
+            // The profile names its advisor by slug; the feed's deployments carry the stable catalog id, as a
+            // runtime's `deployment_id` does. A slug that names no deployment of the org gives no advisor.
+            advisor_deployment: e.body.get("advisor_deployment").and_then(Value::as_str).filter(|slug| !slug.is_empty())
+                .and_then(|slug| deployments_by_slug.get(&(e.org_id, slug))).map(|deployment| deployment.id.to_string()),
         })
         .collect();
 
@@ -403,6 +406,25 @@ mod tests {
             entity(CatalogKind::Runtime, "explore-qwen", 1, json!({"profile_id": "explore-worker", "profile_version": 1, "role": "explore", "deployment": "qwen", "priority": 1, "max_concurrency": 1, "enabled": true})),
             entity(CatalogKind::Assignment, "rule-1", 1, json!({"profile_id": "explore-worker", "profile_version": 1, "scope": {"kind": "organization", "id": "org-7"}, "effect": "allow", "enabled": true})),
         ]
+    }
+
+    /// REQ-ACI-016, live stand 2026-10-01: the profile names its advisor by slug, but the feed's deployments
+    /// are identified by catalog id. The controller finds the advisor by that id, so the feed must carry it --
+    /// with the slug no advisor was ever found and every run went without one.
+    #[test]
+    fn a_profiles_advisor_is_carried_as_the_id_the_feeds_deployments_have() {
+        let mut entities = catalog_after_a_profile_edit();
+        let (advisor, org) = entities.iter().find(|e| e.kind == CatalogKind::Deployment).map(|e| (e.id, e.org_id)).unwrap();
+        let profile = entities.iter_mut().find(|e| e.kind == CatalogKind::Profile).unwrap();
+        profile.org_id = org;
+        profile.body["advisor_deployment"] = json!("qwen");
+        let catalog = build_test_catalog(&entities, &HashSet::new());
+        let named = catalog.profiles[0].advisor_deployment.clone().expect("the profile has an advisor");
+        assert_eq!(named, advisor.to_string());
+        assert!(catalog.deployments.iter().any(|deployment| deployment.id == named), "the controller finds it among the feed's deployments");
+        // A slug no deployment answers to is no advisor, never a guess.
+        entities.iter_mut().find(|e| e.kind == CatalogKind::Profile).unwrap().body["advisor_deployment"] = json!("no-such");
+        assert_eq!(build_test_catalog(&entities, &HashSet::new()).profiles[0].advisor_deployment, None);
     }
 
     #[test]
