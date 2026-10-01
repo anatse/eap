@@ -660,6 +660,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [maxAttempts, setMaxAttempts] = useState(String(num(body, "max_attempts", 3)));
   const [escalationDepth, setEscalationDepth] = useState(String(num(body, "escalation_depth", 1)));
   const [advisorConsultations, setAdvisorConsultations] = useState(String(num(body, "advisor_consultations_per_attempt", 1)));
+  const [advisorDeployment, setAdvisorDeployment] = useState(text(body, "advisor_deployment"));
   const [baseUrl, setBaseUrl] = useState(text(body, "base_url"));
   const existingRef = body.secret_ref as { store?: string; name?: string } | undefined;
   const [keyMode, setKeyMode] = useState<"new" | "reference">(existingRef && existingRef.store !== "platform" ? "reference" : "new");
@@ -737,7 +738,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
       } else if (kind === "skillset") {
         next = buildSkillset(displayName, skillNotes, skillTools);
       } else if (kind === "profile") {
-        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image_digest: profileImage.trim(), service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations) };
+        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image_digest: profileImage.trim(), service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations), ...(advisorDeployment ? { advisor_deployment: advisorDeployment } : {}) };
       } else {
         const profile = profiles.find((p) => p.slug === profileId);
         next = { profile_id: profileId, profile_version: profile?.version ?? num(body, "profile_version", 1), role, deployment: deploymentSlug, priority: Number(priority), max_concurrency: Number(concurrency), allowed_networks: csv(networks), enabled };
@@ -824,6 +825,12 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <Field label={t("org_models.profile_escalation_depth")}><Input type="number" min={0} max={1} step={1} value={escalationDepth} onChange={(e) => setEscalationDepth(e.target.value)} /></Field>
                 <Field label={t("org_models.profile_advisor_consultations")}><Input type="number" min={0} step={1} value={advisorConsultations} onChange={(e) => setAdvisorConsultations(e.target.value)} /></Field>
               </div>
+              <Field label={t("org_models.profile_advisor_deployment")}>
+                <select className={SELECT_CLASS} value={advisorDeployment} onChange={(e) => setAdvisorDeployment(e.target.value)}>
+                  <option value="">{t("org_models.profile_no_advisor")}</option>
+                  {deployments.map((d) => <option key={d.id} value={d.slug}>{d.slug} — {text(d.body, "model_id")}</option>)}
+                </select>
+              </Field>
               <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={profileReady} onChange={(e) => setProfileReady(e.target.checked)} />{t("org_models.profile_ready")}</label>
               <p className="text-xs text-muted-foreground">{t("org_models.profile_version_note")}</p>
             </>

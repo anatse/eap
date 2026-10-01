@@ -976,6 +976,10 @@ async fn check_assignment(state: &AppState, org_id: Uuid, kind: CatalogKind, bod
 pub struct ModelCredentialRequest {
     pub deployment_id: String,
     pub deployment_version: i32,
+    /// REQ-ACI-016: `advisor` asks for the key of the run's profile's advisor deployment instead of the
+    /// run's own deployment. Absent: the run's own key.
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -994,6 +998,11 @@ pub struct ModelCredentialResponse {
 /// the run, never with the value.
 pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap, Path((repo_id, run_id)): Path<(Uuid, Uuid)>, Json(request): Json<ModelCredentialRequest>) -> Result<Response, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
+    match request.role.as_deref() {
+        None => {}
+        Some("advisor") => return advisor_credential(state, claims, repo_id, run_id, request).await,
+        Some(_) => return Err(error_response(Error::InvalidInput("role must be advisor when given".into()))),
+    }
     let run: Option<(Uuid, String, Option<String>, Option<Uuid>, Option<i32>, Option<String>, Option<String>, Option<i32>, Option<String>, Option<i32>)> = sqlx::query_as(
         "SELECT repo_id, status, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, profile_id, profile_version FROM agent_run WHERE id = $1"
     ).bind(run_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
@@ -1078,6 +1087,71 @@ pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap,
         Some(_) => return Err(error_response(Error::Forbidden("the run has no complete managed model credential binding".into()))),
         None => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
     }
+}
+
+/// REQ-ACI-016: the key of the advisor deployment the run's profile names, issued to the controller for a
+/// live run. The advisor is a model of its own: its deployment, provider and secret are resolved from the
+/// catalog now (not from what the run pinned for its own model), and the key goes into the Job's Secret
+/// beside, never in place of, the run's own key and grant. A deployment the profile does not name as
+/// its advisor is refused, so this route cannot be used to read any other organization key.
+async fn advisor_credential(state: AppState, claims: auth::Claims, repo_id: Uuid, run_id: Uuid, request: ModelCredentialRequest) -> Result<Response, Response> {
+    let other = |e: Error| error_response(e);
+    let run = state.agent_runs.get(run_id).await.map_err(other)?;
+    if run.repo_id.as_uuid() != repo_id {
+        return Err(error_response(Error::NotFound(format!("agent run {run_id}"))));
+    }
+    if !matches!(run.status, metadata::AgentRunStatus::Created | metadata::AgentRunStatus::Running) {
+        return Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into())));
+    }
+    let profile_slug = run.profile_id.clone().ok_or_else(|| error_response(Error::Forbidden("the run has no profile, so no advisor".into())))?;
+    let org: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1").bind(repo_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
+    let Some((Some(org_id),)) = org else {
+        return Err(error_response(Error::Forbidden("the run repository has no model deployment organization".into())));
+    };
+    let profiles = state.model_catalog.list(Some(org_id), Some(CatalogKind::Profile)).await.map_err(other)?;
+    let profile = profiles.iter().find(|p| p.slug == profile_slug).filter(|p| p.body["ready"] == true)
+        .ok_or_else(|| error_response(Error::Conflict("the run's profile was revoked or is not ready".into())))?;
+    let advisor_slug = profile.body["advisor_deployment"].as_str().filter(|slug| !slug.is_empty())
+        .ok_or_else(|| error_response(Error::Forbidden("the run's profile names no advisor deployment".into())))?;
+    if profile.body["advisor_consultations_per_attempt"].as_u64() == Some(0) {
+        return Err(error_response(Error::Forbidden("the run's profile allows no advisor consultation".into())));
+    }
+    let deployments = state.model_catalog.list(Some(org_id), Some(CatalogKind::Deployment)).await.map_err(other)?;
+    let current = deployments.into_iter().find(|d| d.slug == advisor_slug)
+        .ok_or_else(|| error_response(Error::Conflict("the profile's advisor deployment is no longer available".into())))?;
+    let requested_entity_id = Uuid::parse_str(&request.deployment_id).ok();
+    if requested_entity_id.map_or(request.deployment_id != current.slug, |id| id != current.id) || current.version != request.deployment_version {
+        return Err(error_response(Error::Forbidden("the requested credential is not the run's advisor".into())));
+    }
+    let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
+    if current.body["enabled"] != true {
+        return Err(error_response(Error::Conflict("the advisor deployment is disabled".into())));
+    }
+    let provider_slug = current.body["provider"].as_str().unwrap_or_default();
+    let providers = state.model_catalog.list(Some(org_id), Some(CatalogKind::Provider)).await.map_err(other)?;
+    let provider = providers.iter().find(|p| p.slug == provider_slug).filter(|p| p.body["enabled"] == true)
+        .ok_or_else(|| error_response(Error::Conflict("the advisor's model provider was revoked or disabled".into())))?;
+    let secret_ref = &provider.body["secret_ref"];
+    let (Some("platform"), Some(name), Some(version)) = (secret_ref["store"].as_str(), secret_ref["name"].as_str(), secret_ref["version"].as_i64().and_then(|v| i32::try_from(v).ok())) else {
+        return Err(error_response(Error::Conflict("the advisor's provider key is not in the platform SecretStore".into())));
+    };
+    let row: Option<(Uuid,)> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2 AND version = $3")
+        .bind(org_id).bind(name).bind(version).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
+    let Some((secret_id,)) = row else { return Err(error_response(Error::Conflict("the advisor's model credential was revoked or rotated".into()))); };
+    let value = state.secret_store.resolve(SecretId::new(secret_id)).await.map_err(error_response)?;
+    let value = String::from_utf8(value.as_bytes().to_vec()).map_err(|_| error_response(Error::Other("the stored key is not text".into())))?;
+    let event = events::ModelCatalogChanged {
+        org_id: org_id.to_string(), entity_id: Some(current.id.to_string()),
+        kind: Some("secret".to_owned()), slug: Some(name.to_owned()), version: Some(version),
+        action: "advisor_secret_resolved".to_owned(), actor: claims.subject.clone(),
+        occurred_at: chrono::Utc::now().to_rfc3339(), run_id: Some(run_id.to_string()),
+    };
+    let payload = serde_json::to_value(&event).expect("ModelCatalogChanged always serializes");
+    outbox::record_event(&state.db_pool, org_id, events::MODEL_CATALOG_CHANGED_TOPIC, &format!("resolve:{run_id}:{}", Uuid::new_v4()), &payload)
+        .await.map_err(|e| error_response(Error::Other(format!("could not record the resolution: {e}"))))?;
+    let mut response = Json(ModelCredentialResponse { name: name.to_owned(), version, value }).into_response();
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 #[cfg(test)]

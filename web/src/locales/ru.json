@@ -1377,6 +1377,8 @@
     "profile_max_attempts": "Максимум попыток на профиль",
     "profile_escalation_depth": "Глубина эскалации (0–1)",
     "profile_advisor_consultations": "Консультаций советника на попытку",
+    "profile_advisor_deployment": "Развёртывание советника",
+    "profile_no_advisor": "Без советника",
     "profile_ready": "Готов к запуску",
     "profile_ready_short": "готов",
     "profile_not_ready": "не готов",
