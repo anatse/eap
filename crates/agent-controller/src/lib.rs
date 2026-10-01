@@ -257,6 +257,7 @@ pub enum IsolationClass {
 fn profile_default_max_attempts() -> u32 { 3 }
 fn profile_default_escalation_depth() -> u32 { 1 }
 fn profile_default_advisor_consultations_per_attempt() -> u32 { 1 }
+fn profile_default_provider_retry_delay_seconds() -> u32 { 300 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -296,6 +297,10 @@ pub struct AgentProfile {
     /// `advisor_consultations_per_attempt` says.
     #[serde(default)]
     pub advisor_deployment: Option<String>,
+    /// agent-coding-iteration REQ-ACI-011: seconds a retry waits after `provider_unavailable` when the provider
+    /// named no `Retry-After` (0: no pause). At most 3600; the platform caps it.
+    #[serde(default = "profile_default_provider_retry_delay_seconds")]
+    pub provider_retry_delay_seconds: u32,
 }
 
 /// agent-coding-iteration REQ-ACI-018: a named, versioned sequence of
@@ -1464,7 +1469,7 @@ mod tests {
             max_attempts: 3,
             escalation_depth: 1,
             advisor_consultations_per_attempt: 1,
-            process_ref: None, advisor_deployment: None,
+            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300,
         }
     }
 
