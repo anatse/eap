@@ -36,17 +36,14 @@ up() {
     worker_model_id=${APP_WORKER_MODEL_ID:-qwen2.5-coder:1.5b-instruct}
     : "${APP_WORKER_MODEL_API_KEY:?APP_WORKER_MODEL_API_KEY is required}"
     : "${APP_WORKER_CHECK_COMMAND:?APP_WORKER_CHECK_COMMAND is required}"
-    require_command cargo
     require_command podman
     require_command kubectl
     require_command sudo
     require_command ctr
     require_command jq
 
-    cargo build --release -p agent-controller
-    cargo build --release -p agent-controller --no-default-features --bin agent-worker
-    podman build --pull=never -f apps/agent-controller/Containerfile -t "$controller_image" target/release
-    podman build --pull=never -f apps/agent-controller/Worker.Containerfile -t "$worker_image" target/release
+    podman build --pull=never -f Dockerfile --target runtime-controller -t "$controller_image" .
+    podman build --pull=never -f Dockerfile --target runtime-managed-agent-worker -t "$worker_image" .
 
     load_image "$controller_image" /tmp/agent-controller.oci
     load_image "$worker_image" /tmp/managed-agent-worker.oci
@@ -163,8 +160,6 @@ up() {
         --from-literal=worker-task-prompt="${APP_WORKER_TASK_PROMPT:-}" \
         --from-literal=worker-check-command="$APP_WORKER_CHECK_COMMAND" \
         --from-literal=worker-allowed-commands="${APP_WORKER_ALLOWED_COMMANDS:-cargo,git}" \
-        --from-literal=worker-validation-image="${APP_WORKER_VALIDATION_IMAGE:-}" \
-        --from-literal=worker-evidence-test-command="${APP_WORKER_EVIDENCE_TEST_COMMAND:-}" \
         --from-literal=worker-command-timeout-seconds="${APP_WORKER_COMMAND_TIMEOUT_SECONDS:-300}" \
         --from-literal=worker-tls-insecure="${APP_WORKER_TLS_INSECURE:-true}" \
         --dry-run=client -o yaml | kubectl apply -f -

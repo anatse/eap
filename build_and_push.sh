@@ -1,15 +1,49 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
-# podman login docker.io -u anatolse@yandex.ru
-# podman push localhost/anatolse/entegit:server docker.io/anatolse/entegit:server
-# podman push localhost/anatolse/entegit:web docker.io/anatolse/entegit:web
+# Publish only this project's runtime images. The demo compose file also
+# references upstream Postgres, Redpanda, Keycloak, Vault, Liquibase, and
+# Alpine images; those are pulled from their own registries and must not be
+# pushed to this repository.
+IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-docker.io/anatolse/entegit}"
+CONTAINER_ENGINE="${CONTAINER_ENGINE:-podman}"
 
-podman compose -f docker-compose.demo.yml build
-podman compose -f docker-compose.demo.yml push
+command -v "$CONTAINER_ENGINE" >/dev/null 2>&1 || {
+  echo "container engine '$CONTAINER_ENGINE' was not found" >&2
+  exit 127
+}
 
-# Optional `:server-intelligence` variant (embedding model baked in, see
-# DEMO.md's "Alternative: :server-intelligence image"). Not a compose
-# service -- docker-compose.demo.yml pins `server`'s build to the
-# `runtime` target on purpose -- so it's built/pushed directly here.
-podman build --target runtime-intelligence -t anatolse/entegit:server-intelligence .
-podman push localhost/anatolse/entegit:server-intelligence docker.io/anatolse/entegit:server-intelligence
+build_image() {
+  local tag="$1"
+  shift
+  local image="${IMAGE_REPOSITORY}:${tag}"
+
+  echo "== building ${image} =="
+  "$CONTAINER_ENGINE" build "$@" -t "$image" .
+}
+
+push_image() {
+  local image="${IMAGE_REPOSITORY}:$1"
+  echo "== pushing ${image} =="
+  "$CONTAINER_ENGINE" push "$image"
+}
+
+# These are the two images used by docker-compose.demo.yml by default.
+build_image server --file Dockerfile --target runtime
+build_image web --file web/Dockerfile
+
+# Optional alternative with the embedding model baked in. See DEMO.md.
+build_image server-intelligence --file Dockerfile --target runtime-intelligence
+
+# The managed pool has two separate binaries and runtime images: the long-
+# lived Kubernetes controller and the ephemeral worker Jobs it creates.
+build_image agent-controller --file Dockerfile --target runtime-controller
+build_image managed-agent-worker --file Dockerfile --target runtime-managed-agent-worker
+
+# Build the full set before publishing so a failed build never leaves only
+# part of the new image set pushed.
+push_image server
+push_image web
+push_image server-intelligence
+push_image agent-controller
+push_image managed-agent-worker
