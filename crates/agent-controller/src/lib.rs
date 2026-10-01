@@ -291,7 +291,7 @@ pub struct AgentProfile {
     /// are not part of the referenced process.
     #[serde(default)]
     pub process_ref: Option<String>,
-    /// agent-coding-iteration REQ-ACI-016: the id (slug) of the catalog deployment that advises this
+    /// agent-coding-iteration REQ-ACI-016: the id (as in the feed's `deployments`) of the deployment that advises this
     /// profile's attempts, a stronger model than the one the profile runs. `None`: no advisor, whatever
     /// `advisor_consultations_per_attempt` says.
     #[serde(default)]
