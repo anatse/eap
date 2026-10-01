@@ -41,6 +41,31 @@ const MAX_TOOL_OUTPUT: usize = 64 * 1024;
 /// refused it with 400, ending the attempt.
 const DEFAULT_TOOL_HISTORY_CHARS: usize = 400_000;
 
+/// The harness events that are milestones of an attempt and go to the platform (task 5.1): the platform keeps the
+/// same list and refuses any other. Everything else (every turn, every tool call) stays in the Job's log.
+const RELAYED_EVENTS: &[&str] = &[
+    "started", "checkout_completed", "checkpoint_restored", "checkpoint_not_restored", "context_injected", "context_skipped",
+    "context_unavailable", "stage_skipped", "skill_variant", "plan_accepted", "plan_invalid", "evidence_test_named", "evidence_red",
+    "declared_check", "check_finished", "advisor_consulted", "advisor_refused", "tool_history_trimmed", "committed",
+    "merge_request_opened", "no_op", "finished",
+];
+
+/// Longest string a relayed event carries: a milestone says what happened, it is not the output of a command.
+const RELAYED_STRING_CHARS: usize = 600;
+
+fn clip_strings(value: &mut Value, max_chars: usize) {
+    match value {
+        Value::String(text) if text.chars().count() > max_chars => {
+            let mut clipped: String = text.chars().take(max_chars).collect();
+            clipped.push('…');
+            *text = clipped;
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| clip_strings(item, max_chars)),
+        Value::Object(fields) => fields.values_mut().for_each(|item| clip_strings(item, max_chars)),
+        _ => {}
+    }
+}
+
 /// The newest messages that are never cut: the model's last rounds are what it is working on.
 const KEPT_RECENT_MESSAGES: usize = 8;
 
@@ -1165,6 +1190,9 @@ pub struct Worker {
     /// checkpoint, so the platform can tell which state of a chain went furthest.
     check_rank: std::sync::atomic::AtomicUsize,
     check_tiers: std::sync::atomic::AtomicUsize,
+    /// Where the milestones of this attempt go to be sent to the platform (task 5.1); `None` until the relay starts.
+    events_tx: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    events_relay: Option<tokio::task::JoinHandle<()>>,
     /// Tests read the harness events back instead of scraping stdout.
     #[cfg(test)]
     sink: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
@@ -1188,6 +1216,8 @@ impl Worker {
             check_rank: std::sync::atomic::AtomicUsize::new(0),
             check_tiers: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            events_tx: None,
+            events_relay: None,
             sink: None,
         })
     }
@@ -1199,6 +1229,7 @@ impl Worker {
         if self.config.mode == WorkerMode::Propose {
             return self.run_propose().await;
         }
+        self.start_event_relay();
         let result = self.run_coding().await;
         if let Some((status, summary, outcome)) = result.as_ref().err().and_then(|error| terminal_failure_report(error, &self.config.agent_run_id, self.previous_failure.as_ref())) {
             // Best effort: the platform may be unreachable, and the original error is what the
@@ -1497,6 +1528,8 @@ impl Worker {
 
     /// The terminal transition, with the typed failure of the attempt when there is one (REQ-ACI-011).
     async fn report_terminal_with(&mut self, status: &str, summary: &str, outcome: &str, failure: Option<(&str, Value)>) -> Result<()> {
+        // The run ends with this call and its grant goes with it: what the attempt did is sent first.
+        self.flush_events().await;
         let arguments = terminal_arguments(&self.config.repository_id, &self.config.agent_run_id, status, summary, outcome, failure);
         self.mcp
             .call("mcp__transition_agent_run", arguments)
@@ -1782,10 +1815,47 @@ impl Worker {
         Ok(sha["output"].as_str().unwrap_or_default().trim().to_owned())
     }
 
+    /// Starts sending the milestones of this attempt to the platform (task 5.1). Best effort by design: a
+    /// platform that cannot be reached costs the page its stages, never the attempt.
+    fn start_event_relay(&mut self) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let url = format!("{}/repos/{}/agent-runs/{}/events", self.config.platform_url, self.config.repository_id, self.config.agent_run_id);
+        let (token, insecure) = (self.config.platform_token.clone(), self.config.tls_insecure);
+        self.events_relay = Some(tokio::spawn(async move {
+            let Ok(client) = Client::builder().danger_accept_invalid_certs(insecure).timeout(Duration::from_secs(10)).build() else { return };
+            while let Some(body) = rx.recv().await {
+                // REST takes a PAT only as HTTP Basic `git:<token>`; a Bearer is read as a JWT and refused.
+                let sent = client.post(&url).basic_auth("git", Some(&token)).json(&body).send().await;
+                if let Err(error) = sent.and_then(reqwest::Response::error_for_status) {
+                    eprintln!("{}", json!({ "event": "event_relay_failed", "error": error.to_string() }));
+                }
+            }
+        }));
+        self.events_tx = Some(tx);
+    }
+
+    /// Sends what is queued and stops the relay; later events only reach stdout.
+    async fn flush_events(&mut self) {
+        self.events_tx = None;
+        if let Some(relay) = self.events_relay.take() {
+            let _ = timeout(Duration::from_secs(15), relay).await;
+        }
+    }
+
     fn emit(&self, event: HarnessEvent) {
         #[cfg(test)]
         if let Some(sink) = &self.sink {
             sink.lock().unwrap().push(serde_json::to_value(&event).unwrap());
+        }
+        if let Some(tx) = &self.events_tx
+            && let Ok(mut value) = serde_json::to_value(&event)
+            && let Some(name) = value["event"].as_str().filter(|name| RELAYED_EVENTS.contains(name)).map(str::to_owned)
+        {
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("event");
+            }
+            clip_strings(&mut value, RELAYED_STRING_CHARS);
+            let _ = tx.send(json!({ "event": name, "data": value }));
         }
         println!(
             "{}",
@@ -3772,6 +3842,61 @@ mod tests {
             }
         }
         (String::new(), Vec::new())
+    }
+
+    /// Task 5.1: the milestones of an attempt reach the platform under the run's own grant; the noise of a run
+    /// (every turn, every tool call) does not; long strings are clipped; and an unreachable platform costs the
+    /// page its stages and nothing else.
+    #[tokio::test]
+    async fn the_milestones_of_an_attempt_are_sent_to_the_platform_and_nothing_else() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, serde_json::Value)>::new()));
+        let kept = received.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (head, body) = read_request(&mut socket).await;
+                let path = head.lines().next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
+                let token = head.lines().find_map(|l| l.to_lowercase().starts_with("authorization:").then(|| l["authorization:".len()..].trim().to_owned())).unwrap_or_default();
+                kept.lock().unwrap().push((path, token, serde_json::from_slice(&body).unwrap_or_default()));
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 15\r\n\r\n{\"recorded\":true}").await;
+            }
+        });
+        let workspace = unique_workspace("relay");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_with_workspace(workspace.clone());
+        worker.config.platform_url = url;
+        worker.config.platform_token = "RUN-GRANT".into();
+        worker.start_event_relay();
+
+        worker.emit(super::HarnessEvent::ModelTurnStarted { round: 1 });
+        worker.emit(super::HarnessEvent::ToolStarted { name: "workspace__read_file".into(), call_id: "c1".into() });
+        worker.emit(super::HarnessEvent::PlanAccepted { places: 3 });
+        worker.emit(super::HarnessEvent::CheckFinished { command: vec!["cargo".into(), "test".into()], exit_code: 101, output: "e".repeat(5_000) });
+        worker.emit(super::HarnessEvent::AdvisorRefused { purpose: "plan".into(), reason: "the limit is spent".into() });
+        worker.flush_events().await;
+        worker.emit(super::HarnessEvent::NoOp { reason: "after the flush".into() });
+
+        let got = received.lock().unwrap().clone();
+        let names: Vec<&str> = got.iter().map(|(_, _, body)| body["event"].as_str().unwrap()).collect();
+        assert_eq!(names, ["plan_accepted", "check_finished", "advisor_refused"], "milestones only, in order, none after the flush: {got:?}");
+        use base64::Engine as _;
+        let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("git:RUN-GRANT"));
+        assert!(got.iter().all(|(path, token, _)| path == "/repos/repo/agent-runs/run/events" && *token == basic), "{got:?}");
+        assert_eq!(got[0].2["data"], json!({ "places": 3 }), "the event name is not repeated inside the data");
+        assert!(got[1].2["data"]["output"].as_str().unwrap().chars().count() <= 601, "long output is clipped");
+        assert_eq!(got[1].2["data"]["exit_code"], 101);
+
+        // An unreachable platform: nothing fails, nothing hangs.
+        let mut lost = worker_with_workspace(workspace.clone());
+        lost.config.platform_url = "http://127.0.0.1:1".into();
+        lost.start_event_relay();
+        lost.emit(super::HarnessEvent::PlanAccepted { places: 1 });
+        let started = std::time::Instant::now();
+        lost.flush_events().await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(14), "flush is bounded");
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     fn read_call(id: &str) -> String {

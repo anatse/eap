@@ -1315,6 +1315,15 @@ export interface TaskAttempt {
   failure: { class: string; data: unknown } | null;
   /// What the next attempt was told about this one, in the worker's own wording.
   lesson: string | null;
+  /// The milestones the worker recorded for this attempt, in order (task 5.1): stages, plan, skill variant, advisor.
+  events: TaskAttemptEvent[];
+}
+
+export interface TaskAttemptEvent {
+  seq: number;
+  event: string;
+  data: Record<string, unknown>;
+  recorded_at: string;
 }
 
 /// The task's attempt chains in `parent_run_id` order; a chain started after a person
