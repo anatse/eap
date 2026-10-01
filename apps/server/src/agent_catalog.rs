@@ -88,7 +88,7 @@ pub fn build_catalog(
 ) -> DispatchCatalog {
     let of = |kind: CatalogKind| entities.iter().filter(move |e| e.kind == kind);
     let providers: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Provider).map(|e| (e.slug.as_str(), e)).collect();
-    let deployments_by_slug: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Deployment).map(|e| (e.slug.as_str(), e)).collect();
+    let deployments_by_slug: BTreeMap<(Uuid, &str), &CatalogEntity> = of(CatalogKind::Deployment).map(|e| ((e.org_id, e.slug.as_str()), e)).collect();
     // Skill sets a deployment may name (`skills.set`). Slugs are unique per kind.
     let skillsets: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Skillset).map(|e| (e.slug.as_str(), e)).collect();
     // A runtime or a rule names a profile by slug. Its stored `profile_version` is
@@ -129,7 +129,8 @@ pub fn build_catalog(
             let skills = skills_body.and_then(|v| serde_json::from_value::<SkillProfile>(v).ok());
             let history = e.body.get("history").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value::<HistoryProfile>(v.clone()).ok());
             Some(ModelDeployment {
-                id: e.slug.clone(),
+                // Runs and budgets use the stable organization-scoped catalog identity.
+                id: e.id.to_string(),
                 version: e.version as u32,
                 // The controller's `provider` is the kind of provider (which transport
                 // adapter speaks to it), not the platform's name for the entity.
@@ -155,7 +156,8 @@ pub fn build_catalog(
     let runtimes = of(CatalogKind::Runtime)
         .filter(|e| flag(&e.body, "enabled"))
         .filter_map(|e| {
-            let deployment = deployments_by_slug.get(text(&e.body, "deployment").as_str())?;
+            let deployment_slug = text(&e.body, "deployment");
+            let deployment = deployments_by_slug.get(&(e.org_id, deployment_slug.as_str()))?;
             let profile_version = *profile_versions.get(text(&e.body, "profile_id").as_str())?;
             let role = match text(&e.body, "role").as_str() {
                 "explore" => ProfileRole::Explore,
@@ -172,7 +174,7 @@ pub fn build_catalog(
                 profile_id: text(&e.body, "profile_id"),
                 profile_version,
                 role,
-                deployment_id: deployment.slug.clone(),
+                deployment_id: deployment.id.to_string(),
                 deployment_version: deployment.version as u32,
                 priority: e.body.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32,
                 max_concurrency: number(&e.body, "max_concurrency") as u32,
@@ -400,6 +402,33 @@ mod tests {
             entity(CatalogKind::Runtime, "explore-qwen", 1, json!({"profile_id": "explore-worker", "profile_version": 1, "role": "explore", "deployment": "qwen", "priority": 1, "max_concurrency": 1, "enabled": true})),
             entity(CatalogKind::Assignment, "rule-1", 1, json!({"profile_id": "explore-worker", "profile_version": 1, "scope": {"kind": "organization", "id": "org-7"}, "effect": "allow", "enabled": true})),
         ]
+    }
+
+    #[test]
+    fn deployments_with_the_same_slug_keep_distinct_organization_scoped_ids() {
+        let (org_one, org_two) = (Uuid::new_v4(), Uuid::new_v4());
+        let entity = |org_id, kind, slug: &str, body| CatalogEntity {
+            id: Uuid::new_v4(), org_id, kind, slug: slug.into(), version: 1, body,
+            created_by: "test".into(), changed_by: "test".into(), changed_at: chrono::Utc::now(),
+        };
+        let entities = vec![
+            entity(org_one, CatalogKind::Provider, "provider-one", json!({"kind": "openai-compatible", "base_url": "http://one/v1", "secret_ref": {"store": "k", "name": "one"}, "enabled": true})),
+            entity(org_two, CatalogKind::Provider, "provider-two", json!({"kind": "openai-compatible", "base_url": "http://two/v1", "secret_ref": {"store": "k", "name": "two"}, "enabled": true})),
+            entity(org_one, CatalogKind::Deployment, "shared", json!({"provider": "provider-one", "model_id": "m1", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": true})),
+            entity(org_two, CatalogKind::Deployment, "shared", json!({"provider": "provider-two", "model_id": "m2", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": true})),
+            entity(org_one, CatalogKind::Profile, "profile-one", json!({"ready": true})),
+            entity(org_two, CatalogKind::Profile, "profile-two", json!({"ready": true})),
+            entity(org_one, CatalogKind::Runtime, "runtime-one", json!({"profile_id": "profile-one", "role": "explore", "deployment": "shared", "max_concurrency": 1, "enabled": true})),
+            entity(org_two, CatalogKind::Runtime, "runtime-two", json!({"profile_id": "profile-two", "role": "explore", "deployment": "shared", "max_concurrency": 1, "enabled": true})),
+        ];
+        let catalog = build_test_catalog(&entities, &HashSet::new());
+        assert_eq!(catalog.deployments.len(), 2);
+        assert_ne!(catalog.deployments[0].id, catalog.deployments[1].id);
+        assert!(catalog.deployments.iter().any(|d| d.model_id == "m1"));
+        assert!(catalog.deployments.iter().any(|d| d.model_id == "m2"));
+        for runtime in &catalog.runtimes {
+            assert!(catalog.deployments.iter().any(|d| d.id == runtime.deployment_id));
+        }
     }
 
     /// An edited profile is a new version, but a runtime or rule written earlier

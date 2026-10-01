@@ -994,18 +994,28 @@ pub struct ModelCredentialResponse {
 /// the run, never with the value.
 pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap, Path((repo_id, run_id)): Path<(Uuid, Uuid)>, Json(request): Json<ModelCredentialRequest>) -> Result<Response, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
-    let run: Option<(Uuid, String, Option<String>, Option<i32>, Option<String>, Option<String>, Option<i32>, Option<String>, Option<i32>)> = sqlx::query_as(
-        "SELECT repo_id, status, deployment_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, profile_id, profile_version FROM agent_run WHERE id = $1"
+    let run: Option<(Uuid, String, Option<String>, Option<Uuid>, Option<i32>, Option<String>, Option<String>, Option<i32>, Option<String>, Option<i32>)> = sqlx::query_as(
+        "SELECT repo_id, status, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, profile_id, profile_version FROM agent_run WHERE id = $1"
     ).bind(run_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
     match run {
-        Some((run_repo, status, Some(deployment_id), Some(deployment_version), Some(store), Some(name), secret_version, Some(profile_id), Some(profile_version)))
+        Some((run_repo, status, Some(deployment_slug), deployment_entity_id, Some(deployment_version), Some(store), Some(name), secret_version, Some(profile_id), Some(profile_version)))
             if run_repo == repo_id && matches!(status.as_str(), "created" | "running") => {
-                if deployment_id != request.deployment_id || deployment_version != request.deployment_version || store != "platform" {
+                if deployment_version != request.deployment_version || store != "platform" {
                     return Err(error_response(Error::Forbidden("the requested credential is not bound to this run".into())));
                 }
-                let deployments = state.model_catalog.list(None, Some(CatalogKind::Deployment)).await.map_err(error_response)?;
-                let deployment = deployments.into_iter().find(|d| d.slug == deployment_id && d.version == deployment_version)
-                    .ok_or_else(|| error_response(Error::Conflict("the run's deployment version is no longer available".into())))?;
+                let repo_org: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1").bind(repo_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
+                let Some((Some(org_id),)) = repo_org else {
+                    return Err(error_response(Error::Forbidden("the run repository has no model deployment organization".into())));
+                };
+                let deployments = state.model_catalog.list(Some(org_id), Some(CatalogKind::Deployment)).await.map_err(error_response)?;
+                let current_deployment = deployments.into_iter().find(|d| {
+                    deployment_entity_id.map_or(d.slug == deployment_slug, |id| d.id == id)
+                }).ok_or_else(|| error_response(Error::Conflict("the run's deployment is no longer available".into())))?;
+                let requested_entity_id = Uuid::parse_str(&request.deployment_id).ok();
+                if requested_entity_id.map_or(request.deployment_id != current_deployment.slug, |id| id != current_deployment.id) {
+                    return Err(error_response(Error::Forbidden("the requested credential is not bound to this run".into())));
+                }
+                let deployment = state.model_catalog.get_version(current_deployment.id, deployment_version).await.map_err(error_response)?;
                 let claims = require_admin(&state, claims, deployment.org_id, Some(&deployment)).await?;
                 let repo_org: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1").bind(repo_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
                 if repo_org.and_then(|r| r.0) != Some(deployment.org_id) {

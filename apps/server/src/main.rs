@@ -8623,6 +8623,7 @@ rules:
         let profile = format!("credential-profile-{s}");
         let runtime = format!("credential-runtime-{s}");
         let mut profile_entity: Option<String> = None;
+        let mut deployment_entity: Option<String> = None;
         for (kind, slug, body) in [
             ("profile", profile.clone(), serde_json::json!({"display_name": "Credential test", "purpose": "test scoped model credential issuance", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
             ("provider", format!("held-{s}"), provider("platform", format!("key-{s}"))),
@@ -8636,18 +8637,38 @@ rules:
             if kind == "profile" {
                 profile_entity = created["id"].as_str().map(str::to_owned);
             }
+            if kind == "deployment" && slug == format!("dep-held-{s}") {
+                deployment_entity = created["id"].as_str().map(str::to_owned);
+            }
         }
+        let deployment_entity = deployment_entity.expect("created deployment has a catalog UUID");
 
         // Create a real managed run through the REST contract. Its persisted
         // deployment and SecretStore version are what the issue endpoint trusts.
         let (status, created) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs", repos[0].as_uuid()), serde_json::json!({
             "harness": "managed", "provider": "openai-compatible", "model_id": "m",
             "profile_id": profile, "profile_version": 1,
+            "deployment_id": deployment_entity, "deployment_version": 1,
+            "model_secret_store": "platform", "model_secret_name": format!("key-{s}"), "model_secret_version": 1
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "managed run creation accepts the canonical catalog UUID: {created}");
+        assert_eq!(created["deployment_catalog_entity_id"], deployment_entity);
+        let run_id = created["id"].as_str().expect("created Agent Run response has its id").to_owned();
+        let (status, legacy_run) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs", repos[0].as_uuid()), serde_json::json!({
+            "harness": "managed", "provider": "openai-compatible", "model_id": "m",
+            "profile_id": profile, "profile_version": 1,
             "deployment_id": format!("dep-held-{s}"), "deployment_version": 1,
             "model_secret_store": "platform", "model_secret_name": format!("key-{s}"), "model_secret_version": 1
         })).await;
-        assert_eq!(status, StatusCode::CREATED, "managed run creation must persist its credential binding: {created}");
-        let run_id = created["id"].as_str().expect("created Agent Run response has its id").to_owned();
+        assert_eq!(status, StatusCode::CREATED, "legacy deployment slug remains accepted: {legacy_run}");
+        assert_eq!(legacy_run["deployment_catalog_entity_id"], deployment_entity);
+        // A deployment edit advances its version without changing identity. The
+        // earlier run remains bound to version 1 and can still get that version's key.
+        let (_, deployment_before_edit) = get_json_as(&app, Some(&controller), &format!("/model-catalog/{deployment_entity}")).await;
+        let mut edited_deployment = deployment_before_edit["body"].clone();
+        edited_deployment["model_id"] = serde_json::json!("m-v2");
+        let (status, edited_deployment) = put_json_as(&app, Some(&controller), &format!("/model-catalog/{deployment_entity}"), serde_json::json!({"expected_version": 1, "body": edited_deployment, "accept_unverified": true})).await;
+        assert_eq!((status, edited_deployment["id"].as_str(), edited_deployment["version"].as_i64()), (StatusCode::OK, Some(deployment_entity.as_str()), Some(2)), "deployment versions retain their catalog identity");
 
         let issue = |auth: String, repo: RepoId, run: String, dep: String| {
             let app = app.clone();

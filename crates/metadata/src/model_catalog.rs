@@ -810,17 +810,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slug_is_unique_per_kind_across_organizations() -> Result<()> {
+    async fn deployment_slug_is_scoped_to_organization_and_identity_survives_edits() -> Result<()> {
         let _turn = SERIAL.lock().await;
         let pool = test_support::ephemeral_db_pool().await;
         reset(&pool).await;
         let (one, two) = (org(&pool).await, org(&pool).await);
         let repo = PostgresModelCatalogRepository::new(pool.clone());
-        repo.create(one, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
-        // The controller sees one document; two "ollama" providers would be indistinguishable in it.
-        assert!(matches!(repo.create(one, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await, Err(Error::Conflict(_))));
-        assert!(matches!(repo.create(two, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await, Err(Error::Conflict(_))), "another organization must not reuse the slug");
-        repo.create(one, CatalogKind::Deployment, "ollama", &deployment("ollama", "m"), "alice").await?;
+        repo.create(one, CatalogKind::Provider, "provider-one", &provider("http://a/v1"), "alice").await?;
+        repo.create(two, CatalogKind::Provider, "provider-two", &provider("http://b/v1"), "alice").await?;
+        repo.create(one, CatalogKind::Provider, "shared-provider", &provider("http://a/v1"), "alice").await?;
+        assert!(matches!(repo.create(two, CatalogKind::Provider, "shared-provider", &provider("http://b/v1"), "alice").await, Err(Error::Conflict(_))), "non-deployment catalog names remain platform-wide");
+        let first = repo.create(one, CatalogKind::Deployment, "shared", &deployment("provider-one", "m"), "alice").await?;
+        // An organization still cannot create a second entity with the same slug.
+        assert!(matches!(repo.create(one, CatalogKind::Deployment, "shared", &deployment("provider-one", "m"), "alice").await, Err(Error::Conflict(_))));
+        let second = repo.create(two, CatalogKind::Deployment, "shared", &deployment("provider-two", "m"), "alice").await?;
+        assert_ne!(first.id, second.id);
+        let edited = repo.new_version(first.id, 1, &deployment("provider-one", "m2"), "bob").await?;
+        assert_eq!(edited.id, first.id);
+        assert_eq!(repo.get_version(first.id, 1).await?.body["model_id"], "m");
         Ok(())
     }
 

@@ -41,6 +41,8 @@ pub struct AgentRunResponse {
     pub profile_id: Option<String>,
     #[serde(default)]
     pub profile_version: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_catalog_entity_id: Option<Uuid>,
     pub status: &'static str,
     pub context_pack_id: Option<Uuid>,
     /// Hash of the immutable Context Pack manifest attached to this run.
@@ -148,6 +150,7 @@ impl From<AgentRun> for AgentRunResponse {
             model_id: run.model_id,
             profile_id: run.profile_id,
             profile_version: run.profile_version,
+            deployment_catalog_entity_id: run.deployment_catalog_entity_id,
             status: run.status.as_str(),
             context_pack_id: run.context_pack_id,
             context_pack_manifest_hash: None,
@@ -281,7 +284,7 @@ async fn model_credential_binding(
     state: &AppState,
     repo_id: RepoId,
     request: &CreateAgentRunRequest,
-) -> Result<Option<(String, i32, String, String, Option<i32>)>, Error> {
+) -> Result<Option<(String, Uuid, i32, String, String, Option<i32>)>, Error> {
     let values = [
         request.deployment_id.is_some(),
         request.deployment_version.is_some(),
@@ -315,8 +318,10 @@ async fn model_credential_binding(
         return Err(Error::InvalidInput("managed model credentials require an organization-owned repository".into()));
     };
     let deployments = state.model_catalog.list(Some(org_id), Some(CatalogKind::Deployment)).await?;
-    let deployment = deployments.iter().find(|entity| entity.slug == deployment_id)
-        .ok_or_else(|| Error::NotFound(format!("model deployment {deployment_id}")))?;
+    let requested_entity_id = Uuid::parse_str(deployment_id).ok();
+    let deployment = deployments.iter().find(|entity| {
+        requested_entity_id.map_or(entity.slug == deployment_id, |id| entity.id == id)
+    }).ok_or_else(|| Error::NotFound(format!("model deployment {deployment_id}")))?;
     if deployment.version != deployment_version || deployment.body["enabled"] != true {
         return Err(Error::Conflict("the selected model deployment changed or is disabled; redispatch the task".into()));
     }
@@ -333,7 +338,7 @@ async fn model_credential_binding(
             // The runtime names its profile by slug and follows the profile as it is edited (the catalog feed
             // does the same); the version it was written with is not compared. The profile's own current
             // version was checked against the requested one above.
-            && runtime.body["deployment"] == deployment_id
+            && runtime.body["deployment"] == deployment.slug
     }) {
         return Err(Error::Forbidden("the selected deployment is not an enabled runtime of this profile".into()));
     }
@@ -364,7 +369,7 @@ async fn model_credential_binding(
             return Err(Error::Conflict("the selected SecretStore credential was rotated or revoked; redispatch the task".into()));
         }
     }
-    Ok(Some((deployment_id.to_owned(), deployment_version, store.to_owned(), name.to_owned(), request.model_secret_version)))
+    Ok(Some((deployment.slug.clone(), deployment.id, deployment_version, store.to_owned(), name.to_owned(), request.model_secret_version)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -763,10 +768,11 @@ pub async fn create_agent_run(
         profile_id: request.profile_id,
         profile_version: request.profile_version,
         deployment_id: credential_binding.as_ref().map(|binding| binding.0.clone()),
-        deployment_version: credential_binding.as_ref().map(|binding| binding.1),
-        model_secret_store: credential_binding.as_ref().map(|binding| binding.2.clone()),
-        model_secret_name: credential_binding.as_ref().map(|binding| binding.3.clone()),
-        model_secret_version: credential_binding.and_then(|binding| binding.4),
+        deployment_catalog_entity_id: credential_binding.as_ref().map(|binding| binding.1),
+        deployment_version: credential_binding.as_ref().map(|binding| binding.2),
+        model_secret_store: credential_binding.as_ref().map(|binding| binding.3.clone()),
+        model_secret_name: credential_binding.as_ref().map(|binding| binding.4.clone()),
+        model_secret_version: credential_binding.and_then(|binding| binding.5),
     };
         match state.agent_runs.create(run).await {
             Ok(run) => run,

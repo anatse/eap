@@ -899,7 +899,7 @@ mod attempt_chain_tests {
             id, repo_id, system_id: None, spec_change_id: None, agent_task_id: Some(task_id), repository_change_id: None,
             parent_run_id: parent, subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
             provider: None, model_id: Some("m".into()), profile_id: Some("p".into()), profile_version: Some(1),
-            deployment_id: None, deployment_version: None, model_secret_store: None, model_secret_name: None, model_secret_version: None,
+            deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None, model_secret_store: None, model_secret_name: None, model_secret_version: None,
         }).await.unwrap();
         if let Some(class) = class {
             runs.transition(id, "controller", AgentRunStatus::Failed, Some("attempt failed"), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
