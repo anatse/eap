@@ -638,11 +638,19 @@ pub async fn create_agent_run(
         },
         None => Vec::new(),
     };
-    let grant_scope = agentgw::run_scope_for_task(
+    let process_tools = match request.agent_task_id {
+        Some(task_id) => match agentgw::pinned_process_tools_for_task(&state.db_pool, task_id).await {
+            Ok(tools) => tools,
+            Err(error) => return error_response(Error::Other(format!("failed to read the chain's process for the run scope: {error}"))),
+        },
+        None => None,
+    };
+    let grant_scope = agentgw::run_scope_for_chain(
         repo_id,
         &claims.agent_scope,
         &task_tags,
         profile_allowed_tools.as_deref(),
+        process_tools.as_deref(),
     );
     if grant_scope.repo_ids.as_ref().is_some_and(Vec::is_empty)
         || grant_scope.tool_allowlist.as_ref().is_some_and(Vec::is_empty)

@@ -6621,6 +6621,19 @@ pub fn run_scope_for_task(
     task_tags: &[String],
     profile_allowed_tools: Option<&[String]>,
 ) -> auth::pat::AgentScope {
+    run_scope_for_chain(repo_id, caller, task_tags, profile_allowed_tools, None)
+}
+
+/// REQ-ACI-023: [`run_scope_for_task`] further narrowed to the tools the chain's process names
+/// (`process_tools`, see [`process_tool_union`]). The scope is a permission, not a prompt: it is the same
+/// for every attempt of a chain whichever stage is running, and it can only narrow.
+pub fn run_scope_for_chain(
+    repo_id: RepoId,
+    caller: &auth::pat::AgentScope,
+    task_tags: &[String],
+    profile_allowed_tools: Option<&[String]>,
+    process_tools: Option<&[String]>,
+) -> auth::pat::AgentScope {
     let mut scope = if task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose")) {
         pilot_proposal_scope(repo_id, caller)
     } else {
@@ -6629,7 +6642,42 @@ pub fn run_scope_for_task(
     if let (Some(profile_tools), Some(granted_tools)) = (profile_allowed_tools, &mut scope.tool_allowlist) {
         granted_tools.retain(|tool| profile_tools.iter().any(|allowed| allowed == tool));
     }
+    if let (Some(process_tools), Some(granted_tools)) = (process_tools, &mut scope.tool_allowlist) {
+        granted_tools.retain(|tool| process_tools.iter().any(|named| named == tool));
+    }
     scope
+}
+
+/// The tools a process document names across all its `model` stages, as platform tool names (stages write
+/// them `mcp__<name>`): the union REQ-ACI-023 grants for the whole chain. `None` when no stage names any --
+/// a stage with no `tools` narrows nothing, so a process that names none leaves the scope as it is.
+pub fn process_tool_union(process: &serde_json::Value) -> Option<Vec<String>> {
+    let mut union: Vec<String> = Vec::new();
+    for stage in process.get("stages")?.as_array()? {
+        if stage.get("kind").and_then(serde_json::Value::as_str) != Some("model") {
+            continue;
+        }
+        for tool in stage.get("tools").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str) {
+            let bare = tool.strip_prefix("mcp__").unwrap_or(tool).to_owned();
+            if !union.contains(&bare) {
+                union.push(bare);
+            }
+        }
+    }
+    (!union.is_empty()).then_some(union)
+}
+
+/// The tool union of the process document a task's chain is pinned to (REQ-ACI-020), read from the
+/// platform's own record of the chain and never from the request that creates a run. `None`: the task has no
+/// pinned process, or its process names no tool.
+pub async fn pinned_process_tools_for_task(pool: &PgPool, task_id: Uuid) -> Result<Option<Vec<String>>, sqlx::Error> {
+    let process: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT process FROM managed_job_intent WHERE task_id = $1 AND process IS NOT NULL ORDER BY updated_at DESC, id LIMIT 1",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(process.as_ref().and_then(process_tool_union))
 }
 
 /// Returns the tool ceiling from the exact immutable profile version recorded
@@ -10955,11 +11003,17 @@ impl AgentGateway {
                 .skill_tags,
             None => Vec::new(),
         };
-        let grant_scope = run_scope_for_task(
+        let process_tools = match params.agent_task_id {
+            Some(task_id) => pinned_process_tools_for_task(&self.db_pool, task_id).await
+                .map_err(|error| McpError::internal_error(format!("failed to read the chain's process for the run scope: {error}"), None))?,
+            None => None,
+        };
+        let grant_scope = run_scope_for_chain(
             repo_id,
             &claims.agent_scope,
             &task_tags,
             profile_allowed_tools.as_deref(),
+            process_tools.as_deref(),
         );
         if grant_scope.repo_ids.as_ref().is_some_and(Vec::is_empty)
             || grant_scope.tool_allowlist.as_ref().is_some_and(Vec::is_empty)
@@ -12871,7 +12925,7 @@ pub fn service(gateway: AgentGateway, allowed_hosts: Vec<String>) -> StreamableH
 
 #[cfg(test)]
 mod merge_tool_surface_tests {
-    use super::{pilot_agent_run_scope, pilot_proposal_scope, run_scope_for_task, AgentGateway};
+    use super::{pilot_agent_run_scope, pilot_proposal_scope, process_tool_union, run_scope_for_chain, run_scope_for_task, AgentGateway};
     use auth::pat::AgentScope;
     use common::RepoId;
 
@@ -12959,6 +13013,32 @@ mod merge_tool_surface_tests {
         assert_eq!(scope.repo_ids, Some(vec![repo]));
         assert_eq!(scope.path_globs, Some(vec!["src/**".to_string()]));
         assert_eq!(scope.tool_allowlist, Some(vec!["get_file_content".to_string()]));
+    }
+
+    /// REQ-ACI-023: the grant is the union of the tools of all `model` stages, narrowed by the profile --
+    /// whichever stage is running -- and a process naming no tool changes nothing.
+    #[test]
+    fn the_grant_of_a_chain_is_the_union_of_its_stages_tools_narrowed_by_the_profile() {
+        let repo = RepoId::generate();
+        let process = serde_json::json!({"id": "p", "version": 1, "stages": [
+            {"name": "locate", "kind": "platform"},
+            {"name": "look", "kind": "model", "skills": ["a"], "tools": ["mcp__get_file_content"]},
+            {"name": "edit", "kind": "model", "skills": ["b"], "tools": ["mcp__find_code_references", "mcp__get_file_content", "mcp__not_a_platform_tool"]},
+        ]});
+        let union = process_tool_union(&process).unwrap();
+        assert_eq!(union, ["get_file_content", "find_code_references", "not_a_platform_tool"]);
+        let profile = ["get_file_content".to_string(), "find_code_references".to_string(), "propose_file_change".to_string()];
+        let scope = run_scope_for_chain(repo, &AgentScope::default(), &["explore".to_string()], Some(&profile), Some(&union));
+        let mut granted = scope.tool_allowlist.unwrap();
+        granted.sort();
+        assert_eq!(granted, ["find_code_references", "get_file_content"], "both stages' tools, narrowed by the profile and the platform's own scope, and no tool a stage names that the platform lacks");
+
+        let without = serde_json::json!({"stages": [{"name": "edit", "kind": "model", "skills": ["edit"]}]});
+        assert_eq!(process_tool_union(&without), None, "a process naming no tool narrows nothing");
+        assert_eq!(
+            run_scope_for_chain(repo, &AgentScope::default(), &[], None, None).tool_allowlist,
+            run_scope_for_task(repo, &AgentScope::default(), &[], None).tool_allowlist,
+        );
     }
 
     #[test]
