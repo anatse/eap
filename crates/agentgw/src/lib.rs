@@ -6660,19 +6660,39 @@ pub fn run_scope_for_chain(
     profile_allowed_tools: Option<&[String]>,
     process_tools: Option<&[String]>,
 ) -> auth::pat::AgentScope {
-    let mut scope = if task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose")) {
+    let proposing = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose"));
+    let exploring = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("explore"));
+    let mut scope = if proposing {
         pilot_proposal_scope(repo_id, caller)
     } else {
         pilot_agent_run_scope(repo_id, caller)
     };
+    let ordinary = scope.tool_allowlist.clone();
     if let (Some(profile_tools), Some(granted_tools)) = (profile_allowed_tools, &mut scope.tool_allowlist) {
         granted_tools.retain(|tool| profile_tools.iter().any(|allowed| allowed == tool));
     }
     if let (Some(process_tools), Some(granted_tools)) = (process_tools, &mut scope.tool_allowlist) {
         granted_tools.retain(|tool| process_tools.iter().any(|named| named == tool));
     }
+    // The tools the coding worker itself calls stay in the grant whatever the profile and process name: a
+    // profile written before one of them existed would otherwise break every attempt at its start. Only what
+    // the ordinary scope already holds is put back, so this widens nothing a caller was not given; a proposal
+    // run and an explore run, which call none of them, do not get them. Decided 2026-10-01 (task 8.7).
+    if !proposing && !exploring && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
+        for tool in CODING_WORKER_OWN_TOOLS {
+            if ordinary.iter().any(|held| held == tool) && !granted_tools.iter().any(|held| held == tool) {
+                granted_tools.push((*tool).to_owned());
+            }
+        }
+    }
     scope
 }
+
+/// What the coding worker calls on the platform for its own bookkeeping, not at the model's request: the
+/// Context Pack of the attempt, the checkpoints of the chain, the declared checks of the task (`prove_task_evidence`)
+/// and the report of the attempt's outcome. `transition_agent_run` is also offered to the model, which is why a
+/// profile may still narrow what the model sees of it; the worker's own report must reach the platform either way.
+const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "create_checkpoint", "get_best_checkpoint", "prove_task_evidence", "transition_agent_run"];
 
 /// The tools a process document names across all its `model` stages, as platform tool names (stages write
 /// them `mcp__<name>`): the union REQ-ACI-023 grants for the whole chain. `None` when no stage names any --
@@ -13117,6 +13137,35 @@ mod merge_tool_surface_tests {
         assert_eq!(scope.repo_ids, Some(vec![repo]));
         assert_eq!(scope.path_globs, Some(vec!["src/**".to_string()]));
         assert_eq!(scope.tool_allowlist, Some(vec!["get_file_content".to_string()]));
+    }
+
+    /// The tools the coding worker itself calls stay in the grant of a coding run whatever the profile and the
+    /// process name (live stand 2026-10-01: a profile without `get_best_checkpoint` and `prove_task_evidence`
+    /// broke every attempt at its start); nothing else is let through, nothing the ordinary scope did not
+    /// hold is added, and a proposal run does not get them.
+    #[test]
+    fn the_tools_the_coding_worker_itself_calls_stay_in_a_coding_grant() {
+        let repo = RepoId::generate();
+        let own = ["create_context_pack", "create_checkpoint", "get_best_checkpoint", "prove_task_evidence", "transition_agent_run"];
+        let profile = vec!["get_file_content".to_string()];
+        let process = vec!["find_code_references".to_string()];
+        let grant = run_scope_for_chain(repo, &AgentScope::default(), &[], Some(&profile), Some(&process)).tool_allowlist.unwrap();
+        for tool in own {
+            assert!(grant.iter().any(|t| t == tool), "{tool} must stay in the grant");
+        }
+        assert!(!grant.iter().any(|t| t == "propose_file_change" || t == "open_merge_request"), "a profile's narrowing of the rest still holds: {grant:?}");
+        assert!(!grant.iter().any(|t| t == "get_file_content"), "the process union still narrows what the profile allows: {grant:?}");
+        // The same for every attempt: the grant is a function of profile, process and tags only.
+        assert_eq!(grant, run_scope_for_chain(repo, &AgentScope::default(), &[], Some(&profile), Some(&process)).tool_allowlist.unwrap());
+        // A caller that was not given a tool does not get it through this door.
+        let asked = AgentScope { tool_allowlist: Some(vec!["get_file_content".to_string()]), ..AgentScope::default() };
+        let narrow = run_scope_for_chain(repo, &asked, &[], Some(&profile), None).tool_allowlist.unwrap();
+        assert_eq!(narrow, vec!["get_file_content".to_string()], "nothing outside the ordinary scope is added");
+        // A proposal run and an explore run call none of them and do not get them.
+        for tag in ["propose", "explore"] {
+            let other = run_scope_for_chain(repo, &AgentScope::default(), &[tag.to_string()], Some(&profile), None).tool_allowlist.unwrap();
+            assert!(!other.iter().any(|t| t == "prove_task_evidence" || t == "create_checkpoint"), "{tag}: {other:?}");
+        }
     }
 
     /// REQ-ACI-023: the grant is the union of the tools of all `model` stages, narrowed by the profile --

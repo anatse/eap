@@ -1495,6 +1495,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-runs/{run_id}/policy-evaluations", get(agent_runs::get_agent_run_policy_evaluations))
         .route("/repos/{id}/agent-runs/{run_id}/policy-approvals", post(agent_runs::approve_agent_run_policy))
         .route("/repos/{id}/agent-runs/{run_id}/transition", post(agent_runs::transition_agent_run))
+        .route("/repos/{id}/agent-runs/{run_id}/advisor-consultations", post(agent_runs::take_advisor_consultation_handler))
         .route("/repos/{id}/agent-runs/{run_id}/events", post(agent_runs::record_run_event))
         .route("/repos/{id}/agent-runs/{run_id}/usage", post(agent_runs::record_deployment_usage))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
@@ -2512,6 +2513,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/policy-evaluations", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/policy-approvals", body: Some(r#"{"policy_evaluation_id":"00000000-0000-0000-0000-000000000000"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/transition", body: Some(r#"{"status":"running"}"#) },
+        RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/advisor-consultations", body: Some(r#"{"purpose":"plan"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/events", body: Some(r#"{"event":"started","data":{}}"#) },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/agent-tools", body: None },
@@ -9008,6 +9010,160 @@ rules:
         assert_eq!(resolved.len(), 3, "every successful resolution has its own audit record: {rows:?}");
         assert_eq!((resolved[0]["run_id"].as_str(), resolved[0]["actor"].as_str()), (Some(run_id.as_str()), Some("ctl")));
         assert!(!serde_json::to_string(&rows).unwrap().contains(key));
+    }
+
+    /// agent-coding-iteration REQ-ACI-016: the advisor's consultations are counted in the database against
+    /// the limit of the run's profile, and its key is issued only for the deployment that profile names.
+    /// A profile with no advisor allows no consultation however high its number; concurrent takes of the
+    /// last consultation grant exactly one; a key for any other deployment, or to anyone but an
+    /// administrator, or for an ended run, is refused.
+    #[tokio::test]
+    async fn an_advisor_consultation_is_counted_in_the_database_and_its_key_is_the_profiles_advisors_only() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Advisor Org", common::OrgSlug::new(format!("adv_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "adv-ctl", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "adv-dev", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "adv-run-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let controller = authenticated_as(&pool, "adv-ctl").await;
+        let developer = authenticated_as(&pool, "adv-dev").await;
+        let repo = RepoId::generate();
+        state.git_backend.create_repo(repo).await.unwrap();
+        state.metadata.create_repository(repo, common::RepoPath::new(format!("adv-{}", Uuid::new_v4().simple())).unwrap(), Some(org.as_uuid()), "/tmp/unused").await.unwrap();
+        let agent_scope = auth::pat::AgentScope { repo_ids: Some(vec![repo]), path_globs: None, tool_allowlist: Some(vec!["get_working_agreement".to_owned()]), agent_run_id: None };
+        let agent_token = auth::pat::create_agent_scoped(&pool, "adv-run-agent", "advisor test agent", None, agent_scope).await.unwrap();
+        let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let app = build_app(state);
+        let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let (own_key, advisor_key) = ("sk-executor-own-key-1111", "sk-advisor-own-key-2222");
+        for (name, value) in [(format!("own-{s}"), own_key), (format!("adv-{s}"), advisor_key)] {
+            let (status, _) = put_json_as(&app, Some(&controller), &format!("/orgs/{}/model-catalog-secrets/{name}", org.as_uuid()), serde_json::json!({"value": value})).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let provider = |name: String| serde_json::json!({"display_name": "p", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1", "secret_ref": {"store": "platform", "name": name, "version": 1}, "external": false, "enabled": true});
+        let deployment = |provider: &str| serde_json::json!({"provider": provider, "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": true});
+        let profile_body = |advisor: Option<String>, consultations: u32| {
+            let mut body = serde_json::json!({"display_name": "Advisor test", "purpose": "advisor", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "advisor_consultations_per_attempt": consultations});
+            if let Some(advisor) = advisor { body["advisor_deployment"] = serde_json::json!(advisor); }
+            body
+        };
+        let (with_advisor, without_advisor) = (format!("with-advisor-{s}"), format!("without-advisor-{s}"));
+        let (executor_dep, advisor_dep, other_dep) = (format!("dep-exec-{s}"), format!("dep-adv-{s}"), format!("dep-other-{s}"));
+        let mut advisor_entity = String::new();
+        for (kind, slug, body) in [
+            ("provider", format!("own-{s}"), provider(format!("own-{s}"))),
+            ("provider", format!("adv-{s}"), provider(format!("adv-{s}"))),
+            ("deployment", executor_dep.clone(), deployment(&format!("own-{s}"))),
+            ("deployment", advisor_dep.clone(), deployment(&format!("adv-{s}"))),
+            ("deployment", other_dep.clone(), deployment(&format!("adv-{s}"))),
+            ("profile", with_advisor.clone(), profile_body(Some(advisor_dep.clone()), 2)),
+            ("profile", without_advisor.clone(), profile_body(None, 5)),
+            ("runtime", format!("rt-with-{s}"), serde_json::json!({"profile_id": with_advisor, "profile_version": 1, "role": "coding", "deployment": executor_dep, "priority": 1, "max_concurrency": 1, "enabled": true})),
+            ("runtime", format!("rt-without-{s}"), serde_json::json!({"profile_id": without_advisor, "profile_version": 1, "role": "coding", "deployment": executor_dep, "priority": 1, "max_concurrency": 1, "enabled": true})),
+        ] {
+            let (status, created) = post_json_as(&app, Some(&controller), &uri, serde_json::json!({"kind": kind, "slug": slug, "body": body, "accept_unverified": true})).await;
+            assert_eq!(status, StatusCode::CREATED, "{kind} {slug}: {created}");
+            if slug == advisor_dep { advisor_entity = created["id"].as_str().unwrap().to_owned(); }
+        }
+        // A profile cannot name an advisor deployment the catalog does not hold.
+        let (status, refused) = post_json_as(&app, Some(&controller), &uri, serde_json::json!({"kind": "profile", "slug": format!("dangling-{s}"), "body": profile_body(Some("no-such-deployment".into()), 1), "accept_unverified": true})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a dangling advisor_deployment is refused: {refused}");
+
+        let make_run = |profile: String| {
+            let (app, agent) = (app.clone(), agent.clone());
+            let (executor_dep, s) = (executor_dep.clone(), s.clone());
+            async move {
+                let (status, run) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs", repo.as_uuid()), serde_json::json!({
+                    "harness": "managed", "provider": "openai-compatible", "model_id": "m", "profile_id": profile, "profile_version": 1,
+                    "deployment_id": executor_dep, "deployment_version": 1,
+                    "model_secret_store": "platform", "model_secret_name": format!("own-{s}"), "model_secret_version": 1
+                })).await;
+                assert_eq!(status, StatusCode::CREATED, "{run}");
+                run["id"].as_str().unwrap().to_owned()
+            }
+        };
+        let take = |run: String, purpose: &'static str| {
+            let (app, agent) = (app.clone(), agent.clone());
+            async move { post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs/{run}/advisor-consultations", repo.as_uuid()), serde_json::json!({"purpose": purpose})).await }
+        };
+        let rows = |run: String| {
+            let pool = pool.clone();
+            async move { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_run_advisor_consultation WHERE run_id = $1").bind(Uuid::parse_str(&run).unwrap()).fetch_one(&pool).await.unwrap() }
+        };
+
+        // The profile's limit (2) is the count: two granted, then refused, and the refusal is an answer.
+        let run = make_run(with_advisor.clone()).await;
+        let (status, first) = take(run.clone(), "plan").await;
+        assert_eq!((status, &first["granted"], &first["used"], &first["limit"]), (StatusCode::OK, &serde_json::json!(true), &serde_json::json!(1), &serde_json::json!(2)), "{first}");
+        let (_, second) = take(run.clone(), "failure").await;
+        assert_eq!((&second["granted"], &second["used"]), (&serde_json::json!(true), &serde_json::json!(2)), "{second}");
+        let (status, third) = take(run.clone(), "plan").await;
+        assert_eq!((status, &third["granted"], &third["used"]), (StatusCode::OK, &serde_json::json!(false), &serde_json::json!(2)), "{third}");
+        assert_eq!(rows(run.clone()).await, 2, "a refused take leaves no row: the count survives any restart of the Pod");
+        let (status, _) = take(run.clone(), "anything-else").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Concurrent takes of a fresh allowance of 2: exactly two are granted and none fails.
+        let racing = make_run(with_advisor.clone()).await;
+        let answers = futures::future::join_all((0..6).map(|_| take(racing.clone(), "plan"))).await;
+        assert!(answers.iter().all(|(status, _)| *status == StatusCode::OK), "{answers:?}");
+        assert_eq!(answers.iter().filter(|(_, body)| body["granted"] == true).count(), 2, "{answers:?}");
+        assert_eq!(rows(racing).await, 2);
+
+        // A profile naming no advisor allows none, whatever number it carries (5 here).
+        let plain = make_run(without_advisor.clone()).await;
+        let (_, none) = take(plain.clone(), "plan").await;
+        assert_eq!((&none["granted"], &none["limit"]), (&serde_json::json!(false), &serde_json::json!(0)), "{none}");
+        assert_eq!(rows(plain).await, 0);
+
+        // The advisor's key: the controller gets the advisor's own, for the deployment the profile names.
+        let issue = |auth: String, run: String, dep: String, role: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut body = serde_json::json!({"deployment_id": dep, "deployment_version": 1});
+                if let Some(role) = role { body["role"] = serde_json::json!(role); }
+                let request = Request::builder().method("POST").uri(format!("/repos/{}/agent-runs/{run}/model-credential", repo.as_uuid())).header("authorization", auth).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+            }
+        };
+        let (status, issued) = issue(controller.clone(), run.clone(), advisor_dep.clone(), Some("advisor")).await;
+        assert_eq!(status, StatusCode::OK, "{issued}");
+        assert_eq!(issued["value"], advisor_key, "the advisor's own key, not the executor's");
+        let (status, issued_by_id) = issue(controller.clone(), run.clone(), advisor_entity.clone(), Some("advisor")).await;
+        assert_eq!((status, &issued_by_id["value"]), (StatusCode::OK, &serde_json::json!(advisor_key)), "the canonical catalog id names it too");
+        let (status, own) = issue(controller.clone(), run.clone(), executor_dep.clone(), None).await;
+        assert_eq!((status, &own["value"]), (StatusCode::OK, &serde_json::json!(own_key)), "the run's own key stays as it was");
+        let refusals = [
+            ("the executor's deployment asked for as the advisor", issue(controller.clone(), run.clone(), executor_dep.clone(), Some("advisor")).await, StatusCode::FORBIDDEN),
+            ("a deployment the profile does not name", issue(controller.clone(), run.clone(), other_dep.clone(), Some("advisor")).await, StatusCode::FORBIDDEN),
+            ("a developer", issue(developer.clone(), run.clone(), advisor_dep.clone(), Some("advisor")).await, StatusCode::FORBIDDEN),
+            ("an unknown role", issue(controller.clone(), run.clone(), advisor_dep.clone(), Some("root")).await, StatusCode::BAD_REQUEST),
+        ];
+        let plain_run = make_run(without_advisor.clone()).await;
+        let no_advisor = issue(controller.clone(), plain_run, advisor_dep.clone(), Some("advisor")).await;
+        for (label, (status, body), want) in refusals.iter().chain([&("a profile with no advisor", no_advisor, StatusCode::FORBIDDEN)]) {
+            assert_eq!(status, want, "{label}: {body}");
+            assert!(!body.to_string().contains(advisor_key) && !body.to_string().contains(own_key), "{label}: a refusal must not carry a key");
+        }
+        sqlx::query("UPDATE agent_run SET status = 'completed' WHERE id = $1").bind(Uuid::parse_str(&run).unwrap()).execute(&pool).await.unwrap();
+        let (status, body) = issue(controller.clone(), run.clone(), advisor_dep.clone(), Some("advisor")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "an ended run gets no advisor key: {body}");
+        let (status, _) = take(run.clone(), "plan").await;
+        assert_eq!(status, StatusCode::CONFLICT, "an ended run consults no advisor");
+
+        // Each issue is on record as the advisor's, with the run and never the value.
+        let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY created_at, id").bind(events::MODEL_CATALOG_CHANGED_TOPIC).bind(org.as_uuid()).fetch_all(&pool).await.unwrap();
+        let advisor_issues = rows.iter().filter(|(p,)| p["action"] == "advisor_secret_resolved").count();
+        assert_eq!(advisor_issues, 2, "{rows:?}");
+        assert!(!serde_json::to_string(&rows).unwrap().contains(advisor_key));
     }
 
     /// Not a test: serves a real server (ephemeral database, no Kafka) with one
