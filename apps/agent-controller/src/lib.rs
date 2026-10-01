@@ -306,6 +306,13 @@ struct AdvisorSettings {
     secret_key: String,
 }
 
+/// What a worker clones: the address and the branch of the repository of its task.
+#[derive(Debug, Eq, PartialEq)]
+pub struct RepositoryCheckout {
+    pub clone_url: String,
+    pub base_ref: Option<String>,
+}
+
 struct ManagedCreateRequest<'a> {
     spec: &'a agent_controller_core::ManagedJobSpec,
     deployment: &'a agent_controller_core::ModelDeployment,
@@ -418,7 +425,9 @@ impl ManagedWorkerConfig {
         };
         let mut config = Self {
             platform_url: platform_url.to_owned(),
-            repository_url: required("APP_WORKER_REPOSITORY_URL")?,
+            // The repository to clone is the task's, found when the Job is created (`PlatformTaskClient::repository_checkout`);
+            // what stands here is only the value of a deployment that still sets it, never required.
+            repository_url: env("APP_WORKER_REPOSITORY_URL").unwrap_or_default(),
             base_ref: env("APP_WORKER_BASE_REF").unwrap_or_else(|| "master".into()),
             model_url: model("APP_WORKER_MODEL_URL", deployment.map(|d| d.base_url.clone()))?,
             model_id: model("APP_WORKER_MODEL_ID", deployment.map(|d| d.model_id.clone()))?,
@@ -845,6 +854,13 @@ impl KubernetesJobClient {
         )?;
         worker_config.worker_mode = worker_mode_for(role).into();
         worker_config.process = process;
+        // The repository of this task, found before anything is created: a repository the platform cannot tell stops the
+        // Job from starting, it does not fall back to some other repository.
+        let checkout = platform.repository_checkout(repo_id, worker_platform_base_url).await.map_err(|error| error.context("find the repository of the task to clone"))?;
+        worker_config.repository_url = checkout.clone_url;
+        if let Some(base_ref) = checkout.base_ref {
+            worker_config.base_ref = base_ref;
+        }
         let advisor_in_platform = advisor.as_ref().is_some_and(|advisor| advisor.credential_ref.store == "platform");
         let secret_name = format!("agent-managed-run-{}", label_value(run_id));
         if let Some(advisor) = &advisor {
@@ -1588,6 +1604,25 @@ impl PlatformTaskClient {
         }
         let body: serde_json::Value = response.json().await?;
         body.get("value").and_then(serde_json::Value::as_str).map(str::to_owned).ok_or_else(|| anyhow::anyhow!("platform model credential response has no value"))
+    }
+
+    /// Where a worker clones the repository of `repo_id` from, and which branch (task: the coding agent works on the
+    /// repository of its task, not on the one in the controller's environment). The address is the platform address the
+    /// worker reaches, plus the repository's path and `.git`; the branch is the repository's HEAD, `None` when it has none.
+    pub async fn repository_checkout(&self, repo_id: &str, worker_platform_base_url: &str) -> anyhow::Result<RepositoryCheckout> {
+        let url = format!("{}/repos/{repo_id}", self.base_url);
+        let response = self.http.get(url).basic_auth("git", Some(&self.bearer_token)).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform could not tell the repository {repo_id} to clone: HTTP {status}");
+        }
+        let body: serde_json::Value = response.json().await?;
+        let path = body["path"].as_str().filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("platform answered no path for the repository {repo_id}"))?;
+        Ok(RepositoryCheckout {
+            clone_url: format!("{}/{}.git", worker_platform_base_url.trim_end_matches('/'), path.trim_matches('/')),
+            base_ref: body["default_branch"].as_str().filter(|branch| !branch.trim().is_empty()).map(str::to_owned),
+        })
     }
 
     /// Uses the platform's atomic claim endpoint; a conflict is a normal
@@ -3817,6 +3852,49 @@ mod tests {
         assert!(config.skills.as_deref().is_some_and(|s| s.contains("json-call")));
         // ...while a coding worker without a deployment still needs them.
         assert!(ManagedWorkerConfig::build("https://p", Some("do it"), &env, None).is_err());
+    }
+
+    /// The coding agent works on the repository of its task: the address and the branch come from what the platform
+    /// says of the repository (its path and HEAD), whatever the controller's environment names, and a repository the
+    /// platform cannot tell is an error, not a fall back to some other repository.
+    #[tokio::test]
+    async fn the_worker_clones_the_repository_of_its_task() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request_line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_owned();
+                let (status, body) = match request_line.split(' ').nth(1).unwrap_or_default() {
+                    "/repos/web" => ("200 OK", r#"{"id":"web","path":"acme/web","default_branch":"main"}"#),
+                    "/repos/unborn" => ("200 OK", r#"{"id":"unborn","path":"/acme/empty/"}"#),
+                    "/repos/nopath" => ("200 OK", r#"{"id":"nopath","path":""}"#),
+                    _ => ("404 Not Found", "{}"),
+                };
+                let _ = socket.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+
+        let web = client.repository_checkout("web", "https://platform.internal:8080/").await.unwrap();
+        assert_eq!((web.clone_url.as_str(), web.base_ref.as_deref()), ("https://platform.internal:8080/acme/web.git", Some("main")), "the task's repository, not the environment's");
+        let unborn = client.repository_checkout("unborn", "https://platform.internal:8080").await.unwrap();
+        assert_eq!((unborn.clone_url.as_str(), unborn.base_ref), ("https://platform.internal:8080/acme/empty.git", None), "no HEAD: no branch is invented");
+        assert!(client.repository_checkout("nopath", "https://p").await.is_err(), "a repository without a path cannot be cloned");
+        assert!(client.repository_checkout("missing", "https://p").await.unwrap_err().to_string().contains("404"), "an unknown repository is an error");
+    }
+
+    /// A deployment no longer has to name the repository: the controller finds it per task.
+    #[test]
+    fn a_coding_worker_config_does_not_require_a_repository_in_the_environment() {
+        let env = |name: &str| match name {
+            "APP_WORKER_CHECK_COMMAND" => Some("git diff --check".to_owned()),
+            _ => None,
+        };
+        let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("ollama-json-content-v1"), &env).unwrap();
+        assert_eq!(config.repository_url, "", "nothing from the environment stands for the task's repository");
     }
 
     /// A question asked while another explore Job runs used to be dropped: the
