@@ -1770,6 +1770,7 @@ impl PlatformTaskClient {
         max_attempts: u32,
         escalation_depth: u32,
         escalation_profile: Option<(&str, u32, u32)>,
+        provider_retry_delay_seconds: u32,
     ) -> anyhow::Result<ManagedRetryReservation> {
         let url = format!("{}/repos/{repo_id}/managed-job-intents/{intent_id}/retry", self.base_url);
         let response = self.http.post(url)
@@ -1778,6 +1779,7 @@ impl PlatformTaskClient {
                 "expected_run_id": expected_run_id,
                 "max_attempts": max_attempts,
                 "escalation_depth": escalation_depth,
+                "provider_retry_delay_seconds": provider_retry_delay_seconds,
                 "escalation_profile": escalation_profile.map(|(profile_id, profile_version, max_attempts)| serde_json::json!({
                     "profile_id": profile_id, "profile_version": profile_version, "max_attempts": max_attempts
                 }))
@@ -2532,6 +2534,7 @@ async fn reconcile_managed_intents(
                             &intent.repo_id, &intent.id, run_id, selection.profile.max_attempts,
                             selection.profile.escalation_depth,
                             escalation.as_ref().map(|(id, version, attempts)| (id.as_str(), *version, *attempts)),
+                            selection.profile.provider_retry_delay_seconds,
                         ).await?;
                         tracing::info!(
                             intent_id = %intent.id,
@@ -2849,6 +2852,7 @@ async fn reconcile_managed_retries(
                     let reservation = client.reserve_managed_retry(
                         &retry.repo_id, &retry.intent_id, &retry.child_run_id, selection.profile.max_attempts,
                         root_depth, escalation.as_ref().map(|(id, version, attempts)| (id.as_str(), *version, *attempts)),
+                        selection.profile.provider_retry_delay_seconds,
                     ).await?;
                     if reservation.decision == "retry_reserved" {
                         tracing::info!(intent_id = %retry.intent_id, parent_run_id = %retry.child_run_id, "bounded managed retry reserved");
@@ -3628,7 +3632,7 @@ mod tests {
             id: id.into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, process_ref: None, advisor_deployment: None,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300,
         };
         let runtime = |id: &str, priority: i32| agent_controller_core::ProfileRuntime {
             profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Coding,
@@ -4104,7 +4108,7 @@ mod tests {
         agent_controller_core::AgentProfile {
             id: "weak".into(), version: 1, ready: true, capabilities: vec![], allowed_tools: vec![], isolation: agent_controller_core::IsolationClass::Standard,
             image_digest: "x@sha256:y".into(), service_account: "sa".into(), cpu_limit: "1".into(), memory_limit: "1Gi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 1, process_ref: None, advisor_deployment: None,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 1, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300,
         }
     }
 
@@ -4167,6 +4171,34 @@ mod tests {
         assert_eq!((kube.secret_name.as_str(), kube.secret_key.as_str()), ("strong-credentials", "api_key"));
         advisor.credential_ref.store = "vault".into();
         assert!(AdvisorSettings::for_deployment(&advisor, "agent-managed-run-1", "api_key").unwrap_err().to_string().contains("unsupported credential store vault"));
+    }
+
+    /// REQ-ACI-011: the profile's pause before a provider retry travels with the reservation, so the platform sets
+    /// the retry's `not_before` from the profile the chain runs on.
+    #[tokio::test]
+    async fn the_reservation_of_a_retry_carries_the_profiles_provider_pause() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                kept.lock().unwrap().push(text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned());
+                let body = r#"{"decision":"retry_reserved","retry":null,"blocked_task":null}"#;
+                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+
+        client.reserve_managed_retry("r", "i", "run", 3, 0, None, 900).await.unwrap();
+
+        let sent: serde_json::Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(sent["provider_retry_delay_seconds"], 900, "{sent}");
+        assert_eq!(sent["max_attempts"], 3);
     }
 
     /// REQ-ACI-016: the advisor's key is asked of the platform as the advisor's, not as the run's own.
@@ -4249,7 +4281,7 @@ mod tests {
             max_attempts: 3,
             escalation_depth: 1,
             advisor_consultations_per_attempt: 0,
-            process_ref: None, advisor_deployment: None,
+            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300,
         };
         let selection = agent_controller_core::ProfileSelection {
             profile,
@@ -4521,7 +4553,7 @@ mod tests {
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: process_ref.map(str::to_owned), advisor_deployment: None,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: process_ref.map(str::to_owned), advisor_deployment: None, provider_retry_delay_seconds: 300,
         };
         let catalog = agent_controller_core::DispatchCatalog { processes: vec![weak_cycle.clone()], ..Default::default() };
         let spec = agent_controller_core::ManagedJobSpec {
@@ -4556,7 +4588,7 @@ mod tests {
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: Some("weak-model-cycle".into()), advisor_deployment: None,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: Some("weak-model-cycle".into()), advisor_deployment: None, provider_retry_delay_seconds: 300,
         };
         // The chain began under version 1; the catalog now serves version 2.
         let catalog = agent_controller_core::DispatchCatalog { processes: vec![second.clone()], ..Default::default() };
@@ -4665,7 +4697,7 @@ mod tests {
                 max_attempts: 3,
                 escalation_depth: 1,
                 advisor_consultations_per_attempt: 0,
-                process_ref: None, advisor_deployment: None,
+                process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300,
             },
             excluded: Vec::new(),
             unmatched_optional_capabilities: Vec::new(),
@@ -4774,7 +4806,7 @@ mod tests {
                 max_attempts: 3,
                 escalation_depth: 1,
                 advisor_consultations_per_attempt: 0,
-                process_ref: None, advisor_deployment: None,
+                process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300,
             }],
             processes: Vec::new(),
             deployments: vec![agent_controller_core::ModelDeployment {

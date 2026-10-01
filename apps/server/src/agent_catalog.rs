@@ -114,6 +114,7 @@ pub fn build_catalog(
             max_attempts: number_or(&e.body, "max_attempts", 3) as u32,
             escalation_depth: number_or(&e.body, "escalation_depth", 1) as u32,
             advisor_consultations_per_attempt: number_or(&e.body, "advisor_consultations_per_attempt", 1) as u32,
+            provider_retry_delay_seconds: number_or(&e.body, "provider_retry_delay_seconds", 300) as u32,
             process_ref: e.body.get("process_ref").and_then(Value::as_str).map(str::to_owned),
             // The profile names its advisor by slug; the feed's deployments carry the stable catalog id, as a
             // runtime's `deployment_id` does. A slug that names no deployment of the org gives no advisor.
@@ -564,10 +565,12 @@ mod tests {
         profile.body["max_attempts"] = json!(5);
         profile.body["escalation_depth"] = json!(0);
         profile.body["advisor_consultations_per_attempt"] = json!(2);
+        profile.body["provider_retry_delay_seconds"] = json!(900);
 
         let old_catalog = build_test_catalog(&before, &HashSet::new());
         let new_catalog = build_test_catalog(&after, &HashSet::new());
         assert_eq!((old_catalog.profiles[0].max_attempts, old_catalog.profiles[0].escalation_depth, old_catalog.profiles[0].advisor_consultations_per_attempt), (3, 1, 1));
+        assert_eq!((old_catalog.profiles[0].provider_retry_delay_seconds, new_catalog.profiles[0].provider_retry_delay_seconds), (300, 900), "the pause before a provider retry is the profile's setting, 300 s when it names none");
         assert_eq!((new_catalog.profiles[0].max_attempts, new_catalog.profiles[0].escalation_depth, new_catalog.profiles[0].advisor_consultations_per_attempt), (5, 0, 2));
         assert_eq!(old_catalog.deployments[0].version, new_catalog.deployments[0].version, "editing the profile does not require a deployment edit");
         assert_ne!(etag(&before, &HashSet::new(), &HashSet::new(), &HashSet::new()), etag(&after, &HashSet::new(), &HashSet::new(), &HashSet::new()), "the controller's next conditional poll must observe the new profile version");

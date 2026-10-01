@@ -564,7 +564,18 @@ pub struct ReserveManagedRetryRequest {
     pub escalation_depth: u32,
     #[serde(default)]
     pub escalation_profile: Option<RetryEscalationProfile>,
+    /// Seconds a retry waits after `provider_unavailable` when the failure names no `Retry-After` (the profile's
+    /// `provider_retry_delay_seconds`); absent: [`DEFAULT_PROVIDER_RETRY_DELAY_SECONDS`].
+    #[serde(default)]
+    pub provider_retry_delay_seconds: Option<u32>,
 }
+
+/// How long a retry waits after a provider failure that did not say how long to wait.
+pub const DEFAULT_PROVIDER_RETRY_DELAY_SECONDS: u32 = 300;
+
+/// The longest a retry is made to wait, whatever the provider or the profile asks: a day-long `Retry-After` would
+/// park the chain out of sight; beyond this the person decides.
+const MAX_PROVIDER_RETRY_DELAY_SECONDS: i64 = 3600;
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateManagedRetryRequest {
@@ -719,6 +730,16 @@ async fn reserve_retry_in_db(
     max_attempts: u32, escalation_depth: u32, escalation_profile: Option<&RetryEscalationProfile>,
     noop_is_legitimate: bool,
 ) -> Result<ReserveManagedRetryResponse, Error> {
+    reserve_retry_paused(pool, repo_id, intent_id, expected_run_id, max_attempts, escalation_depth, escalation_profile, noop_is_legitimate, DEFAULT_PROVIDER_RETRY_DELAY_SECONDS).await
+}
+
+// Deliberate: the reservation takes the chain's whole decision as arguments, as `reserve_retry_in_db` does.
+#[allow(clippy::too_many_arguments)]
+async fn reserve_retry_paused(
+    pool: &sqlx::PgPool, repo_id: RepoId, intent_id: Uuid, expected_run_id: Uuid,
+    max_attempts: u32, escalation_depth: u32, escalation_profile: Option<&RetryEscalationProfile>,
+    noop_is_legitimate: bool, provider_retry_delay_seconds: u32,
+) -> Result<ReserveManagedRetryResponse, Error> {
     if max_attempts == 0 || max_attempts > 100 { return Err(Error::InvalidInput("max_attempts must be between 1 and 100".into())); }
     if escalation_depth > 1 { return Err(Error::InvalidInput("escalation_depth must be between 0 and 1".into())); }
     if escalation_profile.is_some_and(|p| p.profile_id.trim().is_empty() || p.profile_version == 0 || p.max_attempts == 0 || p.max_attempts > 100) {
@@ -819,9 +840,18 @@ async fn reserve_retry_in_db(
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         return Ok(ReserveManagedRetryResponse { decision: NEEDS_DECOMPOSITION.into(), retry: None, blocked_task: blocked.then_some(task_id) });
     }
+    // A parent that failed because its model provider could not answer: the retry waits, and the end of the chain
+    // says so instead of blaming the limits.
+    let provider_failure: Option<serde_json::Value> = sqlx::query_scalar("SELECT data FROM agent_run_failure WHERE run_id = $1 AND class = 'provider_unavailable'")
+        .bind(expected_run_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     let Some((next_profile_id, next_profile_version, next_profile_attempt, next_escalation)) = next else {
-        sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = 'managed retry profile attempt and escalation limits exhausted', updated_at = now() WHERE id = $1 AND repo_id = $2")
-            .bind(intent_id).bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let exhausted = if provider_failure.is_some() {
+            "the model provider was unavailable on the last attempt and the profile's attempt limits are exhausted"
+        } else {
+            "managed retry profile attempt and escalation limits exhausted"
+        };
+        sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = $3, updated_at = now() WHERE id = $1 AND repo_id = $2")
+            .bind(intent_id).bind(repo_id.as_uuid()).bind(exhausted).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         if let Some(prev) = sqlx::query_scalar::<_, Uuid>("SELECT id FROM managed_job_retry WHERE intent_id = $1 AND child_run_id = $2")
             .bind(intent_id).bind(expected_run_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))? {
             sqlx::query("UPDATE managed_job_retry SET state = 'exhausted', updated_at = now() WHERE id = $1").bind(prev).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
@@ -833,11 +863,18 @@ async fn reserve_retry_in_db(
     let attempt = global_attempt + 1;
     let child_run_id = Uuid::new_v4();
     let operation_key = format!("{dedup_key}:attempt-{attempt}");
+    // The provider's own `Retry-After` if the failure carries one, else the profile's setting; never beyond the cap.
+    let pause_seconds: Option<i64> = provider_failure.map(|data| {
+        data["retry_after_seconds"].as_i64().filter(|seconds| *seconds > 0).unwrap_or_else(|| i64::from(provider_retry_delay_seconds)).min(MAX_PROVIDER_RETRY_DELAY_SECONDS)
+    });
+    let waiting = pause_seconds.map(|seconds| format!("the model provider was unavailable; this attempt waits {seconds} seconds"));
     let retry = sqlx::query_as::<_, RetryRow>(
         "INSERT INTO managed_job_retry
             (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key,
-             profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+             profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version,
+             not_before, last_error)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+                 CASE WHEN $14::bigint IS NULL THEN NULL ELSE now() + ($14::bigint * interval '1 second') END, $15)
          ON CONFLICT (intent_id, attempt) DO UPDATE SET updated_at = managed_job_retry.updated_at
          RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
                    operation_key, profile_id, profile_version, profile_attempt, escalation_level,
@@ -845,7 +882,7 @@ async fn reserve_retry_in_db(
     ).bind(intent_id).bind(repo_id.as_uuid()).bind(task_id)
         .bind(attempt).bind(expected_run_id).bind(child_run_id).bind(operation_key).bind(next_profile_id)
         .bind(next_profile_version).bind(next_profile_attempt).bind(next_escalation).bind(root_profile_id)
-        .bind(root_profile_version).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        .bind(root_profile_version).bind(pause_seconds).bind(waiting).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     sqlx::query("UPDATE managed_job_retry SET state = 'finished', updated_at = now() WHERE intent_id = $1 AND child_run_id = $2 AND state = 'job_created'")
         .bind(intent_id).bind(expected_run_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = 'managed retry is tracked by the durable retry ledger', updated_at = now() WHERE id = $1 AND repo_id = $2")
@@ -874,7 +911,7 @@ pub async fn reserve_retry(
         Ok(_) => false,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
-    match reserve_retry_in_db(
+    match reserve_retry_paused(
         &state.db_pool,
         repo_id,
         intent_id,
@@ -883,6 +920,7 @@ pub async fn reserve_retry(
         request.escalation_depth,
         request.escalation_profile.as_ref(),
         noop_is_legitimate,
+        request.provider_retry_delay_seconds.unwrap_or(DEFAULT_PROVIDER_RETRY_DELAY_SECONDS),
     )
     .await
     {
@@ -963,7 +1001,7 @@ const LIST_DUE_RETRIES_SQL: &str = "SELECT retry.id, retry.intent_id, retry.repo
                 retry.root_profile_id, retry.root_profile_version, retry.state, retry.last_error,
                 (SELECT intent.process FROM managed_job_intent intent WHERE intent.id = retry.intent_id) AS process
            FROM managed_job_retry retry
-          WHERE retry.state IN ('reserved', 'run_created')
+          WHERE (retry.state IN ('reserved', 'run_created') AND (retry.not_before IS NULL OR retry.not_before <= now()))
              OR (retry.state = 'job_created' AND EXISTS (
                     SELECT 1 FROM agent_run
                      WHERE agent_run.id = retry.child_run_id
@@ -1320,6 +1358,62 @@ mod managed_retry_tests {
         assert_eq!(reservation.retry.as_ref().map(|retry| retry.attempt), Some(2));
         let last = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 1, 0, None, false).await.unwrap();
         assert_eq!(last.decision, "retry_reserved", "a repeated call keeps the reservation it made");
+    }
+
+    /// REQ-ACI-011: the retry after a provider failure waits -- the provider's own `Retry-After` when the failure
+    /// carries one, else the profile's delay, never past the cap -- and the controller's due list leaves it out
+    /// until then; any other failure is due at once. The retry row says why it waits.
+    #[tokio::test]
+    async fn the_retry_after_a_provider_failure_waits_and_any_other_failure_does_not() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let seconds_until = |retry_id: Uuid| {
+            let pool = pool.clone();
+            async move { sqlx::query_scalar::<_, Option<f64>>("SELECT EXTRACT(EPOCH FROM (not_before - now()))::float8 FROM managed_job_retry WHERE id = $1").bind(retry_id).fetch_one(&pool).await.unwrap() }
+        };
+        let due = |intent_id: Uuid| {
+            let pool = pool.clone();
+            async move { sqlx::query_as::<_, RetryRow>(LIST_DUE_RETRIES_SQL).fetch_all(&pool).await.unwrap().into_iter().any(|retry| retry.intent_id == intent_id) }
+        };
+        // (failure data, the profile's delay, the wait expected in seconds)
+        for (data, profile_delay, expected) in [
+            (serde_json::json!({"status": 429, "retry_after_seconds": null}), 300u32, Some(300.0)),
+            (serde_json::json!({"status": 429, "retry_after_seconds": 120}), 300, Some(120.0)),
+            (serde_json::json!({"status": 429, "retry_after_seconds": 86_400}), 300, Some(3600.0)),
+        ] {
+            let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+            sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)").bind(parent_run_id).bind(&data).execute(&pool).await.unwrap();
+
+            let reservation = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, profile_delay).await.unwrap();
+
+            let retry = reservation.retry.expect("a retry is reserved");
+            let waited = seconds_until(retry.id).await.expect("the retry has a not_before");
+            assert!((waited - expected.unwrap()).abs() < 5.0, "{data}: waits {waited} s, expected {expected:?}");
+            assert!(!due(intent_id).await, "{data}: the due list leaves a waiting retry out");
+            assert!(retry.last_error.as_deref().is_some_and(|text| text.contains("provider") && text.contains("waits")), "{:?}", retry.last_error);
+            sqlx::query("UPDATE managed_job_retry SET not_before = now() - interval '1 second' WHERE id = $1").bind(retry.id).execute(&pool).await.unwrap();
+            assert!(due(intent_id).await, "{data}: once the pause is over the retry is due");
+        }
+        // Any other failure: no pause.
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'test_failed', '{}'::jsonb)").bind(parent_run_id).execute(&pool).await.unwrap();
+        let reservation = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, 300).await.unwrap();
+        assert_eq!(seconds_until(reservation.retry.unwrap().id).await, None);
+        assert!(due(intent_id).await, "a failure of the attempt's own work is retried at once");
+    }
+
+    /// REQ-ACI-011: when the profile's attempts run out and the last failure was the provider's, the chain's end
+    /// says so, instead of the generic limit text.
+    #[tokio::test]
+    async fn an_exhausted_chain_that_ended_on_a_provider_failure_says_the_provider_was_unavailable() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', '{}'::jsonb)").bind(parent_run_id).execute(&pool).await.unwrap();
+
+        let result = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 1, 0, None, false, 300).await.unwrap();
+
+        assert_eq!(result.decision, "exhausted");
+        let last_error: Option<String> = sqlx::query_scalar("SELECT last_error FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert!(last_error.as_deref().is_some_and(|text| text.contains("model provider was unavailable")), "{last_error:?}");
     }
 
     #[tokio::test]

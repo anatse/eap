@@ -211,6 +211,7 @@ struct AssignmentScope {
 fn default_profile_max_attempts() -> u32 { 3 }
 fn default_profile_escalation_depth() -> u32 { 1 }
 fn default_profile_advisor_consultations_per_attempt() -> u32 { 1 }
+fn default_profile_provider_retry_delay_seconds() -> u32 { 300 }
 
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
@@ -248,6 +249,9 @@ struct ProfileBody {
     /// `advisor_consultations_per_attempt` says.
     #[serde(default)]
     advisor_deployment: Option<String>,
+    /// REQ-ACI-011: seconds a retry waits after the model provider could not answer and named no `Retry-After`.
+    #[serde(default = "default_profile_provider_retry_delay_seconds")]
+    provider_retry_delay_seconds: u32,
 }
 
 /// Shape-only: the fields are read by serde into a validated type, not by callers.
@@ -420,6 +424,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.escalation_depth > 1 {
                 return Err(invalid("escalation_depth must not exceed 1"));
+            }
+            if body.provider_retry_delay_seconds > 3600 {
+                return Err(invalid("provider_retry_delay_seconds must not exceed 3600"));
             }
             let mut references = Vec::new();
             if let Some(process) = process_reference(&body.process_ref)? {
@@ -1124,6 +1131,20 @@ mod role_tests {
         ] {
             assert!(matches!(validate_body(CatalogKind::Process, &body(stage)), Err(Error::InvalidInput(_))), "{label} must be refused");
         }
+    }
+
+    /// REQ-ACI-011: the pause before a provider retry is bounded -- the platform caps it at an hour, so a profile
+    /// that asks for more is refused when it is saved, not silently cut at dispatch.
+    #[test]
+    fn a_profile_cannot_ask_for_a_provider_pause_longer_than_the_platform_allows() {
+        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        assert!(validate_body(CatalogKind::Profile, &base).is_ok(), "the setting is optional");
+        let mut at_cap = base.clone();
+        at_cap["provider_retry_delay_seconds"] = json!(3600);
+        assert!(validate_body(CatalogKind::Profile, &at_cap).is_ok());
+        let mut over = base;
+        over["provider_retry_delay_seconds"] = json!(3601);
+        assert!(validate_body(CatalogKind::Profile, &over).is_err());
     }
 
     /// REQ-ACI-018: `process_ref` is validated as a slug the same way
