@@ -134,6 +134,10 @@ pub struct RepoResponse {
     /// Backlog item 2: `None` when never set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The branch the repository's HEAD names; set only by `get_repo` (a managed worker clones that branch).
+    /// `None` for a repository with no HEAD yet, and in every list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
 }
 
 impl From<metadata::Repository> for RepoResponse {
@@ -149,6 +153,7 @@ impl From<metadata::Repository> for RepoResponse {
             archived_at: repository.archived_at,
             updated_at: repository.created_at,
             description: repository.description,
+            default_branch: None,
         }
     }
 }
@@ -285,7 +290,11 @@ pub async fn get_repo(State(state): State<AppState>, headers: HeaderMap, Path(id
         return authn::forbidden(e);
     }
     match state.metadata.get_repository(repo_id).await {
-        Ok(repository) => Json(RepoResponse::from(repository)).into_response(),
+        Ok(repository) => {
+            let mut response = RepoResponse::from(repository);
+            response.default_branch = state.git_backend.resolve_head(repo_id).await.ok().flatten();
+            Json(response).into_response()
+        }
         Err(e) => error_response(e),
     }
 }

@@ -6674,6 +6674,25 @@ rules:
         assert_eq!(status, StatusCode::CONFLICT);
     }
 
+    /// A managed worker clones the branch the repository's HEAD names: `GET /repos/{id}` says which, and the list does not
+    /// (it would cost a read per repository).
+    #[tokio::test]
+    async fn a_repository_reports_the_branch_its_head_names_and_the_list_does_not() {
+        let fixture = proposal_fixture(false).await;
+        let repo = fixture.repo_id.as_uuid();
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let human = basic(&auth::pat::create(&fixture.pool, &fixture.subject, "a person", None).await.unwrap().token);
+
+        let (status, repository) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}")).await;
+
+        assert_eq!(status, StatusCode::OK, "{repository}");
+        let head = fixture.git_backend.resolve_head(fixture.repo_id).await.unwrap().expect("the seeded repository has a HEAD");
+        assert_eq!(repository["default_branch"], head, "{repository}");
+        assert!(repository["path"].as_str().is_some_and(|path| !path.is_empty()));
+        let (_, listed) = get_json_as(&fixture.app, Some(&human), "/repos").await;
+        assert!(listed.as_array().into_iter().flatten().all(|r| r.get("default_branch").is_none()), "the list does not read each HEAD");
+    }
+
     /// A task a chain stopped for clarification (`unclear_task`) returns to the queue only by a person:
     /// the route accepts it with human credentials and refuses an agent token. Before, only a task blocked
     /// for decomposition could be reopened, and an adopted task with no conversation behind it could only be
