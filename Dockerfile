@@ -191,7 +191,11 @@ ENTRYPOINT ["/usr/local/bin/agent-controller"]
 
 FROM docker.io/library/rust:1.98.1-slim-trixie AS runtime-managed-agent-worker
 COPY --from=managed-agents-builder /build/target/release/agent-worker /usr/local/bin/agent-worker
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+# A coding attempt runs `cargo test` on this repository inside this image (the evidence test, REQ-ACI-015).
+# Its crates need pkg-config and libssl-dev (openssl-sys) and g++ (libstdc++ at link time); without them
+# the check never compiles and every evidence test is `unproven`, so no chain reaches the plan stage
+# (live stand 2026-10-01, task 8.7). Probed in a throwaway container: these three, and no cmake, are enough.
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates pkg-config libssl-dev g++ \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 65532 --create-home --home-dir /home/worker worker
 USER 65532:65532
