@@ -1328,7 +1328,7 @@ export const claimTask = (repoId: string, taskId: string) => taskAction(repoId, 
 export const releaseTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "release");
 export const completeTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "complete");
 export const cancelTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "cancel");
-/// REQ-ACI-017: a person returns a task stopped for decomposition to the queue; agent tokens are refused.
+/// REQ-ACI-017: a person returns a task stopped for decomposition or clarification to the queue; agent tokens are refused.
 export const reopenTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "reopen");
 
 /// agent-task-orchestration task 1.3 (REQ-AEP-004): a blocker or
