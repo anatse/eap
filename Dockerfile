@@ -44,9 +44,13 @@ WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./
 COPY apps/server/Cargo.toml apps/server/Cargo.toml
+COPY apps/agent-controller/Cargo.toml apps/agent-controller/Cargo.toml
 COPY apps/xtask/Cargo.toml apps/xtask/Cargo.toml
+COPY crates/adapter-contracts/Cargo.toml crates/adapter-contracts/Cargo.toml
 COPY crates/agentgw/Cargo.toml crates/agentgw/Cargo.toml
+COPY crates/architecture/Cargo.toml crates/architecture/Cargo.toml
 COPY crates/auth/Cargo.toml crates/auth/Cargo.toml
+COPY crates/agent-controller/Cargo.toml crates/agent-controller/Cargo.toml
 COPY crates/common/Cargo.toml crates/common/Cargo.toml
 COPY crates/git/Cargo.toml crates/git/Cargo.toml
 COPY crates/intelligence/Cargo.toml crates/intelligence/Cargo.toml
@@ -54,10 +58,12 @@ COPY crates/metadata/Cargo.toml crates/metadata/Cargo.toml
 COPY crates/plugin/Cargo.toml crates/plugin/Cargo.toml
 COPY crates/search/Cargo.toml crates/search/Cargo.toml
 COPY crates/secrets/Cargo.toml crates/secrets/Cargo.toml
+COPY crates/spec/Cargo.toml crates/spec/Cargo.toml
 COPY crates/storage/Cargo.toml crates/storage/Cargo.toml
 COPY crates/test-support/Cargo.toml crates/test-support/Cargo.toml
 
 COPY apps/server/src apps/server/src
+COPY apps/agent-controller/src apps/agent-controller/src
 COPY apps/xtask/src apps/xtask/src
 COPY crates crates
 # Baked in at a fixed path (not run automatically -- see DEMO.md/the
@@ -67,7 +73,28 @@ COPY crates crates
 # image or a clone of the source repo just to run `docker compose up`.
 COPY db/changelogs db-changelogs
 
+# Keep component builds independent: building only the controller or worker
+# must not compile the much larger API server (and vice versa).
+FROM builder AS server-builder
 RUN cargo build --release -p server
+
+FROM builder AS managed-agents-builder
+RUN cargo build --release -p agent-controller && \
+    cargo build --release -p agent-controller --no-default-features --bin agent-worker
+
+# The controller has no runtime need for the Rust validation toolchain. Keep
+# its runtime as a tiny scratch image with only its observed shared libraries
+# and trust store; compile it in the same trixie environment to avoid a newer
+# host-glibc requirement leaking into the image.
+RUN install -D /build/target/release/agent-controller /controller-rootfs/usr/local/bin/agent-controller && \
+    for bin in /controller-rootfs/usr/local/bin/agent-controller; do \
+      ldd "$bin" 2>/dev/null | awk '{print $3 ? $3 : $1}' | grep '^/' | while read -r lib; do \
+        install -D "$lib" "/controller-rootfs$lib"; \
+      done; \
+    done && \
+    install -D /etc/ssl/certs/ca-certificates.crt /controller-rootfs/etc/ssl/certs/ca-certificates.crt
+
+FROM server-builder AS server-rootfs
 
 # Real `git`, from the exact same base distro as the builder (so its
 # shared-library versions match what's already on this filesystem —
@@ -140,7 +167,7 @@ RUN mkdir -p /rootfs/tmp /rootfs/data
 
 FROM scratch AS runtime
 
-COPY --from=builder /rootfs/ /
+COPY --from=server-rootfs /rootfs/ /
 
 # The embedding model is loaded only from `APP_EMBEDDING_MODEL_DIR`; the bundle
 # is provisioned in the image or mounted read-only and is never downloaded
@@ -156,6 +183,20 @@ ENV PATH=/usr/bin:/usr/local/bin:/bin \
 
 EXPOSE 8080 2233
 ENTRYPOINT ["/usr/local/bin/server"]
+
+FROM scratch AS runtime-controller
+COPY --from=managed-agents-builder /controller-rootfs/ /
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/agent-controller"]
+
+FROM docker.io/library/rust:1.98.1-slim-trixie AS runtime-managed-agent-worker
+COPY --from=managed-agents-builder /build/target/release/agent-worker /usr/local/bin/agent-worker
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 65532 --create-home --home-dir /home/worker worker
+USER 65532:65532
+WORKDIR /tmp
+ENTRYPOINT ["/usr/local/bin/agent-worker"]
 
 # ---------------------------------------------------------------------------
 # Optional `:server-intelligence` variant -- identical to `runtime` above,
@@ -202,4 +243,3 @@ COPY --from=model-fetcher /model /opt/platform/models/multilingual-e5-small
 # anything on top of this path, since a mount here -- even an empty one --
 # shadows the image's own baked-in files. See DEMO.md.
 ENV APP_EMBEDDING_MODEL_DIR=/opt/platform/models/multilingual-e5-small
-
