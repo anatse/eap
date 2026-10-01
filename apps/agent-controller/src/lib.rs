@@ -1618,8 +1618,9 @@ impl PlatformTaskClient {
             anyhow::bail!("platform could not tell the repository {repo_id} to clone: HTTP {status}");
         }
         let body: serde_json::Value = response.json().await?;
-        let path = body["path"].as_str().filter(|path| !path.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("platform answered no path for the repository {repo_id}"))?;
+        // `path` is the repository's own name; only `clone_path` (organization included) is a git address.
+        let path = body["clone_path"].as_str().filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("platform answered no clone path for the repository {repo_id}"))?;
         Ok(RepositoryCheckout {
             clone_url: format!("{}/{}.git", worker_platform_base_url.trim_end_matches('/'), path.trim_matches('/')),
             base_ref: body["default_branch"].as_str().filter(|branch| !branch.trim().is_empty()).map(str::to_owned),
@@ -3869,9 +3870,10 @@ mod tests {
                 let n = socket.read(&mut buf).await.unwrap_or(0);
                 let request_line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_owned();
                 let (status, body) = match request_line.split(' ').nth(1).unwrap_or_default() {
-                    "/repos/web" => ("200 OK", r#"{"id":"web","path":"acme/web","default_branch":"main"}"#),
-                    "/repos/unborn" => ("200 OK", r#"{"id":"unborn","path":"/acme/empty/"}"#),
-                    "/repos/nopath" => ("200 OK", r#"{"id":"nopath","path":""}"#),
+                    "/repos/web" => ("200 OK", r#"{"id":"web","path":"web","clone_path":"acme/web","default_branch":"main"}"#),
+                    "/repos/unborn" => ("200 OK", r#"{"id":"unborn","path":"empty","clone_path":"/acme/empty/"}"#),
+                    "/repos/nopath" => ("200 OK", r#"{"id":"nopath","path":"bare","clone_path":""}"#),
+                    "/repos/oldserver" => ("200 OK", r#"{"id":"oldserver","path":"web"}"#),
                     _ => ("404 Not Found", "{}"),
                 };
                 let _ = socket.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
@@ -3883,7 +3885,8 @@ mod tests {
         assert_eq!((web.clone_url.as_str(), web.base_ref.as_deref()), ("https://platform.internal:8080/acme/web.git", Some("main")), "the task's repository, not the environment's");
         let unborn = client.repository_checkout("unborn", "https://platform.internal:8080").await.unwrap();
         assert_eq!((unborn.clone_url.as_str(), unborn.base_ref), ("https://platform.internal:8080/acme/empty.git", None), "no HEAD: no branch is invented");
-        assert!(client.repository_checkout("nopath", "https://p").await.is_err(), "a repository without a path cannot be cloned");
+        assert!(client.repository_checkout("nopath", "https://p").await.is_err(), "a repository without a clone path cannot be cloned");
+        assert!(client.repository_checkout("oldserver", "https://p").await.is_err(), "the bare `path` is not an address: a server that gives no clone_path is refused, not guessed");
         assert!(client.repository_checkout("missing", "https://p").await.unwrap_err().to_string().contains("404"), "an unknown repository is an error");
     }
 

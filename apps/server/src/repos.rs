@@ -138,6 +138,11 @@ pub struct RepoResponse {
     /// `None` for a repository with no HEAD yet, and in every list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
+    /// The address a git remote uses for this repository, without the host and the `.git`:
+    /// `<organization path with slashes>/<path>`, or just `path` for a repository outside any organization.
+    /// `path` alone is the repository's own name and does not resolve; set only by `get_repo`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clone_path: Option<String>,
 }
 
 impl From<metadata::Repository> for RepoResponse {
@@ -154,6 +159,7 @@ impl From<metadata::Repository> for RepoResponse {
             updated_at: repository.created_at,
             description: repository.description,
             default_branch: None,
+            clone_path: None,
         }
     }
 }
@@ -293,6 +299,13 @@ pub async fn get_repo(State(state): State<AppState>, headers: HeaderMap, Path(id
         Ok(repository) => {
             let mut response = RepoResponse::from(repository);
             response.default_branch = state.git_backend.resolve_head(repo_id).await.ok().flatten();
+            response.clone_path = Some(match response.org_id {
+                Some(org_id) => match state.organizations.get_organization(OrgId::new(org_id)).await {
+                    Ok(org) => format!("{}/{}", org.path.replace('.', "/"), response.path),
+                    Err(e) => return error_response(e),
+                },
+                None => response.path.clone(),
+            });
             Json(response).into_response()
         }
         Err(e) => error_response(e),

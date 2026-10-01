@@ -6693,6 +6693,31 @@ rules:
         assert!(listed.as_array().into_iter().flatten().all(|r| r.get("default_branch").is_none()), "the list does not read each HEAD");
     }
 
+    /// The address a worker clones is the one git resolves: the organization path comes first, nested organizations
+    /// included. `path` alone is the repository's name and gets "repository not found" (live stand 2026-10-01).
+    #[tokio::test]
+    async fn a_repository_reports_the_address_git_resolves_with_its_organization() {
+        let fixture = proposal_fixture(false).await;
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let human = basic(&auth::pat::create(&fixture.pool, &fixture.subject, "a person", None).await.unwrap().token);
+        let root = fixture.state.metadata.get_repository(fixture.repo_id).await.unwrap().org_id.expect("the fixture repository is in an organization");
+        let suffix = Uuid::new_v4().simple().to_string();
+        let child = common::OrgId::generate();
+        let child_org = fixture.state.organizations.create_organization(child, Some(common::OrgId::new(root)), "Nested", common::OrgSlug::new(format!("nested_{suffix}")).unwrap()).await.unwrap();
+        let nested = create_repo_in_org(&fixture.state, child, &format!("svc-{suffix}")).await;
+        let nested_address = format!("{}/svc-{suffix}", child_org.path.replace('.', "/"));
+        assert_eq!(nested_address.matches('/').count(), 2, "the fixture really is two organizations deep: {nested_address}");
+
+        let (status, repository) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{}", nested.as_uuid())).await;
+
+        assert_eq!(status, StatusCode::OK, "{repository}");
+        assert_eq!(repository["clone_path"], nested_address.as_str(), "{repository}");
+        assert_eq!(fixture.state.metadata.resolve_org_qualified_path(repository["clone_path"].as_str().unwrap()).await.unwrap(), nested, "the reported address is one git resolves");
+        assert_ne!(repository["clone_path"], repository["path"], "the repository's own name is not its address");
+        let (_, listed) = get_json_as(&fixture.app, Some(&human), "/repos").await;
+        assert!(listed.as_array().into_iter().flatten().all(|r| r.get("clone_path").is_none()), "the list does not compute each address");
+    }
+
     /// A task a chain stopped for clarification (`unclear_task`) returns to the queue only by a person:
     /// the route accepts it with human credentials and refuses an agent token. Before, only a task blocked
     /// for decomposition could be reopened, and an adopted task with no conversation behind it could only be
