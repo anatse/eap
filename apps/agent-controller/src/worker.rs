@@ -1215,9 +1215,9 @@ impl Worker {
             previous_failure: None,
             check_rank: std::sync::atomic::AtomicUsize::new(0),
             check_tiers: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
             events_tx: None,
             events_relay: None,
+            #[cfg(test)]
             sink: None,
         })
     }
