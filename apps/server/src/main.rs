@@ -9264,6 +9264,59 @@ rules:
         assert_eq!(listed.as_array().map(Vec::len), Some(1), "no entity made by the chain: {listed}");
     }
 
+    /// REQ-ACI-023 (task 10.1): the grant of every attempt of a chain is the union of the tools of all the
+    /// stages of the process the chain is pinned to, narrowed by what the platform grants a run, computed by
+    /// the platform from its own record of the chain -- the same for the next attempt, however the catalog
+    /// has moved -- and a task with no pinned process keeps the ordinary scope.
+    #[tokio::test]
+    async fn the_grant_of_an_attempt_is_the_union_of_the_tools_of_its_chains_process() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Grant Org", common::OrgSlug::new(format!("grant_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("grant-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let chained = state.agent_tasks.create(Uuid::new_v4(), repo_id, "chained", "task text", metadata::AgentTaskPriority::Normal, "controller", None, None, &[]).await.unwrap();
+        let plain = state.agent_tasks.create(Uuid::new_v4(), repo_id, "plain", "task text", metadata::AgentTaskPriority::Normal, "controller", None, None, &[]).await.unwrap();
+        let controller = authenticated_as(&pool, "controller").await;
+        bind_and_invalidate(&state, org_id, "controller", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let process = serde_json::json!({"id": "weak-model-cycle", "version": 1, "stages": [
+            {"name": "locate", "kind": "platform"},
+            {"name": "look", "kind": "model", "skills": ["look"], "tools": ["mcp__get_file_content"]},
+            {"name": "edit", "kind": "model", "skills": ["edit"], "tools": ["mcp__find_code_references", "mcp__not_a_platform_tool"]},
+        ]});
+        let (status, body) = post_json_as(&app, Some(&controller), &format!("/repos/{repo_id}/managed-job-intents"),
+            serde_json::json!({"dedup_key": "grant-chain", "task_id": chained.id, "profile_id": "coding", "profile_version": 1, "process": process})).await;
+        assert!(status.is_success(), "{status} {body}");
+
+        let granted = |run: serde_json::Value| {
+            let pool = pool.clone();
+            async move {
+                let run_id = Uuid::parse_str(run["id"].as_str().unwrap_or_else(|| panic!("run not created: {run}"))).unwrap();
+                let mut tools: Vec<String> = sqlx::query_scalar::<_, Option<Vec<String>>>("SELECT scope_tool_allowlist FROM personal_access_token WHERE agent_run_id = $1")
+                    .bind(run_id).fetch_one(&pool).await.unwrap().expect("a run's grant carries a tool list");
+                tools.sort();
+                tools
+            }
+        };
+        let create = |task: Uuid| {
+            let (app, controller) = (app.clone(), controller.clone());
+            async move { post_json_as(&app, Some(&controller), &format!("/repos/{repo_id}/agent-runs"), serde_json::json!({"harness": "claude", "agent_task_id": task})).await.1 }
+        };
+
+        let first = granted(create(chained.id).await).await;
+        assert_eq!(first, ["find_code_references", "get_file_content"], "both model stages' tools, and none the platform lacks");
+        // The next attempt of the chain gets the same scope, whichever stage the worker is in and whatever
+        // the catalog holds by now: it is read from the chain's pinned document.
+        assert_eq!(granted(create(chained.id).await).await, first);
+        // A task with no pinned process keeps the ordinary scope.
+        let ordinary = granted(create(plain.id).await).await;
+        assert!(ordinary.len() > first.len() && ordinary.iter().any(|tool| tool == "propose_file_change"), "{ordinary:?}");
+    }
+
     /// `agent-authored-proposal` task 4.1 (REQ-AAP-009): the run of an adopted task
     /// is given the change's text, its own task with proof and trap, and what the
     /// tasks it waits for produced -- all of it as of the commit the change was

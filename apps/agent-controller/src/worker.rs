@@ -1746,6 +1746,8 @@ struct CodingStages<'a> {
     /// ACI28 path B: the task's declared checks as the platform ran them on the base, once asked.
     /// Empty: the task declares none and the attempt proves itself (path A).
     declared: Option<Vec<DeclaredCheck>>,
+    /// The `tools` the running stage names (REQ-ACI-023); empty narrows nothing.
+    stage_tools: Vec<String>,
 }
 
 impl<'a> CodingStages<'a> {
@@ -1763,7 +1765,25 @@ impl<'a> CodingStages<'a> {
             writing_test: false,
             test_written: false,
             declared: None,
+            stage_tools: Vec::new(),
         }
+    }
+
+    /// REQ-ACI-023: the tools the model is offered on the running stage. The run's scope is a permission
+    /// for the whole chain; the model is shown only what this stage names. A stage naming none shows all,
+    /// and the worker's own `workspace__*` tools are not platform tools and are not narrowed.
+    fn offered_tools(&self) -> Vec<Value> {
+        if self.stage_tools.is_empty() {
+            return self.tools.clone();
+        }
+        self.tools
+            .iter()
+            .filter(|tool| {
+                let name = tool["function"]["name"].as_str().unwrap_or_default();
+                !name.starts_with("mcp__") || self.stage_tools.iter().any(|named| named == name)
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -2013,14 +2033,16 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
             return Ok(StageFlow::Continue);
         };
         self.put_skill_variant(stage);
-        if skill == "plan" {
-            return self.plan_stage().await;
-        }
-        if skill == "write_test" {
-            return self.write_test_stage().await;
-        }
-        let (flow, _) = self.tool_loop().await?;
-        Ok(flow)
+        self.stage_tools = stage.tools.clone();
+        let flow = if skill == "plan" {
+            self.plan_stage().await
+        } else if skill == "write_test" {
+            self.write_test_stage().await
+        } else {
+            self.tool_loop().await.map(|(flow, _)| flow)
+        };
+        self.stage_tools.clear();
+        flow
     }
 }
 
@@ -2042,7 +2064,7 @@ impl CodingStages<'_> {
         let mut ended = false;
         for round in 0..MAX_MODEL_ROUNDS {
             self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
-            let turn = self.worker.model.stream_chat(&self.messages, &self.tools, None).await?;
+            let turn = self.worker.model.stream_chat(&self.messages, &self.offered_tools(), None).await?;
             if !turn.text.is_empty() {
                 self.worker.emit(HarnessEvent::ModelText {
                     text: turn.text.clone(),
@@ -2621,7 +2643,15 @@ mod tests {
     /// A model server that answers the next request with the next reply (one SSE stream each) and
     /// counts the requests it got, so a test can tell "the model was called" from "was not".
     async fn mock_model(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let (url, hits, _) = mock_model_recording(replies).await;
+        (url, hits)
+    }
+
+    /// [`mock_model`] that also keeps the body of every request it got.
+    async fn mock_model_recording(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use tokio::io::AsyncReadExt;
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2642,6 +2672,11 @@ mod tests {
                     }
                 }
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(start) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request[start + 4..]) {
+                        recorded.lock().unwrap().push(body);
+                    }
+                }
                 // A reply that is a JSON object with `tool_calls` is streamed as that delta, any other as text.
                 let delta = match serde_json::from_str::<serde_json::Value>(&reply) {
                     Ok(delta) if delta.get("tool_calls").is_some() => delta,
@@ -2652,7 +2687,7 @@ mod tests {
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
-        (url, hits)
+        (url, hits, bodies)
     }
 
     fn worker_talking_to(workspace: PathBuf, model_url: &str) -> Worker {
@@ -2856,6 +2891,43 @@ mod tests {
         let handed = host.messages.iter().map(|m| m["content"].to_string()).collect::<Vec<_>>().join("\n");
         assert!(handed.contains("STAGE-LIST-VARIANT"), "after compile_error the stage takes the variant its own list assigns: {handed}");
         assert!(!handed.contains("DEPLOYMENT-COMMON-NOTES"), "the deployment's common skill is not the stage's variant: {handed}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-023: the run's scope is a permission for the chain; the model is shown only the tools of the
+    /// stage that is running. Two model stages naming different tools each offer their own, and a stage
+    /// naming none offers all.
+    #[tokio::test]
+    async fn the_model_is_offered_only_the_tools_of_the_running_stage() {
+        use agent_controller_core::{stages::run_stages, ProcessStage, ProcessStageKind::Model};
+        let stage = |name: &str, skill: &str, tools: &[&str]| ProcessStage {
+            name: name.into(), kind: Model, skills: vec![skill.into()], tools: tools.iter().map(|t| t.to_string()).collect(),
+            variants: Default::default(), notes: Default::default(),
+        };
+        let definition = |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {}}});
+        let tools = vec![definition("workspace__edit_file"), definition("mcp__get_file_content"), definition("mcp__find_code_references")];
+        let workspace = unique_workspace("stage-tools");
+        fs::create_dir_all(&workspace).unwrap();
+        let (url, _hits, requests) = mock_model_recording(vec!["done".to_owned(); 3]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], tools);
+        let process = process_of(vec![
+            stage("edit", "edit", &["mcp__get_file_content"]),
+            stage("second-edit", "edit", &["mcp__find_code_references"]),
+            stage("third-edit", "edit", &[]),
+        ]);
+
+        run_stages(&process, &mut host).await.unwrap();
+
+        let offered: Vec<Vec<String>> = requests.lock().unwrap().iter()
+            .map(|body| body["tools"].as_array().map(|tools| tools.iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default())
+            .collect();
+        assert_eq!(offered, [
+            vec!["workspace__edit_file", "mcp__get_file_content"],
+            vec!["workspace__edit_file", "mcp__find_code_references"],
+            vec!["workspace__edit_file", "mcp__get_file_content", "mcp__find_code_references"],
+        ], "each stage offers what it names; the worker's own tools stay; a stage naming none offers all");
+        assert!(host.stage_tools.is_empty(), "no stage's list outlives it");
         fs::remove_dir_all(workspace).unwrap();
     }
 
