@@ -7175,7 +7175,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
     "submit_review", "get_diff", "list_comments", "list_review_task_history", "transition_review_task", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
-    "list_agent_runs", "get_agent_run", "transition_agent_run", "create_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "list_checkpoints",
+    "list_agent_runs", "get_agent_run", "transition_agent_run", "create_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "get_best_checkpoint", "list_checkpoints",
 ];
 
 const SEMANTIC_SEARCH_MRS_MAX_LIMIT: i64 = 50;
@@ -10893,6 +10893,11 @@ impl AgentGateway {
         if checkpoint_digest(serde_json::to_vec(&checkpoint.manifest).map_err(|error| McpError::internal_error(format!("failed to hash checkpoint manifest: {error}"), None))?) != checkpoint.manifest_hash {
             return Err(McpError::internal_error("checkpoint manifest hash mismatch", None));
         }
+        self.checkpoint_output(checkpoint).await.map(Json)
+    }
+
+    /// The published form of a checkpoint with every artifact read back and verified against its digest.
+    async fn checkpoint_output(&self, checkpoint: metadata::Checkpoint) -> Result<serde_json::Value, McpError> {
         let mut output = Vec::new();
         for artifact in checkpoint.artifacts {
             let content = if artifact.is_deleted { None } else {
@@ -10903,7 +10908,47 @@ impl AgentGateway {
             };
             output.push(serde_json::json!({"path": artifact.path, "sha256": artifact.sha256, "size_bytes": artifact.size_bytes, "is_deleted": artifact.is_deleted, "content_base64": content}));
         }
-        Ok(Json(serde_json::json!({"id": checkpoint.id, "run_id": checkpoint.run_id, "task_id": checkpoint.task_id, "state": "PUBLISHED", "manifest": checkpoint.manifest, "manifest_hash": checkpoint.manifest_hash, "artifacts": output})))
+        Ok(serde_json::json!({"id": checkpoint.id, "run_id": checkpoint.run_id, "task_id": checkpoint.task_id, "state": "PUBLISHED", "manifest": checkpoint.manifest, "manifest_hash": checkpoint.manifest_hash, "artifacts": output}))
+    }
+
+    /// REQ-ACI-014: the checkpoint a chain's next attempt starts from -- the one of its earlier attempts
+    /// that passed the highest rung of verification, the latest among equals -- chosen by the platform from
+    /// the checkpoints it holds, never named by the caller. Only the bound run's own ancestors are read, so a
+    /// grant sees nothing outside its chain. `checkpoint` is `null` when no earlier attempt got past rung 0:
+    /// the next attempt then starts from the base, as the first one did.
+    #[tool(name = "get_best_checkpoint", description = "The checkpoint of the earlier attempts of this run's chain that passed the highest verification rung, with its artifacts; null when none beats the base")]
+    async fn get_best_checkpoint(&self, Parameters(params): Parameters<GetAgentRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<serde_json::Value>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_best_checkpoint", path: None, resource_ref: "" }).await?;
+        Self::validate_bound_run(claims.agent_scope.agent_run_id, params.run_id)?;
+        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
+        if run.repo_id != repo_id { return Err(McpError::invalid_request("run is not in this repository", None)); }
+        let ancestors: Vec<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE lineage AS (
+                 SELECT id, parent_run_id FROM agent_run WHERE id = $1
+                 UNION ALL
+                 SELECT parent.id, parent.parent_run_id FROM agent_run parent JOIN lineage child ON child.parent_run_id = parent.id
+             ) SELECT id FROM lineage WHERE id <> $1",
+        ).bind(params.run_id).fetch_all(&self.db_pool).await
+            .map_err(|error| McpError::internal_error(format!("failed to read the chain of the run: {error}"), None))?;
+        let mut best: Option<(u64, metadata::Checkpoint)> = None;
+        for ancestor in ancestors {
+            for checkpoint in self.checkpoints.list_for_run(ancestor).await.map_err(Self::map_agent_run_error)? {
+                if checkpoint.expires_at <= chrono::Utc::now() { continue; }
+                let rank = checkpoint.manifest["verification"]["rank"].as_u64().unwrap_or(0);
+                if best.as_ref().is_none_or(|(held, current)| (rank, checkpoint.created_at) > (*held, current.created_at)) {
+                    best = Some((rank, checkpoint));
+                }
+            }
+        }
+        let Some((rank, checkpoint)) = best.filter(|(rank, _)| *rank > 0) else {
+            return Ok(Json(serde_json::json!({"checkpoint": null, "rank": 0})));
+        };
+        if checkpoint_digest(serde_json::to_vec(&checkpoint.manifest).map_err(|error| McpError::internal_error(format!("failed to hash checkpoint manifest: {error}"), None))?) != checkpoint.manifest_hash {
+            return Err(McpError::internal_error("checkpoint manifest hash mismatch", None));
+        }
+        Ok(Json(serde_json::json!({"checkpoint": self.checkpoint_output(checkpoint).await?, "rank": rank})))
     }
 
     #[tool(name = "list_checkpoints", description = "List immutable checkpoints for an Agent Run")]
