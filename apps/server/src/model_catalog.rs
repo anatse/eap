@@ -171,6 +171,72 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap, Path(id): Pa
     Ok(Json(entity.into()))
 }
 
+/// Current shared token-window state for an organization-owned deployment.
+pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Value>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let entity = state.model_catalog.get(id).await.map_err(error_response)?;
+    if entity.kind != CatalogKind::Deployment {
+        return Err(error_response(Error::NotFound("deployment not found".into())));
+    }
+    state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(entity.org_id)), Action::Read)
+        .await.map_err(authn::forbidden)?;
+
+    let token_limit = entity.body.get("token_limit").and_then(Value::as_i64);
+    let window_seconds = entity.body.get("token_window_seconds").and_then(Value::as_i64);
+    let Some((token_limit, window_seconds)) = token_limit.zip(window_seconds) else {
+        let history_started_at = state.agent_runs.deployment_usage_history_started_at(id).await.map_err(error_response)?;
+        return Ok(Json(serde_json::json!({
+            "status":"disabled", "deployment_catalog_entity_id":id, "token_limit":null,
+            "token_window_seconds":null, "used_tokens":null, "remaining_tokens":null,
+            "unknown_events":0, "next_expiry_at":null, "retry_at":null,
+            "history_started_at":history_started_at, "history_complete":false
+        })));
+    };
+    let snapshot = state.agent_runs.deployment_usage_window(id, window_seconds).await.map_err(error_response)?;
+    let is_unknown = |event: &metadata::DeploymentTokenUsageEvent| {
+        event.is_unknown || event.input_tokens.is_none_or(|tokens| tokens < 0) || event.output_tokens.is_none_or(|tokens| tokens < 0)
+    };
+    let event_tokens = |event: &metadata::DeploymentTokenUsageEvent| {
+        u128::try_from(event.input_tokens.unwrap_or_default()).unwrap_or_default()
+            .saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())
+    };
+    let used: u128 = snapshot.events.iter().filter(|e| !is_unknown(e))
+        .fold(0_u128, |total, e| total.saturating_add(event_tokens(e)));
+    let unknown = snapshot.events.iter().filter(|e| is_unknown(e)).count();
+    let status = if unknown > 0 { "unknown" } else if used >= token_limit as u128 { "exhausted" } else { "available" };
+    let remaining = if status == "unknown" { 0 } else { (token_limit as u128).saturating_sub(used).min(i64::MAX as u128) as i64 };
+    let expiry = |event: &metadata::DeploymentTokenUsageEvent| {
+        chrono::Duration::try_seconds(window_seconds).and_then(|window| event.server_recorded_at.checked_add_signed(window))
+    };
+    let next_expiry = snapshot.events.iter().filter_map(expiry).min();
+    let retry_at = if status == "available" { Some(snapshot.now) } else {
+        let mut expiries = snapshot.events.iter().filter_map(|event| expiry(event).map(|at| (at, event))).collect::<Vec<_>>();
+        expiries.sort_by_key(|(at, _)| *at);
+        let mut known_used = used;
+        let mut unknown_left = unknown;
+        let mut retry = None;
+        let mut index = 0;
+        while index < expiries.len() {
+            let at = expiries[index].0;
+            while index < expiries.len() && expiries[index].0 == at {
+                let event = expiries[index].1;
+                if is_unknown(event) { unknown_left = unknown_left.saturating_sub(1); }
+                else { known_used = known_used.saturating_sub(event_tokens(event)); }
+                index += 1;
+            }
+            if unknown_left == 0 && known_used < token_limit as u128 { retry = Some(at); break; }
+        }
+        retry
+    };
+    Ok(Json(serde_json::json!({
+        "status":status, "deployment_catalog_entity_id":id, "token_limit":token_limit,
+        "token_window_seconds":window_seconds, "used_tokens":used.min(i64::MAX as u128) as i64,
+        "remaining_tokens":remaining, "unknown_events":unknown,
+        "next_expiry_at":next_expiry, "retry_at":retry_at,
+        "history_started_at":snapshot.history_started_at, "history_complete":false
+    })))
+}
+
 pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Json(request): Json<NewVersionRequest>) -> Result<Json<EntityResponse>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let current = state.model_catalog.get(id).await.map_err(error_response)?;

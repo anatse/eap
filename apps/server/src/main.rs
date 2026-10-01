@@ -1435,6 +1435,7 @@ fn build_app(state: AppState) -> Router {
         .route("/orgs/{id}/model-catalog-secrets", get(model_catalog::list_secrets))
         .route("/orgs/{id}/model-catalog-secrets/{name}", put(model_catalog::put_secret).delete(model_catalog::delete_secret))
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version))
+        .route("/model-catalog/{id}/budget", get(model_catalog::budget))
         .route("/model-catalog/{id}/history", get(model_catalog::history))
         .route("/model-catalog/{id}/verify", post(model_catalog::verify))
         .route("/model-catalog/{id}/verify-propose", post(model_catalog::verify_propose))
@@ -2381,6 +2382,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/orgs/{id}/model-catalog", body: None },
         RouteSpec { method: "POST", path: "/orgs/{id}/model-catalog", body: Some(r#"{"kind":"provider","slug":"x","body":{}}"#) },
         RouteSpec { method: "GET", path: "/model-catalog/{id}", body: None },
+        RouteSpec { method: "GET", path: "/model-catalog/{id}/budget", body: None },
         RouteSpec { method: "PUT", path: "/model-catalog/{id}", body: Some(r#"{"expected_version":1,"body":{}}"#) },
         RouteSpec { method: "GET", path: "/model-catalog/{id}/history", body: None },
         RouteSpec { method: "POST", path: "/orgs", body: Some(r#"{"name":"x","slug":"x"}"#) },
@@ -8644,6 +8646,97 @@ rules:
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1")
             .bind(deployment_id).fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 3, "same-key retries and refusals do not create additional ledger events");
+    }
+
+    /// model-deployment-token-budget task 1.4 (REQ-AOBS-004): the live
+    /// deployment budget is organization-readable, combines repositories,
+    /// and never presents an unknown report as free capacity.
+    #[tokio::test]
+    async fn deployment_budget_read_uses_the_shared_window_and_org_read_gate() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let (org, other_org) = (common::OrgId::generate(), common::OrgId::generate());
+        for (id, label) in [(org, "Budget Org"), (other_org, "Other Budget Org")] {
+            state.organizations.create_organization(
+                id,
+                None,
+                label,
+                common::OrgSlug::new(format!("budget_{}", Uuid::new_v4().simple())).unwrap(),
+            ).await.unwrap();
+        }
+        for (id, subject, role) in [
+            (org, "budget-agent-one", metadata::Role::Developer),
+            (org, "budget-agent-two", metadata::Role::Developer),
+            (org, "budget-reader", metadata::Role::Reader),
+            (other_org, "foreign-budget-reader", metadata::Role::Reader),
+        ] {
+            bind_and_invalidate(&state, id, subject, role, metadata::Effect::Allow).await;
+        }
+        let repo_one = create_repo_in_org(&state, org, &format!("budget-one-{}", Uuid::new_v4().simple())).await;
+        let repo_two = create_repo_in_org(&state, org, &format!("budget-two-{}", Uuid::new_v4().simple())).await;
+        let provider = state.model_catalog.create(
+            org.as_uuid(), metadata::CatalogKind::Provider, "budget-provider",
+            &serde_json::json!({"display_name":"Budget test", "kind":"openai-compatible", "base_url":"http://model.test/v1", "secret_ref":{"store":"platform", "name":"budget-key"}, "external":false, "enabled":true}),
+            "test-admin",
+        ).await.unwrap();
+        let configured_body = serde_json::json!({
+            "provider":"budget-provider", "model_id":"test-model",
+            "compatibility_profile":"openai-chat-completions-v1", "capabilities":[],
+            "max_concurrency":1, "enabled":true,
+            "token_limit":100, "token_window_seconds":3600, "max_output_tokens":20
+        });
+        let deployment = state.model_catalog.create(
+            org.as_uuid(), metadata::CatalogKind::Deployment, "budget-model", &configured_body, "test-admin",
+        ).await.unwrap();
+        let make_run = |id, repo_id, subject: &str| metadata::NewAgentRun {
+            id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None,
+            repository_change_id: None, parent_run_id: None, subject: subject.into(),
+            token_kind: "agent".into(), harness: "test".into(), provider: Some("openai-compatible".into()),
+            model_id: Some("test-model".into()), profile_id: None, profile_version: None,
+            deployment_id: Some("budget-model".into()), deployment_catalog_entity_id: Some(deployment.id),
+            deployment_version: Some(1), model_secret_store: Some("platform".into()),
+            model_secret_name: Some("budget-key".into()), model_secret_version: Some(1),
+        };
+        let run_one = Uuid::new_v4();
+        let run_two = Uuid::new_v4();
+        state.agent_runs.create(make_run(run_one, repo_one, "budget-agent-one")).await.unwrap();
+        state.agent_runs.create(make_run(run_two, repo_two, "budget-agent-two")).await.unwrap();
+        let report = |run_id, repo_id, key: &str, subject: &str, input_tokens, output_tokens| metadata::NewDeploymentTokenUsageEvent {
+            deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: subject.into(),
+            request_key: key.into(), origin: "propose".into(), input_tokens, output_tokens,
+        };
+        state.agent_runs.record_deployment_usage(report(run_one, repo_one, "budget-1", "budget-agent-one", Some(12), Some(18))).await.unwrap();
+        state.agent_runs.record_deployment_usage(report(run_two, repo_two, "budget-2", "budget-agent-two", Some(20), Some(10))).await.unwrap();
+
+        let app = build_app(state.clone());
+        let reader = authenticated_as(&pool, "budget-reader").await;
+        let foreign_reader = authenticated_as(&pool, "foreign-budget-reader").await;
+        let uri = format!("/model-catalog/{}/budget", deployment.id);
+        let (status, budget) = get_json_as(&app, Some(&reader), &uri).await;
+        assert_eq!(status, StatusCode::OK, "an organization Reader can see budget status: {budget}");
+        assert_eq!(budget["status"], "available");
+        assert_eq!(budget["used_tokens"], 60, "usage from different repositories shares one deployment counter");
+        assert_eq!(budget["remaining_tokens"], 40);
+        assert_eq!(budget["token_limit"], 100);
+        assert!(budget["next_expiry_at"].is_string());
+        assert!(budget["retry_at"].is_string());
+        assert!(budget["history_started_at"].is_string());
+        assert_eq!(budget["history_complete"], false, "the ledger does not claim to reconstruct pre-ledger totals");
+
+        state.agent_runs.record_deployment_usage(report(run_one, repo_one, "budget-unknown", "budget-agent-one", Some(1), None)).await.unwrap();
+        let (status, blocked) = get_json_as(&app, Some(&reader), &uri).await;
+        assert_eq!(status, StatusCode::OK, "unknown usage is a visible budget state: {blocked}");
+        assert_eq!(blocked["status"], "unknown");
+        assert_eq!(blocked["unknown_events"], 1);
+        assert_eq!(blocked["remaining_tokens"], 0, "unknown usage must not appear as free budget");
+        assert!(blocked["retry_at"].is_string(), "unknown usage leaves a visible re-evaluation time");
+        assert!(blocked["next_expiry_at"].is_string());
+        assert!(blocked["retry_at"].as_str().unwrap() >= blocked["next_expiry_at"].as_str().unwrap(), "the earliest event expiry is not a retry promise while a later unknown event remains");
+
+        assert_eq!(get_json_as(&app, None, &uri).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(get_json_as(&app, Some(&foreign_reader), &uri).await.0, StatusCode::FORBIDDEN);
+        let _ = provider;
     }
 
     #[tokio::test]

@@ -250,6 +250,13 @@ pub struct NewDeploymentTokenUsageEvent {
     pub output_tokens: Option<i64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DeploymentTokenBudgetSnapshot {
+    pub now: DateTime<Utc>,
+    pub history_started_at: Option<DateTime<Utc>>,
+    pub events: Vec<DeploymentTokenUsageEvent>,
+}
+
 #[async_trait]
 pub trait AgentRunRepository: Send + Sync {
     async fn create(&self, run: NewAgentRun) -> Result<AgentRun>;
@@ -277,6 +284,8 @@ pub trait AgentRunRepository: Send + Sync {
     async fn record_failure(&self, run_id: Uuid, subject: &str, class: &str, data: &serde_json::Value) -> Result<AgentRunFailure>;
     async fn failure_of(&self, run_id: Uuid) -> Result<Option<AgentRunFailure>>;
     async fn record_deployment_usage(&self, event: NewDeploymentTokenUsageEvent) -> Result<(DeploymentTokenUsageEvent, bool)>;
+    async fn deployment_usage_window(&self, deployment_id: Uuid, window_seconds: i64) -> Result<DeploymentTokenBudgetSnapshot>;
+    async fn deployment_usage_history_started_at(&self, deployment_id: Uuid) -> Result<Option<DateTime<Utc>>>;
 }
 
 pub struct PostgresAgentRunRepository {
@@ -570,6 +579,37 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             request_key: row.4, origin: row.5, input_tokens: row.6, output_tokens: row.7, is_unknown: row.8,
             server_recorded_at: row.9,
         }, created))
+    }
+    async fn deployment_usage_window(&self, deployment_id: Uuid, window_seconds: i64) -> Result<DeploymentTokenBudgetSnapshot> {
+        if window_seconds <= 0 {
+            return Err(Error::InvalidInput("token window must be positive".into()));
+        }
+        type WindowRow = (DateTime<Utc>, Option<DateTime<Utc>>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<bool>, Option<DateTime<Utc>>);
+        let rows: Vec<WindowRow> = sqlx::query_as(
+            "WITH clock AS (SELECT clock_timestamp() AS now) \
+             SELECT clock.now, (SELECT min(server_recorded_at) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1), \
+                    e.id, e.deployment_catalog_entity_id, e.repo_id, e.agent_run_id, e.request_key, e.origin, e.input_tokens, e.output_tokens, e.is_unknown, e.server_recorded_at \
+             FROM clock LEFT JOIN deployment_token_usage_event e ON e.deployment_catalog_entity_id = $1 \
+               AND e.server_recorded_at > CASE WHEN $2::double precision >= 10000000000.0 THEN '-infinity'::timestamptz \
+                 ELSE clock.now - make_interval(secs => $2::double precision) END \
+             ORDER BY e.server_recorded_at ASC"
+        ).bind(deployment_id).bind(window_seconds).fetch_all(&self.pool).await
+            .map_err(|error| Error::Other(format!("failed to read deployment token budget: {error}")))?;
+        let first = rows.first().ok_or_else(|| Error::Other("deployment budget query returned no clock row".into()))?;
+        let now = first.0;
+        let history_started_at = first.1;
+        let events = rows.into_iter().filter_map(|row| Some(DeploymentTokenUsageEvent {
+            id: row.2?, deployment_catalog_entity_id: row.3?, repo_id: RepoId::new(row.4?),
+            agent_run_id: row.5?, request_key: row.6?, origin: row.7?, input_tokens: row.8,
+            output_tokens: row.9, is_unknown: row.10?, server_recorded_at: row.11?,
+        })).collect();
+        Ok(DeploymentTokenBudgetSnapshot { now, history_started_at, events })
+    }
+
+    async fn deployment_usage_history_started_at(&self, deployment_id: Uuid) -> Result<Option<DateTime<Utc>>> {
+        sqlx::query_scalar("SELECT min(server_recorded_at) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1")
+            .bind(deployment_id).fetch_one(&self.pool).await
+            .map_err(|error| Error::Other(format!("failed to read deployment usage history start: {error}")))
     }
 }
 
