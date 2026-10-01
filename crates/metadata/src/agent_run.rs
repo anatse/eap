@@ -149,8 +149,8 @@ pub struct AgentRun {
 
 /// The classes of REQ-ACI-011, the only ones a failure may carry. The database repeats the list in a
 /// `CHECK`, so the two cannot drift apart unnoticed (a test inserts outside the list).
-pub const FAILURE_CLASSES: [&str; 10] = [
-    "no_edit", "invalid_call", "plan_invalid", "compile_error", "test_failed", "stuck", "unclear_task", "task_too_large", "test_not_red", "evidence_invalid",
+pub const FAILURE_CLASSES: [&str; 11] = [
+    "no_edit", "invalid_call", "plan_invalid", "compile_error", "test_failed", "stuck", "unclear_task", "task_too_large", "test_not_red", "evidence_invalid", "provider_unavailable",
 ];
 
 /// Most bytes of a failure's data; the database bounds it the same way.
@@ -719,7 +719,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let repository = PostgresAgentRunRepository::new(pool.clone());
-        assert!(super::FAILURE_CLASSES.contains(&"test_not_red") && super::FAILURE_CLASSES.contains(&"evidence_invalid"));
+        assert!(super::FAILURE_CLASSES.contains(&"test_not_red") && super::FAILURE_CLASSES.contains(&"evidence_invalid") && super::FAILURE_CLASSES.contains(&"provider_unavailable"));
         for class in super::FAILURE_CLASSES {
             let run_id = failed_run(&repository, repo_id, "agent-a").await;
             let recorded = repository.record_failure(run_id, "agent-a", class, &serde_json::json!({})).await;

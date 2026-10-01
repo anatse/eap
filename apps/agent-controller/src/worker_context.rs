@@ -257,6 +257,7 @@ mod tests {
             (json!({ "class": "unclear_task", "data": {} }), "could not tell what the task asks", "(class unclear_task)"),
             (json!({ "class": "test_not_red", "data": { "name": "answer_is_forty_two", "verdict": "green", "output_tail": "test result: ok. 1 passed" } }), "must fail on the current code", "> test result: ok. 1 passed"),
             (json!({ "class": "evidence_invalid", "data": { "command": "cargo test -p x ghost" } }), "declared check of the task ran no test", "(class evidence_invalid)"),
+            (json!({ "class": "provider_unavailable", "data": { "status": 429, "message": "free-models-per-day" } }), "nothing it did is at fault", "(class provider_unavailable)"),
         ];
         for (previous, lesson, detail) in cases {
             let class = previous["class"].as_str().unwrap().to_owned();

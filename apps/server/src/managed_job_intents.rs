@@ -1302,6 +1302,26 @@ mod managed_retry_tests {
         assert_eq!((again.decision.as_str(), again.retry.map(|retry| retry.attempt)), ("retry_reserved", Some(2)), "a repeated call reserves nothing more");
     }
 
+    /// REQ-ACI-011: a run that failed because its model provider could not answer (`provider_unavailable`)
+    /// stays in the chain: the next attempt is reserved, counted in the profile's limit like any failure, and
+    /// the class is stored (the database accepts it). Live stand 2026-10-01: such runs ended unclassified as
+    /// `job_failed` and the chain stopped.
+    #[tokio::test]
+    async fn a_run_that_failed_for_its_provider_reserves_the_next_attempt() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)")
+            .bind(parent_run_id).bind(serde_json::json!({"status": 429, "retry_after_seconds": null, "message": "free-models-per-day"}))
+            .execute(&pool).await.expect("the database stores the class");
+
+        let reservation = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
+
+        assert_eq!(reservation.decision, "retry_reserved");
+        assert_eq!(reservation.retry.as_ref().map(|retry| retry.attempt), Some(2));
+        let last = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 1, 0, None, false).await.unwrap();
+        assert_eq!(last.decision, "retry_reserved", "a repeated call keeps the reservation it made");
+    }
+
     #[tokio::test]
     async fn exhausted_retry_chain_blocks_the_intent_without_reopening_the_task() {
         let pool = test_support::ephemeral_db_pool().await;
