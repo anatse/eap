@@ -92,7 +92,7 @@ impl Worker {
     async fn count_consultation(&self, purpose: &str) -> Result<Grant> {
         let client = reqwest::Client::builder().danger_accept_invalid_certs(self.config.tls_insecure).build().context("build platform HTTP client")?;
         let url = format!("{}/repos/{}/agent-runs/{}/advisor-consultations", self.config.platform_url, self.config.repository_id, self.config.agent_run_id);
-        let response = client.post(&url).bearer_auth(&self.config.platform_token).json(&json!({ "purpose": purpose })).send().await.context("send the consultation count")?;
+        let response = client.post(&url).basic_auth("git", Some(&self.config.platform_token)).json(&json!({ "purpose": purpose })).send().await.context("send the consultation count")?;
         let status = response.status();
         if !status.is_success() {
             bail!("platform answered {status}: {}", truncate(&response.text().await.unwrap_or_default()));
