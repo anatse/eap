@@ -1495,6 +1495,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-runs/{run_id}/policy-evaluations", get(agent_runs::get_agent_run_policy_evaluations))
         .route("/repos/{id}/agent-runs/{run_id}/policy-approvals", post(agent_runs::approve_agent_run_policy))
         .route("/repos/{id}/agent-runs/{run_id}/transition", post(agent_runs::transition_agent_run))
+        .route("/repos/{id}/agent-runs/{run_id}/events", post(agent_runs::record_run_event))
         .route("/repos/{id}/agent-runs/{run_id}/usage", post(agent_runs::record_deployment_usage))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
         // Backlog item 2: the "about this repository" sidebar API.
@@ -2511,6 +2512,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/policy-evaluations", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/policy-approvals", body: Some(r#"{"policy_evaluation_id":"00000000-0000-0000-0000-000000000000"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/transition", body: Some(r#"{"status":"running"}"#) },
+        RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/events", body: Some(r#"{"event":"started","data":{}}"#) },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/agent-tools", body: None },
         RouteSpec { method: "GET", path: "/users", body: None },
@@ -6606,6 +6608,68 @@ rules:
         let (status, body) = post_json_as(&fixture.app, Some(&human), &reopen, serde_json::json!({})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!((body["status"].as_str(), body.get("blocked_reason")), (Some("open"), None), "{body}");
+    }
+
+    /// Task 5.1: the milestones of an attempt are recorded by the run itself on a fixed list, in order and up to a
+    /// cap, never for a run that is over, and the chain view shows them under the attempt that recorded them.
+    #[tokio::test]
+    async fn the_milestones_a_run_records_show_under_its_attempt_in_order_and_within_the_list_and_the_cap() {
+        let fixture = proposal_fixture(false).await;
+        let repo = fixture.repo_id.as_uuid();
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let agent = fixture.agent_bearer.clone();
+        let change_id = output(&call(agent.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await)["repository_change_id"].as_str().unwrap().to_owned();
+        let task_id: Uuid = output(&call(agent.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "staged", "repository_change_id": change_id})).await)["id"].as_str().unwrap().parse().unwrap();
+        output(&call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+        let run = output(&call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "stage-test", "repository_change_id": change_id, "agent_task_id": task_id})).await);
+        let run_id = run["id"].as_str().unwrap().to_owned();
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let grant = basic(run["grant_token"].as_str().unwrap());
+        let human = basic(&auth::pat::create(&fixture.pool, &fixture.subject, "a person", None).await.unwrap().token);
+        let events = format!("/repos/{repo}/agent-runs/{run_id}/events");
+        let record = |event: &'static str, data: serde_json::Value| {
+            let (app, grant, events) = (fixture.app.clone(), grant.clone(), events.clone());
+            async move { post_json_as(&app, Some(&grant), &events, serde_json::json!({"event": event, "data": data})).await }
+        };
+
+        let (status, body) = record("plan_accepted", serde_json::json!({"places": 3})).await;
+        assert_eq!((status, &body["recorded"]), (StatusCode::OK, &serde_json::json!(true)), "{body}");
+        let (status, _) = record("skill_variant", serde_json::json!({"stage": "edit", "variant": "edit-compiler"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = record("tool_started", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an event off the list is refused: {body}");
+        let (status, _) = record("plan_accepted", serde_json::json!({"blob": "x".repeat(9_000)})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an oversized event is refused");
+
+        let attempts = || async {
+            let (status, view) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/tasks/{task_id}/attempts")).await;
+            assert_eq!(status, StatusCode::OK, "{view}");
+            view["chains"][0][0]["events"].clone()
+        };
+        let shown = attempts().await;
+        let names: Vec<&str> = shown.as_array().unwrap().iter().map(|e| e["event"].as_str().unwrap()).collect();
+        assert_eq!(names, ["plan_accepted", "skill_variant"], "{shown}");
+        assert_eq!((shown[0]["seq"].as_i64(), shown[0]["data"]["places"].as_i64()), (Some(1), Some(3)));
+
+        // The cap: the rest are refused, said so, and what was kept stays.
+        sqlx::query("INSERT INTO agent_run_event (run_id, seq, event, data) SELECT $1, n, 'stage_skipped', '{}'::jsonb FROM generate_series(3, 199) AS n")
+            .bind(Uuid::parse_str(&run_id).unwrap()).execute(&fixture.pool).await.unwrap();
+        let (_, last) = record("stage_skipped", serde_json::json!({"stage": "plan"})).await;
+        assert_eq!(last["recorded"], true, "the 200th milestone is the last one kept: {last}");
+        let (_, over) = record("stage_skipped", serde_json::json!({})).await;
+        assert_eq!(over["recorded"], false, "the 201st milestone is not kept: {over}");
+        assert_eq!(attempts().await.as_array().unwrap().len(), 200);
+
+        // A run that is over records nothing.
+        sqlx::query("UPDATE agent_run SET status = 'completed' WHERE id = $1").bind(Uuid::parse_str(&run_id).unwrap()).execute(&fixture.pool).await.unwrap();
+        let (status, _) = record("finished", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
     }
 
     /// A task a chain stopped for clarification (`unclear_task`) returns to the queue only by a person:

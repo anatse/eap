@@ -769,6 +769,16 @@ pub struct AttemptResponse {
     /// What the next attempt is told about this one: the worker's own wording of
     /// the class and its evidence (`agent_controller_core::lesson`), not a copy.
     pub lesson: Option<String>,
+    /// The milestones the worker recorded for this attempt, in the order it recorded them (task 5.1).
+    pub events: Vec<AttemptEventResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AttemptEventResponse {
+    pub seq: i32,
+    pub event: String,
+    pub data: serde_json::Value,
+    pub recorded_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Serialize)]
@@ -808,6 +818,17 @@ pub(crate) async fn task_attempt_chains(pool: &sqlx::PgPool, task_id: Uuid) -> s
     .bind(task_id)
     .fetch_all(pool)
     .await?;
+    let run_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let event_rows: Vec<(Uuid, i32, String, serde_json::Value, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT run_id, seq, event, data, recorded_at FROM agent_run_event WHERE run_id = ANY($1) ORDER BY run_id, seq",
+    )
+    .bind(&run_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut events: std::collections::HashMap<Uuid, Vec<AttemptEventResponse>> = std::collections::HashMap::new();
+    for (run_id, seq, event, data, recorded_at) in event_rows {
+        events.entry(run_id).or_default().push(AttemptEventResponse { seq, event, data, recorded_at });
+    }
     let attempts: Vec<AttemptResponse> = rows
         .into_iter()
         .map(|row| {
@@ -826,6 +847,7 @@ pub(crate) async fn task_attempt_chains(pool: &sqlx::PgPool, task_id: Uuid) -> s
             finished_at: row.finished_at,
             failure,
             lesson,
+            events: events.remove(&row.id).unwrap_or_default(),
         }})
         .collect();
     Ok(chains_by_parent(attempts))

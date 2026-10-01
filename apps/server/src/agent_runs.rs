@@ -1216,3 +1216,77 @@ pub async fn transition_agent_run(
         Err(error) => error_response(error),
     }
 }
+
+/// The worker events a run may record (REQ-ACI-005, task 5.1): the milestones of an attempt, not its whole
+/// stdout. A fixed list, so a worker cannot fill the platform with whatever it likes.
+const STAGE_EVENTS: &[&str] = &[
+    "started", "checkout_completed", "checkpoint_restored", "checkpoint_not_restored", "context_injected", "context_skipped",
+    "context_unavailable", "stage_skipped", "skill_variant", "plan_accepted", "plan_invalid", "evidence_test_named", "evidence_red",
+    "declared_check", "check_finished", "advisor_consulted", "advisor_refused", "tool_history_trimmed", "committed",
+    "merge_request_opened", "no_op", "finished",
+];
+
+/// The most events one run keeps; the rest are refused (`recorded: false`), never silently dropped.
+const MAX_RUN_EVENTS: i64 = 200;
+
+#[derive(Deserialize)]
+pub struct RunEventRequest {
+    event: String,
+    #[serde(default)]
+    data: serde_json::Value,
+}
+
+/// `POST /repos/{id}/agent-runs/{run_id}/events` -- the worker records one milestone of its own attempt.
+/// Only the run itself (its grant's subject), while it is live; the event must be on the fixed list and its
+/// data a small object. Takes the next `seq` under a lock on the run row, so two writers cannot collide.
+pub async fn record_run_event(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<RunEventRequest>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if !STAGE_EVENTS.contains(&request.event.as_str()) {
+        return (StatusCode::BAD_REQUEST, "event is not one of the milestones a run may record").into_response();
+    }
+    let data = if request.data.is_null() { serde_json::json!({}) } else { request.data };
+    if !data.is_object() || data.to_string().len() > 8192 {
+        return (StatusCode::BAD_REQUEST, "data must be an object of at most 8 KiB").into_response();
+    }
+    let run = match get_owned(&state, repo_id, run_id).await {
+        Ok(run) => run,
+        Err(error) => return error_response(error),
+    };
+    if run.subject != claims.subject {
+        return error_response(Error::Forbidden("only the run itself records its events".into()));
+    }
+    if !matches!(run.status, AgentRunStatus::Created | AgentRunStatus::Running) {
+        return error_response(Error::Conflict("the run is over; it records no more events".into()));
+    }
+    let recorded: Result<bool, sqlx::Error> = async {
+        let mut tx = state.db_pool.begin().await?;
+        sqlx::query("SELECT id FROM agent_run WHERE id = $1 FOR UPDATE").bind(run_id).fetch_one(&mut *tx).await?;
+        let held: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run_event WHERE run_id = $1").bind(run_id).fetch_one(&mut *tx).await?;
+        if held >= MAX_RUN_EVENTS {
+            return Ok(false);
+        }
+        sqlx::query("INSERT INTO agent_run_event (run_id, seq, event, data) VALUES ($1, $2, $3, $4)")
+            .bind(run_id)
+            .bind(i32::try_from(held + 1).unwrap_or(i32::MAX))
+            .bind(&request.event)
+            .bind(&data)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+    .await;
+    match recorded {
+        Ok(recorded) => Json(serde_json::json!({ "recorded": recorded })).into_response(),
+        Err(error) => error_response(Error::Other(error.to_string())),
+    }
+}

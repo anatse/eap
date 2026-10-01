@@ -489,6 +489,19 @@ function AttemptsBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
                       {[attempt.profile_id && `${attempt.profile_id} v${attempt.profile_version ?? "?"}`, attempt.model_id].filter(Boolean).join(" · ")}
                     </div>
                     {attempt.summary && <p className="line-clamp-3 whitespace-pre-wrap text-muted-foreground">{attempt.summary}</p>}
+                    {attempt.events.length > 0 && (
+                      <details className="mt-0.5">
+                        <summary className="cursor-pointer text-muted-foreground">{t("repo_tasks_page.attempts_stages", { n: attempt.events.length })}</summary>
+                        <ol className="mt-0.5 flex flex-col gap-0.5">
+                          {attempt.events.map((event) => (
+                            <li key={event.seq} className="flex flex-wrap gap-1">
+                              <span className="font-mono">{event.event}</span>
+                              <span className="break-all text-muted-foreground">{summarizeEvent(event.data)}</span>
+                            </li>
+                          ))}
+                        </ol>
+                      </details>
+                    )}
                     {attempt.lesson && (
                       <details className="mt-0.5">
                         <summary className="cursor-pointer text-muted-foreground">{t("repo_tasks_page.attempts_lesson")}</summary>
@@ -503,6 +516,14 @@ function AttemptsBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
       </PopoverContent>
     </Popover>
   );
+}
+
+/// One line of what a milestone carries: its small fields, not the whole object.
+function summarizeEvent(data: Record<string, unknown>): string {
+  return Object.entries(data)
+    .map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`)
+    .join(" ")
+    .slice(0, 160);
 }
 
 function BlockedByBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
