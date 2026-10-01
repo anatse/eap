@@ -342,7 +342,7 @@ export function RepoTasksPage() {
                       </Button>
                     </>
                   )}
-                  {task.status === "blocked" && task.blocked_reason === "decomposition" && (
+                  {task.status === "blocked" && (task.blocked_reason === "decomposition" || task.blocked_reason === "clarification") && (
                     <Button variant="ghost" size="sm" title={t("repo_tasks_page.reopen")} disabled={pending === task.id} onClick={() => void run(task.id, reopenTask)}>
                       <RotateCcw className="size-3.5" />
                     </Button>

@@ -574,7 +574,7 @@ pub async fn cancel_task(State(state): State<AppState>, headers: HeaderMap, Path
 }
 
 /// `POST /repos/{id}/tasks/{task_id}/reopen` -- `write`, human credentials
-/// only (REQ-ACI-017). The one way a task blocked for decomposition returns
+/// only (REQ-ACI-017). The one way a task blocked for decomposition (or clarification) returns
 /// to dispatch: a person decided it can be attempted again, typically after
 /// rewriting its text. An agent token is refused -- a chain must not be able
 /// to undo its own stop. Not exposed as an MCP tool for the same reason.
@@ -584,13 +584,21 @@ pub async fn reopen_task(State(state): State<AppState>, headers: HeaderMap, Path
         return response;
     }
     if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
-        return (StatusCode::FORBIDDEN, "only a person may return a task stopped for decomposition to the queue").into_response();
+        return (StatusCode::FORBIDDEN, "only a person may return a task stopped for decomposition or clarification to the queue").into_response();
     }
     let existing = match get_owned(&state, repo_id, task_id).await {
         Ok(task) => task,
         Err(e) => return error_response(e),
     };
-    match state.agent_tasks.reopen_after_decomposition(task_id).await {
+    // Both reasons a chain stops a task for a person (REQ-ACI-017, ACI28) return the same way: a person
+    // decides it can be attempted again. A clarification has no conversation behind an adopted task, so
+    // this is its only way back.
+    let reopened = if existing.blocked_reason == Some(metadata::AgentTaskBlockedReason::Clarification) {
+        state.agent_tasks.reopen_for_new_attempt(task_id).await
+    } else {
+        state.agent_tasks.reopen_after_decomposition(task_id).await
+    };
+    match reopened {
         Ok(task) => {
             publish_task_status_changed(&state, &task, existing.status.as_str()).await;
             Json(AgentTaskResponse::from(task)).into_response()

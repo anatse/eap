@@ -6606,6 +6606,45 @@ rules:
         assert_eq!((body["status"].as_str(), body.get("blocked_reason")), (Some("open"), None), "{body}");
     }
 
+    /// A task a chain stopped for clarification (`unclear_task`) returns to the queue only by a person:
+    /// the route accepts it with human credentials and refuses an agent token. Before, only a task blocked
+    /// for decomposition could be reopened, and an adopted task with no conversation behind it could only be
+    /// cancelled (live stand 2026-10-01, task 8.7).
+    #[tokio::test]
+    async fn a_task_stopped_for_clarification_is_reopened_by_a_person_and_not_by_an_agent() {
+        let fixture = proposal_fixture(false).await;
+        let repo = fixture.repo_id.as_uuid();
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let agent = fixture.agent_bearer.clone();
+        let change_id = output(&call(agent.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await)["repository_change_id"].as_str().unwrap().to_owned();
+        let created = call(agent.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "unclear", "repository_change_id": change_id})).await;
+        let task_id: Uuid = output(&created)["id"].as_str().unwrap().parse().unwrap();
+        output(&call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+        fixture.state.agent_tasks.block_for_clarification(task_id).await.unwrap();
+        let task_status = || sqlx::query_as::<_, (String, Option<String>)>("SELECT status, blocked_reason FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&fixture.pool);
+        assert_eq!(task_status().await.unwrap(), ("blocked".to_owned(), Some("clarification".to_owned())));
+
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let human = basic(&auth::pat::create(&fixture.pool, &fixture.subject, "a person", None).await.unwrap().token);
+        let agent_rest = basic(agent.strip_prefix("Bearer ").unwrap());
+        let reopen = format!("/repos/{repo}/tasks/{task_id}/reopen");
+        let (status, body) = post_json_as(&fixture.app, Some(&agent_rest), &reopen, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent token must not undo the stop: {body}");
+        assert_eq!(task_status().await.unwrap().0, "blocked");
+        let (status, body) = post_json_as(&fixture.app, Some(&human), &reopen, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(task_status().await.unwrap(), ("open".to_owned(), None), "{body}");
+        // A task that is not blocked is not reopened: the route is not a way to reset any task.
+        let (status, body) = post_json_as(&fixture.app, Some(&human), &reopen, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
     /// The person approves what the agent wrote, and exactly that: the session names the version the
     /// proposal put forward, unapproved; approving it is a separate human act; an edited proposal
     /// is another version and the old approval no longer matches it.
