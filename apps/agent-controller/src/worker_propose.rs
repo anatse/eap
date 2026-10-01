@@ -380,7 +380,7 @@ mod tests {
             max_command_seconds: 60,
             tls_insecure: false,
             skills: None,
-            history_max_chars: None, process: None,
+            history_max_chars: None, process: None, advisor: None,
         }
     }
 

@@ -30,6 +30,8 @@ mod skills;
 mod propose;
 #[path = "worker_context.rs"]
 mod context;
+#[path = "worker_advisor.rs"]
+mod advisor;
 
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
 const MAX_MODEL_ROUNDS: usize = 32;
@@ -103,6 +105,9 @@ pub struct WorkerConfig {
     /// REQ-ACI-018: the process definition a coding run walks (`AGENT_WORKER_PROCESS`, JSON, put there by
     /// the controller from the profile's `process_ref`); `None` means the built-in default.
     pub process: Option<agent_controller_core::ProcessDefinition>,
+    /// REQ-ACI-016: the advisor deployment (`AGENT_WORKER_ADVISOR_*`); `None` when the profile names none
+    /// or allows no consultation. Its key is its own, never the executor's or the run's grant.
+    pub advisor: Option<advisor::AdvisorConfig>,
 }
 
 impl WorkerConfig {
@@ -187,6 +192,7 @@ impl WorkerConfig {
             skills: skills::parse_skills_profile(&env::var("AGENT_WORKER_SKILLS").unwrap_or_default())?,
             history_max_chars: history::parse_history_budget(&env::var("AGENT_WORKER_HISTORY_MAX_CHARS").unwrap_or_default())?,
             process: parse_process(&env::var("AGENT_WORKER_PROCESS").unwrap_or_default())?,
+            advisor: advisor::advisor_from_env()?,
         })
     }
 }
@@ -256,6 +262,10 @@ pub enum HarnessEvent {
     StageSkipped { stage: String, reason: String },
     /// REQ-ACI-003: the skill variant a model stage took for the failure class of the previous attempt.
     SkillVariant { stage: String, variant: String, failure_class: Option<String> },
+    /// REQ-ACI-016: the advisor answered; `used` of `limit` consultations of this attempt are spent.
+    AdvisorConsulted { purpose: String, used: u32, limit: u32, advice_chars: usize },
+    /// REQ-ACI-016: no consultation happened, and why (limit spent, advisor disabled, count unavailable, model failed).
+    AdvisorRefused { purpose: String, reason: String },
     PlanAccepted { places: usize },
     PlanInvalid { problems: Vec<String> },
     EvidenceTestNamed { package: String, name: String },
@@ -374,6 +384,14 @@ impl OpenAiCompatibleAdapter {
             model: config.model_id.clone(),
             tool_call_mode: config.model_tool_call_mode,
         })
+    }
+
+    /// An adapter for a model other than the worker's own (the advisor): its own URL, id and key.
+    fn with(model_url: String, model: String, api_key: String, tool_call_mode: ModelToolCallMode, tls_insecure: bool) -> Result<Self> {
+        let mut config_headers = header::HeaderMap::new();
+        config_headers.insert(header::ACCEPT, header::HeaderValue::from_static("text/event-stream"));
+        let client = Client::builder().default_headers(config_headers).danger_accept_invalid_certs(tls_insecure).build().context("build model HTTP client")?;
+        Ok(Self { client, url: format!("{}/chat/completions", model_url.trim_end_matches('/')), api_key, model, tool_call_mode })
     }
 
     async fn stream_chat(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
@@ -2113,6 +2131,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
         };
         self.put_skill_variant(stage);
         self.stage_tools = stage.tools.clone();
+        self.consult_for_stage(skill).await;
         let flow = if skill == "plan" {
             self.plan_stage().await
         } else if skill == "write_test" {
@@ -2126,6 +2145,22 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
 }
 
 impl CodingStages<'_> {
+    /// REQ-ACI-016: the platform consults the advisor at the stage where advice helps -- the plan, and the
+    /// edit that follows a failed attempt -- and puts the answer into the executor's history as a message.
+    /// The executor never asks: it cannot spend the limit, and a refusal is an event, not a silence.
+    async fn consult_for_stage(&mut self, skill: &str) {
+        let failure = self.worker.previous_failure.as_ref().map(|failure| failure.class.clone());
+        let (purpose, question) = match (skill, &failure) {
+            ("plan", _) => ("plan", "Which files and symbols should this task change, and in what order? Name the risks of the plan.".to_owned()),
+            ("edit", Some(class)) => ("failure", format!("The previous attempt at this task failed with the class `{class}`. What went wrong most likely, and what should the next attempt do differently?")),
+            _ => return,
+        };
+        let context = format!("Task:\n{}", self.worker.config.task_prompt);
+        if let advisor::Consultation::Advice(advice) = self.worker.consult_advisor(purpose, &question, &context).await {
+            self.messages.push(json!({ "role": "user", "content": format!("Advice from a stronger model (you still do the work; it has no access to the repository):\n{advice}") }));
+        }
+    }
+
     /// REQ-ACI-003: the stage's skill variant for how the previous attempt failed, put before the stage
     /// asks the model anything. Only its notes go in: the tools the run offers are the same on every
     /// attempt of a chain, so a change of variant never widens or narrows what the model may do.
@@ -2452,7 +2487,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
-            history_max_chars: None, process: None,
+            history_max_chars: None, process: None, advisor: None,
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
@@ -2481,7 +2516,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
-            history_max_chars: None, process: None,
+            history_max_chars: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
     }
@@ -2514,7 +2549,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
-            history_max_chars: None, process: None,
+            history_max_chars: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
     }
@@ -2752,7 +2787,11 @@ mod tests {
                 }
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Some(start) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request[start + 4..]) {
+                    if let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&request[start + 4..]) {
+                        // The key the request was sent under, so a test can tell whose credential a call used.
+                        let head = String::from_utf8_lossy(&request[..start]).to_string();
+                        let key = head.lines().find_map(|l| l.to_lowercase().starts_with("authorization:").then(|| l["authorization:".len()..].trim().to_owned()));
+                        body["_authorization"] = json!(key);
                         recorded.lock().unwrap().push(body);
                     }
                 }
@@ -2767,6 +2806,149 @@ mod tests {
             }
         });
         (url, hits, bodies)
+    }
+
+    /// A platform whose consultation count grants `limit` consultations and then refuses; every request
+    /// (path, bearer token) is recorded. The count itself is the server's, proven against the real
+    /// database in the server's own tests: this one stands in for it only to drive the worker.
+    async fn mock_consultation_counter(limit: u32) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        use tokio::io::AsyncReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            let mut used = 0u32;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(read) = socket.read(&mut chunk).await {
+                    if read == 0 { break }
+                    request.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                        let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                        if request.len() >= end + 4 + length { break }
+                    }
+                }
+                let head = String::from_utf8_lossy(&request).to_string();
+                let path = head.lines().next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
+                let token = head.lines().find_map(|l| l.to_lowercase().starts_with("authorization:").then(|| l["authorization:".len()..].trim().to_owned())).unwrap_or_default();
+                recorded.lock().unwrap().push((path, token));
+                let granted = used < limit;
+                if granted { used += 1 }
+                let reply = json!({ "granted": granted, "used": used, "limit": limit }).to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply);
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, seen)
+    }
+
+    /// The worker of [`worker_talking_to`] with an advisor at `advisor_url` and a count at `platform`.
+    fn worker_with_advisor(workspace: PathBuf, model_url: &str, advisor_url: &str, platform: &str) -> Worker {
+        let mut worker = worker_talking_to(workspace, model_url);
+        worker.config.model_api_key = "EXECUTOR-KEY".into();
+        worker.config.platform_token = "RUN-GRANT".into();
+        worker.config.platform_url = platform.to_owned();
+        worker.config.advisor = Some(super::advisor::AdvisorConfig { model_url: advisor_url.to_owned(), model_id: "strong".into(), api_key: "ADVISOR-KEY".into() });
+        worker
+    }
+
+    /// REQ-ACI-016, the task's trap: the advisor request carries no tools, and it goes out under the
+    /// advisor deployment's key -- not the executor's key, and not the run's grant, which would give the
+    /// advisor the executor's rights. The count is the one call that does use the run's grant.
+    #[tokio::test]
+    async fn the_advisor_request_has_no_tools_and_not_the_runs_grant() {
+        let workspace = unique_workspace("advisor-request");
+        fs::create_dir_all(&workspace).unwrap();
+        let (advisor_url, _hits, advisor_requests) = mock_model_recording(vec!["Start with src/a.rs.".to_owned()]).await;
+        let (platform, counted) = mock_consultation_counter(1).await;
+        let worker = worker_with_advisor(workspace.clone(), "http://127.0.0.1:1", &advisor_url, &platform);
+
+        let answer = worker.consult_advisor("plan", "where to change?", "Task:\nfix it").await;
+
+        assert_eq!(answer, super::advisor::Consultation::Advice("Start with src/a.rs.".into()));
+        let requests = advisor_requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0]["tools"], json!([]), "the advisor is offered no tools: {}", requests[0]);
+        assert!(requests[0].get("tool_choice").is_none(), "{}", requests[0]);
+        assert_eq!(requests[0]["model"], "strong");
+        assert_eq!(requests[0]["_authorization"], "Bearer ADVISOR-KEY", "the advisor is called under its own key");
+        let sent = requests[0].to_string();
+        assert!(!sent.contains("RUN-GRANT") && !sent.contains("EXECUTOR-KEY"), "neither the run's grant nor the executor's key reaches the advisor: {sent}");
+        let counted = counted.lock().unwrap().clone();
+        assert_eq!(counted, [(format!("/repos/repo/agent-runs/run/advisor-consultations"), "Bearer RUN-GRANT".to_owned())]);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-016: after the limit the next consultation is not made -- no request reaches the advisor --
+    /// and the refusal is an event with its reason, not a silent skip. Zero consultations disable the advisor.
+    #[tokio::test]
+    async fn after_the_limit_a_new_consultation_is_refused_visibly_without_calling_the_advisor() {
+        let workspace = unique_workspace("advisor-limit");
+        fs::create_dir_all(&workspace).unwrap();
+        let (advisor_url, hits, _) = mock_model_recording(vec!["advice one".to_owned(), "advice two".to_owned()]).await;
+        let (platform, _counted) = mock_consultation_counter(1).await;
+        let mut worker = worker_with_advisor(workspace.clone(), "http://127.0.0.1:1", &advisor_url, &platform);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+
+        let first = worker.consult_advisor("plan", "q", "c").await;
+        let second = worker.consult_advisor("failure", "q", "c").await;
+
+        assert!(matches!(first, super::advisor::Consultation::Advice(_)));
+        let super::advisor::Consultation::Refused(reason) = second else { panic!("the second consultation must be refused") };
+        assert!(reason.contains("1 of 1"), "{reason}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "the refused consultation made no model request");
+        let seen = events.lock().unwrap().clone();
+        assert!(seen.iter().any(|e| e["event"] == "advisor_consulted" && e["purpose"] == "plan" && e["used"] == 1 && e["limit"] == 1), "{seen:?}");
+        assert!(seen.iter().any(|e| e["event"] == "advisor_refused" && e["purpose"] == "failure"), "{seen:?}");
+
+        // Limit zero: the platform never grants, so the advisor is never called.
+        let (advisor_url, hits, _) = mock_model_recording(vec!["never".to_owned()]).await;
+        let (platform, _) = mock_consultation_counter(0).await;
+        let worker = worker_with_advisor(workspace.clone(), "http://127.0.0.1:1", &advisor_url, &platform);
+        assert!(matches!(worker.consult_advisor("plan", "q", "c").await, super::advisor::Consultation::Refused(_)));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // No advisor configured at all: refused the same way, visibly.
+        let mut worker = worker_with_advisor(workspace.clone(), "http://127.0.0.1:1", &advisor_url, &platform);
+        worker.config.advisor = None;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        assert!(matches!(worker.consult_advisor("plan", "q", "c").await, super::advisor::Consultation::Refused(_)));
+        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "advisor_refused"));
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-016 through the stages the executor really runs: the plan stage consults the advisor, the
+    /// answer lands in the executor's history, the executor's own request is still the executor's (its
+    /// key, its tools), and the stage list does not change what the executor may do.
+    #[tokio::test]
+    async fn the_plan_stage_consults_the_advisor_and_the_executor_keeps_its_own_key_and_tools() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = unique_workspace("advisor-stage");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/a.rs"), "fn real() {}\n").unwrap();
+        let plan = r#"{"places":[{"file":"src/a.rs","symbol":"real","change":"make it return 1"}]}"#;
+        let (url, _hits, executor_requests) = mock_model_recording(vec![plan.to_owned(), "nothing more to do".to_owned()]).await;
+        let (advisor_url, _, _) = mock_model_recording(vec!["ADVICE-TEXT".to_owned()]).await;
+        let (platform, _) = mock_consultation_counter(1).await;
+        let mut worker = worker_with_advisor(workspace.clone(), &url, &advisor_url, &platform);
+        worker.model = OpenAiCompatibleAdapter::new(&worker.config).unwrap();
+        worker.scope_paths = vec!["src/a.rs".into()];
+        let tools = vec![json!({"type": "function", "function": {"name": "workspace__edit_file", "parameters": {}}})];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], tools.clone());
+
+        run_stages(&plan_and_edit(), &mut host).await.unwrap();
+
+        let handed = host.messages.iter().map(|m| m["content"].to_string()).collect::<Vec<_>>().join("\n");
+        assert!(handed.contains("ADVICE-TEXT"), "the advice is in the executor's history: {handed}");
+        let requests = executor_requests.lock().unwrap().clone();
+        assert!(requests.iter().all(|r| r["_authorization"] == "Bearer EXECUTOR-KEY"), "{requests:?}");
+        assert!(requests.iter().any(|r| r["messages"].to_string().contains("ADVICE-TEXT")));
+        assert_eq!(host.tools, tools);
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     fn worker_talking_to(workspace: PathBuf, model_url: &str) -> Worker {
@@ -3596,7 +3778,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
-            history_max_chars: None, process: None,
+            history_max_chars: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();
@@ -3626,7 +3808,7 @@ mod tests {
             repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard,
-            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, history_max_chars: None, process: None,
+            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, history_max_chars: None, process: None, advisor: None,
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
         assert_eq!(turn.tool_calls.len(), 1);
@@ -3674,7 +3856,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
-            history_max_chars: None, process: None,
+            history_max_chars: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();
