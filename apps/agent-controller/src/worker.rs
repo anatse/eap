@@ -2973,7 +2973,11 @@ mod tests {
         let sent = requests[0].to_string();
         assert!(!sent.contains("RUN-GRANT") && !sent.contains("EXECUTOR-KEY"), "neither the run's grant nor the executor's key reaches the advisor: {sent}");
         let counted = counted.lock().unwrap().clone();
-        assert_eq!(counted, [(format!("/repos/repo/agent-runs/run/advisor-consultations"), "Bearer RUN-GRANT".to_owned())]);
+        // REST takes a PAT only as HTTP Basic `git:<token>` (a Bearer is read as a JWT and refused); MCP is the one that
+        // takes it as a Bearer. The count is a REST call.
+        use base64::Engine as _;
+        let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("git:RUN-GRANT"));
+        assert_eq!(counted, [(format!("/repos/repo/agent-runs/run/advisor-consultations"), basic)]);
         fs::remove_dir_all(workspace).unwrap();
     }
 
