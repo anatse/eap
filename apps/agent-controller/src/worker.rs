@@ -357,6 +357,11 @@ struct AssistantTurn {
     usage: Option<Usage>,
 }
 
+/// How long a model request may stay silent (no bytes of the stream) before it is given up. A free provider
+/// can hold a request for minutes and then close it empty; without a bound the worker waits, its platform
+/// session expires, and the attempt's outcome is lost (live stand 2026-10-01, task 8.7).
+const MODEL_READ_TIMEOUT: Duration = Duration::from_secs(180);
+
 struct OpenAiCompatibleAdapter {
     client: Client,
     url: String,
@@ -365,20 +370,15 @@ struct OpenAiCompatibleAdapter {
     tool_call_mode: ModelToolCallMode,
 }
 
+/// A request that went silent for [`MODEL_READ_TIMEOUT`] anywhere in its error chain.
+fn is_model_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout))
+}
+
 impl OpenAiCompatibleAdapter {
     fn new(config: &WorkerConfig) -> Result<Self> {
-        let mut headers = header::HeaderMap::new();
-        headers.insert(
-            header::ACCEPT,
-            header::HeaderValue::from_static("text/event-stream"),
-        );
-        let client = Client::builder()
-            .default_headers(headers)
-            .danger_accept_invalid_certs(config.tls_insecure)
-            .build()
-            .context("build model HTTP client")?;
         Ok(Self {
-            client,
+            client: Self::build_client(config.tls_insecure, MODEL_READ_TIMEOUT)?,
             url: format!("{}/chat/completions", config.model_url),
             api_key: config.model_api_key.clone(),
             model: config.model_id.clone(),
@@ -386,15 +386,35 @@ impl OpenAiCompatibleAdapter {
         })
     }
 
-    /// An adapter for a model other than the worker's own (the advisor): its own URL, id and key.
-    fn with(model_url: String, model: String, api_key: String, tool_call_mode: ModelToolCallMode, tls_insecure: bool) -> Result<Self> {
-        let mut config_headers = header::HeaderMap::new();
-        config_headers.insert(header::ACCEPT, header::HeaderValue::from_static("text/event-stream"));
-        let client = Client::builder().default_headers(config_headers).danger_accept_invalid_certs(tls_insecure).build().context("build model HTTP client")?;
-        Ok(Self { client, url: format!("{}/chat/completions", model_url.trim_end_matches('/')), api_key, model, tool_call_mode })
+    fn build_client(tls_insecure: bool, read_timeout: Duration) -> Result<Client> {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::ACCEPT, header::HeaderValue::from_static("text/event-stream"));
+        Client::builder()
+            .default_headers(headers)
+            .danger_accept_invalid_certs(tls_insecure)
+            .read_timeout(read_timeout)
+            .build()
+            .context("build model HTTP client")
     }
 
+    /// An adapter for a model other than the worker's own (the advisor): its own URL, id and key.
+    fn with(model_url: String, model: String, api_key: String, tool_call_mode: ModelToolCallMode, tls_insecure: bool) -> Result<Self> {
+        Ok(Self { client: Self::build_client(tls_insecure, MODEL_READ_TIMEOUT)?, url: format!("{}/chat/completions", model_url.trim_end_matches('/')), api_key, model, tool_call_mode })
+    }
+
+    /// One request, repeated once if it went silent: the provider holds a request open and drops it, and
+    /// a second try is a new request that is usually answered. A second silence ends the attempt.
     async fn stream_chat(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
+        match self.stream_chat_once(messages, tools, tool_choice.clone()).await {
+            Err(error) if is_model_timeout(&error) => {
+                eprintln!("{}", json!({ "event": "model_request_timed_out", "retrying": true }));
+                self.stream_chat_once(messages, tools, tool_choice).await
+            }
+            other => other,
+        }
+    }
+
+    async fn stream_chat_once(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
         let mut request = json!({"model": self.model, "messages": messages, "tools": tools, "stream": true, "stream_options": { "include_usage": true }});
         if let Some(tool_choice) = tool_choice { request["tool_choice"] = tool_choice; }
         let response = self
@@ -629,6 +649,12 @@ fn worker_mcp_tool_allowed(name: &str) -> bool {
     matches!(name, "mcp__get_working_agreement" | "mcp__transition_agent_run" | "mcp__request_clarification")
 }
 
+/// The platform answered 404 "Session not found": the session the worker holds expired.
+fn is_session_gone(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("MCP returned 404") && text.contains("Session not found")
+}
+
 fn mcp_application_error(result: &Value) -> Option<String> {
     if result.get("isError").and_then(Value::as_bool) != Some(true) {
         return None;
@@ -701,7 +727,8 @@ impl McpBridge {
     }
 
     async fn initialize(&mut self) -> Result<()> {
-        let result = self.request(
+        // The handshake itself is never renewed: a failure of it is the failure.
+        let result = self.request_once(
             "initialize",
             json!({
                 "protocolVersion": "2025-06-18",
@@ -789,7 +816,22 @@ impl McpBridge {
         Ok(result)
     }
 
+    /// One MCP request. A session the platform no longer knows (it expires while the worker waits for a
+    /// slow model, and the report of the attempt's outcome would then be lost) is replaced once by a fresh
+    /// handshake and the request repeated; any other failure is returned as it came.
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        match self.request_once(method, params.clone()).await {
+            Err(error) if method != "initialize" && self.session_id.is_some() && is_session_gone(&error) => {
+                eprintln!("{}", json!({ "event": "mcp_session_renewed", "method": method }));
+                self.session_id = None;
+                self.initialize().await.context("renew the expired MCP session")?;
+                self.request_once(method, params).await
+            }
+            other => other,
+        }
+    }
+
+    async fn request_once(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let mut request = self
@@ -3656,6 +3698,108 @@ mod tests {
             assert_eq!(outcome, Some(if class == "unclear_task" { "needs_clarification" } else { "failed" }), "{reply}: only a reasoned `test: null` asks a person; an empty answer is a plain failure");
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "{reply}: the edit stage must not run");
             fs::remove_dir_all(workspace).unwrap();
+        }
+    }
+
+    /// Reads one HTTP request (head and body) from a mock's socket.
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let Ok(read) = socket.read(&mut chunk).await else { break };
+            if read == 0 { break }
+            request.extend_from_slice(&chunk[..read]);
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&request[..end]).to_string();
+                let length = head.to_lowercase().lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                if request.len() >= end + 4 + length { return (head, request[end + 4..].to_vec()) }
+            }
+        }
+        (String::new(), Vec::new())
+    }
+
+    /// Live stand 2026-10-01 (task 8.7): the worker's MCP session expired while a slow model answered, and the
+    /// report of the attempt's outcome died with `Session not found`. A call that meets that answer starts a new
+    /// session (a full handshake) and is repeated once.
+    #[tokio::test]
+    async fn an_expired_mcp_session_is_renewed_and_the_call_repeated() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = log.clone();
+        tokio::spawn(async move {
+            let mut sessions = 0u32;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (head, body) = read_request(&mut socket).await;
+                let session = head.lines().find_map(|l| l.to_lowercase().starts_with("mcp-session-id:").then(|| l["mcp-session-id:".len()..].trim().to_owned())).unwrap_or_default();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let method = request["method"].as_str().unwrap_or_default().to_owned();
+                seen.lock().unwrap().push(format!("{method} {session}"));
+                let (status, extra, reply) = match method.as_str() {
+                    "initialize" => { sessions += 1; ("200 OK", format!("Mcp-Session-Id: s{sessions}\r\n"), json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "protocolVersion": "2025-06-18" } }).to_string()) }
+                    "notifications/initialized" => ("202 Accepted", String::new(), String::new()),
+                    // The first session is the one that has expired.
+                    _ if session == "s1" => ("404 Not Found", String::new(), "Not Found: Session not found".to_owned()),
+                    _ => ("200 OK", String::new(), json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "structuredContent": { "ok": true } } }).to_string()),
+                };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let workspace = unique_workspace("mcp-renew");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_with_workspace(workspace.clone());
+        worker.config.platform_url = url;
+        let mut bridge = super::McpBridge::new(&worker.config).unwrap();
+        bridge.initialize().await.unwrap();
+
+        let result = bridge.call("mcp__get_thing", json!({})).await.expect("the call must survive the expired session");
+
+        assert_eq!(result["structuredContent"]["ok"], true);
+        assert_eq!(log.lock().unwrap().clone(), ["initialize ", "notifications/initialized s1", "tools/call s1", "initialize ", "notifications/initialized s2", "tools/call s2"]);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A model request that goes silent is given up after the read timeout and repeated once; a second
+    /// silence ends the request with an error, in bounded time, instead of waiting for minutes.
+    #[tokio::test]
+    async fn a_silent_model_request_is_repeated_once_and_then_given_up() {
+        use tokio::io::AsyncWriteExt;
+        for (answers_second, label) in [(true, "answers the second try"), (false, "silent twice")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = hits.clone();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = read_request(&mut socket).await;
+                    let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if n == 2 && answers_second {
+                        let body = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta": {"content": "answered"}}]}));
+                        let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    } else {
+                        held.push(socket); // silent: the request stays open and nothing is sent
+                    }
+                }
+            });
+            let adapter = OpenAiCompatibleAdapter {
+                client: OpenAiCompatibleAdapter::build_client(false, std::time::Duration::from_millis(300)).unwrap(),
+                url: format!("{url}/chat/completions"), api_key: "k".into(), model: "m".into(), tool_call_mode: ModelToolCallMode::Standard,
+            };
+            let started = std::time::Instant::now();
+
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), adapter.stream_chat(&[json!({"role": "user", "content": "q"})], &[], None)).await.unwrap_or_else(|_| panic!("{label}: the request must end in bounded time, not wait for the silent provider"));
+
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "{label}: bounded time");
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "{label}: one repeat, no more");
+            if answers_second {
+                assert_eq!(outcome.unwrap().text, "answered", "{label}");
+            } else {
+                assert!(super::is_model_timeout(&outcome.unwrap_err()), "{label}: the error says it timed out");
+            }
         }
     }
 
