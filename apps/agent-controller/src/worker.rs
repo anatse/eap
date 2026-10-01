@@ -441,6 +441,52 @@ struct OpenAiCompatibleAdapter {
     tool_call_mode: ModelToolCallMode,
 }
 
+/// The model endpoint answered with an error status. A type, not a string, so that what the provider said can be told
+/// apart from what the worker did: `400` is the worker's request, `402`/`429`/`5xx` are the provider's state.
+#[derive(Debug)]
+struct ModelHttpError {
+    status: u16,
+    body: String,
+    /// Seconds the provider asked to wait, when it said (`Retry-After`).
+    retry_after: Option<u64>,
+}
+
+impl std::fmt::Display for ModelHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "model endpoint returned {}: {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for ModelHttpError {}
+
+/// The attempt could not get an answer from its provider: no credits (`402`), a timeout or a rate limit (`408`,
+/// `429`), a server error (`5xx`), or a request that went silent twice. Not `400` (the request was the worker's:
+/// too long, malformed) and not `401`/`403` (the key or the deployment is misconfigured; waiting does not mend it).
+fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
+    if let Some(http) = error.chain().find_map(|cause| cause.downcast_ref::<ModelHttpError>())
+        && matches!(http.status, 402 | 408 | 429 | 500..=599)
+    {
+        return Some(AttemptFailure::new(
+            "provider_unavailable",
+            format!("provider_unavailable: {http}"),
+            json!({ "status": http.status, "retry_after_seconds": http.retry_after, "message": tail(&http.body, 500) }),
+        ));
+    }
+    if is_model_timeout(error) {
+        return Some(AttemptFailure::new("provider_unavailable", "provider_unavailable: the model request went silent twice".to_owned(), json!({ "status": null, "message": "timeout" })));
+    }
+    None
+}
+
+/// The run's error, with the provider's failure made the attempt's own class; an error that already is the attempt's
+/// own failure (a plan that could not be verified, a check that failed) keeps its class.
+fn with_provider_class(error: anyhow::Error) -> anyhow::Error {
+    match provider_unavailable(&error) {
+        Some(failure) if attempt_failure_of(&error).is_none() => anyhow::Error::new(failure),
+        _ => error,
+    }
+}
+
 /// A request that went silent for [`MODEL_READ_TIMEOUT`] anywhere in its error chain.
 fn is_model_timeout(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout))
@@ -498,8 +544,9 @@ impl OpenAiCompatibleAdapter {
             .context("send OpenAI-compatible chat request")?;
         let status = response.status();
         if !status.is_success() {
+            let retry_after = response.headers().get(header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.trim().parse::<u64>().ok());
             let body = response.text().await.unwrap_or_default();
-            bail!("model endpoint returned {status}: {}", truncate(&body));
+            return Err(anyhow::Error::new(ModelHttpError { status: status.as_u16(), body: truncate(&body), retry_after }));
         }
 
         let mut stream = response.bytes_stream();
@@ -1230,7 +1277,8 @@ impl Worker {
             return self.run_propose().await;
         }
         self.start_event_relay();
-        let result = self.run_coding().await;
+        // A provider that could not answer is a class of its own: reported as a failed attempt, so the chain goes on.
+        let result = self.run_coding().await.map_err(with_provider_class);
         if let Some((status, summary, outcome)) = result.as_ref().err().and_then(|error| terminal_failure_report(error, &self.config.agent_run_id, self.previous_failure.as_ref())) {
             // Best effort: the platform may be unreachable, and the original error is what the
             // Job's log must show either way.
@@ -3899,6 +3947,65 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// A mock model endpoint that answers every request with `status` (and `extra` headers) and a short body.
+    async fn mock_model_status(status: &'static str, extra: &'static str) -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = read_request(&mut socket).await;
+                let body = r#"{"error":{"message":"nope"}}"#;
+                let _ = socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    /// Live stand 2026-10-01 (task 8.7): a provider that cannot answer (no credits, a daily limit, a server error)
+    /// is the class `provider_unavailable`, reported as a failed attempt so the chain goes on; an error that is the
+    /// worker's own request (400, a context that is too long) or the configuration's (401, 403) is not.
+    #[tokio::test]
+    async fn a_provider_that_cannot_answer_is_its_own_class_and_the_workers_own_errors_are_not() {
+        for (status, extra, class, retry_after) in [
+            ("402 Payment Required", "", Some("provider_unavailable"), None),
+            ("429 Too Many Requests", "Retry-After: 120\r\n", Some("provider_unavailable"), Some(120)),
+            ("503 Service Unavailable", "", Some("provider_unavailable"), None),
+            ("400 Bad Request", "", None, None),
+            ("401 Unauthorized", "", None, None),
+            ("403 Forbidden", "", None, None),
+        ] {
+            let url = mock_model_status(status, extra).await;
+            let adapter = OpenAiCompatibleAdapter {
+                client: OpenAiCompatibleAdapter::build_client(false, std::time::Duration::from_secs(5)).unwrap(),
+                url: format!("{url}/chat/completions"), api_key: "k".into(), model: "m".into(), tool_call_mode: ModelToolCallMode::Standard,
+            };
+            let error = adapter.stream_chat(&[json!({"role": "user", "content": "q"})], &[], None).await.unwrap_err();
+
+            let failure = super::provider_unavailable(&error);
+
+            assert_eq!(failure.as_ref().map(|f| f.class), class, "{status}: {error:#}");
+            if let Some(failure) = failure {
+                assert_eq!(failure.data["status"], status[..3].parse::<u16>().unwrap(), "{status}");
+                assert_eq!(failure.data["retry_after_seconds"].as_u64(), retry_after, "{status}");
+                // The report the worker owes is a failed attempt, the outcome the chain continues from.
+                let reported = terminal_failure_report(&anyhow::Error::new(failure), "run", None).unwrap();
+                assert_eq!((reported.0, reported.2), ("failed", "failed"), "{status}");
+            }
+        }
+        // What the run returns: a provider error becomes the attempt's failure (through the context the run adds), a
+        // class the attempt already has is kept, and the worker's own 400 stays a plain error.
+        let rate_limited = anyhow::Error::new(super::ModelHttpError { status: 429, body: "limit".into(), retry_after: None }).context("run the model stage");
+        assert_eq!(attempt_failure_of(&super::with_provider_class(rate_limited)).map(|f| f.class), Some("provider_unavailable"));
+        let own = anyhow::Error::new(AttemptFailure::new("plan_invalid", "plan_invalid: x".into(), json!({})));
+        assert_eq!(attempt_failure_of(&super::with_provider_class(own)).map(|f| f.class), Some("plan_invalid"));
+        let too_long = anyhow::Error::new(super::ModelHttpError { status: 400, body: "too long".into(), retry_after: None });
+        assert!(attempt_failure_of(&super::with_provider_class(too_long)).is_none());
+        // A request that went silent twice is the provider's too.
+        let silent = anyhow::Error::new(reqwest::Client::new().get("http://127.0.0.1:1").timeout(std::time::Duration::from_millis(1)).send().await.unwrap_err());
+        assert!(super::provider_unavailable(&silent).is_none(), "a refused connection is not a timeout");
+    }
+
     fn read_call(id: &str) -> String {
         json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": {
             "name": "workspace__read_file", "arguments": json!({ "path": "big.txt" }).to_string() } }] }).to_string()
@@ -4046,7 +4153,9 @@ mod tests {
             if answers_second {
                 assert_eq!(outcome.unwrap().text, "answered", "{label}");
             } else {
-                assert!(super::is_model_timeout(&outcome.unwrap_err()), "{label}: the error says it timed out");
+                let error = outcome.unwrap_err();
+                assert!(super::is_model_timeout(&error), "{label}: the error says it timed out");
+                assert_eq!(super::provider_unavailable(&error).map(|failure| failure.class), Some("provider_unavailable"), "{label}: a second silence is the provider's");
             }
         }
     }
