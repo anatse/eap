@@ -64,7 +64,7 @@ use uuid::Uuid;
 
 pub use agent_task::{AgentTask, AgentTaskBlockedReason, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, PostgresAgentTaskRepository};
 pub use agent_run::{AgentRun, AgentRunFailure, AgentRunRepository, AgentRunStatus, AgentRunUsageReport, NewAgentRun, PostgresAgentRunRepository};
-pub use agent_run::{DeploymentTokenUsageEvent, NewDeploymentTokenUsageEvent};
+pub use agent_run::{DeploymentTokenBudgetSnapshot, DeploymentTokenUsageEvent, NewDeploymentTokenUsageEvent};
 pub use agent_run::{validate_failure, FAILURE_CLASSES, MAX_FAILURE_DATA_BYTES};
 pub use agent_run_feedback::{AgentRunFeedbackEvent, AgentRunFeedbackRepository, NewAgentRunFeedbackEvent, PostgresAgentRunFeedbackRepository};
 pub use agent_run_action_budget::{AgentRunActionBudgetOverrides, AgentRunActionBudgetRepository, PostgresAgentRunActionBudgetRepository};
