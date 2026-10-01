@@ -177,4 +177,5 @@
     <include file="0160-managed-chain-process.sql" relativeToChangelogFile="true"/>
     <include file="0161-model-deployment-entity-identity.sql" relativeToChangelogFile="true"/>
     <include file="0162-agent-run-advisor-consultation.sql" relativeToChangelogFile="true"/>
+    <include file="0163-deployment-token-usage-ledger.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

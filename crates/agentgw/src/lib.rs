@@ -6403,6 +6403,31 @@ pub struct TransitionAgentRunParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RecordAgentRunUsageParams {
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    pub request_key: String,
+    pub origin: String,
+    #[serde(default)] pub input_tokens: Option<i64>,
+    #[serde(default)] pub output_tokens: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct RecordAgentRunUsageOutput {
+    pub id: Uuid,
+    pub deployment_catalog_entity_id: Uuid,
+    pub repo_id: Uuid,
+    pub agent_run_id: Uuid,
+    pub request_key: String,
+    pub origin: String,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub is_unknown: bool,
+    pub server_recorded_at: chrono::DateTime<chrono::Utc>,
+    pub created: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ApproveAgentRunPolicyParams {
     pub repo_id: Uuid,
     pub run_id: Uuid,
@@ -6575,7 +6600,7 @@ pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope)
         "list_repositories", "get_repo_tree", "get_file_content", "get_diff",
         "get_working_agreement",
         "get_context_pack", "get_checkpoint", "list_checkpoints", "list_agent_runs",
-        "get_agent_run", "transition_agent_run", "create_checkpoint",
+        "get_agent_run", "transition_agent_run", "record_agent_run_usage", "create_checkpoint",
         "propose_file_change", "open_merge_request", "validate_proposed_change", "run_required_acceptance",
         "prove_task_evidence", "record_decision", "list_open_tasks", "claim_task", "complete_task", "mark_ready",
     ];
@@ -6594,7 +6619,7 @@ const PROPOSE_RUN_TOOLS: &[&str] = &[
     "get_repo_tree", "get_file_content", "get_working_agreement", "list_capabilities", "get_requirement", "get_change_trace",
     "find_code_references", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
     "get_tool_skills", "get_conversation_history", "list_conversation_events", "allocate_requirement_ids", "get_proposal_context",
-    "submit_proposal", "request_proposal_input", "transition_agent_run", "get_agent_run",
+    "submit_proposal", "request_proposal_input", "transition_agent_run", "record_agent_run_usage", "get_agent_run",
 ];
 
 /// The `scope.yaml` of a change a conversation's proposal creates: the repository the conversation belongs
@@ -7176,7 +7201,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
     "submit_review", "get_diff", "list_comments", "list_review_task_history", "transition_review_task", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
-    "list_agent_runs", "get_agent_run", "transition_agent_run", "create_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "get_best_checkpoint", "list_checkpoints",
+    "list_agent_runs", "get_agent_run", "transition_agent_run", "record_agent_run_usage", "create_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "get_best_checkpoint", "list_checkpoints",
 ];
 
 const SEMANTIC_SEARCH_MRS_MAX_LIMIT: i64 = 50;
@@ -11296,6 +11321,39 @@ impl AgentGateway {
         Ok(Json(self.agent_run_output(run).await?))
     }
 
+    #[tool(name = "record_agent_run_usage", description = "Record one managed model request's actual token usage idempotently")]
+    async fn record_agent_run_usage(
+        &self,
+        Parameters(params): Parameters<RecordAgentRunUsageParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<RecordAgentRunUsageOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall {
+            repo_id, action: Action::Write, tool: "record_agent_run_usage", path: None,
+            resource_ref: &params.request_key,
+        }).await?;
+        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
+        if run.repo_id != repo_id || run.subject != claims.subject {
+            return Err(McpError::invalid_request("agent run is not owned by this subject in this repository", None));
+        }
+        Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
+        let deployment_catalog_entity_id = run.deployment_catalog_entity_id.ok_or_else(||
+            McpError::invalid_request("agent run has no managed model deployment", None))?;
+        let (event, created) = self.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
+            deployment_catalog_entity_id, repo_id, agent_run_id: run.id, subject: claims.subject,
+            request_key: params.request_key, origin: params.origin,
+            input_tokens: params.input_tokens, output_tokens: params.output_tokens,
+        }).await.map_err(Self::map_agent_run_error)?;
+        Ok(Json(RecordAgentRunUsageOutput {
+            id: event.id, deployment_catalog_entity_id: event.deployment_catalog_entity_id,
+            repo_id: event.repo_id.as_uuid(), agent_run_id: event.agent_run_id,
+            request_key: event.request_key, origin: event.origin, input_tokens: event.input_tokens,
+            output_tokens: event.output_tokens, is_unknown: event.is_unknown,
+            server_recorded_at: event.server_recorded_at, created,
+        }))
+    }
+
     /// PT-6.2/PT-6.3: a human may approve one concrete gated evaluation.
     /// The approval is deliberately separate from the immutable evaluation;
     /// an agent cannot approve its own escalation, and a retry is allowed
@@ -13023,7 +13081,7 @@ mod merge_tool_surface_tests {
     #[test]
     fn a_proposal_run_can_read_and_submit_and_can_write_nothing_else() {
         let scope = pilot_proposal_scope(RepoId::generate(), &AgentScope::default()).tool_allowlist.unwrap();
-        for tool in ["submit_proposal", "request_proposal_input", "get_file_content", "semantic_search_files", "get_requirement", "allocate_requirement_ids", "list_conversation_events", "get_proposal_context", "transition_agent_run"] {
+        for tool in ["submit_proposal", "request_proposal_input", "get_file_content", "semantic_search_files", "get_requirement", "allocate_requirement_ids", "list_conversation_events", "get_proposal_context", "transition_agent_run", "record_agent_run_usage"] {
             assert!(scope.iter().any(|t| t == tool), "{tool} is what a proposal run works with");
         }
         for tool in ["propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "create_task", "claim_task", "complete_task", "adopt_spec_change", "record_decision", "post_check_run", "submit_review", "submit_conversation_action", "approve_agent_run_policy", "delete_branch", "create_agent_run", "request_proposal", "ask_explorer"] {
