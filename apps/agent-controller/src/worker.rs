@@ -34,6 +34,50 @@ mod context;
 mod advisor;
 
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
+
+/// How many characters of messages a model request carries when the deployment declares no history budget.
+/// About 100k tokens: inside every context window the coding role is admitted to. Live stand 2026-10-01
+/// (task 8.7): without a bound, 30-odd file reads made one request of ~265k tokens and the provider
+/// refused it with 400, ending the attempt.
+const DEFAULT_TOOL_HISTORY_CHARS: usize = 400_000;
+
+/// The newest messages that are never cut: the model's last rounds are what it is working on.
+const KEPT_RECENT_MESSAGES: usize = 8;
+
+fn message_chars(message: &Value) -> usize {
+    let content = message["content"].as_str().map_or(0, |text| text.chars().count());
+    let calls: usize = message["tool_calls"].as_array().into_iter().flatten().map(|call| call.to_string().chars().count()).sum();
+    content + calls
+}
+
+/// Cuts the oldest tool results out of `messages` until they fit `budget` characters: each is replaced by a
+/// short note, so every assistant tool call keeps its answer and the order is unchanged. Only tool results are
+/// cut -- the context and the task, the model's own words and its calls stay -- and not the newest
+/// [`KEPT_RECENT_MESSAGES`]. Returns how many results were cut and how many characters that freed.
+fn fit_tool_history(messages: &mut [Value], budget: usize) -> (usize, usize) {
+    let mut total: usize = messages.iter().map(message_chars).sum();
+    let newest_kept = messages.len().saturating_sub(KEPT_RECENT_MESSAGES);
+    let (mut cut, mut freed) = (0, 0);
+    for index in 0..newest_kept {
+        if total <= budget {
+            break;
+        }
+        if messages[index]["role"] != "tool" {
+            continue;
+        }
+        let was = message_chars(&messages[index]);
+        let note = format!("[tool output removed to fit the model's context: {was} characters]");
+        if was <= note.chars().count() {
+            continue;
+        }
+        messages[index]["content"] = Value::String(note.clone());
+        let saved = was - note.chars().count();
+        total -= saved;
+        freed += saved;
+        cut += 1;
+    }
+    (cut, freed)
+}
 const MAX_MODEL_ROUNDS: usize = 32;
 
 /// What one worker Job is for. `Coding` is the original behaviour, unchanged;
@@ -266,6 +310,8 @@ pub enum HarnessEvent {
     AdvisorConsulted { purpose: String, used: u32, limit: u32, advice_chars: usize },
     /// REQ-ACI-016: no consultation happened, and why (limit spent, advisor disabled, count unavailable, model failed).
     AdvisorRefused { purpose: String, reason: String },
+    /// Older tool results were cut out of the stage's history to fit the model's context; the model sees a note in their place.
+    ToolHistoryTrimmed { results: usize, chars: usize },
     PlanAccepted { places: usize },
     PlanInvalid { problems: Vec<String> },
     EvidenceTestNamed { package: String, name: String },
@@ -2222,6 +2268,11 @@ impl CodingStages<'_> {
         let mut ended = false;
         for round in 0..MAX_MODEL_ROUNDS {
             self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
+            let budget = self.worker.config.history_max_chars.unwrap_or(DEFAULT_TOOL_HISTORY_CHARS);
+            let (cut, freed) = fit_tool_history(&mut self.messages, budget);
+            if cut > 0 {
+                self.worker.emit(HarnessEvent::ToolHistoryTrimmed { results: cut, chars: freed });
+            }
             let turn = self.worker.model.stream_chat(&self.messages, &self.offered_tools(), None).await?;
             if !turn.text.is_empty() {
                 self.worker.emit(HarnessEvent::ModelText {
@@ -3717,6 +3768,74 @@ mod tests {
             }
         }
         (String::new(), Vec::new())
+    }
+
+    fn read_call(id: &str) -> String {
+        json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": {
+            "name": "workspace__read_file", "arguments": json!({ "path": "big.txt" }).to_string() } }] }).to_string()
+    }
+
+    /// The history cut keeps what the model works on and pairs every call with an answer: the first prompt and
+    /// the newest messages stay whole, only old tool results shrink to a note, and the order is unchanged.
+    #[test]
+    fn old_tool_results_are_cut_to_a_note_and_the_prompt_and_recent_rounds_stay() {
+        let mut messages = vec![json!({"role": "user", "content": "PROMPT".repeat(100)})];
+        for n in 0..30 {
+            messages.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": "workspace__read_file", "arguments": "{}"}}]}));
+            messages.push(json!({"role": "tool", "tool_call_id": format!("c{n}"), "content": "x".repeat(20_000)}));
+        }
+        let before = messages.clone();
+
+        let (cut, freed) = super::fit_tool_history(&mut messages, 100_000);
+
+        let total: usize = messages.iter().map(super::message_chars).sum();
+        assert!(total <= 100_000, "{total}");
+        assert!(cut > 0 && freed > 0);
+        assert_eq!(messages.len(), before.len(), "nothing is dropped, only shrunk");
+        assert_eq!(messages[0], before[0], "the prompt stays whole");
+        let newest = messages.len() - 8; // the number the doc promises, not the constant under test
+        assert_eq!(messages[newest..], before[newest..], "the newest rounds stay whole");
+        for (now, was) in messages.iter().zip(&before) {
+            assert_eq!((&now["role"], &now["tool_call_id"]), (&was["role"], &was["tool_call_id"]), "order and pairing are kept");
+        }
+        assert!(messages[2]["content"].as_str().unwrap().starts_with("[tool output removed"), "the oldest result is the first cut");
+        // A budget nothing can meet: everything cuttable is cut, and still the newest rounds stay whole.
+        let mut squeezed = before.clone();
+        super::fit_tool_history(&mut squeezed, 1_000);
+        let newest = squeezed.len() - 8;
+        assert_eq!(squeezed[newest..], before[newest..], "the newest rounds stay whole even when the budget cannot be met");
+        assert!(squeezed[1..newest].iter().filter(|m| m["role"] == "tool").all(|m| m["content"].as_str().unwrap().starts_with("[tool output removed")));
+        // Under budget: untouched.
+        let mut small = before[..3].to_vec();
+        assert_eq!(super::fit_tool_history(&mut small, 1_000_000), (0, 0));
+        assert_eq!(small, before[..3]);
+    }
+
+    /// Through the real tool loop: a model that keeps reading a big file never sends a request larger than the
+    /// budget, and says so as an event, instead of growing until the provider refuses it.
+    #[tokio::test]
+    async fn the_tool_loop_keeps_every_request_within_the_history_budget() {
+        let workspace = unique_workspace("history-budget");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("big.txt"), "y".repeat(30_000)).unwrap();
+        let mut replies: Vec<String> = (0..14).map(|n| read_call(&format!("r{n}"))).collect();
+        replies.push("done".to_owned());
+        let (url, _hits, requests) = mock_model_recording(replies).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.config.history_max_chars = Some(120_000);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role": "user", "content": "task"})], Vec::new());
+
+        let (_, text) = host.tool_loop().await.unwrap();
+
+        assert_eq!(text, "done");
+        let sizes: Vec<usize> = requests.lock().unwrap().iter().map(|r| r["messages"].to_string().chars().count()).collect();
+        assert_eq!(sizes.len(), 15);
+        assert!(sizes.iter().all(|size| *size <= 120_000 + 4_000), "every request stays within the budget (plus JSON framing): {sizes:?}");
+        assert!(sizes.iter().any(|size| *size > 60_000), "the history did grow before it was cut: {sizes:?}");
+        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "tool_history_trimmed"), "{:?}", events.lock().unwrap());
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     /// Live stand 2026-10-01 (task 8.7): the worker's MCP session expired while a slow model answered, and the
