@@ -2122,7 +2122,9 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
     }
 
     async fn model(&mut self, stage: &agent_controller_core::ProcessStage) -> Result<StageFlow> {
-        let Some(skill) = stage.skills.iter().find(|skill| RUNNABLE_STAGE_SKILLS.contains(&skill.as_str())) else {
+        // A catalog slug has no underscore (`valid_slug`), so a process document can only spell the
+        // `write_test` skill `write-test`; both spellings name the same skill.
+        let Some(skill) = stage.skills.iter().map(|skill| skill.replace('-', "_")).find(|skill| RUNNABLE_STAGE_SKILLS.contains(&skill.as_str())) else {
             self.worker.emit(HarnessEvent::StageSkipped {
                 stage: stage.name.clone(),
                 reason: "no runnable skill variant for this stage".into(),
@@ -2131,7 +2133,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
         };
         self.put_skill_variant(stage);
         self.stage_tools = stage.tools.clone();
-        self.consult_for_stage(skill).await;
+        self.consult_for_stage(&skill).await;
         let flow = if skill == "plan" {
             self.plan_stage().await
         } else if skill == "write_test" {
@@ -3655,6 +3657,28 @@ mod tests {
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "{reply}: the edit stage must not run");
             fs::remove_dir_all(workspace).unwrap();
         }
+    }
+
+    /// Live stand 2026-10-01 (task 8.7): the catalog refuses an underscore in a slug, so a process document
+    /// names the skill `write-test`. A stage so written must run the `write_test` stage, not be skipped as
+    /// "no runnable skill variant" -- otherwise no catalog process could ever write the evidence test.
+    #[tokio::test]
+    async fn a_catalog_spelled_write_test_skill_runs_the_write_test_stage() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("catalog-spelling", FIXTURE_LIB);
+        let (url, hits) = mock_model(vec![r#"{"test": null, "reason": "the proof is a page a person looks at"}"#.to_owned()]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write-test"]), stage_of("prove_red", Platform, &[]), stage_of("edit", Model, &["edit"])]);
+
+        let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+
+        assert_eq!(attempt_failure_of(&error).map(|failure| failure.class), Some("unclear_task"), "the stage ran and read the model's answer");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(events.lock().unwrap().iter().all(|e| e["event"] != "stage_skipped"), "{:?}", events.lock().unwrap());
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     /// REQ-ACI-012: same unambiguity contract as `propose_file_change`'s own
