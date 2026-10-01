@@ -1797,10 +1797,24 @@ impl PlatformTaskClient {
         state: &str,
         last_error: Option<&str>,
     ) -> anyhow::Result<ManagedJobRetry> {
+        self.update_managed_retry_from(repo_id, retry_id, state, last_error, None).await
+    }
+
+    /// [`Self::update_managed_retry`] that applies only if the retry is still in `expected_state`. A replica that lost
+    /// the race to create a retry's run reports from the state it saw, so its report cannot overwrite what the winner
+    /// has since moved the retry to.
+    pub async fn update_managed_retry_from(
+        &self,
+        repo_id: &str,
+        retry_id: &str,
+        state: &str,
+        last_error: Option<&str>,
+        expected_state: Option<&str>,
+    ) -> anyhow::Result<ManagedJobRetry> {
         let url = format!("{}/repos/{repo_id}/managed-job-retries/{retry_id}", self.base_url);
         let response = self.http.post(url)
             .basic_auth("git", Some(&self.bearer_token))
-            .json(&serde_json::json!({ "state": state, "last_error": last_error }))
+            .json(&serde_json::json!({ "state": state, "last_error": last_error, "expected_state": expected_state }))
             .send().await?;
         let status = response.status();
         if !status.is_success() { anyhow::bail!("platform managed retry update returned HTTP {status}"); }
@@ -2883,7 +2897,9 @@ async fn reconcile_managed_retries(
             Ok(value) => value,
             Err(error) => {
                 let message = error.to_string();
-                let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(&message)).await;
+                // From the state this replica saw: if another replica won the race for the run and has moved the
+                // retry on, this report must not overwrite it.
+                let _ = client.update_managed_retry_from(&retry.repo_id, &retry.id, "blocked", Some(&message), Some(&retry.state)).await;
                 metrics.blocked();
                 tracing::warn!(retry_id = %retry.id, run_id = %retry.child_run_id, %error, "managed retry run preparation failed");
                 continue;
@@ -4171,6 +4187,35 @@ mod tests {
         assert_eq!((kube.secret_name.as_str(), kube.secret_key.as_str()), ("strong-credentials", "api_key"));
         advisor.credential_ref.store = "vault".into();
         assert!(AdvisorSettings::for_deployment(&advisor, "agent-managed-run-1", "api_key").unwrap_err().to_string().contains("unsupported credential store vault"));
+    }
+
+    /// The report of a replica that lost the race for a retry's run names the state it saw, so the platform can
+    /// refuse it once the winner has moved the retry on; an ordinary update names none.
+    #[tokio::test]
+    async fn a_retry_report_can_name_the_state_it_was_made_from() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                kept.lock().unwrap().push(text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned());
+                let body = r#"{"id":"r","intent_id":"i","repo_id":"p","task_id":"t","attempt":2,"parent_run_id":"a","child_run_id":"b","operation_key":"k","profile_id":"x","profile_version":1,"profile_attempt":1,"escalation_level":0,"root_profile_id":"x","root_profile_version":1,"state":"job_created","last_error":null}"#;
+                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+
+        client.update_managed_retry_from("p", "r", "blocked", Some("HTTP 400"), Some("reserved")).await.unwrap();
+        client.update_managed_retry("p", "r", "finished", None).await.unwrap();
+
+        let sent: Vec<serde_json::Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+        assert_eq!(sent[0]["expected_state"], "reserved", "{}", sent[0]);
+        assert!(sent[1]["expected_state"].is_null(), "an ordinary update is unconditional: {}", sent[1]);
     }
 
     /// REQ-ACI-011: the profile's pause before a provider retry travels with the reservation, so the platform sets

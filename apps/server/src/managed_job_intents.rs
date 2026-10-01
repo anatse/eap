@@ -582,6 +582,11 @@ pub struct UpdateManagedRetryRequest {
     pub state: String,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Apply the update only if the retry is still in this state. A controller replica that lost the race to
+    /// create a retry's run reports from the state it saw; if the winner has moved the retry on, the loser's
+    /// report changes nothing. Absent: unconditional, as before.
+    #[serde(default)]
+    pub expected_state: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -937,6 +942,33 @@ pub async fn reserve_retry(
     }
 }
 
+/// Sets a retry's state. With `expected_state` the update applies only if the retry is still in that state (compare and
+/// set): two controller replicas reconcile the same retry, and the one that lost the race to create its run reports
+/// `blocked` from the state it saw (`reserved`); once the winner has moved the retry on, that report must not overwrite
+/// the winner's `job_created`, or the retry leaves the due list and the chain stalls (live stand 2026-10-01). When it
+/// does not apply the row is returned as it stands. `None`: no such retry.
+async fn set_retry_state(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, repo_id: RepoId, retry_id: Uuid, state: &str, last_error: Option<&str>, expected_state: Option<&str>,
+) -> Result<Option<RetryRow>, sqlx::Error> {
+    if let Some(row) = sqlx::query_as::<_, RetryRow>(
+        "UPDATE managed_job_retry SET state = $3, last_error = $4, updated_at = now()
+          WHERE id = $1 AND repo_id = $2 AND ($5::text IS NULL OR state = $5)
+      RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
+                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error",
+    )
+    .bind(retry_id).bind(repo_id.as_uuid()).bind(state).bind(last_error).bind(expected_state)
+    .fetch_optional(&mut **tx).await? {
+        return Ok(Some(row));
+    }
+    sqlx::query_as::<_, RetryRow>(
+        "SELECT id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
+                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error
+           FROM managed_job_retry WHERE id = $1 AND repo_id = $2",
+    )
+    .bind(retry_id).bind(repo_id.as_uuid())
+    .fetch_optional(&mut **tx).await
+}
+
 pub async fn update_retry(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -954,23 +986,15 @@ pub async fn update_retry(
         Ok(tx) => tx,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
-    let row = match sqlx::query_as::<_, RetryRow>(
-        "UPDATE managed_job_retry
-            SET state = $3, last_error = $4, updated_at = now()
-          WHERE id = $1 AND repo_id = $2
-      RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
-                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error"
-    )
-    .bind(retry_id)
-    .bind(repo_id.as_uuid())
-    .bind(&request.state)
-    .bind(&request.last_error)
-    .fetch_optional(&mut *tx)
-    .await {
+    let row = match set_retry_state(&mut tx, repo_id, retry_id, &request.state, request.last_error.as_deref(), request.expected_state.as_deref()).await {
         Ok(Some(row)) => row,
         Ok(None) => return error_response(Error::NotFound("managed retry not found".into())),
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
+    // A report made from a state the retry has left changes nothing else either.
+    if row.state != request.state {
+        return Json(ManagedJobRetryResponse::from(row)).into_response();
+    }
     if request.state == "run_created" {
         if let Err(error) = sqlx::query(
             "UPDATE managed_job_intent
@@ -1414,6 +1438,39 @@ mod managed_retry_tests {
         assert_eq!(result.decision, "exhausted");
         let last_error: Option<String> = sqlx::query_scalar("SELECT last_error FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
         assert!(last_error.as_deref().is_some_and(|text| text.contains("model provider was unavailable")), "{last_error:?}");
+    }
+
+    /// Two controller replicas reconcile the same retry; the loser of the race to create the run reports `blocked`
+    /// from the state it saw (`reserved`) after the winner has moved the retry to `job_created`. The report changes
+    /// nothing -- otherwise the retry leaves the due list and the chain stalls (live stand 2026-10-01) -- while the
+    /// winner's own updates, and a report from the state the retry really is in, still apply.
+    #[tokio::test]
+    async fn a_report_from_a_state_the_retry_has_left_does_not_overwrite_it() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        let retry = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap().retry.expect("a retry");
+        let set = |state: &'static str, message: Option<&'static str>, expected: Option<&'static str>| {
+            let pool = pool.clone();
+            async move {
+                let mut tx = pool.begin().await.unwrap();
+                let row = set_retry_state(&mut tx, repo_id, retry.id, state, message, expected).await.unwrap().expect("the retry exists");
+                tx.commit().await.unwrap();
+                row
+            }
+        };
+
+        assert_eq!(set("run_created", None, None).await.state, "run_created", "the winner reports without a condition");
+        assert_eq!(set("job_created", None, None).await.state, "job_created");
+        let loser = set("blocked", Some("platform Agent Run creation returned HTTP 400 Bad Request"), Some("reserved")).await;
+        assert_eq!(loser.state, "job_created", "the loser's report from `reserved` does not overwrite the winner's state");
+        assert_eq!(loser.last_error, None, "nor its message");
+        assert_eq!(set("run_created", Some("again"), Some("reserved")).await.state, "job_created");
+        // A report from the state the retry really is in applies, and so does an unconditional one.
+        assert_eq!(set("job_created", Some("waiting for the Job"), Some("job_created")).await.last_error.as_deref(), Some("waiting for the Job"));
+        assert_eq!(set("blocked", Some("the run ended without a continuation"), None).await.state, "blocked", "the winner's own unconditional report");
+        // Nothing to find: no row, not a no-op.
+        let mut tx = pool.begin().await.unwrap();
+        assert!(set_retry_state(&mut tx, repo_id, Uuid::new_v4(), "blocked", None, None).await.unwrap().is_none());
     }
 
     #[tokio::test]
