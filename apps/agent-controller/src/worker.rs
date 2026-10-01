@@ -32,6 +32,8 @@ mod propose;
 mod context;
 #[path = "worker_advisor.rs"]
 mod advisor;
+#[path = "worker_repo_settings.rs"]
+mod repo_settings;
 
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
 
@@ -190,10 +192,9 @@ impl WorkerConfig {
         let (check_command, proof_stages, evidence_test_command, allowed_commands) = if mode.is_read_only() {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
-            let check_command = parse_command(&required("AGENT_WORKER_CHECK_COMMAND")?)?;
-            if check_command.is_empty() {
-                bail!("AGENT_WORKER_CHECK_COMMAND must not be empty");
-            }
+            // Not required: the repository may name its own (`.platform/agent.yaml`, read after the clone); a worker that
+            // ends with none from either source stops before the model is asked.
+            let check_command = parse_command(&env::var("AGENT_WORKER_CHECK_COMMAND").unwrap_or_default())?;
             let proof_stages = env::var("AGENT_WORKER_PROOF_STAGES")
                 .unwrap_or_default()
                 .lines()
@@ -331,6 +332,8 @@ pub enum HarnessEvent {
     StageSkipped { stage: String, reason: String },
     /// REQ-ACI-003: the skill variant a model stage took for the failure class of the previous attempt.
     SkillVariant { stage: String, variant: String, failure_class: Option<String> },
+    /// The settings the repository names for its own checks (`.platform/agent.yaml`) were put over the controller's; `fields` names them.
+    RepoSettingsApplied { path: String, fields: Vec<String> },
     /// REQ-ACI-016: the advisor answered; `used` of `limit` consultations of this attempt are spent.
     AdvisorConsulted { purpose: String, used: u32, limit: u32, advice_chars: usize },
     /// REQ-ACI-016: no consultation happened, and why (limit spent, advisor disabled, count unavailable, model failed).
@@ -1299,6 +1302,9 @@ impl Worker {
         self.emit(HarnessEvent::CheckoutCompleted {
             reference: self.config.base_ref.clone(),
         });
+        // The repository's own settings, from the commit just cloned: before the model edits anything and before a
+        // checkpoint of an earlier attempt is put back, so neither can change them.
+        self.apply_repo_settings().await?;
         self.mcp.initialize().await?;
         self.restore_best_checkpoint().await?;
         self.checkpoint_workspace("checkout completed").await?;
@@ -4004,6 +4010,59 @@ mod tests {
         // A request that went silent twice is the provider's too.
         let silent = anyhow::Error::new(reqwest::Client::new().get("http://127.0.0.1:1").timeout(std::time::Duration::from_millis(1)).send().await.unwrap_err());
         assert!(super::provider_unavailable(&silent).is_none(), "a refused connection is not a timeout");
+    }
+
+    /// A repository names how its own code is checked: the worker reads `.platform/agent.yaml` from the checkout and what
+    /// the file names replaces the controller's default; what it does not name stays; a file that names a setting
+    /// the worker does not know is refused; and a worker left with no check command stops before the model is asked.
+    #[tokio::test]
+    async fn a_repository_names_its_own_check_and_its_settings_replace_the_controllers() {
+        use super::repo_settings::{RepoAgentSettings, SETTINGS_PATH};
+        let named = |text: &str| RepoAgentSettings::parse(text);
+        assert_eq!(named("").unwrap(), RepoAgentSettings::default(), "an empty file names nothing");
+        assert_eq!(named("# only a comment\n").unwrap(), RepoAgentSettings::default());
+        assert!(named("chek_command: pytest\n").unwrap_err().to_string().contains("not a valid settings file"), "a misspelt setting is refused, not ignored");
+        assert!(named("allowed_commands: ['', ' ']\n").is_err(), "allowed_commands that names no command is refused");
+
+        let workspace = unique_workspace("repo-settings");
+        fs::create_dir_all(workspace.join(".platform")).unwrap();
+        let mut worker = worker_with_workspace(workspace.clone());
+        worker.config.check_command = vec!["cargo".into(), "test".into()];
+        worker.config.allowed_commands = vec!["cargo".into(), "git".into()];
+        worker.config.evidence_test_command = vec!["cargo".into(), "test".into(), "-p".into(), "{package}".into()];
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+
+        // No file: the controller's values stand.
+        assert!(worker.apply_repo_settings().await.unwrap().is_empty());
+        assert_eq!(worker.config.check_command, ["cargo", "test"]);
+
+        // A file naming some settings: those replace, the rest stay.
+        fs::write(workspace.join(SETTINGS_PATH), "check_command: pytest -q\nallowed_commands: [pytest, git]\nproof_stages:\n  - ruff check .\nvalidation_image: registry/py:3.12\n").unwrap();
+        let applied = worker.apply_repo_settings().await.unwrap();
+        assert_eq!(applied, ["check_command", "proof_stages", "allowed_commands", "validation_image"]);
+        assert_eq!(worker.config.check_command, ["pytest", "-q"]);
+        assert_eq!(worker.config.proof_stages, vec![vec!["ruff".to_owned(), "check".into(), ".".into()]]);
+        assert_eq!(worker.config.allowed_commands, ["pytest", "git"]);
+        assert_eq!(worker.config.validation_image.as_deref(), Some("registry/py:3.12"));
+        assert_eq!(worker.config.evidence_test_command, ["cargo", "test", "-p", "{package}"], "a setting the file does not name stays as the controller gave it");
+        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "repo_settings_applied" && e["fields"].as_array().is_some_and(|f| f.len() == 4)), "{:?}", events.lock().unwrap());
+
+        // A broken file stops the worker with the file's name in the message.
+        fs::write(workspace.join(SETTINGS_PATH), "check_command: [unclosed\n").unwrap();
+        assert!(worker.apply_repo_settings().await.unwrap_err().to_string().contains(SETTINGS_PATH));
+
+        // No check command from either source: stops, and says where one can be named.
+        fs::remove_file(workspace.join(SETTINGS_PATH)).unwrap();
+        worker.config.check_command = Vec::new();
+        let error = worker.apply_repo_settings().await.unwrap_err().to_string();
+        assert!(error.contains("no check command") && error.contains(SETTINGS_PATH) && error.contains("APP_WORKER_CHECK_COMMAND"), "{error}");
+        // ...and the repository can be the one that names it.
+        fs::write(workspace.join(SETTINGS_PATH), "check_command: go test ./...\nevidence_test_command: go test -run {name} {package}\n").unwrap();
+        worker.apply_repo_settings().await.unwrap();
+        assert_eq!(worker.config.check_command, ["go", "test", "./..."]);
+        assert_eq!(worker.config.evidence_test_command, ["go", "test", "-run", "{name}", "{package}"], "the evidence test command is the repository's too");
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     fn read_call(id: &str) -> String {

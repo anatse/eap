@@ -435,7 +435,8 @@ impl ManagedWorkerConfig {
             model_secret_name: model("APP_WORKER_MODEL_SECRET_NAME", deployment.map(|d| d.credential_ref.name.clone()))?,
             model_secret_key: env("APP_WORKER_MODEL_SECRET_KEY").unwrap_or_else(|| "api_key".into()),
             task_prompt,
-            check_command: required("APP_WORKER_CHECK_COMMAND")?,
+            // Not required: the repository may name its own check (`.platform/agent.yaml`, read by the worker after the clone).
+            check_command: env("APP_WORKER_CHECK_COMMAND").unwrap_or_default(),
             allowed_commands: env("APP_WORKER_ALLOWED_COMMANDS").unwrap_or_else(|| "cargo,git".into()),
             command_timeout_seconds,
             tls_insecure: env("APP_WORKER_TLS_INSECURE").unwrap_or_else(|| "false".into()),
