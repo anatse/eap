@@ -277,7 +277,33 @@ struct ManagedWorkerConfig {
     /// REQ-ACI-018: the process definition the run walks (`AGENT_WORKER_PROCESS`, JSON). None: the
     /// worker receives no variable and walks its built-in default.
     process: Option<String>,
+    /// REQ-ACI-016: the advisor deployment's settings, put into the worker's environment. None: no advisor.
+    advisor: Option<AdvisorSettings>,
     deployment_trace: Option<String>,
+}
+
+impl AdvisorSettings {
+    /// Where the worker reads the advisor's key: from the run Secret, under its own entry, when the key lives
+    /// in the platform SecretStore (the controller puts it there); from the deployment's Kubernetes Secret
+    /// otherwise. Either way it is never the executor's entry.
+    fn for_deployment(advisor: &agent_controller_core::ModelDeployment, run_secret: &str, kubernetes_key: &str) -> anyhow::Result<Self> {
+        let (secret_name, secret_key) = match advisor.credential_ref.store.as_str() {
+            "platform" => (run_secret.to_owned(), ADVISOR_KEY_IN_RUN_SECRET.to_owned()),
+            "kubernetes" => (advisor.credential_ref.name.clone(), kubernetes_key.to_owned()),
+            other => anyhow::bail!("advisor deployment {} uses unsupported credential store {other}", advisor.id),
+        };
+        Ok(Self { model_url: advisor.base_url.clone(), model_id: advisor.model_id.clone(), secret_name, secret_key })
+    }
+}
+
+/// What the worker needs to call the advisor: its model, and where its key comes from. The key is the
+/// advisor deployment's own -- the worker never reuses its executor key or the run's grant for it.
+#[derive(Clone, Debug)]
+struct AdvisorSettings {
+    model_url: String,
+    model_id: String,
+    secret_name: String,
+    secret_key: String,
 }
 
 struct ManagedCreateRequest<'a> {
@@ -294,19 +320,27 @@ struct ManagedCreateRequest<'a> {
     /// The stage list a coding run walks (REQ-ACI-018), serialized: what the profile's `process_ref`
     /// resolved to in the catalog, or the built-in default. `None` for roles that walk no process.
     process: Option<String>,
+    /// REQ-ACI-016: the deployment that advises this run (the profile's `advisor_deployment`), when the
+    /// profile names one and allows a consultation. `None`: the worker gets no advisor.
+    advisor: Option<agent_controller_core::ModelDeployment>,
     /// Where a key held in the platform's SecretStore is fetched from.
     platform: &'a PlatformTaskClient,
 }
 
 /// Key of the model API key inside the per-run Secret (the grant is under `token`).
 const MODEL_KEY_IN_RUN_SECRET: &str = "model_api_key";
+/// Key of the advisor's API key inside the per-run Secret, beside the executor's.
+const ADVISOR_KEY_IN_RUN_SECRET: &str = "advisor_api_key";
 
 /// The immutable per-run Secret: the run's grant and, when the deployment's key
 /// lives in the platform SecretStore, that key. Both go away with the run.
-fn managed_run_secret(name: &str, run_id: &str, grant_token: &str, model_api_key: Option<&str>) -> serde_json::Value {
+fn managed_run_secret(name: &str, run_id: &str, grant_token: &str, model_api_key: Option<&str>, advisor_api_key: Option<&str>) -> serde_json::Value {
     let mut data = serde_json::json!({"token": grant_token});
     if let Some(key) = model_api_key {
         data[MODEL_KEY_IN_RUN_SECRET] = key.into();
+    }
+    if let Some(key) = advisor_api_key {
+        data[ADVISOR_KEY_IN_RUN_SECRET] = key.into();
     }
     serde_json::json!({
         "apiVersion": "v1",
@@ -402,6 +436,7 @@ impl ManagedWorkerConfig {
             validation_image: env("APP_WORKER_VALIDATION_IMAGE").filter(|image| !image.trim().is_empty()),
             evidence_test_command: env("APP_WORKER_EVIDENCE_TEST_COMMAND").filter(|command| !command.trim().is_empty()),
             process: None,
+            advisor: None,
             deployment_trace: None,
         };
         if let Some(deployment) = deployment {
@@ -791,6 +826,7 @@ impl KubernetesJobClient {
             worker_platform_base_url,
             role,
             process,
+            advisor,
             platform,
         } = request;
         if task_id.trim().is_empty() {
@@ -809,6 +845,11 @@ impl KubernetesJobClient {
         )?;
         worker_config.worker_mode = worker_mode_for(role).into();
         worker_config.process = process;
+        let advisor_in_platform = advisor.as_ref().is_some_and(|advisor| advisor.credential_ref.store == "platform");
+        let secret_name = format!("agent-managed-run-{}", label_value(run_id));
+        if let Some(advisor) = &advisor {
+            worker_config.advisor = Some(AdvisorSettings::for_deployment(advisor, &secret_name, &worker_config.model_secret_key)?);
+        }
         let key_in_platform = deployment.credential_ref.store == "platform";
         let observed = self.list_by_operation_key(&spec.operation_key).await?;
         if observed.len() > 1 {
@@ -817,7 +858,6 @@ impl KubernetesJobClient {
         if observed.len() == 1 {
             return Ok(());
         }
-        let secret_name = format!("agent-managed-run-{}", label_value(run_id));
         if key_in_platform {
             worker_config.model_secret_name = secret_name.clone();
             worker_config.model_secret_key = MODEL_KEY_IN_RUN_SECRET.into();
@@ -829,6 +869,9 @@ impl KubernetesJobClient {
                 // key would start a Job that fails at the model, far from the cause.
                 if key_in_platform && existing.data.get("data").and_then(|d| d.get(MODEL_KEY_IN_RUN_SECRET)).is_none() {
                     anyhow::bail!("run Secret {secret_name} exists without the model key for deployment {}", deployment.id);
+                }
+                if advisor_in_platform && existing.data.get("data").and_then(|d| d.get(ADVISOR_KEY_IN_RUN_SECRET)).is_none() {
+                    anyhow::bail!("run Secret {secret_name} exists without the advisor key");
                 }
             }
             Err(error) if is_not_found(&error) => {
@@ -847,7 +890,15 @@ impl KubernetesJobClient {
                 } else {
                     None
                 };
-                let secret = managed_run_secret(&secret_name, run_id, grant_token, model_key.as_deref());
+                let advisor_key = match advisor.as_ref().filter(|advisor| advisor.credential_ref.store == "platform") {
+                    Some(advisor) => {
+                        let version = i32::try_from(advisor.version)
+                            .map_err(|_| anyhow::anyhow!("advisor deployment version exceeds the platform API range"))?;
+                        Some(platform.advisor_credential(repo_id, run_id, &advisor.id, version).await?)
+                    }
+                    None => None,
+                };
+                let secret = managed_run_secret(&secret_name, run_id, grant_token, model_key.as_deref(), advisor_key.as_deref());
                 self.secrets
                     .create(&PostParams::default(), &serde_json::from_value(secret)?)
                     .await?;
@@ -1167,6 +1218,21 @@ fn process_for_run(
     Ok(Some(serde_json::to_string(&*catalog.process_for(profile))?))
 }
 
+/// REQ-ACI-016: the deployment that advises a coding run -- the one the profile names, when it is in the
+/// catalog and ready, and the profile allows at least one consultation. A name the catalog does not hold
+/// gives no advisor (the worker then refuses every consultation visibly) rather than another model.
+fn advisor_for_run(
+    catalog: &agent_controller_core::DispatchCatalog,
+    profile: &agent_controller_core::AgentProfile,
+    role: agent_controller_core::ProfileRole,
+) -> Option<agent_controller_core::ModelDeployment> {
+    if role != agent_controller_core::ProfileRole::Coding || profile.advisor_consultations_per_attempt == 0 {
+        return None;
+    }
+    let slug = profile.advisor_deployment.as_deref().filter(|slug| !slug.is_empty())?;
+    catalog.deployments.iter().find(|deployment| deployment.id == slug && deployment.ready).cloned()
+}
+
 fn worker_mode_for(role: agent_controller_core::ProfileRole) -> &'static str {
     match role {
         agent_controller_core::ProfileRole::Coding => "coding",
@@ -1244,6 +1310,17 @@ fn job_manifest_for_run(
             },
             {"name": "AGENT_WORKER_TLS_INSECURE", "value": worker_config.tls_insecure}
         ]);
+    if let Some(advisor) = &worker_config.advisor {
+        let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array");
+        env.push(serde_json::json!({"name": "AGENT_WORKER_ADVISOR_MODEL_URL", "value": advisor.model_url}));
+        env.push(serde_json::json!({"name": "AGENT_WORKER_ADVISOR_MODEL_ID", "value": advisor.model_id}));
+        env.push(serde_json::json!({
+            "name": "AGENT_WORKER_ADVISOR_API_KEY",
+            "valueFrom": {"secretKeyRef": {"name": advisor.secret_name, "key": advisor.secret_key}}
+        }));
+    }
     if worker_config.skills.is_none() {
         let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
             .as_array_mut()
@@ -1485,11 +1562,24 @@ impl PlatformTaskClient {
     /// records each issue with the run; the value is not logged here, and an
     /// error carries the status only.
     pub async fn model_credential(&self, repo_id: &str, run_id: &str, deployment_id: &str, deployment_version: i32) -> anyhow::Result<String> {
+        self.credential(repo_id, run_id, deployment_id, deployment_version, None).await
+    }
+
+    /// REQ-ACI-016: the key of the advisor deployment the run's profile names, issued like the run's own.
+    pub async fn advisor_credential(&self, repo_id: &str, run_id: &str, deployment_id: &str, deployment_version: i32) -> anyhow::Result<String> {
+        self.credential(repo_id, run_id, deployment_id, deployment_version, Some("advisor")).await
+    }
+
+    async fn credential(&self, repo_id: &str, run_id: &str, deployment_id: &str, deployment_version: i32, role: Option<&str>) -> anyhow::Result<String> {
+        let mut body = serde_json::json!({"deployment_id": deployment_id, "deployment_version": deployment_version});
+        if let Some(role) = role {
+            body["role"] = role.into();
+        }
         let response = self
             .http
             .post(format!("{}/repos/{repo_id}/agent-runs/{run_id}/model-credential", self.base_url))
             .basic_auth("git", Some(&self.bearer_token))
-            .json(&serde_json::json!({"deployment_id": deployment_id, "deployment_version": deployment_version}))
+            .json(&body)
             .send()
             .await?;
         let status = response.status();
@@ -2618,6 +2708,7 @@ async fn reconcile_managed_intents(
                     worker_platform_base_url,
                     role: selection.runtime.role,
                     process: process_for_run(catalog, &selection.profile, selection.runtime.role, intent.process.as_ref())?,
+                    advisor: advisor_for_run(catalog, &selection.profile, selection.runtime.role),
                     platform: &client,
                 },
             )
@@ -2809,6 +2900,7 @@ async fn reconcile_managed_retries(
             task_prompt: Some(&task.description), worker_platform_base_url,
             role: selection.runtime.role,
             process: process_for_run(catalog, &selection.profile, selection.runtime.role, retry.process.as_ref())?,
+            advisor: advisor_for_run(catalog, &selection.profile, selection.runtime.role),
             platform: client,
         }).await {
             Ok(()) => {
@@ -3329,6 +3421,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                         worker_platform_base_url: &worker_url,
                                         role: dispatch_role(&plan.skill_tags),
                                         process: process_for_run(catalog, &selection.profile, dispatch_role(&plan.skill_tags), intent.process.as_ref())?,
+                                        advisor: advisor_for_run(catalog, &selection.profile, dispatch_role(&plan.skill_tags)),
                                         platform: &client,
                                     },
                                 )
@@ -3535,7 +3628,7 @@ mod tests {
             id: id.into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, process_ref: None,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, process_ref: None, advisor_deployment: None,
         };
         let runtime = |id: &str, priority: i32| agent_controller_core::ProfileRuntime {
             profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Coding,
@@ -3882,9 +3975,9 @@ mod tests {
 
     #[test]
     fn the_run_secret_carries_the_model_key_only_for_a_platform_held_key() {
-        let plain = managed_run_secret("agent-managed-run-r", "r", "grant", None);
+        let plain = managed_run_secret("agent-managed-run-r", "r", "grant", None, None);
         assert_eq!(plain["stringData"], serde_json::json!({"token": "grant"}), "a cluster-held key adds nothing");
-        let held = managed_run_secret("agent-managed-run-r", "r", "grant", Some("sk-1"));
+        let held = managed_run_secret("agent-managed-run-r", "r", "grant", Some("sk-1"), None);
         assert_eq!(held["stringData"], serde_json::json!({"token": "grant", "model_api_key": "sk-1"}));
         assert_eq!(held["immutable"], true);
         // The cleanup selects the Secret by this label; the key must go with it.
@@ -3975,12 +4068,133 @@ mod tests {
             worker_mode: "coding".into(),
             skills: None,
             history_max_chars: None,
-            process: None,
+            process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
             deployment_trace: None,
         }
     }
+
+    /// REQ-ACI-016: the advisor of a run is the deployment its profile names, only for a coding run, only
+    /// when the profile allows a consultation, and only when that deployment is in the catalog and ready.
+    /// Anything else is no advisor -- never another model picked in its place.
+    #[test]
+    fn the_advisor_is_the_profiles_named_ready_deployment_for_a_coding_run_only() {
+        use agent_controller_core::{DispatchCatalog, ProfileRole};
+        let mut strong = test_deployment();
+        strong.id = "strong".into();
+        let catalog = DispatchCatalog { deployments: vec![test_deployment(), strong.clone()], ..Default::default() };
+        let profile = |name: Option<&str>, consultations: u32| agent_controller_core::AgentProfile {
+            advisor_deployment: name.map(str::to_owned),
+            advisor_consultations_per_attempt: consultations,
+            ..catalog_profile()
+        };
+        let advisor = |profile: &agent_controller_core::AgentProfile, role| advisor_for_run(&catalog, profile, role).map(|d| d.id);
+        assert_eq!(advisor(&profile(Some("strong"), 1), ProfileRole::Coding).as_deref(), Some("strong"));
+        assert_eq!(advisor(&profile(Some("strong"), 0), ProfileRole::Coding), None, "zero consultations disable the advisor");
+        assert_eq!(advisor(&profile(None, 1), ProfileRole::Coding), None, "no named deployment, no advisor");
+        assert_eq!(advisor(&profile(Some(""), 1), ProfileRole::Coding), None);
+        assert_eq!(advisor(&profile(Some("not-in-catalog"), 1), ProfileRole::Coding), None, "not another model in its place");
+        assert_eq!(advisor(&profile(Some("strong"), 1), ProfileRole::Explore), None, "only a coding run walks stages that consult");
+        let not_ready = DispatchCatalog { deployments: vec![agent_controller_core::ModelDeployment { ready: false, ..strong }], ..Default::default() };
+        assert!(advisor_for_run(&not_ready, &profile(Some("strong"), 1), ProfileRole::Coding).is_none(), "a deployment that is not ready advises nobody");
+    }
+
+    fn catalog_profile() -> agent_controller_core::AgentProfile {
+        agent_controller_core::AgentProfile {
+            id: "weak".into(), version: 1, ready: true, capabilities: vec![], allowed_tools: vec![], isolation: agent_controller_core::IsolationClass::Standard,
+            image_digest: "x@sha256:y".into(), service_account: "sa".into(), cpu_limit: "1".into(), memory_limit: "1Gi".into(),
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 1, process_ref: None, advisor_deployment: None,
+        }
+    }
+
+    fn test_job_spec() -> agent_controller_core::ManagedJobSpec {
+        agent_controller_core::ManagedJobSpec {
+            name: "managed-job".into(), operation_key: "managed:repo:task".into(), image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(), runtime_class: None, cpu_limit: "100m".into(), memory_limit: "256Mi".into(), deadline_seconds: 60,
+        }
+    }
+
+    fn test_worker_config() -> ManagedWorkerConfig {
+        ManagedWorkerConfig {
+            platform_url: "https://platform.internal:8080".into(), repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
+            base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
+            model_secret_name: "model-credentials".into(), model_secret_key: "api_key".into(), task_prompt: "Implement the task".into(),
+            check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(),
+            tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), worker_mode: "coding".into(), skills: None,
+            history_max_chars: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None,
+        }
+    }
+
+    /// REQ-ACI-016: the Job carries the advisor under the advisor's own key. Its secret reference is not
+    /// the executor's, and the run Secret holds both keys side by side, so no one key stands for two models.
+    #[test]
+    fn the_job_gets_the_advisors_own_key_beside_the_executors() {
+        let mut config = test_worker_config();
+        config.advisor = Some(AdvisorSettings { model_url: "https://strong.internal/v1".into(), model_id: "strong-model".into(), secret_name: "agent-managed-run-1".into(), secret_key: ADVISOR_KEY_IN_RUN_SECRET.into() });
+        let spec = test_job_spec();
+        let manifest = serde_json::to_value(job_manifest_for_run(&spec, "agent-managed-run-1", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
+        let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
+        let named = |name: &str| env.iter().find(|entry| entry["name"] == name).cloned();
+        assert_eq!(named("AGENT_WORKER_ADVISOR_MODEL_URL").unwrap()["value"], "https://strong.internal/v1");
+        assert_eq!(named("AGENT_WORKER_ADVISOR_MODEL_ID").unwrap()["value"], "strong-model");
+        let advisor_key = named("AGENT_WORKER_ADVISOR_API_KEY").unwrap()["valueFrom"]["secretKeyRef"].clone();
+        let executor_key = named("AGENT_WORKER_MODEL_API_KEY").unwrap()["valueFrom"]["secretKeyRef"].clone();
+        assert_eq!(advisor_key["key"], "advisor_api_key");
+        assert_ne!(advisor_key, executor_key, "the advisor never reads the executor's key");
+        assert!(!serde_json::to_string(&manifest).unwrap().contains("grant"), "no grant value in the manifest");
+
+        let secret = managed_run_secret("agent-managed-run-1", "run-1", "GRANT", Some("sk-exec"), Some("sk-advisor"));
+        assert_eq!(secret["stringData"], serde_json::json!({"token": "GRANT", "model_api_key": "sk-exec", "advisor_api_key": "sk-advisor"}));
+
+        // No advisor: the worker gets none of the variables, so it cannot half-have one.
+        config.advisor = None;
+        let manifest = serde_json::to_value(job_manifest_for_run(&spec, "agent-managed-run-1", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
+        let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
+        assert!(env.iter().all(|entry| !entry["name"].as_str().unwrap().starts_with("AGENT_WORKER_ADVISOR_")));
+    }
+
+    /// REQ-ACI-016: where the worker reads the advisor's key follows the advisor's own credential store.
+    #[test]
+    fn the_advisors_key_location_follows_its_own_store_and_is_never_the_executors_entry() {
+        let mut advisor = test_deployment();
+        advisor.id = "strong".into();
+        let platform = AdvisorSettings::for_deployment(&advisor, "agent-managed-run-1", "api_key").unwrap();
+        assert_eq!((platform.secret_name.as_str(), platform.secret_key.as_str()), ("agent-managed-run-1", "advisor_api_key"));
+        advisor.credential_ref.store = "kubernetes".into();
+        advisor.credential_ref.name = "strong-credentials".into();
+        let kube = AdvisorSettings::for_deployment(&advisor, "agent-managed-run-1", "api_key").unwrap();
+        assert_eq!((kube.secret_name.as_str(), kube.secret_key.as_str()), ("strong-credentials", "api_key"));
+        advisor.credential_ref.store = "vault".into();
+        assert!(AdvisorSettings::for_deployment(&advisor, "agent-managed-run-1", "api_key").unwrap_err().to_string().contains("unsupported credential store vault"));
+    }
+
+    /// REQ-ACI-016: the advisor's key is asked of the platform as the advisor's, not as the run's own.
+    #[tokio::test]
+    async fn the_advisors_key_is_asked_for_by_role() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                kept.lock().unwrap().push(text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned());
+                let body = r#"{"name":"k","version":1,"value":"sk-advisor"}"#;
+                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        assert_eq!(client.advisor_credential("r", "run", "strong", 2).await.unwrap(), "sk-advisor");
+        client.model_credential("r", "run", "dep", 1).await.unwrap();
+        let sent: Vec<serde_json::Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+        assert_eq!(sent[0], serde_json::json!({"deployment_id": "strong", "deployment_version": 2, "role": "advisor"}));
+        assert!(sent[1].get("role").is_none(), "the run's own key is asked for without a role: {}", sent[1]);
+    }
+
     use agent_controller_core::{DispatchDecision, DispatchMode};
 
     #[test]
@@ -4035,7 +4249,7 @@ mod tests {
             max_attempts: 3,
             escalation_depth: 1,
             advisor_consultations_per_attempt: 0,
-            process_ref: None,
+            process_ref: None, advisor_deployment: None,
         };
         let selection = agent_controller_core::ProfileSelection {
             profile,
@@ -4114,7 +4328,7 @@ mod tests {
             worker_mode: "coding".into(),
             skills: None,
             history_max_chars: None,
-            process: None,
+            process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
             deployment_trace: None,
@@ -4211,7 +4425,7 @@ mod tests {
             worker_mode: "explore".into(),
             skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
             history_max_chars: None,
-            process: None,
+            process: None, advisor: None,
             validation_image: Some("registry.internal/validation:1".into()),
             evidence_test_command: Some("cargo test -p {package} {name} -- --exact".into()),
             deployment_trace: Some("qwen-explorer@1".into()),
@@ -4307,7 +4521,7 @@ mod tests {
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: process_ref.map(str::to_owned),
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: process_ref.map(str::to_owned), advisor_deployment: None,
         };
         let catalog = agent_controller_core::DispatchCatalog { processes: vec![weak_cycle.clone()], ..Default::default() };
         let spec = agent_controller_core::ManagedJobSpec {
@@ -4342,7 +4556,7 @@ mod tests {
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: Some("weak-model-cycle".into()),
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: Some("weak-model-cycle".into()), advisor_deployment: None,
         };
         // The chain began under version 1; the catalog now serves version 2.
         let catalog = agent_controller_core::DispatchCatalog { processes: vec![second.clone()], ..Default::default() };
@@ -4451,7 +4665,7 @@ mod tests {
                 max_attempts: 3,
                 escalation_depth: 1,
                 advisor_consultations_per_attempt: 0,
-                process_ref: None,
+                process_ref: None, advisor_deployment: None,
             },
             excluded: Vec::new(),
             unmatched_optional_capabilities: Vec::new(),
@@ -4560,7 +4774,7 @@ mod tests {
                 max_attempts: 3,
                 escalation_depth: 1,
                 advisor_consultations_per_attempt: 0,
-                process_ref: None,
+                process_ref: None, advisor_deployment: None,
             }],
             processes: Vec::new(),
             deployments: vec![agent_controller_core::ModelDeployment {

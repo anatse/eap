@@ -1156,3 +1156,94 @@ pub async fn transition_agent_run(
         Err(error) => error_response(error),
     }
 }
+
+#[derive(Deserialize)]
+pub struct AdvisorConsultationRequest {
+    purpose: String,
+}
+
+#[derive(Debug, Serialize)]
+struct AdvisorConsultationGrant {
+    granted: bool,
+    used: u32,
+    limit: u32,
+}
+
+/// The number of consultations the run's profile allows per attempt (REQ-ACI-016). A profile that names
+/// no advisor deployment allows none, whatever number it carries: the count cannot outlive the advisor.
+fn advisor_limit_of(profile: &serde_json::Value) -> u32 {
+    let names_advisor = profile["advisor_deployment"].as_str().is_some_and(|slug| !slug.trim().is_empty());
+    if !names_advisor {
+        return 0;
+    }
+    profile["advisor_consultations_per_attempt"].as_u64().map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// Takes one consultation of `run_id` if fewer than `limit` were taken. One transaction under a lock on
+/// the run row, so concurrent takes (a restarted Pod beside its predecessor) cannot both get the last one.
+async fn take_advisor_consultation(pool: &sqlx::PgPool, run_id: Uuid, purpose: &str, limit: u32) -> Result<AdvisorConsultationGrant, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM agent_run WHERE id = $1 FOR UPDATE").bind(run_id).fetch_one(&mut *tx).await?;
+    let used: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run_advisor_consultation WHERE run_id = $1").bind(run_id).fetch_one(&mut *tx).await?;
+    let used = u32::try_from(used).unwrap_or(u32::MAX);
+    if used >= limit {
+        return Ok(AdvisorConsultationGrant { granted: false, used, limit });
+    }
+    sqlx::query("INSERT INTO agent_run_advisor_consultation (run_id, ordinal, purpose) VALUES ($1, $2, $3)")
+        .bind(run_id)
+        .bind(i32::try_from(used + 1).unwrap_or(i32::MAX))
+        .bind(purpose)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(AdvisorConsultationGrant { granted: true, used: used + 1, limit })
+}
+
+/// `POST /repos/{id}/agent-runs/{run_id}/advisor-consultations` -- the worker asks whether it may consult
+/// the advisor now (REQ-ACI-016). Only the run's own grant may ask; the limit is read here, from the
+/// run's profile, so the worker cannot raise it. A refusal is an answer (`granted: false`), not an error.
+pub async fn take_advisor_consultation_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<AdvisorConsultationRequest>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if !matches!(request.purpose.as_str(), "plan" | "failure") {
+        return (StatusCode::BAD_REQUEST, "purpose must be plan or failure").into_response();
+    }
+    let run = match get_owned(&state, repo_id, run_id).await {
+        Ok(run) => run,
+        Err(error) => return error_response(error),
+    };
+    if run.subject != claims.subject {
+        return error_response(Error::Forbidden("only the run itself consults its advisor".into()));
+    }
+    if !matches!(run.status, AgentRunStatus::Created | AgentRunStatus::Running) {
+        return error_response(Error::Conflict("the run is over; it consults no advisor".into()));
+    }
+    let Some(profile_id) = run.profile_id.as_deref() else {
+        return error_response(Error::Conflict("the run has no profile, so no advisor limit".into()));
+    };
+    let org: Result<Option<(Option<Uuid>,)>, _> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1").bind(repo_id.as_uuid()).fetch_optional(&state.db_pool).await;
+    let org_id = match org {
+        Ok(Some((Some(org_id),))) => org_id,
+        Ok(_) => return error_response(Error::Conflict("the run's repository has no organization".into())),
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    let profiles = match state.model_catalog.list(Some(org_id), Some(CatalogKind::Profile)).await {
+        Ok(profiles) => profiles,
+        Err(error) => return error_response(error),
+    };
+    let Some(profile) = profiles.iter().find(|profile| profile.slug == profile_id) else {
+        return error_response(Error::Conflict("the run's profile is no longer in the catalog".into()));
+    };
+    match take_advisor_consultation(&state.db_pool, run_id, &request.purpose, advisor_limit_of(&profile.body)).await {
+        Ok(grant) => Json(grant).into_response(),
+        Err(error) => error_response(Error::Other(error.to_string())),
+    }
+}

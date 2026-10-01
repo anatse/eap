@@ -115,6 +115,7 @@ pub fn build_catalog(
             escalation_depth: number_or(&e.body, "escalation_depth", 1) as u32,
             advisor_consultations_per_attempt: number_or(&e.body, "advisor_consultations_per_attempt", 1) as u32,
             process_ref: e.body.get("process_ref").and_then(Value::as_str).map(str::to_owned),
+            advisor_deployment: e.body.get("advisor_deployment").and_then(Value::as_str).filter(|slug| !slug.is_empty()).map(str::to_owned),
         })
         .collect();
 

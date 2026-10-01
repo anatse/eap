@@ -1355,6 +1355,8 @@
     "profile_max_attempts": "Maximum attempts per profile",
     "profile_escalation_depth": "Escalation depth (0–1)",
     "profile_advisor_consultations": "Advisor consultations per attempt",
+    "profile_advisor_deployment": "Advisor deployment",
+    "profile_no_advisor": "No advisor",
     "profile_ready": "Ready for dispatch",
     "profile_ready_short": "ready",
     "profile_not_ready": "not ready",

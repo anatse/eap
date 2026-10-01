@@ -243,6 +243,11 @@ struct ProfileBody {
     /// own fields (2026-09-28) and are not part of the referenced process.
     #[serde(default)]
     process_ref: Option<String>,
+    /// REQ-ACI-016: the slug of the `Deployment` that advises this profile's attempts -- a stronger model
+    /// than the one the profile runs. Absent or empty: the profile has no advisor, whatever
+    /// `advisor_consultations_per_attempt` says.
+    #[serde(default)]
+    advisor_deployment: Option<String>,
 }
 
 /// Shape-only: the fields are read by serde into a validated type, not by callers.
@@ -419,6 +424,12 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             let mut references = Vec::new();
             if let Some(process) = process_reference(&body.process_ref)? {
                 references.push((CatalogKind::Process, process));
+            }
+            if let Some(advisor) = body.advisor_deployment.as_deref().filter(|value| !value.is_empty()) {
+                if !valid_slug(advisor) {
+                    return Err(invalid("advisor_deployment must be the slug of a model deployment"));
+                }
+                references.push((CatalogKind::Deployment, advisor.to_owned()));
             }
             Ok(references)
         }
