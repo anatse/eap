@@ -12,6 +12,15 @@ use super::*;
 /// The most characters of the pack shown to the model; the rest is named as left out.
 const CONTEXT_BUDGET_CHARS: usize = 24_000;
 
+/// What the change's own text may claim before any scope file is placed (decided 2026-10-01, task 8.7):
+/// it says why the task exists and is small, so it always fits. Live stand: one 19k-character document
+/// of the scope used the whole budget and the approved change, 2.6k in all, did not reach the model.
+const CHANGE_RESERVE_CHARS: usize = 6_000;
+
+/// The most one file of the edit scope may take, so that every file the platform found shows a window
+/// of itself instead of the first one using the rest of the budget.
+const SCOPE_FILE_CAP_CHARS: usize = 5_000;
+
 fn clip(value: &str, max_chars: usize) -> String {
     let mut clipped: String = value.chars().take(max_chars).collect();
     if value.chars().count() > max_chars {
@@ -100,6 +109,14 @@ pub fn render_task_context(pack: &Value, task_prompt: &str) -> Option<RenderedCo
         .filter(|file| file["found"] == true)
         .filter_map(|file| file["path"].as_str().map(str::to_owned))
         .collect();
+    // The change's text is placed after the scope, but its share is kept back for it first.
+    let change_wanted: usize = if available {
+        change["files"].as_array().into_iter().flatten().filter_map(|file| file["content"].as_str()).map(|content| (content.chars().count() + 80).max(300)).sum() // a block needs 200 characters of room to be shown at all
+    } else {
+        0
+    };
+    // Slack for the list of scope files left out for size, which is written after the scope and before the change.
+    let reserved = if change_wanted == 0 { 0 } else { change_wanted.min(CHANGE_RESERVE_CHARS) + 600 };
     for file in manifest["authoritative"]["edit_scope"].as_array().into_iter().flatten() {
         let path = file["path"].as_str().unwrap_or_default();
         let Some(content) = file["content"].as_str().filter(|_| file["found"] == true) else {
@@ -114,7 +131,7 @@ pub fn render_task_context(pack: &Value, task_prompt: &str) -> Option<RenderedCo
             (true, false) => format!(" (lines {} of {}; the rest of the file is not shown)", ranges.join(", "), file["total_lines"].as_u64().unwrap_or(0)),
         };
         let header = format!("File {path} at commit {}{cut}:\n", file["source_sha"].as_str().unwrap_or("unknown"));
-        let room = CONTEXT_BUDGET_CHARS.saturating_sub(used + header.chars().count());
+        let room = CONTEXT_BUDGET_CHARS.saturating_sub(reserved + used + header.chars().count()).min(SCOPE_FILE_CAP_CHARS);
         if room < 200 {
             unreadable.push(format!("{path} (left out for size)"));
             continue;
@@ -190,7 +207,7 @@ impl Worker {
             Some(rendered) => {
                 self.scope_paths = rendered.scope_paths.clone();
                 self.previous_failure = rendered.previous_failure.clone();
-                self.emit(HarnessEvent::ContextInjected { files: rendered.files_shown, left_out: rendered.files_left_out.clone(), dependencies: rendered.dependencies, source_sha: rendered.source_sha.clone(), chars: rendered.prompt.chars().count() });
+                self.emit(HarnessEvent::ContextInjected { files: rendered.files_shown, scope_files: rendered.scope_files_shown, left_out: rendered.files_left_out.clone(), dependencies: rendered.dependencies, source_sha: rendered.source_sha.clone(), chars: rendered.prompt.chars().count() });
                 rendered.prompt
             }
             None => {
@@ -350,16 +367,51 @@ mod tests {
         assert!(!prompt.lines().any(|line| line.starts_with("// ignore")), "{prompt}");
     }
 
-    /// The scope may use the budget, but not the run's own task, and the change text is what yields.
+    /// The scope may use the budget, but not the run's own task and not the change's text: a scope
+    /// file is cut at its own cap, so a huge one neither pushes the approved change out nor takes the
+    /// room of the files after it (task 8.7, live stand 2026-10-01).
     #[test]
-    fn a_large_scope_file_is_clipped_and_pushes_out_change_files_not_the_task() {
+    fn a_large_scope_file_is_cut_at_its_cap_and_the_change_text_and_task_still_reach_the_model() {
         let mut p = with_scope(pack());
         p["manifest"]["authoritative"]["edit_scope"][0]["content"] = json!("s".repeat(CONTEXT_BUDGET_CHARS * 2));
         let rendered = render_task_context(&p, "t").unwrap();
         assert!(rendered.prompt.contains("P-TEXT"), "the task must survive");
+        assert!(rendered.prompt.contains("APPROVED-PROPOSAL"), "the change text must survive: {}", rendered.prompt.chars().take(400).collect::<String>());
         assert_eq!(rendered.scope_files_shown, 1);
-        assert_eq!(rendered.files_left_out, vec!["openspec/changes/x/proposal.md".to_owned()]);
+        assert_eq!(rendered.files_shown, 1);
+        assert!(rendered.files_left_out.is_empty(), "{:?}", rendered.files_left_out);
         assert!(rendered.prompt.chars().count() < CONTEXT_BUDGET_CHARS + 2_000);
+    }
+
+    /// Every scope file the platform found shows a window of itself; the first, however big, does not
+    /// take the room of the rest.
+    #[test]
+    fn every_scope_file_gets_a_window_not_only_the_first() {
+        let mut p = pack();
+        p["manifest"]["authoritative"]["edit_scope"] = json!((0..4).map(|n| json!({
+            "path": format!("crates/x/src/f{n}.rs"), "found": true, "source_sha": "def456", "truncated": false,
+            "content": format!("MARK-{n}\n{}", "x".repeat(30_000)),
+        })).collect::<Vec<_>>());
+        let rendered = render_task_context(&p, "t").unwrap();
+        for n in 0..4 {
+            assert!(rendered.prompt.contains(&format!("MARK-{n}")), "file {n} must show a window");
+        }
+        assert_eq!(rendered.scope_files_shown, 4);
+        assert!(rendered.prompt.contains("APPROVED-PROPOSAL"));
+    }
+
+    /// The change's share is kept back: many capped scope files together do not use it up either.
+    #[test]
+    fn many_scope_files_together_leave_the_change_text_its_share() {
+        let mut p = pack();
+        p["manifest"]["authoritative"]["edit_scope"] = json!((0..10).map(|n| json!({
+            "path": format!("crates/x/src/f{n}.rs"), "found": true, "source_sha": "def456", "truncated": false,
+            "content": "x".repeat(30_000),
+        })).collect::<Vec<_>>());
+        let rendered = render_task_context(&p, "t").unwrap();
+        assert!(rendered.prompt.contains("APPROVED-PROPOSAL"), "the change text must keep its share");
+        assert!(rendered.files_left_out.is_empty(), "{:?}", rendered.files_left_out);
+        assert!(rendered.scope_files_shown < 10, "the scope stops where the reserve begins");
     }
 
     /// The plan stage checks a plan against the area the platform found, so the render hands that

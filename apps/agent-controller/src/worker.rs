@@ -329,7 +329,7 @@ pub enum HarnessEvent {
     HistoryUnavailable { error: String },
     /// The quoted context of an adopted task went into the prompt: files of the approved
     /// change shown, files left out for size, dependencies, and the commit it was read at.
-    ContextInjected { files: usize, left_out: Vec<String>, dependencies: usize, source_sha: Option<String>, chars: usize },
+    ContextInjected { files: usize, scope_files: usize, left_out: Vec<String>, dependencies: usize, source_sha: Option<String>, chars: usize },
     /// The task has no approved change behind it, so it is run as written.
     ContextSkipped { reason: String },
     /// The platform could not supply the context; the run continues without it.
