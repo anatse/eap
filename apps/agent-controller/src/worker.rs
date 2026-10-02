@@ -469,13 +469,31 @@ struct OpenAiCompatibleAdapter {
     tool_call_mode: ModelToolCallMode,
 }
 
+/// Seconds until the provider's limit resets, as far as the answer says. `Retry-After` is seconds; `X-RateLimit-Reset`
+/// is the moment of the reset (epoch milliseconds or seconds, as providers differ) or, with a small number, the seconds
+/// left. When both are there the later one wins: a short `Retry-After` beside a daily reset must not send the attempt
+/// back to a limit that is still shut.
+fn seconds_until_reset(headers: &header::HeaderMap, now: std::time::SystemTime) -> Option<u64> {
+    let number = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).and_then(|value| value.trim().parse::<f64>().ok()).filter(|value| value.is_finite() && *value > 0.0);
+    let now_seconds = now.duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs_f64()).unwrap_or(0.0);
+    let retry_after = number("retry-after").map(|seconds| seconds.ceil() as u64);
+    let reset = number("x-ratelimit-reset").map(|value| {
+        let at_seconds = if value > 1e11 { value / 1000.0 } else { value };
+        if at_seconds > 1e9 { (at_seconds - now_seconds).max(1.0).ceil() as u64 } else { value.ceil() as u64 }
+    });
+    match (retry_after, reset) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// The model endpoint answered with an error status. A type, not a string, so that what the provider said can be told
 /// apart from what the worker did: `400` is the worker's request, `402`/`429`/`5xx` are the provider's state.
 #[derive(Debug)]
 struct ModelHttpError {
     status: u16,
     body: String,
-    /// Seconds the provider asked to wait, when it said (`Retry-After`).
+    /// Seconds until the provider's limit resets, when the answer said (`Retry-After`, `X-RateLimit-Reset`).
     retry_after: Option<u64>,
 }
 
@@ -566,7 +584,7 @@ impl OpenAiCompatibleAdapter {
             .context("send OpenAI-compatible chat request")?;
         let status = response.status();
         if !status.is_success() {
-            let retry_after = response.headers().get(header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.trim().parse::<u64>().ok());
+            let retry_after = seconds_until_reset(response.headers(), std::time::SystemTime::now());
             let body = response.text().await.unwrap_or_default();
             return Err(anyhow::Error::new(ModelHttpError { status: status.as_u16(), body: truncate(&body), retry_after }));
         }
@@ -4610,6 +4628,22 @@ mod tests {
             }
         });
         url
+    }
+
+    /// A daily limit says when it resets in `X-RateLimit-Reset`, not in `Retry-After`: the attempt reports the wait
+    /// until that moment, whichever unit the provider uses, and the later of the two answers wins.
+    #[test]
+    fn the_wait_is_read_from_retry_after_and_from_the_reset_time_of_the_limit() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000);
+        let headers = |pairs: &[(&str, &str)]| { let mut map = reqwest::header::HeaderMap::new(); for (name, value) in pairs { map.insert(reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(), reqwest::header::HeaderValue::from_str(value).unwrap()); } map };
+        assert_eq!(super::seconds_until_reset(&headers(&[]), now), None, "an answer that says nothing says nothing");
+        assert_eq!(super::seconds_until_reset(&headers(&[("retry-after", "120")]), now), Some(120));
+        assert_eq!(super::seconds_until_reset(&headers(&[("x-ratelimit-reset", "1790086400000")]), now), Some(86_400), "epoch milliseconds");
+        assert_eq!(super::seconds_until_reset(&headers(&[("x-ratelimit-reset", "1790003600")]), now), Some(3_600), "epoch seconds");
+        assert_eq!(super::seconds_until_reset(&headers(&[("x-ratelimit-reset", "45")]), now), Some(45), "seconds left");
+        assert_eq!(super::seconds_until_reset(&headers(&[("retry-after", "30"), ("x-ratelimit-reset", "1790086400000")]), now), Some(86_400), "the later answer wins");
+        assert_eq!(super::seconds_until_reset(&headers(&[("x-ratelimit-reset", "1789999000000")]), now), Some(1), "a reset moment already past is not a wait for ever");
+        assert_eq!(super::seconds_until_reset(&headers(&[("retry-after", "soon")]), now), None, "what cannot be read is not guessed");
     }
 
     /// Live stand 2026-10-01 (task 8.7): a provider that cannot answer (no credits, a daily limit, a server error)
