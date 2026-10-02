@@ -25,6 +25,7 @@ import {
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
+import { Markdown } from "@/components/Markdown";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -301,7 +302,7 @@ export function RepoConversationPage() {
   const submitDraft = () => (isIntent ? askAgentForProposal() : ask());
 
   return (
-    <div className="mx-auto flex h-[calc(100vh-2rem)] max-w-3xl flex-col px-4 py-8">
+    <div className="mx-auto flex h-[calc(100vh-2rem)] max-w-6xl flex-col px-4 py-8">
       <div className="mb-4 flex items-center justify-between gap-2">
         <Breadcrumb className="min-w-0">
           <BreadcrumbList>
@@ -555,7 +556,7 @@ function ActionBar({ repoId, session, enabled, approvedAt, onSubmitted }: { repo
   );
 }
 
-function ConversationEventRow({ event, isMine, actorName, locale, question, onAskAgain }: { event: ConversationEventInfo; isMine: boolean; actorName: string; locale: string; question?: QuestionInfo; onAskAgain?: (text: string) => void }) {
+export function ConversationEventRow({ event, isMine, actorName, locale, question, onAskAgain }: { event: ConversationEventInfo; isMine: boolean; actorName: string; locale: string; question?: QuestionInfo; onAskAgain?: (text: string) => void }) {
   const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const time = new Date(event.created_at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
@@ -650,7 +651,7 @@ function ConversationEventRow({ event, isMine, actorName, locale, question, onAs
     const unverified = typeof payload.unverified_model_text === "string" && payload.unverified_model_text ? payload.unverified_model_text : null;
     return (
       <li className="flex justify-start">
-        <div className={`max-w-[85%] rounded-lg border px-3 py-2 ${payload.grounded === true ? "border-green-600/40 bg-green-50 dark:bg-green-950/30" : "border-amber-600/40 bg-amber-50 dark:bg-amber-950/30"}`}>
+        <div className={`min-w-0 max-w-[92%] rounded-lg border px-3 py-2 ${payload.grounded === true ? "border-green-600/40 bg-green-50 dark:bg-green-950/30" : "border-amber-600/40 bg-amber-50 dark:bg-amber-950/30"}`}>
           <p className="mb-0.5 flex items-center gap-1 text-xs font-medium opacity-80">
             <Bot className="size-3.5" />
             {t("repo_conversation_page.explore.explorer")}
@@ -658,7 +659,7 @@ function ConversationEventRow({ event, isMine, actorName, locale, question, onAs
               · {payload.grounded === true ? t("repo_conversation_page.explore.answer_grounded") : t("repo_conversation_page.explore.answer_ungrounded")}
             </span>
           </p>
-          <p className="whitespace-pre-wrap text-sm">{answer}</p>
+          <Markdown className="text-sm break-words [&_pre]:overflow-x-auto">{answer}</Markdown>
           {unverified && (
             <details className="mt-2 text-xs">
               <summary className="cursor-pointer text-muted-foreground">{t("repo_conversation_page.explore.unverified_summary")}</summary>
@@ -708,9 +709,9 @@ function ConversationEventRow({ event, isMine, actorName, locale, question, onAs
 
   return (
     <li className={`flex ${isMine ? "justify-end" : "justify-start"}`}>
-      <div className={`max-w-[80%] rounded-lg px-3 py-2 ${isMine ? "bg-primary text-primary-foreground" : "bg-muted"}`}>
+      <div className={`min-w-0 max-w-[90%] rounded-lg px-3 py-2 ${isMine ? "bg-primary text-primary-foreground" : "bg-muted"}`}>
         {!isMine && <p className="mb-0.5 text-xs font-medium opacity-70">{actorName}</p>}
-        <p className="whitespace-pre-wrap text-sm">{text}</p>
+        {isMine ? <p className="whitespace-pre-wrap text-sm">{text}</p> : <Markdown className="text-sm break-words [&_pre]:overflow-x-auto">{text}</Markdown>}
         <p className={`mt-0.5 text-right text-[10px] ${isMine ? "opacity-70" : "text-muted-foreground"}`}>{time}</p>
         {question && question.status !== "answered" && (
           <QuestionStatusLine question={question} onAskAgain={onAskAgain ? () => onAskAgain(text) : undefined} />
