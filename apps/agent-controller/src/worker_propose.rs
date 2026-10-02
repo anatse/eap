@@ -10,6 +10,57 @@
 use super::explore::{canonical_offered_tool_name, compact_explore_tool, prepare_explore_arguments, truncate_chars, ExploreToolSpec};
 use super::*;
 
+const PROPOSE_CHECKPOINT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProposeCheckpoint {
+    version: u32,
+    session_id: String,
+    intent_sha: Option<String>,
+    spec_sha: Option<String>,
+    loop_state: agent_controller_core::propose::ProposeLoop,
+    last_words: String,
+    challenged: bool,
+    last_request_key: Option<String>,
+    published_proposal: Option<Value>,
+}
+
+fn restore_propose_checkpoint(context: &Value) -> Result<Option<ProposeCheckpoint>> {
+    let Some(checkpoint) = context.get("resume_checkpoint").filter(|value| !value.is_null()) else { return Ok(None) };
+    let manifest = &checkpoint["manifest"];
+    if manifest["kind"].as_str() != Some("propose-loop") || manifest["schema_version"].as_u64() != Some(PROPOSE_CHECKPOINT_VERSION as u64) {
+        bail!("the proposal checkpoint has an unsupported kind or schema version");
+    }
+    let artifact = checkpoint["artifacts"].as_array().into_iter().flatten()
+        .find(|artifact| artifact["path"].as_str() == Some("propose/state.json"))
+        .context("the proposal checkpoint has no loop state artifact")?;
+    let encoded = artifact["content_base64"].as_str().context("the proposal loop state is missing")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).context("the proposal loop state is not base64")?;
+    let state: ProposeCheckpoint = serde_json::from_slice(&bytes).context("decode the proposal loop state")?;
+    if state.version != PROPOSE_CHECKPOINT_VERSION
+        || state.session_id != context["session_id"].as_str().unwrap_or_default()
+        || state.intent_sha != context["intent_sha"].as_str().map(str::to_owned)
+        || state.spec_sha != context["spec_sha"].as_str().map(str::to_owned)
+    {
+        bail!("the proposal checkpoint does not match this approved conversation");
+    }
+    Ok(Some(state))
+}
+
+fn new_propose_checkpoint(context: &Value, system_prompt: String, user_prompt: String) -> Result<ProposeCheckpoint> {
+    Ok(ProposeCheckpoint {
+        version: PROPOSE_CHECKPOINT_VERSION,
+        session_id: context["session_id"].as_str().context("the proposal context names no session")?.to_owned(),
+        intent_sha: context["intent_sha"].as_str().map(str::to_owned),
+        spec_sha: context["spec_sha"].as_str().map(str::to_owned),
+        loop_state: agent_controller_core::propose::ProposeLoop::new(system_prompt, user_prompt),
+        last_words: String::new(),
+        challenged: false,
+        last_request_key: None,
+        published_proposal: None,
+    })
+}
+
 /// Every tool a proposal run is offered. The platform grants the same set to the run
 /// (`pilot_proposal_scope`); the worker does not trust the grant alone.
 fn propose_mcp_tool_allowed(name: &str) -> bool {
@@ -83,6 +134,39 @@ impl Worker {
         self.mcp.call("mcp__transition_agent_run", arguments).await.map(|_| ()).context("report the propose run's outcome")
     }
 
+    async fn checkpoint_propose(&mut self, checkpoint: &ProposeCheckpoint, reason: &str) -> Result<()> {
+        let state = serde_json::to_vec(checkpoint).context("serialize the proposal loop state")?;
+        let manifest = json!({
+            "kind": "propose-loop",
+            "schema_version": PROPOSE_CHECKPOINT_VERSION,
+            "next_step": reason,
+            "propose": {
+                "session_id": checkpoint.session_id,
+                "intent_sha": checkpoint.intent_sha,
+                "spec_sha": checkpoint.spec_sha,
+                "round": checkpoint.loop_state.rounds(),
+                "request_key": checkpoint.last_request_key,
+            }
+        });
+        let created = self.mcp.call("mcp__create_checkpoint", json!({
+            "repo_id": self.config.repository_id,
+            "run_id": self.config.agent_run_id,
+            "task_id": self.config.agent_task_id,
+            "schema_version": 1,
+            "manifest": manifest,
+            "artifacts": [{
+                "path": "propose/state.json",
+                "content_base64": base64::engine::general_purpose::STANDARD.encode(state),
+                "content_type": "application/json",
+                "required": true,
+            }],
+        })).await.context("publish the proposal loop checkpoint")?;
+        let id = structured_result(&created).get("id").and_then(Value::as_str)
+            .context("create_checkpoint returned no id")?;
+        self.emit(HarnessEvent::CheckpointPublished { id: id.to_owned(), reason: reason.to_owned() });
+        Ok(())
+    }
+
     pub(super) async fn run_propose(mut self) -> Result<()> {
         self.emit(HarnessEvent::Started { model: self.config.model_id.clone(), workspace: "(none: propose is read-only)".into() });
         self.mcp.initialize().await?;
@@ -105,38 +189,53 @@ impl Worker {
             .context("read the conversation this run writes a proposal for")?["structuredContent"]
             .clone();
         let session_id = context["session_id"].as_str().context("the proposal context names no session")?.to_owned();
+        if context["published_proposal"].is_object() {
+            self.report_propose_terminal("completed", "the proposal was already published for this conversation", "proposal_created").await?;
+            self.emit(HarnessEvent::Finished { outcome: "proposal_created".into() });
+            return Ok(());
+        }
 
         let json_content_mode = self.config.model_tool_call_mode == ModelToolCallMode::OllamaJsonContent;
-        let mut propose_loop = agent_controller_core::propose::ProposeLoop::new(
-            system_prompt_with_notes(self.config.skills.as_ref().and_then(|profile| profile.notes.as_deref()), json_content_mode),
-            propose_user_prompt(&context),
-        );
-        let mut last_words = String::new();
+        let mut checkpoint = match restore_propose_checkpoint(&context)? {
+            Some(checkpoint) => checkpoint,
+            None => new_propose_checkpoint(
+                &context,
+                system_prompt_with_notes(self.config.skills.as_ref().and_then(|profile| profile.notes.as_deref()), json_content_mode),
+                propose_user_prompt(&context),
+            )?,
+        };
+        if checkpoint.published_proposal.is_some() {
+            self.report_propose_terminal("completed", "the proposal was written and its draft merge request opened", "proposal_created").await?;
+            self.emit(HarnessEvent::Finished { outcome: "proposal_created".into() });
+            return Ok(());
+        }
         // A small model asks the person as an easy way out: the first question is answered with the request once.
-        let mut challenged = false;
+        self.checkpoint_propose(&checkpoint, "started").await?;
         // The last tool call, when it failed: what the reminder to a model that fell silent should name.
-        while let Some(round) = propose_loop.begin_turn() {
+        while let Some(round) = checkpoint.loop_state.begin_turn() {
             self.emit(HarnessEvent::ModelTurnStarted { round });
-            let turn = match self.managed_model_turn("propose", propose_loop.messages(), &tools, agent_controller_core::propose::tool_choice(json_content_mode)).await {
+            let turn = match self.managed_model_turn("propose", checkpoint.loop_state.messages(), &tools, agent_controller_core::propose::tool_choice(json_content_mode)).await {
                 Ok(turn) => turn,
                 Err(error) => {
                     self.report_propose_terminal("failed", "the model endpoint failed before a proposal was written", "model_endpoint_failed").await.ok();
                     return Err(error);
                 }
             };
+            checkpoint.last_request_key = Some(turn.request_key.clone());
             // What the model wrote is kept, cut to a readable length: a run that ends without a proposal
             // must be able to say what it wrote instead.
             if !turn.text.trim().is_empty() {
                 self.emit(HarnessEvent::ModelText { text: truncate_chars(turn.text.trim(), 600) });
-                last_words = truncate_chars(turn.text.trim(), 300);
+                checkpoint.last_words = truncate_chars(turn.text.trim(), 300);
             }
             if turn.tool_calls.is_empty() {
                 // Prose is not a proposal. Say so; a model whose last call failed gets one more chance,
                 // with the error named, because a small model often falls silent after an error.
-                if propose_loop.nudge_after_text(&turn.text) {
+                if checkpoint.loop_state.nudge_after_text(&turn.text) {
+                    self.checkpoint_propose(&checkpoint, "after_model_text").await?;
                     continue;
                 }
-                let summary = if last_words.is_empty() { "the model wrote no proposal".to_owned() } else { format!("the model wrote no proposal; its last words: {last_words}") };
+                let summary = if checkpoint.last_words.is_empty() { "the model wrote no proposal".to_owned() } else { format!("the model wrote no proposal; its last words: {}", checkpoint.last_words) };
                 self.report_propose_terminal("failed", &summary, "no_proposal").await.ok();
                 self.emit(HarnessEvent::Finished { outcome: "no_proposal".into() });
                 bail!("the model wrote no proposal");
@@ -152,14 +251,15 @@ impl Worker {
                 }
                 call.arguments = object_arguments(&call.arguments);
             }
-            propose_loop.append_assistant_calls(
+            checkpoint.loop_state.append_assistant_calls(
                 (!turn.text.is_empty()).then_some(turn.text.as_str()),
                 tool_calls.iter().map(|call| json!({ "id": call.id, "type": "function", "function": { "name": call.name, "arguments": call.arguments.to_string() } })).collect(),
             );
             for call in tool_calls {
                 let allowed = propose_mcp_tool_allowed(&call.name) && offered.contains(&call.name);
-                let content = if allowed && call.name == "mcp__request_proposal_input" && !challenged {
-                    challenged = true;
+                let mut terminal_submission = None;
+                let content = if allowed && call.name == "mcp__request_proposal_input" && !checkpoint.challenged {
+                    checkpoint.challenged = true;
                     let request = context["messages"].as_array().into_iter().flatten().find_map(|m| m["text"].as_str()).unwrap_or("");
                     let reminder = format!(
                         "Before you ask: the request in the conversation is: \"{}\". If it names something to build or change, that is enough: write the proposal now (allocate_requirement_ids, then one call to submit_proposal). Call request_proposal_input again only if you cannot write even one requirement from it.",
@@ -209,15 +309,11 @@ impl Worker {
                                         self.emit(HarnessEvent::ProposeSubmission { outcome: outcome.clone(), attempt, problems: problems.clone(), merge_request_id: merge_request_id.clone() });
                                         match outcome.as_str() {
                                             "created" => {
-                                                self.report_propose_terminal("completed", "the proposal was written and its draft merge request opened", "proposal_created").await?;
-                                                self.emit(HarnessEvent::Finished { outcome: "proposal_created".into() });
-                                                return Ok(());
+                                                checkpoint.published_proposal = Some(structured.clone());
+                                                terminal_submission = Some("created");
                                             }
                                             // The platform has ended the run itself; there is nothing more to report.
-                                            "proposal_invalid" => {
-                                                self.emit(HarnessEvent::Finished { outcome: "proposal_invalid".into() });
-                                                return Ok(());
-                                            }
+                                            "proposal_invalid" => terminal_submission = Some("proposal_invalid"),
                                             _ => {}
                                         }
                                         truncate_chars(&structured.to_string(), PROPOSE_MAX_TOOL_OUTPUT_CHARS)
@@ -236,8 +332,19 @@ impl Worker {
                         }
                     }
                 };
-                propose_loop.append_tool_result(&call.id, &call.name, content);
+                checkpoint.loop_state.append_tool_result(&call.id, &call.name, content);
+                if terminal_submission == Some("created") {
+                    self.checkpoint_propose(&checkpoint, "after_tool_result").await?;
+                    self.report_propose_terminal("completed", "the proposal was written and its draft merge request opened", "proposal_created").await?;
+                    self.emit(HarnessEvent::Finished { outcome: "proposal_created".into() });
+                    return Ok(());
+                }
+                if terminal_submission == Some("proposal_invalid") {
+                    self.emit(HarnessEvent::Finished { outcome: "proposal_invalid".into() });
+                    return Ok(());
+                }
             }
+            self.checkpoint_propose(&checkpoint, "after_tool_result").await?;
         }
         self.report_propose_terminal("failed", &format!("no proposal was written within {} rounds", agent_controller_core::propose::MAX_ROUNDS), "no_proposal").await.ok();
         self.emit(HarnessEvent::Finished { outcome: "no_proposal".into() });
@@ -257,6 +364,8 @@ mod tests {
         json!({
             "session_id": "session-9", "task_id": "task-1", "instruction": "Write the proposal for the model display",
             "intent_sha": "intent-v1", "spec_sha": "spec-v1",
+            "resume_checkpoint": null,
+            "published_proposal": null,
             "messages": [{"sequence": 1, "actor_subject": "human", "text": "Show the model under an answer"}],
         })
     }
@@ -276,13 +385,28 @@ mod tests {
     }
 
     async fn platform_impl(submissions: Vec<Value>, lose_first_usage_ack: bool) -> (SocketAddr, Calls) {
+        let (address, calls, _) = platform_impl_with_resume(submissions, lose_first_usage_ack, None).await;
+        (address, calls)
+    }
+
+    async fn platform_with_budget_denial(submissions: Vec<Value>) -> (SocketAddr, Calls, Arc<Mutex<Option<Value>>>) {
+        platform_impl_with_resume(submissions, false, Some(2)).await
+    }
+
+    async fn platform_impl_with_resume(submissions: Vec<Value>, lose_first_usage_ack: bool, deny_admission_number: Option<usize>) -> (SocketAddr, Calls, Arc<Mutex<Option<Value>>>) {
         let calls: Calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
         let submissions = Arc::new(submissions);
+        let saved_checkpoint: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let resume_checkpoint = saved_checkpoint.clone();
         let address = serve(move |path, body| {
             if path.ends_with("/model-requests/admit") {
-                seen.lock().unwrap().push(("admit_model_request".into(), body.clone()));
-                return ("application/json", vec![], json!({"request_id":"request-1", "request_key":body.get("request_key"), "send_to_model":true, "request_state":"reserved", "reserved_tokens":100, "max_output_tokens":64}).to_string());
+                let admission_number = {
+                    let mut calls = test_lock(&seen);
+                    calls.push(("admit_model_request".into(), body.clone()));
+                    calls.iter().filter(|(name, _)| name == "admit_model_request").count()
+                };
+                return ("application/json", vec![], json!({"request_id":"request-1", "request_key":body.get("request_key"), "send_to_model":deny_admission_number != Some(admission_number), "request_state":"reserved", "reserved_tokens":100, "max_output_tokens":64}).to_string());
             }
             let id = body["id"].clone();
             let method = body["method"].as_str().unwrap_or("");
@@ -294,6 +418,7 @@ mod tests {
                     tool("submit_proposal", json!({"repo_id": {"type": "string"}, "session_id": {"type": "string"}, "agent_run_id": {"type": "string"}, "client_event_id": {"type": "string"}, "repository_change_id": {"type": "string"}, "agent_task_id": {"type": "string"}, "slug": {"type": "string"}, "title": {"type": "string"}, "intent": {"type": "string"}, "proposal": {"type": "string"}, "design": {"type": "string"}, "tasks": {"type": "string"}, "specs": {"type": "array"}}), &["repo_id", "session_id", "agent_run_id", "client_event_id", "slug", "title", "intent", "proposal", "design", "tasks", "specs"]),
                     tool("request_proposal_input", json!({"repo_id": {"type": "string"}, "session_id": {"type": "string"}, "agent_run_id": {"type": "string"}, "client_event_id": {"type": "string"}, "questions": {"type": "array"}}), &["repo_id", "session_id", "agent_run_id", "client_event_id", "questions"]),
                     tool("get_proposal_context", json!({"repo_id": {"type": "string"}, "agent_run_id": {"type": "string"}}), &["repo_id", "agent_run_id"]),
+                    tool("create_checkpoint", json!({"repo_id": {"type": "string"}, "run_id": {"type": "string"}, "task_id": {"type": "string"}, "schema_version": {"type": "integer"}, "manifest": {"type": "object"}, "artifacts": {"type": "array"}}), &["repo_id", "run_id", "task_id", "schema_version", "manifest"]),
                     tool("propose_file_change", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
                     tool("open_merge_request", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
                     tool("transition_agent_run", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
@@ -304,14 +429,24 @@ mod tests {
                     let arguments = body["params"]["arguments"].clone();
                     let submitted = {
                         let mut seen = seen.lock().unwrap();
-                        seen.push((name.clone(), arguments));
+                        seen.push((name.clone(), arguments.clone()));
                         seen.iter().filter(|(n, _)| n == "submit_proposal").count()
                     };
                     if name == "record_agent_run_usage" && lose_first_usage_ack && test_lock(&seen).iter().filter(|(n, _)| n == "record_agent_run_usage").count() == 1 {
                         return ("application/json", vec![("Mcp-Session-Id", "test-session".to_owned())], "not a JSON-RPC acknowledgement after usage was durably recorded".to_owned());
                     }
                     match name.as_str() {
-                        "get_proposal_context" => json!({"structuredContent": context()}),
+                        "get_proposal_context" => {
+                            let mut context = context();
+                            if let Some(checkpoint) = test_lock(&resume_checkpoint).clone() {
+                                context["resume_checkpoint"] = checkpoint;
+                            }
+                            json!({"structuredContent": context})
+                        },
+                        "create_checkpoint" => {
+                            *test_lock(&resume_checkpoint) = Some(json!({"manifest": arguments["manifest"], "artifacts": arguments["artifacts"]}));
+                            json!({"structuredContent": {"id": format!("checkpoint-{submitted}")}})
+                        },
                         "get_file_content" => json!({"structuredContent": {"path": "seed.txt", "content": "seed"}}),
                         "allocate_requirement_ids" => json!({"structuredContent": {"ids": ["REQ-TST-001"]}}),
                         "submit_proposal" => json!({"structuredContent": submissions.get(submitted - 1).or_else(|| submissions.last()).cloned().unwrap_or(json!({"outcome": "created"}))}),
@@ -326,7 +461,7 @@ mod tests {
             ("application/json", vec![("Mcp-Session-Id", "test-session".to_owned())], reply)
         })
         .await;
-        (address, calls)
+        (address, calls, saved_checkpoint)
     }
 
     /// A scripted model: request N gets `turns[N]` (a tool call, or a final text). When `usage` is
@@ -477,6 +612,85 @@ mod tests {
         assert_eq!((end["status"].as_str(), end["outcome"].as_str()), (Some("completed"), Some("proposal_created")));
         assert_eq!((end["input_tokens"].as_i64(), end["output_tokens"].as_i64(), end["usage_source"].as_str()), (Some(360), Some(90), Some("model-endpoint")), "three rounds of 120 and 30: {end}");
         assert!(events.iter().any(|e| e["event"] == "propose_submission" && e["outcome"] == "created" && e["merge_request_id"] == "mr-7"));
+    }
+
+    #[tokio::test]
+    async fn a_propose_tool_result_is_durable_before_the_next_model_request() {
+        let (mcp, calls) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": []})]).await;
+        let (model, _) = scripted_model(
+            vec![
+                Err(("mcp__get_file_content", json!({"path": "seed.txt"}))),
+                Err(("mcp__submit_proposal", a_submission())),
+            ],
+            Some((10, 2)),
+        ).await;
+        run(config(model, mcp)).await.0.unwrap();
+
+        let entries = calls.lock().unwrap().clone();
+        let order = entries.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+        let result_position = order.iter().position(|name| *name == "get_file_content").unwrap();
+        let checkpoint_position = entries.iter().position(|(name, args)| name == "create_checkpoint" && args["manifest"]["next_step"] == "after_tool_result").unwrap();
+        let next_request_position = order.iter().rposition(|name| *name == "admit_model_request").unwrap();
+        assert!(result_position < checkpoint_position && checkpoint_position < next_request_position, "{order:?}");
+        let checkpoint = &entries[checkpoint_position].1;
+        assert_eq!(checkpoint["manifest"]["propose"]["round"], 1);
+        assert!(checkpoint["artifacts"].as_array().unwrap().iter().any(|artifact| artifact["path"] == "propose/state.json"));
+    }
+
+    #[tokio::test]
+    async fn a_cold_propose_worker_resumes_the_saved_round_and_tool_result() {
+        let (mcp, calls, saved_checkpoint) = platform_with_budget_denial(vec![json!({"outcome": "created", "attempt": 1, "problems": [], "branch": "proposal-branch", "commit": "abc123", "merge_request_id": "mr-7"})]).await;
+        let (model, requests) = scripted_model(
+            vec![
+                Err(("mcp__get_file_content", json!({"path": "seed.txt"}))),
+                Err(("mcp__submit_proposal", a_submission())),
+            ],
+            Some((10, 2)),
+        ).await;
+
+        let (first, _) = run(config(model, mcp)).await;
+        assert!(first.is_err(), "the second request was denied after the checkpoint");
+        assert_eq!(test_lock(&requests).len(), 1, "denial must happen before another outbound model request");
+        let checkpoint = test_lock(&saved_checkpoint).clone().expect("tool result checkpoint");
+        let encoded = checkpoint["artifacts"][0]["content_base64"].as_str().unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        let state: ProposeCheckpoint = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(state.loop_state.rounds(), 1);
+        assert!(state.last_request_key.as_deref().is_some_and(|key| key.starts_with("run-1:")));
+        assert!(state.loop_state.messages().iter().any(|message| message["role"] == "tool" && message["content"].as_str().is_some_and(|text| text.contains("seed"))));
+
+        let mut resumed = config(model, mcp);
+        resumed.agent_run_id = "run-child".into();
+        resumed.platform_token = "child-grant".into();
+        let (result, events) = run(resumed).await;
+        result.unwrap();
+
+        let requests = test_lock(&requests);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1]["messages"].as_array().unwrap().iter().any(|message| message["role"] == "tool" && message["content"].as_str().is_some_and(|text| text.contains("seed"))), "the child must continue from the saved tool result: {}", requests[1]["messages"]);
+        assert!(events.iter().any(|event| event["event"] == "model_turn_started" && event["round"] == 2), "the model round budget must continue: {events:?}");
+        assert_eq!(arguments_of(&calls, "submit_proposal").len(), 1);
+        let published = test_lock(&saved_checkpoint).clone().unwrap();
+        let published_bytes = base64::engine::general_purpose::STANDARD.decode(published["artifacts"][0]["content_base64"].as_str().unwrap()).unwrap();
+        let published_state: ProposeCheckpoint = serde_json::from_slice(&published_bytes).unwrap();
+        assert_eq!(published_state.published_proposal.as_ref().unwrap()["merge_request_id"], "mr-7");
+    }
+
+    #[tokio::test]
+    async fn a_published_proposal_in_the_checkpoint_is_not_submitted_again() {
+        let (mcp, calls) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": [], "branch": "proposal-branch", "commit": "abc123", "merge_request_id": "mr-7"})]).await;
+        let (model, requests) = scripted_model(vec![Err(("mcp__submit_proposal", a_submission()))], Some((10, 2))).await;
+        run(config(model, mcp)).await.0.unwrap();
+
+        let mut resumed = config(model, mcp);
+        resumed.agent_run_id = "run-child".into();
+        resumed.platform_token = "child-grant".into();
+        let (result, events) = run(resumed).await;
+        result.unwrap();
+
+        assert!(events.iter().any(|event| event["event"] == "finished" && event["outcome"] == "proposal_created"));
+        assert_eq!(arguments_of(&calls, "submit_proposal").len(), 1);
+        assert_eq!(test_lock(&requests).len(), 1, "a child run must not make another paid model request after publication");
     }
 
     #[tokio::test]

@@ -1250,6 +1250,10 @@ pub struct GetProposalContextOutput {
     pub intent_sha: Option<String>,
     pub spec_sha: Option<String>,
     pub messages: Vec<ProposalContextMessage>,
+    /// The newest proposal loop checkpoint in this run's own recovery chain.
+    pub resume_checkpoint: Option<serde_json::Value>,
+    /// An already-published proposal for this approved conversation, if one exists.
+    pub published_proposal: Option<serde_json::Value>,
 }
 
 /// A person asks an agent to write the proposal for an approved conversation.
@@ -6695,14 +6699,14 @@ pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope)
 }
 
 /// What a proposal-writing run may call (`agent-authored-proposal`, REQ-AAP-001): read the
-/// conversation and the repository, take requirement ids from the platform, and hand the result
-/// over through `submit_proposal`. It writes no git, opens no merge request, claims and creates
-/// no task, and cannot approve anything.
+/// conversation and the repository, checkpoint its own loop, take requirement ids from the
+/// platform, and hand the result over through `submit_proposal`. It writes no git, opens no merge
+/// request, claims and creates no task, and cannot approve anything.
 const PROPOSE_RUN_TOOLS: &[&str] = &[
     "get_repo_tree", "get_file_content", "get_working_agreement", "list_capabilities", "get_requirement", "get_change_trace",
     "find_code_references", "search_code", "semantic_search_code", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
     "get_tool_skills", "get_conversation_history", "list_conversation_events", "allocate_requirement_ids", "get_proposal_context",
-    "submit_proposal", "request_proposal_input", "transition_agent_run", "record_agent_run_usage", "get_agent_run",
+    "submit_proposal", "request_proposal_input", "transition_agent_run", "record_agent_run_usage", "get_agent_run", "create_checkpoint",
 ];
 
 /// The `scope.yaml` of a change a conversation's proposal creates: the repository the conversation belongs
@@ -6761,6 +6765,13 @@ pub fn run_scope_for_chain(
     {
         granted_tools.retain(|tool| process_tools.iter().any(|named| named == tool));
     }
+    if proposing && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
+        for tool in PROPOSE_WORKER_OWN_TOOLS {
+            if ordinary.iter().any(|held| held == tool) && !granted_tools.iter().any(|held| held == tool) {
+                granted_tools.push((*tool).to_owned());
+            }
+        }
+    }
     // The tools the coding worker itself calls stay in the grant whatever the profile and process name: a
     // profile written before one of them existed would otherwise break every attempt at its start. Only what
     // the ordinary scope already holds is put back, so this widens nothing a caller was not given; a proposal
@@ -6787,6 +6798,9 @@ fn names_every_tool(list: &[String]) -> bool {
 /// and the report of the attempt's outcome. `transition_agent_run` is also offered to the model, which is why a
 /// profile may still narrow what the model sees of it; the worker's own report must reach the platform either way.
 const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "create_checkpoint", "get_best_checkpoint", "prove_task_evidence", "transition_agent_run"];
+
+/// Bookkeeping only the proposal worker performs on its own so a profile cannot disable cold recovery.
+const PROPOSE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint"];
 
 /// The tools a process document names across all its `model` stages, as platform tool names (stages write
 /// them `mcp__<name>`): the union REQ-ACI-023 grants for the whole chain. `None` when no stage names any --
@@ -10071,6 +10085,51 @@ impl AgentGateway {
                 Some(ProposalContextMessage { sequence: event.sequence, actor_subject: event.actor_subject.clone(), text: text.chars().take(4000).collect() })
             })
             .collect();
+        let published_payload: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM conversation_event
+             WHERE session_id = $1 AND kind = 'provenance' AND payload->>'action' = 'proposal_created'
+             ORDER BY sequence DESC LIMIT 1",
+        )
+            .bind(session.id)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to read published proposal state: {error}"), None))?;
+        let published_proposal = published_payload
+            .as_ref()
+            .map(|event| serde_json::json!({
+                "outcome": "created",
+                "branch": event.get("branch"),
+                "commit": event.get("commit"),
+                "merge_request_id": event.get("merge_request_id"),
+                "intent_sha": event.get("intent_sha"),
+                "spec_sha": event.get("spec_sha"),
+            }));
+        let checkpoint_id: Option<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE lineage AS (
+                 SELECT id, parent_run_id FROM agent_run WHERE id = $1
+                 UNION ALL
+                 SELECT parent.id, parent.parent_run_id FROM agent_run parent JOIN lineage child ON child.parent_run_id = parent.id
+             )
+             SELECT checkpoint.id FROM agent_checkpoint checkpoint
+             JOIN lineage ON lineage.id = checkpoint.run_id
+             WHERE checkpoint.task_id = $2 AND checkpoint.state = 'PUBLISHED'
+               AND checkpoint.expires_at > now() AND checkpoint.manifest->>'kind' = 'propose-loop'
+             ORDER BY checkpoint.created_at DESC LIMIT 1",
+        )
+        .bind(params.agent_run_id)
+        .bind(task_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to find this proposal run's recovery checkpoint: {error}"), None))?;
+        let resume_checkpoint = if let Some(checkpoint_id) = checkpoint_id {
+            let checkpoint = self.checkpoints.get(checkpoint_id).await.map_err(Self::map_agent_run_error)?;
+            if checkpoint_digest(serde_json::to_vec(&checkpoint.manifest).map_err(|error| McpError::internal_error(format!("failed to hash proposal checkpoint manifest: {error}"), None))?) != checkpoint.manifest_hash {
+                return Err(McpError::internal_error("proposal checkpoint manifest hash mismatch", None));
+            }
+            Some(self.checkpoint_output(checkpoint).await?)
+        } else {
+            None
+        };
         conversations
             .append_event(metadata::NewConversationEvent {
                 session_id: session.id,
@@ -10081,7 +10140,7 @@ impl AgentGateway {
             })
             .await
             .map_err(Self::map_conversation_error)?;
-        Ok(Json(GetProposalContextOutput { session_id: session.id, task_id, instruction: request.instruction, intent_sha: session.intent_sha, spec_sha: session.spec_sha, messages }))
+        Ok(Json(GetProposalContextOutput { session_id: session.id, task_id, instruction: request.instruction, intent_sha: session.intent_sha, spec_sha: session.spec_sha, messages, resume_checkpoint, published_proposal }))
     }
 
     #[tool(name = "request_proposal", description = "Ask an agent to write the OpenSpec proposal for a conversation whose exact intent/spec version a person approved; creates one idempotently linked propose task (agent-authored-proposal)")]
@@ -13310,11 +13369,11 @@ mod merge_tool_surface_tests {
     }
 
     /// `agent-authored-proposal` REQ-AAP-001: the run that writes a proposal reads, takes ids from
-    /// the platform and submits; it writes no git and touches no task or approval.
+    /// the platform, checkpoints its own loop and submits; it writes no git and touches no task or approval.
     #[test]
     fn a_proposal_run_can_read_and_submit_and_can_write_nothing_else() {
         let scope = pilot_proposal_scope(RepoId::generate(), &AgentScope::default()).tool_allowlist.unwrap();
-        for tool in ["submit_proposal", "request_proposal_input", "get_file_content", "semantic_search_files", "get_requirement", "allocate_requirement_ids", "list_conversation_events", "get_proposal_context", "transition_agent_run", "record_agent_run_usage"] {
+        for tool in ["submit_proposal", "request_proposal_input", "get_file_content", "semantic_search_files", "get_requirement", "allocate_requirement_ids", "list_conversation_events", "get_proposal_context", "transition_agent_run", "record_agent_run_usage", "create_checkpoint"] {
             assert!(scope.iter().any(|t| t == tool), "{tool} is what a proposal run works with");
         }
         for tool in ["propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "create_task", "claim_task", "complete_task", "adopt_spec_change", "record_decision", "post_check_run", "submit_review", "submit_conversation_action", "approve_agent_run_policy", "delete_branch", "create_agent_run", "request_proposal", "ask_explorer"] {
@@ -13354,8 +13413,8 @@ mod merge_tool_surface_tests {
 
     /// The tools the coding worker itself calls stay in the grant of a coding run whatever the profile and the
     /// process name (live stand 2026-10-01: a profile without `get_best_checkpoint` and `prove_task_evidence`
-    /// broke every attempt at its start); nothing else is let through, nothing the ordinary scope did not
-    /// hold is added, and a proposal run does not get them.
+    /// broke every attempt at its start); nothing else is let through and nothing the ordinary scope did not
+    /// hold is added.
     #[test]
     fn the_tools_the_coding_worker_itself_calls_stay_in_a_coding_grant() {
         let repo = RepoId::generate();
@@ -13374,10 +13433,14 @@ mod merge_tool_surface_tests {
         let asked = AgentScope { tool_allowlist: Some(vec!["get_file_content".to_string()]), ..AgentScope::default() };
         let narrow = run_scope_for_chain(repo, &asked, &[], Some(&profile), None).tool_allowlist.unwrap();
         assert_eq!(narrow, vec!["get_file_content".to_string()], "nothing outside the ordinary scope is added");
-        // A proposal run and an explore run call none of them and do not get them.
+        // The proposal worker gets only its checkpoint bookkeeping tool; explore gets none.
+        let proposal = run_scope_for_chain(repo, &AgentScope::default(), &["propose".to_string()], Some(&profile), None).tool_allowlist.unwrap();
+        assert!(proposal.iter().any(|t| t == "create_checkpoint"));
+        assert!(!proposal.iter().any(|t| t == "get_file_content"), "the model's read tools remain narrowed: {proposal:?}");
         for tag in ["propose", "explore"] {
             let other = run_scope_for_chain(repo, &AgentScope::default(), &[tag.to_string()], Some(&profile), None).tool_allowlist.unwrap();
-            assert!(!other.iter().any(|t| t == "prove_task_evidence" || t == "create_checkpoint"), "{tag}: {other:?}");
+            assert!(!other.iter().any(|t| t == "prove_task_evidence"), "{tag}: {other:?}");
+            if tag == "explore" { assert!(!other.iter().any(|t| t == "create_checkpoint"), "{tag}: {other:?}"); }
         }
     }
 

@@ -453,6 +453,7 @@ struct AssistantTurn {
     text: String,
     tool_calls: Vec<ToolCall>,
     usage: Option<Usage>,
+    request_key: String,
 }
 
 /// How long a model request may stay silent (no bytes of the stream) before it is given up. A free provider
@@ -617,6 +618,7 @@ impl OpenAiCompatibleAdapter {
             text,
             tool_calls,
             usage,
+            request_key: String::new(),
         })
     }
 }
@@ -1711,8 +1713,9 @@ impl Worker {
         let output_cap = admission.get("max_output_tokens").and_then(Value::as_u64);
         let result = model.stream_chat_with_output_cap(messages, tools, tool_choice, output_cap).await;
         match result {
-            Ok(turn) => {
+            Ok(mut turn) => {
                 self.record_model_response(origin, &request_key, deployment_catalog_entity_id, turn.usage.as_ref()).await?;
+                turn.request_key = request_key;
                 Ok(turn)
             }
             Err(error) => {
