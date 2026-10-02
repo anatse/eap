@@ -11152,6 +11152,67 @@ rules:
         }
     }
 
+    /// REQ-AIP-005/010, task 5.1 (platform part): a run that finds the approved intent contradictory saves a
+    /// checkpoint, stops, and asks. The question and the diff it proposes go into the original conversation as one
+    /// typed request for the exact approved version; its task is blocked for clarification; the run leaves for
+    /// `waiting_feedback` and loses its grant; and the approved intent is not touched. A version that is not the
+    /// approved one is refused and nothing changes; a repeat makes no second request.
+    #[tokio::test]
+    async fn a_run_that_finds_the_approved_intent_contradictory_stops_asks_in_its_conversation_and_loses_its_grant() {
+        let fixture = proposal_fixture(true).await;
+        let (repo, pool) = (fixture.repo_id, fixture.pool.clone());
+        let operations = state_operations_change(&fixture.state, repo).await;
+        let task = fixture.state.agent_tasks.create(Uuid::new_v4(), repo, "Implement the approved change", "work", metadata::AgentTaskPriority::Normal, &fixture.subject, None, Some(operations), &[]).await.unwrap();
+        fixture.state.agent_tasks.claim(task.id, &fixture.subject).await.unwrap();
+        let sid = mcp_initialize(&fixture.app).await;
+        let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": repo.as_uuid(), "harness": "coding-test", "agent_task_id": task.id, "repository_change_id": operations })).await;
+        let run = made["result"]["structuredContent"].clone();
+        let (run_id, grant) = (run["id"].as_str().unwrap().to_string(), format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("{made}"))));
+        let call = |grant: String, tool: &'static str, arguments: serde_json::Value| { let app = fixture.app.clone(); async move { let sid = mcp_initialize(&app).await; mcp_call_tool(&app, &sid, Some(&grant), tool, arguments).await } };
+        let moved = call(grant.clone(), "transition_agent_run", serde_json::json!({ "repo_id": repo.as_uuid(), "run_id": run_id, "status": "running" })).await;
+        assert!(moved["result"]["structuredContent"].is_object(), "{moved}");
+
+        // The run saved a checkpoint of its work before it stopped.
+        let saved = call(grant.clone(), "create_checkpoint", serde_json::json!({ "repo_id": repo.as_uuid(), "run_id": run_id, "task_id": task.id, "schema_version": 1, "manifest": { "next": "ask" }, "artifacts": [{ "path": "work.txt", "content_base64": "d29yaw==" }] })).await;
+        let checkpoint = saved["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("{saved}")).to_string();
+        let session = fixture.state.conversations.get_session(fixture.session_id).await.unwrap();
+        let (intent, spec) = (session.intent_sha.clone().unwrap(), session.spec_sha.clone().unwrap());
+        let ask = |intent_sha: String, spec_sha: String| { let (grant, call) = (grant.clone(), &call); let (run_id, checkpoint) = (run_id.clone(), checkpoint.clone()); let session_id = fixture.session_id; let repo = repo; async move {
+            call(grant, "request_clarification", serde_json::json!({ "repo_id": repo.as_uuid(), "agent_run_id": run_id, "session_id": session_id, "checkpoint_id": checkpoint, "intent_sha": intent_sha, "spec_sha": spec_sha, "question": "The intent asks for both a and not-a: which one?", "proposed_diff": "- must show a\n+ must show a, but only when b" })).await
+        } };
+        let state_of = || { let (pool, task_id, run_uuid) = (pool.clone(), task.id, Uuid::parse_str(&run_id).unwrap()); async move {
+            let (task_status, reason): (String, Option<String>) = sqlx::query_as("SELECT status, blocked_reason FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+            let (run_status, outcome): (String, Option<String>) = sqlx::query_as("SELECT status, outcome FROM agent_run WHERE id = $1").bind(run_uuid).fetch_one(&pool).await.unwrap();
+            let requests: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_event WHERE kind = 'request' AND payload->>'action' = 'clarification' AND payload->'payload'->>'agent_run_id' = $1").bind(run_uuid.to_string()).fetch_one(&pool).await.unwrap();
+            (task_status, reason, run_status, outcome, requests)
+        } };
+
+        // A version that is not the approved one is refused, and nothing changes.
+        let refused = ask("intent-v9".to_string(), spec.clone()).await;
+        assert!(refused["result"]["isError"] == true || refused["error"].is_object(), "a clarification names the exact approved pair: {refused}");
+        assert_eq!(state_of().await, ("in_progress".to_string(), None, "running".to_string(), None, 0), "a refused request changes nothing");
+
+        // The approved pair: one typed request, the task blocked, the run waiting, the grant revoked.
+        let asked = ask(intent.clone(), spec.clone()).await;
+        let out = &asked["result"]["structuredContent"];
+        assert_eq!((out["task_status"].as_str(), out["run_status"].as_str(), out["grant_revoked"].as_bool()), (Some("blocked"), Some("waiting_feedback"), Some(true)), "{asked}");
+        assert_eq!(state_of().await, ("blocked".to_string(), Some("clarification".to_string()), "waiting_feedback".to_string(), Some("clarification_requested".to_string()), 1));
+        let events = fixture.state.conversations.list_events(fixture.session_id, 0, 500).await.unwrap();
+        let request = events.iter().find(|e| e.kind == "request" && e.payload["action"] == "clarification").expect("the question is in the conversation the run came from");
+        assert_eq!((request.payload["intent_sha"].as_str(), request.payload["spec_sha"].as_str()), (Some(intent.as_str()), Some(spec.as_str())), "for the version it was asked about");
+        let body = &request.payload["payload"];
+        assert_eq!((body["version"].as_str(), body["checkpoint_id"].as_str(), body["agent_run_id"].as_str()), (Some("clarification-v1"), Some(checkpoint.as_str()), Some(run_id.as_str())));
+        assert!(body["question"].as_str().unwrap().contains("not-a") && body["proposed_diff"].as_str().unwrap().contains("+ must show a, but only when b"), "a person sees the question and the diff: {body}");
+
+        // The approved intent is as it was; the run's grant no longer works; a repeat makes no second request.
+        let after = fixture.state.conversations.get_session(fixture.session_id).await.unwrap();
+        assert_eq!((after.intent_sha.as_deref(), after.spec_sha.as_deref()), (Some(intent.as_str()), Some(spec.as_str())), "the run does not rewrite the approved intent");
+        let dead = call(grant.clone(), "get_working_agreement", serde_json::json!({ "repo_id": repo.as_uuid() })).await;
+        assert_eq!(dead["error"]["message"], "invalid or expired token", "the grant of the run is gone: {dead}");
+        let again = ask(intent, spec).await;
+        assert_eq!(state_of().await.4, 1, "a second request is not made: {again}");
+    }
+
     /// REQ-ACI-021 (task 8.6): a chain cannot publish its own delta of the process. The grant of an Agent
     /// Run -- minted for the very subject who administers the catalog -- is refused on every catalog write,
     /// so what a chain learned can only become a process through a person, never by the chain itself.
