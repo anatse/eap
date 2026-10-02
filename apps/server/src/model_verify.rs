@@ -122,7 +122,8 @@ pub async fn probe_with_budget(base_url: &str, api_key: Option<&str>, model_id: 
         Ok(response) if response.status().is_success() => {
             let body: Value = response.json().await.unwrap_or(Value::Null);
             let names: Vec<String> = body["data"].as_array().into_iter().chain(body["models"].as_array()).flatten().filter_map(|m| m["id"].as_str().or_else(|| m["name"].as_str()).map(str::to_owned)).collect();
-            let found = names.iter().any(|n| n == model_id);
+            // Google AI Studio names every model `models/<id>` in its list and takes the bare id in a chat request.
+            let found = names.iter().any(|n| n == model_id || n.strip_prefix("models/") == Some(model_id));
             checks.push(check("model_listed", found, if found { format!("{model_id} is listed") } else { format!("{model_id} is not among the {} models the server lists", names.len()) }));
         }
         Ok(response) => {
@@ -946,6 +947,20 @@ pub(crate) mod tests {
         assert!(probe(&url, None, "m", "ollama-json-content-v1", T).await.ok);
         let native = probe(&url, None, "m", "openai-chat-completions-v1", T).await;
         assert!(!native.ok && failed(&native, "tool_call"), "a JSON call in the text is not a native tool call: {native:?}");
+    }
+
+    /// Google AI Studio lists `models/gemini-...` and takes `gemini-...` in a chat request: the listed model is found
+    /// by its bare id, and a different listed model whose name merely starts the same is not it.
+    #[tokio::test]
+    async fn a_model_listed_with_the_models_prefix_is_found_by_its_bare_id_and_only_by_it() {
+        let native = sse(&[json!({"tool_calls": [{"index": 0, "id":"call-echo", "function": {"name": "echo", "arguments": "{\"text\":\"ping\"}"}}]})]);
+        let listed = serve(behaviour(&["models/gemini-3.8-flash", "models/gemini-3.8-flash-lite"], Some(native.clone()))).await;
+        let found = probe(&listed, None, "gemini-3.8-flash", "openai-chat-completions-v1", T).await;
+        assert!(found.ok && !failed(&found, "model_listed"), "{found:?}");
+
+        let other = serve(behaviour(&["models/gemini-3.8-flash-lite", "models/other"], Some(native))).await;
+        let missing = probe(&other, None, "gemini-3.8-flash", "openai-chat-completions-v1", T).await;
+        assert!(failed(&missing, "model_listed"), "a longer name that starts the same is another model: {missing:?}");
     }
 
     /// The trap of this task: a server that answers `GET /models` is not a model that can drive the loop.
