@@ -6284,10 +6284,27 @@ rules:
         assert_eq!((context["intent_sha"].as_str(), context["spec_sha"].as_str()), (Some("intent-v1"), Some("spec-v1")));
         let messages = context["messages"].as_array().unwrap();
         assert!(messages.iter().any(|m| m["text"] == "Show the model under an answer" && m["sequence"] == 1), "the message and the number to cite: {context}");
+        assert!(context["resume_checkpoint"].is_null());
+        let checkpoint = call_with(&fixture, &linked.grant, "create_checkpoint", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(),
+            "run_id": linked.run_id,
+            "task_id": linked.task_id,
+            "schema_version": 1,
+            "manifest": { "kind": "propose-loop", "schema_version": 1, "next_step": "after_tool_result", "propose": { "round": 1, "request_key": "run:request-1" } },
+            "artifacts": [{ "path": "propose/state.json", "content_base64": "eyJyb3VuZCI6MX0=", "content_type": "application/json", "required": true }]
+        })).await;
+        assert!(output(&checkpoint)["id"].is_string(), "the propose-scoped run can checkpoint its own loop: {checkpoint}");
         let again = call_with(&fixture, &linked.grant, "get_proposal_context", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "agent_run_id": linked.run_id })).await;
-        assert!(again["result"]["structuredContent"].is_object());
+        assert_eq!(output(&again)["resume_checkpoint"]["manifest"]["propose"]["request_key"], "run:request-1");
+        assert_eq!(output(&again)["resume_checkpoint"]["artifacts"][0]["content_base64"], "eyJyb3VuZCI6MX0=");
+        let sid = mcp_initialize(&fixture.app).await;
+        let child = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-child", "agent_task_id": linked.task_id, "repository_change_id": linked.operations_id, "parent_run_id": linked.run_id })).await;
+        let child_run = child["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("{child}")).to_owned();
+        let child_grant = format!("Bearer {}", child["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+        let resumed = call_with(&fixture, &child_grant, "get_proposal_context", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "agent_run_id": child_run })).await;
+        assert_eq!(output(&resumed)["resume_checkpoint"]["manifest"]["kind"], "propose-loop", "a child run can restore only its ancestor's proposal checkpoint: {resumed}");
         let (started,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_event WHERE session_id = $1 AND payload->>'action' = 'proposal_started'").bind(linked.session_id).fetch_one(&fixture.pool).await.unwrap();
-        assert_eq!(started, 1, "the conversation shows the start once");
+        assert_eq!(started, 2, "the conversation records one proposal_started event for each run");
 
         // A run whose task is tagged propose but carries no proposal request (so its grant reaches the tool) gets nothing.
         let ordinary = fixture.state.agent_tasks.create(Uuid::new_v4(), fixture.repo_id, "A propose-tagged task with no request", "Do something", metadata::AgentTaskPriority::Normal, "human-owner", None, Some(linked.operations_id), &["propose".to_string()]).await.unwrap();
@@ -6315,6 +6332,9 @@ rules:
         proposal["agent_task_id"] = serde_json::json!(linked.task_id);
         let created = output(&call_with(&fixture, &linked.grant, "submit_proposal", proposal).await);
         assert_eq!(created["outcome"], "created", "{created}");
+        let context = output(&call_with(&fixture, &linked.grant, "get_proposal_context", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "agent_run_id": linked.run_id })).await);
+        assert_eq!(context["published_proposal"]["outcome"], "created", "recovery must discover publication even if the worker died before checkpointing its tool result: {context}");
+        assert_eq!(context["published_proposal"]["merge_request_id"], created["merge_request_id"]);
         let (sources,): (serde_json::Value,) = sqlx::query_as("SELECT payload->'sources' FROM conversation_event WHERE session_id = $1 AND client_event_id = 'proposal-1'").bind(linked.session_id).fetch_one(&fixture.pool).await.unwrap();
         assert_eq!(sources, serde_json::json!(["file:seed.txt"]));
     }

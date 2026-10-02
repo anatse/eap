@@ -1,5 +1,6 @@
 //! Shared `propose`-loop policy. Both the worker and admission use it.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -8,7 +9,7 @@ pub const MAX_ROUNDS: usize = 20;
 /// State shared by the production worker and the safe admission adapter.
 /// Model transport and tool effects stay at the edges; turn limits, message
 /// history, retry nudges, and failure context have one implementation here.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProposeLoop {
     messages: Vec<Value>,
     rounds: usize,
@@ -365,6 +366,23 @@ mod tests {
                 .contains("submit_proposal failed: invalid")
         );
         assert!(!loop_state.nudge_after_text("Still prose"));
+    }
+
+    #[test]
+    fn loop_state_round_trips_without_resetting_turn_or_repair_budget() {
+        let mut state = ProposeLoop::new("system".into(), "request".into());
+        assert_eq!(state.begin_turn(), Some(1));
+        state.append_assistant_calls(None, vec![json!({"id":"call-1"})]);
+        state.append_tool_result("call-1", "mcp__get_file_content", "{\"content\":\"seed\"}".into());
+        assert_eq!(state.begin_turn(), Some(2));
+        assert!(state.nudge_after_text("not yet"));
+
+        let encoded = serde_json::to_vec(&state).unwrap();
+        let mut restored: ProposeLoop = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(restored.messages(), state.messages());
+        assert_eq!(restored.rounds(), 2);
+        assert_eq!(restored.begin_turn(), Some(3));
+        assert!(!restored.nudge_after_text("second retry is not allowed"));
     }
 
     #[test]
