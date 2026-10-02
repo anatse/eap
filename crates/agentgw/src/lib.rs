@@ -6668,10 +6668,14 @@ pub fn run_scope_for_chain(
         pilot_agent_run_scope(repo_id, caller)
     };
     let ordinary = scope.tool_allowlist.clone();
-    if let (Some(profile_tools), Some(granted_tools)) = (profile_allowed_tools, &mut scope.tool_allowlist) {
+    if let (Some(profile_tools), Some(granted_tools)) = (profile_allowed_tools, &mut scope.tool_allowlist)
+        && !names_every_tool(profile_tools)
+    {
         granted_tools.retain(|tool| profile_tools.iter().any(|allowed| allowed == tool));
     }
-    if let (Some(process_tools), Some(granted_tools)) = (process_tools, &mut scope.tool_allowlist) {
+    if let (Some(process_tools), Some(granted_tools)) = (process_tools, &mut scope.tool_allowlist)
+        && !names_every_tool(process_tools)
+    {
         granted_tools.retain(|tool| process_tools.iter().any(|named| named == tool));
     }
     // The tools the coding worker itself calls stay in the grant whatever the profile and process name: a
@@ -6686,6 +6690,13 @@ pub fn run_scope_for_chain(
         }
     }
     scope
+}
+
+/// `*` in a profile's `allowed_tools` or in a process stage's `tools` (decided by the user 2026-10-02): this list
+/// does not narrow the grant. It is the absence of one narrowing, not a permission: the ordinary scope, the
+/// caller's scope and the risk policy still decide what a run may call.
+fn names_every_tool(list: &[String]) -> bool {
+    list.iter().any(|name| name.trim() == "*")
 }
 
 /// What the coding worker calls on the platform for its own bookkeeping, not at the model's request: the
@@ -13192,6 +13203,49 @@ mod merge_tool_surface_tests {
             run_scope_for_chain(repo, &AgentScope::default(), &[], None, None).tool_allowlist,
             run_scope_for_task(repo, &AgentScope::default(), &[], None).tool_allowlist,
         );
+    }
+
+    /// `*` (decided by the user 2026-10-02) in a profile's `allowed_tools` or a process stage's `tools` removes that
+    /// one narrowing and nothing else: the grant equals the ordinary scope, never more, and a proposal or explore
+    /// run keeps its own narrower scope.
+    #[test]
+    fn a_wildcard_removes_the_profiles_or_the_processs_narrowing_and_adds_nothing() {
+        let repo = RepoId::generate();
+        let everything = run_scope_for_chain(repo, &AgentScope::default(), &[], None, None).tool_allowlist.unwrap();
+        let star = vec![" * ".to_string()];
+        let narrowed = run_scope_for_chain(repo, &AgentScope::default(), &[], Some(&["get_file_content".to_string()]), None).tool_allowlist.unwrap();
+        assert!(narrowed.len() < everything.len(), "the fixture's profile narrows");
+
+        let by_profile = run_scope_for_chain(repo, &AgentScope::default(), &[], Some(&star), None).tool_allowlist.unwrap();
+        assert_eq!(by_profile, everything, "`*` in the profile: the ordinary scope, no narrowing");
+        let mixed = run_scope_for_chain(repo, &AgentScope::default(), &[], Some(&["get_file_content".to_string(), "*".to_string()]), None).tool_allowlist.unwrap();
+        assert_eq!(mixed, everything, "`*` beside names is still every tool");
+
+        // Nothing outside the ordinary scope is added: a caller given one tool keeps one tool.
+        let asked = AgentScope { tool_allowlist: Some(vec!["get_file_content".to_string()]), ..AgentScope::default() };
+        assert_eq!(run_scope_for_chain(repo, &asked, &[], Some(&star), None).tool_allowlist.unwrap(), vec!["get_file_content".to_string()]);
+        assert!(!everything.iter().any(|t| t == "*"), "`*` is never a tool name in the grant");
+
+        // A proposal and an explore run keep what their own scope holds.
+        for tag in ["propose", "explore"] {
+            let plain = run_scope_for_chain(repo, &AgentScope::default(), &[tag.to_string()], None, None).tool_allowlist.unwrap();
+            let starred = run_scope_for_chain(repo, &AgentScope::default(), &[tag.to_string()], Some(&star), Some(&star)).tool_allowlist.unwrap();
+            assert_eq!(starred, plain, "{tag}: `*` does not widen the task's own scope");
+            if tag == "propose" {
+                assert!(starred.len() < everything.len(), "a proposal run's scope is narrower than a coding run's");
+            }
+        }
+
+        // The process: `*` in a stage names every tool for the chain, and the profile still narrows.
+        let process = serde_json::json!({"stages": [
+            {"name": "look", "kind": "model", "skills": ["a"], "tools": ["mcp__get_file_content"]},
+            {"name": "edit", "kind": "model", "skills": ["b"], "tools": ["*"]},
+        ]});
+        let union = process_tool_union(&process).unwrap();
+        assert_eq!(union, ["get_file_content", "*"]);
+        assert_eq!(run_scope_for_chain(repo, &AgentScope::default(), &[], None, Some(&union)).tool_allowlist.unwrap(), everything, "a stage naming `*` leaves the chain's grant whole");
+        let both = run_scope_for_chain(repo, &AgentScope::default(), &[], Some(&["get_file_content".to_string()]), Some(&union)).tool_allowlist.unwrap();
+        assert_eq!(both, narrowed, "the process's `*` does not undo a profile that names tools");
     }
 
     #[test]

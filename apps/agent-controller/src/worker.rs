@@ -2149,7 +2149,8 @@ impl<'a> CodingStages<'a> {
     /// for the whole chain; the model is shown only what this stage names. A stage naming none shows all,
     /// and the worker's own `workspace__*` tools are not platform tools and are not narrowed.
     fn offered_tools(&self) -> Vec<Value> {
-        if self.stage_tools.is_empty() {
+        // `*` names every tool: the stage narrows nothing, as a stage naming none.
+        if self.stage_tools.is_empty() || self.stage_tools.iter().any(|named| named.trim() == "*") {
             return self.tools.clone();
         }
         self.tools
@@ -3629,13 +3630,14 @@ mod tests {
         let tools = vec![definition("workspace__edit_file"), definition("mcp__get_file_content"), definition("mcp__find_code_references")];
         let workspace = unique_workspace("stage-tools");
         fs::create_dir_all(&workspace).unwrap();
-        let (url, _hits, requests) = mock_model_recording(vec!["done".to_owned(); 3]).await;
+        let (url, _hits, requests) = mock_model_recording(vec!["done".to_owned(); 4]).await;
         let mut worker = worker_talking_to(workspace.clone(), &url);
         let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], tools);
         let process = process_of(vec![
             stage("edit", "edit", &["mcp__get_file_content"]),
             stage("second-edit", "edit", &["mcp__find_code_references"]),
             stage("third-edit", "edit", &[]),
+            stage("star-edit", "edit", &["*"]),
         ]);
 
         run_stages(&process, &mut host).await.unwrap();
@@ -3647,7 +3649,8 @@ mod tests {
             vec!["workspace__edit_file", "mcp__get_file_content"],
             vec!["workspace__edit_file", "mcp__find_code_references"],
             vec!["workspace__edit_file", "mcp__get_file_content", "mcp__find_code_references"],
-        ], "each stage offers what it names; the worker's own tools stay; a stage naming none offers all");
+            vec!["workspace__edit_file", "mcp__get_file_content", "mcp__find_code_references"],
+        ], "each stage offers what it names; the worker's own tools stay; a stage naming none, or `*`, offers all");
         assert!(host.stage_tools.is_empty(), "no stage's list outlives it");
         fs::remove_dir_all(workspace).unwrap();
     }

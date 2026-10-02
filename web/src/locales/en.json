@@ -1353,7 +1353,7 @@
     "display_name": "Name",
     "profile_purpose": "Profile purpose",
     "profile_capabilities": "Capabilities (comma-separated)",
-    "profile_tools": "Allowed tools (comma-separated)",
+    "profile_tools": "Allowed tools (comma-separated; * for every tool the run may have)",
     "profile_isolation": "Isolation class",
     "profile_image_digest": "Worker image (digest)",
     "profile_service_account": "Service account",

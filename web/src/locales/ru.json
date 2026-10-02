@@ -1375,7 +1375,7 @@
     "display_name": "Название",
     "profile_purpose": "Назначение профиля",
     "profile_capabilities": "Возможности (через запятую)",
-    "profile_tools": "Разрешённые инструменты (через запятую)",
+    "profile_tools": "Разрешённые инструменты (через запятую; * — все, что может получить запуск)",
     "profile_isolation": "Класс изоляции",
     "profile_image_digest": "Образ worker'а (digest)",
     "profile_service_account": "Service account",
