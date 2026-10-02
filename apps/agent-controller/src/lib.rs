@@ -180,6 +180,18 @@ async fn block_intent_on_claim_conflict(client: &PlatformTaskClient, repo_id: &s
     true
 }
 
+async fn leave_intent_pending_after_dispatch_error(
+    client: &PlatformTaskClient,
+    repo_id: &str,
+    intent_id: &str,
+    error: &anyhow::Error,
+) {
+    let reason = error.to_string();
+    if let Err(update_error) = client.update_managed_intent(repo_id, intent_id, "pending", None, Some(&reason)).await {
+        tracing::warn!(%intent_id, %update_error, %error, "could not preserve the pending managed intent after dispatch failure");
+    }
+}
+
 /// Retries `attempt` while it fails with [`ProfileAtCapacity`], every `interval`, for
 /// at most `max_wait`. Any other failure returns at once, and so does the last
 /// capacity failure once the bound is reached, so the caller still knows why. The
@@ -553,6 +565,8 @@ pub struct ManagedJobIntent {
     pub selection_explanation: Option<serde_json::Value>,
     #[serde(default)]
     pub lease_owner: Option<String>,
+    #[serde(default)]
+    pub next_reconcile_at: Option<String>,
     /// REQ-ACI-020: the process definition this chain is pinned to, kept by the platform when the first
     /// attempt was reserved. Absent for a chain begun before pinning.
     #[serde(default)]
@@ -2117,6 +2131,12 @@ impl PlatformTaskClient {
             .await?;
         let status = response.status();
         if !status.is_success() {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let body = response.json::<serde_json::Value>().await.ok();
+                if body.as_ref().and_then(|value| value.get("code")).and_then(serde_json::Value::as_str) == Some("token_budget") {
+                    anyhow::bail!("deployment token budget is unavailable (token_budget)");
+                }
+            }
             anyhow::bail!("platform Agent Run creation returned HTTP {status}");
         }
         Ok(response.json().await?)
@@ -2688,6 +2708,7 @@ async fn reconcile_managed_intents(
                         tracing::info!(intent_id = %intent.id, task_id = %intent.task_id, "the task was claimed by another executor; its dispatch intent is ended");
                         continue;
                     }
+                    leave_intent_pending_after_dispatch_error(client, &intent.repo_id, &intent.id, &error).await;
                     metrics.set_state(ControllerState::Waiting);
                     metrics.blocked();
                     tracing::warn!(
@@ -2872,7 +2893,8 @@ async fn reconcile_managed_retries(
             operation_key: retry.operation_key.clone(), profile_id: retry.profile_id.clone(),
             profile_version: retry.profile_version, attempt: retry.attempt,
             run_id: Some(retry.child_run_id.clone()), state: retry.state.clone(),
-            last_error: retry.last_error.clone(), selection_explanation: None, lease_owner: None, process: None,
+            last_error: retry.last_error.clone(), selection_explanation: None, lease_owner: None,
+            next_reconcile_at: None, process: None,
         };
         let selection = match persisted_profile_selection(catalog, &intent) {
             Ok(value) => value,
@@ -3402,6 +3424,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                         tracing::info!(task_id = %plan.task_id, "the task was claimed by another executor; its dispatch intent is ended");
                                         continue;
                                     }
+                                    leave_intent_pending_after_dispatch_error(client, &plan.repo_id, &intent.id, &error).await;
                                     tracing::warn!(task_id = %plan.task_id, %error, "managed controller could not create and claim task");
                                     continue;
                                 }
@@ -3648,6 +3671,24 @@ mod tests {
         let error = client.prepare_managed_run("r", "t", "p", 1, &test_deployment()).await.unwrap_err();
         assert!(error.downcast_ref::<ClaimConflict>().is_some(), "{error}");
         assert!(!seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/agent-runs"), "no run for a task somebody else holds: {:?}", seen.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn exhausted_deployment_budget_creates_no_run_and_never_claims_the_task() -> anyhow::Result<()> {
+        let (base, seen) = recording_platform(vec![
+            ("GET /repos/r/tasks/t", "200 OK", TASK_OPEN),
+            ("POST /repos/r/agent-runs", "429 Too Many Requests", r#"{"code":"token_budget"}"#),
+        ]).await;
+        let client = PlatformTaskClient::new(&base, "pat")?;
+        let error = match client.prepare_managed_run("r", "t", "p", 1, &test_deployment()).await {
+            Ok(_) => anyhow::bail!("a budget-denied dispatch unexpectedly created a run"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("token_budget"), "preserve the budget denial reason: {error}");
+        let requests = seen.lock().map_err(|error| anyhow::anyhow!("request log poisoned: {error}"))?;
+        assert!(requests.iter().any(|request| request == "POST /repos/r/agent-runs"));
+        assert!(!requests.iter().any(|request| request == "POST /repos/r/tasks/t/claim"), "a denied run is never followed by task claim: {requests:?}");
+        Ok(())
     }
 
     #[tokio::test]
@@ -4983,6 +5024,7 @@ mod tests {
             last_error: Some("pod restarted".into()),
             selection_explanation: None,
             lease_owner: None, process: None,
+            next_reconcile_at: None,
         };
         let selection = persisted_profile_selection(&catalog, &intent).unwrap();
         assert_eq!(selection.profile.id, "rust");

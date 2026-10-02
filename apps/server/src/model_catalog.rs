@@ -10,16 +10,139 @@
 use crate::{authn, events, outbox, state::AppState};
 use auth::authz::{Action, Resource};
 use axum::{
+    Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    Json,
 };
 use common::{Error, OrgId, SecretId};
 use metadata::{CatalogEntity, CatalogKind, NewDeploymentDiagnosticUsageReservation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
+
+struct DeploymentBudgetUsage {
+    used: u128,
+    reserved: u128,
+    unknown: usize,
+}
+
+fn deployment_budget_usage(
+    snapshot: &metadata::DeploymentTokenBudgetSnapshot,
+    max_output_tokens: i64,
+) -> DeploymentBudgetUsage {
+    let tokens_or_zero = |tokens: Option<i64>| match tokens {
+        Some(tokens) if tokens >= 0 => tokens as u128,
+        _ => 0,
+    };
+    let is_unknown = |event: &metadata::DeploymentTokenUsageEvent| {
+        event.request_state == "unknown"
+            || event.is_unknown
+            || event.input_tokens.is_none_or(|tokens| tokens < 0)
+            || event.output_tokens.is_none_or(|tokens| tokens < 0)
+    };
+    let event_tokens = |event: &metadata::DeploymentTokenUsageEvent| {
+        tokens_or_zero(event.input_tokens).saturating_add(tokens_or_zero(event.output_tokens))
+    };
+    let used = snapshot
+        .events
+        .iter()
+        .filter(|event| event.request_state == "known" && !is_unknown(event))
+        .fold(0_u128, |total, event| {
+            total.saturating_add(event_tokens(event))
+        })
+        .saturating_add(
+            snapshot
+                .diagnostic_events
+                .iter()
+                .filter(|event| event.request_state == "known")
+                .fold(0_u128, |total, event| {
+                    total
+                        .saturating_add(tokens_or_zero(event.input_tokens))
+                        .saturating_add(tokens_or_zero(event.output_tokens))
+                }),
+        );
+    let reserved = snapshot
+        .events
+        .iter()
+        .filter(|event| event.request_state == "reserved")
+        .fold(0_u128, |total, event| {
+            let tokens = if event.reserved_tokens > 0 {
+                event.reserved_tokens
+            } else {
+                event
+                    .estimated_input_tokens
+                    .saturating_add(max_output_tokens)
+            };
+            total.saturating_add(tokens as u128)
+        })
+        .saturating_add(
+            snapshot
+                .diagnostic_events
+                .iter()
+                .filter(|event| event.request_state == "reserved")
+                .fold(0_u128, |total, event| {
+                    total.saturating_add(event.reserved_tokens as u128)
+                }),
+        );
+    let diagnostic_unknown = snapshot
+        .diagnostic_events
+        .iter()
+        .filter(|event| {
+            event.request_state == "unknown"
+                || (event.request_state == "known"
+                    && (event.input_tokens.is_none() || event.output_tokens.is_none()))
+        })
+        .count();
+    let unknown = snapshot
+        .events
+        .iter()
+        .filter(|event| {
+            event.request_state == "unknown"
+                || (event.request_state == "known" && is_unknown(event))
+        })
+        .count()
+        .saturating_add(diagnostic_unknown);
+    DeploymentBudgetUsage {
+        used,
+        reserved,
+        unknown,
+    }
+}
+
+pub(crate) async fn managed_deployment_budget_available(
+    state: &AppState,
+    id: Uuid,
+) -> Result<Option<bool>, Error> {
+    let entity = state.model_catalog.get(id).await?;
+    if entity.kind != CatalogKind::Deployment {
+        return Err(Error::InvalidInput(
+            "managed run binding is not a model deployment".into(),
+        ));
+    }
+    let Some((token_limit, window_seconds)) =
+        entity.body.get("token_limit").and_then(Value::as_i64).zip(
+            entity
+                .body
+                .get("token_window_seconds")
+                .and_then(Value::as_i64),
+        )
+    else {
+        return Ok(None);
+    };
+    let max_output_tokens = match entity.body.get("max_output_tokens").and_then(Value::as_i64) {
+        Some(tokens) => tokens,
+        None => 0,
+    };
+    let snapshot = state
+        .agent_runs
+        .deployment_usage_window(id, window_seconds)
+        .await?;
+    let usage = deployment_budget_usage(&snapshot, max_output_tokens);
+    Ok(Some(
+        usage.unknown == 0 && usage.used.saturating_add(usage.reserved) < token_limit as u128,
+    ))
+}
 
 struct CatalogDiagnosticBudget {
     repository: std::sync::Arc<dyn metadata::AgentRunRepository>,
@@ -231,6 +354,10 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
         })));
     };
     let snapshot = state.agent_runs.deployment_usage_window(id, window_seconds).await.map_err(error_response)?;
+    let usage = deployment_budget_usage(&snapshot, max_output_tokens);
+    let used = usage.used;
+    let reserved = usage.reserved;
+    let unknown = usage.unknown;
     let is_unknown = |event: &metadata::DeploymentTokenUsageEvent| {
         event.request_state == "unknown" || event.is_unknown || event.input_tokens.is_none_or(|tokens| tokens < 0) || event.output_tokens.is_none_or(|tokens| tokens < 0)
     };
@@ -238,20 +365,6 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
         u128::try_from(event.input_tokens.unwrap_or_default()).unwrap_or_default()
             .saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())
     };
-    let used: u128 = snapshot.events.iter().filter(|e| e.request_state == "known" && !is_unknown(e))
-        .fold(0_u128, |total, e| total.saturating_add(event_tokens(e)))
-        .saturating_add(snapshot.diagnostic_events.iter().filter(|e| e.request_state == "known")
-            .fold(0_u128, |total, e| total.saturating_add(u128::try_from(e.input_tokens.unwrap_or_default()).unwrap_or_default()).saturating_add(u128::try_from(e.output_tokens.unwrap_or_default()).unwrap_or_default())));
-    let reserved: u128 = snapshot.events.iter().filter(|event| event.request_state == "reserved")
-        .fold(0_u128, |total, event| {
-            let tokens = if event.reserved_tokens > 0 { event.reserved_tokens }
-                else { event.estimated_input_tokens.saturating_add(max_output_tokens) };
-            total.saturating_add(tokens as u128)
-        })
-        .saturating_add(snapshot.diagnostic_events.iter().filter(|event| event.request_state == "reserved")
-        .fold(0_u128, |total, event| total.saturating_add(event.reserved_tokens as u128)));
-    let diagnostic_unknown = snapshot.diagnostic_events.iter().filter(|e| e.request_state == "unknown" || (e.request_state == "known" && (e.input_tokens.is_none() || e.output_tokens.is_none()))).count();
-    let unknown = snapshot.events.iter().filter(|e| e.request_state == "unknown" || (e.request_state == "known" && is_unknown(e))).count() + diagnostic_unknown;
     let status = if unknown > 0 { "unknown" } else if used.saturating_add(reserved) >= token_limit as u128 { "exhausted" } else { "available" };
     let remaining = if status == "unknown" { 0 } else { (token_limit as u128).saturating_sub(used).saturating_sub(reserved).min(i64::MAX as u128) as i64 };
     let expiry = |event: &metadata::DeploymentTokenUsageEvent| {

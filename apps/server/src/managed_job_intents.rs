@@ -123,6 +123,8 @@ pub struct ManagedJobIntentResponse {
     pub last_error: Option<String>,
     pub selection_explanation: serde_json::Value,
     pub lease_owner: Option<Uuid>,
+    /// When the current lease expires and this pending intent can be checked again.
+    pub next_reconcile_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The process definition this chain is pinned to (REQ-ACI-020); `None` for a chain begun before pinning.
     pub process: Option<serde_json::Value>,
 }
@@ -144,6 +146,8 @@ struct IntentRow {
     #[sqlx(default)]
     lease_owner: Option<Uuid>,
     #[sqlx(default)]
+    lease_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[sqlx(default)]
     process: Option<serde_json::Value>,
 }
 
@@ -163,6 +167,7 @@ impl From<IntentRow> for ManagedJobIntentResponse {
             last_error: row.last_error,
             selection_explanation: row.selection_explanation,
             lease_owner: row.lease_owner,
+            next_reconcile_at: row.lease_expires_at,
             process: row.process,
         }
     }
@@ -191,7 +196,7 @@ async fn list_due_intents(pool: &sqlx::PgPool, lease_owner: Uuid) -> Result<Vec<
          RETURNING intent.id, intent.repo_id, intent.task_id, intent.dedup_key,
                    intent.operation_key, intent.profile_id, intent.profile_version,
                    intent.attempt, intent.run_id, intent.state, intent.last_error,
-                   intent.selection_explanation, intent.lease_owner, intent.process",
+                   intent.selection_explanation, intent.lease_owner, intent.lease_expires_at, intent.process",
     )
     .bind(lease_owner)
     .fetch_all(pool)
@@ -474,7 +479,7 @@ pub async fn update(
             AND lease_owner = $6 AND lease_expires_at > now()
             AND state = $7 AND run_id IS NOT DISTINCT FROM $8
       RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                        profile_version, attempt, run_id, state, last_error, selection_explanation, lease_owner",
+                        profile_version, attempt, run_id, state, last_error, selection_explanation, lease_owner, lease_expires_at",
     )
     .bind(intent_id)
     .bind(repo_id.as_uuid())
@@ -510,7 +515,7 @@ pub async fn acquire_lease(
           WHERE id = $1 AND repo_id = $2 AND state IN ('pending', 'run_created', 'job_created')
             AND (lease_expires_at IS NULL OR lease_expires_at <= now())
       RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                profile_version, attempt, run_id, state, last_error, selection_explanation, lease_owner",
+                profile_version, attempt, run_id, state, last_error, selection_explanation, lease_owner, lease_expires_at",
     )
     .bind(intent_id)
     .bind(repo_id.as_uuid())
