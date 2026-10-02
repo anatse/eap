@@ -1,0 +1,123 @@
+    Checking common v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/common)
+    Checking agent-controller-core v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/agent-controller)
+    Checking figment v0.10.19
+    Checking test-support v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support)
+    Checking openapiv3 v2.2.0
+    Checking storage v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage)
+    Checking metadata v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/metadata)
+    Checking spec v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/spec)
+    Checking search v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/search)
+    Checking adapter-contracts v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/adapter-contracts)
+    Checking secrets v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/secrets)
+    Checking plugin v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/plugin)
+    Checking git v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/git)
+error: this `impl` can be derived
+  --> crates/adapter-contracts/src/lib.rs:78:1
+   |
+78 | / impl Default for HarnessUsage {
+79 | |     fn default() -> Self {
+80 | |         Self { input_tokens: None, output_tokens: None, reported_cost_micros: None, source: None }
+81 | |     }
+82 | | }
+   | |_^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#derivable_impls
+   = note: `-D clippy::derivable-impls` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(clippy::derivable_impls)]`
+help: replace the manual implementation with a derive attribute
+   |
+71 + #[derive(Default)]
+72 | pub struct HarnessUsage {
+   |
+
+error: could not compile `adapter-contracts` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: match can be simplified with `.unwrap_or_default()`
+   --> crates/metadata/src/agent_run.rs:674:77
+    |
+674 | ..._tokens.saturating_add(match request.max_output_tokens { Some(tokens) => tokens, None => 0 });
+    |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace it with: `request.max_output_tokens.unwrap_or_default()`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#manual_unwrap_or_default
+    = note: `-D clippy::manual-unwrap-or-default` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::manual_unwrap_or_default)]`
+
+error: match can be simplified with `.unwrap_or_default()`
+   --> crates/metadata/src/agent_run.rs:697:30
+    |
+697 |             let output_cap = match request.max_output_tokens { Some(tokens) => tokens, None => 0 };
+    |                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace it with: `request.max_output_tokens.unwrap_or_default()`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#manual_unwrap_or_default
+
+error: this function has too many arguments (10/7)
+   --> crates/metadata/src/commit_comment.rs:269:15
+    |
+269 |   #[async_trait]
+    |  _______________^
+270 | | pub trait CommitCommentRepository: Send + Sync {
+271 | |     /// `file_path`/`line` must both be `Some` or both `None` — enforced
+272 | |     /// by the caller (`apps/server::commit_comments`, this module's own
+...   |
+328 | |     async fn transition_review_task(&self, repo_id: RepoId, comment_id: Uuid, target: ReviewTaskState, actor_subject: &str, actor...
+    | |____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#too_many_arguments
+    = note: `-D clippy::too-many-arguments` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::too_many_arguments)]`
+
+error: this function has too many arguments (9/7)
+   --> crates/metadata/src/conversation.rs:98:1
+    |
+ 98 | / pub async fn request_explore(
+ 99 | |     pool: &PgPool,
+100 | |     conversations: &dyn ConversationRepository,
+101 | |     tasks: &dyn AgentTaskRepository,
+...   |
+107 | |     repository_change_id: Uuid,
+108 | | ) -> Result<(ConversationEvent, AgentTask, bool)> {
+    | |_________________________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#too_many_arguments
+
+error: this function has too many arguments (9/7)
+   --> crates/metadata/src/conversation.rs:189:1
+    |
+189 | / pub async fn request_proposal(
+190 | |     pool: &PgPool,
+191 | |     conversations: &dyn ConversationRepository,
+192 | |     tasks: &dyn AgentTaskRepository,
+...   |
+198 | |     repository_change_id: Uuid,
+199 | | ) -> Result<(AgentTask, ProposalRequest, bool)> {
+    | |_______________________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#too_many_arguments
+
+error: this function has too many arguments (11/7)
+   --> crates/metadata/src/conversation.rs:399:15
+    |
+399 |   #[async_trait]
+    |  _______________^
+400 | | pub trait ConversationRepository: Send + Sync {
+401 | |     async fn create_session(&self, input: NewConversationSession) -> Result<ConversationSession>;
+402 | |     async fn get_session(&self, session_id: Uuid) -> Result<ConversationSession>;
+...   |
+421 | |     /// reopen each task with its own CAS before dispatching a new attempt.
+422 | |     async fn approve_version(
+    | |____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#too_many_arguments
+
+error: could not compile `metadata` (lib) due to 6 previous errors
+error: very complex type used. Consider factoring parts into `type` definitions
+    --> crates/metadata/src/conversation.rs:1114:20
+     |
+1114 |         let cases: &[(&str, Option<&str>, bool, i64, QuestionStatus, &str)] = &[
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#type_complexity
+     = note: `-D clippy::type-complexity` implied by `-D warnings`
+     = help: to override `-D warnings` add `#[allow(clippy::type_complexity)]`
+
+error: could not compile `metadata` (lib test) due to 7 previous errors

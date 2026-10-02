@@ -1111,6 +1111,99 @@ pub struct RecordDeploymentUsageRequest {
     #[serde(default)] pub output_tokens: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AdmitDeploymentModelRequest {
+    pub request_key: String,
+    pub origin: String,
+    pub estimated_input_tokens: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeploymentModelAdmissionResponse {
+    pub request_id: Uuid,
+    pub request_key: String,
+    pub send_to_model: bool,
+    pub request_state: String,
+    pub reserved_tokens: i64,
+    pub max_output_tokens: Option<i64>,
+}
+
+pub async fn admit_deployment_model_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_uuid, run_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<AdmitDeploymentModelRequest>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let run = match get_owned(&state, repo_id, run_id).await {
+        Ok(run) if run.subject == claims.subject => run,
+        Ok(_) => {
+            return error_response(Error::Forbidden(
+                "agent run belongs to another subject".into(),
+            ));
+        }
+        Err(error) => return error_response(error),
+    };
+    let Some(deployment_id) = run.deployment_catalog_entity_id else {
+        return error_response(Error::InvalidInput(
+            "agent run has no managed model deployment".into(),
+        ));
+    };
+    let deployment = match state.model_catalog.get(deployment_id).await {
+        Ok(deployment) if deployment.kind == CatalogKind::Deployment => deployment,
+        Ok(_) => {
+            return error_response(Error::InvalidInput(
+                "agent run deployment is not a model deployment".into(),
+            ));
+        }
+        Err(error) => return error_response(error),
+    };
+    let token_limit = deployment
+        .body
+        .get("token_limit")
+        .and_then(serde_json::Value::as_i64);
+    let window_seconds = deployment
+        .body
+        .get("token_window_seconds")
+        .and_then(serde_json::Value::as_i64);
+    let max_output_tokens = deployment
+        .body
+        .get("max_output_tokens")
+        .and_then(serde_json::Value::as_i64);
+    let admission = metadata::NewDeploymentTokenUsageAdmission {
+        deployment_catalog_entity_id: deployment_id,
+        repo_id,
+        agent_run_id: run_id,
+        subject: claims.subject,
+        request_key: request.request_key,
+        origin: request.origin,
+        estimated_input_tokens: request.estimated_input_tokens,
+        max_output_tokens,
+    };
+    match state.agent_runs.admit_deployment_usage_request(admission, token_limit, window_seconds).await {
+        Ok(Some((event, created))) => (
+            if created { StatusCode::CREATED } else { StatusCode::OK },
+            Json(DeploymentModelAdmissionResponse {
+                request_id: event.id,
+                request_key: event.request_key,
+                send_to_model: created,
+                request_state: event.request_state,
+                reserved_tokens: event.reserved_tokens,
+                max_output_tokens,
+            }),
+        ).into_response(),
+        Ok(None) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({"code":"token_budget","message":"deployment token budget cannot admit this model request"})),
+        ).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct DeploymentUsageEventResponse {
     pub id: Uuid,
