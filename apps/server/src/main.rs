@@ -10703,6 +10703,114 @@ rules:
         assert_eq!(follow_ups().await, 1, "the loop made no further follow-up tasks");
     }
 
+    /// REQ-AIP-008, task 6.1: the change view keeps changes apart by identity and not by title, adds up the
+    /// usage of every attempt and leaves it unknown when an attempt has no figure, and names each blocker with
+    /// who waits and what comes next. Two changes of one repository are built from objects that carry the same
+    /// titles on purpose.
+    #[tokio::test]
+    async fn the_change_view_keeps_changes_apart_sums_attempts_and_names_each_blocker() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Change View Org", common::OrgSlug::new(format!("chview_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("chview-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+
+        struct Seeded { change: Uuid, task_open: Uuid, mr: Uuid, run_parent: Uuid, run_child: Uuid, check: Uuid, comment: Uuid, session: Uuid }
+        // Every title below is the same for both changes.
+        let seed = |slug: &'static str, parent_cost: Option<i64>, child_cost: Option<i64>| { let (pool, org, repo) = (pool.clone(), org_id.as_uuid(), repo_id.as_uuid()); async move {
+            let spec_change = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, $4, 'deadbeef')").bind(spec_change).bind(org).bind(repo).bind(slug).execute(&pool).await.unwrap();
+            let change = Uuid::new_v4();
+            sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')").bind(change).bind(spec_change).bind(repo).execute(&pool).await.unwrap();
+            let (task_open, task_done) = (Uuid::new_v4(), Uuid::new_v4());
+            for (id, status) in [(task_open, "open"), (task_done, "done")] {
+                sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'Implementation', 'alice', $3, $4)").bind(id).bind(repo).bind(status).bind(change).execute(&pool).await.unwrap();
+            }
+            let mr = Uuid::new_v4();
+            let branch = format!("agent/{slug}");
+            sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject) VALUES ($1, $2, $2, 'main', $3, 'Implementation', 'alice')").bind(mr).bind(repo).bind(&branch).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1").bind(task_done).bind(mr).execute(&pool).await.unwrap();
+            let sha = if slug == "view-a" { "a".repeat(40) } else { "b".repeat(40) };
+            sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha) VALUES ($1, 'alice', 'agent', 'propose_file_change', $2, $3, $4, $5)").bind(repo).bind(&branch).bind(change).bind(task_done).bind(&sha).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'alice', 'agent', 'open_merge_request', $2, $3, $4, $5)").bind(repo).bind(mr.to_string()).bind(change).bind(task_done).bind(mr).execute(&pool).await.unwrap();
+            let check = Uuid::new_v4();
+            sqlx::query("INSERT INTO mr_status_check (id, repo_id, sha, context, status, conclusion) VALUES ($1, $2, $3, 'ci/test', 'completed', 'failure')").bind(check).bind(repo).bind(&sha).execute(&pool).await.unwrap();
+            let comment = Uuid::new_v4();
+            sqlx::query("INSERT INTO commit_comment (id, repo_id, sha, author_subject, body, mr_id, category, severity, review_state) VALUES ($1, $2, NULL, 'bob', 'Review', $3, 'issue', 'blocking', 'open')").bind(comment).bind(repo).bind(mr).execute(&pool).await.unwrap();
+            // An attempt and the attempt that recovered it after the Pod was lost.
+            let (run_parent, run_child) = (Uuid::new_v4(), Uuid::new_v4());
+            sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness, status, input_tokens, output_tokens, reported_cost_micros) VALUES ($1, $2, $3, $4, 'alice', 'agent', 'claude', 'failed', 100, 10, $5)").bind(run_parent).bind(repo).bind(task_done).bind(change).bind(parent_cost).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, status, input_tokens, output_tokens, reported_cost_micros) VALUES ($1, $2, $3, $4, $5, 'alice', 'agent', 'claude', 'completed', 50, 5, $6)").bind(run_child).bind(repo).bind(task_done).bind(change).bind(run_parent).bind(child_cost).execute(&pool).await.unwrap();
+            // A Dev verification that left another version on the stand.
+            let proposal_mr = Uuid::new_v4();
+            sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1, $2, $2, 'main', $3, 'Proposal', 'alice', 'merged')").bind(proposal_mr).bind(repo).bind(format!("agent/{slug}-proposal")).execute(&pool).await.unwrap();
+            let plan = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_execution_plan (id, spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha) VALUES ($1, $2, $3, 'i', 's', 'p')").bind(plan).bind(spec_change).bind(proposal_mr).execute(&pool).await.unwrap();
+            let lease = Uuid::new_v4();
+            sqlx::query("INSERT INTO environment_verification_lease (id, repo_id, scope_key, holder_change, fencing_epoch, status, deadline_at) VALUES ($1, $2, $3, 'x', 1, 'released', now() + interval '1 hour')").bind(lease).bind(repo).bind(format!("scope-{slug}")).execute(&pool).await.unwrap();
+            let session = Uuid::new_v4();
+            sqlx::query("INSERT INTO dev_verification_session (id, execution_plan_id, repo_id, environment, lease_id, operation_id, desired_parameters, desired_versions, actual_versions, status) VALUES ($1, $2, $3, 'dev', $4, $5, '{}'::jsonb, $6, $7, 'contaminated')").bind(session).bind(plan).bind(repo).bind(lease).bind(format!("op-{slug}")).bind(serde_json::json!({ "code_sha": sha })).bind(serde_json::json!({ "code_sha": "9".repeat(40) })).execute(&pool).await.unwrap();
+            Seeded { change, task_open, mr, run_parent, run_child, check, comment, session }
+        } };
+        let a = seed("view-a", Some(300), Some(200)).await;
+        let b = seed("view-b", Some(7000), None).await;
+        let app = build_app(state.clone());
+        let view_of = |change: Uuid| { let (app, alice) = (app.clone(), alice.clone()); async move { get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/changes/{change}/view")).await } };
+        let ids = |view: &serde_json::Value, key: &str| -> Vec<String> { view[key].as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap().to_string()).collect() };
+
+        let (code, view_a) = view_of(a.change).await;
+        assert_eq!(code, StatusCode::OK, "{view_a}");
+        let (_, view_b) = view_of(b.change).await;
+
+        // Same titles, still two changes: nothing of B is in A's view and the other way round.
+        assert_eq!(ids(&view_a, "runs").iter().collect::<std::collections::BTreeSet<_>>(), [a.run_parent.to_string(), a.run_child.to_string()].iter().collect(), "A shows its own two attempts");
+        assert_eq!(ids(&view_b, "runs").len(), 2);
+        assert!(!ids(&view_a, "runs").contains(&b.run_parent.to_string()) && !ids(&view_b, "runs").contains(&a.run_parent.to_string()));
+        assert_eq!(ids(&view_a, "merge_requests"), vec![a.mr.to_string()]);
+        assert_eq!(ids(&view_b, "merge_requests"), vec![b.mr.to_string()]);
+        assert_eq!(ids(&view_a, "checks"), vec![a.check.to_string()]);
+        assert_eq!(ids(&view_a, "tasks").len(), 2, "two tasks of A, not four");
+        assert_eq!(ids(&view_a, "dev_evidence"), vec![a.session.to_string()]);
+        assert_eq!(view_a["runs"].as_array().unwrap().iter().find(|r| r["id"] == a.run_child.to_string()).unwrap()["parent_run_id"], a.run_parent.to_string(), "the recovered attempt names the one it recovered");
+
+        // The usage of every attempt is added up; an attempt with no cost makes the cost unknown, not smaller.
+        assert_eq!((view_a["usage"]["attempts"].as_i64(), view_a["usage"]["input_tokens"].as_i64(), view_a["usage"]["output_tokens"].as_i64(), view_a["usage"]["reported_cost_micros"].as_i64()), (Some(2), Some(150), Some(15), Some(500)), "both attempts of A are in the sum: {}", view_a["usage"]);
+        assert_eq!(view_a["usage"]["cost_reported"], true);
+        assert!(view_b["usage"]["reported_cost_micros"].is_null() && view_b["usage"]["cost_reported"] == false, "an attempt without a cost leaves the cost unknown, never 7000: {}", view_b["usage"]);
+        assert_eq!(view_b["usage"]["input_tokens"].as_i64(), Some(150), "what is known is still reported");
+
+        // Every blocker names its object by id, who waits, and what comes next.
+        let blockers = view_a["blockers"].as_array().unwrap();
+        let find = |kind: &str, id: Uuid| blockers.iter().find(|b| b["kind"] == kind && b["id"] == id.to_string()).unwrap_or_else(|| panic!("no {kind} blocker {id}: {blockers:?}")).clone();
+        let task = find("task", a.task_open);
+        let review = find("review", a.comment);
+        let check = find("check", a.check);
+        let dev = find("dev_verification", a.session);
+        for (blocker, waits, next) in [(&task, "agent", "claim"), (&review, "agent", "fix"), (&check, "agent", "fix"), (&dev, "person", "stand")] {
+            assert_eq!(blocker["waiting_on"], waits, "{blocker}");
+            assert!(blocker["next_action"].as_str().is_some_and(|text| text.to_lowercase().contains(next)), "{blocker}");
+        }
+        assert!(dev["reason"].as_str().unwrap().contains(&"9".repeat(40)) && dev["reason"].as_str().unwrap().contains("code_sha"), "the Dev blocker names the component and both versions: {dev}");
+        assert!(!blockers.iter().any(|blocker| blocker["id"] == b.comment.to_string() || blocker["id"] == b.check.to_string() || blocker["id"] == b.session.to_string() || blocker["id"] == b.task_open.to_string()), "no blocker of B in the view of A");
+
+        // A presented fix waits for a person; a change of another repository is not found.
+        sqlx::query("UPDATE commit_comment SET review_state = 'addressed' WHERE id = $1").bind(a.comment).execute(&pool).await.unwrap();
+        let (_, view_a) = view_of(a.change).await;
+        let review = view_a["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "review").unwrap().clone();
+        assert_eq!(review["waiting_on"], "person", "{review}");
+        let other_repo = RepoId::generate();
+        state.git_backend.create_repo(other_repo).await.unwrap();
+        state.metadata.create_repository(other_repo, common::RepoPath::new(format!("chview-other-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let (code, _) = get_json_as(&app, Some(&alice), &format!("/repos/{other_repo}/changes/{}/view", a.change)).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "a change is read only through its own repository");
+    }
+
     /// REQ-ACI-021 (task 8.6): a chain cannot publish its own delta of the process. The grant of an Agent
     /// Run -- minted for the very subject who administers the catalog -- is refused on every catalog write,
     /// so what a chain learned can only become a process through a person, never by the chain itself.

@@ -2151,7 +2151,7 @@ export interface ChangeViewInfo {
   checkpoints: Array<{ id: string; run_id: string; task_id: string; state: string; manifest_hash: string; created_at: string }>;
   conversations: Array<{ id: string; title: string | null; status: string; updated_at: string }>;
   /// `run_id`: for a task stopped for decomposition, the run whose summary is the `reason`.
-  blockers: Array<{ kind: string; id: string; reason: string; run_id: string | null }>;
+  blockers: Array<{ kind: string; id: string; reason: string; run_id: string | null; waiting_on: "agent" | "person" | "system"; next_action: string }>;
   usage: { attempts: number; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; input_tokens_reported: boolean; output_tokens_reported: boolean; cost_reported: boolean };
   checks: Array<{ id: string; sha: string; context: string; status: string; conclusion: string | null }>;
   dev_evidence: Array<{ id: string; execution_plan_id: string; environment: string; status: string; desired_versions: unknown; actual_versions: unknown; desired_parameters: unknown; evidence: unknown }>;
