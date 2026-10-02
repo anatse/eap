@@ -3,6 +3,144 @@ import { test, expect } from "@playwright/test";
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 const API_BASE = "https://127.0.0.1:8080";
 
+test("deployment editor exposes token budget settings", async ({ page }) => {
+  const orgId = "00000000-0000-4000-8000-000000000001";
+  const deploymentId = "00000000-0000-4000-8000-000000000002";
+  let deployment = {
+    id: deploymentId,
+    org_id: orgId,
+    kind: "deployment",
+    slug: "budgeted-model",
+    version: 1,
+    body: {
+      provider: "fixture-provider",
+      model_id: "fixture-model",
+      compatibility_profile: "openai-chat-completions-v1",
+      max_concurrency: 1,
+      token_limit: 10_000,
+      token_window_seconds: 3600,
+      max_output_tokens: 512,
+      enabled: true,
+    },
+    created_by: "fixture",
+    changed_by: "fixture",
+    changed_at: new Date().toISOString(),
+  };
+  let budgetForbidden = false;
+  let budgetWindowExpired = false;
+
+  await page.clock.install({ time: new Date("2026-10-02T14:00:00Z") });
+  await page.addInitScript(() => {
+    sessionStorage.setItem("access_token", "fixture-token");
+    sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
+  });
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname.replace(/^\/api/, "");
+    let body: unknown = {};
+    if (path === "/me") body = { sub: "fixture", display_name: "Fixture admin", realm_roles: [] };
+    else if (path === "/users") body = { items: [], has_more: false };
+    else if (path === "/users/pat-identities") body = [];
+    else if (path === `/orgs/${orgId}`) body = { id: orgId, name: "Budget UI", slug: "budget-ui", path: "/budget-ui", kind: "ORGANIZATION" };
+    else if (path === `/orgs/${orgId}/descendants`) body = [];
+    else if (path === "/repos") body = [];
+    else if (path === `/orgs/${orgId}/model-catalog`) body = [deployment];
+    else if (path === `/orgs/${orgId}/model-catalog-secrets`) body = [];
+    else if (path === `/model-catalog/${deploymentId}/verification` || path.endsWith("/propose-admission") || path.endsWith("/coding-admission")) body = null;
+    else if (path === `/model-catalog/${deploymentId}/budget`) {
+      if (budgetForbidden) {
+        await route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ message: "forbidden" }) });
+        return;
+      }
+      body = deployment.body.token_limit == null ? {
+        status: "disabled",
+        deployment_catalog_entity_id: deploymentId,
+        token_limit: null,
+        token_window_seconds: null,
+        used_tokens: null,
+        remaining_tokens: null,
+        unknown_events: 0,
+        next_expiry_at: null,
+        retry_at: null,
+        history_started_at: "2026-10-02T12:00:00Z",
+        history_complete: false,
+        approximate_mode: false,
+      } : !budgetWindowExpired ? {
+        status: "unknown",
+        deployment_catalog_entity_id: deploymentId,
+        token_limit: 10_000,
+        token_window_seconds: 3600,
+        used_tokens: null,
+        remaining_tokens: null,
+        reserved_tokens: 250,
+        unknown_events: 1,
+        next_expiry_at: "2026-10-02T14:01:00Z",
+        retry_at: "2026-10-02T14:01:00Z",
+        history_started_at: "2026-10-02T12:00:00Z",
+        history_complete: false,
+        approximate_mode: true,
+        approximation_warning: "Input token estimation and output cap support are approximate.",
+      } : {
+        status: "available",
+        deployment_catalog_entity_id: deploymentId,
+        token_limit: Number(deployment.body.token_limit),
+        token_window_seconds: Number(deployment.body.token_window_seconds),
+        used_tokens: 250,
+        remaining_tokens: 9_750,
+        reserved_tokens: 0,
+        unknown_events: 0,
+        next_expiry_at: null,
+        retry_at: "2026-10-02T14:00:01Z",
+        history_started_at: "2026-10-02T12:00:00Z",
+        history_complete: false,
+        approximate_mode: true,
+        approximation_warning: "Input token estimation and output cap support are approximate.",
+      };
+    }
+    else if (path === `/model-catalog/${deploymentId}` && route.request().method() === "PUT") {
+      const payload = route.request().postDataJSON() as { body: Record<string, unknown> };
+      deployment = { ...deployment, version: deployment.version + 1, body: payload.body };
+      body = deployment;
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  });
+
+  await page.goto(`/orgs/${orgId}/models`);
+  await expect(page.getByText("budgeted-model", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("deployment-budget-status")).toContainText("unknown usage");
+  await expect(page.getByTestId("deployment-budget-status")).toContainText("Used: unknown tokens");
+  await expect(page.getByTestId("deployment-budget-status")).not.toContainText("Used: 0 tokens");
+  await expect(page.getByTestId("deployment-budget-status")).toContainText("Approximate enforcement");
+  budgetWindowExpired = true;
+  await page.clock.fastForward(61_200);
+  await expect(page.getByTestId("deployment-budget-status")).toContainText("available");
+
+  await page.getByRole("button", { name: "Edit" }).click();
+  await expect(page.getByLabel("Token limit per window")).toBeVisible();
+  await expect(page.getByLabel("Token limit per window")).toHaveValue("10000");
+  await page.getByLabel("Token limit per window").fill("0");
+  await expect(page.locator("p[role=alert]")).toContainText("Enter positive whole numbers");
+  await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
+  await page.getByLabel("Token limit per window").fill("20000");
+  await page.getByLabel("Window length (seconds)").fill("7200");
+  await page.getByLabel("Maximum output tokens").fill("1024");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => deployment.body.token_limit).toBe(20_000);
+  await page.getByRole("button", { name: "Edit" }).click();
+  await expect(page.getByLabel("Token limit per window")).toHaveValue("20000");
+  await expect(page.getByLabel("Window length (seconds)")).toHaveValue("7200");
+  await expect(page.getByLabel("Maximum output tokens")).toHaveValue("1024");
+  await page.getByLabel("Enable deployment token budget").uncheck();
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => deployment.body.token_limit).toBeNull();
+  await expect(page.getByTestId("deployment-budget-status")).toContainText("disabled");
+  await page.getByRole("button", { name: "Edit" }).click();
+  await expect(page.getByLabel("Enable deployment token budget")).not.toBeChecked();
+  budgetForbidden = true;
+  await page.clock.fastForward(15_000);
+  await expect(page.getByTestId("deployment-budget-error")).toContainText("HTTP 403");
+});
+
 test("provider slug is validated before a key is stored and the provider list uses its display name", async ({ page }) => {
   const suffix = Date.now();
   const orgName = "Model catalog " + suffix;

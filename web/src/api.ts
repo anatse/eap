@@ -3233,6 +3233,28 @@ export interface CatalogSecretRef {
   updated_at: string;
 }
 
+export interface DeploymentTokenBudget {
+  status: "disabled" | "available" | "exhausted" | "unknown";
+  deployment_catalog_entity_id: string;
+  token_limit: number | null;
+  token_window_seconds: number | null;
+  used_tokens: number | null;
+  remaining_tokens: number | null;
+  reserved_tokens?: number;
+  unknown_events: number;
+  next_expiry_at: string | null;
+  retry_at: string | null;
+  history_started_at: string | null;
+  history_complete: boolean;
+  approximate_mode: boolean;
+  approximation_warning?: string | null;
+}
+
+export async function getDeploymentTokenBudget(id: string): Promise<DeploymentTokenBudget> {
+  const res = await expectOk(await apiFetch(`/model-catalog/${id}/budget`), "GET deployment token budget");
+  return (await res.json()) as DeploymentTokenBudget;
+}
+
 export async function listCatalog(orgId: string, kind?: CatalogKind): Promise<CatalogEntity[]> {
   const query = kind ? `?kind=${kind}` : "";
   const res = await expectOk(await apiFetch(`/orgs/${orgId}/model-catalog${query}`), "GET model catalog");

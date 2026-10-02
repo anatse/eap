@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Cpu, Pencil, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
@@ -6,7 +6,9 @@ import {
   type CatalogEntity,
   type CatalogKind,
   type CatalogSecretRef,
+  type DeploymentTokenBudget,
   createCatalogEntity,
+  getDeploymentTokenBudget,
   getDeploymentVerification,
   getOrg,
   getOrgDescendants,
@@ -77,6 +79,7 @@ const flag = (body: Record<string, unknown>, key: string): boolean => body[key] 
 const list = (body: Record<string, unknown>, key: string): string[] => (Array.isArray(body[key]) ? (body[key] as unknown[]).filter((x): x is string => typeof x === "string") : []);
 
 type DialogState = { kind: CatalogKind; entity?: CatalogEntity } | null;
+type BudgetState = { budget: DeploymentTokenBudget | null; checkedAt: string | null; error: string | null };
 
 export function OrgModelsPage() {
   const { t } = useTranslation();
@@ -95,6 +98,7 @@ export function OrgModelsPage() {
   const [admissions, setAdmissions] = useState<Record<string, ProposeAdmission | null>>({});
   // Which deployments the controller may offer to the `coding` role (REQ-ACI-024).
   const [codingAdmissions, setCodingAdmissions] = useState<Record<string, ProposeAdmission | null>>({});
+  const [deploymentBudgets, setDeploymentBudgets] = useState<Record<string, BudgetState>>({});
   const [admitting, setAdmitting] = useState<{ id: string; role: AdmissionRole } | null>(null);
   const [admissionResult, setAdmissionResult] = useState<{ slug: string; role: AdmissionRole; admission: ProposeAdmission } | null>(null);
   const [repos, setRepos] = useState<RepoSummary[]>([]);
@@ -117,6 +121,7 @@ export function OrgModelsPage() {
         loaded.filter((e) => e.kind === "deployment").map(async (e) => [e.id, await getCodingAdmission(e.id).catch(() => null)] as const),
       );
       setCodingAdmissions(Object.fromEntries(admittedCoding));
+      setDeploymentBudgets({});
       setEntities(loaded);
       // The key registry is a separate endpoint; the page still works without it.
       setSecrets(await listCatalogSecrets(orgId).catch(() => []));
@@ -124,6 +129,37 @@ export function OrgModelsPage() {
       setError(String(e));
     }
   }
+
+  const refreshDeploymentBudgets = useCallback(async () => {
+    const current = entities ?? [];
+    const results = await Promise.all(current.filter((e) => e.kind === "deployment").map(async (entity) => {
+      try {
+        return [entity.id, { budget: await getDeploymentTokenBudget(entity.id), checkedAt: new Date().toISOString(), error: null }] as const;
+      } catch (error) {
+        return [entity.id, { budget: null, checkedAt: new Date().toISOString(), error: String(error) }] as const;
+      }
+    }));
+    setDeploymentBudgets(Object.fromEntries(results));
+  }, [entities]);
+  const refreshDeploymentBudgetsRef = useRef(refreshDeploymentBudgets);
+  refreshDeploymentBudgetsRef.current = refreshDeploymentBudgets;
+
+  useEffect(() => {
+    if (!entities) return;
+    void refreshDeploymentBudgets();
+    const interval = window.setInterval(() => void refreshDeploymentBudgetsRef.current(), 15_000);
+    return () => window.clearInterval(interval);
+  }, [entities, refreshDeploymentBudgets]);
+
+  useEffect(() => {
+    const timers = Object.values(deploymentBudgets).flatMap(({ budget }) => {
+      if (!budget?.next_expiry_at) return [];
+      const delay = Date.parse(budget.next_expiry_at) - Date.now();
+      if (!Number.isFinite(delay) || delay <= 0) return [];
+      return [window.setTimeout(() => void refreshDeploymentBudgetsRef.current(), delay + 100)];
+    });
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  }, [deploymentBudgets]);
 
   useEffect(() => {
     getOrg(orgId).then(setOrg).catch(() => undefined);
@@ -232,6 +268,7 @@ export function OrgModelsPage() {
               <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
                 extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
+                budget={<DeploymentBudgetStatus state={deploymentBudgets[e.id]} />}
                 verification={<><VerificationBadge verification={verifications[e.id] ?? null} /><AdmissionBadge role="propose" admission={admissions[e.id] ?? null} /><AdmissionBadge role="coding" admission={codingAdmissions[e.id] ?? null} /></>}
                 onVerify={() => void runVerify(e)} verifying={verifying === e.id}
                 onAdmit={() => void runAdmit(e, "propose")} admitting={admitting?.id === e.id && admitting.role === "propose"} admitted={admissions[e.id]?.admitted === true}
@@ -368,7 +405,7 @@ function Section({ title, onAdd, disabled, hint, children }: { title: string; on
   );
 }
 
-function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, verifying, onAdmit, admitting, admitted, onAdmitCoding, admittingCoding, admittedCoding }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; onEdit: () => void; onToggle?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean; onAdmit?: () => void; admitting?: boolean; admitted?: boolean; onAdmitCoding?: () => void; admittingCoding?: boolean; admittedCoding?: boolean }) {
+function Row({ entity, detail, extra, budget, onEdit, onToggle, verification, onVerify, verifying, onAdmit, admitting, admitted, onAdmitCoding, admittingCoding, admittedCoding }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; budget?: React.ReactNode; onEdit: () => void; onToggle?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean; onAdmit?: () => void; admitting?: boolean; admitted?: boolean; onAdmitCoding?: () => void; admittingCoding?: boolean; admittedCoding?: boolean }) {
   const { t } = useTranslation();
   const enabled = entity.kind === "profile" ? flag(entity.body, "ready") : flag(entity.body, "enabled");
   return (
@@ -382,6 +419,7 @@ function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, 
         </div>
         <div className="truncate text-xs">{detail}</div>
         {extra && <div className="text-xs text-muted-foreground">{extra}</div>}
+        {budget}
         {verification && <div className="mt-0.5">{verification}</div>}
         <div className="text-xs text-muted-foreground">{t("org_models.changed_by", { who: entity.changed_by })}</div>
       </div>
@@ -405,6 +443,36 @@ function Row({ entity, detail, extra, onEdit, onToggle, verification, onVerify, 
         <Button size="sm" variant="outline" onClick={onEdit}><Pencil className="size-3.5" />{t("org_models.edit")}</Button>
       </div>
     </li>
+  );
+}
+
+function DeploymentBudgetStatus({ state }: { state: BudgetState | undefined }) {
+  const { t } = useTranslation();
+  if (!state) return <div className="mt-1 text-xs text-muted-foreground" data-testid="deployment-budget-loading">{t("org_models.budget_loading")}</div>;
+  if (state.error || !state.budget) return <div className="mt-1 text-xs text-destructive" role="status" data-testid="deployment-budget-error">{t("org_models.budget_unavailable", { reason: state.error ?? "" })}</div>;
+
+  const budget = state.budget;
+  const unknown = budget.status === "unknown" || budget.unknown_events > 0 || (budget.status !== "disabled" && budget.used_tokens === null);
+  const displayedStatus = unknown && budget.status !== "disabled" ? "unknown" : budget.status;
+  const checkedAt = state.checkedAt ? new Date(state.checkedAt).toLocaleString() : "";
+  const formatTime = (value: string | null) => value ? new Date(value).toLocaleString() : t("org_models.budget_not_scheduled");
+  return (
+    <div className="mt-1 flex max-w-3xl flex-col gap-1 rounded-md border bg-muted/30 px-2.5 py-2 text-xs" role="status" data-testid="deployment-budget-status">
+      <div className="flex flex-wrap gap-x-3 gap-y-1">
+        <span className="font-medium">{t("org_models.budget_title")}: {t(`org_models.budget_status_${displayedStatus}`)}</span>
+        {budget.token_limit !== null && <span>{t("org_models.budget_limit_window", { limit: budget.token_limit, seconds: budget.token_window_seconds ?? 0 })}</span>}
+        {budget.status !== "disabled" && <>
+          <span>{t("org_models.budget_used", { value: unknown ? t("org_models.budget_unknown") : budget.used_tokens ?? 0 })}</span>
+          <span>{t("org_models.budget_remaining", { value: unknown ? t("org_models.budget_unknown") : budget.remaining_tokens ?? 0 })}</span>
+        </>}
+      </div>
+      {budget.unknown_events > 0 && <div>{t("org_models.budget_unknown_reason", { count: budget.unknown_events })}</div>}
+      {budget.status === "exhausted" && <div>{t("org_models.budget_exhausted_reason")}</div>}
+      {budget.status !== "disabled" && <div>{t("org_models.budget_retry", { time: formatTime(budget.retry_at) })} · {t("org_models.budget_next_expiry", { time: formatTime(budget.next_expiry_at) })}</div>}
+      {!budget.history_complete && <div>{t("org_models.budget_history", { time: formatTime(budget.history_started_at) })}</div>}
+      {budget.approximate_mode && <div className="text-amber-700 dark:text-amber-400">{t("org_models.budget_approximate")}</div>}
+      {checkedAt && <div className="text-muted-foreground">{t("org_models.budget_checked_at", { time: checkedAt })}</div>}
+    </div>
   );
 }
 
@@ -673,6 +741,10 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [providerSlug, setProviderSlug] = useState(text(body, "provider") || providers[0]?.slug || "");
   const [modelId, setModelId] = useState(text(body, "model_id"));
   const [compat, setCompat] = useState(text(body, "compatibility_profile") || COMPATIBILITY[0]);
+  const [tokenBudgetEnabled, setTokenBudgetEnabled] = useState(typeof body.token_limit === "number" && typeof body.token_window_seconds === "number");
+  const [tokenLimit, setTokenLimit] = useState(body.token_limit == null ? "" : String(body.token_limit));
+  const [tokenWindowSeconds, setTokenWindowSeconds] = useState(body.token_window_seconds == null ? "" : String(body.token_window_seconds));
+  const [maxOutputTokens, setMaxOutputTokens] = useState(body.max_output_tokens == null ? "" : String(body.max_output_tokens));
   const skills = body.skills as { max_chars?: number; form?: string; notes?: string | null; tools?: string[] | null; set?: string | null } | null | undefined;
   const [skillForm, setSkillForm] = useState<string>(skills?.form ?? "json-call");
   const [skillChars, setSkillChars] = useState(String(skills?.max_chars ?? 4000));
@@ -726,6 +798,11 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
         }
         next = { display_name: displayName, kind: "openai-compatible", base_url: baseUrl, secret_ref: secretRef, external, enabled };
       } else if (kind === "deployment") {
+        if (tokenBudgetEnabled && !validTokenBudget) {
+          setError(t("org_models.budget_validation"));
+          setBusy(false);
+          return;
+        }
         next = {
           provider: providerSlug,
           model_id: modelId,
@@ -734,6 +811,9 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           history: historyChars.trim() === "" ? null : { max_chars: Number(historyChars) },
           capabilities: csv(capabilities),
           max_concurrency: Number(concurrency),
+          token_limit: tokenBudgetEnabled ? Number(tokenLimit) : null,
+          token_window_seconds: tokenBudgetEnabled ? Number(tokenWindowSeconds) : null,
+          max_output_tokens: tokenBudgetEnabled ? Number(maxOutputTokens) : null,
           enabled,
         };
       } else if (kind === "skillset") {
@@ -755,9 +835,10 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   }
 
   const validProfileLimits = Number.isInteger(Number(maxAttempts)) && Number(maxAttempts) >= 1 && Number.isInteger(Number(escalationDepth)) && Number(escalationDepth) >= 0 && Number(escalationDepth) <= 1 && Number.isInteger(Number(advisorConsultations)) && Number(advisorConsultations) >= 0;
+  const validTokenBudget = [tokenLimit, tokenWindowSeconds, maxOutputTokens].every((value) => value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) > 0);
   const validSlug = isValidCatalogSlug(slug);
   const slugInvalid = !editing && slug.length > 0 && !validSlug;
-  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits)) && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits)) && (kind !== "deployment" || !tokenBudgetEnabled || validTokenBudget) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -846,6 +927,30 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 </select>
               </Field>
               <Field label={t("org_models.model_id")}><Input value={modelId} onChange={(e) => setModelId(e.target.value)} placeholder="qwen2.5-coder:7b-instruct" /></Field>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={tokenBudgetEnabled} onChange={(e) => setTokenBudgetEnabled(e.target.checked)} />
+                {t("org_models.budget_enabled")}
+              </label>
+              {tokenBudgetEnabled && (
+                <>
+                  <div className="grid grid-cols-3 gap-2">
+                    <Field label={t("org_models.budget_limit_label")}>
+                      <Input aria-label={t("org_models.budget_limit_label")} type="number" min={1} step={1} value={tokenLimit} onChange={(e) => setTokenLimit(e.target.value)} />
+                    </Field>
+                    <Field label={t("org_models.budget_window_label")}>
+                      <Input aria-label={t("org_models.budget_window_label")} type="number" min={1} step={1} value={tokenWindowSeconds} onChange={(e) => setTokenWindowSeconds(e.target.value)} />
+                    </Field>
+                    <Field label={t("org_models.budget_max_output_label")}>
+                      <Input aria-label={t("org_models.budget_max_output_label")} type="number" min={1} step={1} value={maxOutputTokens} onChange={(e) => setMaxOutputTokens(e.target.value)} />
+                    </Field>
+                  </div>
+                  <Alert>
+                    <AlertCircle />
+                    <AlertDescription>{t("org_models.budget_enable_warning")}</AlertDescription>
+                  </Alert>
+                  {!validTokenBudget && <p className="text-xs text-destructive" role="alert">{t("org_models.budget_validation")}</p>}
+                </>
+              )}
               <Field label={t("org_models.compatibility")} hint={t("org_models.compatibility_hint")}>
                 <select className={SELECT_CLASS} value={compat} onChange={(e) => setCompat(e.target.value)}>
                   {COMPATIBILITY.map((c) => <option key={c} value={c}>{c}</option>)}
