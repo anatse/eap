@@ -10361,6 +10361,143 @@ rules:
         assert!(status.is_client_error(), "a process that is not a document is refused: {status} {body}");
     }
 
+    /// REQ-AIP-006, task 4.3: Dev verification is about what the stand runs, not about the build that was
+    /// asked for. Against a fake Jenkins: starting takes the Dev lease, records the intent and session and
+    /// sends only the parameters the architecture binding allows; a second start while the lease is held
+    /// waits and does not touch Jenkins; a build that succeeded but left another commit on the stand is
+    /// `contaminated`, fails its check and makes a rework task; a build that reports no deployed version is
+    /// `unknown`, never green; a build that left the desired commit is `succeeded` and releases the lease.
+    #[tokio::test]
+    async fn dev_verification_is_green_only_for_the_version_the_stand_reports() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct FakeJenkins { builds: Arc<Mutex<Vec<std::collections::HashMap<String, String>>>>, deployed: Arc<Mutex<Option<String>>>, base: Arc<Mutex<String>> }
+        async fn trigger(axum::extract::State(fake): axum::extract::State<FakeJenkins>, axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>) -> impl axum::response::IntoResponse {
+            fake.builds.lock().unwrap().push(form);
+            let base = fake.base.lock().unwrap().clone();
+            (StatusCode::CREATED, [(axum::http::header::LOCATION, format!("{base}/queue/item/7/"))])
+        }
+        async fn queue(axum::extract::State(fake): axum::extract::State<FakeJenkins>) -> axum::Json<serde_json::Value> {
+            let base = fake.base.lock().unwrap().clone();
+            axum::Json(serde_json::json!({ "executable": { "url": format!("{base}/job/dev/42/") } }))
+        }
+        async fn build(axum::extract::State(fake): axum::extract::State<FakeJenkins>) -> axum::Json<serde_json::Value> {
+            let actions = match fake.deployed.lock().unwrap().clone() {
+                Some(sha) => serde_json::json!([{ "parameters": [{ "name": "PLATFORM_DEPLOYED_CODE_SHA", "value": sha }] }]),
+                None => serde_json::json!([]),
+            };
+            axum::Json(serde_json::json!({ "building": false, "result": "SUCCESS", "actions": actions }))
+        }
+        let fake = FakeJenkins::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        *fake.base.lock().unwrap() = format!("http://{}", listener.local_addr().unwrap());
+        let jenkins = axum::Router::new()
+            .route("/job/dev/buildWithParameters", axum::routing::post(trigger))
+            .route("/queue/item/7/api/json", axum::routing::get(queue))
+            .route("/job/dev/42/api/json", axum::routing::get(build))
+            .with_state(fake.clone());
+        tokio::spawn(async move { axum::serve(listener, jenkins).await.unwrap() });
+        // SAFETY: no other test reads this variable.
+        unsafe { std::env::set_var("APP_JENKINS_BASE_URL", fake.base.lock().unwrap().clone()) };
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Dev Verify Org", common::OrgSlug::new(format!("devver_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("devver-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+
+        // The Dev environment, its Jenkins binding and the credential the binding names.
+        let environment_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO environment (id, org_id, name) VALUES ($1, $2, 'dev')").bind(environment_id).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        let binding = architecture::DeploymentBinding { adapter: "jenkins".into(), integration_ref: None, job: Some("dev".into()), secret_refs: vec!["jenkins/dev".into()], parameters: vec![architecture::DeploymentParameter { name: "image_tag".into(), parameter_type: "string".into(), required: false }], status_endpoint: None, logs_endpoint: None, result_policy: None };
+        state.architecture.replace_deployment_binding(environment_id, repo_id, Some(&binding), "architecture.yaml").await.unwrap();
+        let secret_id = state.secret_store.put_secret(b"jenkins-token").await.unwrap();
+        sqlx::query("INSERT INTO deployment_secret_ref (id, repo_id, name, secret_id, version) VALUES ($1, $2, 'jenkins/dev', $3, 1)").bind(Uuid::new_v4()).bind(repo_id.as_uuid()).bind(secret_id.as_uuid()).execute(&pool).await.unwrap();
+
+        // An approved execution plan for a change in this repository.
+        let desired_sha = "c".repeat(40);
+        let other_sha = "d".repeat(40);
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'dev-verify', 'deadbeef')").bind(spec_change_id).bind(org_id.as_uuid()).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')").bind(Uuid::new_v4()).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let proposal_mr = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1, $2, $2, 'main', 'agent/dev-verify', 'Proposal', 'alice', 'merged')").bind(proposal_mr).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let plan_id: Uuid = sqlx::query_scalar("INSERT INTO spec_execution_plan (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha) VALUES ($1, $2, 'i', 's', 'p') RETURNING id").bind(spec_change_id).bind(proposal_mr).fetch_one(&pool).await.unwrap();
+
+        let app = build_app(state.clone());
+        let start_uri = format!("/repos/{repo_id}/execution-plans/{plan_id}/dev-verifications");
+        let start = |parameters: serde_json::Value| { let (app, alice, uri) = (app.clone(), alice.clone(), start_uri.clone()); async move { post_json_as(&app, Some(&alice), &uri, serde_json::json!({ "environment": "dev", "parameters": parameters })).await } };
+        let status_of = |operation: String| { let (app, alice) = (app.clone(), alice.clone()); let uri = format!("/repos/{repo_id}/execution-plans/{plan_id}/dev-verifications/{operation}"); async move { get_json_as(&app, Some(&alice), &uri).await } };
+        let builds = || fake.builds.lock().unwrap().len();
+
+        // Only what the architecture binding allows reaches Jenkins.
+        let (code, body) = start(serde_json::json!({ "code_sha": desired_sha, "job": "evil" })).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "a parameter outside the binding is refused: {body}");
+        let (code, body) = start(serde_json::json!({ "image_tag": "v1" })).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "the exact commit is required: {body}");
+        assert_eq!(builds(), 0, "a refused request never reaches Jenkins");
+
+        // A start takes the lease, records the session and sends the idempotency key and the fencing epoch.
+        let (code, started) = start(serde_json::json!({ "code_sha": desired_sha, "image_tag": "v1" })).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{started}");
+        assert_eq!((started["status"].as_str(), started["lease"]["status"].as_str()), (Some("submitted"), Some("active")));
+        let operation = started["operation_id"].as_str().unwrap().to_string();
+        assert_eq!(builds(), 1);
+        {
+            let sent = fake.builds.lock().unwrap();
+            assert_eq!(sent[0].get("code_sha"), Some(&desired_sha));
+            assert_eq!(sent[0].get("image_tag").map(String::as_str), Some("v1"));
+            assert_eq!(sent[0].get("PLATFORM_IDEMPOTENCY_KEY"), Some(&operation));
+            assert_eq!(sent[0].get("PLATFORM_FENCING_EPOCH").map(String::as_str), Some("1"));
+        }
+        let (session_status, desired): (String, serde_json::Value) = sqlx::query_as("SELECT status, desired_versions FROM dev_verification_session WHERE operation_id = $1").bind(&operation).fetch_one(&pool).await.unwrap();
+        assert_eq!((session_status.as_str(), &desired), ("submitted", &serde_json::json!({ "code_sha": desired_sha })));
+
+        // The build succeeded, but the stand runs another commit: not green, a failing check, a rework task.
+        *fake.deployed.lock().unwrap() = Some(other_sha.clone());
+        let (code, observed) = status_of(operation.clone()).await;
+        assert_eq!(code, StatusCode::OK, "{observed}");
+        assert_eq!(observed["status"], "contaminated", "a successful build that left another version is not a verified stand: {observed}");
+        assert_eq!(observed["actual_versions"], serde_json::json!({ "code_sha": other_sha }));
+        let (conclusion,): (Option<String>,) = sqlx::query_as("SELECT conclusion FROM mr_status_check WHERE repo_id = $1 AND sha = $2 AND context = 'dev-verification/dev'").bind(repo_id.as_uuid()).bind(&desired_sha).fetch_one(&pool).await.unwrap();
+        assert_eq!(conclusion.as_deref(), Some("failure"));
+        let rework: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_rework_task WHERE repo_id = $1 AND source_sha = $2 AND context = 'dev-verification/dev'").bind(repo_id.as_uuid()).bind(&desired_sha).fetch_one(&pool).await.unwrap();
+        assert_eq!(rework, 1, "the contaminated stand makes one rework task");
+        let lease_status: String = sqlx::query_scalar("SELECT status FROM environment_verification_lease WHERE id = $1").bind(started["lease"]["id"].as_str().unwrap().parse::<Uuid>().unwrap()).fetch_one(&pool).await.unwrap();
+        assert_eq!(lease_status, "released", "the lease is released once the verdict is in");
+
+        // A build that cannot say what it deployed is unknown, never green.
+        *fake.deployed.lock().unwrap() = None;
+        let (_, second) = start(serde_json::json!({ "code_sha": desired_sha })).await;
+        assert_eq!(second["status"], "submitted", "the released lease lets the next start through: {second}");
+        let (_, observed) = status_of(second["operation_id"].as_str().unwrap().to_string()).await;
+        assert_eq!(observed["status"], "unknown", "{observed}");
+
+        // The stand runs the desired commit: verified, the check passes.
+        *fake.deployed.lock().unwrap() = Some(desired_sha.clone());
+        let (_, third) = start(serde_json::json!({ "code_sha": desired_sha })).await;
+        assert_eq!(third["status"], "submitted", "{third}");
+        let (_, observed) = status_of(third["operation_id"].as_str().unwrap().to_string()).await;
+        assert_eq!(observed["status"], "succeeded", "{observed}");
+        assert_eq!(observed["actual_versions"], observed["desired_versions"]);
+        let (conclusion,): (Option<String>,) = sqlx::query_as("SELECT conclusion FROM mr_status_check WHERE repo_id = $1 AND sha = $2 AND context = 'dev-verification/dev'").bind(repo_id.as_uuid()).bind(&desired_sha).fetch_one(&pool).await.unwrap();
+        assert_eq!(conclusion.as_deref(), Some("success"), "the verified stand turns the same check green");
+
+        // While the lease is held, another start waits and Jenkins is not contacted.
+        let sent_before = builds();
+        let (_, fourth) = start(serde_json::json!({ "code_sha": desired_sha })).await;
+        assert_eq!(fourth["status"], "submitted", "{fourth}");
+        let (code, queued) = start(serde_json::json!({ "code_sha": desired_sha })).await;
+        assert_eq!((code, queued["status"].as_str()), (StatusCode::ACCEPTED, Some("queued")), "{queued}");
+        assert_eq!(builds(), sent_before + 1, "a queued start does not contact Jenkins");
+    }
+
     /// REQ-ACI-021 (task 8.6): a chain cannot publish its own delta of the process. The grant of an Agent
     /// Run -- minted for the very subject who administers the catalog -- is refused on every catalog write,
     /// so what a chain learned can only become a process through a person, never by the chain itself.
