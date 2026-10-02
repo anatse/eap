@@ -41,7 +41,7 @@ pub(crate) fn response(row: LeaseRow) -> VerificationLeaseResponse {
     VerificationLeaseResponse { id, repo_id, scope_key, holder_change, holder_run_id, fencing_epoch, status, queued_at, acquired_at, deadline_at, released_at, release_reason }
 }
 
-async fn read(pool: &PgPool, id: Uuid) -> Result<LeaseRow, Error> {
+pub(crate) async fn read(pool: &PgPool, id: Uuid) -> Result<LeaseRow, Error> {
     sqlx::query_as::<_, LeaseRow>("SELECT id, repo_id, scope_key, holder_change, holder_run_id, fencing_epoch, status, queued_at, acquired_at, deadline_at, released_at, release_reason FROM environment_verification_lease WHERE id = $1")
         .bind(id).fetch_optional(pool).await.map_err(|e| Error::Other(format!("failed to read verification lease: {e}")))?
         .ok_or_else(|| Error::NotFound(format!("verification lease {id}")))
@@ -73,6 +73,31 @@ pub async fn list(pool: &PgPool, repo_id: RepoId) -> Result<Vec<LeaseRow>, Error
         .bind(repo_id.as_uuid()).fetch_all(pool).await.map_err(|e| Error::Other(format!("failed to list verification leases: {e}")))
 }
 
+/// Makes the oldest waiting lease of a scope the active one. The time it spent waiting does not count against
+/// it: its deadline restarts with the duration it asked for.
+async fn promote_next(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, scope: &str) -> Result<(), Error> {
+    if let Some((next,)) = sqlx::query_as::<_, (Uuid,)>("SELECT id FROM environment_verification_lease WHERE scope_key = $1 AND status = 'queued' ORDER BY queued_at, id LIMIT 1 FOR UPDATE SKIP LOCKED").bind(scope).fetch_optional(&mut **tx).await.map_err(|e| Error::Other(format!("failed to promote verification queue: {e}")))? {
+        let epoch: i64 = sqlx::query_scalar("SELECT COALESCE(max(fencing_epoch), 0) + 1 FROM environment_verification_lease WHERE scope_key = $1").bind(scope).fetch_one(&mut **tx).await.map_err(|e| Error::Other(format!("failed to allocate promoted fencing epoch: {e}")))?;
+        sqlx::query("UPDATE environment_verification_lease SET status = 'active', fencing_epoch = $2, acquired_at = now(), deadline_at = now() + (deadline_at - queued_at) WHERE id = $1").bind(next).bind(epoch).execute(&mut **tx).await.map_err(|e| Error::Other(format!("failed to promote verification lease: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Expires every active lease whose deadline has passed and promotes the next waiting one in its scope, so a
+/// queue does not wait on a holder that is gone. Returns how many leases expired.
+pub async fn expire_elapsed(pool: &PgPool) -> Result<usize, Error> {
+    let scopes: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, scope_key FROM environment_verification_lease WHERE status = 'active' AND deadline_at <= now()").fetch_all(pool).await.map_err(|e| Error::Other(format!("failed to list elapsed verification leases: {e}")))?;
+    let mut expired = 0;
+    for (id, scope) in scopes {
+        let mut tx = pool.begin().await.map_err(|e| Error::Other(format!("failed to begin expiry transaction: {e}")))?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(&scope).execute(&mut *tx).await.map_err(|e| Error::Other(format!("failed to lock verification scope: {e}")))?;
+        let done = sqlx::query("UPDATE environment_verification_lease SET status = 'expired', released_at = now(), release_reason = 'deadline elapsed' WHERE id = $1 AND status = 'active' AND deadline_at <= now()").bind(id).execute(&mut *tx).await.map_err(|e| Error::Other(format!("failed to expire verification lease: {e}")))?.rows_affected();
+        if done == 1 { promote_next(&mut tx, &scope).await?; expired += 1; }
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit verification expiry: {e}")))?;
+    }
+    Ok(expired)
+}
+
 /// Releases only the caller's row, then promotes the oldest queued request.
 pub async fn release(pool: &PgPool, id: Uuid, reason: &str) -> Result<LeaseRow, Error> {
     let mut tx = pool.begin().await.map_err(|e| Error::Other(format!("failed to begin release transaction: {e}")))?;
@@ -81,12 +106,7 @@ pub async fn release(pool: &PgPool, id: Uuid, reason: &str) -> Result<LeaseRow, 
     if status == "released" || status == "expired" { return read(pool, id).await; }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(&scope).execute(&mut *tx).await.map_err(|e| Error::Other(format!("failed to lock verification scope: {e}")))?;
     sqlx::query("UPDATE environment_verification_lease SET status = 'released', released_at = now(), release_reason = $2 WHERE id = $1").bind(id).bind(reason).execute(&mut *tx).await.map_err(|e| Error::Other(format!("failed to release verification lease: {e}")))?;
-    if status == "active" {
-        if let Some((next,)) = sqlx::query_as::<_, (Uuid,)>("SELECT id FROM environment_verification_lease WHERE scope_key = $1 AND status = 'queued' ORDER BY queued_at, id LIMIT 1 FOR UPDATE SKIP LOCKED").bind(&scope).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(format!("failed to promote verification queue: {e}")))? {
-            let epoch: i64 = sqlx::query_scalar("SELECT COALESCE(max(fencing_epoch), 0) + 1 FROM environment_verification_lease WHERE scope_key = $1").bind(&scope).fetch_one(&mut *tx).await.map_err(|e| Error::Other(format!("failed to allocate promoted fencing epoch: {e}")))?;
-            sqlx::query("UPDATE environment_verification_lease SET status = 'active', fencing_epoch = $2, acquired_at = now() WHERE id = $1").bind(next).bind(epoch).execute(&mut *tx).await.map_err(|e| Error::Other(format!("failed to promote verification lease: {e}")))?;
-        }
-    }
+    if status == "active" { promote_next(&mut tx, &scope).await?; }
     tx.commit().await.map_err(|e| Error::Other(format!("failed to commit verification release: {e}")))?;
     read(pool, id).await
 }
@@ -112,4 +132,4 @@ pub async fn list_leases(State(state): State<AppState>, headers: HeaderMap, Path
 #[derive(Debug, Deserialize)]
 pub struct ReleaseLease { pub reason: Option<String> }
 
-pub async fn release_lease(State(state): State<AppState>, headers: HeaderMap, Path((_id, lease_id)): Path<(Uuid, Uuid)>, Json(req): Json<ReleaseLease>) -> impl IntoResponse { let reason = req.reason.as_deref().unwrap_or("explicit cleanup"); if let Err(r) = authorize(&state, &headers, RepoId::new(_id), Action::Write).await { return r; } match release(&state.db_pool, lease_id, reason).await { Ok(row) => Json(response(row)).into_response(), Err(e) => error_response(e) } }
+pub async fn release_lease(State(state): State<AppState>, headers: HeaderMap, Path((_id, lease_id)): Path<(Uuid, Uuid)>, Json(req): Json<ReleaseLease>) -> impl IntoResponse { let reason = req.reason.as_deref().unwrap_or("explicit cleanup"); if let Err(r) = authorize(&state, &headers, RepoId::new(_id), Action::Write).await { return r; } match release(&state.db_pool, lease_id, reason).await { Ok(row) => { crate::dev_verification::launch_pending(&state).await; Json(response(row)).into_response() } Err(e) => error_response(e) } }
