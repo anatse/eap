@@ -440,6 +440,7 @@ impl Worker {
                     return Err(error);
                 }
             };
+            self.record_model_response("explore", turn.usage.as_ref()).await?;
             let assistant_tool_calls = turn
                 .tool_calls
                 .iter()
@@ -867,11 +868,21 @@ pub(super) mod tests {
     /// call). Every request body is recorded so a test can inspect what the
     /// model was offered.
     async fn mock_model(turns: Vec<Result<&'static str, (&'static str, Value)>>) -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
+        mock_model_with_usage(turns, Vec::new(), None).await
+    }
+
+    async fn mock_model_with_usage(turns: Vec<Result<&'static str, (&'static str, Value)>>, usage: Vec<Option<(u64, u64)>>, platform_calls: Option<McpCalls>) -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let record = requests.clone();
         let turns = Arc::new(turns);
-        let address = serve(move |_path, body| {
+        let usage = Arc::new(usage);
+        let address = serve(move |_path, mut body| {
             let index = {
+                if let Some(calls) = &platform_calls {
+                    if let Some(fields) = body.as_object_mut() {
+                        fields.insert("_usage_reports_before_request".into(), json!(test_lock(calls).iter().filter(|(name, _)| name == "record_agent_run_usage").count()));
+                    }
+                }
                 let mut requests = record.lock().unwrap();
                 requests.push(body);
                 requests.len() - 1
@@ -881,7 +892,8 @@ pub(super) mod tests {
                 Ok(text) => json!({"choices": [{"delta": {"content": text}}]}),
                 Err((tool, arguments)) => json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": format!("call_{index}"), "function": {"name": tool, "arguments": arguments.to_string()}}]}}]}),
             };
-            ("text/event-stream", vec![], format!("data: {delta}\n\ndata: [DONE]\n\n"))
+            let usage_chunk = usage.get(index).copied().flatten().map(|(input, output)| format!("data: {}\n\n", json!({"choices": [], "usage": {"prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output}}))).unwrap_or_default();
+            ("text/event-stream", vec![], format!("data: {delta}\n\n{usage_chunk}data: [DONE]\n\n"))
         })
         .await;
         (address, requests)
@@ -961,6 +973,24 @@ pub(super) mod tests {
         assert_eq!(end["status"], "completed");
         assert_eq!(end["outcome"], "explore_answered");
         assert_eq!(events.iter().find(|e| e["event"] == "finished").unwrap()["outcome"], "explore_answered");
+    }
+
+    #[tokio::test]
+    async fn explore_persists_each_usage_report_before_the_next_model_request() -> anyhow::Result<()> {
+        let (mcp, calls) = mock_mcp(json!([{"path": "src/lib.rs", "blob_oid": "abc123", "distance": 0.1}])).await;
+        let (model, requests) = mock_model_with_usage(
+            vec![Err(("mcp__semantic_search_files", json!({"query": "usage"}))), Ok("Usage is handled in src/lib.rs.")],
+            vec![Some((7, 3)), Some((11, 5))],
+            Some(calls.clone()),
+        ).await;
+        run_explore(explore_config(model, mcp)).await.0?;
+        let reports = test_lock(&calls).iter().filter(|(name, _)| name == "record_agent_run_usage").map(|(_, args)| args.clone()).collect::<Vec<_>>();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(Value::as_i64), args.get("output_tokens").and_then(Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5))]);
+        assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
+        let end = terminal(&calls).context("terminal transition")?;
+        assert_eq!((end.get("input_tokens").and_then(Value::as_i64), end.get("output_tokens").and_then(Value::as_i64)), (Some(18), Some(8)));
+        Ok(())
     }
 
     #[tokio::test]

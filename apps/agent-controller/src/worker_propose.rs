@@ -71,7 +71,7 @@ impl Worker {
     /// Ends a run the platform did not end itself, with the tokens the model reported when it
     /// reported any. A run whose endpoint reported nothing carries no token numbers at all:
     /// unknown is not zero.
-    async fn report_propose_terminal(&mut self, status: &str, summary: &str, outcome: &str, usage: &Option<Usage>) -> Result<()> {
+    async fn report_propose_terminal(&mut self, status: &str, summary: &str, outcome: &str) -> Result<()> {
         let mut arguments = json!({
             "repo_id": self.config.repository_id,
             "run_id": self.config.agent_run_id,
@@ -79,15 +79,7 @@ impl Worker {
             "summary": summary,
             "outcome": outcome,
         });
-        if let Some(usage) = usage.as_ref().filter(|usage| usage.prompt_tokens.is_some() || usage.completion_tokens.is_some()) {
-            if let Some(input) = usage.prompt_tokens {
-                arguments["input_tokens"] = json!(input);
-            }
-            if let Some(output) = usage.completion_tokens {
-                arguments["output_tokens"] = json!(output);
-            }
-            arguments["usage_source"] = json!("model-endpoint");
-        }
+        self.add_terminal_usage(&mut arguments);
         self.mcp.call("mcp__transition_agent_run", arguments).await.map(|_| ()).context("report the propose run's outcome")
     }
 
@@ -119,7 +111,6 @@ impl Worker {
             system_prompt_with_notes(self.config.skills.as_ref().and_then(|profile| profile.notes.as_deref()), json_content_mode),
             propose_user_prompt(&context),
         );
-        let mut usage: Option<Usage> = None;
         let mut last_words = String::new();
         // A small model asks the person as an easy way out: the first question is answered with the request once.
         let mut challenged = false;
@@ -129,22 +120,11 @@ impl Worker {
             let turn = match self.model.stream_chat(propose_loop.messages(), &tools, agent_controller_core::propose::tool_choice(json_content_mode)).await {
                 Ok(turn) => turn,
                 Err(error) => {
-                    self.report_propose_terminal("failed", "the model endpoint failed before a proposal was written", "model_endpoint_failed", &usage).await.ok();
+                    self.report_propose_terminal("failed", "the model endpoint failed before a proposal was written", "model_endpoint_failed").await.ok();
                     return Err(error);
                 }
             };
-            // Tokens add up across rounds when the endpoint reports them per round.
-            if let Some(reported) = turn.usage {
-                let total = usage.get_or_insert(Usage { prompt_tokens: None, completion_tokens: None, total_tokens: None });
-                let add = |sum: &mut Option<u64>, value: Option<u64>| {
-                    if let Some(value) = value {
-                        *sum = Some(sum.unwrap_or(0) + value);
-                    }
-                };
-                add(&mut total.prompt_tokens, reported.prompt_tokens);
-                add(&mut total.completion_tokens, reported.completion_tokens);
-                add(&mut total.total_tokens, reported.total_tokens);
-            }
+            self.record_model_response("propose", turn.usage.as_ref()).await?;
             // What the model wrote is kept, cut to a readable length: a run that ends without a proposal
             // must be able to say what it wrote instead.
             if !turn.text.trim().is_empty() {
@@ -158,7 +138,7 @@ impl Worker {
                     continue;
                 }
                 let summary = if last_words.is_empty() { "the model wrote no proposal".to_owned() } else { format!("the model wrote no proposal; its last words: {last_words}") };
-                self.report_propose_terminal("failed", &summary, "no_proposal", &usage).await.ok();
+                self.report_propose_terminal("failed", &summary, "no_proposal").await.ok();
                 self.emit(HarnessEvent::Finished { outcome: "no_proposal".into() });
                 bail!("the model wrote no proposal");
             }
@@ -230,7 +210,7 @@ impl Worker {
                                         self.emit(HarnessEvent::ProposeSubmission { outcome: outcome.clone(), attempt, problems: problems.clone(), merge_request_id: merge_request_id.clone() });
                                         match outcome.as_str() {
                                             "created" => {
-                                                self.report_propose_terminal("completed", "the proposal was written and its draft merge request opened", "proposal_created", &usage).await?;
+                                                self.report_propose_terminal("completed", "the proposal was written and its draft merge request opened", "proposal_created").await?;
                                                 self.emit(HarnessEvent::Finished { outcome: "proposal_created".into() });
                                                 return Ok(());
                                             }
@@ -260,7 +240,7 @@ impl Worker {
                 propose_loop.append_tool_result(&call.id, &call.name, content);
             }
         }
-        self.report_propose_terminal("failed", &format!("no proposal was written within {} rounds", agent_controller_core::propose::MAX_ROUNDS), "no_proposal", &usage).await.ok();
+        self.report_propose_terminal("failed", &format!("no proposal was written within {} rounds", agent_controller_core::propose::MAX_ROUNDS), "no_proposal").await.ok();
         self.emit(HarnessEvent::Finished { outcome: "no_proposal".into() });
         bail!("no proposal was written within {} rounds", agent_controller_core::propose::MAX_ROUNDS)
     }
@@ -289,6 +269,14 @@ mod tests {
     /// A platform stand-in: the propose tools, plus write tools the worker must never reach.
     /// `submissions` is what `submit_proposal` answers, one per call.
     async fn platform(submissions: Vec<Value>) -> (SocketAddr, Calls) {
+        platform_impl(submissions, false).await
+    }
+
+    async fn platform_with_usage_ack_loss(submissions: Vec<Value>) -> (SocketAddr, Calls) {
+        platform_impl(submissions, true).await
+    }
+
+    async fn platform_impl(submissions: Vec<Value>, lose_first_usage_ack: bool) -> (SocketAddr, Calls) {
         let calls: Calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
         let submissions = Arc::new(submissions);
@@ -306,6 +294,7 @@ mod tests {
                     tool("propose_file_change", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
                     tool("open_merge_request", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
                     tool("transition_agent_run", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
+                    tool("record_agent_run_usage", json!({"repo_id": {"type": "string"}, "run_id": {"type": "string"}, "request_key": {"type": "string"}, "origin": {"type": "string"}, "input_tokens": {"type": "integer"}, "output_tokens": {"type": "integer"}}), &["repo_id", "run_id", "request_key", "origin"]),
                 ]}),
                 "tools/call" => {
                     let name = body["params"]["name"].as_str().unwrap_or("").to_owned();
@@ -315,12 +304,16 @@ mod tests {
                         seen.push((name.clone(), arguments));
                         seen.iter().filter(|(n, _)| n == "submit_proposal").count()
                     };
+                    if name == "record_agent_run_usage" && lose_first_usage_ack && test_lock(&seen).iter().filter(|(n, _)| n == "record_agent_run_usage").count() == 1 {
+                        return ("application/json", vec![("Mcp-Session-Id", "test-session".to_owned())], "not a JSON-RPC acknowledgement after usage was durably recorded".to_owned());
+                    }
                     match name.as_str() {
                         "get_proposal_context" => json!({"structuredContent": context()}),
                         "get_file_content" => json!({"structuredContent": {"path": "seed.txt", "content": "seed"}}),
                         "allocate_requirement_ids" => json!({"structuredContent": {"ids": ["REQ-TST-001"]}}),
                         "submit_proposal" => json!({"structuredContent": submissions.get(submitted - 1).or_else(|| submissions.last()).cloned().unwrap_or(json!({"outcome": "created"}))}),
                         "request_proposal_input" => json!({"structuredContent": {"event_id": "e-1", "run_outcome": "needs_input"}}),
+                        "record_agent_run_usage" => json!({"structuredContent": {"created": false}}),
                         _ => json!({"structuredContent": {}}),
                     }
                 }
@@ -354,6 +347,40 @@ mod tests {
             ("text/event-stream", vec![], format!("data: {delta}\n\n{usage_chunk}data: [DONE]\n\n"))
         })
         .await;
+        (address, requests)
+    }
+
+    async fn scripted_model_with_usage(turns: Vec<Result<&'static str, (&'static str, Value)>>, usage: Vec<Option<(u64, u64)>>, platform_calls: Option<Calls>) -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
+        let usage = usage.into_iter().map(|counters| counters.map(|(input, output)| json!({"prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output}))).collect();
+        scripted_model_with_usage_payloads(turns, usage, platform_calls).await
+    }
+
+    async fn scripted_model_with_usage_payloads(turns: Vec<Result<&'static str, (&'static str, Value)>>, usage: Vec<Option<Value>>, platform_calls: Option<Calls>) -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let record = requests.clone();
+        let turns = Arc::new(turns);
+        let usage = Arc::new(usage);
+        let address = serve(move |_path, mut body| {
+            let index = {
+                if let Some(calls) = &platform_calls {
+                    if let Some(fields) = body.as_object_mut() {
+                        fields.insert("_usage_reports_before_request".into(), json!(test_lock(calls).iter().filter(|(name, _)| name == "record_agent_run_usage").count()));
+                    }
+                }
+                let mut requests = test_lock(&record);
+                requests.push(body);
+                requests.len() - 1
+            };
+            let Some(turn) = turns.get(index).or_else(|| turns.last()) else {
+                return ("text/event-stream", vec![], "data: [DONE]\n\n".to_owned());
+            };
+            let delta = match turn {
+                Ok(text) => json!({"choices": [{"delta": {"content": text}}]}),
+                Err((name, arguments)) => json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": format!("call_{index}"), "function": {"name": name, "arguments": arguments.to_string()}}]}}]}),
+            };
+            let usage_chunk = usage.get(index).and_then(Option::as_ref).map(|usage| format!("data: {}\n\n", json!({"choices": [], "usage": usage}))).unwrap_or_default();
+            ("text/event-stream", vec![], format!("data: {delta}\n\n{usage_chunk}data: [DONE]\n\n"))
+        }).await;
         (address, requests)
     }
 
@@ -449,11 +476,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_propose_response_is_recorded_before_the_next_request_and_terminal_sums_them() -> anyhow::Result<()> {
+        let (mcp, calls) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": []})]).await;
+        let (model, requests) = scripted_model_with_usage(
+            vec![
+                Err(("mcp__get_file_content", json!({"path": "seed.txt"}))),
+                Err(("mcp__allocate_requirement_ids", json!({"prefix": "REQ-TST", "count": 1}))),
+                Err(("mcp__submit_proposal", a_submission())),
+            ],
+            vec![Some((7, 3)), Some((11, 5)), Some((13, 2))],
+            Some(calls.clone()),
+        ).await;
+        run(config(model, mcp)).await.0?;
+
+        let reports = arguments_of(&calls, "record_agent_run_usage");
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(Value::as_i64), args.get("output_tokens").and_then(Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5)), (Some(13), Some(2))]);
+        assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1), Some(2)]);
+        assert_eq!(reports.iter().filter_map(|args| args.get("request_key").and_then(Value::as_str)).collect::<std::collections::HashSet<_>>().len(), 3);
+        let end = terminal(&calls).context("terminal transition")?;
+        assert_eq!((end.get("input_tokens").and_then(Value::as_i64), end.get("output_tokens").and_then(Value::as_i64)), (Some(31), Some(10)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_usage_ack_retries_same_key_without_repeating_paid_request() -> anyhow::Result<()> {
+        let (mcp, calls) = platform_with_usage_ack_loss(vec![json!({"outcome": "created", "attempt": 1, "problems": []})]).await;
+        let (model, requests) = scripted_model_with_usage(vec![Err(("mcp__submit_proposal", a_submission()))], vec![Some((7, 3))], None).await;
+        run(config(model, mcp)).await.0?;
+        let reports = arguments_of(&calls, "record_agent_run_usage");
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports.first(), reports.get(1));
+        assert_eq!(test_lock(&requests).len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_usage_is_unknown_while_terminal_totals_sum_known_responses() -> anyhow::Result<()> {
+        let (mcp, calls) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": []})]).await;
+        let (model, requests) = scripted_model_with_usage_payloads(
+            vec![
+                Err(("mcp__get_file_content", json!({"path": "seed.txt"}))),
+                Err(("mcp__allocate_requirement_ids", json!({"prefix": "REQ-TST", "count": 1}))),
+                Err(("mcp__submit_proposal", a_submission())),
+            ],
+            vec![
+                Some(json!({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10})),
+                Some(json!({"prompt_tokens": 11, "total_tokens": 16})),
+                Some(json!({"prompt_tokens": 13, "completion_tokens": 2, "total_tokens": 15})),
+            ],
+            Some(calls.clone()),
+        ).await;
+        run(config(model, mcp)).await.0?;
+        let reports = arguments_of(&calls, "record_agent_run_usage");
+        assert_eq!(reports.len(), 3);
+        let unknown = reports.get(1).context("second response report")?;
+        assert!(unknown.get("input_tokens").is_none() && unknown.get("output_tokens").is_none());
+        let end = terminal(&calls).context("terminal transition")?;
+        assert_eq!((end.get("input_tokens").and_then(Value::as_i64), end.get("output_tokens").and_then(Value::as_i64)), (Some(20), Some(5)));
+        let requests = test_lock(&requests);
+        assert_eq!(requests.iter().map(|body| body.get("_usage_reports_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1), Some(2)]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_model_that_reports_no_tokens_leaves_them_unknown_and_not_zero() {
         let (mcp, calls) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": []})]).await;
         let (model, _) = scripted_model(vec![Err(("mcp__submit_proposal", a_submission()))], None).await;
         let (result, _) = run(config(model, mcp)).await;
         result.unwrap();
+        let unknown = arguments_of(&calls, "record_agent_run_usage");
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown.first().is_some_and(|report| report.get("input_tokens").is_none() && report.get("output_tokens").is_none()));
         let end = terminal(&calls).unwrap();
         assert!(end.get("input_tokens").is_none() && end.get("output_tokens").is_none() && end.get("usage_source").is_none(), "unknown usage is absent, never 0: {end}");
     }

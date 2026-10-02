@@ -423,6 +423,24 @@ struct Usage {
     total_tokens: Option<u64>,
 }
 
+#[cfg(test)]
+fn test_lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn accumulate_usage(total: &mut Option<Usage>, reported: Option<&Usage>) {
+    let Some((input, output)) = reported.and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens)) else {
+        return;
+    };
+    let sum = total.get_or_insert(Usage { prompt_tokens: Some(0), completion_tokens: Some(0), total_tokens: Some(0) });
+    sum.prompt_tokens = sum.prompt_tokens.and_then(|value| value.checked_add(input));
+    sum.completion_tokens = sum.completion_tokens.and_then(|value| value.checked_add(output));
+    sum.total_tokens = sum.total_tokens.and_then(|value| value.checked_add(input.checked_add(output)?));
+}
+
 #[derive(Debug)]
 struct ToolCall {
     id: String,
@@ -1246,6 +1264,8 @@ pub struct Worker {
     /// checkpoint, so the platform can tell which state of a chain went furthest.
     check_rank: std::sync::atomic::AtomicUsize,
     check_tiers: std::sync::atomic::AtomicUsize,
+    terminal_usage: Option<(u64, u64)>,
+    known_usage_count: u64,
     /// Where the milestones of this attempt go to be sent to the platform (task 5.1); `None` until the relay starts.
     events_tx: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     events_relay: Option<tokio::task::JoinHandle<()>>,
@@ -1271,6 +1291,8 @@ impl Worker {
             previous_failure: None,
             check_rank: std::sync::atomic::AtomicUsize::new(0),
             check_tiers: std::sync::atomic::AtomicUsize::new(0),
+            terminal_usage: Some((0, 0)),
+            known_usage_count: 0,
             events_tx: None,
             events_relay: None,
             #[cfg(test)]
@@ -1590,12 +1612,63 @@ impl Worker {
     async fn report_terminal_with(&mut self, status: &str, summary: &str, outcome: &str, failure: Option<(&str, Value)>) -> Result<()> {
         // The run ends with this call and its grant goes with it: what the attempt did is sent first.
         self.flush_events().await;
-        let arguments = terminal_arguments(&self.config.repository_id, &self.config.agent_run_id, status, summary, outcome, failure);
+        let mut arguments = terminal_arguments(&self.config.repository_id, &self.config.agent_run_id, status, summary, outcome, failure);
+        self.add_terminal_usage(&mut arguments);
         self.mcp
             .call("mcp__transition_agent_run", arguments)
             .await
             .map(|_| ())
             .context("report terminal managed worker outcome")
+    }
+
+    async fn record_model_response(&mut self, origin: &str, usage: Option<&Usage>) -> Result<()> {
+        let request_key = format!("{}:{}", self.config.agent_run_id, uuid::Uuid::new_v4());
+        let known = usage
+            .and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens))
+            .and_then(|(input, output)| Some((i64::try_from(input).ok()?, i64::try_from(output).ok()?)));
+        let mut arguments = json!({
+            "repo_id": self.config.repository_id,
+            "run_id": self.config.agent_run_id,
+            "request_key": request_key,
+            "origin": origin,
+        });
+        if let Some((input, output)) = known {
+            let fields = arguments.as_object_mut().context("usage report arguments are not an object")?;
+            fields.insert("input_tokens".into(), json!(input));
+            fields.insert("output_tokens".into(), json!(output));
+        }
+        let mut last_error = None;
+        for _ in 0..2 {
+            match self.mcp.call("mcp__record_agent_run_usage", arguments.clone()).await {
+                Ok(_) => {
+                    if let Some((input, output)) = known {
+                        self.known_usage_count = self.known_usage_count.saturating_add(1);
+                        self.terminal_usage = self.terminal_usage.and_then(|(sum_input, sum_output)| {
+                            sum_input.checked_add(input as u64).zip(sum_output.checked_add(output as u64))
+                        });
+                    }
+                    return Ok(());
+                }
+                Err(error) => last_error = Some(error),
+            }
+            tokio::task::yield_now().await;
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("usage report was not acknowledged")))
+            .context("persist model response usage before the next request")
+    }
+
+    fn add_terminal_usage(&self, arguments: &mut Value) {
+        if self.known_usage_count == 0 {
+            return;
+        }
+        if let Some((input, output)) = self.terminal_usage
+            && let (Ok(input), Ok(output)) = (i64::try_from(input), i64::try_from(output))
+            && let Some(fields) = arguments.as_object_mut()
+        {
+            fields.insert("input_tokens".into(), json!(input));
+            fields.insert("output_tokens".into(), json!(output));
+            fields.insert("usage_source".into(), json!("model-endpoint"));
+        }
     }
 
     async fn prepare_checkout(&self) -> Result<()> {
@@ -2382,7 +2455,8 @@ impl CodingStages<'_> {
         let mut asked = self.messages.clone();
         asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
         let turn = self.worker.model.stream_chat(&asked, &[], None).await?;
-        self.total_usage = turn.usage.or(self.total_usage.take());
+        self.worker.record_model_response("coding-plan", turn.usage.as_ref()).await?;
+        accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
         if !turn.text.is_empty() {
             self.worker.emit(HarnessEvent::ModelText { text: turn.text.clone() });
         }
@@ -2589,12 +2663,13 @@ impl CodingStages<'_> {
                 self.worker.emit(HarnessEvent::ToolHistoryTrimmed { results: cut, chars: freed });
             }
             let turn = self.worker.model.stream_chat(&self.messages, &self.offered_tools(), None).await?;
+            self.worker.record_model_response("coding-edit", turn.usage.as_ref()).await?;
+            accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
             if !turn.text.is_empty() {
                 self.worker.emit(HarnessEvent::ModelText {
                     text: turn.text.clone(),
                 });
             }
-            self.total_usage = turn.usage.or(self.total_usage.take());
             last_text = turn.text.clone();
             let assistant_tool_calls = turn
                 .tool_calls
@@ -2724,7 +2799,7 @@ mod tests {
     use super::{
         terminal_failure_report, attempt_failure_of, classify_failed_check, tail, terminal_arguments, AttemptFailure, CodingStages, EditSignals, PreviousFailure, NEEDS_DECOMPOSITION,
         bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
-        parse_command, parse_ollama_json_tool_call, truncate, worker_mcp_tool_allowed, ModelToolCallMode,
+        parse_command, parse_ollama_json_tool_call, test_lock, truncate, worker_mcp_tool_allowed, ModelToolCallMode,
         OpenAiCompatibleAdapter, Worker, WorkerConfig, WorkerMode,
     };
     use std::{
@@ -2935,6 +3010,45 @@ mod tests {
         Worker::new(config).unwrap()
     }
 
+    /// Coding-stage fixtures use a reachable ledger while exercising the real worker call path.
+    fn test_usage_platform_url() -> String {
+        use std::io::{Read, Write};
+        static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        URL.get_or_init(|| {
+            let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+                return "http://127.0.0.1:9".into();
+            };
+            let url = listener.local_addr().map_or_else(|_| "http://127.0.0.1:9".to_owned(), |address| format!("http://{address}"));
+            std::thread::spawn(move || {
+                for connection in listener.incoming() {
+                    let Ok(mut socket) = connection else { break };
+                    let mut bytes = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let request = loop {
+                        let Ok(read) = socket.read(&mut chunk) else { break None };
+                        if read == 0 { break None }
+                        bytes.extend_from_slice(&chunk[..read]);
+                        let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else { continue };
+                        let header = String::from_utf8_lossy(bytes.get(..end).unwrap_or_default()).to_lowercase();
+                        let length = header.lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0);
+                        if bytes.len() >= end + 4 + length {
+                            break bytes.get(end + 4..).and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok());
+                        }
+                    };
+                    let Some(request) = request else { continue };
+                    let result = match request.get("method").and_then(serde_json::Value::as_str) {
+                        Some("initialize") => json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
+                        _ => json!({"structuredContent": {"created": true}}),
+                    };
+                    let reply = json!({"jsonrpc": "2.0", "id": request.get("id"), "result": result}).to_string();
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: test-session\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+                    let _ = socket.write_all(response.as_bytes());
+                }
+            });
+            url
+        }).clone()
+    }
+
     fn worker_with_check_stages(
         workspace: PathBuf,
         proof_stages: Vec<Vec<String>>,
@@ -2946,7 +3060,7 @@ mod tests {
             agent_run_id: "run".into(),
             agent_task_id: "task".into(),
             repository_change_id: "change".into(),
-            platform_url: "https://platform".into(),
+            platform_url: test_usage_platform_url(),
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
@@ -3018,6 +3132,26 @@ mod tests {
 
     fn stage_of(name: &str, kind: agent_controller_core::ProcessStageKind, skills: &[&str]) -> agent_controller_core::ProcessStage {
         agent_controller_core::ProcessStage { name: name.into(), kind, skills: skills.iter().map(|s| s.to_string()).collect(), tools: Vec::new(), variants: Default::default(), notes: Default::default() }
+    }
+
+    #[tokio::test]
+    async fn coding_plan_and_edit_responses_are_each_recorded_before_the_next_request() -> anyhow::Result<()> {
+        let (platform, calls) = mock_platform_answering(json!({})).await;
+        let (model_url, _, requests) = mock_model_recording_observing_usage(vec!["not a structured plan".into(), "edits complete".into()], vec![Some((7, 3)), Some((11, 5))], Some(calls.clone())).await;
+        let mut worker = evidence_worker(PathBuf::from("unused-coding-usage-test"), &model_url);
+        worker.config.platform_url = platform;
+        worker.mcp = super::McpBridge::new(&worker.config)?;
+        let mut host = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        assert!(host.plan_stage().await.is_err(), "the invalid plan ends that stage after its usage is saved");
+        host.tool_loop().await?;
+        assert_eq!(host.total_usage.as_ref().and_then(|usage| usage.prompt_tokens), Some(18));
+        assert_eq!(host.total_usage.as_ref().and_then(|usage| usage.completion_tokens), Some(8));
+        let reports = test_lock(&calls).iter().filter(|call| call.get("name").and_then(serde_json::Value::as_str) == Some("record_agent_run_usage")).filter_map(|call| call.get("arguments").cloned()).collect::<Vec<_>>();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports.iter().map(|args| args.get("origin").and_then(serde_json::Value::as_str)).collect::<Vec<_>>(), vec![Some("coding-plan"), Some("coding-edit")]);
+        assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(serde_json::Value::as_i64), args.get("output_tokens").and_then(serde_json::Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5))]);
+        assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(serde_json::Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
+        Ok(())
     }
 
     /// REQ-ACI-018: the `verify` primitive is the worker's own check, run through
@@ -3177,6 +3311,14 @@ mod tests {
 
     /// [`mock_model`] that also keeps the body of every request it got.
     async fn mock_model_recording(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        mock_model_recording_with_usage(replies, Vec::new()).await
+    }
+
+    async fn mock_model_recording_with_usage(replies: Vec<String>, usage: Vec<Option<(u64, u64)>>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        mock_model_recording_observing_usage(replies, usage, None).await
+    }
+
+    async fn mock_model_recording_observing_usage(replies: Vec<String>, usage: Vec<Option<(u64, u64)>>, platform_calls: Option<std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use tokio::io::AsyncReadExt;
         let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = bodies.clone();
@@ -3185,7 +3327,7 @@ mod tests {
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = hits.clone();
         tokio::spawn(async move {
-            for reply in replies {
+            for (index, reply) in replies.into_iter().enumerate() {
                 let Ok((mut socket, _)) = listener.accept().await else { return };
                 // Read the whole request (headers, then the body its Content-Length announces).
                 let mut request = Vec::new();
@@ -3202,6 +3344,11 @@ mod tests {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Some(start) = request.windows(4).position(|w| w == b"\r\n\r\n") {
                     if let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&request[start + 4..]) {
+                        if let Some(calls) = &platform_calls {
+                            if let Some(fields) = body.as_object_mut() {
+                                fields.insert("_usage_reports_before_request".into(), json!(test_lock(calls).iter().filter(|call| call.get("name").and_then(serde_json::Value::as_str) == Some("record_agent_run_usage")).count()));
+                            }
+                        }
                         // The key the request was sent under, so a test can tell whose credential a call used.
                         let head = String::from_utf8_lossy(&request[..start]).to_string();
                         let key = head.lines().find_map(|l| l.to_lowercase().starts_with("authorization:").then(|| l["authorization:".len()..].trim().to_owned()));
@@ -3214,7 +3361,8 @@ mod tests {
                     Ok(delta) if delta.get("tool_calls").is_some() => delta,
                     _ => json!({ "content": reply }),
                 };
-                let body = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta": delta}]}));
+                let usage = usage.get(index).copied().flatten().map(|(input, output)| format!("data: {}\n\n", json!({"choices": [], "usage": {"prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output}}))).unwrap_or_default();
+                let body = format!("data: {}\n\n{usage}data: [DONE]\n\n", json!({"choices":[{"delta": delta}]}));
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
                 let _ = socket.write_all(response.as_bytes()).await;
             }
