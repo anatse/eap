@@ -274,6 +274,24 @@ pub async fn evaluate(state: &AppState, repo_id: RepoId, repository_change_id: U
 }
 
 
+/// The commit a person is asked to accept is the one the change's own provenance names (a commit row and
+/// an MR row for the same task and branch) and its tree differs from its parent's. `evaluate` cannot answer
+/// this: it looks for one provenance row carrying both the commit and the MR, and production writes two.
+async fn exact_commit_has_real_diff(state: &AppState, repo_id: RepoId, repository_change_id: Uuid, commit_sha: &str) -> Result<bool> {
+    let exact_provenance: Option<String> = sqlx::query_scalar(EXACT_IMPLEMENTATION_PROVENANCE_QUERY)
+        .bind(repository_change_id).bind(commit_sha).fetch_optional(&state.db_pool).await
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let Some(oid) = exact_provenance.as_deref().and_then(|sha| Oid::new(sha.to_string()).ok()) else { return Ok(false) };
+    Ok(match state.git_backend.commit_log_page(repo_id, oid.clone(), 1).await {
+        Ok(mut commits) => match commits.pop().and_then(|commit| commit.parents.first().cloned()) {
+            Some(parent) => state.git_backend.diff_tree(repo_id, parent, oid, git::DiffBudget::new(0)).await
+                .map(|diff| !diff.files.is_empty()).unwrap_or(false),
+            None => false,
+        },
+        Err(_) => false,
+    })
+}
+
 async fn evaluate_spec_human_acceptance(
     state: &AppState,
     repo_id: RepoId,
@@ -282,20 +300,7 @@ async fn evaluate_spec_human_acceptance(
 ) -> Result<AcceptanceVerdict> {
     let mut missing = Vec::new();
     let commit_sha = target.commit_sha.trim();
-    let exact_provenance: Option<String> = sqlx::query_scalar(EXACT_IMPLEMENTATION_PROVENANCE_QUERY)
-        .bind(repository_change_id).bind(commit_sha).fetch_optional(&state.db_pool).await
-        .map_err(|e| Error::Other(e.to_string()))?;
-    let commit = exact_provenance.as_deref().and_then(|sha| Oid::new(sha.to_string()).ok());
-    let real_diff = if let Some(oid) = commit {
-        match state.git_backend.commit_log_page(repo_id, oid.clone(), 1).await {
-            Ok(mut commits) => match commits.pop().and_then(|commit| commit.parents.first().cloned()) {
-                Some(parent) => state.git_backend.diff_tree(repo_id, parent, oid, git::DiffBudget::new(0)).await
-                    .map(|diff| !diff.files.is_empty()).unwrap_or(false),
-                None => false,
-            },
-            Err(_) => false,
-        }
-    } else { false };
+    let real_diff = exact_commit_has_real_diff(state, repo_id, repository_change_id, commit_sha).await?;
     if !real_diff { missing.push(AcceptanceItem::RealCodeDiff); }
 
     let merged_mr = sqlx::query_scalar::<_, bool>(
@@ -356,7 +361,7 @@ pub async fn evaluate_human_acceptance(
     let mut verdict = evaluate(state, repo_id, repository_change_id, Some(session_id)).await?;
     verdict.missing.retain(|item| !matches!(
         item,
-        AcceptanceItem::Archived | AcceptanceItem::DevEvidence | AcceptanceItem::ChecksGreen | AcceptanceItem::ReviewResolved
+        AcceptanceItem::Archived | AcceptanceItem::DevEvidence | AcceptanceItem::ChecksGreen | AcceptanceItem::ReviewResolved | AcceptanceItem::RealCodeDiff
     ));
     let mut add_missing = |item| {
         if !verdict.missing.contains(&item) {
@@ -373,15 +378,7 @@ pub async fn evaluate_human_acceptance(
         add_missing(AcceptanceItem::GeneratedProposal);
     }
 
-    let exact_provenance: Option<String> = sqlx::query_scalar(
-        EXACT_IMPLEMENTATION_PROVENANCE_QUERY,
-    )
-    .bind(repository_change_id)
-    .bind(target.commit_sha.trim())
-    .fetch_optional(&state.db_pool)
-    .await
-    .map_err(|e| common::Error::Other(e.to_string()))?;
-    if exact_provenance.is_none() {
+    if !exact_commit_has_real_diff(state, repo_id, repository_change_id, target.commit_sha.trim()).await? {
         add_missing(AcceptanceItem::RealCodeDiff);
     }
 
@@ -869,6 +866,90 @@ mod tests {
         let accepted_commit: Option<String> = sqlx::query_scalar(EXACT_IMPLEMENTATION_PROVENANCE_QUERY)
             .bind(change_id).bind(commit_sha).fetch_optional(&pool).await.unwrap();
         assert_eq!(accepted_commit.as_deref(), Some(commit_sha), "acceptance must recognize the same paired commit and MR");
+    }
+
+    /// REQ-AIP-007 / REQ-AIP-010, task 6.2: human acceptance of a change is allowed only when every fact
+    /// is there. A complete change (durable chat, the approved intent and spec versions, a merged scope
+    /// with a real code diff, a green check on the exact commit, a Dev deployment that observed that
+    /// commit, no unresolved blocking review item) is accepted; when one fact is taken away, acceptance
+    /// names exactly that fact. The change is built the way production writes it: the commit and the MR
+    /// are two provenance rows.
+    #[tokio::test]
+    async fn human_acceptance_needs_every_fact_and_names_the_one_that_is_missing() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = mvp_test_state(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let repo_id = create_test_repo(&state, &format!("acceptance-gate-{}", Uuid::new_v4().simple())).await;
+        let seed = push_files(&state, repo_id, &[("README.md", "seed\n")]).await;
+        let sha = seed.to_string();
+
+        let tree = state.git_backend.write_tree_with_files(repo_id, seed.clone(), &[FileOp::Write { path: "src/lib.rs".to_string(), mode: FileMode::Regular, content: b"pub fn done() {}\n".to_vec() }]).await.unwrap();
+        let commit = state.git_backend.create_commit(repo_id, tree, std::slice::from_ref(&seed), Signature { name: "alice".to_string(), email: "alice@platform.invalid".to_string() }, "implement").await.unwrap();
+        let branch = "agent/acceptance-gate";
+        state.git_backend.update_ref(repo_id, &format!("refs/heads/{branch}"), Oid::new("0".repeat(40)).unwrap(), commit.clone()).await.unwrap();
+        let commit_sha = commit.to_string();
+
+        let system_id = Uuid::new_v4();
+        state.organizations.create_organization(common::OrgId::new(system_id), None, "Acceptance Gate Org", common::OrgSlug::new(format!("accept_gate_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(repo_id.as_uuid()).bind(system_id).bind(&sha).execute(&pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, proposal, created_from_sha) VALUES ($1, $2, $3, 'acceptance-gate', 'A real proposal body', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(&sha).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) VALUES ($1, $2, 'gate', 'REQ-GATE-001', 'ADDED', 'A requirement', 'The system MUST do it.', 0)").bind(Uuid::new_v4()).bind(spec_change_id).execute(&pool).await.unwrap();
+        let change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'MERGED')").bind(change_id).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'implementation', 'alice', 'done', $3)").bind(task_id).bind(repo_id.as_uuid()).bind(change_id).execute(&pool).await.unwrap();
+        let implementation_mr = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status, merge_commit_oid) VALUES ($1, $2, $2, 'main', $3, 'Implementation', 'alice', 'merged', $4)").bind(implementation_mr).bind(repo_id.as_uuid()).bind(branch).bind(&commit_sha).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha) VALUES ($1, 'alice', 'agent', 'propose_file_change', $2, $3, $4, $5)").bind(repo_id.as_uuid()).bind(branch).bind(change_id).bind(task_id).bind(&commit_sha).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'alice', 'agent', 'open_merge_request', $2, $3, $4, $5)").bind(repo_id.as_uuid()).bind(implementation_mr.to_string()).bind(change_id).bind(task_id).bind(implementation_mr).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO mr_status_check (repo_id, sha, context, status, conclusion) VALUES ($1, $2, 'ci/build', 'completed', 'success')").bind(repo_id.as_uuid()).bind(&commit_sha).execute(&pool).await.unwrap();
+
+        let proposal_mr = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1, $2, $2, 'main', 'agent/acceptance-gate-proposal', 'Proposal', 'alice', 'merged')").bind(proposal_mr).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let plan_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_execution_plan (id, spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha) VALUES ($1, $2, $3, $4, $4, $4)").bind(plan_id).bind(spec_change_id).bind(proposal_mr).bind(&sha).execute(&pool).await.unwrap();
+        let lease_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO environment_verification_lease (id, repo_id, scope_key, holder_change, fencing_epoch, status, deadline_at) VALUES ($1, $2, 'dev', 'acceptance-gate', 1, 'released', now() + interval '1 hour')").bind(lease_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let dev_id = Uuid::new_v4();
+        let versions = serde_json::json!({ "service_sha": commit_sha });
+        sqlx::query("INSERT INTO dev_verification_session (id, execution_plan_id, repo_id, environment, lease_id, operation_id, desired_parameters, desired_versions, actual_versions, status) VALUES ($1, $2, $3, 'dev', $4, 'op-1', '{}'::jsonb, $5, $5, 'succeeded')").bind(dev_id).bind(plan_id).bind(repo_id.as_uuid()).bind(lease_id).bind(&versions).execute(&pool).await.unwrap();
+
+        let new_session = |intent: &str, spec: &str| metadata::NewConversationSession { repo_id, subject: "alice".to_string(), title: Some("acceptance gate".to_string()), mode: metadata::ConversationMode::Intent, intent_sha: Some(intent.to_string()), spec_sha: Some(spec.to_string()) };
+        let session = state.conversations.create_session(new_session(&sha, &sha)).await.unwrap();
+        state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "first".to_string(), kind: "message".to_string(), actor_subject: "alice".to_string(), payload: serde_json::json!({ "text": "build it" }) }).await.unwrap();
+        let silent_session = state.conversations.create_session(new_session(&sha, &sha)).await.unwrap();
+
+        let target = |session_id: Uuid, intent: &str, spec: &str| HumanAcceptanceRequest { conversation_session_id: Some(session_id), intent_sha: Some(intent.to_string()), spec_sha: Some(spec.to_string()), commit_sha: commit_sha.clone(), client_event_id: "accept".to_string() };
+        let missing = |verdict: AcceptanceVerdict| verdict.missing;
+
+        let complete = evaluate_human_acceptance(&state, repo_id, change_id, &target(session.id, &sha, &sha)).await.unwrap();
+        assert!(complete.accepted(), "a change with every fact must be accepted: missing = {:?}", complete.missing);
+
+        // One fact taken away at a time; each case must name exactly that fact.
+        assert_eq!(missing(evaluate_human_acceptance(&state, repo_id, change_id, &target(silent_session.id, &sha, &sha)).await.unwrap()), vec![AcceptanceItem::DurableChat], "a conversation with no events is no durable chat");
+        assert_eq!(missing(evaluate_human_acceptance(&state, repo_id, change_id, &target(session.id, "another-intent", &sha)).await.unwrap()), vec![AcceptanceItem::IntentVersion], "an intent version other than the session's");
+        assert_eq!(missing(evaluate_human_acceptance(&state, repo_id, change_id, &target(session.id, &sha, "another-spec")).await.unwrap()), vec![AcceptanceItem::GeneratedProposal], "a spec version other than the session's");
+
+        sqlx::query("UPDATE mr_status_check SET conclusion = 'failure' WHERE repo_id = $1 AND sha = $2").bind(repo_id.as_uuid()).bind(&commit_sha).execute(&pool).await.unwrap();
+        assert_eq!(missing(evaluate_human_acceptance(&state, repo_id, change_id, &target(session.id, &sha, &sha)).await.unwrap()), vec![AcceptanceItem::ChecksGreen], "a failed check on the commit");
+        sqlx::query("UPDATE mr_status_check SET conclusion = 'success' WHERE repo_id = $1 AND sha = $2").bind(repo_id.as_uuid()).bind(&commit_sha).execute(&pool).await.unwrap();
+
+        sqlx::query("UPDATE dev_verification_session SET actual_versions = $2 WHERE id = $1").bind(dev_id).bind(serde_json::json!({ "service_sha": sha })).execute(&pool).await.unwrap();
+        assert_eq!(missing(evaluate_human_acceptance(&state, repo_id, change_id, &target(session.id, &sha, &sha)).await.unwrap()), vec![AcceptanceItem::DevEvidence], "a Dev deployment that observed another version");
+        sqlx::query("UPDATE dev_verification_session SET actual_versions = $2 WHERE id = $1").bind(dev_id).bind(&versions).execute(&pool).await.unwrap();
+
+        sqlx::query("INSERT INTO commit_comment (repo_id, sha, author_subject, body, mr_id, category, severity, review_state) VALUES ($1, NULL, 'bob', 'this is wrong', $2, 'issue', 'blocking', 'open')").bind(repo_id.as_uuid()).bind(implementation_mr).execute(&pool).await.unwrap();
+        assert_eq!(missing(evaluate_human_acceptance(&state, repo_id, change_id, &target(session.id, &sha, &sha)).await.unwrap()), vec![AcceptanceItem::ReviewResolved], "an unresolved blocking review item");
+        sqlx::query("UPDATE commit_comment SET review_state = 'resolved' WHERE mr_id = $1").bind(implementation_mr).execute(&pool).await.unwrap();
+
+        sqlx::query("UPDATE repository_change SET status = 'IN_PROGRESS' WHERE id = $1").bind(change_id).execute(&pool).await.unwrap();
+        assert_eq!(missing(evaluate_human_acceptance(&state, repo_id, change_id, &target(session.id, &sha, &sha)).await.unwrap()), vec![AcceptanceItem::MergedScope], "a scope that is not merged");
+        sqlx::query("UPDATE repository_change SET status = 'MERGED' WHERE id = $1").bind(change_id).execute(&pool).await.unwrap();
+
+        sqlx::query("DELETE FROM agent_provenance WHERE repository_change_id = $1 AND action = 'propose_file_change'").bind(change_id).execute(&pool).await.unwrap();
+        let without_commit = missing(evaluate_human_acceptance(&state, repo_id, change_id, &target(session.id, &sha, &sha)).await.unwrap());
+        assert!(without_commit.contains(&AcceptanceItem::RealCodeDiff), "a commit with no provenance is not a real code diff: {without_commit:?}");
     }
 
     /// REQ-AIP-009's own "Транспорт работает, а coding harness отключён"
