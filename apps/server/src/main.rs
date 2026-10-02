@@ -60,6 +60,7 @@ mod deployment_secrets;
 mod agent_run_feedback;
 mod agent_run_path_policy;
 mod agent_run_action_budget;
+mod rework_limit;
 mod history;
 mod hooks;
 mod indexer;
@@ -288,7 +289,7 @@ async fn build_state(
     let checkpoints: Arc<dyn CheckpointRepository> = Arc::new(PostgresCheckpointRepository::new(db_pool.clone()));
     let external_operations: Arc<dyn ExternalOperationRepository> = Arc::new(PostgresExternalOperationRepository::new(db_pool.clone()));
     let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(PostgresCommitIndexRepository::new(db_pool.clone()));
-    let check_runs: Arc<dyn CheckRunRepository> = Arc::new(PostgresCheckRunRepository::new(db_pool.clone()));
+    let check_runs: Arc<dyn CheckRunRepository> = Arc::new(rework::ReworkOnFailure::new(Arc::new(PostgresCheckRunRepository::new(db_pool.clone())), db_pool.clone(), agent_tasks.clone()));
     let commit_comments: Arc<dyn CommitCommentRepository> = Arc::new(PostgresCommitCommentRepository::new(db_pool.clone()));
     let task_references: Arc<dyn TaskReferenceRepository> = Arc::new(PostgresTaskReferenceRepository::new(db_pool.clone()));
     let task_tracker: Arc<dyn TaskTrackerConnector> = Arc::new(HttpTaskTrackerConnector::new(task_tracker_url));
@@ -1361,6 +1362,10 @@ fn build_app(state: AppState) -> Router {
             get(agent_run_path_policy::get_effective_policy)
                 .put(agent_run_path_policy::set_repo_policy)
                 .delete(agent_run_path_policy::clear_repo_policy),
+        )
+        .route(
+            "/repos/{id}/rework-limit",
+            get(rework_limit::get_limit).put(rework_limit::set_limit).delete(rework_limit::clear_limit),
         )
         .route(
             "/repos/{id}/agent-run-action-budget",
@@ -2461,6 +2466,9 @@ mod tests {
         RouteSpec { method: "PUT", path: "/repos/{id}/agent-run-path-policy", body: Some(r#"{"allowed_path_globs":["**/src/**"]}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/agent-run-path-policy", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-run-action-budget", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/rework-limit", body: None },
+        RouteSpec { method: "PUT", path: "/repos/{id}/rework-limit", body: Some(r#"{"max_consecutive":3}"#) },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/rework-limit", body: None },
         RouteSpec { method: "PUT", path: "/repos/{id}/agent-run-action-budget", body: Some(r#"{"low_actions":null,"medium_actions":null,"high_actions":null}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/agent-run-action-budget", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/branch-protection-defaults", body: None },
@@ -10799,6 +10807,14 @@ rules:
         assert!(dev["reason"].as_str().unwrap().contains(&"9".repeat(40)) && dev["reason"].as_str().unwrap().contains("code_sha"), "the Dev blocker names the component and both versions: {dev}");
         assert!(!blockers.iter().any(|blocker| blocker["id"] == b.comment.to_string() || blocker["id"] == b.check.to_string() || blocker["id"] == b.session.to_string() || blocker["id"] == b.task_open.to_string()), "no blocker of B in the view of A");
 
+        // The repository's limit stopped the rework tasks of the failing check: that is for a person, and says which check.
+        let (_, without_stop) = view_of(a.change).await;
+        assert!(!without_stop["blockers"].as_array().unwrap().iter().any(|blocker| blocker["kind"] == "rework_limit"), "no stop, no such blocker");
+        sqlx::query("INSERT INTO agent_rework_stop (repo_id, context, source_sha, consecutive) VALUES ($1, 'ci/test', $2, 3)").bind(repo_id.as_uuid()).bind("a".repeat(40)).execute(&pool).await.unwrap();
+        let (_, view_a) = view_of(a.change).await;
+        let stop = view_a["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "rework_limit").unwrap_or_else(|| panic!("no rework_limit blocker: {}", view_a["blockers"])).clone();
+        assert_eq!((stop["id"].as_str(), stop["waiting_on"].as_str()), (Some("ci/test"), Some("person")), "{stop}");
+
         // A presented fix waits for a person; a change of another repository is not found.
         sqlx::query("UPDATE commit_comment SET review_state = 'addressed' WHERE id = $1").bind(a.comment).execute(&pool).await.unwrap();
         let (_, view_a) = view_of(a.change).await;
@@ -10809,6 +10825,68 @@ rules:
         state.metadata.create_repository(other_repo, common::RepoPath::new(format!("chview-other-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
         let (code, _) = get_json_as(&app, Some(&alice), &format!("/repos/{other_repo}/changes/{}/view", a.change)).await;
         assert_eq!(code, StatusCode::NOT_FOUND, "a change is read only through its own repository");
+    }
+
+    /// REQ-AIP-006, task 4.4, decided with the user: a failed check makes a rework task on every path that
+    /// records one (here the repository itself, as the MCP validation and the Dev verification do), and a
+    /// repository bounds how many a check context may breed in a row; the platform stops, says so, and a
+    /// green result starts the count again.
+    #[tokio::test]
+    async fn a_failed_check_makes_rework_on_every_path_and_stops_at_the_repository_limit() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Rework Limit Org", common::OrgSlug::new(format!("rwlimit_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("rwlimit-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "owner", metadata::Role::Owner, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "dev", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let owner = authenticated_as(&pool, "owner").await;
+        let dev = authenticated_as(&pool, "dev").await;
+        let app = build_app(state.clone());
+        let limit_uri = format!("/repos/{repo_id}/rework-limit");
+        let sha = |c: char| common::Oid::new(c.to_string().repeat(40)).unwrap();
+        let record = |context: &'static str, at: common::Oid, conclusion: metadata::CheckConclusion| { let state = state.clone(); async move {
+            state.check_runs.upsert_check_run(repo_id, &at, context, metadata::CheckStatus::Completed, Some(conclusion), serde_json::json!({ "summary": "x" }), None, &[]).await.unwrap()
+        } };
+        let tasks_of = |context: &'static str| { let pool = pool.clone(); async move { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_rework_task WHERE repo_id = $1 AND context = $2").bind(repo_id.as_uuid()).bind(context).fetch_one(&pool).await.unwrap() } };
+
+        // The setting: a default, bounds, and a person with admin standing to change it.
+        let (code, limit) = get_json_as(&app, Some(&dev), &limit_uri).await;
+        assert_eq!((code, limit["max_consecutive"].as_i64(), limit["is_default"].as_bool()), (StatusCode::OK, Some(3), Some(true)), "{limit}");
+        assert_eq!(put_json_as(&app, Some(&owner), &limit_uri, serde_json::json!({ "max_consecutive": 0 })).await.0, StatusCode::BAD_REQUEST, "a limit of none is refused");
+        assert_eq!(put_json_as(&app, Some(&dev), &limit_uri, serde_json::json!({ "max_consecutive": 5 })).await.0, StatusCode::FORBIDDEN, "a developer reads the limit and cannot change it");
+        let (code, limit) = put_json_as(&app, Some(&owner), &limit_uri, serde_json::json!({ "max_consecutive": 2 })).await;
+        assert_eq!((code, limit["max_consecutive"].as_i64(), limit["is_default"].as_bool()), (StatusCode::OK, Some(2), Some(false)), "{limit}");
+
+        // A failure recorded straight on the repository, as the validation tool and the Dev verification do, has a task.
+        record("ci/test", sha('1'), metadata::CheckConclusion::Failure).await;
+        assert_eq!(tasks_of("ci/test").await, 1, "a failed check makes a rework task whatever path recorded it");
+        record("ci/test", sha('1'), metadata::CheckConclusion::Failure).await;
+        assert_eq!(tasks_of("ci/test").await, 1, "the same failure again is not a new one and is not counted twice");
+
+        // The second failure in a row is the last the limit of two allows; the third is stopped and said so.
+        record("ci/test", sha('2'), metadata::CheckConclusion::Failure).await;
+        assert_eq!(tasks_of("ci/test").await, 2);
+        record("ci/test", sha('3'), metadata::CheckConclusion::Failure).await;
+        assert_eq!(tasks_of("ci/test").await, 2, "no task past the repository's limit");
+        record("ci/lint", sha('3'), metadata::CheckConclusion::Failure).await;
+        assert_eq!(tasks_of("ci/lint").await, 1, "another context has its own count");
+        let (_, limit) = get_json_as(&app, Some(&dev), &limit_uri).await;
+        assert_eq!(limit["stopped_contexts"].as_array().unwrap().iter().map(|s| (s["context"].as_str().unwrap(), s["consecutive"].as_i64().unwrap())).collect::<Vec<_>>(), vec![("ci/test", 2)], "{limit}");
+
+        // A green result ends the run of failures: the stop goes and the count starts again.
+        record("ci/test", sha('4'), metadata::CheckConclusion::Success).await;
+        let (_, limit) = get_json_as(&app, Some(&dev), &limit_uri).await;
+        assert!(limit["stopped_contexts"].as_array().unwrap().is_empty(), "{limit}");
+        record("ci/test", sha('5'), metadata::CheckConclusion::Failure).await;
+        assert_eq!(tasks_of("ci/test").await, 3, "after a green result a new failure makes a task again");
+
+        // Clearing the setting is back to the default.
+        let (code, limit) = delete_as(&app, Some(&owner), &limit_uri).await;
+        assert_eq!((code, limit["max_consecutive"].as_i64(), limit["is_default"].as_bool()), (StatusCode::OK, Some(3), Some(true)), "{limit}");
     }
 
     /// REQ-ACI-021 (task 8.6): a chain cannot publish its own delta of the process. The grant of an Agent

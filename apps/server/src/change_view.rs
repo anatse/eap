@@ -77,6 +77,7 @@ fn waiting_for(kind: &str, state: &str) -> (&'static str, &'static str) {
         ("review", "addressed") => ("person", "A reviewer other than the one who presented the fix resolves or dismisses the item"),
         ("review", _) => ("agent", "The author presents a fix for the item"),
         ("check", _) => ("agent", "Fix the code or the test; a rework task holds the failure"),
+        ("rework_limit", _) => ("person", "Fix the failing check by hand, or raise the rework limit of the repository, then run the check again"),
         ("dev_verification", "queued" | "submitted" | "running") => ("system", "Wait for the verdict of the Dev stand"),
         ("dev_verification", _) => ("person", "Look at the Dev stand and its evidence, then start the verification again or fix the deployment"),
         _ => ("person", "Look at the object"),
@@ -368,6 +369,19 @@ pub async fn get_change_view(
         let (waiting_on, next_action) = waiting_for("check", "failed");
         json!({"kind": "check", "id": check["id"], "reason": format!("required check {} is {}", check["context"].as_str().unwrap_or("unknown"), check["conclusion"].as_str().unwrap_or("pending")), "waiting_on": waiting_on, "next_action": next_action})
     }));
+    // A check that failed so often in a row that the repository's limit stopped the rework tasks is for a person.
+    let failing_contexts: Vec<String> = checks.iter().filter(|check| {
+        check.get("sha").and_then(Value::as_str) == candidate_sha
+            && check.get("conclusion").and_then(Value::as_str).is_some_and(|conclusion| conclusion != "success")
+    }).filter_map(|check| check.get("context").and_then(Value::as_str).map(str::to_string)).collect();
+    if !failing_contexts.is_empty() {
+        let stops: Vec<(String, i32)> = sqlx::query_as("SELECT context, consecutive FROM agent_rework_stop WHERE repo_id = $1 AND context = ANY($2::text[]) ORDER BY context")
+            .bind(repo_id.as_uuid()).bind(&failing_contexts).fetch_all(&state.db_pool).await.unwrap_or_default();
+        for (context, consecutive) in stops {
+            let (waiting_on, next_action) = waiting_for("rework_limit", "stopped");
+            blockers.push(json!({"kind": "rework_limit", "id": context, "reason": format!("the rework limit is reached for {context}: {consecutive} tasks in a row, no new one is made"), "run_id": null, "waiting_on": waiting_on, "next_action": next_action}));
+        }
+    }
     // The latest Dev verification is a blocker until the stand is shown to run what was asked for.
     if let Some(session) = dev_evidence.last().filter(|session| session["status"] != "succeeded") {
         let session_status = session["status"].as_str().unwrap_or("unknown");
