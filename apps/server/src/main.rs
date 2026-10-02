@@ -10596,6 +10596,113 @@ rules:
         assert_eq!(held, 0, "the environment is not held by a start that never ran");
     }
 
+    /// REQ-AIP-007 and review-work-items R2-B, task 5.3: the review loop on an agent's MR, end to end. A
+    /// blocking comment makes one follow-up task and holds the merge; the agent presents its fix and the
+    /// merge is still held; the actor that presented the fix cannot resolve it and an agent cannot dismiss a
+    /// blocking item; the author of the issue cannot resolve it; another person can, and then the merge goes
+    /// through. An actor is the subject together with the kind of token, so the person who owns the agent's
+    /// grant is another actor than the agent, and two grants of one agent are the same one.
+    #[tokio::test]
+    async fn a_blocking_review_item_is_resolved_by_someone_other_than_the_one_who_presented_the_fix() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Review Chain Org", common::OrgSlug::new(format!("revchain_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        let bare_path = state.storage.repo_dir(repo_id);
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("revchain-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), &bare_path.to_string_lossy()).await.unwrap();
+        for who in ["agent-owner", "bob", "carol"] { bind_and_invalidate(&state, org_id, who, metadata::Role::Maintainer, metadata::Effect::Allow).await; }
+        let checkout = tempfile::tempdir().unwrap();
+        let cwd = checkout.path().to_string_lossy().into_owned();
+        run_git(&["init", "-b", "main"], &cwd).await;
+        run_git(&["config", "user.name", "Test"], &cwd).await;
+        run_git(&["config", "user.email", "test@example.invalid"], &cwd).await;
+        run_git(&["commit", "--allow-empty", "-m", "initial"], &cwd).await;
+        std::fs::write(checkout.path().join("feature.txt"), "feature\n").unwrap();
+        run_git(&["checkout", "-b", "agent/work"], &cwd).await;
+        run_git(&["add", "."], &cwd).await;
+        run_git(&["commit", "-m", "work"], &cwd).await;
+        let bare_url = bare_path.to_string_lossy().into_owned();
+        run_git(&["remote", "add", "origin", &bare_url], &cwd).await;
+        run_git(&["push", "origin", "main:refs/heads/main", "agent/work:refs/heads/agent/work"], &cwd).await;
+        let mr_id = Uuid::new_v4();
+        state.merge_requests.create(mr_id, repo_id, "main", repo_id, "agent/work", "Agent work", "", "agent-owner", false, None).await.unwrap();
+
+        // Three people, and the agent: a grant of a run, owned by the same subject as the person "agent-owner".
+        let (owner, bob, carol) = (authenticated_as(&pool, "agent-owner").await, authenticated_as(&pool, "bob").await, authenticated_as(&pool, "carol").await);
+        let run = state.agent_runs.create(metadata::NewAgentRun {
+            id: Uuid::new_v4(), repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+            subject: "agent-owner".into(), token_kind: "agent".into(), harness: "claude".into(), provider: None, model_id: None, profile_id: None, profile_version: None,
+            deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None, model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap();
+        let grant = auth::pat::create_agent_scoped_for_run(&pool, "agent-owner", "fix grant", None, auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: Some(run.id) }, run.id).await.unwrap();
+        let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", grant.token)));
+        let app = build_app(state.clone());
+        let comments = format!("/repos/{repo_id}/merge-requests/{mr_id}/comments");
+        let merge = format!("/repos/{repo_id}/merge-requests/{mr_id}/merge");
+        let transition = |comment: String, who: String, state_name: &'static str, reason: Option<&'static str>| { let app = app.clone(); let uri = format!("/repos/{repo_id}/comments/{comment}/review-task/transition"); async move { post_json_as(&app, Some(&who), &uri, serde_json::json!({ "state": state_name, "reason": reason })).await } };
+        let follow_ups = || { let pool = pool.clone(); async move { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_task WHERE merge_request_id = $1 AND task_kind = 'review_follow_up'").bind(mr_id).fetch_one(&pool).await.unwrap() } };
+
+        // Bob raises a blocking item (and a second one): one follow-up task, and the merge is held.
+        let (code, first) = post_json_as(&app, Some(&bob), &comments, serde_json::json!({ "body": "this breaks the build", "category": "issue", "severity": "blocking" })).await;
+        assert_eq!(code, StatusCode::CREATED, "{first}");
+        let first_id = first["id"].as_str().unwrap().to_string();
+        let (_, second) = post_json_as(&app, Some(&bob), &comments, serde_json::json!({ "body": "and this leaks a secret", "category": "issue", "severity": "blocking" })).await;
+        let second_id = second["id"].as_str().unwrap().to_string();
+        assert_eq!(follow_ups().await, 1, "two blocking items on one MR are one follow-up task");
+        let (code, held) = post_json_as(&app, Some(&carol), &merge, serde_json::json!({})).await;
+        assert!(!code.is_success(), "an open blocking item holds the merge: {code} {held}");
+
+        // The agent presents its fix: the item is addressed, and the merge is still held.
+        let (code, addressed) = transition(first_id.clone(), agent.clone(), "addressed", None).await;
+        assert_eq!(code, StatusCode::OK, "{addressed}");
+        assert_eq!(addressed["review_state"], "addressed");
+        let (code, held) = post_json_as(&app, Some(&carol), &merge, serde_json::json!({})).await;
+        assert!(!code.is_success(), "a presented fix is not an accepted one: {code} {held}");
+
+        // Neither the one who presented it, nor the one who raised it, accepts it; the agent cannot dismiss.
+        let (code, body) = transition(first_id.clone(), agent.clone(), "resolved", None).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "the agent that presented the fix cannot resolve it: {body}");
+        let (code, body) = transition(first_id.clone(), agent.clone(), "dismissed", Some("not a problem")).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "an agent cannot dismiss a blocking item: {body}");
+        let (code, body) = transition(first_id.clone(), bob.clone(), "resolved", None).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "the author of the issue cannot accept it: {body}");
+
+        // Carol resolves the first. The second is still open, so the merge is still held.
+        let (code, resolved) = transition(first_id.clone(), carol.clone(), "resolved", None).await;
+        assert_eq!(code, StatusCode::OK, "{resolved}");
+        let (code, held) = post_json_as(&app, Some(&carol), &merge, serde_json::json!({})).await;
+        assert!(!code.is_success(), "the second item still holds the merge: {code} {held}");
+
+        // The second: the agent presents it; the person who owns the agent's grant is another actor and accepts it.
+        assert_eq!(transition(second_id.clone(), agent.clone(), "addressed", None).await.0, StatusCode::OK);
+
+        // The agent closes the follow-up task. A finished task does not accept the fix: the second item
+        // is still presented, not resolved, and still holds the merge, for its own reason.
+        let task_id: Uuid = sqlx::query_scalar("SELECT id FROM agent_task WHERE merge_request_id = $1 AND task_kind = 'review_follow_up'").bind(mr_id).fetch_one(&pool).await.unwrap();
+        let (code, body) = post_json_as(&app, Some(&agent), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+        assert!(code.is_success(), "{code} {body}");
+        let (code, body) = post_json_as(&app, Some(&agent), &format!("/repos/{repo_id}/tasks/{task_id}/complete"), serde_json::json!({})).await;
+        assert!(code.is_success(), "{code} {body}");
+        let (code, held) = post_json_as(&app, Some(&carol), &merge, serde_json::json!({})).await;
+        assert!(!code.is_success() && held.to_string().contains(&second_id), "the finished task does not release a presented, unresolved item: {code} {held}");
+        let (code, body) = transition(second_id.clone(), owner.clone(), "resolved", None).await;
+        assert_eq!(code, StatusCode::OK, "the person who owns the grant is not the agent: {body}");
+
+        // What happened is on the record, with who did it.
+        let (code, history) = get_json_as(&app, Some(&carol), &format!("/repos/{repo_id}/comments/{first_id}/review-task/history")).await;
+        assert_eq!(code, StatusCode::OK, "{history}");
+        let steps: Vec<(String, String)> = history.as_array().unwrap().iter().map(|h| (h["to_state"].as_str().unwrap().to_string(), h["actor_kind"].as_str().unwrap_or("").to_string())).collect();
+        assert!(steps.contains(&("addressed".to_string(), "agent".to_string())) && steps.contains(&("resolved".to_string(), "human".to_string())), "{steps:?}");
+        assert!(!steps.iter().any(|(to, _)| to == "dismissed"), "the refused dismissal left no step: {steps:?}");
+
+        let (code, merged) = post_json_as(&app, Some(&carol), &merge, serde_json::json!({})).await;
+        assert_eq!(code, StatusCode::OK, "with every blocking item resolved by someone else the merge goes through: {merged}");
+        assert_eq!(follow_ups().await, 1, "the loop made no further follow-up tasks");
+    }
+
     /// REQ-ACI-021 (task 8.6): a chain cannot publish its own delta of the process. The grant of an Agent
     /// Run -- minted for the very subject who administers the catalog -- is refused on every catalog write,
     /// so what a chain learned can only become a process through a person, never by the chain itself.

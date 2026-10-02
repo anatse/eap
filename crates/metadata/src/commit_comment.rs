@@ -126,7 +126,7 @@ pub struct ReviewTaskHistory {
     pub category_before: Option<CommentCategory>, pub category_after: Option<CommentCategory>,
     pub severity_before: Option<CommentSeverity>, pub severity_after: Option<CommentSeverity>, pub created_at: DateTime<Utc>,
 }
-pub fn validate_review_task_transition(comment: &CommitComment, actor_subject: &str, _actor_kind: ReviewAuthorKind, target: ReviewTaskState, category_after: Option<CommentCategory>, severity_after: Option<CommentSeverity>) -> Result<()> {
+pub fn validate_review_task_transition(comment: &CommitComment, actor_subject: &str, actor_kind: ReviewAuthorKind, target: ReviewTaskState, category_after: Option<CommentCategory>, severity_after: Option<CommentSeverity>) -> Result<()> {
     let current = comment.review_state.ok_or_else(|| Error::InvalidInput("comment is not a review task".to_string()))?;
     if comment.category != Some(CommentCategory::Issue) { return Err(Error::InvalidInput("review tasks require category=issue".to_string())); }
     let allowed = matches!((current, target),
@@ -135,6 +135,9 @@ pub fn validate_review_task_transition(comment: &CommitComment, actor_subject: &
         (ReviewTaskState::Resolved, ReviewTaskState::Open) | (ReviewTaskState::Dismissed, ReviewTaskState::Open));
     if !allowed { return Err(Error::InvalidInput(format!("invalid review task transition {} -> {}", current.as_str(), target.as_str()))); }
     if target != ReviewTaskState::Addressed && actor_subject == comment.author_subject { return Err(Error::Forbidden("the issue author cannot independently accept, dismiss, or reopen their own review task".to_string())); }
+    if target == ReviewTaskState::Dismissed && comment.severity == Some(CommentSeverity::Blocking) && actor_kind == ReviewAuthorKind::Agent {
+        return Err(Error::Forbidden("an agent cannot dismiss a blocking review task; a person decides that".to_string()));
+    }
     if category_after != Some(CommentCategory::Issue) && target != ReviewTaskState::Dismissed { return Err(Error::InvalidInput("reclassifying a review task away from issue is only allowed while dismissing it".to_string())); }
     if category_after == Some(CommentCategory::Issue) && severity_after.is_none() { return Err(Error::InvalidInput("issue review tasks require severity".to_string())); }
     if comment.severity == Some(CommentSeverity::Blocking)
@@ -526,6 +529,18 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             return Err(Error::InvalidInput("dismissing a review task requires a non-empty reason".to_string()));
         }
         validate_review_task_transition(&comment, actor_subject, actor_kind, target, category, severity)?;
+        if target == ReviewTaskState::Resolved {
+            // The actor that presented the fix does not accept it. An actor is the subject together with the
+            // kind of token: the person who owns an agent's grant is another actor, two grants of one agent
+            // are the same one.
+            let presenter: Option<(String, Option<String>)> = sqlx::query_as("SELECT actor_subject, actor_kind FROM commit_comment_review_history WHERE comment_id = $1 AND to_state = 'addressed' ORDER BY created_at DESC, id DESC LIMIT 1")
+                .bind(comment_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            if let Some((subject, kind)) = presenter {
+                if subject == actor_subject && kind.as_deref() == Some(actor_kind.as_str()) {
+                    return Err(Error::Forbidden("the actor that presented the fix cannot resolve it; another reviewer or a person must".to_string()));
+                }
+            }
+        }
         let state = if category == Some(CommentCategory::Issue) { Some(target.as_str()) } else { None };
         let update = format!("UPDATE commit_comment SET category = $1, severity = $2, review_state = $3 WHERE id = $4 AND repo_id = $5 RETURNING {COMMENT_COLUMNS}");
         let updated: Row = sqlx::query_as(sqlx::AssertSqlSafe(update)).bind(category.map(|v| v.as_str())).bind(severity.map(|v| v.as_str())).bind(state).bind(comment_id).bind(repo_id.as_uuid()).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
