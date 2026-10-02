@@ -7355,6 +7355,167 @@ rules:
     /// publish is a no-op, a run that is not answering a conversation question
     /// cannot write into any conversation, and the "written by an agent run"
     /// marker cannot be forged through the plain event endpoint.
+    /// A stand-in for the model that has no network and no bundle: a bag of words hashed into 384 dimensions,
+    /// so two texts that share words are near. It says nothing about what the real model does; it lets the
+    /// indexer, the store and the tool be proved end to end on a real repository and a real database.
+    struct BagOfWordsEmbedder {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl intelligence::Embedder for BagOfWordsEmbedder {
+        async fn embed(&self, texts: &[String]) -> common::Result<Vec<Vec<f32>>> {
+            self.calls.fetch_add(texts.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    let mut vector = vec![0f32; intelligence::EMBEDDING_DIMENSIONS];
+                    let lowered = text.to_lowercase();
+                    let words: std::collections::BTreeSet<&str> = lowered.split(|c: char| !c.is_alphabetic()).filter(|w| w.len() > 2).collect();
+                    for word in words {
+                        let hash = word.bytes().fold(5381usize, |h, b| h.wrapping_mul(33).wrapping_add(b as usize));
+                        vector[hash % intelligence::EMBEDDING_DIMENSIONS] += 1.0;
+                    }
+                    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt().max(1.0);
+                    vector.iter().map(|x| x / norm).collect()
+                })
+                .collect())
+        }
+        fn dimensions(&self) -> usize {
+            intelligence::EMBEDDING_DIMENSIONS
+        }
+        fn model_id(&self) -> &str {
+            "test-bag-of-words"
+        }
+    }
+
+    /// Windows of code through the whole path: a cold start cuts a source file far over the whole-file limit
+    /// into windows and skips what is already covered; a push replaces the windows of a changed file, removes
+    /// those of a deleted or renamed one, and leaves vendored code, data files and prose without any; and
+    /// `semantic_search_code` over the real MCP route finds the function deep inside the long file, with the
+    /// lines to read, for a caller that may read the repository and for nobody else.
+    #[tokio::test]
+    async fn code_windows_are_indexed_by_a_cold_start_and_by_a_push_and_found_by_meaning() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let embedder = Arc::new(BagOfWordsEmbedder { calls: std::sync::atomic::AtomicUsize::new(0) });
+        state.embedder = embedder.clone();
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Chunk Org", common::OrgSlug::new(format!("chunk_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("chunk-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "chunk-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let agent_token = auth::pat::create_agent(&pool, "chunk-agent", "chunk agent", None).await.unwrap();
+        let agent = format!("Bearer {}", agent_token.token);
+        let outsider_token = auth::pat::create_agent(&pool, "chunk-outsider", "chunk outsider", None).await.unwrap();
+        let outsider = format!("Bearer {}", outsider_token.token);
+
+        // A source file well over the whole-file limit (512 KB) with the wanted function deep inside it.
+        let mut big = String::new();
+        for n in 0..20_000 {
+            big.push_str(&format!("fn f{n}() {{ let a = {n}; }}\n"));
+            if n == 14_000 {
+                big.push_str("/// Publishes the explorer answer into the conversation of the asking person.\nasync fn publish_explorer_answer_into_conversation() {}\n");
+            }
+        }
+        assert!(big.len() > 512 * 1024, "{} bytes", big.len());
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], dir).await;
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        let write = |path: &str, content: &str| {
+            let full = work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        };
+        write("crates/gw/src/big.rs", &big);
+        write("src/small.rs", "fn tiny() { let sprocket = 1; }\n");
+        write("src/to_rename.rs", "fn renamed_function_body() { let gizmo = 2; }\n");
+        write("NOTES.md", "# Notes\nPublishes the explorer answer into the conversation (prose).\n");
+        write("config.json", "{\"publishes\": \"explorer answer conversation\"}\n");
+        write("crates/gw/tests/publish.rs", "// Publishes the explorer answer into the conversation of the asking person.\nfn publishes_the_explorer_answer_into_the_conversation() {}\n");
+        write("vendor/dep/lib.rs", "fn publish_explorer_answer_into_conversation_vendored() {}\n");
+        run_git(&["add", "-A"], dir).await;
+        run_git(&["commit", "-m", "c1"], dir).await;
+        run_git(&["push", state.storage.repo_dir(repo_id).to_str().unwrap(), "main"], dir).await;
+        let c1 = rev_parse(dir, "main").await;
+        let index = state.vector_index.clone();
+        let git_backend = state.git_backend.clone();
+        let windows_of = |path: &str| {
+            let (pool, path) = (pool.clone(), path.to_owned());
+            async move {
+                let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM code_chunk_embedding WHERE repo_id = $1 AND path = $2").bind(repo_id.as_uuid()).bind(path).fetch_one(&pool).await.unwrap();
+                n
+            }
+        };
+
+        // Cold start.
+        semantic_file_indexer::backfill_repository(git_backend.as_ref(), embedder.as_ref(), index.as_ref(), repo_id, common::Oid::new(c1.clone()).unwrap()).await.unwrap();
+        assert!(windows_of("crates/gw/src/big.rs").await > 300, "a source file over the whole-file limit is cut into windows");
+        assert_eq!(windows_of("src/small.rs").await, 1);
+        for not_code in ["NOTES.md", "config.json", "vendor/dep/lib.rs"] {
+            assert_eq!(windows_of(not_code).await, 0, "{not_code} is not source code to cut into windows");
+        }
+        let after_first = embedder.calls.load(std::sync::atomic::Ordering::SeqCst);
+        semantic_file_indexer::backfill_repository(git_backend.as_ref(), embedder.as_ref(), index.as_ref(), repo_id, common::Oid::new(c1.clone()).unwrap()).await.unwrap();
+        assert_eq!(embedder.calls.load(std::sync::atomic::Ordering::SeqCst), after_first, "a second start over the same blobs embeds nothing");
+
+        // The tool, over the real MCP route.
+        let app = build_app(state.clone());
+        let session = mcp_initialize(&app).await;
+        let query = "publishes the explorer answer into the conversation";
+        let found = mcp_call_tool(&app, &session, Some(&agent), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": query })).await;
+        let hits = found["result"]["structuredContent"]["hits"].as_array().unwrap_or_else(|| panic!("semantic_search_code failed: {found}")).clone();
+        assert_eq!(hits[0]["path"], "crates/gw/src/big.rs", "{found}");
+        assert!(hits.iter().all(|h| h["path"] != "crates/gw/tests/publish.rs"), "test code is left out by default: {found}");
+        let with_tests = mcp_call_tool(&app, &session, Some(&agent), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": query, "include_tests": true })).await;
+        assert!(with_tests["result"]["structuredContent"]["hits"].as_array().unwrap().iter().any(|h| h["path"] == "crates/gw/tests/publish.rs" && h["is_test"] == true), "and found when asked: {with_tests}");
+        let (start, end) = (hits[0]["start_line"].as_i64().unwrap(), hits[0]["end_line"].as_i64().unwrap());
+        let function_line = big.lines().position(|l| l.starts_with("async fn publish_explorer_answer_into_conversation")).unwrap() as i64 + 1;
+        assert!(start <= function_line && function_line <= end, "the window holds the function (line {function_line}), not the head of the file: {start}-{end}; hits {:?}", hits.iter().map(|h| (h["start_line"].as_i64(), h["end_line"].as_i64(), h["distance"].as_f64())).collect::<Vec<_>>());
+        assert!(start > 1000, "deep inside the file, out of reach of a vector over its first 512 tokens: {start}");
+        assert_eq!(hits.iter().filter(|h| h["path"] == "crates/gw/src/big.rs").count().min(2), hits.iter().filter(|h| h["path"] == "crates/gw/src/big.rs").count(), "at most two windows of one file");
+        assert!(hits.iter().all(|h| !h["path"].as_str().unwrap().starts_with("vendor/")));
+        let limited = mcp_call_tool(&app, &session, Some(&agent), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": query, "limit": 1 })).await;
+        assert_eq!(limited["result"]["structuredContent"]["hits"].as_array().unwrap().len(), 1);
+        let empty = mcp_call_tool(&app, &session, Some(&agent), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "  " })).await;
+        assert!(empty["result"]["structuredContent"].is_null(), "an empty query is refused: {empty}");
+        let session2 = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(&app, &session2, Some(&outsider), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": query })).await;
+        assert!(denied["result"]["structuredContent"].is_null(), "a caller with no read access gets no code: {denied}");
+
+        // A push: the long file loses the function, one file is deleted, one renamed, a prose file changes.
+        let shorter: String = big.lines().filter(|l| !l.contains("publish_explorer_answer_into_conversation") && !l.starts_with("/// Publishes")).map(|l| format!("{l}\n")).collect();
+        write("crates/gw/src/big.rs", &shorter);
+        std::fs::remove_file(work.path().join("src/small.rs")).unwrap();
+        run_git(&["mv", "src/to_rename.rs", "src/renamed.rs"], dir).await;
+        write("NOTES.md", "# Notes\nchanged\n");
+        write("vendor/dep/lib.rs", "fn publish_explorer_answer_into_conversation_vendored() { let changed = 1; }\n");
+        run_git(&["add", "-A"], dir).await;
+        run_git(&["commit", "-m", "c2"], dir).await;
+        run_git(&["push", state.storage.repo_dir(repo_id).to_str().unwrap(), "main"], dir).await;
+        let c2 = rev_parse(dir, "main").await;
+        let payload = serde_json::to_vec(&events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: c1.clone(), new: c2.clone() }).unwrap();
+        let outcome = semantic_file_indexer::index(git_backend.as_ref(), embedder.as_ref(), index.as_ref(), &payload).await;
+        assert!(matches!(outcome, dlq::HandlerOutcome::Handled), "{outcome:?}");
+        assert_eq!(windows_of("src/small.rs").await, 0, "a deleted file keeps no windows");
+        assert_eq!(windows_of("src/to_rename.rs").await, 0, "a renamed file keeps none under its old name");
+        assert_eq!(windows_of("src/renamed.rs").await, 1, "and has them under the new one");
+        assert_eq!(windows_of("vendor/dep/lib.rs").await, 0, "a pushed change to vendored code is not windowed either");
+        assert_eq!(windows_of("NOTES.md").await, 0);
+        let (blob,): (String,) = sqlx::query_as("SELECT blob_oid FROM code_chunk_embedding WHERE repo_id = $1 AND path = 'crates/gw/src/big.rs' LIMIT 1").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        let expected_blob = rev_parse(dir, "HEAD:crates/gw/src/big.rs").await;
+        assert_eq!(blob, expected_blob, "the windows were cut from the new version of the file");
+        let again = mcp_call_tool(&app, &session, Some(&agent), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": query })).await;
+        let hits = again["result"]["structuredContent"]["hits"].as_array().unwrap();
+        assert!(hits.iter().all(|h| h["preview"].as_str().map(|p| !p.contains("publish_explorer_answer_into_conversation")).unwrap_or(true)), "a window of the old version is still found: {again}");
+    }
+
     /// `search_code` through the real MCP route on a real repository: the file with the wanted definition ranks
     /// first although tests and other files share its words, the lines carry 1-based numbers, the prefix and the
     /// limit narrow the answer, and a caller with no read access gets nothing. The tree is the shape of the real

@@ -137,6 +137,15 @@ fn is_test_path(path: &str) -> bool {
     path.split('/').any(|part| part == "tests" || part == "__tests__" || part == "e2e") || path.contains("_test.") || path.contains(".test.") || path.contains(".spec.")
 }
 
+/// Prose about code (documents, evidence, notes) names the same things the code does, and in this repository
+/// it outnumbers the code; it is found, but behind the code.
+fn is_document_path(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "md" | "markdown" | "txt" | "rst" | "adoc")
+}
+
+/// Share of a line's weight kept in a document.
+const DOCUMENT_WEIGHT: f64 = 0.4;
 /// Share of a line's weight kept in test code: the test of a function names it too, and must not outrank it.
 const TEST_CODE_WEIGHT: f64 = 0.25;
 /// A definition of a name is worth more than a use of it.
@@ -186,13 +195,12 @@ impl Scan {
             return;
         }
         let test_file = is_test_path(path);
-        let mut in_test_module = false;
+        let document = is_document_path(path);
+        let regions = common::test_regions::rust_test_regions(content);
         let mut kept: Vec<ScannedLine> = Vec::new();
         for (index, line) in content.lines().enumerate() {
             self.lines_scanned += 1;
-            if line.trim_start().starts_with("#[cfg(test)]") {
-                in_test_module = true;
-            }
+            let in_test_module = !regions.is_empty() && common::test_regions::in_regions(&regions, index + 1);
             let mask = self.terms.mask_of(line);
             if mask == 0 {
                 continue;
@@ -208,6 +216,9 @@ impl Scan {
             }
             if test_file || in_test_module {
                 factor *= TEST_CODE_WEIGHT;
+            }
+            if document {
+                factor *= DOCUMENT_WEIGHT;
             }
             kept.push(ScannedLine { line: index + 1, text: line.trim().chars().take(LINE_MAX_CHARS).collect(), mask, factor });
         }
@@ -346,6 +357,28 @@ mod tests {
         let order: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(order[0], "b_zebra.rs", "the file with the rare word first: {files:#?}");
         assert!(order.iter().position(|p| *p == "c_event.rs") < order.iter().position(|p| *p == "a_events.rs") || files[0].score > files[2].score);
+    }
+
+    /// A small test module near the top of a long file made everything after it count as test code (found on
+    /// this repository: `crates/agentgw/src/lib.rs` has one at line 240 and its handlers after it).
+    #[test]
+    fn product_code_after_an_early_test_module_is_not_discounted() {
+        let mut source = String::from("#[cfg(test)]\nmod early_tests {\n    fn explorer_case() {}\n}\n\n");
+        source.push_str("async fn explorer_handler() {}\n");
+        let files = rank("explorer", &[("src/lib.rs", source.clone()), ("src/other.rs", "async fn explorer_handler() {}\n".to_owned())]);
+        let lib = files.iter().find(|f| f.path == "src/lib.rs").unwrap();
+        let other = files.iter().find(|f| f.path == "src/other.rs").unwrap();
+        assert_eq!(lib.lines[0].line, 6, "the handler, not the test");
+        assert!(lib.score >= other.score, "the handler after an early test module weighs what it weighs elsewhere: {} vs {}", lib.score, other.score);
+    }
+
+    /// Prose that names the code ranks behind the code, whichever of them holds the words.
+    #[test]
+    fn a_document_ranks_behind_the_code_that_holds_the_same_words() {
+        let line = "explorer publish answer\n".to_owned();
+        let files = rank("explorer publish answer", &[("docs/notes.md", line.clone()), ("src/lib.rs", line)]);
+        assert_eq!(files[0].path, "src/lib.rs", "{files:#?}");
+        assert!(files[1].score < files[0].score);
     }
 
     #[test]

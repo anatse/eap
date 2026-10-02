@@ -43,6 +43,8 @@
 //! first slice doesn't attempt — real, deferred scope, not silently
 //! assumed done.
 
+pub mod code_chunks;
+
 use async_trait::async_trait;
 use common::{Error, Oid, RepoId, Result};
 use metadata::{CommitIndexRepository, IndexedCommit, MergeRequest, MergeRequestRepository, MrReview, MrReviewRepository, TaskReference, TaskReferenceRepository};
@@ -766,6 +768,30 @@ pub struct SemanticFileHit {
     pub distance: f64,
 }
 
+/// One window of a source file, ready to store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodeChunkRow {
+    pub start_line: i32,
+    pub end_line: i32,
+    pub preview: String,
+    pub is_test: bool,
+    pub embedding: Vec<f32>,
+}
+
+/// One semantic hit over a window of code: where it is, which version of the file it was cut from, and how
+/// near it is to the query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemanticCodeHit {
+    pub repo_id: RepoId,
+    pub path: String,
+    pub blob_oid: String,
+    pub start_line: i32,
+    pub end_line: i32,
+    pub preview: String,
+    pub is_test: bool,
+    pub distance: f64,
+}
+
 /// One semantic hit over Merge Request metadata. `source_sha` is the source
 /// branch tip captured when this row was indexed; it is optional because a
 /// branch can disappear while the MR record remains readable.
@@ -862,6 +888,8 @@ pub const PROJECTION_MERGE_REQUESTS: &str = "merge_requests";
 pub const PROJECTION_SPEC_REQUIREMENTS: &str = "spec_requirements";
 pub const PROJECTION_ARCHITECTURE_ELEMENTS: &str = "architecture_elements";
 pub const PROJECTION_DECISIONS: &str = "decisions";
+/// The windows of a source file (`code_chunk_embedding`), keyed by path and the file's blob oid.
+pub const PROJECTION_CODE_CHUNKS: &str = "code_chunks";
 
 impl PgVectorIndex {
     pub fn new(db_pool: PgPool) -> Self {
@@ -1017,6 +1045,120 @@ impl PgVectorIndex {
             .await
             .map_err(|e| Error::Other(format!("failed to delete file embeddings for repository: {e}")))?;
         Ok(())
+    }
+
+    /// Replaces every window of `path` with `rows`, cut from the blob `blob_oid`; coverage is recorded only
+    /// after the rows are stored. A changed file leaves none of its old windows behind (a shorter file must
+    /// not keep the tail of a longer one), and a retry of the same call gives the same rows.
+    pub async fn replace_code_chunks(&self, repo_id: RepoId, path: &str, source_sha: &str, blob_oid: &str, model_id: &str, rows: &[CodeChunkRow]) -> Result<()> {
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start a code chunk replacement: {e}")))?;
+        sqlx::query("DELETE FROM code_chunk_embedding WHERE repo_id = $1 AND path = $2 AND model_id = $3")
+            .bind(repo_id.as_uuid())
+            .bind(path)
+            .bind(model_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to remove the old code chunks: {e}")))?;
+        for (index, row) in rows.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO code_chunk_embedding (repo_id, path, chunk_index, blob_oid, model_id, start_line, end_line, preview, is_test, embedding) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            )
+            .bind(repo_id.as_uuid())
+            .bind(path)
+            .bind(i32::try_from(index).unwrap_or(i32::MAX))
+            .bind(blob_oid)
+            .bind(model_id)
+            .bind(row.start_line)
+            .bind(row.end_line)
+            .bind(&row.preview)
+            .bind(row.is_test)
+            .bind(pgvector::Vector::from(row.embedding.clone()))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to store a code chunk: {e}")))?;
+        }
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the code chunks of {path}: {e}")))?;
+        self.record_projection_coverage(PROJECTION_CODE_CHUNKS, repo_id, path, Some(source_sha), Some(blob_oid), model_id).await
+    }
+
+    /// Removes the windows (and the coverage record) of a path after a Git deletion, a rename, or when the
+    /// file stopped being indexable.
+    pub async fn delete_code_chunks(&self, repo_id: RepoId, path: &str) -> Result<()> {
+        sqlx::query("DELETE FROM code_chunk_embedding WHERE repo_id = $1 AND path = $2")
+            .bind(repo_id.as_uuid())
+            .bind(path)
+            .execute(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to delete code chunks: {e}")))?;
+        sqlx::query("DELETE FROM semantic_projection_coverage WHERE projection = $1 AND repo_id = $2 AND entity_key = $3")
+            .bind(PROJECTION_CODE_CHUNKS)
+            .bind(repo_id.as_uuid())
+            .bind(path)
+            .execute(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to delete the code chunk coverage: {e}")))?;
+        Ok(())
+    }
+
+    /// Repository deletion cleanup (the rows go with the repository by `ON DELETE CASCADE`; this is for the
+    /// event that arrives while the repository row is already gone).
+    pub async fn delete_code_chunks_for_repo(&self, repo_id: RepoId) -> Result<()> {
+        sqlx::query("DELETE FROM code_chunk_embedding WHERE repo_id = $1")
+            .bind(repo_id.as_uuid())
+            .execute(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to delete code chunks for repository: {e}")))?;
+        Ok(())
+    }
+
+    /// Every file whose windows are current for this model and passage schema, as `path -> blob_oid`; the
+    /// cold-start backfill skips a file whose blob is in it. Same shape and reasons as
+    /// [`Self::file_coverage_snapshot`].
+    pub async fn code_chunk_coverage_snapshot(&self, repo_id: RepoId, model_id: &str) -> Result<HashMap<String, String>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT entity_key, source_blob_oid FROM semantic_projection_coverage
+             WHERE projection = $1 AND repo_id = $2 AND model_id = $3 AND schema_version = $4
+               AND source_blob_oid IS NOT NULL",
+        )
+        .bind(PROJECTION_CODE_CHUNKS)
+        .bind(repo_id.as_uuid())
+        .bind(model_id)
+        .bind(SEMANTIC_PROJECTION_SCHEMA_VERSION)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read code chunk coverage: {e}")))?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// The windows of code nearest to the query by cosine distance, at most `per_file` of any one file (a
+    /// long file whose windows are all near must not fill the answer), nearest first.
+    pub async fn search_code_chunks(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64, per_file: i64, include_tests: bool) -> Result<Vec<SemanticCodeHit>> {
+        let vector = pgvector::Vector::from(query_embedding.to_vec());
+        // The HNSW index is approximate and the repository filter is applied after it: with the default search
+        // width (40) the true nearest window of a repository can be missed, which a search over thousands of
+        // similar windows of code does see. A wider search for this query only.
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start a code chunk search: {e}")))?;
+        sqlx::query("SET LOCAL hnsw.ef_search = 400").execute(&mut *tx).await.map_err(|e| Error::Other(format!("failed to widen the vector search: {e}")))?;
+        let rows: Vec<(String, String, i32, i32, String, bool, f64)> = sqlx::query_as(
+            "SELECT path, blob_oid, start_line, end_line, preview, is_test, distance FROM (
+                 SELECT path, blob_oid, start_line, end_line, preview, is_test, (embedding <=> $3) AS distance,
+                        ROW_NUMBER() OVER (PARTITION BY path ORDER BY embedding <=> $3) AS rank_in_file
+                   FROM (SELECT * FROM code_chunk_embedding WHERE repo_id = $1 AND model_id = $2 AND ($7 OR NOT is_test) ORDER BY embedding <=> $3 LIMIT $4) nearest
+             ) ranked WHERE rank_in_file <= $5 ORDER BY distance LIMIT $6",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(model_id)
+        .bind(vector)
+        .bind((limit * 6).max(30))
+        .bind(per_file.max(1))
+        .bind(limit)
+        .bind(include_tests)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to search code chunks: {e}")))?;
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to finish a code chunk search: {e}")))?;
+        Ok(rows.into_iter().map(|(path, blob_oid, start_line, end_line, preview, is_test, distance)| SemanticCodeHit { repo_id, path, blob_oid, start_line, end_line, preview, is_test, distance }).collect())
     }
 
     /// Finds current-file embeddings by cosine distance. ACL filtering is
@@ -1911,6 +2053,78 @@ mod tests {
             let cross = index.search_commits(repo_id, "model-a", &model_b_vector, 10).await.unwrap();
             assert_eq!(cross.len(), 1, "model-a's own vector space must still only contain model-a's row, got {cross:?}");
             assert_eq!(cross[0].sha, "shared-sha");
+        }
+
+        fn axis(index: usize) -> Vec<f32> {
+            let mut vector = vec![0.0f32; EMBEDDING_DIMENSIONS];
+            vector[index] = 1.0;
+            vector
+        }
+
+        fn window(start: i32, end: i32, preview: &str, embedding: Vec<f32>) -> CodeChunkRow {
+            CodeChunkRow { start_line: start, end_line: end, preview: preview.to_owned(), is_test: false, embedding }
+        }
+
+        /// The windows of a source file: stored whole and replaced whole (a shorter file keeps no tail of the
+        /// longer one), found by the nearest vector with their line ranges, at most so many per file, kept apart
+        /// by model, and removed with the file and with the repository.
+        #[tokio::test]
+        async fn code_chunks_are_replaced_whole_searched_by_meaning_capped_per_file_and_cleaned_up() {
+            let pool = test_support::ephemeral_db_pool().await;
+            let repo_id = make_repo(&pool).await;
+            let index = PgVectorIndex::new(pool);
+            let near_zero = {
+                let mut v = axis(0);
+                v[7] = 0.2;
+                v
+            };
+            index
+                .replace_code_chunks(repo_id, "src/a.rs", "tip-1", "blob-a1", "model-a", &[window(1, 40, "fn first()", axis(0)), window(36, 80, "fn second()", near_zero.clone()), window(76, 120, "fn third()", axis(2))])
+                .await
+                .unwrap();
+            index.replace_code_chunks(repo_id, "src/b.rs", "tip-1", "blob-b1", "model-a", &[window(1, 30, "fn other()", axis(1))]).await.unwrap();
+
+            let hits = index.search_code_chunks(repo_id, "model-a", &axis(0), 10, 2, true).await.unwrap();
+            let found: Vec<(&str, i32, i32)> = hits.iter().map(|h| (h.path.as_str(), h.start_line, h.end_line)).collect();
+            assert_eq!(&found[..2], &[("src/a.rs", 1, 40), ("src/a.rs", 36, 80)], "nearest first, with the lines of the window: {hits:?}");
+            assert_eq!((hits[0].preview.as_str(), hits[0].blob_oid.as_str()), ("fn first()", "blob-a1"));
+            assert!(hits[0].distance < 0.0001 && hits[1].distance < hits[2].distance, "ascending distance: {hits:?}");
+
+            // Test code is left out unless asked for.
+            index
+                .replace_code_chunks(repo_id, "tests/it.rs", "tip-1", "blob-t1", "model-a", &[CodeChunkRow { is_test: true, ..window(1, 20, "fn a_test()", axis(0)) }])
+                .await
+                .unwrap();
+            let without_tests = index.search_code_chunks(repo_id, "model-a", &axis(0), 10, 2, false).await.unwrap();
+            assert!(without_tests.iter().all(|h| h.path != "tests/it.rs" && !h.is_test), "a window of test code is left out by default: {without_tests:?}");
+            let with_tests = index.search_code_chunks(repo_id, "model-a", &axis(0), 10, 2, true).await.unwrap();
+            assert!(with_tests.iter().any(|h| h.path == "tests/it.rs" && h.is_test), "and found when asked: {with_tests:?}");
+            index.delete_code_chunks(repo_id, "tests/it.rs").await.unwrap();
+
+            let capped = index.search_code_chunks(repo_id, "model-a", &axis(0), 10, 1, true).await.unwrap();
+            assert_eq!(capped.iter().filter(|h| h.path == "src/a.rs").count(), 1, "one window per file when asked: {capped:?}");
+            assert!(capped.iter().any(|h| h.path == "src/b.rs"), "another file gets its place: {capped:?}");
+            assert_eq!(index.search_code_chunks(repo_id, "model-a", &axis(0), 1, 2, true).await.unwrap().len(), 1, "the limit holds");
+
+            assert!(index.search_code_chunks(repo_id, "model-b", &axis(0), 10, 2, true).await.unwrap().is_empty(), "another model's space has none of these");
+            assert_eq!(index.code_chunk_coverage_snapshot(repo_id, "model-a").await.unwrap().get("src/a.rs").map(String::as_str), Some("blob-a1"));
+            assert!(index.code_chunk_coverage_snapshot(repo_id, "model-b").await.unwrap().is_empty());
+
+            // The file changes and gets shorter: one window, no tail of the old three.
+            index.replace_code_chunks(repo_id, "src/a.rs", "tip-2", "blob-a2", "model-a", &[window(1, 10, "fn only()", axis(5))]).await.unwrap();
+            let after = index.search_code_chunks(repo_id, "model-a", &axis(2), 10, 5, true).await.unwrap();
+            assert!(after.iter().all(|h| h.path != "src/a.rs" || h.preview == "fn only()"), "a window of the old version is left: {after:?}");
+            assert_eq!(index.code_chunk_coverage_snapshot(repo_id, "model-a").await.unwrap().get("src/a.rs").map(String::as_str), Some("blob-a2"), "coverage follows the new blob");
+            let (windows,): (i64,) = sqlx::query_as("SELECT count(*) FROM code_chunk_embedding WHERE repo_id = $1 AND path = 'src/a.rs'").bind(repo_id.as_uuid()).fetch_one(&index.db_pool).await.unwrap();
+            assert_eq!(windows, 1);
+
+            index.delete_code_chunks(repo_id, "src/a.rs").await.unwrap();
+            assert!(index.search_code_chunks(repo_id, "model-a", &axis(5), 10, 5, true).await.unwrap().iter().all(|h| h.path != "src/a.rs"));
+            assert!(!index.code_chunk_coverage_snapshot(repo_id, "model-a").await.unwrap().contains_key("src/a.rs"), "a deleted file is no longer covered");
+            assert!(index.code_chunk_coverage_snapshot(repo_id, "model-a").await.unwrap().contains_key("src/b.rs"), "another file's coverage stays");
+
+            index.delete_code_chunks_for_repo(repo_id).await.unwrap();
+            assert!(index.search_code_chunks(repo_id, "model-a", &axis(1), 10, 5, true).await.unwrap().is_empty());
         }
 
         /// OpenSpec task 3.2: coverage is an explicit freshness record, not

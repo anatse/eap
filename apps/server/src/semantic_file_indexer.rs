@@ -15,7 +15,8 @@ use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryDeleted, RepositoryUpdated};
 use common::{Oid, RepoId};
 use git::{ChangeKind, GitBackend};
-use intelligence::{Embedder, PgVectorIndex};
+use intelligence::code_chunks::{chunk_file, is_code_path, passage_text, preview};
+use intelligence::{CodeChunkRow, Embedder, PgVectorIndex};
 use metadata::MetadataRepository;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use std::sync::Arc;
@@ -30,6 +31,10 @@ const GROUP_ID: &str = "semantic-file-indexer";
 // to lose its membership before it can commit the offset.
 const MAX_POLL_INTERVAL_MS: &str = "1800000";
 const MAX_FILE_BYTES: usize = 512 * 1024;
+/// A source file is cut into windows, so it may be far longer than the whole-file limit above.
+const MAX_CODE_FILE_BYTES: usize = 2 * 1024 * 1024;
+/// Windows embedded per call of the model.
+const CODE_CHUNK_EMBED_BATCH: usize = 32;
 const MAX_BATCH_BYTES: usize = 256 * 1024;
 const VENDORED_SEGMENTS: &[&str] = &["node_modules", "vendor", "target", "dist", "build", ".git"];
 
@@ -43,6 +48,30 @@ fn excluded_by_path(path: &str) -> bool {
 
 fn excluded(path: &str, size: usize) -> bool {
     size > MAX_FILE_BYTES || excluded_by_path(path)
+}
+
+/// Whether a file's windows are indexed: source code, not vendored or generated, small enough to read.
+fn code_chunks_wanted(path: &str, size: usize) -> bool {
+    is_code_path(path) && !excluded_by_path(path) && size <= MAX_CODE_FILE_BYTES
+}
+
+/// Cuts a source file into windows, embeds them and replaces the file's stored windows with them. The file's
+/// windows are replaced as a whole, so none of an older version is left behind.
+async fn index_code_chunks(embedder: &dyn Embedder, vector_index: &PgVectorIndex, repo_id: RepoId, source_sha: &str, path: &str, blob_oid: &str, content: &str) -> common::Result<usize> {
+    let chunks = chunk_file(path, content);
+    let mut rows: Vec<CodeChunkRow> = Vec::with_capacity(chunks.len());
+    for batch in chunks.chunks(CODE_CHUNK_EMBED_BATCH) {
+        let texts: Vec<String> = batch.iter().map(|chunk| passage_text(path, chunk)).collect();
+        let vectors = embedder.embed(&texts).await?;
+        if vectors.len() != batch.len() {
+            return Err(common::Error::Other(format!("embedder returned {} vectors for {} code windows", vectors.len(), batch.len())));
+        }
+        for (chunk, embedding) in batch.iter().zip(vectors) {
+            rows.push(CodeChunkRow { start_line: i32::try_from(chunk.start_line).unwrap_or(i32::MAX), end_line: i32::try_from(chunk.end_line).unwrap_or(i32::MAX), preview: preview(chunk), is_test: chunk.in_tests, embedding });
+        }
+    }
+    vector_index.replace_code_chunks(repo_id, path, source_sha, blob_oid, embedder.model_id(), &rows).await?;
+    Ok(rows.len())
 }
 
 fn embedding_text(path: &str, content: &str) -> String {
@@ -121,6 +150,9 @@ async fn delete(vector_index: &PgVectorIndex, payload: &[u8]) -> HandlerOutcome 
         Ok(id) => id,
         Err(outcome) => return outcome,
     };
+    if let Err(e) = vector_index.delete_code_chunks_for_repo(repo_id).await {
+        return HandlerOutcome::Retry(format!("failed to delete code chunks for {repo_id}: {e}"));
+    }
     match vector_index.delete_file_embeddings_for_repo(repo_id).await {
         Ok(()) => HandlerOutcome::Handled,
         Err(e) => HandlerOutcome::Retry(format!("failed to delete semantic file embeddings for {repo_id}: {e}")),
@@ -212,14 +244,24 @@ pub(crate) async fn index(
     let mut batch = Vec::new();
     let mut batch_bytes = 0usize;
     for change in changes {
-        if let ChangeKind::Renamed { from, .. } = &change.kind
-            && let Err(e) = vector_index.delete_file_embedding(repo_id, from).await
-        {
-            return HandlerOutcome::Retry(format!("failed to remove renamed file embedding: {e}"));
+        if let ChangeKind::Renamed { from, .. } = &change.kind {
+            if let Err(e) = vector_index.delete_file_embedding(repo_id, from).await {
+                return HandlerOutcome::Retry(format!("failed to remove renamed file embedding: {e}"));
+            }
+            if is_code_path(from)
+                && let Err(e) = vector_index.delete_code_chunks(repo_id, from).await
+            {
+                return HandlerOutcome::Retry(format!("failed to remove the code chunks of a renamed file: {e}"));
+            }
         }
         if matches!(change.kind, ChangeKind::Deleted) {
             if let Err(e) = vector_index.delete_file_embedding(repo_id, &change.path).await {
                 return HandlerOutcome::Retry(format!("failed to remove deleted file embedding: {e}"));
+            }
+            if is_code_path(&change.path)
+                && let Err(e) = vector_index.delete_code_chunks(repo_id, &change.path).await
+            {
+                return HandlerOutcome::Retry(format!("failed to remove the code chunks of a deleted file: {e}"));
             }
             continue;
         }
@@ -228,6 +270,18 @@ pub(crate) async fn index(
             Ok(None) => continue,
             Err(e) => return HandlerOutcome::Retry(format!("failed to read {}: {e}", change.path)),
         };
+        // The windows of a source file first: such a file may be too large for the whole-file index and still be indexed here.
+        if is_code_path(&change.path) {
+            let blob = change.new_oid.as_ref().map(|oid| oid.to_string()).unwrap_or_default();
+            let outcome = match std::str::from_utf8(&bytes) {
+                Ok(text) if code_chunks_wanted(&change.path, bytes.len()) => index_code_chunks(embedder, vector_index, repo_id, &event.new, &change.path, &blob, text).await.map(|_| ()),
+                // No longer indexable (too large, vendored, not text): its old windows go.
+                _ => vector_index.delete_code_chunks(repo_id, &change.path).await,
+            };
+            if let Err(e) = outcome {
+                return HandlerOutcome::Retry(format!("failed to index the code of {}: {e}", change.path));
+            }
+        }
         if excluded(&change.path, bytes.len()) {
             if let Err(e) = vector_index.delete_file_embedding(repo_id, &change.path).await {
                 return HandlerOutcome::Retry(format!("failed to remove excluded file embedding: {e}"));
@@ -309,7 +363,7 @@ pub async fn backfill_all_repositories(
 /// one query up front for the same reason — see
 /// `PgVectorIndex::file_coverage_snapshot`, which also documents why the
 /// blob oid rather than the branch tip is the freshness key here.
-async fn backfill_repository(
+pub(crate) async fn backfill_repository(
     git_backend: &dyn GitBackend,
     embedder: &dyn Embedder,
     vector_index: &PgVectorIndex,
@@ -317,6 +371,7 @@ async fn backfill_repository(
     tip: Oid,
 ) -> common::Result<usize> {
     let covered = vector_index.file_coverage_snapshot(repo_id, embedder.model_id()).await?;
+    let chunk_covered = vector_index.code_chunk_coverage_snapshot(repo_id, embedder.model_id()).await?;
     let mut directories = vec![String::new()];
     let mut batch = Vec::new();
     let mut batch_bytes = 0usize;
@@ -337,11 +392,19 @@ async fn backfill_repository(
                 continue;
             }
             let blob_oid = entry.oid.to_string();
-            if covered.get(&path).is_some_and(|indexed| *indexed == blob_oid) {
+            let file_current = covered.get(&path).is_some_and(|indexed| *indexed == blob_oid);
+            let chunks_current = !is_code_path(&path) || chunk_covered.get(&path).is_some_and(|indexed| *indexed == blob_oid);
+            if file_current && chunks_current {
                 continue;
             }
             let Some(bytes) = git_backend.read_blob_at_path(repo_id, tip.clone(), &path).await? else { continue };
-            if bytes.len() > MAX_FILE_BYTES {
+            // The windows of a source file, even one too large for the whole-file index.
+            if !chunks_current && code_chunks_wanted(&path, bytes.len()) {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    total += index_code_chunks(embedder, vector_index, repo_id, tip.as_str(), &path, &blob_oid, text).await?;
+                }
+            }
+            if file_current || bytes.len() > MAX_FILE_BYTES {
                 continue;
             }
             let Ok(content) = String::from_utf8(bytes) else { continue };

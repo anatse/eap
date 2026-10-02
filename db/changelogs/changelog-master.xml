@@ -183,4 +183,5 @@
     <include file="0166-managed-retry-not-before.sql" relativeToChangelogFile="true"/>
     <include file="0167-model-verification-usage.sql" relativeToChangelogFile="true"/>
     <include file="0168-diagnostic-model-request-admission.sql" relativeToChangelogFile="true"/>
+    <include file="0169-code-chunk-embedding.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

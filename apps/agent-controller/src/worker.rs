@@ -2512,14 +2512,24 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
 
 /// The semantic search the platform offers by description; named in the hint only when the run is offered it.
 const SEMANTIC_SEARCH_TOOL: &str = "mcp__semantic_search_files";
+/// The platform's search of code by words, and by an English description of what code does.
+const SEARCH_CODE_TOOL: &str = "mcp__search_code";
+const SEMANTIC_CODE_TOOL: &str = "mcp__semantic_search_code";
 
 impl CodingStages<'_> {
     /// What the model is told before a stage that reads or edits code: the code it needs may not be in the
     /// context, and giving up is the wrong answer to that. Names only tools this run is really offered.
     fn finding_hint(&self) -> String {
-        let semantic = self.offered_tools().iter().any(|tool| tool["function"]["name"] == SEMANTIC_SEARCH_TOOL);
+        let offered = self.offered_tools();
+        let has = |name: &str| offered.iter().any(|tool| tool["function"]["name"] == name);
         let mut hint = "If the code you need is not in the context above, find it before you decide anything else: workspace__search looks for an exact text in the checkout (a function name, a constant; give the shortest word that is distinctive)".to_owned();
-        if semantic {
+        if has(SEARCH_CODE_TOOL) {
+            hint.push_str(&format!("; {SEARCH_CODE_TOOL} ranks files by the words you give (identifiers or plain English words) and shows their best lines with line numbers"));
+        }
+        if has(SEMANTIC_CODE_TOOL) {
+            hint.push_str(&format!("; {SEMANTIC_CODE_TOOL} finds code by an English description of what it does (translate the task into English first)"));
+        }
+        if has(SEMANTIC_SEARCH_TOOL) {
             hint.push_str(&format!("; {SEMANTIC_SEARCH_TOOL} finds files by a description of what they do"));
         }
         hint.push_str(". Then read the lines around it with workspace__read_file (start_line and end_line; a long file is not returned whole). A place you found this way is allowed in the plan.");
@@ -2530,7 +2540,7 @@ impl CodingStages<'_> {
     fn remember_found_paths(&mut self, tool: &str, result: &Value) {
         let paths: Vec<String> = match tool {
             "workspace__search" => result["matches"].as_array().into_iter().flatten().filter_map(|found| found["path"].as_str().map(str::to_owned)).collect(),
-            SEMANTIC_SEARCH_TOOL => structured_result(result)["hits"].as_array().into_iter().flatten().filter_map(|hit| hit["path"].as_str().map(str::to_owned)).collect(),
+            SEMANTIC_SEARCH_TOOL | SEARCH_CODE_TOOL | SEMANTIC_CODE_TOOL => structured_result(result)["hits"].as_array().into_iter().flatten().filter_map(|hit| hit["path"].as_str().map(str::to_owned)).collect(),
             _ => return,
         };
         for path in paths {
@@ -3615,9 +3625,13 @@ mod tests {
         let mut worker = worker_talking_to(workspace.clone(), &url);
         let mut without = CodingStages::new(&mut worker, Vec::new(), vec![definition("workspace__search")]);
         let hint = without.finding_hint();
-        assert!(hint.contains("workspace__search") && !hint.contains("semantic"), "no semantic search offered, none named: {hint}");
+        assert!(hint.contains("workspace__search") && !hint.contains("semantic") && !hint.contains("search_code"), "no platform search offered, none named: {hint}");
         without.tools.push(definition("mcp__semantic_search_files"));
         assert!(without.finding_hint().contains("mcp__semantic_search_files"), "offered, so named");
+        without.tools.push(definition("mcp__search_code"));
+        without.tools.push(definition("mcp__semantic_search_code"));
+        let full = without.finding_hint();
+        assert!(full.contains("mcp__search_code") && full.contains("mcp__semantic_search_code") && full.contains("translate the task into English"), "the code searches are named and the model is told to describe in English: {full}");
         drop(without);
 
         let stage = |name: &str, skill: &str| ProcessStage { name: name.into(), kind: Model, skills: vec![skill.into()], tools: Vec::new(), variants: Default::default(), notes: Default::default() };
@@ -3656,8 +3670,11 @@ mod tests {
         let mut by_description = CodingStages::new(&mut worker, Vec::new(), Vec::new());
         by_description.remember_found_paths("mcp__semantic_search_files", &json!({"structuredContent": {"hits": [{"path": "src/b.rs", "distance": 0.1}]}}));
         assert_eq!(by_description.found_paths, ["src/b.rs"], "semantic search hits count the same");
+        by_description.remember_found_paths("mcp__search_code", &json!({"structuredContent": {"hits": [{"path": "src/c.rs", "score": 3.0, "lines": []}]}}));
+        by_description.remember_found_paths("mcp__semantic_search_code", &json!({"structuredContent": {"hits": [{"path": "src/d.rs", "start_line": 1, "end_line": 9}]}}));
+        assert_eq!(by_description.found_paths, ["src/b.rs", "src/c.rs", "src/d.rs"], "so do the hits of the code searches");
         by_description.remember_found_paths("workspace__read_file", &json!({"matches": [{"path": "src/zzz.rs"}]}));
-        assert_eq!(by_description.found_paths, ["src/b.rs"], "no other tool widens the area");
+        assert_eq!(by_description.found_paths, ["src/b.rs", "src/c.rs", "src/d.rs"], "no other tool widens the area");
         fs::remove_dir_all(workspace).unwrap();
     }
 
