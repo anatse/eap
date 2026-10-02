@@ -4500,7 +4500,8 @@ mod tests {
     async fn the_tool_loop_keeps_every_request_within_the_history_budget() {
         let workspace = unique_workspace("history-budget");
         fs::create_dir_all(&workspace).unwrap();
-        fs::write(workspace.join("big.txt"), "y".repeat(30_000)).unwrap();
+        // A file of 300 lines of 100 characters: a read shows its first 24 KiB, as a real long file does.
+        fs::write(workspace.join("big.txt"), format!("{}\n", "y".repeat(99)).repeat(300)).unwrap();
         let mut replies: Vec<String> = (0..14).map(|n| read_call(&format!("r{n}"))).collect();
         replies.push("done".to_owned());
         let (url, _hits, requests) = mock_model_recording(replies).await;
