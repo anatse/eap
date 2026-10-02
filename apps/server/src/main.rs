@@ -9144,7 +9144,18 @@ rules:
             org_id.as_uuid(), metadata::CatalogKind::Provider, "admission-provider",
             &serde_json::json!({
                 "display_name":"Admission test", "kind":"openai-compatible", "base_url":"http://model.test/v1",
-                "secret_ref":{"store":"platform", "name":"admission-key"}, "external":false, "enabled":true
+                "secret_ref":{"store":"kubernetes", "name":"admission-key"}, "external":false, "enabled":true
+            }),
+            "test-admin",
+        ).await?;
+        let profile_slug = "admission-managed-profile";
+        state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Profile, profile_slug,
+            &serde_json::json!({
+                "display_name":"Admission worker", "purpose":"quota admission test", "ready":true,
+                "allowed_tools":[], "capabilities":["coding"], "isolation":"standard",
+                "image_digest":"registry/worker@sha256:abc", "service_account":"managed-agent-worker",
+                "cpu_limit":"1", "memory_limit":"1Gi", "deadline_seconds":60
             }),
             "test-admin",
         ).await?;
@@ -9154,6 +9165,14 @@ rules:
                 "provider":"admission-provider", "model_id":"test-model", "compatibility_profile":"openai-chat-completions-v1",
                 "capabilities":[], "max_concurrency":1, "enabled":true,
                 "token_limit":140, "token_window_seconds":3600, "max_output_tokens":60
+            }),
+            "test-admin",
+        ).await?;
+        state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Runtime, "admission-runtime",
+            &serde_json::json!({
+                "profile_id":profile_slug, "profile_version":1, "role":"coding",
+                "deployment":"admission-model", "priority":1, "max_concurrency":1, "enabled":true
             }),
             "test-admin",
         ).await?;
@@ -9247,7 +9266,7 @@ rules:
         );
         let (winner_owner, winner_path, winner_run_id, winner_repo_id, winner_key, admitted) =
             if first_status == StatusCode::CREATED {
-                (owner, path, run_id, repo_id, "explore:turn-1", first_body)
+                (owner.clone(), path, run_id, repo_id, "explore:turn-1", first_body)
             } else {
                 (
                     second_owner.clone(),
@@ -9392,6 +9411,41 @@ rules:
             rows, 2,
             "duplicate admission, budget denial and conflicting payload do not create extra ledger rows"
         );
+
+        // A managed run is admitted against the same deployment before either
+        // controller can claim its task or create a Job. The depleted UUID is
+        // shared across both repositories.
+        let create_run = |authorization: String, repository: RepoId| {
+            let app = app.clone();
+            async move {
+                post_json_as(
+                    &app,
+                    Some(&authorization),
+                    &format!("/repos/{}/agent-runs", repository.as_uuid()),
+                    serde_json::json!({
+                        "harness":"managed", "provider":"openai-compatible", "model_id":"test-model",
+                        "profile_id":profile_slug, "profile_version":1,
+                        "deployment_id":deployment.id, "deployment_version":1,
+                        "model_secret_store":"kubernetes", "model_secret_name":"admission-key"
+                    }),
+                ).await
+            }
+        };
+        let ((first_status, first_body), (second_status, second_body)) = tokio::join!(
+            create_run(owner.clone(), repo_id),
+            create_run(second_owner.clone(), second_repo_id),
+        );
+        assert_eq!(first_status, StatusCode::TOO_MANY_REQUESTS, "first controller cannot create a run without budget: {first_body}");
+        assert_eq!(first_body.get("code").and_then(serde_json::Value::as_str), Some("token_budget"));
+        assert_eq!(second_status, StatusCode::TOO_MANY_REQUESTS, "another repository cannot bypass the shared budget: {second_body}");
+        assert_eq!(second_body.get("code").and_then(serde_json::Value::as_str), Some("token_budget"));
+        let runs_after_denial: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agent_run WHERE deployment_catalog_entity_id = $1",
+        )
+        .bind(deployment.id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(runs_after_denial, 2, "denied dispatches persist neither a run nor a child grant");
         Ok(())
     }
 
@@ -10336,6 +10390,52 @@ rules:
         assert_eq!(tasks.len(), 3, "a failure on a new commit is a new rework task");
         assert!(tasks.iter().any(|t| t.3 == sha_b && t.4 == "ci/test"));
         assert!(tasks.iter().any(|t| t.0 == first_task && t.3 == sha_a), "the task for the first commit is kept");
+    }
+
+    #[tokio::test]
+    async fn a_pending_managed_intent_returns_its_reason_and_next_reconcile_time() -> Result<(), Box<dyn std::error::Error>> {
+        let repo_root = tempfile::tempdir()?;
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        let org_slug = common::OrgSlug::new(format!("budget_{}", Uuid::new_v4().simple()))?;
+        state.organizations.create_organization(org_id, None, "Budget Org", org_slug).await?;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await?;
+        let repo_path = common::RepoPath::new(format!("budget-{}", Uuid::new_v4().simple()))?;
+        state.metadata.create_repository(repo_id, repo_path, Some(org_id.as_uuid()), "/tmp/unused").await?;
+        let task = state.agent_tasks.create(
+            Uuid::new_v4(), repo_id, "budget wait", "task text", metadata::AgentTaskPriority::Normal,
+            "controller", None, None, &[],
+        ).await?;
+        let controller = authenticated_as(&pool, "controller").await;
+        bind_and_invalidate(&state, org_id, "controller", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let base = format!("/repos/{repo_id}/managed-job-intents");
+        let (status, created) = post_json_as(&app, Some(&controller), &base, serde_json::json!({
+            "dedup_key":"budget-wait", "task_id":task.id, "profile_id":"coding", "profile_version":1
+        })).await;
+        assert!(status.is_success(), "{status} {created}");
+        let intent_id = created.get("id").and_then(serde_json::Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or("reserve response has no intent id")?;
+        let lease_owner = Uuid::new_v4();
+        let lease_path = format!("{base}/{intent_id}/lease");
+        let (status, _) = post_json_as(&app, Some(&controller), &lease_path, serde_json::json!({"lease_owner":lease_owner})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, pending) = post_json_as(&app, Some(&controller), &format!("{base}/{intent_id}"), serde_json::json!({
+            "state":"pending", "last_error":"deployment token budget is unavailable (token_budget)",
+            "lease_owner":lease_owner, "expected_state":"pending", "expected_run_id":null
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{pending}");
+        assert_eq!(pending.get("state").and_then(serde_json::Value::as_str), Some("pending"));
+        assert!(pending.get("last_error").and_then(serde_json::Value::as_str)
+            .is_some_and(|reason| reason.contains("token_budget")), "{pending}");
+        let next_check = pending.get("next_reconcile_at").and_then(serde_json::Value::as_str)
+            .ok_or("pending intent omitted its lease expiry")?;
+        let next_check = chrono::DateTime::parse_from_rfc3339(next_check)?;
+        assert!(next_check > chrono::Utc::now(), "next check must be delayed by the current lease: {next_check}");
+        Ok(())
     }
 
     /// REQ-ACI-020: the process definition a chain is reserved under is kept with its intent. A redelivered
