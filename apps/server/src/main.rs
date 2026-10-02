@@ -9935,6 +9935,87 @@ rules:
         assert!(status.is_success(), "an ordinary context is still reportable: {status} {body}");
     }
 
+    /// REQ-AIP-006, task 4.4: a failed check becomes one rework task for an agent, with bounded evidence.
+    /// Delivering the same failure again, even at the same moment, gives back that task; a failure on a new
+    /// commit is a new attempt and a new task; a check that did not fail makes none. The route never retries
+    /// the external operation itself.
+    #[tokio::test]
+    async fn a_failed_check_makes_one_bounded_rework_task_and_a_new_commit_makes_another() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Rework Org", common::OrgSlug::new(format!("rework_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("rework-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state.clone());
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        let report = |sha: String, context: &'static str, status: &'static str, conclusion: Option<&'static str>, details: serde_json::Value| {
+            let (app, alice) = (app.clone(), alice.clone());
+            let repo = repo_id;
+            async move {
+                let (code, body) = post_json_as(&app, Some(&alice), &format!("/repos/{repo}/commits/{sha}/check-runs"), serde_json::json!({ "context": context, "status": status, "conclusion": conclusion, "details_json": details })).await;
+                assert!(code.is_success(), "{code} {body}");
+            }
+        };
+        let rework_tasks = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (Uuid, String, String, String, String, serde_json::Value)>(
+                    "SELECT t.id, t.task_kind, t.status, r.source_sha, r.context, r.evidence FROM agent_rework_task r JOIN agent_task t ON t.id = r.task_id WHERE r.repo_id = $1 ORDER BY r.created_at, r.context",
+                ).bind(repo_id.as_uuid()).fetch_all(&pool).await.unwrap()
+            }
+        };
+
+        // A check that did not fail makes no task.
+        report(sha_a.clone(), "ci/green", "completed", Some("success"), serde_json::json!({})).await;
+        report(sha_a.clone(), "ci/running", "in_progress", None, serde_json::json!({})).await;
+        assert!(rework_tasks().await.is_empty(), "only a completed failure makes a rework task");
+
+        // A failure with a very large log: one open rework task, evidence bounded and marked as cut.
+        let huge = serde_json::json!({ "summary": "2 tests failed", "log": "x".repeat(200_000) });
+        report(sha_a.clone(), "ci/test", "completed", Some("failure"), huge.clone()).await;
+        let tasks = rework_tasks().await;
+        assert_eq!(tasks.len(), 1, "one failure, one rework task");
+        let (first_task, kind, status, source_sha, context, evidence) = tasks[0].clone();
+        assert_eq!((kind.as_str(), status.as_str(), source_sha.as_str(), context.as_str()), ("rework", "open", sha_a.as_str(), "ci/test"));
+        assert_eq!(evidence["truncated"], true, "evidence over the limit is cut and says so");
+        assert!(serde_json::to_vec(&evidence).unwrap().len() < 32 * 1024, "the stored evidence is bounded");
+        assert_eq!(evidence["summary"], "2 tests failed", "what the agent needs first survives the cut");
+
+        // The same failure delivered again, and at the same moment, is the same task.
+        report(sha_a.clone(), "ci/test", "completed", Some("failure"), huge.clone()).await;
+        tokio::join!(
+            report(sha_a.clone(), "ci/lint", "completed", Some("failure"), serde_json::json!({ "summary": "lint" })),
+            report(sha_a.clone(), "ci/lint", "completed", Some("failure"), serde_json::json!({ "summary": "lint" })),
+            report(sha_a.clone(), "ci/lint", "completed", Some("failure"), serde_json::json!({ "summary": "lint" })),
+        );
+        let tasks = rework_tasks().await;
+        assert_eq!(tasks.len(), 2, "a repeated or simultaneous delivery adds no second task: {:?}", tasks.iter().map(|t| (&t.4, &t.3)).collect::<Vec<_>>());
+        assert!(tasks.iter().any(|t| t.0 == first_task && t.4 == "ci/test"), "the first task is still the one for ci/test");
+
+        // The function behind the route says the same by itself: a failure gives back the task it made, and
+        // a check that is not a completed failure gives none.
+        let oid_a = common::Oid::new(sha_a.clone()).unwrap();
+        let runs = state.check_runs.list_check_runs(repo_id, &oid_a).await.unwrap();
+        let of = |context: &str| runs.iter().find(|run| run.context == context).cloned().unwrap();
+        let again = crate::rework::ensure_for_check(&state, repo_id, &oid_a, &of("ci/test")).await.unwrap().expect("a failure has a task");
+        assert_eq!(again.id, first_task, "the failure's own task comes back, not a new one");
+        assert!(crate::rework::ensure_for_check(&state, repo_id, &oid_a, &of("ci/green")).await.unwrap().is_none(), "a success makes no task");
+        assert!(crate::rework::ensure_for_check(&state, repo_id, &oid_a, &of("ci/running")).await.unwrap().is_none(), "a check still running makes no task");
+
+        // The fix is a new commit; its failure is a new attempt and a new task, and the old one stays.
+        report(sha_b.clone(), "ci/test", "completed", Some("failure"), serde_json::json!({ "summary": "still failing" })).await;
+        let tasks = rework_tasks().await;
+        assert_eq!(tasks.len(), 3, "a failure on a new commit is a new rework task");
+        assert!(tasks.iter().any(|t| t.3 == sha_b && t.4 == "ci/test"));
+        assert!(tasks.iter().any(|t| t.0 == first_task && t.3 == sha_a), "the task for the first commit is kept");
+    }
+
     /// REQ-ACI-020: the process definition a chain is reserved under is kept with its intent. A redelivered
     /// reservation, even one carrying a newer document, keeps the original; a task a person reopens starts
     /// a new chain, which takes the document it is then reserved with.
