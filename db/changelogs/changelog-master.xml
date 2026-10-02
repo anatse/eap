@@ -188,4 +188,5 @@
     <include file="0171-dev-verification-pending-start.sql" relativeToChangelogFile="true"/>
     <include file="0172-merge-request-one-open-per-source-branch.sql" relativeToChangelogFile="true"/>
     <include file="0173-rework-limit.sql" relativeToChangelogFile="true"/>
+    <include file="0174-managed-job-intent-budget-wait.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

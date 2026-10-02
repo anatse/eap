@@ -10438,6 +10438,57 @@ rules:
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_budget_wait_is_durable_and_becomes_due_only_at_its_retry_time() -> Result<(), Box<dyn std::error::Error>> {
+        let repo_root = tempfile::tempdir()?;
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        let org_slug = common::OrgSlug::new(format!("budget_wait_{}", Uuid::new_v4().simple()))?;
+        state.organizations.create_organization(org_id, None, "Budget Wait Org", org_slug).await?;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await?;
+        let repo_path = common::RepoPath::new(format!("budget-wait-{}", Uuid::new_v4().simple()))?;
+        state.metadata.create_repository(repo_id, repo_path, Some(org_id.as_uuid()), "/tmp/unused").await?;
+        let task = state.agent_tasks.create(
+            Uuid::new_v4(), repo_id, "budget wait", "task text", metadata::AgentTaskPriority::Normal,
+            "controller", None, None, &[],
+        ).await?;
+        let controller = authenticated_as(&pool, "controller").await;
+        bind_and_invalidate(&state, org_id, "controller", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let base = format!("/repos/{repo_id}/managed-job-intents");
+        let (status, created) = post_json_as(&app, Some(&controller), &base, serde_json::json!({
+            "dedup_key":"budget-wait-durable", "task_id":task.id, "profile_id":"coding", "profile_version":1
+        })).await;
+        assert!(status.is_success(), "{status} {created}");
+        let intent_id = Uuid::parse_str(created["id"].as_str().ok_or("reserve response has no intent id")?)?;
+        let lease_owner = Uuid::new_v4();
+        let (status, _) = post_json_as(&app, Some(&controller), &format!("{base}/{intent_id}/lease"), serde_json::json!({"lease_owner":lease_owner})).await;
+        assert_eq!(status, StatusCode::OK);
+        let retry_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+        let (status, waiting) = post_json_as(&app, Some(&controller), &format!("{base}/{intent_id}"), serde_json::json!({
+            "state":"waiting_budget", "last_error":"deployment token budget is unavailable (token_budget)",
+            "retry_at":retry_at, "lease_owner":lease_owner, "expected_state":"pending", "expected_run_id":null
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{waiting}");
+        assert_eq!(waiting["state"], "waiting_budget");
+        assert_eq!(waiting["retry_at"].as_str().map(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok()), Some(true));
+
+        let (status, before_retry) = get_json_as(&app, Some(&controller), "/managed-job-intents/due").await;
+        assert_eq!(status, StatusCode::OK, "{before_retry}");
+        assert!(!before_retry.as_array().ok_or("due response is not an array")?.iter().any(|intent| intent["id"] == intent_id.to_string()));
+
+        sqlx::query("UPDATE managed_job_intent SET budget_retry_at = now() - interval '1 second' WHERE id = $1")
+            .bind(intent_id)
+            .execute(&pool)
+            .await?;
+        let (status, due) = get_json_as(&app, Some(&controller), "/managed-job-intents/due").await;
+        assert_eq!(status, StatusCode::OK, "{due}");
+        assert!(due.as_array().ok_or("due response is not an array")?.iter().any(|intent| intent["id"] == intent_id.to_string()));
+        Ok(())
+    }
+
     /// REQ-ACI-020: the process definition a chain is reserved under is kept with its intent. A redelivered
     /// reservation, even one carrying a newer document, keeps the original; a task a person reopens starts
     /// a new chain, which takes the document it is then reserved with.

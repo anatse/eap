@@ -567,11 +567,26 @@ pub struct ManagedJobIntent {
     pub lease_owner: Option<String>,
     #[serde(default)]
     pub next_reconcile_at: Option<String>,
+    #[serde(default)]
+    pub retry_at: Option<String>,
     /// REQ-ACI-020: the process definition this chain is pinned to, kept by the platform when the first
     /// attempt was reserved. Absent for a chain begun before pinning.
     #[serde(default)]
     pub process: Option<serde_json::Value>,
 }
+
+#[derive(Debug)]
+struct BudgetUnavailable {
+    retry_at: Option<String>,
+}
+
+impl std::fmt::Display for BudgetUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "deployment token budget is unavailable (token_budget)")
+    }
+}
+
+impl std::error::Error for BudgetUnavailable {}
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct ManagedJobRetry {
@@ -1765,6 +1780,18 @@ impl PlatformTaskClient {
         run_id: Option<&str>,
         last_error: Option<&str>,
     ) -> anyhow::Result<ManagedJobIntent> {
+        self.update_managed_intent_with_retry_at(repo_id, intent_id, state, run_id, last_error, None).await
+    }
+
+    pub async fn update_managed_intent_with_retry_at(
+        &self,
+        repo_id: &str,
+        intent_id: &str,
+        state: &str,
+        run_id: Option<&str>,
+        last_error: Option<&str>,
+        retry_at: Option<&str>,
+    ) -> anyhow::Result<ManagedJobIntent> {
         let guard = self
             .intent_leases
             .lock()
@@ -1780,6 +1807,7 @@ impl PlatformTaskClient {
                 "state": state,
                 "run_id": run_id,
                 "last_error": last_error,
+                "retry_at": retry_at,
                 "lease_owner": lease_owner,
                 "expected_state": guard.state,
                 "expected_run_id": guard.run_id,
@@ -2134,7 +2162,9 @@ impl PlatformTaskClient {
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 let body = response.json::<serde_json::Value>().await.ok();
                 if body.as_ref().and_then(|value| value.get("code")).and_then(serde_json::Value::as_str) == Some("token_budget") {
-                    anyhow::bail!("deployment token budget is unavailable (token_budget)");
+                    return Err(anyhow::Error::new(BudgetUnavailable {
+                        retry_at: body.as_ref().and_then(|value| value.get("retry_at")).and_then(serde_json::Value::as_str).map(str::to_owned),
+                    }));
                 }
             }
             anyhow::bail!("platform Agent Run creation returned HTTP {status}");
@@ -2708,7 +2738,16 @@ async fn reconcile_managed_intents(
                         tracing::info!(intent_id = %intent.id, task_id = %intent.task_id, "the task was claimed by another executor; its dispatch intent is ended");
                         continue;
                     }
-                    leave_intent_pending_after_dispatch_error(client, &intent.repo_id, &intent.id, &error).await;
+                    if let Some(budget) = error.downcast_ref::<BudgetUnavailable>() {
+                        if let Err(update_error) = client.update_managed_intent_with_retry_at(
+                            &intent.repo_id, &intent.id, "waiting_budget", None,
+                            Some(&error.to_string()), budget.retry_at.as_deref(),
+                        ).await {
+                            tracing::warn!(intent_id = %intent.id, %update_error, "could not persist managed budget wait");
+                        }
+                    } else {
+                        leave_intent_pending_after_dispatch_error(client, &intent.repo_id, &intent.id, &error).await;
+                    }
                     metrics.set_state(ControllerState::Waiting);
                     metrics.blocked();
                     tracing::warn!(
@@ -2894,7 +2933,7 @@ async fn reconcile_managed_retries(
             profile_version: retry.profile_version, attempt: retry.attempt,
             run_id: Some(retry.child_run_id.clone()), state: retry.state.clone(),
             last_error: retry.last_error.clone(), selection_explanation: None, lease_owner: None,
-            next_reconcile_at: None, process: None,
+            next_reconcile_at: None, retry_at: None, process: None,
         };
         let selection = match persisted_profile_selection(catalog, &intent) {
             Ok(value) => value,
@@ -5024,7 +5063,7 @@ mod tests {
             last_error: Some("pod restarted".into()),
             selection_explanation: None,
             lease_owner: None, process: None,
-            next_reconcile_at: None,
+            next_reconcile_at: None, retry_at: None,
         };
         let selection = persisted_profile_selection(&catalog, &intent).unwrap();
         assert_eq!(selection.profile.id, "rust");
