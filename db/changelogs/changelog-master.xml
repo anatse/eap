@@ -181,4 +181,6 @@
     <include file="0164-agent-run-event.sql" relativeToChangelogFile="true"/>
     <include file="0165-agent-run-failure-provider-unavailable.sql" relativeToChangelogFile="true"/>
     <include file="0166-managed-retry-not-before.sql" relativeToChangelogFile="true"/>
+    <include file="0167-model-verification-usage.sql" relativeToChangelogFile="true"/>
+    <include file="0168-diagnostic-model-request-admission.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
