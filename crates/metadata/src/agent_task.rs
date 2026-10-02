@@ -958,7 +958,7 @@ mod tests {
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) \
-             VALUES ($1, $2, 'main', $2, 'feature', 'Title', 'alice')",
+             VALUES ($1, $2, 'main', $2, 'feature-' || $1::text, 'Title', 'alice')",
         )
         .bind(id)
         .bind(repo_id.as_uuid())

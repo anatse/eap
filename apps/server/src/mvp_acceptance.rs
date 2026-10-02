@@ -832,7 +832,7 @@ mod tests {
         let proposal_mr = Uuid::new_v4();
         let source_branch = "agent/acceptance-links";
         sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject) VALUES ($1, $2, $2, 'main', $3, 'Approved proposal', 'alice')")
-            .bind(proposal_mr).bind(repo_id.as_uuid()).bind(source_branch).execute(&pool).await.unwrap();
+            .bind(proposal_mr).bind(repo_id.as_uuid()).bind("agent/acceptance-links-proposal").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO spec_execution_plan (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha) VALUES ($1, $2, 'intent-sha', 'spec-sha', 'proposal-sha')")
             .bind(spec_change_id).bind(proposal_mr).execute(&pool).await.unwrap();
         let session_id = Uuid::new_v4();
