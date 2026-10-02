@@ -1,0 +1,7 @@
+# Inventory of the proof Dev stand deployed by the Jenkins job dev-deploy-live (demo/jenkins/dev-deploy-live.xml).
+# The "stand" is a file in the Jenkins home: the job writes the asked version there, and reports what it found.
+stand:
+  kind: proof
+  jenkins:
+    job: dev-deploy-live
+  deployed_version_file: /var/jenkins_home/dev-stand/deployed

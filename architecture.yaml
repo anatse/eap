@@ -162,6 +162,18 @@ environments:
     sources:
       - path: docker-compose.demo.yml
         dialect: yaml
+  # The proof Dev stand deployed through Jenkins (`demo/jenkins/dev-deploy-live.xml`): the platform asks the job for
+  # a version and checks what the stand reports back (mvp-ai-programming-path 4.3). The "stand" is a file in the
+  # Jenkins home, not a service.
+  - name: dev-jenkins
+    sources:
+      - path: demo/jenkins/dev-stand.yaml
+        dialect: yaml
+    deployment:
+      adapter: jenkins
+      integration_ref: dev-jenkins
+      job: dev-deploy-live
+      secret_refs: [jenkins/dev]
   # The real Kubernetes-backed Dev stand used by the managed-agent MVP.
   # Runtime addresses, image digests and model tags are observed in the
   # companion runbook, not duplicated as architectural constants here.
