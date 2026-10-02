@@ -1,6 +1,7 @@
 # Rust
 /target
 **/target
+/.worktrees
 Cargo.lock.bak
 
 # Local env / secrets
