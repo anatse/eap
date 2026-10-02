@@ -8430,17 +8430,22 @@ rules:
         // A model server that can be told to behave (call the tool) or only chat.
         let can_call = Arc::new(AtomicBool::new(false));
         let hits = Arc::new(AtomicUsize::new(0));
+        let chat_hits = Arc::new(AtomicUsize::new(0));
         let model_app = {
             let (can_call, hits) = (can_call.clone(), hits.clone());
-            let (hits_models, hits_chat) = (hits.clone(), hits);
+            let (hits_models, hits_chat, chat_count) = (hits.clone(), hits, chat_hits.clone());
             Router::new()
                 .route("/v1/models", axum::routing::get(move || { let h = hits_models.clone(); async move { h.fetch_add(1, Ordering::SeqCst); axum::Json(serde_json::json!({"data": [{"id": "qwen-a"}, {"id": "qwen-b"}]})) } }))
                 .route("/v1/chat/completions", axum::routing::post(move || {
-                    let (call, h) = (can_call.clone(), hits_chat.clone());
+                    let (call, h, chat_count) = (can_call.clone(), hits_chat.clone(), chat_count.clone());
                     async move {
                         h.fetch_add(1, Ordering::SeqCst);
-                        let delta = if call.load(Ordering::SeqCst) { serde_json::json!({"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "echo", "arguments": "{\"text\":\"ping\"}"}}]}) } else { serde_json::json!({"content": "Sure! ping"}) };
-                        ([("content-type", "text/event-stream")], format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices": [{"delta": delta}]})))
+                        chat_count.fetch_add(1, Ordering::SeqCst);
+                        let reports_usage = call.load(Ordering::SeqCst);
+                        let delta = if reports_usage { serde_json::json!({"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "echo", "arguments": "{\"text\":\"ping\"}"}}]}) } else { serde_json::json!({"content": "Sure! ping"}) };
+                        let mut payload = serde_json::json!({"choices": [{"delta": delta}]});
+                        if reports_usage { payload["usage"] = serde_json::json!({"prompt_tokens":1,"completion_tokens":2}); }
+                        ([("content-type", "text/event-stream")], format!("data: {}\n\ndata: [DONE]\n\n", payload))
                     }
                 }))
         };
@@ -8492,6 +8497,9 @@ rules:
         assert_eq!(result["ok"], false, "{result}");
         let tool = result["checks"].as_array().unwrap().iter().find(|c| c["name"] == "tool_call").unwrap();
         assert_eq!(tool["ok"], false, "{tool}");
+        let unknown_diagnostics: i64 = sqlx::query_scalar("SELECT count(*) FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1 AND request_state = 'unknown'")
+            .bind(Uuid::parse_str(&id).unwrap()).fetch_one(&pool).await.unwrap();
+        assert_eq!(unknown_diagnostics, 1, "verification without complete provider usage leaves a durable unknown event, even when quota is disabled");
         let (status, _) = put_json_as(&app, Some(&admin), &entity_uri, enable(1, "qwen-a", false)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "a failed check does not allow enabling");
 
@@ -8524,6 +8532,33 @@ rules:
         assert_eq!(status, StatusCode::OK, "{accepted}");
         let (_, standing) = get_json_as(&app, Some(&admin), &format!("{entity_uri}/verification")).await;
         assert_eq!((standing["accepted_by"].as_str(), standing["accepted_reason"].as_str()), (Some("admin-v"), Some("the stand is a test bench")));
+
+        let mut budget_body = deployment("qwen-a", false);
+        budget_body["token_limit"] = serde_json::json!(1000);
+        budget_body["token_window_seconds"] = serde_json::json!(3600);
+        budget_body["max_output_tokens"] = serde_json::json!(20);
+        let (status, budget_deployment) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind":"deployment","slug":"verify-budget","body":budget_body.clone()})).await;
+        assert_eq!(status, StatusCode::CREATED, "{budget_deployment}");
+        let budget_id = budget_deployment["id"].as_str().unwrap();
+        let budget_uri = format!("/model-catalog/{budget_id}/verify");
+        let (status, budget_verified) = post_json_as(&app, Some(&admin), &budget_uri, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{budget_verified}");
+        assert_eq!(budget_verified["usage_confirmed"], true, "the scripted endpoint reports complete factual usage");
+        assert_eq!((budget_verified["input_tokens"].as_i64(), budget_verified["output_tokens"].as_i64()), (Some(1), Some(2)));
+        let known_diagnostics: i64 = sqlx::query_scalar("SELECT count(*) FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1 AND request_state = 'known'")
+            .bind(Uuid::parse_str(budget_id).unwrap()).fetch_one(&pool).await.unwrap();
+        assert_eq!(known_diagnostics, 1, "a diagnostic call is finalized in its deployment ledger");
+        let chat_calls_before_denial = chat_hits.load(Ordering::SeqCst);
+        budget_body["token_limit"] = serde_json::json!(1);
+        let (status, lowered) = put_json_as(&app, Some(&admin), &format!("/model-catalog/{budget_id}"), serde_json::json!({"expected_version":1,"body":budget_body})).await;
+        assert_eq!(status, StatusCode::OK, "{lowered}");
+        let (status, denied) = post_json_as(&app, Some(&admin), &budget_uri, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "the verification result reports an admission denial: {denied}");
+        assert!(denied["checks"].as_array().unwrap().iter().any(|check| check["name"] == "token_budget" && check["ok"] == false), "{denied}");
+        assert_eq!(chat_hits.load(Ordering::SeqCst), chat_calls_before_denial, "an exhausted diagnostic budget denies before the billable chat request");
+        budget_body["enabled"] = serde_json::json!(true);
+        let (status, blocked_enable) = put_json_as(&app, Some(&admin), &format!("/model-catalog/{budget_id}"), serde_json::json!({"expected_version":2,"body":budget_body,"accept_unverified":true,"reason":"test"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "risk acceptance cannot bypass required quota usage verification: {blocked_enable}");
 
         // The trail: the failed and the passing check, the override.
         let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY created_at, id").bind(events::MODEL_CATALOG_CHANGED_TOPIC).bind(org.as_uuid()).fetch_all(&pool).await.unwrap();
@@ -8937,6 +8972,12 @@ rules:
         };
         state.agent_runs.record_deployment_usage(report(run_one, repo_one, "budget-1", "budget-agent-one", Some(12), Some(18))).await.unwrap();
         state.agent_runs.record_deployment_usage(report(run_two, repo_two, "budget-2", "budget-agent-two", Some(20), Some(10))).await.unwrap();
+        let diagnostic_key = "verify-budget-event";
+        assert!(state.agent_runs.admit_diagnostic_usage_request(metadata::NewDeploymentDiagnosticUsageReservation {
+            deployment_catalog_entity_id: deployment.id, operation_id: Uuid::new_v4(), request_key: diagnostic_key.into(),
+            origin: "model_verification".into(), reserved_tokens: 20,
+        }, Some(100), Some(3600)).await.unwrap());
+        state.agent_runs.record_diagnostic_usage(deployment.id, diagnostic_key, Some(3), Some(2)).await.unwrap();
 
         let app = build_app(state.clone());
         let reader = authenticated_as(&pool, "budget-reader").await;
@@ -8945,8 +8986,9 @@ rules:
         let (status, budget) = get_json_as(&app, Some(&reader), &uri).await;
         assert_eq!(status, StatusCode::OK, "an organization Reader can see budget status: {budget}");
         assert_eq!(budget["status"], "available");
-        assert_eq!(budget["used_tokens"], 60, "usage from different repositories shares one deployment counter");
-        assert_eq!(budget["remaining_tokens"], 40);
+        assert_eq!(budget["used_tokens"], 65, "managed requests and diagnostics share one deployment counter");
+        assert_eq!(budget["remaining_tokens"], 35);
+        assert_eq!(budget["reserved_tokens"], 0, "the final diagnostic usage replaces its reservation");
         assert_eq!(budget["token_limit"], 100);
         assert!(budget["next_expiry_at"].is_string());
         assert!(budget["retry_at"].is_string());

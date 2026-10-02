@@ -12,6 +12,16 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+#[async_trait::async_trait]
+pub trait DiagnosticRequestBudget: Send + Sync {
+    async fn reserve(&self, origin: &str, reserved_tokens: i64) -> Result<Option<String>, String>;
+    async fn report(&self, request_key: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Result<(), String>;
+}
+
+fn diagnostic_usage_token(usage: &Option<Value>, names: &[&str]) -> Option<i64> {
+    names.iter().find_map(|name| usage.as_ref()?.get(*name)?.as_u64()).and_then(|value| i64::try_from(value).ok())
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Check {
     pub name: &'static str,
@@ -23,6 +33,9 @@ pub struct Check {
 pub struct Probe {
     pub ok: bool,
     pub checks: Vec<Check>,
+    pub usage_confirmed: bool,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
 }
 
 fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
@@ -64,6 +77,8 @@ struct Streamed {
     chunks: usize,
     content: String,
     native_call: bool,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
 }
 
 fn read_stream(body: &[u8]) -> Result<Streamed, StreamError> {
@@ -73,19 +88,27 @@ fn read_stream(body: &[u8]) -> Result<Streamed, StreamError> {
 }
 
 fn streamed(decoded: ChatCompletionStream) -> Streamed {
+    let usage = decoded.usage.as_ref();
+    let tokens = |names: &[&str]| names.iter().find_map(|name| usage?.get(*name)?.as_u64()).and_then(|value| i64::try_from(value).ok());
     Streamed {
         // Usage-only events are not evidence that chat choices streamed.
         chunks: decoded.choice_count,
         content: decoded.content,
         native_call: decoded.tool_calls.iter().any(|call| call.name == "echo"),
+        input_tokens: tokens(&["prompt_tokens", "input_tokens"]),
+        output_tokens: tokens(&["completion_tokens", "output_tokens"]),
     }
 }
 
 pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> Probe {
+    probe_with_budget(base_url, api_key, model_id, compatibility_profile, 200, timeout, None).await
+}
+
+pub async fn probe_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> Probe {
     let mut checks = Vec::new();
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(client) => client,
-        Err(error) => return Probe { ok: false, checks: vec![check("client", false, error.to_string())] },
+        Err(error) => return Probe { ok: false, checks: vec![check("client", false, error.to_string())], usage_confirmed: false, input_tokens: None, output_tokens: None },
     };
     let base = base_url.trim_end_matches('/');
     let with_key = |request: reqwest::RequestBuilder| match api_key {
@@ -109,7 +132,7 @@ pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compat
             checks.push(check("model_listed", false, format!("the server could not be reached: {}", clip(&error.to_string()))));
             checks.push(check("streaming", false, "skipped: the server could not be reached"));
             checks.push(check("tool_call", false, "skipped: the server could not be reached"));
-            return Probe { ok: false, checks };
+            return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None };
         }
     }
 
@@ -123,13 +146,24 @@ pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compat
         "model": model_id,
         "stream": true,
         "temperature": 0,
-        "max_tokens": 200,
+        "max_tokens": max_output_tokens,
+        "stream_options": {"include_usage": true},
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": "Call the tool echo with the text ping."}
         ],
         "tools": [{"type": "function", "function": {"name": "echo", "description": "Returns its text argument.", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}}]
     });
+    let request_key = if let Some(budget) = budget {
+        let estimate = i64::try_from(serde_json::to_vec(&request).map_or(0, |body| body.len()).div_ceil(4)).unwrap_or(i64::MAX);
+        match budget.reserve("model_verification", estimate.saturating_add(i64::from(max_output_tokens))).await {
+            Ok(Some(key)) => Some(key),
+            Ok(None) => { checks.push(check("token_budget", false, "deployment token budget denied this diagnostic request")); return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None }; }
+            Err(error) => { checks.push(check("token_budget", false, format!("diagnostic admission failed: {error}"))); return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None }; }
+        }
+    } else { None };
+    let mut input_tokens = None;
+    let mut output_tokens = None;
     match with_key(client.post(format!("{base}/chat/completions"))).json(&request).send().await {
         Ok(response) if response.status().is_success() => {
             let streaming_header = response.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("event-stream"));
@@ -140,9 +174,12 @@ pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compat
                         Err(error) => {
                             checks.push(check("streaming", false, format!("the streamed response was invalid: {error}")));
                             checks.push(check("tool_call", false, "skipped: the streamed response was invalid"));
-                            return Probe { ok: false, checks };
+                            if let (Some(budget), Some(key)) = (budget, request_key.as_deref()) { let _ = budget.report(key, None, None).await; }
+                            return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None };
                         }
                     };
+                    input_tokens = streamed.input_tokens;
+                    output_tokens = streamed.output_tokens;
                     checks.push(check("streaming", streamed.chunks > 0, if streamed.chunks > 0 { format!("{} chunks{}", streamed.chunks, if streaming_header { "" } else { " (without an event-stream content type)" }) } else { "the reply was not a stream of chat chunks".to_owned() }));
                     let called = if compatibility_profile == "ollama-json-content-v1" { json_call_in_text(&streamed.content) || streamed.native_call } else { streamed.native_call };
                     let detail = if called { "the model called the tool".to_owned() } else { format!("the model did not call the tool; it said: {}", clip(&streamed.content)) };
@@ -165,7 +202,14 @@ pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compat
             checks.push(check("tool_call", false, "skipped: no reply"));
         }
     }
-    Probe { ok: checks.iter().all(|c| c.ok), checks }
+    let usage_confirmed = input_tokens.is_some() && output_tokens.is_some();
+    if let (Some(budget), Some(key)) = (budget, request_key.as_deref()) {
+        if let Err(error) = budget.report(key, input_tokens, output_tokens).await {
+            checks.push(check("usage_report", false, format!("usage report failed: {error}")));
+            return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None };
+        }
+    }
+    Probe { ok: checks.iter().all(|c| c.ok), checks, usage_confirmed, input_tokens, output_tokens }
 }
 
 /// Can this deployment write a proposal? (`agent-authored-proposal`, REQ-AAP-008.)
@@ -368,10 +412,14 @@ pub struct RepeatedProposalProbe {
 /// model is asked `required` times and is admitted only when every answer was valid. It stops at
 /// the first failure, so a slow model that cannot do it is not asked again for nothing.
 pub async fn probe_proposal_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, required: u32, timeout: Duration) -> RepeatedProposalProbe {
+    probe_proposal_repeated_with_budget(base_url, api_key, model_id, compatibility_profile, notes, required, 200, timeout, None).await
+}
+
+pub async fn probe_proposal_repeated_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, required: u32, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> RepeatedProposalProbe {
     let required = required.max(1);
     let mut passed = 0;
     for _ in 0..required {
-        let attempt = probe_proposal(base_url, api_key, model_id, compatibility_profile, notes, timeout).await;
+        let attempt = probe_proposal_with_budget(base_url, api_key, model_id, compatibility_profile, notes, max_output_tokens, timeout, budget).await;
         if !attempt.ok {
             return RepeatedProposalProbe { ok: false, required, passed, temporarily_unavailable: attempt.temporarily_unavailable, problems: attempt.problems, diagnostic: attempt.diagnostic };
         }
@@ -383,6 +431,10 @@ pub async fn probe_proposal_repeated(base_url: &str, api_key: Option<&str>, mode
 /// `notes` are the administrator's notes for this deployment (`skills.notes`), given to the model
 /// exactly as the propose worker gives them: how a model is coaxed is a setting, not a build.
 pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, timeout: Duration) -> ProposalProbe {
+    probe_proposal_with_budget(base_url, api_key, model_id, compatibility_profile, notes, 200, timeout, None).await
+}
+
+pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> ProposalProbe {
     let not_admitted = |code: &str, detail: String| ProposalProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})], diagnostic: None };
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(client) => client,
@@ -402,17 +454,32 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
     let mut provider_rounds = Vec::new();
     let mut last_proposal_problems = Vec::new();
     while let Some(round) = propose_loop.begin_turn() {
-        let mut request = json!({"model":model_id,"stream":true,"stream_options":{"include_usage":true},"temperature":0,"messages":propose_loop.messages(),"tools":tools});
+        let mut request = json!({"model":model_id,"stream":true,"stream_options":{"include_usage":true},"max_tokens":max_output_tokens,"temperature":0,"messages":propose_loop.messages(),"tools":tools});
         if let Some(tool_choice) = agent_controller_core::propose::tool_choice(json_mode) { request["tool_choice"] = tool_choice; }
         let mut received = None;
+        let mut successful_request_key = None;
         for attempt in 0..3 {
+            let request_key = if let Some(budget) = budget {
+                let estimate = i64::try_from(serde_json::to_vec(&request).map_or(0, |body| body.len()).div_ceil(4)).unwrap_or(i64::MAX);
+                match budget.reserve("propose_verification", estimate.saturating_add(i64::from(max_output_tokens))).await {
+                    Ok(Some(key)) => Some(key),
+                    Ok(None) => return not_admitted("token_budget", "deployment token budget denied this diagnostic request".into()),
+                    Err(error) => return not_admitted("token_budget", format!("diagnostic admission failed: {error}")),
+                }
+            } else { None };
             let mut builder = client.post(format!("{}/chat/completions", base_url.trim_end_matches('/'))).json(&request);
             if let Some(key) = api_key { builder = builder.bearer_auth(key); }
             let current = match builder.send().await {
                 Ok(response) => response,
-                Err(error) => return not_admitted("endpoint_unreachable", format!("the endpoint could not be reached: {}", clip(&error.to_string()))),
+                Err(error) => {
+                    if let (Some(budget), Some(key)) = (budget, request_key.as_deref()) { let _ = budget.report(key, None, None).await; }
+                    return not_admitted("endpoint_unreachable", format!("the endpoint could not be reached: {}", clip(&error.to_string())));
+                }
             };
-            if current.status().is_success() { received = Some(current); break; }
+            if current.status().is_success() { received = Some(current); successful_request_key = request_key; break; }
+            if let (Some(budget), Some(key)) = (budget, request_key.as_deref()) {
+                if let Err(error) = budget.report(key, None, None).await { return not_admitted("usage_report", format!("could not record diagnostic usage: {error}")); }
+            }
             let status = current.status();
             let generation_id = current.headers().get("x-generation-id").and_then(|value| value.to_str().ok()).map(|value| value.chars().take(160).collect::<String>());
             let retry_after = current.headers().get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
@@ -433,10 +500,17 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
         let Some(response) = received else { return not_admitted("endpoint_refused", "provider request did not return a response".into()); };
         let generation_id = response.headers().get("x-generation-id").and_then(|value| value.to_str().ok()).map(|value| value.chars().take(160).collect::<String>());
         let provider_status = response.status().as_u16();
-        let body = match response.bytes().await { Ok(body) => body, Err(error) => return not_admitted("endpoint_unreachable", format!("provider stream could not be read: {}", clip(&error.to_string()))) };
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(error) => {
+                if let (Some(budget), Some(key)) = (budget, successful_request_key.as_deref()) { let _ = budget.report(key, None, None).await; }
+                return not_admitted("endpoint_unreachable", format!("provider stream could not be read: {}", clip(&error.to_string())));
+            }
+        };
         let (mut calls, diagnostics) = match streamed_turn(&body, json_mode) {
             Ok(result) => result,
             Err(error) => {
+                if let (Some(budget), Some(key)) = (budget, successful_request_key.as_deref()) { let _ = budget.report(key, None, None).await; }
                 let mut error_text = error.to_string();
                 if let Some(key) = api_key.filter(|key| !key.is_empty()) { error_text = error_text.replace(key, "[redacted]"); }
                 provider_rounds.push(json!({"round":round,"http_status":provider_status,"generation_id":generation_id,"stream_error":error_text}));
@@ -449,6 +523,11 @@ pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &st
                 return ProposalProbe { ok:false, temporarily_unavailable, problems:vec![json!({"code":code,"subject":"","detail":detail})], diagnostic };
             }
         };
+        if let (Some(budget), Some(key)) = (budget, successful_request_key.as_deref()) {
+            let input = diagnostic_usage_token(&diagnostics.usage, &["prompt_tokens", "input_tokens"]);
+            let output = diagnostic_usage_token(&diagnostics.usage, &["completion_tokens", "output_tokens"]);
+            if let Err(error) = budget.report(key, input, output).await { return not_admitted("usage_report", format!("could not record diagnostic usage: {error}")); }
+        }
         provider_rounds.push(json!({"round":round,"http_status":provider_status,"generation_id":generation_id,"finish_reason":diagnostics.finish_reason,"usage":diagnostics.usage,"stream":{"frames":diagnostics.frames,"choices":diagnostics.choices,"delta_fields":diagnostics.delta_fields,"reasoning_chars":diagnostics.reasoning_chars,"tool_call_fragments":diagnostics.tool_call_fragments}}));
         if transcript_text.len() < 8000 {
             let heading = format!("Round {round} (finish_reason: {}):\n", diagnostics.finish_reason.as_deref().unwrap_or("unknown"));
@@ -581,6 +660,10 @@ fn hold_to_the_coding_fixture(arguments: &Value) -> Vec<Value> {
 /// already names for the general case, here held to the coding tool's own
 /// unambiguity contract rather than a generic tool call.
 pub async fn probe_coding(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> CodingProbe {
+    probe_coding_with_budget(base_url, api_key, model_id, compatibility_profile, 200, timeout, None).await
+}
+
+pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> CodingProbe {
     let not_admitted = |code: &str, detail: String| CodingProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})], diagnostic: None };
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(client) => client,
@@ -589,18 +672,33 @@ pub async fn probe_coding(base_url: &str, api_key: Option<&str>, model_id: &str,
     let json_mode = compatibility_profile == "ollama-json-content-v1";
     let tools = coding_fixture_tools();
     let messages = json!([{"role":"user","content":coding_fixture_prompt()}]);
-    let mut request = json!({"model":model_id,"stream":true,"stream_options":{"include_usage":true},"temperature":0,"messages":messages,"tools":tools});
+    let mut request = json!({"model":model_id,"stream":true,"stream_options":{"include_usage":true},"max_tokens":max_output_tokens,"temperature":0,"messages":messages,"tools":tools});
     if let Some(tool_choice) = agent_controller_core::propose::tool_choice(json_mode) { request["tool_choice"] = tool_choice; }
     let mut provider_rounds = Vec::new();
     let mut received = None;
+    let mut successful_request_key = None;
     for attempt in 0..3 {
+        let request_key = if let Some(budget) = budget {
+            let estimate = i64::try_from(serde_json::to_vec(&request).map_or(0, |body| body.len()).div_ceil(4)).unwrap_or(i64::MAX);
+            match budget.reserve("coding_verification", estimate.saturating_add(i64::from(max_output_tokens))).await {
+                Ok(Some(key)) => Some(key),
+                Ok(None) => return not_admitted("token_budget", "deployment token budget denied this diagnostic request".into()),
+                Err(error) => return not_admitted("token_budget", format!("diagnostic admission failed: {error}")),
+            }
+        } else { None };
         let mut builder = client.post(format!("{}/chat/completions", base_url.trim_end_matches('/'))).json(&request);
         if let Some(key) = api_key { builder = builder.bearer_auth(key); }
         let current = match builder.send().await {
             Ok(response) => response,
-            Err(error) => return not_admitted("endpoint_unreachable", format!("the endpoint could not be reached: {}", clip(&error.to_string()))),
+            Err(error) => {
+                if let (Some(budget), Some(key)) = (budget, request_key.as_deref()) { let _ = budget.report(key, None, None).await; }
+                return not_admitted("endpoint_unreachable", format!("the endpoint could not be reached: {}", clip(&error.to_string())));
+            }
         };
-        if current.status().is_success() { received = Some(current); break; }
+        if current.status().is_success() { received = Some(current); successful_request_key = request_key; break; }
+        if let (Some(budget), Some(key)) = (budget, request_key.as_deref()) {
+            if let Err(error) = budget.report(key, None, None).await { return not_admitted("usage_report", format!("could not record diagnostic usage: {error}")); }
+        }
         let status = current.status();
         let error_body = current.bytes().await.unwrap_or_default();
         let error_detail = safe_provider_error(&error_body, api_key);
@@ -618,10 +716,17 @@ pub async fn probe_coding(base_url: &str, api_key: Option<&str>, model_id: &str,
     }
     let Some(response) = received else { return not_admitted("endpoint_refused", "provider request did not return a response".into()); };
     let provider_status = response.status().as_u16();
-    let body = match response.bytes().await { Ok(body) => body, Err(error) => return not_admitted("endpoint_unreachable", format!("provider stream could not be read: {}", clip(&error.to_string()))) };
+    let body = match response.bytes().await {
+        Ok(body) => body,
+        Err(error) => {
+            if let (Some(budget), Some(key)) = (budget, successful_request_key.as_deref()) { let _ = budget.report(key, None, None).await; }
+            return not_admitted("endpoint_unreachable", format!("provider stream could not be read: {}", clip(&error.to_string())));
+        }
+    };
     let (calls, diagnostics) = match streamed_turn(&body, json_mode) {
         Ok(result) => result,
         Err(error) => {
+            if let (Some(budget), Some(key)) = (budget, successful_request_key.as_deref()) { let _ = budget.report(key, None, None).await; }
             let mut error_text = error.to_string();
             if let Some(key) = api_key.filter(|key| !key.is_empty()) { error_text = error_text.replace(key, "[redacted]"); }
             provider_rounds.push(json!({"http_status":provider_status,"stream_error":error_text}));
@@ -629,6 +734,11 @@ pub async fn probe_coding(base_url: &str, api_key: Option<&str>, model_id: &str,
             return CodingProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code":"invalid_model_stream","subject":"","detail":format!("provider returned an invalid chat stream: {error_text}")})], diagnostic };
         }
     };
+    if let (Some(budget), Some(key)) = (budget, successful_request_key.as_deref()) {
+        let input = diagnostic_usage_token(&diagnostics.usage, &["prompt_tokens", "input_tokens"]);
+        let output = diagnostic_usage_token(&diagnostics.usage, &["completion_tokens", "output_tokens"]);
+        if let Err(error) = budget.report(key, input, output).await { return not_admitted("usage_report", format!("could not record diagnostic usage: {error}")); }
+    }
     let tool_call_previews: Vec<ModelToolCallDiagnostic> = diagnostics.tool_call_previews.clone();
     let response_text = diagnostics.response_text.clone();
     let finish_reason = diagnostics.finish_reason.clone();
@@ -659,10 +769,14 @@ pub struct RepeatedCodingProbe {
 }
 
 pub async fn probe_coding_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, required: u32, timeout: Duration) -> RepeatedCodingProbe {
+    probe_coding_repeated_with_budget(base_url, api_key, model_id, compatibility_profile, required, 200, timeout, None).await
+}
+
+pub async fn probe_coding_repeated_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, required: u32, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> RepeatedCodingProbe {
     let required = required.max(1);
     let mut passed = 0;
     for _ in 0..required {
-        let attempt = probe_coding(base_url, api_key, model_id, compatibility_profile, timeout).await;
+        let attempt = probe_coding_with_budget(base_url, api_key, model_id, compatibility_profile, max_output_tokens, timeout, budget).await;
         if !attempt.ok {
             return RepeatedCodingProbe { ok: false, required, passed, temporarily_unavailable: attempt.temporarily_unavailable, problems: attempt.problems, diagnostic: attempt.diagnostic };
         }
@@ -729,6 +843,83 @@ pub(crate) mod tests {
     }
 
     const T: Duration = Duration::from_secs(5);
+
+    #[derive(Default)]
+    struct RecordingBudget {
+        reserved: Mutex<Vec<i64>>,
+        reports: Mutex<Vec<(String, Option<i64>, Option<i64>)>>,
+        next_key: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl DiagnosticRequestBudget for RecordingBudget {
+        async fn reserve(&self, _origin: &str, reserved_tokens: i64) -> Result<Option<String>, String> {
+            let index = self.next_key.load(std::sync::atomic::Ordering::SeqCst);
+            if self.reports.lock().unwrap().len() != index { return Err("previous diagnostic usage was not reported before the next POST".into()); }
+            self.reserved.lock().unwrap().push(reserved_tokens);
+            let index = self.next_key.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(format!("diagnostic-test-key-{index}")))
+        }
+        async fn report(&self, key: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Result<(), String> {
+            self.reports.lock().unwrap().push((key.to_owned(), input_tokens, output_tokens));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_reserves_cap_and_records_complete_or_partial_stream_usage() {
+        let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-echo","function":{"name":"echo","arguments":json!({"text":"ping"}).to_string()}}]}}]});
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":13,"completion_tokens":0}});
+        let body = format!("data: {call}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        let behaviour = behaviour(&["m"], Some(body));
+        let seen_bodies = behaviour.seen_bodies.clone();
+        let url = serve(behaviour).await;
+        let budget = RecordingBudget::default();
+        let result = probe_with_budget(&url, None, "m", "openai-chat-completions-v1", 77, T, Some(&budget)).await;
+        assert!(result.ok, "{result:?}");
+        assert!(result.usage_confirmed);
+        assert_eq!((result.input_tokens, result.output_tokens), (Some(13), Some(0)));
+        assert_eq!(budget.reports.lock().unwrap().as_slice(), &[("diagnostic-test-key-0".into(), Some(13), Some(0))]);
+        assert_eq!(budget.reserved.lock().unwrap().len(), 1);
+        let sent = &seen_bodies.lock().unwrap()[0];
+        assert_eq!(sent["max_tokens"], 77);
+        assert_eq!(sent["stream_options"]["include_usage"], true);
+    }
+
+    #[tokio::test]
+    async fn proposal_admission_reserves_each_post_and_reports_each_usage_before_continuing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let app = {
+            let (calls, bodies) = (calls.clone(), bodies.clone());
+            Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+                let (calls, bodies) = (calls.clone(), bodies.clone());
+                async move {
+                    bodies.lock().unwrap().push(body);
+                    let reply = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        sse(&[json!({"content":"I will draft this change."})])
+                    } else { native_call(&valid_arguments()) };
+                    let usage = format!("data: {}\n\n", json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}));
+                    let body = reply.replace("data: [DONE]\n\n", &format!("{usage}data: [DONE]\n\n"));
+                    ([("content-type", "text/event-stream")], body)
+                }
+            }))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let budget = RecordingBudget::default();
+        let result = probe_proposal_with_budget(&url, None, "m", "openai-chat-completions-v1", None, 41, T, Some(&budget)).await;
+        assert!(result.ok, "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the second POST only follows the first usage report");
+        assert_eq!(budget.reserved.lock().unwrap().len(), 2);
+        assert_eq!(budget.reports.lock().unwrap().as_slice(), &[
+            ("diagnostic-test-key-0".into(), Some(2), Some(3)),
+            ("diagnostic-test-key-1".into(), Some(2), Some(3)),
+        ]);
+        assert!(bodies.lock().unwrap().iter().all(|body| body["max_tokens"] == 41));
+    }
 
     #[test]
     fn provider_error_diagnostic_is_bounded_and_redacts_the_configured_key() {
@@ -1113,6 +1304,21 @@ pub(crate) mod tests {
         let url = serve(behaviour(&["m"], Some(call))).await;
         let result = probe_coding(&url, None, "m", "openai-chat-completions-v1", T).await;
         assert!(result.ok, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn coding_admission_reserves_and_reports_the_capped_request() {
+        let call = coding_edit_call(CODING_FIXTURE_PATH, "\"hello\"", "\"hi\"");
+        let usage = format!("data: {}\n\n", json!({"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":4}}));
+        let body = call.replace("data: [DONE]\n\n", &format!("{usage}data: [DONE]\n\n"));
+        let behaviour = behaviour(&["m"], Some(body));
+        let bodies = behaviour.seen_bodies.clone();
+        let url = serve(behaviour).await;
+        let budget = RecordingBudget::default();
+        let result = probe_coding_with_budget(&url, None, "m", "openai-chat-completions-v1", 55, T, Some(&budget)).await;
+        assert!(result.ok, "{result:?}");
+        assert_eq!(budget.reports.lock().unwrap().as_slice(), &[("diagnostic-test-key-0".into(), Some(8), Some(4))]);
+        assert_eq!(bodies.lock().unwrap()[0]["max_tokens"], 55);
     }
 
     #[tokio::test]
