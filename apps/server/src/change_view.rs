@@ -237,12 +237,12 @@ pub async fn get_change_view(
                 .map(str::to_string)
         })
         .collect();
-    let checks: Vec<Value> = match sqlx::query_as::<_, (Uuid, String, String, Option<String>, String)>(
-        "SELECT id, sha, context, conclusion, status FROM mr_status_check
+    let checks: Vec<Value> = match sqlx::query_as::<_, (Uuid, String, String, Option<String>, String, Option<String>)>(
+        "SELECT id, sha, context, conclusion, status, target_url FROM mr_status_check
          WHERE repo_id = $1 AND sha = ANY($2::text[]) ORDER BY updated_at, id",
     ).bind(repo_id.as_uuid()).bind(&artifact_shas).fetch_all(&state.db_pool).await {
-        Ok(rows) => rows.into_iter().map(|(check_id, sha, context, conclusion, check_status)| json!({
-            "id": check_id, "sha": sha, "context": context, "status": check_status, "conclusion": conclusion
+        Ok(rows) => rows.into_iter().map(|(check_id, sha, context, conclusion, check_status, target_url)| json!({
+            "id": check_id, "sha": sha, "context": context, "status": check_status, "conclusion": conclusion, "target_url": target_url
         })).collect(),
         Err(error) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     };

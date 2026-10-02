@@ -10862,7 +10862,7 @@ rules:
             sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha) VALUES ($1, 'alice', 'agent', 'propose_file_change', $2, $3, $4, $5)").bind(repo).bind(&branch).bind(change).bind(task_done).bind(&sha).execute(&pool).await.unwrap();
             sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'alice', 'agent', 'open_merge_request', $2, $3, $4, $5)").bind(repo).bind(mr.to_string()).bind(change).bind(task_done).bind(mr).execute(&pool).await.unwrap();
             let check = Uuid::new_v4();
-            sqlx::query("INSERT INTO mr_status_check (id, repo_id, sha, context, status, conclusion) VALUES ($1, $2, $3, 'ci/test', 'completed', 'failure')").bind(check).bind(repo).bind(&sha).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO mr_status_check (id, repo_id, sha, context, status, conclusion, target_url) VALUES ($1, $2, $3, 'ci/test', 'completed', 'failure', 'http://jenkins.example/job/ci-test/7/')").bind(check).bind(repo).bind(&sha).execute(&pool).await.unwrap();
             let comment = Uuid::new_v4();
             sqlx::query("INSERT INTO commit_comment (id, repo_id, sha, author_subject, body, mr_id, category, severity, review_state) VALUES ($1, $2, NULL, 'bob', 'Review', $3, 'issue', 'blocking', 'open')").bind(comment).bind(repo).bind(mr).execute(&pool).await.unwrap();
             // An attempt and the attempt that recovered it after the Pod was lost.
@@ -10877,7 +10877,7 @@ rules:
             let lease = Uuid::new_v4();
             sqlx::query("INSERT INTO environment_verification_lease (id, repo_id, scope_key, holder_change, fencing_epoch, status, deadline_at) VALUES ($1, $2, $3, 'x', 1, 'released', now() + interval '1 hour')").bind(lease).bind(repo).bind(format!("scope-{slug}")).execute(&pool).await.unwrap();
             let session = Uuid::new_v4();
-            sqlx::query("INSERT INTO dev_verification_session (id, execution_plan_id, repo_id, environment, lease_id, operation_id, desired_parameters, desired_versions, actual_versions, status) VALUES ($1, $2, $3, 'dev', $4, $5, '{}'::jsonb, $6, $7, 'contaminated')").bind(session).bind(plan).bind(repo).bind(lease).bind(format!("op-{slug}")).bind(serde_json::json!({ "code_sha": sha })).bind(serde_json::json!({ "code_sha": "9".repeat(40) })).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO dev_verification_session (id, execution_plan_id, repo_id, environment, lease_id, operation_id, desired_parameters, desired_versions, actual_versions, status, evidence) VALUES ($1, $2, $3, 'dev', $4, $5, '{}'::jsonb, $6, $7, 'contaminated', '{\"status_url\": \"http://jenkins.example/job/dev-deploy/9/\", \"logs_url\": \"http://jenkins.example/job/dev-deploy/9/console\"}'::jsonb)").bind(session).bind(plan).bind(repo).bind(lease).bind(format!("op-{slug}")).bind(serde_json::json!({ "code_sha": sha })).bind(serde_json::json!({ "code_sha": "9".repeat(40) })).execute(&pool).await.unwrap();
             Seeded { change, task_open, mr, run_parent, run_child, check, comment, session }
         } };
         let a = seed("view-a", Some(300), Some(200)).await;
@@ -10906,6 +10906,13 @@ rules:
         assert_eq!(view_a["usage"]["cost_reported"], true);
         assert!(view_b["usage"]["reported_cost_micros"].is_null() && view_b["usage"]["cost_reported"] == false, "an attempt without a cost leaves the cost unknown, never 7000: {}", view_b["usage"]);
         assert_eq!(view_b["usage"]["input_tokens"].as_i64(), Some(150), "what is known is still reported");
+
+        // The link to the job: a check carries its target, and a Dev session carries the build and its log, so a person
+        // can go from the change to the Jenkins job that ran.
+        let check_of_a = view_a["checks"].as_array().unwrap().iter().find(|c| c["id"] == a.check.to_string()).unwrap();
+        assert_eq!(check_of_a["target_url"], "http://jenkins.example/job/ci-test/7/", "{check_of_a}");
+        let session_of_a = view_a["dev_evidence"].as_array().unwrap().iter().find(|d| d["id"] == a.session.to_string()).unwrap();
+        assert_eq!((session_of_a["evidence"]["status_url"].as_str(), session_of_a["evidence"]["logs_url"].as_str()), (Some("http://jenkins.example/job/dev-deploy/9/"), Some("http://jenkins.example/job/dev-deploy/9/console")), "{session_of_a}");
 
         // Every blocker names its object by id, who waits, and what comes next.
         let blockers = view_a["blockers"].as_array().unwrap();
