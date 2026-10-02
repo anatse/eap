@@ -9,6 +9,7 @@
 pub mod error;
 pub mod ids;
 pub mod stale_cache;
+pub mod task_dependencies;
 pub mod test_regions;
 
 pub use error::{Error, Result};

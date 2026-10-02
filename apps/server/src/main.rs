@@ -14410,31 +14410,38 @@ rules:
 
     #[tokio::test]
     async fn merged_approved_proposal_reconciles_once_after_repeated_delivery() {
-        merged_proposal_scenario(false, false).await;
+        merged_proposal_scenario(false, false, false).await;
+    }
+
+    /// The sweep reads durable state, not branches: a proposal that is approved but not merged yet is not adopted
+    /// by any number of sweeps, and once it is merged it is adopted once.
+    #[tokio::test]
+    async fn an_approved_proposal_that_is_not_merged_is_adopted_by_no_sweep_and_once_it_is_merged_once() {
+        merged_proposal_scenario(false, false, true).await;
     }
 
     /// A person edits the proposal on its branch after approving it and then merges: what is merged is not
     /// what was approved, so the queue refuses and nothing is adopted. The branch is still there.
     #[tokio::test]
     async fn a_proposal_edited_on_its_branch_after_approval_does_not_reach_the_queue() {
-        merged_proposal_scenario(false, true).await;
+        merged_proposal_scenario(false, true, false).await;
     }
 
     /// The same edit, and the branch is deleted after the merge, so the branch tip can no longer be compared
     /// with the approved commit: the merged file is compared with the approved one instead.
     #[tokio::test]
     async fn a_proposal_edited_after_approval_and_merged_with_its_branch_deleted_does_not_reach_the_queue() {
-        merged_proposal_scenario(true, true).await;
+        merged_proposal_scenario(true, true, false).await;
     }
 
     /// Live stand 2026-09-26: the person merged the proposal and deleted its branch, which is what one
     /// does after a merge, and adoption never happened: it asked for the branch to still exist.
     #[tokio::test]
     async fn a_merged_proposal_whose_branch_was_deleted_afterwards_is_still_adopted() {
-        merged_proposal_scenario(true, false).await;
+        merged_proposal_scenario(true, false, false).await;
     }
 
-    async fn merged_proposal_scenario(delete_branch_after_merge: bool, edit_after_approval: bool) {
+    async fn merged_proposal_scenario(delete_branch_after_merge: bool, edit_after_approval: bool, sweep_before_merge: bool) {
         let repo_root = tempfile::tempdir().unwrap();
         let state = test_state_real_db(repo_root.path()).await;
         let pool = state.db_pool.clone();
@@ -14545,6 +14552,15 @@ rules:
                 "artifact_paths": ["openspec/changes/accepted/proposal.md"]
             }),
         }).await.unwrap();
+        if sweep_before_merge {
+            // An approved proposal that is not merged yet is a draft: the coordinator's sweep adopts nothing from it,
+            // however often it runs.
+            crate::proposal_adoption::reconcile_all_merged_proposals(&state).await.unwrap();
+            crate::proposal_adoption::reconcile_all_merged_proposals(&state).await.unwrap();
+            let plans: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).fetch_one(&pool).await.unwrap();
+            let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1)").bind(spec_change_id).fetch_one(&pool).await.unwrap();
+            assert_eq!((plans, tasks), (0, 0), "nothing is planned or adopted from a proposal that is not merged");
+        }
         let human = authenticated_as(&pool, "human-reviewer").await;
         let app = build_app(state.clone());
         let (merge_status, merge_response) = post_json_as(

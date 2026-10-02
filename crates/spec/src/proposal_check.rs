@@ -44,7 +44,6 @@ const TEMPLATE_PHRASES: &[&str] = &[
 ];
 
 static REQUIREMENT_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"REQ-[A-Z][A-Z0-9]*-\d{3,}").expect("static regex"));
-static TASK_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+\.\d+\b").expect("static regex"));
 static NORMATIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(MUST|SHOULD|MAY)\b").expect("static regex"));
 
 fn problem(code: &'static str, subject: impl Into<String>, detail: impl Into<String>) -> ProposalProblem {
@@ -150,14 +149,10 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
         if !(lower.contains("ловушка:") || lower.contains("trap:")) {
             problems.push(problem("task_without_trap", label.clone(), "state the trap: `ловушка: …`"));
         }
-        // Only numbers in the "depends on" clause, and only up to a `code span`: a number
-        // after `other-change` names a task of that change, not of this one.
-        let clause = ["зависит от", "depends on"].iter().find_map(|marker| lower.find(marker).map(|at| &task.text[at + marker.len()..]));
-        if let (Some(clause), Some(number)) = (clause, task.number.as_ref()) {
-            let clause = clause.split(';').next().unwrap_or(clause);
-            let clause = clause.split('`').next().unwrap_or(clause);
-            let clause = clause.split(')').next().unwrap_or(clause);
-            for dependency in TASK_NUMBER.find_iter(clause).map(|m| m.as_str().to_owned()) {
+        // The reading of the clause is shared with adoption (`common::task_dependencies`), so what the validator
+        // accepts is exactly what adoption turns into dependencies.
+        if let Some(number) = task.number.as_ref() {
+            for dependency in common::task_dependencies::declared_task_dependencies(&task.text) {
                 if !numbers.contains(&dependency) {
                     problems.push(problem("task_unknown_dependency", label.clone(), format!("depends on {dependency}, which is not a task of this change")));
                 } else {
