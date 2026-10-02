@@ -133,6 +133,11 @@ impl DeploymentAdapter for JenkinsAdapter {
 /// `PLATFORM_DEPLOYED_<KEY>`.  This keeps the adapter vendor-neutral: a job
 /// that cannot report the actual deployed versions produces an empty map and
 /// the verifier must remain `unknown`, never green.
+///
+/// Observed on a real Jenkins (2026-10-02, `demo/jenkins/dev-deploy-live.xml`): the job must also *declare* a
+/// parameter of that name. A value added to the build without a declaration is not shown by the build's API, so a
+/// job that forgets the declaration reads as one that reports nothing, and the verdict stays `unknown`. The declared
+/// parameter appears with an empty value as well; that one is not a version and is skipped.
 fn actual_versions(actions: &[Action]) -> BTreeMap<String, String> {
     actions.iter().flat_map(|action| action.parameters.iter()).filter_map(|parameter| {
         let key = parameter.name.strip_prefix("PLATFORM_DEPLOYED_")?.to_ascii_lowercase();

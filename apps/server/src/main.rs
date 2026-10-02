@@ -11069,6 +11069,68 @@ rules:
         state.spec.ensure_operations_change(repo).await.unwrap().id
     }
 
+    /// Opt-in, against a real Jenkins (mvp-ai-programming-path 4.3, live part). The fake Jenkins of the other tests says
+    /// what the adapter expects; this asks a real one. Needs the job of `demo/jenkins/dev-deploy-live.xml`:
+    /// `PLATFORM_REAL_JENKINS_URL=http://127.0.0.1:8090 PLATFORM_REAL_JENKINS_POD=<pod> cargo test -p server --bin server
+    /// -- --ignored a_real_jenkins`. The stand is a file in the Jenkins home, and the test leaves a stand that runs another
+    /// version by writing an override file into the pod with kubectl.
+    #[tokio::test]
+    #[ignore = "needs a real Jenkins with the dev-deploy-live job (PLATFORM_REAL_JENKINS_URL, PLATFORM_REAL_JENKINS_POD)"]
+    async fn a_real_jenkins_reports_the_deployed_version_through_the_adapter_and_a_stand_that_took_another_is_contaminated() {
+        use adapter_contracts::{verify_deployed_versions, DeploymentAdapter, DeploymentOperationRef, DeploymentRequest, DeploymentState, DeploymentVerification, VersionDifference};
+        let (Ok(base_url), Ok(pod)) = (std::env::var("PLATFORM_REAL_JENKINS_URL"), std::env::var("PLATFORM_REAL_JENKINS_POD")) else { panic!("set PLATFORM_REAL_JENKINS_URL and PLATFORM_REAL_JENKINS_POD") };
+        let stand = |script: &str| { let status = std::process::Command::new("kubectl").args(["--context", "fedora", "-n", "platform-dev", "exec", &pod, "-c", "jenkins", "--", "sh", "-c", script]).status().unwrap(); assert!(status.success(), "kubectl exec {script}"); };
+        stand("rm -f /var/jenkins_home/dev-stand/override");
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Real Jenkins Org", common::OrgSlug::new(format!("realjk_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("realjk-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let secret_id = state.secret_store.put_secret(b"not-checked-by-a-jenkins-without-security").await.unwrap();
+        sqlx::query("INSERT INTO deployment_secret_ref (id, repo_id, name, secret_id, version) VALUES ($1, $2, 'jenkins/dev', $3, 1)").bind(Uuid::new_v4()).bind(repo_id.as_uuid()).bind(secret_id.as_uuid()).execute(&pool).await.unwrap();
+        let adapter = crate::jenkins_adapter::JenkinsAdapter::new(reqwest::Client::new(), base_url, "dev-deploy-live".into(), "jenkins".into(), state.secret_store.clone(), pool.clone(), repo_id, "jenkins/dev".into()).unwrap();
+        let wait = |reference: DeploymentOperationRef| { let adapter = &adapter; async move {
+            for _ in 0..60 {
+                let observed = adapter.status(&reference).await.unwrap();
+                if !matches!(observed.state, DeploymentState::Queued | DeploymentState::Running) { return observed; }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            panic!("the build did not finish in a minute");
+        } };
+        let request = |key: &str, epoch: i64, sha: &str| DeploymentRequest { operation_id: key.to_string(), idempotency_key: key.to_string(), scope: "dev".into(), fencing_epoch: epoch, parameters: std::collections::BTreeMap::from([("code_sha".to_string(), sha.to_string())]), callback_url: None };
+        let desired = |sha: &str| std::collections::BTreeMap::from([("code_sha".to_string(), sha.to_string())]);
+        let (sha_ok, sha_other, sha_stuck) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+        let key_ok = format!("real-ok-{}", Uuid::new_v4().simple());
+
+        // A stand that takes the asked version: the queue answers, the build finishes, the version found is the one asked.
+        let queued = adapter.trigger(request(&key_ok, 7, &sha_ok)).await.unwrap();
+        assert_eq!(queued.state, DeploymentState::Queued, "{queued:?}");
+        assert!(queued.reference.external_id.contains("/queue/item/"), "a real Jenkins answers with the queue item: {queued:?}");
+        let finished = wait(queued.reference.clone()).await;
+        assert_eq!(finished.state, DeploymentState::Succeeded, "{finished:?}");
+        assert_eq!(finished.deployed_versions, desired(&sha_ok), "the build reports what it found on the stand, the empty declared parameter is not a version: {finished:?}");
+        assert_eq!(verify_deployed_versions(&desired(&sha_ok), Some(&finished.deployed_versions)), DeploymentVerification::Matched);
+        // The same build is found again by the key the platform sent, and says the same.
+        let by_key = adapter.status_by_idempotency_key(&key_ok).await.unwrap();
+        assert_eq!((by_key.state, by_key.deployed_versions), (DeploymentState::Succeeded, desired(&sha_ok)), "the key and the fencing epoch reach the real build as parameters");
+
+        // A stand that keeps another version: the build still succeeds, and the verdict is contaminated, not green.
+        stand(&format!("mkdir -p /var/jenkins_home/dev-stand && printf '%s' {sha_stuck} > /var/jenkins_home/dev-stand/override"));
+        let queued = adapter.trigger(request(&format!("real-stuck-{}", Uuid::new_v4().simple()), 8, &sha_other)).await.unwrap();
+        let finished = wait(queued.reference).await;
+        stand("rm -f /var/jenkins_home/dev-stand/override");
+        assert_eq!(finished.state, DeploymentState::Succeeded, "a green build of the asked version: {finished:?}");
+        assert_eq!(finished.deployed_versions, desired(&sha_stuck), "{finished:?}");
+        match verify_deployed_versions(&desired(&sha_other), Some(&finished.deployed_versions)) {
+            DeploymentVerification::Contaminated { differences } => assert_eq!(differences.get("code_sha"), Some(&VersionDifference::Mismatch { desired: sha_other.clone(), actual: sha_stuck.clone() }), "{differences:?}"),
+            other => panic!("the stand runs another version, so the stand is not verified: {other:?}"),
+        }
+    }
+
     /// REQ-ACI-021 (task 8.6): a chain cannot publish its own delta of the process. The grant of an Agent
     /// Run -- minted for the very subject who administers the catalog -- is refused on every catalog write,
     /// so what a chain learned can only become a process through a person, never by the chain itself.
