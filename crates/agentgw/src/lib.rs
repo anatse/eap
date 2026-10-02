@@ -10023,6 +10023,9 @@ impl AgentGateway {
         if session.subject != claims.subject {
             return Err(McpError::invalid_request("conversation session belongs to another subject", None));
         }
+        if session.mode != metadata::ConversationMode::Explore {
+            return Err(McpError::invalid_request("this is an intent conversation: what is written here goes to the agent that writes the proposal, not to an explorer", None));
+        }
         if params.question.trim().is_empty() || params.client_event_id.trim().is_empty() {
             return Err(McpError::invalid_request("question and client_event_id must not be empty", None));
         }
