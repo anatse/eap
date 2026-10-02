@@ -241,6 +241,15 @@ transport входит в MVP.
 исполняться на точном SHA и определять объективную готовность к человеческой
 приёмке. Текущие AAP/MVP-прогоны не зависят от будущего runner.
 
+### Продолжаемая coding-сессия при лимите модели (2026-10-02)
+
+[`model-limit-continuation`](changes/model-limit-continuation/proposal.md) — REQ-ACI-025…030 в
+capability `agent-coding-iteration`: ожидание лимита модели не тратит попытки и ограничено
+суммарным временем из профиля, время сброса читается из ответа, продолжение начинается с границы
+стадии, пауза общая для deployment, человек видит ожидание и может отменить или продолжить сейчас.
+Решения MLC1–MLC5 приняты пользователем. На него опираются задачи 3.1, 3.4, 3.5
+`model-deployment-token-budget`.
+
 ### Audit & Improvements — аудит 26.09.2026
 
 Предложение [audit-improvements](changes/audit-improvements/proposal.md)
