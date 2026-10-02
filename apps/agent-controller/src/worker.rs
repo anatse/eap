@@ -322,7 +322,8 @@ pub enum HarnessEvent {
     WaitingForHuman { summary: String },
     ModelTurnStarted { round: usize },
     ModelText { text: String },
-    ToolStarted { name: String, call_id: String },
+    /// `detail`: what the call looks at (a path and lines, a searched text), so a log can be read afterwards.
+    ToolStarted { name: String, call_id: String, #[serde(skip_serializing_if = "Option::is_none")] detail: Option<String> },
     ToolFinished { name: String, call_id: String, ok: bool, error: Option<String> },
     CheckStarted { command: Vec<String> },
     CheckFinished { command: Vec<String>, exit_code: i32, output: String },
@@ -1663,7 +1664,7 @@ impl Worker {
             "workspace__read_file" => {
                 let path = self.safe_path(args.get("path").and_then(Value::as_str).unwrap_or(""))?;
                 let content = fs::read_to_string(path).await.context("read workspace file")?;
-                Ok(json!({ "content": truncate(&content) }))
+                read_window(&content, args.get("start_line").and_then(Value::as_u64), args.get("end_line").and_then(Value::as_u64))
             }
             "workspace__search" => self.search_workspace(args.get("pattern").and_then(Value::as_str).unwrap_or(""), args.get("path").and_then(Value::as_str)).await,
             "workspace__write_file" => {
@@ -2001,11 +2002,15 @@ fn local_tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "workspace__read_file",
-                "description": "Read a UTF-8 file from the ephemeral checkout.",
+                "description": "Read a UTF-8 file from the ephemeral checkout. A short file is returned whole. For a long file give start_line and end_line (1-based, inclusive, at most 400 lines at once); without them only the first lines are returned, with total_lines telling how long the file is. The text is the file's own, without line numbers.",
                 "parameters": {
                     "type": "object",
                     "required": ["path"],
-                    "properties": { "path": { "type": "string" } }
+                    "properties": {
+                        "path": { "type": "string" },
+                        "start_line": { "type": "integer" },
+                        "end_line": { "type": "integer" }
+                    }
                 }
             }
         }),
@@ -2086,11 +2091,79 @@ fn truncate(value: &str) -> String {
     if value.len() <= MAX_TOOL_OUTPUT {
         return value.to_owned();
     }
-    format!(
-        "{}\n...[truncated {} bytes]...",
-        &value[..MAX_TOOL_OUTPUT],
-        value.len() - MAX_TOOL_OUTPUT
-    )
+    // Never inside a multi-byte character: slicing there panics.
+    let mut cut = MAX_TOOL_OUTPUT;
+    while !value.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n...[truncated {} bytes]...", &value[..cut], value.len() - cut)
+}
+
+/// A file shown whole up to this many bytes; a longer one is shown from its top, in whole lines, and the model
+/// asks for the lines it needs. A 13 000-line file used to fill the history with its first 64 KiB on every read
+/// and its later lines were out of reach (live stand 2026-10-02).
+const READ_WHOLE_FILE_BYTES: usize = 24 * 1024;
+/// The most lines one ranged read returns.
+const READ_RANGE_MAX_LINES: u64 = 400;
+
+/// What `workspace__read_file` answers. The content is the file's own text, never numbered: the model copies
+/// from it into `workspace__edit_file`, which must match exactly. `start_line` and `end_line` are 1-based and
+/// inclusive; `total_lines` says how long the file is.
+fn read_window(content: &str, start_line: Option<u64>, end_line: Option<u64>) -> Result<Value> {
+    let total_lines = content.lines().count() as u64;
+    if start_line.is_none() && end_line.is_none() && content.len() <= READ_WHOLE_FILE_BYTES {
+        return Ok(json!({ "content": content }));
+    }
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let (start, end, note) = if start_line.is_none() && end_line.is_none() {
+        let (mut shown, mut bytes) = (0usize, 0usize);
+        while shown < lines.len() && bytes + lines[shown].len() <= READ_WHOLE_FILE_BYTES {
+            bytes += lines[shown].len();
+            shown += 1;
+        }
+        (1, shown.max(1) as u64, Some(format!("The file has {total_lines} lines and only the first are shown. Ask for the lines you need with start_line and end_line (workspace__search gives line numbers).")))
+    } else {
+        let start = start_line.unwrap_or(1).max(1);
+        let wanted_end = end_line.unwrap_or(start + READ_RANGE_MAX_LINES - 1);
+        if wanted_end < start {
+            bail!("end_line must not be before start_line");
+        }
+        if start > total_lines {
+            bail!("the file has {total_lines} lines; start_line {start} is past the end");
+        }
+        let end = wanted_end.min(start + READ_RANGE_MAX_LINES - 1).min(total_lines);
+        let note = (end < wanted_end && end < total_lines).then(|| format!("At most {READ_RANGE_MAX_LINES} lines are returned at once; ask again from line {} for the rest.", end + 1));
+        (start, end, note)
+    };
+    let window: String = lines[(start - 1) as usize..(end as usize).min(lines.len())].concat();
+    let mut answer = json!({ "content": truncate(&window), "start_line": start, "end_line": end, "total_lines": total_lines });
+    if let Some(note) = note {
+        answer["note"] = json!(note);
+    }
+    Ok(answer)
+}
+
+/// What a tool call looks at, short enough for a log line.
+fn tool_detail(name: &str, arguments: &Value) -> Option<String> {
+    let text = |key: &str| arguments.get(key).and_then(Value::as_str).filter(|value| !value.is_empty());
+    let number = |key: &str| arguments.get(key).and_then(Value::as_u64);
+    let detail = match name {
+        "workspace__read_file" => {
+            let range = match (number("start_line"), number("end_line")) {
+                (None, None) => String::new(),
+                (start, end) => format!(":{}-{}", start.map_or(String::new(), |n| n.to_string()), end.map_or(String::new(), |n| n.to_string())),
+            };
+            format!("{}{range}", text("path")?)
+        }
+        "workspace__search" => match text("path") {
+            Some(path) => format!("{} in {path}", text("pattern")?),
+            None => text("pattern")?.to_owned(),
+        },
+        "workspace__write_file" | "workspace__edit_file" => text("path")?.to_owned(),
+        "mcp__semantic_search_files" => text("query")?.to_owned(),
+        _ => return None,
+    };
+    Some(detail.chars().take(160).collect())
 }
 
 
@@ -2449,7 +2522,7 @@ impl CodingStages<'_> {
         if semantic {
             hint.push_str(&format!("; {SEMANTIC_SEARCH_TOOL} finds files by a description of what they do"));
         }
-        hint.push_str(". Then read the file with workspace__read_file. A place you found this way is allowed in the plan.");
+        hint.push_str(". Then read the lines around it with workspace__read_file (start_line and end_line; a long file is not returned whole). A place you found this way is allowed in the plan.");
         hint
     }
 
@@ -2540,6 +2613,7 @@ impl CodingStages<'_> {
                 self.worker.emit(HarnessEvent::ToolStarted {
                     name: call.name.clone(),
                     call_id: call.id.clone(),
+                    detail: tool_detail(&call.name, &call.arguments),
                 });
                 let mut arguments = call.arguments;
                 let waiting_for_human = call.name == "mcp__transition_agent_run"
@@ -3386,6 +3460,80 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// The search gives line numbers, so the read must reach them: the handler the model found at line 10198 of
+    /// a 13 000-line file was out of reach when a read returned only the first 64 KiB, and every read filled the
+    /// history (live stand 2026-10-02). Real files, real worker; the text is the file's own so an edit still
+    /// matches it.
+    #[tokio::test]
+    async fn a_long_file_is_read_by_line_range_and_a_short_one_whole() {
+        let workspace = unique_workspace("read-window");
+        fs::create_dir_all(&workspace).unwrap();
+        let long: String = (1..=3000).map(|n| format!("line {n}\n")).collect();
+        fs::write(workspace.join("long.txt"), &long).unwrap();
+        fs::write(workspace.join("short.txt"), "one\ntwo\n").unwrap();
+        let worker = worker_with_check_stages(workspace.clone(), Vec::new(), Vec::new());
+        let read = |args: serde_json::Value| { let worker = &worker; async move { worker.local_tool("workspace__read_file", args).await } };
+
+        let short = read(json!({"path": "short.txt"})).await.unwrap();
+        assert_eq!(short, json!({"content": "one\ntwo\n"}), "a short file is returned whole and unchanged");
+
+        let top = read(json!({"path": "long.txt"})).await.unwrap();
+        let shown = top["end_line"].as_u64().unwrap();
+        assert!(shown < 3000 && top["total_lines"] == 3000 && top["note"].as_str().unwrap().contains("start_line"), "a long file starts from its top and says how to go on: {top}");
+        let expected_top: String = (1..=shown).map(|n| format!("line {n}\n")).collect();
+        assert_eq!(top["content"], expected_top.as_str(), "whole lines, nothing numbered, nothing cut inside a line");
+        assert!(top["content"].as_str().unwrap().len() <= super::READ_WHOLE_FILE_BYTES);
+
+        let middle = read(json!({"path": "long.txt", "start_line": 1500, "end_line": 1502})).await.unwrap();
+        assert_eq!(middle["content"], "line 1500\nline 1501\nline 1502\n", "exactly the lines asked for, as the file has them");
+        assert_eq!((&middle["start_line"], &middle["end_line"], &middle["total_lines"]), (&json!(1500), &json!(1502), &json!(3000)));
+        assert!(middle.get("note").is_none());
+
+        let capped = read(json!({"path": "long.txt", "start_line": 1, "end_line": 2000})).await.unwrap();
+        assert_eq!(capped["end_line"], super::READ_RANGE_MAX_LINES, "at most so many lines at once");
+        assert!(capped["note"].as_str().unwrap().contains("from line 401"), "{capped}");
+        let open_ended = read(json!({"path": "long.txt", "start_line": 2991})).await.unwrap();
+        assert_eq!((&open_ended["end_line"], open_ended["content"].as_str().unwrap().lines().count()), (&json!(3000), 10), "from a line to the end of the file");
+        let past_the_end = read(json!({"path": "long.txt", "start_line": 2990, "end_line": 9999})).await.unwrap();
+        assert_eq!(past_the_end["end_line"], 3000, "an end past the file is the end of the file");
+        assert!(past_the_end.get("note").is_none(), "nothing is left to ask for: {past_the_end}");
+
+        assert!(read(json!({"path": "long.txt", "start_line": 3001})).await.is_err(), "past the end of the file");
+        assert!(read(json!({"path": "long.txt", "start_line": 10, "end_line": 5})).await.is_err(), "an end before the start");
+        assert!(read(json!({"path": "../outside.txt"})).await.is_err(), "the checkout is still the limit");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A cut at a fixed byte count lands inside a multi-byte character for some text, and slicing there panics:
+    /// a file in Russian or with `€` in it would end the whole attempt.
+    #[test]
+    fn a_long_tool_output_is_cut_on_a_character_boundary() {
+        let text = "€".repeat(30_000); // 90 000 bytes; the limit 65 536 is not a multiple of 3
+        let cut = super::truncate(&text);
+        assert!(cut.starts_with("€€€") && cut.contains("[truncated"), "{}", &cut[cut.len().saturating_sub(60)..]);
+        assert!(cut.chars().filter(|c| *c == '€').count() * 3 <= super::MAX_TOOL_OUTPUT);
+    }
+
+    /// The log of a live run says what each call looked at: without it a run of 20 searches and 44 reads could
+    /// not be read afterwards.
+    #[test]
+    fn a_tool_event_says_what_the_call_looked_at() {
+        let detail = |name: &str, args: serde_json::Value| super::tool_detail(name, &args);
+        assert_eq!(detail("workspace__read_file", json!({"path": "a/b.rs"})).as_deref(), Some("a/b.rs"));
+        assert_eq!(detail("workspace__read_file", json!({"path": "a/b.rs", "start_line": 10, "end_line": 50})).as_deref(), Some("a/b.rs:10-50"));
+        assert_eq!(detail("workspace__search", json!({"pattern": "publish_explore_result"})).as_deref(), Some("publish_explore_result"));
+        assert_eq!(detail("workspace__search", json!({"pattern": "x_y", "path": "crates"})).as_deref(), Some("x_y in crates"));
+        assert_eq!(detail("workspace__edit_file", json!({"path": "a.rs", "old_string": "secret", "new_string": "SECRET"})).as_deref(), Some("a.rs"), "never the text of an edit");
+        assert_eq!(detail("mcp__semantic_search_files", json!({"query": "where answers are published"})).as_deref(), Some("where answers are published"));
+        assert_eq!(detail("mcp__transition_agent_run", json!({"status": "running"})), None);
+        assert_eq!(detail("workspace__read_file", json!({})), None);
+        assert_eq!(detail("workspace__search", json!({"pattern": "é".repeat(500)})).unwrap().chars().count(), 160, "a line of a log is short");
+        let event = serde_json::to_value(super::HarnessEvent::ToolStarted { name: "workspace__read_file".into(), call_id: "c".into(), detail: Some("a.rs:1-9".into()) }).unwrap();
+        assert_eq!(event["detail"], "a.rs:1-9");
+        let bare = serde_json::to_value(super::HarnessEvent::ToolStarted { name: "x".into(), call_id: "c".into(), detail: None }).unwrap();
+        assert!(bare.get("detail").is_none(), "no detail, no field");
+    }
+
     /// A real git checkout with the files given, `.gitignore` obeyed by `git grep` as in a clone.
     fn git_checkout(label: &str, files: &[(&str, String)]) -> PathBuf {
         let workspace = unique_workspace(label);
@@ -4165,7 +4313,7 @@ mod tests {
         worker.start_event_relay();
 
         worker.emit(super::HarnessEvent::ModelTurnStarted { round: 1 });
-        worker.emit(super::HarnessEvent::ToolStarted { name: "workspace__read_file".into(), call_id: "c1".into() });
+        worker.emit(super::HarnessEvent::ToolStarted { name: "workspace__read_file".into(), call_id: "c1".into(), detail: None });
         worker.emit(super::HarnessEvent::PlanAccepted { places: 3 });
         worker.emit(super::HarnessEvent::CheckFinished { command: vec!["cargo".into(), "test".into()], exit_code: 101, output: "e".repeat(5_000) });
         worker.emit(super::HarnessEvent::AdvisorRefused { purpose: "plan".into(), reason: "the limit is spent".into() });
