@@ -598,6 +598,28 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to reconcile adopted OpenSpec tasks: {e}")))?;
 
+        // The dependencies a task declares in its own text ("зависит от 1.1") become edges between the adopted
+        // tasks, so a dependent waits, blocked, for its blockers. The reading is the validator's
+        // (`common::task_dependencies`). A number that is no task of this change is skipped here: the validator
+        // names it when the proposal is written. `add_dependency` is idempotent and refuses a loop.
+        let declared: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
+            "SELECT at.id, sct.number, sct.text FROM agent_task at JOIN spec_change_task sct ON sct.id = at.spec_change_task_id \
+             WHERE at.repository_change_id = $1 AND sct.spec_change_id = $2 ORDER BY sct.position, at.id",
+        )
+        .bind(repository_change_id)
+        .bind(spec_change_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the declared task dependencies: {e}")))?;
+        let by_number: std::collections::BTreeMap<&str, Uuid> = declared.iter().filter_map(|(id, number, _)| number.as_deref().map(|number| (number, *id))).collect();
+        for (blocked, _, text) in &declared {
+            for dependency in common::task_dependencies::declared_task_dependencies(text) {
+                if let Some(blocker) = by_number.get(dependency.as_str()).filter(|blocker| *blocker != blocked) {
+                    self.add_dependency(*blocked, *blocker, author_subject).await?;
+                }
+            }
+        }
+
         let query = format!("SELECT {TASK_COLUMNS} FROM agent_task WHERE repository_change_id = $1 ORDER BY created_at, id");
         let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(repository_change_id)
@@ -966,6 +988,54 @@ mod tests {
         .await
         .unwrap();
         id
+    }
+
+    /// Decided with the user (mvp-ai-programming-path 4.1): the dependencies a task declares in its text
+    /// ("зависит от 1.1") become edges between the adopted tasks. The dependent waits, blocked, until its blockers
+    /// are done; a redelivered adoption adds no task and no edge; a number that is not a task of the change is skipped.
+    #[tokio::test]
+    async fn adoption_turns_the_declared_dependencies_of_the_tasks_into_edges_once() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let implementation_repo = make_repo(&pool).await;
+        let spec_repo = make_repo(&pool).await;
+        let system_id = Uuid::new_v4();
+        let spec_change_id = Uuid::new_v4();
+        let repository_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("dag-system-{system_id}")).bind(format!("dag_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(spec_repo.as_uuid()).bind(system_id).bind("a".repeat(40)).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'dag-change', $4)").bind(spec_change_id).bind(system_id).bind(spec_repo.as_uuid()).bind("a".repeat(40)).execute(&pool).await.unwrap();
+        for (position, (number, text)) in [
+            ("1.1", "Build the model (Sonnet; REQ-X-001)"),
+            ("1.2", "Add the route (Sonnet; зависит от 1.1; REQ-X-001)"),
+            ("2.1", "Add the page (Sonnet; зависит от 1.1, 1.2 и `other-change` 4.4; REQ-X-001)"),
+            ("2.2", "Write the guide (Sonnet; зависит от 9.9; REQ-X-001)"),
+        ].into_iter().enumerate() {
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Plan', $3, $4, false, $5)").bind(Uuid::new_v4()).bind(spec_change_id).bind(number).bind(text).bind(position as i32).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(repository_change_id).bind(spec_change_id).bind(implementation_repo.as_uuid()).execute(&pool).await.unwrap();
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+
+        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "dag-change", "adopter").await.unwrap();
+        let by_number = |number: &str| { let pool = pool.clone(); let number = number.to_string(); async move { sqlx::query_as::<_, (Uuid, String, Option<String>)>("SELECT t.id, t.status, t.blocked_reason FROM agent_task t JOIN spec_change_task sct ON sct.id = t.spec_change_task_id WHERE t.repository_change_id = $1 AND sct.number = $2").bind(repository_change_id).bind(number).fetch_one(&pool).await.unwrap() } };
+        let edges = || { let pool = pool.clone(); async move { sqlx::query_as::<_, (String, String)>("SELECT blocked.title, blocker.title FROM agent_task_dependency d JOIN agent_task blocked ON blocked.id = d.blocked_task_id JOIN agent_task blocker ON blocker.id = d.blocking_task_id WHERE blocked.repository_change_id = $1 ORDER BY 1, 2").bind(repository_change_id).fetch_all(&pool).await.unwrap().into_iter().map(|(a, b)| (a[24..27].to_string(), b[24..27].to_string())).collect::<Vec<_>>() } };
+        assert_eq!(adopted.len(), 4, "four tasks");
+        assert_eq!(edges().await, vec![("1.2".to_string(), "1.1".to_string()), ("2.1".to_string(), "1.1".to_string()), ("2.1".to_string(), "1.2".to_string())], "the declared edges and no others: 9.9 is no task of the change and 4.4 belongs to another one");
+        let ((_, first, _), (_, second, second_reason), (_, third, _), (_, fourth, _)) = (by_number("1.1").await, by_number("1.2").await, by_number("2.1").await, by_number("2.2").await);
+        assert_eq!((first.as_str(), second.as_str(), second_reason.as_deref(), third.as_str(), fourth.as_str()), ("open", "blocked", Some("dependencies"), "blocked", "open"), "only a task with nothing to wait for is open");
+
+        // A redelivery makes no task and no edge.
+        tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "dag-change", "adopter").await.unwrap();
+        assert_eq!(edges().await.len(), 3);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE repository_change_id = $1").bind(repository_change_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 4);
+
+        // The dependent opens when its last blocker is done, and not before.
+        let (first_id, ..) = by_number("1.1").await;
+        tasks.claim(first_id, "worker").await.unwrap();
+        tasks.complete(first_id, "worker").await.unwrap();
+        let opened = tasks.unblock_dependents(first_id).await.unwrap();
+        assert_eq!(opened.iter().map(|t| &t.title[24..27]).collect::<Vec<_>>(), vec!["1.2"], "2.1 still waits for 1.2");
+        assert_eq!(by_number("2.1").await.1, "blocked");
     }
 
     #[tokio::test]
