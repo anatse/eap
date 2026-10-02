@@ -14,6 +14,7 @@
 //! the task expected to build it for real — see each method's doc comment.
 
 mod git_binary;
+pub mod code_rank;
 pub mod glob;
 pub mod smart_http;
 pub mod ssh_transport;
@@ -310,6 +311,16 @@ pub struct GrepHit {
     pub text: String,
 }
 
+/// What [`GitBackend::search_tree`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeSearch {
+    pub files: Vec<code_rank::FileMatch>,
+    /// Files with at least one matching line, before the cut to `max_files`.
+    pub files_matched: usize,
+    /// The walk stopped at the byte limit before the whole tree was read.
+    pub truncated: bool,
+}
+
 /// Bounds of one [`GitBackend::grep_tree`] walk: the platform, not the caller's
 /// pattern, decides how much of a repository a search may read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -469,6 +480,11 @@ pub trait GitBackend: Send + Sync {
     /// `limits.exclude_prefixes` are skipped. In-process via `gix`, like
     /// [`list_tree`](Self::list_tree). An empty needle is `InvalidInput`.
     async fn grep_tree(&self, id: RepoId, commit_or_tree: Oid, needle: &str, limits: &GrepLimits) -> Result<Vec<GrepHit>>;
+    /// Ranked search of the text files of the tree by the words of a query (`search_code`, see
+    /// [`code_rank`]): the best `max_files` files with their best lines, line numbers 1-based. Walks the
+    /// tree like [`grep_tree`](Self::grep_tree), with the same bounds, optionally only under `path_prefix`.
+    /// `truncated` says the walk stopped at `limits.max_total_bytes` before it saw every file.
+    async fn search_tree(&self, id: RepoId, commit_or_tree: Oid, words: &[String], path_prefix: Option<&str>, limits: &GrepLimits, max_files: usize) -> Result<TreeSearch>;
     /// Backlog item 2 (the "about this repository" sidebar): every real
     /// file (not directory) reachable from `commit_or_tree`'s own root,
     /// recursively, with its real blob size in bytes — the language
