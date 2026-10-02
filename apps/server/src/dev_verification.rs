@@ -116,43 +116,89 @@ pub async fn start(State(state): State<AppState>, headers: HeaderMap, Path((id, 
         return error_response(Error::InvalidInput("code_sha is required and must identify the exact execution commit".into()));
     }
     let base_url = env::var("APP_JENKINS_BASE_URL").map_err(|_| Error::Conflict("APP_JENKINS_BASE_URL is required for Jenkins Dev verification".into()));
-    let base_url = match base_url { Ok(value) => value, Err(error) => return error_response(error) };
+    if let Err(error) = base_url { return error_response(error); }
     let lease = match verification_lease::request(&state.db_pool, repo_id, &scope_key, &plan.id.to_string(), request.run_id, request.deadline_seconds).await { Ok(row) => row, Err(error) => return error_response(error) };
     let lease_response = verification_lease::response(lease.clone());
+
+    if let Err(error) = sqlx::query("INSERT INTO dev_verification_pending_start (lease_id, execution_plan_id, repo_id, environment, parameters, task_id) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (lease_id) DO NOTHING")
+        .bind(lease_response.id).bind(plan_id).bind(id).bind(&request.environment).bind(serde_json::to_value(&request.parameters).expect("parameters serialize")).bind(request.task_id)
+        .execute(&state.db_pool).await { let _ = verification_lease::release(&state.db_pool, lease_response.id, "could not record the request").await; return error_response(Error::Other(format!("failed to record the Dev verification request: {error}"))); }
+    // The request is kept with its lease. A lease that is already active starts it here; a waiting one is
+    // started by `launch_pending` when it is promoted.
     if lease_response.status != "active" {
         return (StatusCode::ACCEPTED, Json(StartResponse { plan_id, environment: request.environment, lease: lease_response, operation_id: None, status: "queued".into(), desired_versions: desired_versions(&request.parameters) })).into_response();
     }
+    launch_pending(&state).await;
+    match sqlx::query_as::<_, (String, serde_json::Value)>("SELECT operation_id, desired_versions FROM dev_verification_session WHERE lease_id = $1").bind(lease_response.id).fetch_optional(&state.db_pool).await {
+        Ok(Some((operation_id, desired))) => (StatusCode::ACCEPTED, Json(StartResponse { plan_id, environment: request.environment, lease: lease_response, operation_id: Some(operation_id), status: "submitted".into(), desired_versions: serde_json::from_value(desired).unwrap_or_default() })).into_response(),
+        Ok(None) => error_response(Error::Conflict("the Dev verification could not be started; see the failed session".into())),
+        Err(error) => error_response(Error::Other(format!("failed to read the Dev verification session: {error}"))),
+    }
+}
 
-    let operation_id = format!("dev-verify-{plan_id}-{}", lease_response.id);
-    let dedup_key = operation_id.clone();
-    let callback_token_hash = None;
-    let operation = match state.external_operations.record_intent(Uuid::new_v4(), repo_id, request.task_id, &operation_id, &dedup_key, &scope_key, "deployment", &params_digest(&request.parameters), callback_token_hash, None).await { Ok(operation) => operation, Err(error) => return error_response(error) };
-    let adapter = match JenkinsAdapter::new(state.http_client.clone(), base_url, stored.binding.job.clone().unwrap_or_default(), env::var("APP_JENKINS_USERNAME").unwrap_or_else(|_| "jenkins".into()), state.secret_store.clone(), state.db_pool.clone(), repo_id, stored.binding.secret_refs[0].clone()) { Ok(adapter) => adapter, Err(error) => return error_response(error) };
-    let parameters = request.parameters;
-    let desired_versions = desired_versions(&parameters);
-    if desired_versions.is_empty() { return error_response(Error::InvalidInput("at least one version-bearing parameter is required".into())); }
-    if let Err(error) = sqlx::query("INSERT INTO dev_verification_session (execution_plan_id, repo_id, environment, lease_id, operation_id, desired_parameters, desired_versions, status) VALUES ($1, $2, $3, $4, $5, $6, $7, 'submitted')")
-        .bind(plan_id).bind(id).bind(&request.environment).bind(lease_response.id).bind(&operation_id)
-        .bind(serde_json::to_value(&parameters).expect("parameters serialize")).bind(serde_json::to_value(&desired_versions).expect("versions serialize"))
-        .execute(&state.db_pool).await { return error_response(Error::Other(format!("failed to persist Dev verification session: {error}"))); }
-    let deployment = match adapter.trigger(DeploymentRequest { operation_id: operation.operation_id.clone(), idempotency_key: operation.dedup_key.clone(), scope: scope_key.clone(), fencing_epoch: lease_response.fencing_epoch, parameters, callback_url: None }).await {
-        Ok(operation) => operation,
-        Err(error) => {
-            let _ = sqlx::query("UPDATE dev_verification_session SET status = 'failed', evidence = jsonb_build_object('error', $2), updated_at = now() WHERE lease_id = $1").bind(lease_response.id).bind(error.to_string()).execute(&state.db_pool).await;
-            let _ = verification_lease::release(&state.db_pool, lease_response.id, "adapter trigger failed").await;
-            return error_response(error);
+/// Runs every stored start whose lease is active, once each: the row is taken before Jenkins is contacted, so
+/// two callers cannot both start it. A start that cannot proceed leaves a failed session and releases its
+/// lease, which promotes the next waiting one, and the loop goes on until nothing is runnable.
+pub async fn launch_pending(state: &AppState) {
+    for _ in 0..32 {
+        let taken: Vec<(Uuid, Uuid, Uuid, String, serde_json::Value, Option<Uuid>)> = match sqlx::query_as(
+            "DELETE FROM dev_verification_pending_start p USING environment_verification_lease l WHERE l.id = p.lease_id AND l.status = 'active' RETURNING p.lease_id, p.execution_plan_id, p.repo_id, p.environment, p.parameters, p.task_id",
+        ).fetch_all(&state.db_pool).await {
+            Ok(rows) => rows,
+            Err(error) => { tracing::error!(%error, "failed to take waiting Dev verification starts"); return; }
+        };
+        if taken.is_empty() { return; }
+        for (lease_id, plan_id, repo_uuid, environment, parameters, task_id) in taken {
+            let parameters: BTreeMap<String, String> = serde_json::from_value(parameters).unwrap_or_default();
+            if let Err(error) = launch(state, RepoId::new(repo_uuid), plan_id, &environment, parameters.clone(), task_id, lease_id).await {
+                tracing::error!(%error, %lease_id, "waiting Dev verification could not start");
+                let operation_id = format!("dev-verify-{plan_id}-{lease_id}");
+                let _ = sqlx::query("INSERT INTO dev_verification_session (execution_plan_id, repo_id, environment, lease_id, operation_id, desired_parameters, desired_versions, status, evidence) VALUES ($1, $2, $3, $4, $5, $6, $7, 'failed', jsonb_build_object('error', $8::text)) ON CONFLICT (repo_id, operation_id) DO UPDATE SET status = 'failed', evidence = EXCLUDED.evidence, updated_at = now()")
+                    .bind(plan_id).bind(repo_uuid).bind(&environment).bind(lease_id).bind(&operation_id).bind(serde_json::to_value(&parameters).unwrap_or_default()).bind(serde_json::to_value(desired_versions(&parameters)).unwrap_or_default()).bind(error.to_string())
+                    .execute(&state.db_pool).await;
+                let _ = verification_lease::release(&state.db_pool, lease_id, "start failed").await;
+            }
         }
-    };
-    let updated = match state.external_operations.set_status(repo_id, &operation_id, ExternalOperationStatus::Submitted, Some(&deployment.reference.external_id), Some(&adapter.name().to_string())).await {
+    }
+}
+
+/// The periodic part: leases whose deadline passed expire and the next waiting one is promoted, then whatever
+/// became runnable runs.
+pub async fn sweep(state: &AppState) {
+    if let Err(error) = verification_lease::expire_elapsed(&state.db_pool).await { tracing::error!(%error, "failed to expire elapsed verification leases"); }
+    launch_pending(state).await;
+}
+
+/// Records the intent and the session, then asks Jenkins to deploy. The lease must be active.
+async fn launch(state: &AppState, repo_id: RepoId, plan_id: Uuid, environment: &str, parameters: BTreeMap<String, String>, task_id: Option<Uuid>, lease_id: Uuid) -> Result<(), Error> {
+    let id = repo_id.as_uuid();
+    let lease = verification_lease::response(verification_lease::read(&state.db_pool, lease_id).await?);
+    let bindings = state.architecture.get_deployment_bindings_for_repo(repo_id).await?;
+    let (_, stored) = bindings.into_iter().find(|(name, _)| name == environment).ok_or_else(|| Error::Conflict(format!("environment {environment:?} has no architecture deployment binding")))?;
+    let base_url = env::var("APP_JENKINS_BASE_URL").map_err(|_| Error::Conflict("APP_JENKINS_BASE_URL is required for Jenkins Dev verification".into()))?;
+    let scope_key = lease.scope_key.clone();
+    let operation_id = format!("dev-verify-{plan_id}-{lease_id}");
+    let desired = desired_versions(&parameters);
+    if desired.is_empty() { return Err(Error::InvalidInput("at least one version-bearing parameter is required".into())); }
+    let operation = state.external_operations.record_intent(Uuid::new_v4(), repo_id, task_id, &operation_id, &operation_id, &scope_key, "deployment", &params_digest(&parameters), None, None).await?;
+    let adapter = JenkinsAdapter::new(state.http_client.clone(), base_url, stored.binding.job.clone().unwrap_or_default(), env::var("APP_JENKINS_USERNAME").unwrap_or_else(|_| "jenkins".into()), state.secret_store.clone(), state.db_pool.clone(), repo_id, stored.binding.secret_refs.first().cloned().unwrap_or_default())?;
+    sqlx::query("INSERT INTO dev_verification_session (execution_plan_id, repo_id, environment, lease_id, operation_id, desired_parameters, desired_versions, status) VALUES ($1, $2, $3, $4, $5, $6, $7, 'submitted')")
+        .bind(plan_id).bind(id).bind(environment).bind(lease_id).bind(&operation_id)
+        .bind(serde_json::to_value(&parameters).expect("parameters serialize")).bind(serde_json::to_value(&desired).expect("versions serialize"))
+        .execute(&state.db_pool).await.map_err(|error| Error::Other(format!("failed to persist Dev verification session: {error}")))?;
+    let fail = |error: Error, reason: &'static str| { let pool = state.db_pool.clone(); async move {
+        let _ = sqlx::query("UPDATE dev_verification_session SET status = 'failed', evidence = jsonb_build_object('error', $2::text), updated_at = now() WHERE lease_id = $1").bind(lease_id).bind(error.to_string()).execute(&pool).await;
+        let _ = verification_lease::release(&pool, lease_id, reason).await;
+        error
+    } };
+    let deployment = match adapter.trigger(DeploymentRequest { operation_id: operation.operation_id.clone(), idempotency_key: operation.dedup_key.clone(), scope: scope_key.clone(), fencing_epoch: lease.fencing_epoch, parameters, callback_url: None }).await {
         Ok(operation) => operation,
-        Err(error) => {
-            let _ = sqlx::query("UPDATE dev_verification_session SET status = 'failed', evidence = jsonb_build_object('error', $2), updated_at = now() WHERE lease_id = $1").bind(lease_response.id).bind(error.to_string()).execute(&state.db_pool).await;
-            let _ = verification_lease::release(&state.db_pool, lease_response.id, "external operation journal update failed").await;
-            return error_response(error);
-        }
+        Err(error) => return Err(fail(error, "adapter trigger failed").await),
     };
-    let _ = updated;
-    (StatusCode::ACCEPTED, Json(StartResponse { plan_id, environment: request.environment, lease: lease_response, operation_id: Some(operation_id), status: "submitted".into(), desired_versions })).into_response()
+    if let Err(error) = state.external_operations.set_status(repo_id, &operation_id, ExternalOperationStatus::Submitted, Some(&deployment.reference.external_id), Some(&adapter.name().to_string())).await {
+        return Err(fail(error, "external operation journal update failed").await);
+    }
+    Ok(())
 }
 
 pub async fn status(State(state): State<AppState>, headers: HeaderMap, Path((id, plan_id, operation_id)): Path<(Uuid, Uuid, String)>) -> impl IntoResponse {
@@ -184,7 +230,7 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap, Path((id,
     let evidence = serde_json::json!({"status_url": observed.status_url, "logs_url": observed.logs_url, "message": observed.message, "verification": format!("{verification:?}")});
     sqlx::query("UPDATE dev_verification_session SET actual_versions = $2, status = $3, external_job_id = $4, evidence = $5, updated_at = now() WHERE id = $1")
         .bind(session_id).bind(actual.clone().map(|value| serde_json::json!(value))).bind(status).bind(&observed.reference.external_id).bind(&evidence).execute(&state.db_pool).await.ok();
-    if matches!(status, "succeeded" | "failed" | "contaminated" | "unknown") { let _ = verification_lease::release(&state.db_pool, lease_id, status).await; }
+    if matches!(status, "succeeded" | "failed" | "contaminated" | "unknown") { let _ = verification_lease::release(&state.db_pool, lease_id, status).await; launch_pending(&state).await; }
     if let Ok(sha) = common::Oid::new(desired.get("code_sha").cloned().unwrap_or_default()) {
         let context = format!("dev-verification/{environment}");
         if let Ok(check) = state.check_runs.upsert_check_run(repo_id, &sha, &context, CheckStatus::Completed, conclusion, serde_json::json!({"session_id": session_id, "desired_versions": desired, "actual_versions": actual, "evidence": evidence}), observed.status_url.as_deref(), &[]).await {
