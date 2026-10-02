@@ -90,19 +90,19 @@ fn fit_tool_history(messages: &mut [Value], budget: usize) -> (usize, usize) {
     let mut total: usize = messages.iter().map(message_chars).sum();
     let newest_kept = messages.len().saturating_sub(KEPT_RECENT_MESSAGES);
     let (mut cut, mut freed) = (0, 0);
-    for index in 0..newest_kept {
+    for message in messages.iter_mut().take(newest_kept) {
         if total <= budget {
             break;
         }
-        if messages[index]["role"] != "tool" {
+        if message["role"] != "tool" {
             continue;
         }
-        let was = message_chars(&messages[index]);
+        let was = message_chars(message);
         let note = format!("[tool output removed to fit the model's context: {was} characters]");
         if was <= note.chars().count() {
             continue;
         }
-        messages[index]["content"] = Value::String(note.clone());
+        message["content"] = Value::String(note.clone());
         let saved = was - note.chars().count();
         total -= saved;
         freed += saved;
@@ -460,6 +460,7 @@ struct AssistantTurn {
 /// session expires, and the attempt's outcome is lost (live stand 2026-10-01, task 8.7).
 const MODEL_READ_TIMEOUT: Duration = Duration::from_secs(180);
 
+#[derive(Clone)]
 struct OpenAiCompatibleAdapter {
     client: Client,
     url: String,
@@ -500,7 +501,7 @@ fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
         ));
     }
     if is_model_timeout(error) {
-        return Some(AttemptFailure::new("provider_unavailable", "provider_unavailable: the model request went silent twice".to_owned(), json!({ "status": null, "message": "timeout" })));
+        return Some(AttemptFailure::new("provider_unavailable", "provider_unavailable: the model request went silent".to_owned(), json!({ "status": null, "message": "timeout" })));
     }
     None
 }
@@ -546,21 +547,15 @@ impl OpenAiCompatibleAdapter {
         Ok(Self { client: Self::build_client(tls_insecure, MODEL_READ_TIMEOUT)?, url: format!("{}/chat/completions", model_url.trim_end_matches('/')), api_key, model, tool_call_mode })
     }
 
-    /// One request, repeated once if it went silent: the provider holds a request open and drops it, and
-    /// a second try is a new request that is usually answered. A second silence ends the attempt.
+    #[cfg(test)]
     async fn stream_chat(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
-        match self.stream_chat_once(messages, tools, tool_choice.clone()).await {
-            Err(error) if is_model_timeout(&error) => {
-                eprintln!("{}", json!({ "event": "model_request_timed_out", "retrying": true }));
-                self.stream_chat_once(messages, tools, tool_choice).await
-            }
-            other => other,
-        }
+        self.stream_chat_with_output_cap(messages, tools, tool_choice, None).await
     }
 
-    async fn stream_chat_once(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
+    async fn stream_chat_with_output_cap(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>, output_cap: Option<u64>) -> Result<AssistantTurn> {
         let mut request = json!({"model": self.model, "messages": messages, "tools": tools, "stream": true, "stream_options": { "include_usage": true }});
         if let Some(tool_choice) = tool_choice { request["tool_choice"] = tool_choice; }
+        if let Some(output_cap) = output_cap { request["max_tokens"] = json!(output_cap); }
         let response = self
             .client
             .post(&self.url)
@@ -1621,8 +1616,7 @@ impl Worker {
             .context("report terminal managed worker outcome")
     }
 
-    async fn record_model_response(&mut self, origin: &str, usage: Option<&Usage>) -> Result<()> {
-        let request_key = format!("{}:{}", self.config.agent_run_id, uuid::Uuid::new_v4());
+    async fn record_model_response(&mut self, origin: &str, request_key: &str, deployment_catalog_entity_id: Option<&str>, usage: Option<&Usage>) -> Result<()> {
         let known = usage
             .and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens))
             .and_then(|(input, output)| Some((i64::try_from(input).ok()?, i64::try_from(output).ok()?)));
@@ -1632,6 +1626,10 @@ impl Worker {
             "request_key": request_key,
             "origin": origin,
         });
+        if let Some(deployment_id) = deployment_catalog_entity_id {
+            arguments.as_object_mut().context("usage report arguments are not an object")?
+                .insert("deployment_catalog_entity_id".into(), json!(deployment_id));
+        }
         if let Some((input, output)) = known {
             let fields = arguments.as_object_mut().context("usage report arguments are not an object")?;
             fields.insert("input_tokens".into(), json!(input));
@@ -1653,8 +1651,58 @@ impl Worker {
             }
             tokio::task::yield_now().await;
         }
-        Err(last_error.unwrap_or_else(|| anyhow!("usage report was not acknowledged")))
-            .context("persist model response usage before the next request")
+        match last_error {
+            Some(error) => Err(error),
+            None => Err(anyhow!("usage report was not acknowledged")),
+        }
+        .context("persist model response usage before the next request")
+    }
+
+    async fn managed_model_turn(&mut self, origin: &str, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
+        let model = self.model.clone();
+        self.managed_model_turn_for(&model, origin, None, messages, tools, tool_choice).await
+    }
+
+    async fn managed_model_turn_for(&mut self, model: &OpenAiCompatibleAdapter, origin: &str, deployment_catalog_entity_id: Option<&str>, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
+        let request_key = format!("{}:{}", self.config.agent_run_id, uuid::Uuid::new_v4());
+        let estimated_input_tokens = serde_json::to_vec(&(messages, tools))
+            .context("serialize managed model request for admission")?
+            .len()
+            .saturating_add(3) / 4;
+        let estimated_input_tokens = i64::try_from(estimated_input_tokens)
+            .context("managed model input estimate exceeds the admission API range")?;
+        let url = format!("{}/repos/{}/agent-runs/{}/model-requests/admit", self.config.platform_url, self.config.repository_id, self.config.agent_run_id);
+        let mut admission_request = json!({ "request_key": request_key, "origin": origin, "estimated_input_tokens": estimated_input_tokens });
+        if let Some(deployment_id) = deployment_catalog_entity_id {
+            admission_request.as_object_mut().context("model admission arguments are not an object")?
+                .insert("deployment_catalog_entity_id".into(), json!(deployment_id));
+        }
+        let response = self.mcp.client.post(url)
+            .basic_auth("git", Some(&self.config.platform_token))
+            .json(&admission_request)
+            .send().await.context("admit managed model request before outbound HTTP")?;
+        let status = response.status();
+        let body = response.text().await.context("read managed model admission")?;
+        if !status.is_success() {
+            bail!("managed model admission returned {status}: {}", truncate(&body));
+        }
+        let admission: Value = serde_json::from_str(&body).context("decode managed model admission")?;
+        if admission.get("send_to_model").and_then(Value::as_bool) != Some(true) {
+            bail!("managed model request was already admitted; refusing a duplicate paid call");
+        }
+        let output_cap = admission.get("max_output_tokens").and_then(Value::as_u64);
+        let result = model.stream_chat_with_output_cap(messages, tools, tool_choice, output_cap).await;
+        match result {
+            Ok(turn) => {
+                self.record_model_response(origin, &request_key, deployment_catalog_entity_id, turn.usage.as_ref()).await?;
+                Ok(turn)
+            }
+            Err(error) => {
+                self.record_model_response(origin, &request_key, deployment_catalog_entity_id, None).await
+                    .context("persist unknown model usage after an incomplete response")?;
+                Err(error)
+            }
+        }
     }
 
     fn add_terminal_usage(&self, arguments: &mut Value) {
@@ -2454,8 +2502,7 @@ impl CodingStages<'_> {
         use agent_controller_core::plan::{check_plan, parse_plan, PlanProblem};
         let mut asked = self.messages.clone();
         asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
-        let turn = self.worker.model.stream_chat(&asked, &[], None).await?;
-        self.worker.record_model_response("coding-plan", turn.usage.as_ref()).await?;
+        let turn = self.worker.managed_model_turn("coding-plan", &asked, &[], None).await?;
         accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
         if !turn.text.is_empty() {
             self.worker.emit(HarnessEvent::ModelText { text: turn.text.clone() });
@@ -2662,8 +2709,8 @@ impl CodingStages<'_> {
             if cut > 0 {
                 self.worker.emit(HarnessEvent::ToolHistoryTrimmed { results: cut, chars: freed });
             }
-            let turn = self.worker.model.stream_chat(&self.messages, &self.offered_tools(), None).await?;
-            self.worker.record_model_response("coding-edit", turn.usage.as_ref()).await?;
+            let offered_tools = self.offered_tools();
+            let turn = self.worker.managed_model_turn("coding-edit", &self.messages, &offered_tools, None).await?;
             accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
             if !turn.text.is_empty() {
                 self.worker.emit(HarnessEvent::ModelText {
@@ -2810,7 +2857,7 @@ mod tests {
     };
     use std::path::PathBuf;
     use anyhow::anyhow;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
@@ -3029,19 +3076,28 @@ mod tests {
                         if read == 0 { break None }
                         bytes.extend_from_slice(&chunk[..read]);
                         let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else { continue };
-                        let header = String::from_utf8_lossy(bytes.get(..end).unwrap_or_default()).to_lowercase();
+                        let header_text = String::from_utf8_lossy(bytes.get(..end).unwrap_or_default()).to_string();
+                        let header = header_text.to_lowercase();
                         let length = header.lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0);
                         if bytes.len() >= end + 4 + length {
-                            break bytes.get(end + 4..).and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok());
+                            let path = header_text.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or("/").to_owned();
+                            let body = bytes.get(end + 4..).and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok());
+                            break body.map(|body| (path, body));
                         }
                     };
-                    let Some(request) = request else { continue };
+                    let Some((path, request)) = request else { continue };
+                    let (reply, headers) = if path.ends_with("/model-requests/admit") {
+                        let reply = json!({"request_id":"request-1", "request_key":request.get("request_key"), "send_to_model":true, "request_state":"reserved", "reserved_tokens":100, "max_output_tokens":64}).to_string();
+                        (reply, String::new())
+                    } else {
                     let result = match request.get("method").and_then(serde_json::Value::as_str) {
                         Some("initialize") => json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
                         _ => json!({"structuredContent": {"created": true}}),
                     };
                     let reply = json!({"jsonrpc": "2.0", "id": request.get("id"), "result": result}).to_string();
-                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: test-session\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+                        (reply, "Mcp-Session-Id: test-session\r\n".to_owned())
+                    };
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
                     let _ = socket.write_all(response.as_bytes());
                 }
             });
@@ -3373,7 +3429,7 @@ mod tests {
     /// A platform whose consultation count grants `limit` consultations and then refuses; every request
     /// (path, bearer token) is recorded. The count itself is the server's, proven against the real
     /// database in the server's own tests: this one stands in for it only to drive the worker.
-    async fn mock_consultation_counter(limit: u32) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    async fn mock_consultation_counter(limit: u32) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String, Value)>>>) {
         use tokio::io::AsyncReadExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -3396,11 +3452,30 @@ mod tests {
                 let head = String::from_utf8_lossy(&request).to_string();
                 let path = head.lines().next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
                 let token = head.lines().find_map(|l| l.to_lowercase().starts_with("authorization:").then(|| l["authorization:".len()..].trim().to_owned())).unwrap_or_default();
-                recorded.lock().unwrap().push((path, token));
-                let granted = used < limit;
-                if granted { used += 1 }
-                let reply = json!({ "granted": granted, "used": used, "limit": limit }).to_string();
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply);
+                let header_end = request.windows(4).position(|window| window == b"\r\n\r\n").unwrap_or(request.len());
+                let body = request.get(header_end.saturating_add(4)..).and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()).unwrap_or(Value::Null);
+                recorded.lock().unwrap().push((path.clone(), token, body.clone()));
+                let (content_type, extra_headers, reply) = if path.ends_with("/advisor-consultations") {
+                    let granted = used < limit;
+                    if granted { used += 1 }
+                    ("application/json", String::new(), json!({ "granted": granted, "used": used, "limit": limit }).to_string())
+                } else if path.ends_with("/model-requests/admit") {
+                    ("application/json", String::new(), json!({ "request_id": "advisor-request", "request_key": body.get("request_key"), "send_to_model": true, "request_state": "reserved", "reserved_tokens": 100, "max_output_tokens": 64 }).to_string())
+                } else if path == "/mcp" {
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or_default();
+                    let id = body.get("id").cloned().unwrap_or(Value::Null);
+                    let result = match method {
+                        "initialize" => json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+                        "tools/call" => json!({ "structuredContent": { "created": true } }),
+                        _ => json!({}),
+                    };
+                    let mut headers = String::new();
+                    if method != "notifications/initialized" { headers.push_str("Mcp-Session-Id: test-session\r\n"); }
+                    ("application/json", headers, if method == "notifications/initialized" { String::new() } else { json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string() })
+                } else {
+                    ("application/json", String::new(), "{}".to_owned())
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{extra_headers}Connection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
@@ -3413,7 +3488,7 @@ mod tests {
         worker.config.model_api_key = "EXECUTOR-KEY".into();
         worker.config.platform_token = "RUN-GRANT".into();
         worker.config.platform_url = platform.to_owned();
-        worker.config.advisor = Some(super::advisor::AdvisorConfig { model_url: advisor_url.to_owned(), model_id: "strong".into(), api_key: "ADVISOR-KEY".into() });
+        worker.config.advisor = Some(super::advisor::AdvisorConfig { deployment_catalog_entity_id: "00000000-0000-0000-0000-000000000111".into(), model_url: advisor_url.to_owned(), model_id: "strong".into(), api_key: "ADVISOR-KEY".into() });
         worker
     }
 
@@ -3421,12 +3496,13 @@ mod tests {
     /// advisor deployment's key -- not the executor's key, and not the run's grant, which would give the
     /// advisor the executor's rights. The count is the one call that does use the run's grant.
     #[tokio::test]
-    async fn the_advisor_request_has_no_tools_and_not_the_runs_grant() {
+    async fn the_advisor_request_has_no_tools_and_not_the_runs_grant() -> anyhow::Result<()> {
         let workspace = unique_workspace("advisor-request");
         fs::create_dir_all(&workspace).unwrap();
         let (advisor_url, _hits, advisor_requests) = mock_model_recording(vec!["Start with src/a.rs.".to_owned()]).await;
-        let (platform, counted) = mock_consultation_counter(1).await;
-        let worker = worker_with_advisor(workspace.clone(), "http://127.0.0.1:1", &advisor_url, &platform);
+        let (platform, counted_calls) = mock_consultation_counter(1).await;
+        let mut worker = worker_with_advisor(workspace.clone(), "http://127.0.0.1:1", &advisor_url, &platform);
+        worker.mcp = super::McpBridge::new(&worker.config)?;
 
         let answer = worker.consult_advisor("plan", "where to change?", "Task:\nfix it").await;
 
@@ -3439,13 +3515,19 @@ mod tests {
         assert_eq!(requests[0]["_authorization"], "Bearer ADVISOR-KEY", "the advisor is called under its own key");
         let sent = requests[0].to_string();
         assert!(!sent.contains("RUN-GRANT") && !sent.contains("EXECUTOR-KEY"), "neither the run's grant nor the executor's key reaches the advisor: {sent}");
-        let counted = counted.lock().unwrap().clone();
+        let counted = counted_calls.lock().unwrap().iter().filter(|(path, _, _)| path.ends_with("/advisor-consultations")).map(|(path, token, _)| (path.clone(), token.clone())).collect::<Vec<_>>();
         // REST takes a PAT only as HTTP Basic `git:<token>` (a Bearer is read as a JWT and refused); MCP is the one that
         // takes it as a Bearer. The count is a REST call.
         use base64::Engine as _;
         let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("git:RUN-GRANT"));
-        assert_eq!(counted, [(format!("/repos/repo/agent-runs/run/advisor-consultations"), basic)]);
+        assert_eq!(counted, [("/repos/repo/agent-runs/run/advisor-consultations".to_owned(), basic)]);
+        let calls = counted_calls.lock().unwrap();
+        let admission = calls.iter().find(|(path, _, _)| path.ends_with("/model-requests/admit")).map(|(_, _, body)| body);
+        assert_eq!(admission.and_then(|body| body.get("deployment_catalog_entity_id")).and_then(Value::as_str), Some("00000000-0000-0000-0000-000000000111"));
+        let usage = calls.iter().find(|(_, _, body)| body.get("method").and_then(Value::as_str) == Some("tools/call") && body.get("params").and_then(|params| params.get("name")).and_then(Value::as_str) == Some("record_agent_run_usage")).and_then(|(_, _, body)| body.get("params").and_then(|params| params.get("arguments")));
+        assert_eq!(usage.and_then(|args| args.get("deployment_catalog_entity_id")).and_then(Value::as_str), Some("00000000-0000-0000-0000-000000000111"), "{calls:?}");
         fs::remove_dir_all(workspace).unwrap();
+        Ok(())
     }
 
     /// REQ-ACI-016: after the limit the next consultation is not made -- no request reaches the advisor --
@@ -3474,7 +3556,7 @@ mod tests {
         // Limit zero: the platform never grants, so the advisor is never called.
         let (advisor_url, hits, _) = mock_model_recording(vec!["never".to_owned()]).await;
         let (platform, _) = mock_consultation_counter(0).await;
-        let worker = worker_with_advisor(workspace.clone(), "http://127.0.0.1:1", &advisor_url, &platform);
+        let mut worker = worker_with_advisor(workspace.clone(), "http://127.0.0.1:1", &advisor_url, &platform);
         assert!(matches!(worker.consult_advisor("plan", "q", "c").await, super::advisor::Consultation::Refused(_)));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         // No advisor configured at all: refused the same way, visibly.
@@ -4190,6 +4272,17 @@ mod tests {
                         if request.len() >= end + 4 + length { break request[end + 4..].to_vec() }
                     }
                 };
+                let path = String::from_utf8_lossy(&request).lines().next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
+                if path.ends_with("/model-requests/admit") {
+                    let admission = match serde_json::from_slice::<serde_json::Value>(&body) {
+                        Ok(value) => value,
+                        Err(_) => Value::Null,
+                    };
+                    let reply = json!({ "request_id": "request", "request_key": admission.get("request_key"), "send_to_model": true, "request_state": "reserved", "reserved_tokens": 100, "max_output_tokens": 64 }).to_string();
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply);
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    continue;
+                }
                 let request = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
                 let content = match request["params"]["name"].as_str() {
                     Some("prove_task_evidence") => declared.clone(),
@@ -4438,8 +4531,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let mut request = Vec::new();
         let mut chunk = [0u8; 4096];
-        loop {
-            let Ok(read) = socket.read(&mut chunk).await else { break };
+        while let Ok(read) = socket.read(&mut chunk).await {
             if read == 0 { break }
             request.extend_from_slice(&chunk[..read]);
             if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -4456,7 +4548,6 @@ mod tests {
     /// page its stages and nothing else.
     #[tokio::test]
     async fn the_milestones_of_an_attempt_are_sent_to_the_platform_and_nothing_else() {
-        use tokio::io::AsyncWriteExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, serde_json::Value)>::new()));
@@ -4730,47 +4821,41 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
-    /// A model request that goes silent is given up after the read timeout and repeated once; a second
-    /// silence ends the request with an error, in bounded time, instead of waiting for minutes.
+    /// A managed model request that goes silent is not retried: the endpoint may have received and billed
+    /// it, so retrying without another durable admission could create a second paid call.
     #[tokio::test]
-    async fn a_silent_model_request_is_repeated_once_and_then_given_up() {
-        use tokio::io::AsyncWriteExt;
-        for (answers_second, label) in [(true, "answers the second try"), (false, "silent twice")] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let counted = hits.clone();
-            tokio::spawn(async move {
-                let mut held = Vec::new();
-                while let Ok((mut socket, _)) = listener.accept().await {
-                    let _ = read_request(&mut socket).await;
-                    let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    if n == 2 && answers_second {
-                        let body = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta": {"content": "answered"}}]}));
-                        let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
-                    } else {
-                        held.push(socket); // silent: the request stays open and nothing is sent
-                    }
-                }
-            });
-            let adapter = OpenAiCompatibleAdapter {
-                client: OpenAiCompatibleAdapter::build_client(false, std::time::Duration::from_millis(300)).unwrap(),
-                url: format!("{url}/chat/completions"), api_key: "k".into(), model: "m".into(), tool_call_mode: ModelToolCallMode::Standard,
-            };
-            let started = std::time::Instant::now();
-
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), adapter.stream_chat(&[json!({"role": "user", "content": "q"})], &[], None)).await.unwrap_or_else(|_| panic!("{label}: the request must end in bounded time, not wait for the silent provider"));
-
-            assert!(started.elapsed() < std::time::Duration::from_secs(5), "{label}: bounded time");
-            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "{label}: one repeat, no more");
-            if answers_second {
-                assert_eq!(outcome.unwrap().text, "answered", "{label}");
-            } else {
-                let error = outcome.unwrap_err();
-                assert!(super::is_model_timeout(&error), "{label}: the error says it timed out");
-                assert_eq!(super::provider_unavailable(&error).map(|failure| failure.class), Some("provider_unavailable"), "{label}: a second silence is the provider's");
+    async fn a_silent_model_request_is_not_repeated_without_a_new_admission() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = read_request(&mut socket).await;
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(socket);
             }
-        }
+        });
+        let adapter = OpenAiCompatibleAdapter {
+            client: OpenAiCompatibleAdapter::build_client(false, std::time::Duration::from_millis(300))?,
+            url: format!("{url}/chat/completions"), api_key: "k".into(), model: "m".into(), tool_call_mode: ModelToolCallMode::Standard,
+        };
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), adapter.stream_chat_with_output_cap(&[json!({"role": "user", "content": "q"})], &[], None, None)).await;
+        let outcome = match outcome {
+            Ok(result) => result,
+            Err(_) => return Err(anyhow!("a silent provider exceeded the bounded read timeout")),
+        };
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "a timeout cannot create a second paid call without another admission");
+        let error = match outcome {
+            Ok(_) => return Err(anyhow!("a silent provider unexpectedly returned a response")),
+            Err(error) => error,
+        };
+        assert!(super::is_model_timeout(&error));
+        assert_eq!(super::provider_unavailable(&error).map(|failure| failure.class), Some("provider_unavailable"));
+        Ok(())
     }
 
     /// Live stand 2026-10-01 (task 8.7): the catalog refuses an underscore in a slug, so a process document

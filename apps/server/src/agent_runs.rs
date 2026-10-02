@@ -1107,6 +1107,7 @@ pub async fn approve_agent_run_policy(
 pub struct RecordDeploymentUsageRequest {
     pub request_key: String,
     pub origin: String,
+    #[serde(default)] pub deployment_catalog_entity_id: Option<Uuid>,
     #[serde(default)] pub input_tokens: Option<i64>,
     #[serde(default)] pub output_tokens: Option<i64>,
 }
@@ -1116,6 +1117,7 @@ pub struct AdmitDeploymentModelRequest {
     pub request_key: String,
     pub origin: String,
     pub estimated_input_tokens: i64,
+    #[serde(default)] pub deployment_catalog_entity_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1148,7 +1150,7 @@ pub async fn admit_deployment_model_request(
         }
         Err(error) => return error_response(error),
     };
-    let Some(deployment_id) = run.deployment_catalog_entity_id else {
+    let Some(deployment_id) = request.deployment_catalog_entity_id.or(run.deployment_catalog_entity_id) else {
         return error_response(Error::InvalidInput(
             "agent run has no managed model deployment".into(),
         ));
@@ -1233,7 +1235,7 @@ pub async fn record_deployment_usage(
         Ok(_) => return error_response(Error::Forbidden("agent run belongs to another subject".into())),
         Err(error) => return error_response(error),
     };
-    let Some(deployment_id) = run.deployment_catalog_entity_id else {
+    let Some(deployment_id) = request.deployment_catalog_entity_id.or(run.deployment_catalog_entity_id) else {
         return error_response(Error::InvalidInput("agent run has no managed model deployment".into()));
     };
     let input = metadata::NewDeploymentTokenUsageEvent {
@@ -1293,6 +1295,11 @@ pub async fn transition_agent_run(
         .await
     {
         Ok(run) => {
+            if run.status.is_terminal()
+                && let Err(error) = state.agent_runs.mark_unreported_model_requests_unknown(run.id).await
+            {
+                tracing::warn!(%error, run_id = %run.id, "terminal run retained unresolved model request reservations conservatively");
+            }
             if run.status.is_terminal()
                 && let Some(grant_id) = run.grant_id
             {

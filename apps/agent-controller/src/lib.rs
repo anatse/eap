@@ -292,7 +292,7 @@ impl AdvisorSettings {
             "kubernetes" => (advisor.credential_ref.name.clone(), kubernetes_key.to_owned()),
             other => anyhow::bail!("advisor deployment {} uses unsupported credential store {other}", advisor.id),
         };
-        Ok(Self { model_url: advisor.base_url.clone(), model_id: advisor.model_id.clone(), secret_name, secret_key })
+        Ok(Self { deployment_catalog_entity_id: advisor.id.to_string(), model_url: advisor.base_url.clone(), model_id: advisor.model_id.clone(), secret_name, secret_key })
     }
 }
 
@@ -300,6 +300,7 @@ impl AdvisorSettings {
 /// advisor deployment's own -- the worker never reuses its executor key or the run's grant for it.
 #[derive(Clone, Debug)]
 struct AdvisorSettings {
+    deployment_catalog_entity_id: String,
     model_url: String,
     model_id: String,
     secret_name: String,
@@ -1331,6 +1332,7 @@ fn job_manifest_for_run(
         let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
             .as_array_mut()
             .expect("managed Job environment is an array");
+        env.push(serde_json::json!({"name": "AGENT_WORKER_ADVISOR_DEPLOYMENT_ID", "value": advisor.deployment_catalog_entity_id}));
         env.push(serde_json::json!({"name": "AGENT_WORKER_ADVISOR_MODEL_URL", "value": advisor.model_url}));
         env.push(serde_json::json!({"name": "AGENT_WORKER_ADVISOR_MODEL_ID", "value": advisor.model_id}));
         env.push(serde_json::json!({
@@ -3829,8 +3831,8 @@ mod tests {
             assert_eq!(config.model_tool_call_mode, want, "{profile}");
         }
         // The same environment, a different deployment: the environment's `standard` must not win.
-        let mut env_json = |name: &str| if name == "APP_WORKER_MODEL_TOOL_CALL_MODE" { Some("ollama-json-content".to_owned()) } else { stale_env(name) };
-        let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("openai-chat-completions-v1"), &mut env_json).unwrap();
+        let env_json = |name: &str| if name == "APP_WORKER_MODEL_TOOL_CALL_MODE" { Some("ollama-json-content".to_owned()) } else { stale_env(name) };
+        let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("openai-chat-completions-v1"), &env_json).unwrap();
         assert_eq!(config.model_tool_call_mode, "standard");
     }
 
@@ -4233,12 +4235,13 @@ mod tests {
     #[test]
     fn the_job_gets_the_advisors_own_key_beside_the_executors() {
         let mut config = test_worker_config();
-        config.advisor = Some(AdvisorSettings { model_url: "https://strong.internal/v1".into(), model_id: "strong-model".into(), secret_name: "agent-managed-run-1".into(), secret_key: ADVISOR_KEY_IN_RUN_SECRET.into() });
+        config.advisor = Some(AdvisorSettings { deployment_catalog_entity_id: "advisor-deployment-id".into(), model_url: "https://strong.internal/v1".into(), model_id: "strong-model".into(), secret_name: "agent-managed-run-1".into(), secret_key: ADVISOR_KEY_IN_RUN_SECRET.into() });
         let spec = test_job_spec();
         let manifest = serde_json::to_value(job_manifest_for_run(&spec, "agent-managed-run-1", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
         let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
         let named = |name: &str| env.iter().find(|entry| entry["name"] == name).cloned();
         assert_eq!(named("AGENT_WORKER_ADVISOR_MODEL_URL").unwrap()["value"], "https://strong.internal/v1");
+        assert_eq!(named("AGENT_WORKER_ADVISOR_DEPLOYMENT_ID").unwrap()["value"], "advisor-deployment-id");
         assert_eq!(named("AGENT_WORKER_ADVISOR_MODEL_ID").unwrap()["value"], "strong-model");
         let advisor_key = named("AGENT_WORKER_ADVISOR_API_KEY").unwrap()["valueFrom"]["secretKeyRef"].clone();
         let executor_key = named("AGENT_WORKER_MODEL_API_KEY").unwrap()["valueFrom"]["secretKeyRef"].clone();

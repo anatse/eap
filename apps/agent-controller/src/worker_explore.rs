@@ -433,14 +433,13 @@ impl Worker {
         let mut trace: Vec<ExploreTrace> = Vec::new();
         for round in 1..=EXPLORE_MAX_ROUNDS {
             self.emit(HarnessEvent::ModelTurnStarted { round });
-            let turn = match self.model.stream_chat(&messages, &tools, None).await {
+            let turn = match self.managed_model_turn("explore", &messages, &tools, None).await {
                 Ok(turn) => turn,
                 Err(error) => {
                     self.publish_explore("No answer: the model endpoint failed before an answer was produced.", false, &sources, &trace, None).await;
                     return Err(error);
                 }
             };
-            self.record_model_response("explore", turn.usage.as_ref()).await?;
             let assistant_tool_calls = turn
                 .tool_calls
                 .iter()
@@ -816,7 +815,19 @@ pub(super) mod tests {
     async fn mock_mcp_all(search_hits: Value, publish_fails: bool, skills_fail: bool, history: std::result::Result<Value, ()>) -> (SocketAddr, McpCalls) {
         let calls: McpCalls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
-        let address = serve(move |_path, body| {
+        let address = serve(move |path, body| {
+            if path.ends_with("/model-requests/admit") {
+                seen.lock().unwrap().push(("admit_model_request".into(), body.clone()));
+                let request_key = body.get("request_key").cloned().unwrap_or(Value::Null);
+                return ("application/json", vec![], json!({
+                    "request_id": "request-1",
+                    "request_key": request_key,
+                    "send_to_model": true,
+                    "request_state": "reserved",
+                    "reserved_tokens": 100,
+                    "max_output_tokens": 64
+                }).to_string());
+            }
             let id = body["id"].clone();
             let method = body["method"].as_str().unwrap_or("");
             let result = match method {
@@ -881,6 +892,7 @@ pub(super) mod tests {
                 if let Some(calls) = &platform_calls {
                     if let Some(fields) = body.as_object_mut() {
                         fields.insert("_usage_reports_before_request".into(), json!(test_lock(calls).iter().filter(|(name, _)| name == "record_agent_run_usage").count()));
+                        fields.insert("_admissions_before_request".into(), json!(test_lock(calls).iter().filter(|(name, _)| name == "admit_model_request").count()));
                     }
                 }
                 let mut requests = record.lock().unwrap();
@@ -976,7 +988,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn explore_persists_each_usage_report_before_the_next_model_request() -> anyhow::Result<()> {
+    async fn explore_admits_each_model_request_and_persists_usage_before_the_next() -> anyhow::Result<()> {
         let (mcp, calls) = mock_mcp(json!([{"path": "src/lib.rs", "blob_oid": "abc123", "distance": 0.1}])).await;
         let (model, requests) = mock_model_with_usage(
             vec![Err(("mcp__semantic_search_files", json!({"query": "usage"}))), Ok("Usage is handled in src/lib.rs.")],
@@ -988,6 +1000,7 @@ pub(super) mod tests {
         assert_eq!(reports.len(), 2);
         assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(Value::as_i64), args.get("output_tokens").and_then(Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5))]);
         assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
+        assert_eq!(test_lock(&requests).iter().map(|body| body.get("_admissions_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(1), Some(2)]);
         let end = terminal(&calls).context("terminal transition")?;
         assert_eq!((end.get("input_tokens").and_then(Value::as_i64), end.get("output_tokens").and_then(Value::as_i64)), (Some(18), Some(8)));
         Ok(())

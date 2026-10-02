@@ -336,6 +336,7 @@ pub trait AgentRunRepository: Send + Sync {
         &self,
         event: NewDeploymentTokenUsageEvent,
     ) -> Result<(DeploymentTokenUsageEvent, bool)>;
+    async fn mark_unreported_model_requests_unknown(&self, run_id: Uuid) -> Result<()>;
     async fn admit_deployment_usage_request(
         &self,
         request: NewDeploymentTokenUsageAdmission,
@@ -354,6 +355,51 @@ pub trait AgentRunRepository: Send + Sync {
 
 pub struct PostgresAgentRunRepository {
     pool: PgPool,
+}
+
+async fn managed_deployment_is_bound_to_run(
+    pool: &PgPool,
+    run_id: Uuid,
+    repo_id: RepoId,
+    subject: &str,
+    deployment_id: Uuid,
+    origin: &str,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM agent_run r
+             WHERE r.id = $1 AND r.repo_id = $2 AND r.subject = $3
+               AND (r.deployment_catalog_entity_id = $4 OR (
+                    $5 IN ('advisor-plan', 'advisor-failure')
+                    AND EXISTS (
+                        SELECT 1
+                          FROM repository repo
+                          JOIN catalog_entity profile
+                            ON profile.org_id = repo.org_id AND profile.kind = 'profile'
+                           AND profile.slug = r.profile_id
+                          JOIN catalog_entity_version profile_version
+                            ON profile_version.entity_id = profile.id AND profile_version.version = profile.current_version
+                          JOIN catalog_entity advisor
+                            ON advisor.id = $4 AND advisor.org_id = repo.org_id AND advisor.kind = 'deployment'
+                          JOIN catalog_entity_version advisor_version
+                            ON advisor_version.entity_id = advisor.id AND advisor_version.version = advisor.current_version
+                         WHERE repo.id = r.repo_id
+                           AND profile_version.body->'ready' = 'true'::jsonb
+                           AND profile_version.body->>'advisor_deployment' = advisor.slug
+                           AND profile_version.body->>'advisor_consultations_per_attempt' ~ '^[1-9][0-9]*$'
+                           AND advisor_version.body->'enabled' = 'true'::jsonb
+                    )
+               ))
+        )",
+    )
+    .bind(run_id)
+    .bind(repo_id.as_uuid())
+    .bind(subject)
+    .bind(deployment_id)
+    .bind(origin)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to validate managed model deployment binding: {error}")))
 }
 
 impl PostgresAgentRunRepository {
@@ -605,12 +651,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         if event.input_tokens.is_some_and(|tokens| tokens < 0) || event.output_tokens.is_some_and(|tokens| tokens < 0) {
             return Err(Error::InvalidInput("token counts must not be negative".into()));
         }
-        let owned: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM agent_run WHERE id = $1 AND repo_id = $2 AND subject = $3 AND deployment_catalog_entity_id = $4)",
-        )
-        .bind(event.agent_run_id).bind(event.repo_id.as_uuid()).bind(&event.subject).bind(event.deployment_catalog_entity_id)
-        .fetch_one(&self.pool).await
-        .map_err(|error| Error::Other(format!("failed to validate usage event owner: {error}")))?;
+        let owned = managed_deployment_is_bound_to_run(&self.pool, event.agent_run_id, event.repo_id, &event.subject, event.deployment_catalog_entity_id, &event.origin).await?;
         if !owned { return Err(Error::Forbidden("usage event does not match the owned run and deployment".into())); }
 
         let unknown = event.input_tokens.is_none() || event.output_tokens.is_none();
@@ -630,7 +671,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
                 && row.7.is_none_or(|value| Some(value) == event.output_tokens);
             if row.9 == "reserved" || resolves_unknown {
                 let updated: UsageRow = sqlx::query_as(
-                    "UPDATE deployment_token_usage_event SET input_tokens = $2, output_tokens = $3, is_unknown = $4, request_state = $5, reserved_tokens = 0, server_recorded_at = clock_timestamp() \
+                    "UPDATE deployment_token_usage_event SET input_tokens = $2, output_tokens = $3, is_unknown = $4, request_state = $5, reserved_tokens = 0, server_recorded_at = CASE WHEN request_state = 'unknown' THEN server_recorded_at ELSE clock_timestamp() END \
                      WHERE id = $1 RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, server_recorded_at",
                 ).bind(row.0).bind(event.input_tokens).bind(event.output_tokens).bind(unknown).bind(if unknown { "unknown" } else { "known" })
                     .fetch_one(&mut *tx).await.map_err(|error| Error::Other(format!("failed to finalize model request usage: {error}")))?;
@@ -659,6 +700,18 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         }, created))
     }
 
+    async fn mark_unreported_model_requests_unknown(&self, run_id: Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE deployment_token_usage_event SET request_state = 'unknown', is_unknown = TRUE, reserved_tokens = 0, server_recorded_at = clock_timestamp() \\
+             WHERE agent_run_id = $1 AND request_state = 'reserved'",
+        )
+        .bind(run_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to retain unresolved model request usage: {error}")))?;
+        Ok(())
+    }
+
     async fn admit_deployment_usage_request(
         &self,
         request: NewDeploymentTokenUsageAdmission,
@@ -674,10 +727,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         {
             return Err(Error::InvalidInput("model request admission configuration is invalid".into()));
         }
-        let owned: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM agent_run WHERE id = $1 AND repo_id = $2 AND subject = $3 AND deployment_catalog_entity_id = $4)",
-        ).bind(request.agent_run_id).bind(request.repo_id.as_uuid()).bind(&request.subject).bind(request.deployment_catalog_entity_id)
-            .fetch_one(&self.pool).await.map_err(|error| Error::Other(format!("failed to validate model request owner: {error}")))?;
+        let owned = managed_deployment_is_bound_to_run(&self.pool, request.agent_run_id, request.repo_id, &request.subject, request.deployment_catalog_entity_id, &request.origin).await?;
         if !owned { return Err(Error::Forbidden("model request does not match the owned run and deployment".into())); }
 
         let reserved_tokens = request.estimated_input_tokens.saturating_add(output_cap_or_zero(request.max_output_tokens));

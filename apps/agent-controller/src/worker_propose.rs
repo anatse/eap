@@ -117,14 +117,13 @@ impl Worker {
         // The last tool call, when it failed: what the reminder to a model that fell silent should name.
         while let Some(round) = propose_loop.begin_turn() {
             self.emit(HarnessEvent::ModelTurnStarted { round });
-            let turn = match self.model.stream_chat(propose_loop.messages(), &tools, agent_controller_core::propose::tool_choice(json_content_mode)).await {
+            let turn = match self.managed_model_turn("propose", propose_loop.messages(), &tools, agent_controller_core::propose::tool_choice(json_content_mode)).await {
                 Ok(turn) => turn,
                 Err(error) => {
                     self.report_propose_terminal("failed", "the model endpoint failed before a proposal was written", "model_endpoint_failed").await.ok();
                     return Err(error);
                 }
             };
-            self.record_model_response("propose", turn.usage.as_ref()).await?;
             // What the model wrote is kept, cut to a readable length: a run that ends without a proposal
             // must be able to say what it wrote instead.
             if !turn.text.trim().is_empty() {
@@ -280,7 +279,11 @@ mod tests {
         let calls: Calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
         let submissions = Arc::new(submissions);
-        let address = serve(move |_path, body| {
+        let address = serve(move |path, body| {
+            if path.ends_with("/model-requests/admit") {
+                seen.lock().unwrap().push(("admit_model_request".into(), body.clone()));
+                return ("application/json", vec![], json!({"request_id":"request-1", "request_key":body.get("request_key"), "send_to_model":true, "request_state":"reserved", "reserved_tokens":100, "max_output_tokens":64}).to_string());
+            }
             let id = body["id"].clone();
             let method = body["method"].as_str().unwrap_or("");
             let result = match method {
@@ -294,7 +297,7 @@ mod tests {
                     tool("propose_file_change", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
                     tool("open_merge_request", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
                     tool("transition_agent_run", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
-                    tool("record_agent_run_usage", json!({"repo_id": {"type": "string"}, "run_id": {"type": "string"}, "request_key": {"type": "string"}, "origin": {"type": "string"}, "input_tokens": {"type": "integer"}, "output_tokens": {"type": "integer"}}), &["repo_id", "run_id", "request_key", "origin"]),
+                    tool("record_agent_run_usage", json!({"repo_id": {"type": "string"}, "run_id": {"type": "string"}, "request_key": {"type": "string"}, "origin": {"type": "string"}, "deployment_catalog_entity_id": {"type": "string"}, "input_tokens": {"type": "integer"}, "output_tokens": {"type": "integer"}}), &["repo_id", "run_id", "request_key", "origin"]),
                 ]}),
                 "tools/call" => {
                     let name = body["params"]["name"].as_str().unwrap_or("").to_owned();
@@ -365,6 +368,7 @@ mod tests {
                 if let Some(calls) = &platform_calls {
                     if let Some(fields) = body.as_object_mut() {
                         fields.insert("_usage_reports_before_request".into(), json!(test_lock(calls).iter().filter(|(name, _)| name == "record_agent_run_usage").count()));
+                        fields.insert("_admissions_before_request".into(), json!(test_lock(calls).iter().filter(|(name, _)| name == "admit_model_request").count()));
                     }
                 }
                 let mut requests = test_lock(&record);
@@ -493,6 +497,7 @@ mod tests {
         assert_eq!(reports.len(), 3);
         assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(Value::as_i64), args.get("output_tokens").and_then(Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5)), (Some(13), Some(2))]);
         assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1), Some(2)]);
+        assert_eq!(test_lock(&requests).iter().map(|body| body.get("_admissions_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(1), Some(2), Some(3)]);
         assert_eq!(reports.iter().filter_map(|args| args.get("request_key").and_then(Value::as_str)).collect::<std::collections::HashSet<_>>().len(), 3);
         let end = terminal(&calls).context("terminal transition")?;
         assert_eq!((end.get("input_tokens").and_then(Value::as_i64), end.get("output_tokens").and_then(Value::as_i64)), (Some(31), Some(10)));
