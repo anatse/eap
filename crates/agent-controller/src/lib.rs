@@ -997,7 +997,7 @@ pub fn build_run_grant(
         .requested_tools
         .iter()
         .filter(|tool| {
-            profile.allowed_tools.iter().any(|allowed| allowed == *tool)
+            profile.allowed_tools.iter().any(|allowed| allowed == "*" || allowed == *tool)
                 && inputs
                     .task_allowed_tools
                     .iter()
@@ -1996,6 +1996,31 @@ mod tests {
         .unwrap();
         assert_eq!(grant.tools, vec!["read_repo"]);
         assert_eq!(grant.deadline_seconds, 900);
+    }
+
+    /// `*` in the profile's allowed tools is the absence of the profile's narrowing, not a permission of its own:
+    /// the task's and the policy's lists still decide.
+    #[test]
+    fn a_wildcard_profile_narrows_nothing_but_the_task_and_the_policy_still_do() {
+        let starred = AgentProfile { allowed_tools: vec!["*".into()], ..profile("agent", 3, true, IsolationClass::Standard) };
+        let grant = build_run_grant(
+            &starred,
+            &GrantInputs {
+                requested_tools: vec!["read_repo".into(), "write_repo".into(), "shell".into()],
+                task_allowed_tools: vec!["read_repo".into(), "write_repo".into(), "shell".into()],
+                policy_allowed_tools: vec!["read_repo".into(), "shell".into()],
+                requested_deadline_seconds: 60,
+            },
+        )
+        .unwrap();
+        assert_eq!(grant.tools, vec!["read_repo", "shell"], "a tool the profile never named is granted, one the policy lacks is not");
+        let named = AgentProfile { allowed_tools: vec!["read_repo".into()], ..profile("agent", 3, true, IsolationClass::Standard) };
+        let narrow = build_run_grant(
+            &named,
+            &GrantInputs { requested_tools: vec!["read_repo".into(), "shell".into()], task_allowed_tools: vec!["read_repo".into(), "shell".into()], policy_allowed_tools: vec!["read_repo".into(), "shell".into()], requested_deadline_seconds: 60 },
+        )
+        .unwrap();
+        assert_eq!(narrow.tools, vec!["read_repo"], "without `*` the profile still narrows");
     }
 
     #[test]
