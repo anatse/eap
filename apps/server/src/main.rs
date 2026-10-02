@@ -7355,6 +7355,86 @@ rules:
     /// publish is a no-op, a run that is not answering a conversation question
     /// cannot write into any conversation, and the "written by an agent run"
     /// marker cannot be forged through the plain event endpoint.
+    /// `search_code` through the real MCP route on a real repository: the file with the wanted definition ranks
+    /// first although tests and other files share its words, the lines carry 1-based numbers, the prefix and the
+    /// limit narrow the answer, and a caller with no read access gets nothing. The tree is the shape of the real
+    /// repository (a long source file whose tests sit at its end), which is where a scoring tried on a toy tree
+    /// fails.
+    #[tokio::test]
+    async fn search_code_ranks_the_definition_first_and_obeys_acl_prefix_and_limit() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Search Org", common::OrgSlug::new(format!("search_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("search-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "search-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let agent_token = auth::pat::create_agent(&pool, "search-agent", "search agent", None).await.unwrap();
+        let agent = format!("Bearer {}", agent_token.token);
+        let outsider_token = auth::pat::create_agent(&pool, "search-outsider", "search outsider", None).await.unwrap();
+        let outsider = format!("Bearer {}", outsider_token.token);
+
+        let handler = "use x;\n\nimpl Gateway {\n    #[tool(name = \"publish_explore_result\")]\n    async fn publish_explore_result(&self, params: P) -> R {\n        let model_id = run.model_id;\n    }\n}\n";
+        let mut tests = String::from("#[cfg(test)]\nmod tests {\n");
+        for n in 0..30 {
+            tests.push_str(&format!("    #[tokio::test]\n    async fn publish_explore_result_case_{n}() {{ publish_explore_result(); model_id; explorer; }}\n"));
+        }
+        tests.push_str("}\n");
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], dir).await;
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        for (path, content) in [
+            ("crates/gw/src/lib.rs", format!("{handler}{tests}")),
+            ("apps/controller/src/explore.rs", "async fn publish_explore(&mut self, answer: &str) {\n    self.emit(ExploreAnswer { answer });\n}\n".to_owned()),
+            ("docs/explorer.md", "# Explorer\nThe explorer publishes an answer and its model_id.\n".to_owned()),
+            ("target/debug/generated.rs", "fn publish_explore_result() {}\n".to_owned()),
+        ] {
+            let full = work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        }
+        run_git(&["add", "-A", "-f"], dir).await;
+        run_git(&["commit", "-m", "tree"], dir).await;
+        run_git(&["push", state.storage.repo_dir(repo_id).to_str().unwrap(), "main"], dir).await;
+        let app = build_app(state);
+
+        let session = mcp_initialize(&app).await;
+        let search = |arguments: serde_json::Value| { let (app, session, agent) = (&app, &session, &agent); async move { mcp_call_tool(app, session, Some(agent), "search_code", arguments).await } };
+        let found = search(serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "explorer publish result model_id" })).await;
+        let out = &found["result"]["structuredContent"];
+        assert!(out.is_object(), "search_code failed: {found}");
+        let paths: Vec<&str> = out["hits"].as_array().unwrap().iter().map(|h| h["path"].as_str().unwrap()).collect();
+        assert_eq!(paths[0], "crates/gw/src/lib.rs", "the definition's file first, not the file of tests that repeats its words: {out}");
+        assert!(!paths.iter().any(|p| p.starts_with("target/")), "a build directory is not searched: {paths:?}");
+        let best = &out["hits"][0]["lines"][0];
+        assert_eq!((best["line"].as_u64(), best["words"].as_u64()), (Some(5), Some(3)), "the definition line, 1-based: {out}");
+        assert_eq!(out["files_matched"], 3, "{out}");
+        assert_eq!(out["truncated"], false);
+        assert!(out["words"].as_array().unwrap().iter().any(|w| w == "model_id"));
+
+        let narrowed = search(serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "explorer publish", "path_prefix": "docs" })).await;
+        let narrowed_paths: Vec<&str> = narrowed["result"]["structuredContent"]["hits"].as_array().unwrap().iter().map(|h| h["path"].as_str().unwrap()).collect();
+        assert_eq!(narrowed_paths, ["docs/explorer.md"], "only what is under the prefix: {narrowed}");
+        let one = search(serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "explorer publish result model_id", "limit": 1 })).await;
+        assert_eq!(one["result"]["structuredContent"]["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(one["result"]["structuredContent"]["files_matched"], 3, "the limit does not hide how many matched");
+
+        let nothing = search(serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "a to" })).await;
+        assert!(nothing["result"]["structuredContent"].is_null(), "a query with no usable word is refused: {nothing}");
+        let escape = search(serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "explorer", "path_prefix": "../outside" })).await;
+        assert!(escape["result"]["structuredContent"].is_null(), "a prefix outside the repository is refused: {escape}");
+
+        let session = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(&app, &session, Some(&outsider), "search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "explorer publish" })).await;
+        assert!(denied["result"]["structuredContent"].is_null(), "a caller with no read access gets no code: {denied}");
+    }
+
     #[tokio::test]
     async fn publish_explore_result_writes_trace_sources_and_answer_into_the_asking_session_only() {
         let repo_root = tempfile::tempdir().unwrap();

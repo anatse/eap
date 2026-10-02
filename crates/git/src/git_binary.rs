@@ -534,6 +534,56 @@ fn grep_tree_walk(tree: &gix::Tree<'_>, prefix: &str, needle: &str, limits: &Gre
     Ok(())
 }
 
+#[derive(Default)]
+struct SearchState {
+    read_bytes: u64,
+    truncated: bool,
+}
+
+/// [`GitBackend::search_tree`]'s walk: the same order and bounds as [`grep_tree_walk`], each text file ranked
+/// scanned into `scan`, which keeps a bounded number of lines per file, so memory does not grow with the
+/// size of the files.
+fn search_tree_walk(tree: &gix::Tree<'_>, prefix: &str, path_prefix: Option<&str>, scan: &mut crate::code_rank::Scan, limits: &GrepLimits, state: &mut SearchState) -> Result<()> {
+    for entry in tree.iter() {
+        if state.truncated {
+            return Ok(());
+        }
+        let entry = entry.map_err(|e| Error::Other(format!("failed to decode a tree entry under {prefix:?}: {e}")))?;
+        let name = entry.filename().to_string();
+        let full_path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+        if limits.exclude_prefixes.iter().any(|excluded| full_path == *excluded || full_path.starts_with(&format!("{excluded}/"))) {
+            continue;
+        }
+        // Only what is under the wanted prefix, or on the way to it, is read.
+        if let Some(wanted) = path_prefix {
+            let wanted = wanted.trim_matches('/');
+            let under = full_path == wanted || full_path.starts_with(&format!("{wanted}/"));
+            let on_the_way = wanted.starts_with(&format!("{full_path}/"));
+            if !under && !on_the_way {
+                continue;
+            }
+        }
+        if entry.mode().is_tree() {
+            let object = entry.object().map_err(|e| Error::Other(format!("failed to load the tree at {full_path:?}: {e}")))?;
+            let subtree = object.try_into_tree().map_err(|e| Error::Other(format!("object at {full_path:?} is not a real tree: {e}")))?;
+            search_tree_walk(&subtree, &full_path, path_prefix, scan, limits, state)?;
+        } else if entry.mode().is_blob() {
+            let object = entry.object().map_err(|e| Error::Other(format!("failed to load the object at {full_path:?}: {e}")))?;
+            let data = &object.data;
+            if data.len() as u64 > limits.max_file_bytes || looks_binary(&full_path, data) {
+                continue;
+            }
+            state.read_bytes += data.len() as u64;
+            if state.read_bytes > limits.max_total_bytes {
+                state.truncated = true;
+                return Ok(());
+            }
+            scan.add(&full_path, &String::from_utf8_lossy(data));
+        }
+    }
+    Ok(())
+}
+
 fn collect_files_with_sizes(tree: &gix::Tree<'_>, prefix: &str, out: &mut Vec<(String, u64)>) -> Result<()> {
     for entry in tree.iter() {
         let entry = entry.map_err(|e| Error::Other(format!("failed to decode a tree entry under {prefix:?}: {e}")))?;
@@ -1175,6 +1225,21 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         let mut state = GrepState::default();
         grep_tree_walk(&root_tree, "", needle, limits, &mut state)?;
         Ok(state.hits)
+    }
+
+    async fn search_tree(&self, id: RepoId, commit_or_tree: Oid, words: &[String], path_prefix: Option<&str>, limits: &GrepLimits, max_files: usize) -> Result<crate::TreeSearch> {
+        let terms = crate::code_rank::RankTerms::new(words);
+        if terms.is_empty() {
+            return Err(Error::InvalidInput("search_tree needs at least one word".into()));
+        }
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+        let root_tree = resolve_to_tree(&repo, &commit_or_tree)?;
+        let mut state = SearchState::default();
+        let mut scan = crate::code_rank::Scan::new(terms);
+        search_tree_walk(&root_tree, "", path_prefix, &mut scan, limits, &mut state)?;
+        let (files, files_matched) = scan.finish(max_files);
+        Ok(crate::TreeSearch { files, files_matched, truncated: state.truncated })
     }
 
     async fn list_files_with_sizes(&self, id: RepoId, commit_or_tree: Oid) -> Result<Vec<(String, u64)>> {
@@ -4254,6 +4319,34 @@ mod tests {
         assert!(hits.iter().all(|h| h.path == "src/a.rs"), "{hits:?}");
         let with_vendor = backend.grep_tree(id, c1, "needle_fn", &GrepLimits { exclude_prefixes: Vec::new(), ..limits() }).await.unwrap();
         assert!(with_vendor.iter().any(|h| h.path == "vendor/dep/lib.rs"), "the exclusion, not the search, hid vendor: {with_vendor:?}");
+    }
+
+    /// `search_tree` on a real repository: ranked files with 1-based lines, the same bounds as `grep_tree`
+    /// (excluded prefixes, binary and oversized files), an optional path prefix, a cut to `max_files` that
+    /// does not hide how many matched, and a byte limit that says it stopped early.
+    #[tokio::test]
+    async fn search_tree_ranks_the_files_of_a_commit_and_obeys_its_bounds() {
+        let (backend, id, c1) = grep_fixture_repo().await;
+        let words = vec!["needle_fn".to_owned()];
+
+        let found = backend.search_tree(id, c1.clone(), &words, None, &limits(), 10).await.unwrap();
+        assert_eq!(found.files.len(), 1, "vendor, the binary and the oversized file are not searched: {found:?}");
+        assert_eq!(found.files[0].path, "src/a.rs");
+        let lines: Vec<(usize, usize)> = found.files[0].lines.iter().map(|l| (l.line, l.words)).collect();
+        assert_eq!(lines, [(2, 1), (3, 1)], "1-based, the definition first");
+        assert!(!found.truncated);
+
+        let with_vendor = backend.search_tree(id, c1.clone(), &words, None, &GrepLimits { exclude_prefixes: Vec::new(), ..limits() }, 1).await.unwrap();
+        assert_eq!((with_vendor.files.len(), with_vendor.files_matched), (1, 2), "the cut to max_files does not hide how many matched: {with_vendor:?}");
+
+        let under_vendor = backend.search_tree(id, c1.clone(), &words, Some("vendor/dep"), &GrepLimits { exclude_prefixes: Vec::new(), ..limits() }, 10).await.unwrap();
+        assert_eq!(under_vendor.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["vendor/dep/lib.rs"], "only what is under the prefix is read");
+        let nowhere = backend.search_tree(id, c1.clone(), &words, Some("no/such/dir"), &limits(), 10).await.unwrap();
+        assert!(nowhere.files.is_empty());
+
+        let stopped = backend.search_tree(id, c1.clone(), &words, None, &GrepLimits { max_total_bytes: 10, ..limits() }, 10).await.unwrap();
+        assert!(stopped.truncated, "a walk that hit the byte limit says so");
+        assert!(matches!(backend.search_tree(id, c1, &[], None, &limits(), 10).await, Err(Error::InvalidInput(_))));
     }
 
     #[tokio::test]

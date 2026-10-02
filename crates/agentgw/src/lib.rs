@@ -4869,6 +4869,52 @@ pub struct SemanticSearchCommitsOutput {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SearchCodeParams {
+    pub repo_id: Uuid,
+    /// What to look for, in words: identifiers (`publish_explore_result`) or plain words (`explorer answer
+    /// publish`). Words of three letters or more count; a word matches however the code spells it
+    /// (`snake_case`, `CamelCase`, `kebab-case`). Not a regular expression.
+    pub query: String,
+    /// How many files to return (default 8, at most 20).
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Only search under this directory or file, e.g. `crates/agentgw`.
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    /// Branch, tag or commit to search; the default branch when omitted.
+    #[serde(default)]
+    pub r#ref: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SearchCodeLine {
+    /// 1-based, for a ranged read (`start_line`/`end_line`).
+    pub line: usize,
+    pub text: String,
+    /// How many distinct words of the query this line holds.
+    pub words: usize,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SearchCodeHit {
+    pub path: String,
+    pub score: f64,
+    /// The best lines of the file, best first.
+    pub lines: Vec<SearchCodeLine>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SearchCodeOutput {
+    /// The words of the query that were searched for.
+    pub words: Vec<String>,
+    /// Files that held at least one word, before the cut to `limit`.
+    pub files_matched: usize,
+    /// The search stopped at its byte limit before it read the whole tree.
+    pub truncated: bool,
+    pub hits: Vec<SearchCodeHit>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SemanticSearchFilesParams {
     pub repo_id: Uuid,
     /// A natural-language description of the file or behavior the agent is
@@ -6617,7 +6663,7 @@ pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope)
 /// no task, and cannot approve anything.
 const PROPOSE_RUN_TOOLS: &[&str] = &[
     "get_repo_tree", "get_file_content", "get_working_agreement", "list_capabilities", "get_requirement", "get_change_trace",
-    "find_code_references", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
+    "find_code_references", "search_code", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
     "get_tool_skills", "get_conversation_history", "list_conversation_events", "allocate_requirement_ids", "get_proposal_context",
     "submit_proposal", "request_proposal_input", "transition_agent_run", "record_agent_run_usage", "get_agent_run",
 ];
@@ -7174,6 +7220,8 @@ const SEMANTIC_SEARCH_SPECS_MAX_LIMIT: i64 = 50;
 pub const AGENT_RUN_GRANT_TTL_SECONDS: i64 = 3600;
 
 const SEMANTIC_SEARCH_FILES_DEFAULT_LIMIT: i64 = 10;
+const SEARCH_CODE_DEFAULT_LIMIT: i64 = 8;
+const SEARCH_CODE_MAX_LIMIT: usize = 20;
 
 const SEMANTIC_SEARCH_ARCH_MAX_LIMIT: i64 = 50;
 
@@ -7223,7 +7271,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
-    "index_repository", "find_code_references", "explain_commit", "record_decision",
+    "index_repository", "find_code_references", "search_code", "explain_commit", "record_decision",
     "semantic_search_commits", "semantic_search_files", "semantic_search_specifications",
     "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
     "publish_explore_result", "get_tool_skills", "get_conversation_history",
@@ -8003,6 +8051,66 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("semantic search failed: {e}"), None))?;
 
         Ok(Json(SemanticSearchCommitsOutput { hits: hits.into_iter().map(|h| SemanticCommitHit { sha: h.sha, distance: h.distance }).collect() }))
+    }
+
+    /// Ranked search of the code by words, over the whole tree of a ref (task 8.7, found by using
+    /// `semantic_search_files` on this repository: its one vector per file reads only a file's first 512 tokens
+    /// and its size ceiling leaves the largest source files out, so a description of code reached none of it).
+    /// Needs no index: it reads the tree, any file up to 2 MB, so it is never stale. See
+    /// `git::code_rank` for how files and lines are ranked.
+    #[tool(
+        name = "search_code",
+        description = "Find code by words: ranked files with their best lines and 1-based line numbers (read them with get_file_content), over the whole tree. Words match however the code spells them (snake_case, CamelCase); not a regular expression. Exact identifiers rank best."
+    )]
+    async fn search_code(
+        &self,
+        Parameters(params): Parameters<SearchCodeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<SearchCodeOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "search_code", path: params.path_prefix.as_deref(), resource_ref: "" }).await?;
+        let words = git::code_rank::query_words(&params.query);
+        if words.is_empty() {
+            return Err(McpError::invalid_request("query holds no word to search for: give identifiers or words of three letters or more", None));
+        }
+        if let Some(prefix) = params.path_prefix.as_deref() {
+            if !edit_scope::repository_relative(prefix.trim_matches('/')) && !prefix.trim_matches('/').is_empty() {
+                return Err(McpError::invalid_request("path_prefix must be a path inside the repository", None));
+            }
+        }
+        let limit = usize::try_from(params.limit.unwrap_or(SEARCH_CODE_DEFAULT_LIMIT)).unwrap_or(1).clamp(1, SEARCH_CODE_MAX_LIMIT);
+        let oid = self.resolve_ref(repo_id, params.r#ref.as_deref().unwrap_or("")).await?;
+        let limits = git::GrepLimits {
+            exclude_prefixes: [".git", "target", "vendor", "node_modules", "dist", "build"].map(str::to_owned).to_vec(),
+            max_hits: 0,
+            max_file_bytes: 2 * 1024 * 1024,
+            max_total_bytes: 256 * 1024 * 1024,
+        };
+        // A path-scoped grant sees only its own paths: cut before the answer's size is, so a hidden file never takes a place.
+        let found = self
+            .git_backend
+            .search_tree(repo_id, oid, &words, params.path_prefix.as_deref().filter(|prefix| !prefix.trim_matches('/').is_empty()), &limits, SEARCH_CODE_MAX_LIMIT * 8)
+            .await
+            .map_err(|e| McpError::internal_error(format!("code search failed: {e}"), None))?;
+        let visible: Vec<_> = found
+            .files
+            .into_iter()
+            .filter(|file| claims.agent_scope.path_globs.as_ref().is_none_or(|globs| globs.iter().any(|glob| path_glob_matches(&file.path, glob))))
+            .collect();
+        let files_matched = if claims.agent_scope.path_globs.is_some() { visible.len() } else { found.files_matched };
+        let hits: Vec<SearchCodeHit> = visible
+            .into_iter()
+            .take(limit)
+            .map(|file| SearchCodeHit {
+                path: file.path,
+                score: (file.score * 10.0).round() / 10.0,
+                lines: file.lines.into_iter().map(|line| SearchCodeLine { line: line.line, text: line.text, words: line.words }).collect(),
+            })
+            .collect();
+        let seen: Vec<String> = hits.iter().map(|hit| hit.path.clone()).collect();
+        self.note_run_sources(&claims, "search_code", "file", seen).await;
+        Ok(Json(SearchCodeOutput { words, files_matched, truncated: found.truncated, hits }))
     }
 
     /// GPT-10a / OpenSpec `semantic-file-search`: find files by meaning,
@@ -13099,7 +13207,7 @@ mod merge_tool_surface_tests {
     #[test]
     fn a_run_scoped_grant_can_call_every_semantic_search_tool_and_no_write_or_human_tool() {
         let allowed = pilot_agent_run_scope(RepoId::generate(), &AgentScope::default()).tool_allowlist.unwrap();
-        for tool in ["semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests"] {
+        for tool in ["search_code", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests"] {
             assert!(allowed.iter().any(|t| t == tool), "{tool} must be callable from a run-scoped grant");
         }
         for tool in ["approve_agent_run_policy", "submit_conversation_action", "delete_branch", "create_agent_run"] {
