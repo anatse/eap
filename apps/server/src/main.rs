@@ -1250,6 +1250,17 @@ async fn async_main(cfg: AppConfig) {
         state.agent_run_feedback.clone(),
     );
 
+    // A Dev verification that had to wait runs when its lease is promoted; this also expires the leases of
+    // holders that are gone, so a queue does not wait on a deadline nobody enforces.
+    let dev_verification_state = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+        loop {
+            tick.tick().await;
+            dev_verification::sweep(&dev_verification_state).await;
+        }
+    });
+
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
         internal_std_listener,
         axum_server::tls_rustls::RustlsConfig::from_config(hook_tls.server_config.clone()),
@@ -10367,27 +10378,33 @@ rules:
     /// waits and does not touch Jenkins; a build that succeeded but left another commit on the stand is
     /// `contaminated`, fails its check and makes a rework task; a build that reports no deployed version is
     /// `unknown`, never green; a build that left the desired commit is `succeeded` and releases the lease.
-    #[tokio::test]
-    async fn dev_verification_is_green_only_for_the_version_the_stand_reports() {
-        use std::sync::{Arc, Mutex};
-        #[derive(Clone, Default)]
-        struct FakeJenkins { builds: Arc<Mutex<Vec<std::collections::HashMap<String, String>>>>, deployed: Arc<Mutex<Option<String>>>, base: Arc<Mutex<String>> }
-        async fn trigger(axum::extract::State(fake): axum::extract::State<FakeJenkins>, axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>) -> impl axum::response::IntoResponse {
-            fake.builds.lock().unwrap().push(form);
-            let base = fake.base.lock().unwrap().clone();
-            (StatusCode::CREATED, [(axum::http::header::LOCATION, format!("{base}/queue/item/7/"))])
-        }
-        async fn queue(axum::extract::State(fake): axum::extract::State<FakeJenkins>) -> axum::Json<serde_json::Value> {
-            let base = fake.base.lock().unwrap().clone();
-            axum::Json(serde_json::json!({ "executable": { "url": format!("{base}/job/dev/42/") } }))
-        }
-        async fn build(axum::extract::State(fake): axum::extract::State<FakeJenkins>) -> axum::Json<serde_json::Value> {
-            let actions = match fake.deployed.lock().unwrap().clone() {
-                Some(sha) => serde_json::json!([{ "parameters": [{ "name": "PLATFORM_DEPLOYED_CODE_SHA", "value": sha }] }]),
-                None => serde_json::json!([]),
-            };
-            axum::Json(serde_json::json!({ "building": false, "result": "SUCCESS", "actions": actions }))
-        }
+    #[derive(Clone, Default)]
+    pub(super) struct FakeJenkins { builds: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>, deployed: Arc<std::sync::Mutex<Option<String>>>, base: Arc<std::sync::Mutex<String>> }
+    async fn trigger(axum::extract::State(fake): axum::extract::State<FakeJenkins>, axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>) -> impl axum::response::IntoResponse {
+        fake.builds.lock().unwrap().push(form);
+        let base = fake.base.lock().unwrap().clone();
+        (StatusCode::CREATED, [(axum::http::header::LOCATION, format!("{base}/queue/item/7/"))])
+    }
+    async fn queue(axum::extract::State(fake): axum::extract::State<FakeJenkins>) -> axum::Json<serde_json::Value> {
+        let base = fake.base.lock().unwrap().clone();
+        axum::Json(serde_json::json!({ "executable": { "url": format!("{base}/job/dev/42/") } }))
+    }
+    async fn build(axum::extract::State(fake): axum::extract::State<FakeJenkins>) -> axum::Json<serde_json::Value> {
+        let actions = match fake.deployed.lock().unwrap().clone() {
+            Some(sha) => serde_json::json!([{ "parameters": [{ "name": "PLATFORM_DEPLOYED_CODE_SHA", "value": sha }] }]),
+            None => serde_json::json!([]),
+        };
+        axum::Json(serde_json::json!({ "building": false, "result": "SUCCESS", "actions": actions }))
+    }
+    struct DevVerifyFixture { fake: FakeJenkins, state: AppState, pool: sqlx::PgPool, repo_id: RepoId, plan_id: Uuid, alice: String, environment_id: Uuid, desired_sha: String, other_sha: String, _repo_root: tempfile::TempDir, _env: tokio::sync::MutexGuard<'static, ()> }
+
+    /// The Jenkins address is read from the process environment, so tests that point it at their own fake take turns.
+    static DEV_VERIFY_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A repository with a Dev environment whose Jenkins binding points at a fake Jenkins, the credential the
+    /// binding names, and an approved execution plan.
+    async fn dev_verify_fixture() -> DevVerifyFixture {
+        let env_guard = DEV_VERIFY_ENV.lock().await;
         let fake = FakeJenkins::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         *fake.base.lock().unwrap() = format!("http://{}", listener.local_addr().unwrap());
@@ -10429,7 +10446,12 @@ rules:
         let proposal_mr = Uuid::new_v4();
         sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1, $2, $2, 'main', 'agent/dev-verify', 'Proposal', 'alice', 'merged')").bind(proposal_mr).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
         let plan_id: Uuid = sqlx::query_scalar("INSERT INTO spec_execution_plan (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha) VALUES ($1, $2, 'i', 's', 'p') RETURNING id").bind(spec_change_id).bind(proposal_mr).fetch_one(&pool).await.unwrap();
+        DevVerifyFixture { fake, state, pool, repo_id, plan_id, alice, environment_id, desired_sha, other_sha, _repo_root: repo_root, _env: env_guard }
+    }
 
+    #[tokio::test]
+    async fn dev_verification_is_green_only_for_the_version_the_stand_reports() {
+        let DevVerifyFixture { fake, state, pool, repo_id, plan_id, alice, environment_id: _, desired_sha, other_sha, _repo_root, _env } = dev_verify_fixture().await;
         let app = build_app(state.clone());
         let start_uri = format!("/repos/{repo_id}/execution-plans/{plan_id}/dev-verifications");
         let start = |parameters: serde_json::Value| { let (app, alice, uri) = (app.clone(), alice.clone(), start_uri.clone()); async move { post_json_as(&app, Some(&alice), &uri, serde_json::json!({ "environment": "dev", "parameters": parameters })).await } };
@@ -10496,6 +10518,82 @@ rules:
         let (code, queued) = start(serde_json::json!({ "code_sha": desired_sha })).await;
         assert_eq!((code, queued["status"].as_str()), (StatusCode::ACCEPTED, Some("queued")), "{queued}");
         assert_eq!(builds(), sent_before + 1, "a queued start does not contact Jenkins");
+    }
+
+    /// REQ-AIP-006, task 4.3: a Dev verification that had to wait is not lost. It runs when its lease is
+    /// promoted, whichever way the holder let go (a verdict, an explicit release, a deadline that passed),
+    /// exactly once, with the whole duration it asked for; a start that cannot run leaves a failed session and
+    /// does not keep the environment.
+    #[tokio::test]
+    async fn a_dev_verification_that_waited_runs_when_its_lease_is_promoted() {
+        let DevVerifyFixture { fake, state, pool, repo_id, plan_id, alice, environment_id, desired_sha, other_sha: _, _repo_root, _env } = dev_verify_fixture().await;
+        let app = build_app(state.clone());
+        let start_uri = format!("/repos/{repo_id}/execution-plans/{plan_id}/dev-verifications");
+        let start = |sha: String| { let (app, alice, uri) = (app.clone(), alice.clone(), start_uri.clone()); async move { post_json_as(&app, Some(&alice), &uri, serde_json::json!({ "environment": "dev", "parameters": { "code_sha": sha } })).await } };
+        let status_of = |operation: String| { let (app, alice) = (app.clone(), alice.clone()); let uri = format!("/repos/{repo_id}/execution-plans/{plan_id}/dev-verifications/{operation}"); async move { get_json_as(&app, Some(&alice), &uri).await } };
+        let builds = || fake.builds.lock().unwrap().len();
+        let sha = |c: char| c.to_string().repeat(40);
+        *fake.deployed.lock().unwrap() = Some(desired_sha.clone());
+
+        // A holds the lease; B waits. Jenkins has seen only A. B has waited an hour of its half hour.
+        let (_, a) = start(desired_sha.clone()).await;
+        assert_eq!(a["status"], "submitted", "{a}");
+        let (code, b) = start(sha('1')).await;
+        assert_eq!((code, b["status"].as_str()), (StatusCode::ACCEPTED, Some("queued")), "{b}");
+        assert_eq!(builds(), 1);
+        let b_lease = b["lease"]["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+        sqlx::query("UPDATE environment_verification_lease SET queued_at = queued_at - interval '1 hour', deadline_at = deadline_at - interval '1 hour' WHERE id = $1").bind(b_lease).execute(&pool).await.unwrap();
+
+        // A's verdict releases its lease: B is promoted and Jenkins is asked for B's commit, once.
+        let (_, observed) = status_of(a["operation_id"].as_str().unwrap().to_string()).await;
+        assert_eq!(observed["status"], "succeeded", "{observed}");
+        assert_eq!(builds(), 2, "the waiting start ran when its lease was promoted");
+        {
+            let sent = fake.builds.lock().unwrap();
+            assert_eq!(sent[1].get("code_sha"), Some(&sha('1')), "it ran with the parameters it waited with");
+            assert_eq!(sent[1].get("PLATFORM_FENCING_EPOCH").map(String::as_str), Some("2"), "under the fencing epoch of its own lease");
+        }
+        let (lease_status, remaining_secs): (String, f64) = sqlx::query_as("SELECT status, extract(epoch FROM deadline_at - now())::float8 FROM environment_verification_lease WHERE id = $1").bind(b_lease).fetch_one(&pool).await.unwrap();
+        assert_eq!(lease_status, "active");
+        assert!(remaining_secs > 25.0 * 60.0, "the time spent waiting does not count against the lease: {remaining_secs}s left");
+        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM dev_verification_pending_start WHERE lease_id = $1").bind(b_lease).fetch_one(&pool).await.unwrap();
+        assert_eq!(pending, 0, "a started request is not kept to be started again");
+        crate::dev_verification::launch_pending(&state).await;
+        crate::dev_verification::sweep(&state).await;
+        assert_eq!(builds(), 2, "nothing runs twice");
+
+        // C waits behind B; B is released explicitly: C runs.
+        let (_, c) = start(sha('2')).await;
+        assert_eq!(c["status"], "queued", "{c}");
+        let (code, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/verification-leases/{b_lease}/release"), serde_json::json!({ "reason": "done by hand" })).await;
+        assert!(code.is_success());
+        assert_eq!(builds(), 3, "an explicit release runs the next waiting start");
+
+        // D waits behind C, whose holder is gone: the deadline passes and the sweep moves the queue on.
+        let (_, d) = start(sha('3')).await;
+        assert_eq!(d["status"], "queued", "{d}");
+        let c_lease = c["lease"]["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+        sqlx::query("UPDATE environment_verification_lease SET deadline_at = now() - interval '1 second' WHERE id = $1").bind(c_lease).execute(&pool).await.unwrap();
+        assert_eq!(builds(), 3, "nothing happens before the sweep");
+        crate::dev_verification::sweep(&state).await;
+        assert_eq!(builds(), 4, "the sweep expired the lease of the holder that is gone and ran the next start");
+        let c_state: String = sqlx::query_scalar("SELECT status FROM environment_verification_lease WHERE id = $1").bind(c_lease).fetch_one(&pool).await.unwrap();
+        assert_eq!(c_state, "expired");
+
+        // E and F wait behind D while the environment's binding is gone: neither can start, each leaves a
+        // failed session, and the environment is free again rather than held by a start that never ran.
+        let (_, e) = start(sha('4')).await;
+        let (_, f) = start(sha('5')).await;
+        assert_eq!((e["status"].as_str(), f["status"].as_str()), (Some("queued"), Some("queued")));
+        sqlx::query("DELETE FROM environment_deployment_binding WHERE environment_id = $1").bind(environment_id).execute(&pool).await.unwrap();
+        let d_lease = d["lease"]["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+        let (code, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/verification-leases/{d_lease}/release"), serde_json::json!({})).await;
+        assert!(code.is_success());
+        assert_eq!(builds(), 4, "no binding, no Jenkins");
+        let failed: i64 = sqlx::query_scalar("SELECT count(*) FROM dev_verification_session WHERE repo_id = $1 AND status = 'failed' AND lease_id = ANY($2)").bind(repo_id.as_uuid()).bind(vec![e["lease"]["id"].as_str().unwrap().parse::<Uuid>().unwrap(), f["lease"]["id"].as_str().unwrap().parse::<Uuid>().unwrap()]).fetch_one(&pool).await.unwrap();
+        assert_eq!(failed, 2, "each start that could not run says so");
+        let held: i64 = sqlx::query_scalar("SELECT count(*) FROM environment_verification_lease WHERE repo_id = $1 AND status IN ('active', 'queued')").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        assert_eq!(held, 0, "the environment is not held by a start that never ran");
     }
 
     /// REQ-ACI-021 (task 8.6): a chain cannot publish its own delta of the process. The grant of an Agent
