@@ -65,6 +65,38 @@ WHERE s.repo_id = $1
   )
 ORDER BY s.updated_at DESC, s.id"#;
 
+/// Who the change waits on, and what comes next, for one kind of blocker in one state. A person is named
+/// only where the platform cannot go on without one.
+fn waiting_for(kind: &str, state: &str) -> (&'static str, &'static str) {
+    match (kind, state) {
+        ("task", "open:") => ("agent", "An agent claims the task"),
+        ("task", "in_progress:") => ("agent", "Wait for the agent that holds the task to finish it"),
+        ("task", "blocked:decomposition") => ("person", "Split the task into smaller ones and reopen it"),
+        ("task", "blocked:clarification") => ("person", "Answer the clarification on the task page and reopen the task"),
+        ("task", _) => ("person", "Look at why the task is blocked and reopen or cancel it"),
+        ("review", "addressed") => ("person", "A reviewer other than the one who presented the fix resolves or dismisses the item"),
+        ("review", _) => ("agent", "The author presents a fix for the item"),
+        ("check", _) => ("agent", "Fix the code or the test; a rework task holds the failure"),
+        ("dev_verification", "queued" | "submitted" | "running") => ("system", "Wait for the verdict of the Dev stand"),
+        ("dev_verification", _) => ("person", "Look at the Dev stand and its evidence, then start the verification again or fix the deployment"),
+        _ => ("person", "Look at the object"),
+    }
+}
+
+/// Names the component and both versions where the stand runs something other than what was asked for.
+fn dev_verification_reason(session: &Value) -> String {
+    let status = session["status"].as_str().unwrap_or("unknown");
+    let (Some(desired), Some(actual)) = (session["desired_versions"].as_object(), session["actual_versions"].as_object()) else {
+        return format!("Dev verification is {status}: the stand reported no versions");
+    };
+    let mut differences: Vec<String> = desired.iter()
+        .filter(|(component, wanted)| actual.get(*component) != Some(wanted))
+        .map(|(component, wanted)| format!("{component}: the stand runs {}, wanted {}", actual.get(component).and_then(Value::as_str).unwrap_or("nothing"), wanted.as_str().unwrap_or("?")))
+        .collect();
+    differences.extend(actual.iter().filter(|(component, _)| !desired.contains_key(*component)).map(|(component, found)| format!("{component}: the stand runs {} that was not asked for", found.as_str().unwrap_or("?"))));
+    if differences.is_empty() { format!("Dev verification is {status}") } else { format!("Dev verification is {status}; {}", differences.join("; ")) }
+}
+
 pub async fn get_change_view(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -148,9 +180,9 @@ pub async fn get_change_view(
         Err(error) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     };
     let usage: (i64, Option<i64>, Option<i64>, Option<i64>, i64, i64, i64) = match sqlx::query_as(
-        "SELECT count(*), CASE WHEN count(input_tokens) = count(*) THEN sum(input_tokens) END,
-                CASE WHEN count(output_tokens) = count(*) THEN sum(output_tokens) END,
-                CASE WHEN count(reported_cost_micros) = count(*) THEN sum(reported_cost_micros) END,
+        "SELECT count(*), CASE WHEN count(input_tokens) = count(*) THEN sum(input_tokens)::bigint END,
+                CASE WHEN count(output_tokens) = count(*) THEN sum(output_tokens)::bigint END,
+                CASE WHEN count(reported_cost_micros) = count(*) THEN sum(reported_cost_micros)::bigint END,
                 count(input_tokens), count(output_tokens), count(reported_cost_micros)
          FROM agent_run WHERE repository_change_id = $1",
     )
@@ -289,12 +321,12 @@ pub async fn get_change_view(
     };
     // A task stopped for decomposition (REQ-ACI-017) is shown with the request its chain wrote --
     // the summary of the run that stopped it -- and that run, so a person can read the trace.
-    let mut blockers: Vec<Value> = match sqlx::query_as::<_, (String, String, String, Option<Uuid>)>(
+    let mut blockers: Vec<Value> = match sqlx::query_as::<_, (String, String, String, Option<Uuid>, String)>(
         "SELECT 'task'::text, t.id::text,
                 CASE WHEN t.status = 'blocked' AND t.blocked_reason = 'decomposition' THEN COALESCE(stop.summary, 'task needs decomposition')
                      WHEN t.status = 'blocked' THEN 'task is blocked: ' || t.blocked_reason
                      ELSE 'task status is ' || t.status END,
-                stop.id
+                stop.id, t.status || ':' || COALESCE(t.blocked_reason, '')
          FROM agent_task t
          LEFT JOIN LATERAL (
              SELECT r.id, r.summary FROM agent_run r
@@ -303,7 +335,7 @@ pub async fn get_change_view(
          ) stop ON t.blocked_reason = 'decomposition'
          WHERE t.repository_change_id = $1 AND t.status IN ('open', 'in_progress', 'blocked')
          UNION ALL
-         SELECT 'review'::text, c.id::text, 'unresolved blocking review item', NULL::uuid
+         SELECT 'review'::text, c.id::text, 'unresolved blocking review item', NULL::uuid, COALESCE(c.review_state, 'open')
          FROM commit_comment c JOIN agent_task t ON t.merge_request_id = c.mr_id
          WHERE t.repository_change_id = $1 AND c.category = 'issue' AND c.severity = 'blocking'
            AND (c.review_state IS NULL OR c.review_state IN ('open', 'addressed'))
@@ -315,7 +347,10 @@ pub async fn get_change_view(
     {
         Ok(rows) => rows
             .into_iter()
-            .map(|(kind, ref_id, reason, run_id)| json!({"kind": kind, "id": ref_id, "reason": reason, "run_id": run_id}))
+            .map(|(kind, ref_id, reason, run_id, state)| {
+                let (waiting_on, next_action) = waiting_for(&kind, &state);
+                json!({"kind": kind, "id": ref_id, "reason": reason, "run_id": run_id, "waiting_on": waiting_on, "next_action": next_action})
+            })
             .collect(),
         Err(error) => {
             return (
@@ -329,7 +364,16 @@ pub async fn get_change_view(
     blockers.extend(checks.iter().filter(|check| {
         check.get("sha").and_then(Value::as_str) == candidate_sha
             && check.get("conclusion").and_then(Value::as_str).is_some_and(|conclusion| conclusion != "success")
-    }).map(|check| json!({"kind": "check", "id": check["id"], "reason": format!("required check {} is {}", check["context"].as_str().unwrap_or("unknown"), check["conclusion"].as_str().unwrap_or("pending"))})));
+    }).map(|check| {
+        let (waiting_on, next_action) = waiting_for("check", "failed");
+        json!({"kind": "check", "id": check["id"], "reason": format!("required check {} is {}", check["context"].as_str().unwrap_or("unknown"), check["conclusion"].as_str().unwrap_or("pending")), "waiting_on": waiting_on, "next_action": next_action})
+    }));
+    // The latest Dev verification is a blocker until the stand is shown to run what was asked for.
+    if let Some(session) = dev_evidence.last().filter(|session| session["status"] != "succeeded") {
+        let session_status = session["status"].as_str().unwrap_or("unknown");
+        let (waiting_on, next_action) = waiting_for("dev_verification", session_status);
+        blockers.push(json!({"kind": "dev_verification", "id": session["id"], "reason": dev_verification_reason(session), "run_id": null, "waiting_on": waiting_on, "next_action": next_action}));
+    }
 
     Json(json!({
         "id": id, "repo_id": repo_id.as_uuid(), "spec_change_id": spec_change_id,

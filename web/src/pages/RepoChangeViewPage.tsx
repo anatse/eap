@@ -10,6 +10,12 @@ function metric(value: number | null, label: string): string {
   return value === null ? `${label}: unknown` : `${label}: ${value}`;
 }
 
+const WAITING_LABELS: Record<string, string> = { agent: "агента", person: "человека", system: "систему" };
+
+function waitingLabel(waitingOn: string): string {
+  return WAITING_LABELS[waitingOn] ?? waitingOn;
+}
+
 function acceptanceMissing(items: string[]): string {
   const labels: Record<string, string> = {
     real_code_diff: "реальный diff на выбранном SHA",
@@ -82,7 +88,7 @@ export function RepoChangeViewPage() {
         </button>
         {acceptanceMessage && <p className="text-sm">{acceptanceMessage}</p>}
       </CardContent></Card>
-      {view.blockers.length > 0 && <Alert variant="destructive"><AlertTitle>Текущие блокеры</AlertTitle><AlertDescription><ul className="list-disc pl-5">{view.blockers.map((blocker) => <li key={`${blocker.kind}-${blocker.id}`}>{blocker.reason} ({blocker.id}){blocker.run_id && <> · <Link className="underline" to={`/repos/${repoId}/agent-activity?run=${encodeURIComponent(blocker.run_id)}`}>попытка {blocker.run_id}</Link></>}</li>)}</ul></AlertDescription></Alert>}
+      {view.blockers.length > 0 && <Alert variant="destructive"><AlertTitle>Текущие блокеры</AlertTitle><AlertDescription><ul className="list-disc pl-5">{view.blockers.map((blocker) => <li key={`${blocker.kind}-${blocker.id}`}>{blocker.reason} ({blocker.id}) · ждёт: {waitingLabel(blocker.waiting_on)} · дальше: {blocker.next_action}{blocker.run_id && <> · <Link className="underline" to={`/repos/${repoId}/agent-activity?run=${encodeURIComponent(blocker.run_id)}`}>попытка {blocker.run_id}</Link></>}</li>)}</ul></AlertDescription></Alert>}
       <Card><CardHeader><CardTitle>Usage и стоимость</CardTitle></CardHeader><CardContent className="flex flex-wrap gap-2"><Badge variant="secondary">attempts: {view.usage.attempts}</Badge><Badge variant="secondary">{metric(view.usage.input_tokens, "input")}</Badge><Badge variant="secondary">{metric(view.usage.output_tokens, "output")}</Badge><Badge variant="secondary">{metric(view.usage.reported_cost_micros, "cost micros")}</Badge></CardContent></Card>
       <div className="grid gap-4 md:grid-cols-2">
         <Card><CardHeader><CardTitle>Задачи и DAG</CardTitle></CardHeader><CardContent><ul className="space-y-2">{view.tasks.map((task) => <li key={task.id} className="text-sm"><Badge variant="outline">{task.status}</Badge> <span>{task.title}</span><div className="text-xs text-muted-foreground">{task.id}</div></li>)}</ul></CardContent></Card>
