@@ -10889,6 +10889,86 @@ rules:
         assert_eq!((code, limit["max_consecutive"].as_i64(), limit["is_default"].as_bool()), (StatusCode::OK, Some(3), Some(true)), "{limit}");
     }
 
+    /// REQ-AIP-001/010, task 3.6: a request to explore is one operation with one meaning. Through REST and through
+    /// MCP it makes one task with the explore tag, linked to the conversation and to the operations change, announced
+    /// to the controller once; a repeat is the same task and no second announcement; the same key with another
+    /// question is a conflict; an intent conversation is refused on both; a plain message is not a request; a task that
+    /// was made before a crash and not yet linked is linked and announced by the retry, without a duplicate.
+    #[tokio::test]
+    async fn an_explore_request_means_the_same_through_rest_and_mcp() {
+        let fixture = proposal_fixture(false).await;
+        let (repo, pool) = (fixture.repo_id, fixture.pool.clone());
+        let human = authenticated_as(&pool, &fixture.subject).await;
+        let (code, created) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations"), serde_json::json!({ "title": "Where", "mode": "explore" })).await;
+        assert!(code.is_success(), "{code} {created}");
+        let explore_session = created["id"].as_str().unwrap().to_string();
+        let intent_session = fixture.session_id.to_string();
+        let ask_rest = |session: String, key: &'static str, question: &'static str| { let (app, human) = (fixture.app.clone(), human.clone()); async move { post_json_as(&app, Some(&human), &format!("/repos/{repo}/conversations/{session}/explore"), serde_json::json!({ "client_event_id": key, "question": question })).await } };
+        let ask_mcp = |session: String, key: &'static str, question: &'static str| { let (app, bearer) = (fixture.app.clone(), fixture.agent_bearer.clone()); async move {
+            let sid = mcp_initialize(&app).await;
+            mcp_call_tool(&app, &sid, Some(&bearer), "ask_explorer", serde_json::json!({ "repo_id": repo.as_uuid(), "session_id": session, "client_event_id": key, "question": question })).await
+        } };
+        let announcements = |task: String| { let pool = pool.clone(); async move { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE topic = $1 AND event_key = $2 AND payload->>'new_status' = 'open'").bind(events::TASK_STATUS_CHANGED_TOPIC).bind(task).fetch_one(&pool).await.unwrap() } };
+        let tasks_in_session = |session: String| { let pool = pool.clone(); async move { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM conversation_explore_request WHERE session_id = $1::uuid").bind(session).fetch_one(&pool).await.unwrap() } };
+        let shape = |task: Uuid| { let pool = pool.clone(); async move { sqlx::query_as::<_, (Vec<String>, Option<Uuid>, String)>("SELECT skill_tags, repository_change_id, status FROM agent_task WHERE id = $1").bind(task).fetch_one(&pool).await.unwrap() } };
+
+        // REST: one task, tagged, linked to the session and to the operations change, announced once.
+        let (code, first) = ask_rest(explore_session.clone(), "rest-1", "Where is the catalog?").await;
+        assert_eq!(code, StatusCode::CREATED, "{first}");
+        let rest_task: Uuid = first["task_id"].as_str().unwrap().parse().unwrap();
+        let (tags, change, status) = shape(rest_task).await;
+        assert_eq!((tags, status.as_str()), (vec!["explore".to_string()], "open"));
+        assert!(change.is_some(), "the task carries the operations change, so its run can carry a write trace");
+        assert_eq!(announcements(rest_task.to_string()).await, 1, "the controller is told once, or the question starts no worker");
+        // A repeat of the same request is the same task and says nothing again.
+        let (code, again) = ask_rest(explore_session.clone(), "rest-1", "Where is the catalog?").await;
+        assert_eq!((code, again["task_id"].as_str()), (StatusCode::OK, Some(rest_task.to_string().as_str())), "{again}");
+        assert_eq!((announcements(rest_task.to_string()).await, tasks_in_session(explore_session.clone()).await), (1, 1), "a repeat is not a second question");
+        // The same key for another question is not a retry.
+        let (code, clash) = ask_rest(explore_session.clone(), "rest-1", "Something else?").await;
+        assert_eq!(code, StatusCode::CONFLICT, "{clash}");
+
+        // MCP: the same task of the same shape, and the same repeat.
+        let mcp_first = ask_mcp(explore_session.clone(), "mcp-1", "Where is the router?").await;
+        let out = &mcp_first["result"]["structuredContent"];
+        assert_eq!(out["created"], true, "{mcp_first}");
+        let mcp_task: Uuid = out["task_id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(shape(mcp_task).await, (vec!["explore".to_string()], change, "open".to_string()), "REST and MCP make the same task");
+        assert_eq!(announcements(mcp_task.to_string()).await, 1, "MCP announces it too");
+        let mcp_again = ask_mcp(explore_session.clone(), "mcp-1", "Where is the router?").await;
+        assert_eq!((mcp_again["result"]["structuredContent"]["task_id"].as_str(), mcp_again["result"]["structuredContent"]["created"].as_bool()), (Some(mcp_task.to_string().as_str()), Some(false)), "{mcp_again}");
+        assert_eq!((announcements(mcp_task.to_string()).await, tasks_in_session(explore_session.clone()).await), (1, 2));
+
+        // An intent conversation asks no explorer, whichever way the question comes.
+        let (code, refused) = ask_rest(intent_session.clone(), "rest-2", "Where?").await;
+        assert_eq!(code, StatusCode::CONFLICT, "{refused}");
+        let refused = ask_mcp(intent_session.clone(), "mcp-2", "Where?").await;
+        assert!(refused["result"]["isError"] == true || refused["error"].is_object(), "MCP must refuse it as REST does: {refused}");
+        assert_eq!(tasks_in_session(intent_session.clone()).await, 0);
+
+        // A plain message in the conversation is a message, not a request: no task.
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND skill_tags @> ARRAY['explore']").bind(repo.as_uuid()).fetch_one(&pool).await.unwrap();
+        let (code, body) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{explore_session}/events"), serde_json::json!({ "client_event_id": "plain-1", "kind": "message", "payload": { "text": "Where is the cache?" } })).await;
+        assert!(code.is_success(), "{code} {body}");
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND skill_tags @> ARRAY['explore']").bind(repo.as_uuid()).fetch_one(&pool).await.unwrap();
+        assert_eq!(before, after, "writing a question into the conversation does not start a worker");
+
+        // A crash between the steps: the task was made, nothing linked, nothing announced. The retry finishes it.
+        let crash_task: Uuid = sqlx::query_scalar("SELECT md5('enterprise-git-platform:explore-task:v1:' || $1::text || ':' || $2)::uuid").bind(explore_session.parse::<Uuid>().unwrap()).bind("crash-1").fetch_one(&pool).await.unwrap();
+        let operations = state_operations_change(&fixture.state, repo).await;
+        fixture.state.agent_tasks.create(crash_task, repo, "Explore: Where is the queue?", "Where is the queue?", metadata::AgentTaskPriority::Normal, &fixture.subject, None, Some(operations), &["explore".to_string()]).await.unwrap();
+        assert_eq!(announcements(crash_task.to_string()).await, 0);
+        let (code, recovered) = ask_rest(explore_session.clone(), "crash-1", "Where is the queue?").await;
+        assert_eq!((code, recovered["task_id"].as_str()), (StatusCode::CREATED, Some(crash_task.to_string().as_str())), "the retry links the task that was already made: {recovered}");
+        assert_eq!((announcements(crash_task.to_string()).await, tasks_in_session(explore_session.clone()).await), (1, 3), "and tells the controller, once, without a second task");
+        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND skill_tags @> ARRAY['explore']").bind(repo.as_uuid()).fetch_one(&pool).await.unwrap();
+        assert_eq!(total, after + 1, "the retry made no second task: three questions, three tasks");
+    }
+
+    async fn state_operations_change(state: &AppState, repo: RepoId) -> Uuid {
+        state.spec.ensure_operations_change(repo).await.unwrap().id
+    }
+
     /// REQ-ACI-021 (task 8.6): a chain cannot publish its own delta of the process. The grant of an Agent
     /// Run -- minted for the very subject who administers the catalog -- is refused on every catalog write,
     /// so what a chain learned can only become a process through a person, never by the chain itself.
