@@ -162,11 +162,9 @@ pub trait MergeRequestRepository: Send + Sync {
     /// mirror-image lookup direction of `find_by_merge_commit` (that one
     /// resolves target-repo-and-commit to an already-merged MR; this one
     /// resolves source-repo-and-branch to a still-open one). A `Vec`, not
-    /// `Option`, because nothing in the schema stops two open MRs from
-    /// naming the same source branch against two different target repos
-    /// (a fork's branch opened against both `upstream` and a sibling
-    /// fork, say) — narrowing to "at most one" would be a false
-    /// assumption this store has no basis for enforcing.
+    /// `Option`, from before the schema allowed at most one open MR per
+    /// source branch (`merge_request_one_open_per_source_idx`); the
+    /// signature is kept, and the list now holds one at most.
     async fn find_open_by_source(&self, source_repo_id: RepoId, source_branch: &str) -> Result<Vec<MergeRequest>>;
 
     /// Every MR (any status, newest first) whose `stacked_on_mr_id` is
@@ -252,6 +250,20 @@ fn row_to_mr(row: Row) -> Result<MergeRequest> {
 /// CAS-guarded `UPDATE ... RETURNING` returns no row — every transition
 /// method below shares this, so the distinction (`NotFound` vs
 /// `Conflict`) is made once, not re-derived per call site.
+/// The index `merge_request_one_open_per_source_idx` allows one open merge request per source branch. A
+/// violation of it is the caller's conflict, and the answer names the merge request that holds the branch.
+async fn source_branch_taken_or_other(pool: &PgPool, error: sqlx::Error, source_repo_id: RepoId, source_branch: &str) -> Error {
+    let violates = error.as_database_error().is_some_and(|db| db.constraint() == Some("merge_request_one_open_per_source_idx"));
+    if !violates {
+        return Error::Other(error.to_string());
+    }
+    let holder: Option<Uuid> = sqlx::query_scalar("SELECT id FROM merge_request WHERE source_repo_id = $1 AND source_branch = $2 AND status = 'open'").bind(source_repo_id.as_uuid()).bind(source_branch).fetch_optional(pool).await.ok().flatten();
+    match holder {
+        Some(id) => Error::Conflict(format!("branch {source_branch:?} already has an open merge request ({id}); close or merge it first")),
+        None => Error::Conflict(format!("branch {source_branch:?} already has an open merge request; close or merge it first")),
+    }
+}
+
 async fn not_found_or_conflict(pool: &PgPool, id: Uuid, action: &str) -> Error {
     match sqlx::query_scalar::<_, String>("SELECT status FROM merge_request WHERE id = $1").bind(id).fetch_optional(pool).await {
         Ok(Some(status)) => Error::Conflict(format!("merge request {id} cannot {action} from its current state ({status})")),
@@ -327,7 +339,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
                        created_at, updated_at, merged_at, closed_at, stacked_on_mr_id";
-        let row: Row = sqlx::query_as(query)
+        let row: std::result::Result<Row, sqlx::Error> = sqlx::query_as(query)
             .bind(id)
             .bind(target_repo_id.as_uuid())
             .bind(target_branch)
@@ -339,8 +351,11 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
             .bind(is_draft)
             .bind(stacked_on_mr_id)
             .fetch_one(&self.pool)
-            .await
-            .map_err(|e| Error::Other(e.to_string()))?;
+            .await;
+        let row: Row = match row {
+            Ok(row) => row,
+            Err(e) => return Err(source_branch_taken_or_other(&self.pool, e, source_repo_id, source_branch).await),
+        };
 
         row_to_mr(row)
     }
@@ -428,7 +443,16 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
                        created_at, updated_at, merged_at, closed_at, stacked_on_mr_id";
-        let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        let row: Option<Row> = match sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await {
+            Ok(row) => row,
+            Err(e) => {
+                let source: Option<(Uuid, String)> = sqlx::query_as("SELECT source_repo_id, source_branch FROM merge_request WHERE id = $1").bind(id).fetch_optional(&self.pool).await.ok().flatten();
+                return Err(match source {
+                    Some((repo, branch)) => source_branch_taken_or_other(&self.pool, e, RepoId::new(repo), &branch).await,
+                    None => Error::Other(e.to_string()),
+                });
+            }
+        };
         match row {
             Some(row) => row_to_mr(row),
             None => Err(not_found_or_conflict(&self.pool, id, "be reopened (must be closed)").await),
@@ -663,6 +687,74 @@ mod tests {
         repo.close(ready.id).await.unwrap();
         let reopened_ready = repo.reopen(ready.id).await.unwrap();
         assert!(!reopened_ready.is_draft);
+    }
+
+    /// A branch has at most one open merge request, whatever its target: a second one is refused with the
+    /// id of the first, two at the same moment leave exactly one, the branch is free again once its MR is
+    /// closed or merged, and a closed MR cannot be reopened while another holds the branch.
+    #[tokio::test]
+    async fn a_source_branch_has_at_most_one_open_merge_request() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let other_target = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)").bind(other_target.as_uuid()).bind(format!("repo-{other_target}")).bind("/tmp/other-target").execute(&pool).await.unwrap();
+        let repo = PostgresMergeRequestRepository::new(pool);
+
+        let first = repo.create(Uuid::new_v4(), target, "main", source, "feature", "First", "", "alice", false, None).await.unwrap();
+        let err = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Same target", "", "alice", false, None).await.unwrap_err();
+        assert!(matches!(&err, Error::Conflict(message) if message.contains(&first.id.to_string())), "a second MR from the branch is refused and the answer names the first: {err:?}");
+        let err = repo.create(Uuid::new_v4(), other_target, "release", source, "feature", "Another target", "", "alice", true, None).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "another target does not make it another branch: {err:?}");
+        repo.create(Uuid::new_v4(), target, "main", source, "other-branch", "Other branch", "", "alice", false, None).await.expect("a different branch is not affected");
+
+        // Two at the same moment: exactly one wins.
+        let (a, b) = tokio::join!(
+            repo.create(Uuid::new_v4(), target, "main", source, "raced", "A", "", "alice", false, None),
+            repo.create(Uuid::new_v4(), target, "main", source, "raced", "B", "", "alice", false, None),
+        );
+        assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(), 1, "one of two simultaneous creates wins: {a:?} {b:?}");
+
+        // Closing or merging frees the branch; reopening is refused while someone else holds it.
+        repo.close(first.id).await.unwrap();
+        let second = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Second", "", "alice", false, None).await.expect("a closed MR frees its branch");
+        let err = repo.reopen(first.id).await.unwrap_err();
+        assert!(matches!(&err, Error::Conflict(message) if message.contains(&second.id.to_string())), "reopening would make two open MRs for the branch: {err:?}");
+        repo.merge_into(second.id, Oid::new("b".repeat(40)).unwrap()).await.unwrap();
+        repo.reopen(first.id).await.expect("once the other MR is merged the branch is free and the first can be reopened");
+    }
+
+    /// The migration closes open duplicates that already exist and keeps the newest of each branch, so the
+    /// index can be built on a database that has them. The migration's own UPDATE is run against a scratch
+    /// copy of the table, because the real table of this shared test database carries the index.
+    #[tokio::test]
+    async fn the_migration_keeps_the_newest_open_merge_request_of_a_branch() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE scratch_mr (LIKE merge_request INCLUDING DEFAULTS)").execute(&mut *connection).await.unwrap();
+        let (repo, _) = (RepoId::generate(), ());
+        let insert = |id: Uuid, branch: &'static str, status: &'static str, age_minutes: i64| {
+            sqlx::query("INSERT INTO scratch_mr (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject, status, created_at) VALUES ($1, $2, 'main', $2, $3, 't', 'alice', $4, now() - make_interval(mins => $5::int))")
+                .bind(id).bind(repo.as_uuid()).bind(branch).bind(status).bind(age_minutes as i32)
+        };
+        let (old, new, alone, merged) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        insert(old, "twice", "open", 20).execute(&mut *connection).await.unwrap();
+        insert(new, "twice", "open", 10).execute(&mut *connection).await.unwrap();
+        insert(alone, "alone", "open", 5).execute(&mut *connection).await.unwrap();
+        insert(merged, "twice", "merged", 30).execute(&mut *connection).await.unwrap();
+
+        let migration = include_str!("../../../db/changelogs/0172-merge-request-one-open-per-source-branch.sql");
+        let statements: Vec<String> = migration.lines().filter(|line| !line.starts_with("--")).collect::<Vec<_>>().join("\n").split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        assert_eq!(statements.len(), 2, "the migration is one UPDATE and one CREATE INDEX");
+        assert!(statements[0].starts_with("UPDATE merge_request"));
+        let on_scratch = statements[0].replace("merge_request", "scratch_mr");
+        sqlx::query(sqlx::AssertSqlSafe(on_scratch.as_str())).execute(&mut *connection).await.unwrap();
+
+        let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, status FROM scratch_mr").fetch_all(&mut *connection).await.unwrap();
+        let status = |id: Uuid| rows.iter().find(|(row, _)| *row == id).map(|(_, status)| status.clone()).unwrap();
+        assert_eq!(status(old), "closed", "the older duplicate is closed");
+        assert_eq!(status(new), "open", "the newest stays open");
+        assert_eq!(status(alone), "open");
+        assert_eq!(status(merged), "merged", "a merged MR is never touched");
     }
 
     #[tokio::test]

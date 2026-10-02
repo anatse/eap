@@ -185,4 +185,5 @@
     <include file="0168-diagnostic-model-request-admission.sql" relativeToChangelogFile="true"/>
     <include file="0169-code-chunk-embedding.sql" relativeToChangelogFile="true"/>
     <include file="0170-managed-model-request-admission.sql" relativeToChangelogFile="true"/>
+    <include file="0172-merge-request-one-open-per-source-branch.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
