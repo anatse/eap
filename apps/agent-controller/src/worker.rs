@@ -36,6 +36,11 @@ mod advisor;
 mod repo_settings;
 
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
+/// `workspace__search`: the longest text looked for, the lines kept per file, in all, and per line.
+const SEARCH_PATTERN_MAX_CHARS: usize = 200;
+const SEARCH_LINES_PER_FILE: usize = 4;
+const SEARCH_MAX_MATCHES: usize = 40;
+const SEARCH_LINE_MAX_CHARS: usize = 200;
 
 /// How many characters of messages a model request carries when the deployment declares no history budget.
 /// About 100k tokens: inside every context window the coding role is admitted to. Live stand 2026-10-01
@@ -1660,6 +1665,7 @@ impl Worker {
                 let content = fs::read_to_string(path).await.context("read workspace file")?;
                 Ok(json!({ "content": truncate(&content) }))
             }
+            "workspace__search" => self.search_workspace(args.get("pattern").and_then(Value::as_str).unwrap_or(""), args.get("path").and_then(Value::as_str)).await,
             "workspace__write_file" => {
                 let path = self.safe_path(args.get("path").and_then(Value::as_str).unwrap_or(""))?;
                 let content = args
@@ -1715,6 +1721,52 @@ impl Worker {
             }
             _ => bail!("unknown worker tool {name}"),
         }
+    }
+
+    /// Finds an exact piece of text in the files of the checkout, so a model that was not shown the code it
+    /// needs can look for it. A fixed string, never a pattern; no shell. Tracked and new files only (what
+    /// `.gitignore` hides, `target/` and `node_modules/` included, is not searched). A few lines per file and
+    /// a cap on the whole answer keep a common word from filling the model's history.
+    async fn search_workspace(&self, pattern: &str, path: Option<&str>) -> Result<Value> {
+        let pattern = pattern.trim();
+        if !(2..=SEARCH_PATTERN_MAX_CHARS).contains(&pattern.chars().count()) || pattern.contains('\n') {
+            bail!("pattern must be one line of 2 to {SEARCH_PATTERN_MAX_CHARS} characters");
+        }
+        let mut command = Command::new("git");
+        command.args(["--literal-pathspecs", "grep", "-n", "-I", "-F", "--untracked", "--exclude-standard", "--no-color", "-e", pattern]);
+        if let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) {
+            self.safe_path(path)?;
+            command.args(["--", path]);
+        }
+        let output = timeout(
+            Duration::from_secs(self.config.max_command_seconds),
+            command.current_dir(&self.config.workspace).stdin(Stdio::null()).kill_on_drop(true).output(),
+        )
+        .await
+        .context("search exceeded its policy deadline")?
+        .context("start the search")?;
+        // `git grep` exits 1 when nothing matches; any other failure is a real error.
+        if !output.status.success() && output.status.code() != Some(1) {
+            bail!("search failed: {}", truncate(&String::from_utf8_lossy(&output.stderr)));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut matches: Vec<Value> = Vec::new();
+        let (mut total, mut files, mut last_file, mut in_file) = (0usize, 0usize, String::new(), 0usize);
+        for line in text.lines() {
+            let mut parts = line.splitn(3, ':');
+            let (Some(file), Some(number), Some(found)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            total += 1;
+            if file != last_file {
+                files += 1;
+                last_file = file.to_owned();
+                in_file = 0;
+            }
+            in_file += 1;
+            if in_file <= SEARCH_LINES_PER_FILE && matches.len() < SEARCH_MAX_MATCHES {
+                matches.push(json!({ "path": file, "line": number.parse::<u64>().unwrap_or(0), "text": found.trim().chars().take(SEARCH_LINE_MAX_CHARS).collect::<String>() }));
+            }
+        }
+        Ok(json!({ "matches": matches, "found_total": total, "files": files, "shown": matches.len() }))
     }
 
     fn safe_path(&self, relative: &str) -> Result<PathBuf> {
@@ -1960,6 +2012,21 @@ fn local_tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "workspace__search",
+                "description": "Find an exact text (a function name, a constant, a phrase) in the files of the checkout. Returns path, line and the line itself for the first matches in each file. Not a pattern: the text is looked for as written. Optional path narrows the search to a file or a directory.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["pattern"],
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "path": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "workspace__write_file",
                 "description": "Write a UTF-8 file inside the ephemeral checkout.",
                 "parameters": {
@@ -2052,6 +2119,10 @@ struct CodingStages<'a> {
     declared: Option<Vec<DeclaredCheck>>,
     /// The `tools` the running stage names (REQ-ACI-023); empty narrows nothing.
     stage_tools: Vec<String>,
+    /// Files the platform's own search tools returned to the model in this attempt (`workspace__search`,
+    /// `mcp__semantic_search_files`): real files the model did not invent, so a plan may name them even though
+    /// the platform's area did not.
+    found_paths: Vec<String>,
 }
 
 impl<'a> CodingStages<'a> {
@@ -2070,6 +2141,7 @@ impl<'a> CodingStages<'a> {
             test_written: false,
             declared: None,
             stage_tools: Vec::new(),
+            found_paths: Vec::new(),
         }
     }
 
@@ -2096,10 +2168,10 @@ impl<'a> CodingStages<'a> {
 const RUNNABLE_STAGE_SKILLS: &[&str] = &["write_test", "plan", "edit"];
 
 /// What the `plan` stage asks of the model (REQ-ACI-010): a structured list of places, nothing else.
-const PLAN_STAGE_INSTRUCTION: &str = "Before any edit, write the plan of this task. Reply with ONLY a JSON array; each element is an object with exactly three string fields: \"file\" (a path that exists in the repository, relative to it), \"symbol\" (a function, type or constant that already exists in that file, where the change is made or next to which code is added) and \"change\" (one sentence: what to change there). Use only files from the context above. Do not split the task, do not change its wording, do not add other fields. At most 8 places.";
+const PLAN_STAGE_INSTRUCTION: &str = "Before any edit, write the plan of this task. Reply with ONLY a JSON array; each element is an object with exactly three string fields: \"file\" (a path that exists in the repository, relative to it), \"symbol\" (a function, type or constant that already exists in that file, where the change is made or next to which code is added) and \"change\" (one sentence: what to change there). Use only files from the context above or files a search found earlier in this attempt. Do not split the task, do not change its wording, do not add other fields. At most 8 places.";
 
 /// What the `write_test` stage asks of the model (ACI28 path A): the task's evidence test, and its name.
-const WRITE_TEST_STAGE_INSTRUCTION: &str = "Before any change to product code, write the automated test that proves this task: it must fail on the current code and pass once the task is done. Add it with workspace__edit_file next to the code it tests, and change nothing else. When the test is written, reply with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}}. If what proves this task cannot be an automated test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"}.";
+const WRITE_TEST_STAGE_INSTRUCTION: &str = "Before any change to product code, write the automated test that proves this task: it must fail on the current code and pass once the task is done. Add it with workspace__edit_file next to the code it tests, and change nothing else. When the test is written, reply with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}}. If what proves this task cannot be an automated test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"} Not finding the code to test is not such a reason: search for it first.";
 
 /// Reads files of the checkout for the platform's check of a plan.
 struct WorkspaceView<'a>(&'a Worker);
@@ -2243,7 +2315,8 @@ impl CodingStages<'_> {
         let problems: Vec<PlanProblem> = match parse_plan(&turn.text) {
             Err(problem) => vec![problem],
             Ok(places) => {
-                let problems = check_plan(&places, &self.worker.scope_paths, &WorkspaceView(self.worker));
+                let area: Vec<String> = self.worker.scope_paths.iter().chain(&self.found_paths).cloned().collect();
+                let problems = check_plan(&places, &area, &WorkspaceView(self.worker));
                 if problems.is_empty() {
                     self.worker.emit(HarnessEvent::PlanAccepted { places: places.len() });
                     // The edit stage sees the plan the platform verified, not the model's raw reply.
@@ -2346,6 +2419,11 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
         self.put_skill_variant(stage);
         self.stage_tools = stage.tools.clone();
         self.consult_for_stage(&skill).await;
+        if skill != "plan" {
+            // The plan stage offers no tools; the stages that do are told how to look for code.
+            let hint = self.finding_hint();
+            self.messages.push(json!({ "role": "user", "content": hint }));
+        }
         let flow = if skill == "plan" {
             self.plan_stage().await
         } else if skill == "write_test" {
@@ -2358,7 +2436,36 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
     }
 }
 
+/// The semantic search the platform offers by description; named in the hint only when the run is offered it.
+const SEMANTIC_SEARCH_TOOL: &str = "mcp__semantic_search_files";
+
 impl CodingStages<'_> {
+    /// What the model is told before a stage that reads or edits code: the code it needs may not be in the
+    /// context, and giving up is the wrong answer to that. Names only tools this run is really offered.
+    fn finding_hint(&self) -> String {
+        let semantic = self.offered_tools().iter().any(|tool| tool["function"]["name"] == SEMANTIC_SEARCH_TOOL);
+        let mut hint = "If the code you need is not in the context above, find it before you decide anything else: workspace__search looks for an exact text in the checkout (a function name, a constant; give the shortest word that is distinctive)".to_owned();
+        if semantic {
+            hint.push_str(&format!("; {SEMANTIC_SEARCH_TOOL} finds files by a description of what they do"));
+        }
+        hint.push_str(". Then read the file with workspace__read_file. A place you found this way is allowed in the plan.");
+        hint
+    }
+
+    /// Files a search tool returned this attempt (see `found_paths`).
+    fn remember_found_paths(&mut self, tool: &str, result: &Value) {
+        let paths: Vec<String> = match tool {
+            "workspace__search" => result["matches"].as_array().into_iter().flatten().filter_map(|found| found["path"].as_str().map(str::to_owned)).collect(),
+            SEMANTIC_SEARCH_TOOL => structured_result(result)["hits"].as_array().into_iter().flatten().filter_map(|hit| hit["path"].as_str().map(str::to_owned)).collect(),
+            _ => return,
+        };
+        for path in paths {
+            if !self.found_paths.contains(&path) {
+                self.found_paths.push(path);
+            }
+        }
+    }
+
     /// REQ-ACI-016: the platform consults the advisor at the stage where advice helps -- the plan, and the
     /// edit that follows a failed attempt -- and puts the answer into the executor's history as a message.
     /// The executor never asks: it cannot spend the limit, and a refusal is an event, not a silence.
@@ -2492,6 +2599,9 @@ impl CodingStages<'_> {
                             .to_owned(),
                     });
                     return Ok((StageFlow::Finish, last_text));
+                }
+                if ok {
+                    self.remember_found_paths(&call.name, &value);
                 }
                 if matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file") {
                     if self.writing_test {
@@ -3272,6 +3382,133 @@ mod tests {
         assert_eq!(failure.class, "invalid_call", "{}", failure.data);
         assert_eq!(failure.data["refused_calls"], 1);
         assert!(!failure.data["last_refusal"].is_null(), "{}", failure.data);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A real git checkout with the files given, `.gitignore` obeyed by `git grep` as in a clone.
+    fn git_checkout(label: &str, files: &[(&str, String)]) -> PathBuf {
+        let workspace = unique_workspace(label);
+        fs::create_dir_all(&workspace).unwrap();
+        for (path, content) in files {
+            let full = workspace.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, content).unwrap();
+        }
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&workspace).output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"]);
+        workspace
+    }
+
+    /// The worker was given no way to look for code it was not shown (live stand 2026-10-02: the model
+    /// could not find the handler, answered `test: null` and the chain closed as `unclear_task`). The
+    /// search runs on a real checkout: where the text is, not where an ignored directory repeats it, a
+    /// few lines per file, a cap on the whole answer, the text as written (not a pattern), and never
+    /// outside the checkout.
+    #[tokio::test]
+    async fn the_worker_finds_text_in_its_checkout_and_nowhere_else() {
+        let many_lines = (0..10).map(|n| format!("let call{n} = publish_explore_result();\n")).collect::<String>();
+        let mut files = vec![
+            ("crates/gw/src/lib.rs", "pub fn other() {}\nasync fn publish_explore_result() {}\n".to_owned()),
+            ("target/debug/gen.rs", "fn publish_explore_result() {}\n".to_owned()),
+            (".gitignore", "target/\n".to_owned()),
+            ("src/many.rs", many_lines),
+            ("notes.txt", "axb\nand a.b and --version\n".to_owned()),
+        ];
+        let wide: Vec<(String, String)> = (0..50).map(|n| (format!("wide/f{n:02}.txt"), "needle_common\n".to_owned())).collect();
+        files.extend(wide.iter().map(|(path, content)| (path.as_str(), content.clone())));
+        let workspace = git_checkout("search", &files);
+        // A file the model has just written is not tracked yet and is still looked in.
+        fs::write(workspace.join("fresh_test.rs"), "fn fresh_untracked_marker() {}\n").unwrap();
+        let worker = worker_with_check_stages(workspace.clone(), Vec::new(), Vec::new());
+        let search = |pattern: &str, path: Option<&str>| {
+            let args = match path { Some(path) => json!({"pattern": pattern, "path": path}), None => json!({"pattern": pattern}) };
+            let worker = &worker;
+            async move { worker.local_tool("workspace__search", args).await }
+        };
+
+        let found = search("publish_explore_result", None).await.unwrap();
+        let hits: Vec<(&str, u64)> = found["matches"].as_array().unwrap().iter().map(|m| (m["path"].as_str().unwrap(), m["line"].as_u64().unwrap())).collect();
+        assert!(hits.contains(&("crates/gw/src/lib.rs", 2)), "the definition is found with its line: {found}");
+        assert!(!hits.iter().any(|(path, _)| path.starts_with("target/")), "an ignored directory is not searched: {found}");
+        let in_many = hits.iter().filter(|(path, _)| *path == "src/many.rs").count();
+        assert_eq!((in_many, found["found_total"].as_u64()), (super::SEARCH_LINES_PER_FILE, Some(11)), "a few lines per file, the true total reported: {found}");
+
+        let broad = search("needle_common", None).await.unwrap();
+        assert_eq!((broad["matches"].as_array().unwrap().len(), broad["found_total"].as_u64(), broad["files"].as_u64()), (super::SEARCH_MAX_MATCHES, Some(50), Some(50)), "the whole answer is capped: {broad}");
+
+        let narrowed = search("publish_explore_result", Some("src")).await.unwrap();
+        assert!(narrowed["matches"].as_array().unwrap().iter().all(|m| m["path"].as_str().unwrap().starts_with("src/")), "a path narrows the search: {narrowed}");
+
+        assert_eq!(search("fresh_untracked_marker", None).await.unwrap()["found_total"], 1, "a new, untracked file is searched too");
+        assert_eq!(search("a.b", None).await.unwrap()["found_total"], 1, "a text, not a pattern: `a.b` does not match `axb`");
+        assert_eq!(search("--version", None).await.unwrap()["found_total"], 1, "a text that looks like a flag is a text");
+        assert_eq!(search("no_such_text_anywhere", None).await.unwrap()["matches"].as_array().unwrap().len(), 0, "no match is an empty answer, not an error");
+        assert!(search("x", None).await.is_err(), "one character is not a search");
+        assert!(search("two\nlines", None).await.is_err(), "one line only");
+        assert!(search("publish_explore_result", Some("../outside")).await.is_err(), "the checkout is the limit");
+        assert!(search("publish_explore_result", Some("/etc")).await.is_err(), "an absolute path is refused");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// The hint names only tools the run is really offered, and the stages that can use them are told.
+    #[tokio::test]
+    async fn the_stages_that_read_code_are_told_how_to_find_it_and_only_with_tools_they_have() {
+        use agent_controller_core::{stages::run_stages, ProcessStage, ProcessStageKind::Model};
+        let definition = |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {}}});
+        let offered_locally = super::local_tool_definitions().iter().map(|tool| tool["function"]["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert!(offered_locally.iter().any(|name| name == "workspace__search"), "the tool the hint names is one the worker offers");
+
+        let workspace = unique_workspace("finding-hint");
+        fs::create_dir_all(&workspace).unwrap();
+        let (url, _hits) = mock_model(vec!["nothing more to do".to_owned(); 2]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        let mut without = CodingStages::new(&mut worker, Vec::new(), vec![definition("workspace__search")]);
+        let hint = without.finding_hint();
+        assert!(hint.contains("workspace__search") && !hint.contains("semantic"), "no semantic search offered, none named: {hint}");
+        without.tools.push(definition("mcp__semantic_search_files"));
+        assert!(without.finding_hint().contains("mcp__semantic_search_files"), "offered, so named");
+        drop(without);
+
+        let stage = |name: &str, skill: &str| ProcessStage { name: name.into(), kind: Model, skills: vec![skill.into()], tools: Vec::new(), variants: Default::default(), notes: Default::default() };
+        let mut host = CodingStages::new(&mut worker, Vec::new(), vec![definition("workspace__search")]);
+        run_stages(&process_of(vec![stage("edit", "edit")]), &mut host).await.unwrap();
+        let handed = host.messages.iter().map(|m| m["content"].to_string()).collect::<Vec<_>>().join("\n");
+        assert!(handed.contains("find it before you decide anything else"), "the edit stage is told how to look for code: {handed}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A file the worker's own search returned is real and the model did not invent it, so the plan may name
+    /// it even though the platform's area did not; a file nobody found is still outside the area.
+    #[tokio::test]
+    async fn a_plan_may_name_a_file_a_search_found_but_not_one_nobody_found() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = git_checkout("plan-found", &[
+            ("src/a.rs", "fn real() {}\n".to_owned()),
+            ("src/b.rs", "fn handler_of_the_task() {}\n".to_owned()),
+        ]);
+        let plan = r#"[{"file":"src/b.rs","symbol":"handler_of_the_task","change":"record the run's model"}]"#;
+        let (url, _hits) = mock_model(vec![plan.to_owned(), plan.to_owned(), "nothing more to do".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.scope_paths = vec!["src/a.rs".into()];
+
+        let mut unsearched = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        let refused = run_stages(&plan_and_edit(), &mut unsearched).await.unwrap_err();
+        assert!(format!("{refused:?}").contains("src/b.rs"), "a file outside the area that nobody found is refused: {refused:?}");
+        drop(unsearched);
+
+        let searched = worker.local_tool("workspace__search", json!({"pattern": "handler_of_the_task"})).await.unwrap();
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        host.remember_found_paths("workspace__search", &searched);
+        let trace = run_stages(&plan_and_edit(), &mut host).await.unwrap();
+        assert_eq!(trace.ran, ["plan", "edit"], "the file the search returned is allowed in the plan");
+
+        let mut by_description = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        by_description.remember_found_paths("mcp__semantic_search_files", &json!({"structuredContent": {"hits": [{"path": "src/b.rs", "distance": 0.1}]}}));
+        assert_eq!(by_description.found_paths, ["src/b.rs"], "semantic search hits count the same");
+        by_description.remember_found_paths("workspace__read_file", &json!({"matches": [{"path": "src/zzz.rs"}]}));
+        assert_eq!(by_description.found_paths, ["src/b.rs"], "no other tool widens the area");
         fs::remove_dir_all(workspace).unwrap();
     }
 
