@@ -9,6 +9,7 @@
     "prebuild": "node scripts/sync-manual.mjs",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "check:conversation": "node scripts/check-conversation-markdown.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
