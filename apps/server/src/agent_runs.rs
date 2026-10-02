@@ -636,17 +636,19 @@ pub async fn create_agent_run(
     };
     if let Some((_, deployment_id, _, _, _, _)) = credential_binding.as_ref() {
         match crate::model_catalog::managed_deployment_budget_available(&state, *deployment_id).await {
-            Ok(Some(false)) => {
+            Ok(Some(budget)) if !budget.available => {
+                let retry_at = budget.retry_at.unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::minutes(1));
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(serde_json::json!({
                         "code":"token_budget",
-                        "message":"deployment token budget cannot admit a managed run"
+                        "message":"deployment token budget cannot admit a managed run",
+                        "retry_at":retry_at
                     })),
                 )
                     .into_response();
             }
-            Ok(Some(true) | None) => {}
+            Ok(Some(_) | None) => {}
             Err(error) => return error_response(error),
         }
     }

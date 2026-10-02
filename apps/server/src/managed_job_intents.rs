@@ -90,6 +90,8 @@ pub struct UpdateIntentRequest {
     pub run_id: Option<Uuid>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub retry_at: Option<chrono::DateTime<chrono::Utc>>,
     pub lease_owner: Uuid,
     pub expected_state: String,
     #[serde(default)]
@@ -125,6 +127,9 @@ pub struct ManagedJobIntentResponse {
     pub lease_owner: Option<Uuid>,
     /// When the current lease expires and this pending intent can be checked again.
     pub next_reconcile_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When a deployment-token budget wait must be reconsidered. This is
+    /// independent from the short controller lease and survives restarts.
+    pub retry_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The process definition this chain is pinned to (REQ-ACI-020); `None` for a chain begun before pinning.
     pub process: Option<serde_json::Value>,
 }
@@ -148,6 +153,8 @@ struct IntentRow {
     #[sqlx(default)]
     lease_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     #[sqlx(default)]
+    budget_retry_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[sqlx(default)]
     process: Option<serde_json::Value>,
 }
 
@@ -168,6 +175,7 @@ impl From<IntentRow> for ManagedJobIntentResponse {
             selection_explanation: row.selection_explanation,
             lease_owner: row.lease_owner,
             next_reconcile_at: row.lease_expires_at,
+            retry_at: row.budget_retry_at,
             process: row.process,
         }
     }
@@ -180,6 +188,7 @@ async fn list_due_intents(pool: &sqlx::PgPool, lease_owner: Uuid) -> Result<Vec<
               FROM managed_job_intent intent
              WHERE (intent.lease_expires_at IS NULL OR intent.lease_expires_at <= now())
                AND (intent.state IN ('pending', 'run_created')
+                    OR (intent.state = 'waiting_budget' AND intent.budget_retry_at <= now())
                     OR (intent.state = 'job_created' AND EXISTS (
                         SELECT 1 FROM agent_run
                          WHERE agent_run.id = intent.run_id
@@ -196,7 +205,8 @@ async fn list_due_intents(pool: &sqlx::PgPool, lease_owner: Uuid) -> Result<Vec<
          RETURNING intent.id, intent.repo_id, intent.task_id, intent.dedup_key,
                    intent.operation_key, intent.profile_id, intent.profile_version,
                    intent.attempt, intent.run_id, intent.state, intent.last_error,
-                   intent.selection_explanation, intent.lease_owner, intent.lease_expires_at, intent.process",
+                   intent.selection_explanation, intent.lease_owner, intent.lease_expires_at,
+                   intent.budget_retry_at, intent.process",
     )
     .bind(lease_owner)
     .fetch_all(pool)
@@ -450,8 +460,11 @@ pub async fn update(
     if let Err(response) = authorize(&state, &headers, repo_id).await {
         return response;
     }
-    if !matches!(request.state.as_str(), "pending" | "run_created" | "job_created" | "blocked") {
+    if !matches!(request.state.as_str(), "pending" | "waiting_budget" | "run_created" | "job_created" | "blocked") {
         return error_response(Error::InvalidInput("invalid managed Job intent state".into()));
+    }
+    if request.state == "waiting_budget" && request.retry_at.is_none() {
+        return error_response(Error::InvalidInput("waiting_budget requires retry_at".into()));
     }
     if let Some(run_id) = request.run_id {
         let run_repo: Option<Uuid> =
@@ -472,20 +485,22 @@ pub async fn update(
             SET state = $3,
                 run_id = COALESCE($4, run_id),
                 last_error = $5,
-                lease_owner = CASE WHEN $3 IN ('job_created', 'blocked') THEN NULL ELSE lease_owner END,
-                lease_expires_at = CASE WHEN $3 IN ('job_created', 'blocked') THEN NULL ELSE now() + interval '2 minutes' END,
+                budget_retry_at = CASE WHEN $3 = 'waiting_budget' THEN $6 ELSE NULL END,
+                lease_owner = CASE WHEN $3 IN ('waiting_budget', 'job_created', 'blocked') THEN NULL ELSE lease_owner END,
+                lease_expires_at = CASE WHEN $3 IN ('waiting_budget', 'job_created', 'blocked') THEN NULL ELSE now() + interval '2 minutes' END,
                 updated_at = now()
           WHERE id = $1 AND repo_id = $2
-            AND lease_owner = $6 AND lease_expires_at > now()
-            AND state = $7 AND run_id IS NOT DISTINCT FROM $8
+            AND lease_owner = $7 AND lease_expires_at > now()
+            AND state = $8 AND run_id IS NOT DISTINCT FROM $9
       RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                        profile_version, attempt, run_id, state, last_error, selection_explanation, lease_owner, lease_expires_at",
+                        profile_version, attempt, run_id, state, last_error, selection_explanation, lease_owner, lease_expires_at, budget_retry_at, process",
     )
     .bind(intent_id)
     .bind(repo_id.as_uuid())
     .bind(request.state)
     .bind(request.run_id)
     .bind(request.last_error)
+    .bind(request.retry_at)
     .bind(request.lease_owner)
     .bind(request.expected_state)
     .bind(request.expected_run_id)

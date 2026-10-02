@@ -27,6 +27,54 @@ struct DeploymentBudgetUsage {
     unknown: usize,
 }
 
+pub(crate) struct ManagedDeploymentBudget {
+    pub available: bool,
+    pub retry_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn deployment_budget_retry_at(
+    snapshot: &metadata::DeploymentTokenBudgetSnapshot,
+    usage: &DeploymentBudgetUsage,
+    token_limit: i64,
+    window_seconds: i64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    if usage.unknown == 0 && usage.used.saturating_add(usage.reserved) < token_limit as u128 {
+        return Some(snapshot.now);
+    }
+    let is_unknown = |event: &metadata::DeploymentTokenUsageEvent| {
+        event.request_state == "unknown" || event.is_unknown || event.input_tokens.is_none_or(|tokens| tokens < 0) || event.output_tokens.is_none_or(|tokens| tokens < 0)
+    };
+    let event_tokens = |event: &metadata::DeploymentTokenUsageEvent| {
+        u128::try_from(event.input_tokens.unwrap_or_default()).unwrap_or_default()
+            .saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())
+    };
+    let expiry = |event: &metadata::DeploymentTokenUsageEvent| {
+        chrono::Duration::try_seconds(window_seconds).and_then(|window| event.server_recorded_at.checked_add_signed(window))
+    };
+    let mut expiries = snapshot.events.iter().filter(|event| event.request_state != "reserved").filter_map(|event| expiry(event).map(|at| (at, Some(event), None)))
+        .chain(snapshot.diagnostic_events.iter().filter(|event| event.request_state != "reserved").filter_map(|event| event.server_recorded_at.and_then(|recorded| chrono::Duration::try_seconds(window_seconds).and_then(|window| recorded.checked_add_signed(window))).map(|at| (at, None, Some(event)))))
+        .collect::<Vec<_>>();
+    expiries.sort_by_key(|(at, _, _)| *at);
+    let mut known_used = usage.used;
+    let mut unknown_left = usage.unknown;
+    let mut index = 0;
+    while index < expiries.len() {
+        let at = expiries[index].0;
+        while index < expiries.len() && expiries[index].0 == at {
+            if let Some(event) = expiries[index].1 {
+                if is_unknown(event) { unknown_left = unknown_left.saturating_sub(1); }
+                else { known_used = known_used.saturating_sub(event_tokens(event)); }
+            } else if let Some(event) = expiries[index].2 {
+                if event.request_state == "unknown" { unknown_left = unknown_left.saturating_sub(1); }
+                else { known_used = known_used.saturating_sub(u128::try_from(event.input_tokens.unwrap_or_default()).unwrap_or_default().saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())); }
+            }
+            index += 1;
+        }
+        if unknown_left == 0 && known_used.saturating_add(usage.reserved) < token_limit as u128 { return Some(at); }
+    }
+    None
+}
+
 fn deployment_budget_usage(
     snapshot: &metadata::DeploymentTokenBudgetSnapshot,
     max_output_tokens: i64,
@@ -113,7 +161,7 @@ fn deployment_budget_usage(
 pub(crate) async fn managed_deployment_budget_available(
     state: &AppState,
     id: Uuid,
-) -> Result<Option<bool>, Error> {
+) -> Result<Option<ManagedDeploymentBudget>, Error> {
     let entity = state.model_catalog.get(id).await?;
     if entity.kind != CatalogKind::Deployment {
         return Err(Error::InvalidInput(
@@ -139,9 +187,11 @@ pub(crate) async fn managed_deployment_budget_available(
         .deployment_usage_window(id, window_seconds)
         .await?;
     let usage = deployment_budget_usage(&snapshot, max_output_tokens);
-    Ok(Some(
-        usage.unknown == 0 && usage.used.saturating_add(usage.reserved) < token_limit as u128,
-    ))
+    let retry_at = deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds);
+    Ok(Some(ManagedDeploymentBudget {
+        available: usage.unknown == 0 && usage.used.saturating_add(usage.reserved) < token_limit as u128,
+        retry_at,
+    }))
 }
 
 struct CatalogDiagnosticBudget {
@@ -358,13 +408,6 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let used = usage.used;
     let reserved = usage.reserved;
     let unknown = usage.unknown;
-    let is_unknown = |event: &metadata::DeploymentTokenUsageEvent| {
-        event.request_state == "unknown" || event.is_unknown || event.input_tokens.is_none_or(|tokens| tokens < 0) || event.output_tokens.is_none_or(|tokens| tokens < 0)
-    };
-    let event_tokens = |event: &metadata::DeploymentTokenUsageEvent| {
-        u128::try_from(event.input_tokens.unwrap_or_default()).unwrap_or_default()
-            .saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())
-    };
     let status = if unknown > 0 { "unknown" } else if used.saturating_add(reserved) >= token_limit as u128 { "exhausted" } else { "available" };
     let remaining = if status == "unknown" { 0 } else { (token_limit as u128).saturating_sub(used).saturating_sub(reserved).min(i64::MAX as u128) as i64 };
     let expiry = |event: &metadata::DeploymentTokenUsageEvent| {
@@ -373,31 +416,7 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let diagnostic_expiries = snapshot.diagnostic_events.iter().filter(|e| e.request_state != "reserved")
         .filter_map(|e| e.server_recorded_at.and_then(|at| chrono::Duration::try_seconds(window_seconds).and_then(|window| at.checked_add_signed(window))));
     let next_expiry = snapshot.events.iter().filter(|event| event.request_state != "reserved").filter_map(expiry).chain(diagnostic_expiries).min();
-    let retry_at = if status == "available" { Some(snapshot.now) } else {
-        let mut expiries = snapshot.events.iter().filter(|event| event.request_state != "reserved").filter_map(|event| expiry(event).map(|at| (at, Some(event), None)))
-            .chain(snapshot.diagnostic_events.iter().filter(|e| e.request_state != "reserved").filter_map(|event| event.server_recorded_at.and_then(|recorded| chrono::Duration::try_seconds(window_seconds).and_then(|window| recorded.checked_add_signed(window))).map(|at| (at, None, Some(event)))))
-            .collect::<Vec<_>>();
-        expiries.sort_by_key(|(at, _, _)| *at);
-        let mut known_used = used;
-        let mut unknown_left = unknown;
-        let mut retry = None;
-        let mut index = 0;
-        while index < expiries.len() {
-            let at = expiries[index].0;
-            while index < expiries.len() && expiries[index].0 == at {
-                if let Some(event) = expiries[index].1 {
-                    if is_unknown(event) { unknown_left = unknown_left.saturating_sub(1); }
-                    else { known_used = known_used.saturating_sub(event_tokens(event)); }
-                } else if let Some(event) = expiries[index].2 {
-                    if event.request_state == "unknown" { unknown_left = unknown_left.saturating_sub(1); }
-                    else { known_used = known_used.saturating_sub(u128::try_from(event.input_tokens.unwrap_or_default()).unwrap_or_default().saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())); }
-                }
-                index += 1;
-            }
-            if unknown_left == 0 && known_used.saturating_add(reserved) < token_limit as u128 { retry = Some(at); break; }
-        }
-        retry
-    };
+    let retry_at = deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds);
     Ok(Json(serde_json::json!({
         "status":status, "deployment_catalog_entity_id":id, "token_limit":token_limit,
         "token_window_seconds":window_seconds, "used_tokens":used.min(i64::MAX as u128) as i64,
@@ -420,6 +439,16 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     check_assignment(&state, current.org_id, current.kind, &request.body).await?;
     let gate = verification_gate(&state, current.org_id, current.kind, Some(&current), &request.body, request.accept_unverified).await?;
     let entity = state.model_catalog.new_version(id, request.expected_version, &request.body, &claims.subject).await.map_err(error_response)?;
+    if current.kind == CatalogKind::Deployment {
+        // A catalog version can raise a quota or turn it off. Wake durable
+        // budget waits in the database itself; periodic reconciliation then
+        // covers a controller or event-bus outage.
+        if let Err(error) = sqlx::query("UPDATE managed_job_intent SET budget_retry_at = now(), updated_at = now() WHERE state = 'waiting_budget'")
+            .execute(&state.db_pool).await
+        {
+            tracing::error!(%error, deployment_id = %id, "failed to wake managed budget waits after deployment change");
+        }
+    }
     if let Gate::Override(hash) = gate {
         accept_unverified(&state, &entity, &hash, &claims.subject, request.reason.as_deref().unwrap_or("accepted by the administrator")).await;
     }
