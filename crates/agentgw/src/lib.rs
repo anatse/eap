@@ -4915,6 +4915,41 @@ pub struct SearchCodeOutput {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SemanticSearchCodeParams {
+    pub repo_id: Uuid,
+    /// What the code does, described in English: "where the explorer's answer is published into the
+    /// conversation". Matched by meaning against windows of about 40 lines of source code, not against
+    /// keywords. English works best: a description in another language tends to land on text in that language
+    /// (comments, fixtures) rather than on the code, so translate the question first.
+    pub query: String,
+    /// How many windows to return (default 8, at most 20).
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Also return windows of test code (default false: tests name the same things the code does).
+    #[serde(default)]
+    pub include_tests: Option<bool>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticCodeHitOutput {
+    pub path: String,
+    /// 1-based, inclusive: the lines of the window, to read with get_file_content.
+    pub start_line: i32,
+    pub end_line: i32,
+    /// The first line of the window.
+    pub preview: String,
+    pub is_test: bool,
+    /// The blob this window was cut from, so the exact indexed version can be read.
+    pub blob_oid: String,
+    pub distance: f64,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticSearchCodeOutput {
+    pub hits: Vec<SemanticCodeHitOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SemanticSearchFilesParams {
     pub repo_id: Uuid,
     /// A natural-language description of the file or behavior the agent is
@@ -6663,7 +6698,7 @@ pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope)
 /// no task, and cannot approve anything.
 const PROPOSE_RUN_TOOLS: &[&str] = &[
     "get_repo_tree", "get_file_content", "get_working_agreement", "list_capabilities", "get_requirement", "get_change_trace",
-    "find_code_references", "search_code", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
+    "find_code_references", "search_code", "semantic_search_code", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
     "get_tool_skills", "get_conversation_history", "list_conversation_events", "allocate_requirement_ids", "get_proposal_context",
     "submit_proposal", "request_proposal_input", "transition_agent_run", "record_agent_run_usage", "get_agent_run",
 ];
@@ -7221,6 +7256,10 @@ pub const AGENT_RUN_GRANT_TTL_SECONDS: i64 = 3600;
 
 const SEMANTIC_SEARCH_FILES_DEFAULT_LIMIT: i64 = 10;
 const SEARCH_CODE_DEFAULT_LIMIT: i64 = 8;
+const SEMANTIC_SEARCH_CODE_DEFAULT_LIMIT: i64 = 8;
+const SEMANTIC_SEARCH_CODE_MAX_LIMIT: i64 = 20;
+/// Windows of one file in an answer: a long file whose windows are all near must not fill it.
+const SEMANTIC_SEARCH_CODE_PER_FILE: i64 = 2;
 const SEARCH_CODE_MAX_LIMIT: usize = 20;
 
 const SEMANTIC_SEARCH_ARCH_MAX_LIMIT: i64 = 50;
@@ -7271,7 +7310,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
-    "index_repository", "find_code_references", "search_code", "explain_commit", "record_decision",
+    "index_repository", "find_code_references", "search_code", "semantic_search_code", "explain_commit", "record_decision",
     "semantic_search_commits", "semantic_search_files", "semantic_search_specifications",
     "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
     "publish_explore_result", "get_tool_skills", "get_conversation_history",
@@ -8111,6 +8150,51 @@ impl AgentGateway {
         let seen: Vec<String> = hits.iter().map(|hit| hit.path.clone()).collect();
         self.note_run_sources(&claims, "search_code", "file", seen).await;
         Ok(Json(SearchCodeOutput { words, files_matched, truncated: found.truncated, hits }))
+    }
+
+    /// Finds code by what it does: the nearest windows of source code to the query, by meaning (design §26,
+    /// task 8.7). `semantic_search_files` has one vector per file and the model reads only a file's first 512
+    /// tokens, so code deep inside a long file was out of its reach; this index has a vector per window of
+    /// about 40 lines, for files up to 2 MB. Repository authorization happens before embedding and querying.
+    #[tool(
+        name = "semantic_search_code",
+        description = "Find code by what it does: the nearest windows of source code to an English description, each with its path and line range (read it with get_file_content). Describe in English; use search_code when you know an identifier. Test code is left out unless include_tests is true."
+    )]
+    async fn semantic_search_code(
+        &self,
+        Parameters(params): Parameters<SemanticSearchCodeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<SemanticSearchCodeOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "semantic_search_code", path: None, resource_ref: "" }).await?;
+        if params.query.trim().is_empty() {
+            return Err(McpError::invalid_request("query must not be empty", None));
+        }
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_CODE_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_CODE_MAX_LIMIT);
+        let query_embedding = self
+            .embedder
+            .embed(&[format!("query: {}", params.query)])
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
+        let hits = self
+            .vector_index
+            .search_code_chunks(repo_id, self.embedder.model_id(), &query_embedding, limit, SEMANTIC_SEARCH_CODE_PER_FILE, params.include_tests.unwrap_or(false))
+            .await
+            .map_err(|e| McpError::internal_error(format!("semantic code search failed: {e}"), None))?;
+        // A path-scoped grant sees only its own paths.
+        let hits: Vec<_> = hits.into_iter().filter(|hit| claims.agent_scope.path_globs.as_ref().is_none_or(|globs| globs.iter().any(|glob| path_glob_matches(&hit.path, glob)))).collect();
+        let seen: Vec<String> = hits.iter().map(|hit| hit.path.clone()).collect();
+        self.note_run_sources(&claims, "semantic_search_code", "file", seen).await;
+        Ok(Json(SemanticSearchCodeOutput {
+            hits: hits
+                .into_iter()
+                .map(|hit| SemanticCodeHitOutput { path: hit.path, start_line: hit.start_line, end_line: hit.end_line, preview: hit.preview, is_test: hit.is_test, blob_oid: hit.blob_oid, distance: hit.distance })
+                .collect(),
+        }))
     }
 
     /// GPT-10a / OpenSpec `semantic-file-search`: find files by meaning,
@@ -13207,7 +13291,7 @@ mod merge_tool_surface_tests {
     #[test]
     fn a_run_scoped_grant_can_call_every_semantic_search_tool_and_no_write_or_human_tool() {
         let allowed = pilot_agent_run_scope(RepoId::generate(), &AgentScope::default()).tool_allowlist.unwrap();
-        for tool in ["search_code", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests"] {
+        for tool in ["search_code", "semantic_search_code", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests"] {
             assert!(allowed.iter().any(|t| t == tool), "{tool} must be callable from a run-scoped grant");
         }
         for tool in ["approve_agent_run_policy", "submit_conversation_action", "delete_branch", "create_agent_run"] {

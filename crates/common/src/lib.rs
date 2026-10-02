@@ -9,6 +9,7 @@
 pub mod error;
 pub mod ids;
 pub mod stale_cache;
+pub mod test_regions;
 
 pub use error::{Error, Result};
 pub use ids::{Oid, OrgId, OrgSlug, RepoId, RepoPath, SecretId};
