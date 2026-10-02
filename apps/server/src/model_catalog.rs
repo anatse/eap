@@ -16,10 +16,44 @@ use axum::{
     Json,
 };
 use common::{Error, OrgId, SecretId};
-use metadata::{CatalogEntity, CatalogKind};
+use metadata::{CatalogEntity, CatalogKind, NewDeploymentDiagnosticUsageReservation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
+
+struct CatalogDiagnosticBudget {
+    repository: std::sync::Arc<dyn metadata::AgentRunRepository>,
+    deployment_id: Uuid,
+    operation_id: Uuid,
+    token_limit: Option<i64>,
+    window_seconds: Option<i64>,
+}
+
+#[async_trait::async_trait]
+impl crate::model_verify::DiagnosticRequestBudget for CatalogDiagnosticBudget {
+    async fn reserve(&self, origin: &str, reserved_tokens: i64) -> Result<Option<String>, String> {
+        let key = Uuid::new_v4().to_string();
+        let admitted = self.repository.admit_diagnostic_usage_request(NewDeploymentDiagnosticUsageReservation {
+            deployment_catalog_entity_id: self.deployment_id,
+            operation_id: self.operation_id,
+            request_key: key.clone(),
+            origin: origin.to_owned(),
+            reserved_tokens,
+        }, self.token_limit, self.window_seconds).await.map_err(|error| error.to_string())?;
+        Ok(admitted.then_some(key))
+    }
+
+    async fn report(&self, request_key: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Result<(), String> {
+        let mut last_error = None;
+        for _ in 0..2 {
+            match self.repository.record_diagnostic_usage(self.deployment_id, request_key, input_tokens, output_tokens).await {
+                Ok(_) => return Ok(()),
+                Err(error) => last_error = Some(error.to_string()),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| "diagnostic usage report failed".into()))
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct EntityResponse {
@@ -189,7 +223,7 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
             "status":"disabled", "deployment_catalog_entity_id":id, "token_limit":null,
             "token_window_seconds":null, "used_tokens":null, "remaining_tokens":null,
             "unknown_events":0, "next_expiry_at":null, "retry_at":null,
-            "history_started_at":history_started_at, "history_complete":false
+            "history_started_at":history_started_at, "history_complete":false, "approximate_mode":false
         })));
     };
     let snapshot = state.agent_runs.deployment_usage_window(id, window_seconds).await.map_err(error_response)?;
@@ -201,17 +235,26 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
             .saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())
     };
     let used: u128 = snapshot.events.iter().filter(|e| !is_unknown(e))
-        .fold(0_u128, |total, e| total.saturating_add(event_tokens(e)));
-    let unknown = snapshot.events.iter().filter(|e| is_unknown(e)).count();
-    let status = if unknown > 0 { "unknown" } else if used >= token_limit as u128 { "exhausted" } else { "available" };
-    let remaining = if status == "unknown" { 0 } else { (token_limit as u128).saturating_sub(used).min(i64::MAX as u128) as i64 };
+        .fold(0_u128, |total, e| total.saturating_add(event_tokens(e)))
+        .saturating_add(snapshot.diagnostic_events.iter().filter(|e| e.request_state == "known")
+            .fold(0_u128, |total, e| total.saturating_add(u128::try_from(e.input_tokens.unwrap_or_default()).unwrap_or_default()).saturating_add(u128::try_from(e.output_tokens.unwrap_or_default()).unwrap_or_default())));
+    let reserved: u128 = snapshot.diagnostic_events.iter().filter(|e| e.request_state == "reserved")
+        .fold(0_u128, |total, e| total.saturating_add(u128::try_from(e.reserved_tokens).unwrap_or_default()));
+    let diagnostic_unknown = snapshot.diagnostic_events.iter().filter(|e| e.request_state == "unknown" || (e.request_state == "known" && (e.input_tokens.is_none() || e.output_tokens.is_none()))).count();
+    let unknown = snapshot.events.iter().filter(|e| is_unknown(e)).count() + diagnostic_unknown;
+    let status = if unknown > 0 { "unknown" } else if used.saturating_add(reserved) >= token_limit as u128 { "exhausted" } else { "available" };
+    let remaining = if status == "unknown" { 0 } else { (token_limit as u128).saturating_sub(used).saturating_sub(reserved).min(i64::MAX as u128) as i64 };
     let expiry = |event: &metadata::DeploymentTokenUsageEvent| {
         chrono::Duration::try_seconds(window_seconds).and_then(|window| event.server_recorded_at.checked_add_signed(window))
     };
-    let next_expiry = snapshot.events.iter().filter_map(expiry).min();
+    let diagnostic_expiries = snapshot.diagnostic_events.iter().filter(|e| e.request_state != "reserved")
+        .filter_map(|e| e.server_recorded_at.and_then(|at| chrono::Duration::try_seconds(window_seconds).and_then(|window| at.checked_add_signed(window))));
+    let next_expiry = snapshot.events.iter().filter_map(expiry).chain(diagnostic_expiries).min();
     let retry_at = if status == "available" { Some(snapshot.now) } else {
-        let mut expiries = snapshot.events.iter().filter_map(|event| expiry(event).map(|at| (at, event))).collect::<Vec<_>>();
-        expiries.sort_by_key(|(at, _)| *at);
+        let mut expiries = snapshot.events.iter().filter_map(|event| expiry(event).map(|at| (at, Some(event), None)))
+            .chain(snapshot.diagnostic_events.iter().filter(|e| e.request_state != "reserved").filter_map(|event| event.server_recorded_at.and_then(|recorded| chrono::Duration::try_seconds(window_seconds).and_then(|window| recorded.checked_add_signed(window))).map(|at| (at, None, Some(event)))))
+            .collect::<Vec<_>>();
+        expiries.sort_by_key(|(at, _, _)| *at);
         let mut known_used = used;
         let mut unknown_left = unknown;
         let mut retry = None;
@@ -219,21 +262,27 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
         while index < expiries.len() {
             let at = expiries[index].0;
             while index < expiries.len() && expiries[index].0 == at {
-                let event = expiries[index].1;
-                if is_unknown(event) { unknown_left = unknown_left.saturating_sub(1); }
-                else { known_used = known_used.saturating_sub(event_tokens(event)); }
+                if let Some(event) = expiries[index].1 {
+                    if is_unknown(event) { unknown_left = unknown_left.saturating_sub(1); }
+                    else { known_used = known_used.saturating_sub(event_tokens(event)); }
+                } else if let Some(event) = expiries[index].2 {
+                    if event.request_state == "unknown" { unknown_left = unknown_left.saturating_sub(1); }
+                    else { known_used = known_used.saturating_sub(u128::try_from(event.input_tokens.unwrap_or_default()).unwrap_or_default().saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())); }
+                }
                 index += 1;
             }
-            if unknown_left == 0 && known_used < token_limit as u128 { retry = Some(at); break; }
+            if unknown_left == 0 && known_used.saturating_add(reserved) < token_limit as u128 { retry = Some(at); break; }
         }
         retry
     };
     Ok(Json(serde_json::json!({
         "status":status, "deployment_catalog_entity_id":id, "token_limit":token_limit,
         "token_window_seconds":window_seconds, "used_tokens":used.min(i64::MAX as u128) as i64,
-        "remaining_tokens":remaining, "unknown_events":unknown,
+        "remaining_tokens":remaining, "reserved_tokens":reserved, "unknown_events":unknown,
         "next_expiry_at":next_expiry, "retry_at":retry_at,
-        "history_started_at":snapshot.history_started_at, "history_complete":false
+        "history_started_at":snapshot.history_started_at, "history_complete":false,
+        "approximate_mode":true,
+        "approximation_warning":"Оценка input токенов приблизительная, поддержка output cap провайдером не подтверждена; размер перерасхода не гарантируется."
     })))
 }
 
@@ -578,19 +627,23 @@ pub(crate) async fn verification_gate(state: &AppState, org_id: Uuid, kind: Cata
         }
     }
     if let Some(prev) = previous {
-        let standing: Option<(bool, Option<String>)> = sqlx::query_as("SELECT ok, accepted_by FROM catalog_verification WHERE entity_id = $1 AND config_hash = $2")
+        let standing: Option<(bool, Option<String>, bool)> = sqlx::query_as("SELECT ok, accepted_by, usage_confirmed FROM catalog_verification WHERE entity_id = $1 AND config_hash = $2")
             .bind(prev.id)
             .bind(&hash)
             .fetch_optional(&state.db_pool)
             .await
             .map_err(|e| error_response(Error::Other(e.to_string())))?;
-        if let Some((ok, accepted_by)) = standing {
-            if ok || accepted_by.is_some() {
+        if let Some((ok, accepted_by, usage_confirmed)) = standing {
+            let requires_usage = body.get("token_limit").and_then(Value::as_i64).is_some();
+            if (ok || accepted_by.is_some()) && (!requires_usage || usage_confirmed) {
                 return Ok(Gate::Open);
             }
         }
     }
     if accept {
+        if body.get("token_limit").and_then(Value::as_i64).is_some() {
+            return Err(error_response(Error::InvalidInput("risk acceptance cannot enable a token quota until model verification confirms complete usage".into())));
+        }
         return Ok(Gate::Override(hash));
     }
     Err(error_response(Error::InvalidInput(
@@ -623,6 +676,10 @@ pub struct VerificationResponse {
     pub checked_by: String,
     pub accepted_by: Option<String>,
     pub accepted_reason: Option<String>,
+    pub usage_confirmed: bool,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub usage_warning: Option<String>,
     /// Set when the probe ran without the provider's key (it is held outside the platform).
     pub note: Option<String>,
 }
@@ -643,18 +700,28 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
 
     let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
 
-    let result = crate::model_verify::probe(
+    let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0).unwrap_or(200);
+    let budget = CatalogDiagnosticBudget {
+        repository: state.agent_runs.clone(),
+        deployment_id: entity.id,
+        operation_id: Uuid::new_v4(),
+        token_limit: entity.body.get("token_limit").and_then(Value::as_i64),
+        window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64),
+    };
+    let result = crate::model_verify::probe_with_budget(
         provider["base_url"].as_str().unwrap_or_default(),
         api_key.as_deref(),
         entity.body["model_id"].as_str().unwrap_or_default(),
         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
+        max_output_tokens,
         PROBE_TIMEOUT,
+        Some(&budget),
     )
     .await;
     let checks = serde_json::to_value(&result.checks).map_err(|e| error_response(Error::Other(e.to_string())))?;
     let row = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, Option<String>, Option<String>)>(
-        "INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by) VALUES ($1, $2, $3, $4, $5) \
-         ON CONFLICT (entity_id, config_hash) DO UPDATE SET ok = EXCLUDED.ok, checks = EXCLUDED.checks, checked_by = EXCLUDED.checked_by, checked_at = now() \
+        "INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by, usage_confirmed, input_tokens, output_tokens) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (entity_id, config_hash) DO UPDATE SET ok = EXCLUDED.ok, checks = EXCLUDED.checks, checked_by = EXCLUDED.checked_by, usage_confirmed = EXCLUDED.usage_confirmed, input_tokens = EXCLUDED.input_tokens, output_tokens = EXCLUDED.output_tokens, checked_at = now() \
          RETURNING checked_at, accepted_by, accepted_reason",
     )
     .bind(entity.id)
@@ -662,11 +729,19 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
     .bind(result.ok)
     .bind(&checks)
     .bind(&claims.subject)
+    .bind(result.usage_confirmed)
+    .bind(result.input_tokens)
+    .bind(result.output_tokens)
     .fetch_one(&state.db_pool)
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
     record(&state, entity.org_id, Some(&entity), if result.ok { "verified" } else { "verification_failed" }, &claims.subject).await;
-    Ok(Json(VerificationResponse { ok: result.ok, checks, checked_at: row.0, checked_by: claims.subject, accepted_by: row.1, accepted_reason: row.2, note }))
+    let usage_warning = if !result.usage_confirmed {
+        Some("Проверка не подтвердила полный фактический input/output usage; такой deployment не сможет подтвердить расход этого запроса.".to_owned())
+    } else if entity.body.get("token_limit").and_then(Value::as_i64).is_some() {
+        Some("Режим квоты приблизительный: оценка input и поддержка output cap провайдером не подтверждены; размер перерасхода не гарантируется.".to_owned())
+    } else { None };
+    Ok(Json(VerificationResponse { ok: result.ok, checks, checked_at: row.0, checked_by: claims.subject, accepted_by: row.1, accepted_reason: row.2, usage_confirmed: result.usage_confirmed, input_tokens: result.input_tokens, output_tokens: result.output_tokens, usage_warning, note }))
 }
 
 /// The provider's key when the platform holds it, or why the probe ran without
@@ -747,14 +822,18 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
     let notes = deployment_notes(&state, &entity).await?;
     let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
-    let result = crate::model_verify::probe_proposal_repeated(
+    let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0).unwrap_or(200);
+    let budget = CatalogDiagnosticBudget { repository: state.agent_runs.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
+    let result = crate::model_verify::probe_proposal_repeated_with_budget(
         provider["base_url"].as_str().unwrap_or_default(),
         api_key.as_deref(),
         entity.body["model_id"].as_str().unwrap_or_default(),
         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
         notes.as_deref(),
         required,
+        max_output_tokens,
         PROBE_TIMEOUT,
+        Some(&budget),
     )
     .await;
     let status = if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
@@ -839,13 +918,17 @@ pub async fn verify_coding(State(state): State<AppState>, headers: HeaderMap, Pa
     let hash = verification_hash(&entity.body, &provider);
     let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
     let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
-    let result = crate::model_verify::probe_coding_repeated(
+    let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0).unwrap_or(200);
+    let budget = CatalogDiagnosticBudget { repository: state.agent_runs.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
+    let result = crate::model_verify::probe_coding_repeated_with_budget(
         provider["base_url"].as_str().unwrap_or_default(),
         api_key.as_deref(),
         entity.body["model_id"].as_str().unwrap_or_default(),
         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
         required,
+        max_output_tokens,
         PROBE_TIMEOUT,
+        Some(&budget),
     )
     .await;
     let status = if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
@@ -916,8 +999,8 @@ pub(crate) async fn admitted_for_coding(state: &AppState, entities: &[CatalogEnt
 /// readiness probe, or has an explicit administrator acceptance. A verification
 /// for an older configuration hash never makes the current deployment ready.
 pub(crate) async fn ready_deployments(state: &AppState, entities: &[CatalogEntity]) -> Result<std::collections::HashSet<Uuid>, sqlx::Error> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT entity_id, config_hash FROM catalog_verification
+    let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT entity_id, config_hash, usage_confirmed FROM catalog_verification
           WHERE ok OR accepted_by IS NOT NULL",
     )
     .fetch_all(&state.db_pool)
@@ -933,7 +1016,8 @@ pub(crate) async fn ready_deployments(state: &AppState, entities: &[CatalogEntit
             continue;
         };
         let hash = verification_hash(&deployment.body, &provider.body);
-        if rows.iter().any(|(id, stored_hash)| *id == deployment.id && *stored_hash == hash) {
+        let requires_usage = deployment.body.get("token_limit").and_then(Value::as_i64).is_some();
+        if rows.iter().any(|(id, stored_hash, usage_confirmed)| *id == deployment.id && *stored_hash == hash && (!requires_usage || *usage_confirmed)) {
             ready.insert(deployment.id);
         }
     }
@@ -950,15 +1034,15 @@ pub async fn verification(State(state): State<AppState>, headers: HeaderMap, Pat
     }
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
-    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT ok, checks, checked_at, checked_by, accepted_by, accepted_reason FROM catalog_verification WHERE entity_id = $1 AND config_hash = $2",
+    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String, Option<String>, Option<String>, bool, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens FROM catalog_verification WHERE entity_id = $1 AND config_hash = $2",
     )
     .bind(entity.id)
     .bind(&hash)
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    Ok(Json(row.map(|(ok, checks, checked_at, checked_by, accepted_by, accepted_reason)| VerificationResponse { ok, checks, checked_at, checked_by, accepted_by, accepted_reason, note: None })))
+    Ok(Json(row.map(|(ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens)| VerificationResponse { ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens, usage_warning: (!usage_confirmed).then(|| "Проверка не подтвердила полный usage модели.".to_owned()), note: None })))
 }
 
 pub(crate) async fn provider_body_for_import(state: &AppState, entity: &CatalogEntity) -> Result<Value, Response> {

@@ -8,7 +8,7 @@
 -- `is_test` marks a window of test code (a test file, or the part of a Rust file after `#[cfg(test)]`): a search
 -- for the code that does something leaves tests out unless asked, because a test names the same things.
 
---changeset ai-author:0167-code-chunk-embedding
+--changeset ai-author:0169-code-chunk-embedding
 CREATE TABLE code_chunk_embedding (
     repo_id UUID NOT NULL REFERENCES repository(id) ON DELETE CASCADE,
     path TEXT NOT NULL,
