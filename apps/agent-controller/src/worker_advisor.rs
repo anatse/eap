@@ -6,7 +6,7 @@
 //! the advisor deployment's own key, never under the run's grant, so the advisor can neither write nor
 //! reach a platform tool, and the run's scope is not touched.
 
-use super::{truncate, ModelToolCallMode, OpenAiCompatibleAdapter, Worker, WorkerConfig};
+use super::{truncate, ModelToolCallMode, OpenAiCompatibleAdapter, Worker};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,6 +22,7 @@ const ADVISOR_CONTEXT_CHARS: usize = 6000;
 /// (`AGENT_WORKER_ADVISOR_*`). Absent when the profile names no advisor or allows no consultation.
 #[derive(Clone, Debug)]
 pub struct AdvisorConfig {
+    pub deployment_catalog_entity_id: String,
     pub model_url: String,
     pub model_id: String,
     pub api_key: String,
@@ -31,11 +32,11 @@ pub struct AdvisorConfig {
 /// stops the worker at start, never a run that silently has no advisor it was promised.
 pub fn advisor_from_env() -> Result<Option<AdvisorConfig>> {
     let read = |name: &str| env::var(name).ok().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty());
-    let (url, id, key) = (read("AGENT_WORKER_ADVISOR_MODEL_URL"), read("AGENT_WORKER_ADVISOR_MODEL_ID"), read("AGENT_WORKER_ADVISOR_API_KEY"));
-    match (url, id, key) {
-        (None, None, None) => Ok(None),
-        (Some(url), Some(model_id), Some(api_key)) => Ok(Some(AdvisorConfig { model_url: url.trim_end_matches('/').to_owned(), model_id, api_key })),
-        _ => bail!("AGENT_WORKER_ADVISOR_MODEL_URL, AGENT_WORKER_ADVISOR_MODEL_ID and AGENT_WORKER_ADVISOR_API_KEY are set together or not at all"),
+    let (deployment_id, url, id, key) = (read("AGENT_WORKER_ADVISOR_DEPLOYMENT_ID"), read("AGENT_WORKER_ADVISOR_MODEL_URL"), read("AGENT_WORKER_ADVISOR_MODEL_ID"), read("AGENT_WORKER_ADVISOR_API_KEY"));
+    match (deployment_id, url, id, key) {
+        (None, None, None, None) => Ok(None),
+        (Some(deployment_catalog_entity_id), Some(url), Some(model_id), Some(api_key)) => Ok(Some(AdvisorConfig { deployment_catalog_entity_id, model_url: url.trim_end_matches('/').to_owned(), model_id, api_key })),
+        _ => bail!("AGENT_WORKER_ADVISOR_DEPLOYMENT_ID, AGENT_WORKER_ADVISOR_MODEL_URL, AGENT_WORKER_ADVISOR_MODEL_ID and AGENT_WORKER_ADVISOR_API_KEY are set together or not at all"),
     }
 }
 
@@ -57,8 +58,8 @@ struct Grant {
 impl Worker {
     /// Asks the advisor for `purpose` (`plan` or `failure`). The consultation is counted when it starts,
     /// so a call that fails still spends it: the limit bounds calls, not answers. Never fails the attempt.
-    pub(super) async fn consult_advisor(&self, purpose: &str, question: &str, context: &str) -> Consultation {
-        let Some(advisor) = &self.config.advisor else {
+    pub(super) async fn consult_advisor(&mut self, purpose: &str, question: &str, context: &str) -> Consultation {
+        let Some(advisor) = self.config.advisor.clone() else {
             return self.advisor_refused(purpose, "the profile names no advisor or allows no consultation");
         };
         let grant = match self.count_consultation(purpose).await {
@@ -69,7 +70,7 @@ impl Worker {
         if !grant.granted {
             return self.advisor_refused(purpose, &format!("the limit is spent: {} of {} consultations used", grant.used, grant.limit));
         }
-        match ask_advisor(&self.config, advisor, question, context).await {
+        match ask_advisor(self, &advisor, purpose, question, context).await {
             Ok(text) => {
                 let advice = text.trim().to_owned();
                 if advice.is_empty() {
@@ -102,12 +103,13 @@ impl Worker {
 }
 
 /// One advisor request: no tools, no tool choice, the advisor deployment's own key.
-async fn ask_advisor(config: &WorkerConfig, advisor: &AdvisorConfig, question: &str, context: &str) -> Result<String> {
-    let adapter = OpenAiCompatibleAdapter::with(advisor.model_url.clone(), advisor.model_id.clone(), advisor.api_key.clone(), ModelToolCallMode::Standard, config.tls_insecure)?;
+async fn ask_advisor(worker: &mut Worker, advisor: &AdvisorConfig, purpose: &str, question: &str, context: &str) -> Result<String> {
+    let adapter = OpenAiCompatibleAdapter::with(advisor.model_url.clone(), advisor.model_id.clone(), advisor.api_key.clone(), ModelToolCallMode::Standard, worker.config.tls_insecure)?;
     let digest: String = context.chars().take(ADVISOR_CONTEXT_CHARS).collect();
     let messages: Vec<Value> = vec![
         json!({ "role": "system", "content": ADVISOR_SYSTEM }),
         json!({ "role": "user", "content": format!("{question}\n\nContext:\n{digest}") }),
     ];
-    Ok(adapter.stream_chat(&messages, &[], None).await?.text)
+    let turn = worker.managed_model_turn_for(&adapter, &format!("advisor-{purpose}"), Some(&advisor.deployment_catalog_entity_id), &messages, &[], None).await?;
+    Ok(turn.text)
 }
