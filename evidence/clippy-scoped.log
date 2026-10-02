@@ -1,0 +1,2060 @@
+Warning: truncated output (original token count: 68502)
+Total output lines: 5003
+
+    Checking common v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/common)
+    Checking agent-controller-core v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/agent-controller)
+    Checking test-support v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support)
+    Checking storage v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage)
+    Checking metadata v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/metadata)
+    Checking spec v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/spec)
+    Checking search v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/search)
+    Checking adapter-contracts v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/adapter-contracts)
+    Checking plugin v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/plugin)
+    Checking secrets v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/secrets)
+    Checking git v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/git)
+    Checking intelligence v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/intelligence)
+    Checking auth v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/auth)
+    Checking architecture v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/architecture)
+    Checking agentgw v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/agentgw)
+    Checking server v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/server)
+error: this pattern is unneeded as the `..` pattern can match that element
+    --> apps/server/src/model_catalog.rs:1245:25
+     |
+1245 |         Some((run_repo, _, ..)) if run_repo != repo_id => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+     |                         ^^^ help: remove it
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unneeded_wildcard_pattern
+     = note: `-D clippy::unneeded-wildcard-pattern` implied by `-D warnings`
+     = help: to override `-D warnings` add `#[allow(clippy::unneeded_wildcard_pattern)]`
+
+error: indexing may panic
+  --> apps/server/src/availability.rs:75:28
+   |
+75 |         let current = &mut counts[class.index()];
+   |                            ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: consider using `.get(n)` or `.get_mut(n)` instead
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+   = note: requested on the command line with `-D clippy::indexing-slicing`
+
+error: indexing may panic
+  --> apps/server/src/availability.rs:99:27
+   |
+99 |             let current = counts[class.index()];
+   |                           ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: consider using `.get(n)` or `.get_mut(n)` instead
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/availability.rs:117:27
+    |
+117 |             let current = counts[class.index()];
+    |                           ^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/agent_tasks.rs:872:33
+    |
+872 |             let Some(attempt) = slots[index].take() else { continue };
+    |                                 ^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: this `if` statement can be collapsed
+   --> apps/server/src/mvp_acceptance.rs:465:9
+    |
+465 | / ...   if let Ok(events) = state.conversations.list_events(session_id, 0, 500).await {
+466 | | ...       if let Some(existing) = events.into_iter().find(|event| event.client_event_id == request.client_event_id) {
+467 | | ...           return (StatusCode::OK, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(existing...
+468 | | ...       }
+469 | | ...   }
+    | |_______^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#collapsible_if
+    = note: `-D clippy::collapsible-if` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::collapsible_if)]`
+help: collapse nested if block
+    |
+465 ~         if let Ok(events) = state.conversations.list_events(session_id, 0, 500).await
+466 ~             && let Some(existing) = events.into_iter().find(|event| event.client_event_id == request.client_event_id) {
+467 |                 return (StatusCode::OK, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(existing.id) })).into_response();
+468 ~             }
+    |
+
+error: the `Err`-variant returned from this function is very large
+  --> apps/server/src/conversations.rs:81:95
+   |
+81 | async fn authorize(state: &AppState, headers: &HeaderMap, repo_id: RepoId, action: Action) -> Result<auth::Claims, Response> {
+   |                                                                                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+   |
+   = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+   = note: `-D clippy::result-large-err` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(clippy::result_large_err)]`
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:100:80
+    |
+100 | async fn owned_session(state: &AppState, repo_id: RepoId, session_id: Uuid) -> Result<ConversationSession, Response> {
+    |                                                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:108:153
+    |
+108 | ...eateSessionRequest>) -> Result<Json<SessionResponse>, Response> {
+    |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:122:175
+    |
+122 | ...nameSessionRequest>) -> Result<Json<SessionResponse>, Response> {
+    |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:134:132
+    |
+134 | ...uid)>, headers: HeaderMap) -> Result<StatusCode, Response> {
+    |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:147:109
+    |
+147 | ...eaders: HeaderMap) -> Result<Json<Vec<SessionResponse>>, Response> {
+    |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:157:129
+    |
+157 | ... headers: HeaderMap) -> Result<Json<SessionResponse>, Response> {
+    |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:163:162
+    |
+163 | ...headers: HeaderMap) -> Result<Json<Vec<EventResponse>>, Response> {
+    |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:170:171
+    |
+170 | ...EventRequest>) -> Result<(StatusCode, Json<EventResponse>), Response> {
+    |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:227:6
+    |
+227 | ) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, Response> {
+    |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:355:6
+    |
+355 | ) -> Result<(StatusCode, Json<ExploreRequestResponse>), Response> {
+    |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:393:6
+    |
+393 | ) -> Result<(StatusCode, Json<ProposalRequestResponse>), Response> {
+    |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:433:6
+    |
+433 | ) -> Result<Json<Vec<QuestionStatusResponse>>, Response> {
+    |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:467:6
+    |
+467 | ) -> Result<(StatusCode, Json<CreateProposalResponse>), Response> {
+    |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/conversations.rs:517:6
+    |
+517 | ) -> Result<(StatusCode, Json<EventResponse>), Response> {
+    |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this closure is very large
+   --> apps/server/src/conversations.rs:588:18
+    |
+588 | ...ap(|value| value.as_str().ok_or_else(|| (StatusCode::BAD_REQUEST, "applicable_task_ids must contain UUID strings").into_response())?.parse::<Uuid>().map_err(|_| (StatusCode::BAD_REQUEST, "applicable_task_ids must contain UUID strings").into_response()))
+    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:116:66
+    |
+116 | fn validate_profile_identity(kind: CatalogKind, body: &Value) -> Result<(), Response> {
+    |                                                                  ^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:165:124
+    |
+165 | ...: Option<&CatalogEntity>) -> Result<auth::Claims, Response> {
+    |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:173:131
+    |
+173 | ... Query<ListQuery>) -> Result<Json<Vec<EntityResponse>>, Response> {
+    |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:181:137
+    |
+181 | ...reateRequest>) -> Result<(StatusCode, Json<EntityResponse>), Response> {
+    |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:201:94
+    |
+201 | pub async fn get(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<EntityResponse>, Response> {
+    |                                                                                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:209:97
+    |
+209 | pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Value>, Response> {
+    |                                                                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: match can be simplified with `.unwrap_or_default()`
+   --> apps/server/src/model_catalog.rs:220:29
+    |
+220 |       let max_output_tokens = match entity.body.get("max_output_tokens").and_then(Value::as_i64) {
+    |  _____________________________^
+221 | |         Some(tokens) => tokens,
+222 | |         None => 0,
+223 | |     };
+    | |_____^ help: ascribe the type i64 and replace your expression with: `entity.body.get("max_output_tokens").and_then(Value::as_i64).unwrap_or_default()`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#manual_unwrap_or_default
+    = note: `-D clippy::manual-unwrap-or-default` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::manual_unwrap_or_default)]`
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:273:22
+    |
+273 |             let at = expiries[index].0;
+    |                      ^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:274:45
+    |
+274 |             while index < expiries.len() && expiries[index].0 == at {
+    |                                             ^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:275:38
+    |
+275 |                 if let Some(event) = expiries[index].1 {
+    |                                      ^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:278:45
+    |
+278 |                 } else if let Some(event) = expiries[index].2 {
+    |                                             ^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:299:142
+    |
+299 | ...n<NewVersionRequest>) -> Result<Json<EntityResponse>, Response> {
+    |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:317:98
+    |
+317 | ...h(id): Path<Uuid>) -> Result<Json<Vec<EntityResponse>>, Response> {
+    |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:371:13
+    |
+371 |         && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+    |             ^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:371:46
+    |
+371 |         && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+    |                                              ^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:394:107
+    |
+394 | ..._id): Path<Uuid>) -> Result<Json<Vec<SecretRefResponse>>, Response> {
+    |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:407:162
+    |
+407 | ...<PutSecretRequest>) -> Result<Json<SecretRefResponse>, Response> {
+    |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: this `if` statement can be collapsed
+   --> apps/server/src/model_catalog.rs:452:5
+    |
+452 | /     if let Some((old,)) = previous {
+453 | |         if old != new_id.as_uuid() {
+454 | |             if let Err(error) = state.secret_store.delete_secret(SecretId::new(old)).await {
+455 | |                 tracing::warn!(%error, "failed to delete a rotated model catalog secret");
+...   |
+458 | |     }
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+452 ~     if let Some((old,)) = previous
+453 ~         && old != new_id.as_uuid() {
+454 |             if let Err(error) = state.secret_store.delete_secret(SecretId::new(old)).await {
+455 |                 tracing::warn!(%error, "failed to delete a rotated model catalog secret");
+456 |             }
+457 ~         }
+    |
+
+error: this `if` statement can be collapsed
+   --> apps/server/src/model_catalog.rs:453:9
+    |
+453 | /         if old != new_id.as_uuid() {
+454 | |             if let Err(error) = state.secret_store.delete_secret(SecretId::new(old)).await {
+455 | |                 tracing::warn!(%error, "failed to delete a rotated model catalog secret");
+456 | |             }
+457 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+453 ~         if old != new_id.as_uuid()
+454 ~             && let Err(error) = state.secret_store.delete_secret(SecretId::new(old)).await {
+455 |                 tracing::warn!(%error, "failed to delete a rotated model catalog secret");
+456 ~             }
+    |
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:464:126
+    |
+464 | ...e)): Path<(Uuid, String)>) -> Result<StatusCode, Response> {
+    |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:506:77
+    |
+506 | pub(crate) fn require_known_skill_tools(kind: CatalogKind, body: &Value) -> Result<(), Response> {
+    |                                                                             ^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:555:80
+    |
+555 | pub(crate) fn require_known_process_stages(kind: CatalogKind, body: &Value) -> Result<(), Response> {
+    |                                                                                ^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:568:113
+    |
+568 | pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind: CatalogKind, body: &Value) -> Result<(), Response> {
+    |                                                                                                                 ^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:605:79
+    |
+605 | async fn provider_body(state: &AppState, org_id: Uuid, deployment: &Value) -> Result<Value, Response> {
+    |                                                                               ^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:624:155
+    |
+624 | ..., body: &Value, accept: bool) -> Result<Gate, Response> {
+    |                                     ^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: this `if` statement can be collapsed
+   --> apps/server/src/model_catalog.rs:631:5
+    |
+631 | /     if let Some(prev) = previous {
+632 | |         if prev.body["enabled"].as_bool() == Some(true) {
+633 | |             let prev_provider = provider_body(state, org_id, &prev.body).await?;
+634 | |             if verification_hash(&prev.body, &prev_provider) == hash {
+...   |
+638 | |     }
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+631 ~     if let Some(prev) = previous
+632 ~         && prev.body["enabled"].as_bool() == Some(true) {
+633 |             let prev_provider = provider_body(state, org_id, &prev.body).await?;
+...
+636 |             }
+637 ~         }
+    |
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:632:12
+    |
+632 |         if prev.body["enabled"].as_bool() == Some(true) {
+    |            ^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:701:97
+    |
+701 | ...h(id): Path<Uuid>) -> Result<Json<VerificationResponse>, Response> {
+    |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:722:9
+    |
+722 |         provider["base_url"].as_str().unwrap_or_default(),
+    |         ^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:724:9
+    |
+724 |         entity.body["model_id"].as_str().unwrap_or_default(),
+    |         ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:725:9
+    |
+725 |         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:759:76
+    |
+759 | async fn provider_key(state: &AppState, org_id: Uuid, provider: &Value) -> Result<(Option<String>, Option<String>), Response> {
+    |                                                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:811:76
+    |
+811 | async fn deployment_notes(state: &AppState, deployment: &CatalogEntity) -> Result<Option<String>, Response> {
+    |                                                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:823:150
+    |
+823 | ...fyProposeRequest>>) -> Result<Json<AdmissionResponse>, Response> {
+    |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:838:9
+    |
+838 |         provider["base_url"].as_str().unwrap_or_default(),
+    |         ^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:840:9
+    |
+840 |         entity.body["model_id"].as_str().unwrap_or_default(),
+    |         ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:841:9
+    |
+841 |         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:878:108
+    |
+878 | ...d): Path<Uuid>) -> Result<Json<Option<AdmissionResponse>>, Response> {
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:903:20
+    |
+903 |         let slug = deployment.body["provider"].as_str().unwrap_or_default();
+    |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:920:149
+    |
+920 | ...fyProposeRequest>>) -> Result<Json<AdmissionResponse>, Response> {
+    |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:934:9
+    |
+934 |         provider["base_url"].as_str().unwrap_or_default(),
+    |         ^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:936:9
+    |
+936 |         entity.body["model_id"].as_str().unwrap_or_default(),
+    |         ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:937:9
+    |
+937 |         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog.rs:973:107
+    |
+973 | ...d): Path<Uuid>) -> Result<Json<Option<AdmissionResponse>>, Response> {
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: indexing may panic
+   --> apps/server/src/model_catalog.rs:998:20
+    |
+998 |         let slug = deployment.body["provider"].as_str().unwrap_or_default();
+    |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1020:20
+     |
+1020 |         let slug = deployment.body["provider"].as_str().unwrap_or_default();
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: the `Err`-variant returned from this function is very large
+    --> apps/server/src/model_catalog.rs:1038:103
+     |
+1038 | ...: Path<Uuid>) -> Result<Json<Option<VerificationResponse>>, Response> {
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+     |
+     = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+    --> apps/server/src/model_catalog.rs:1058:91
+     |
+1058 | pub(crate) async fn provider_body_for_import(state: &AppState, entity: &CatalogEntity) -> Result<Value, Response> {
+     |                                                                                           ^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+     |
+     = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+    --> apps/server/src/model_catalog.rs:1087:95
+     |
+1087 | async fn check_assignment(state: &AppState, org_id: Uuid, kind: CatalogKind, body: &Value) -> Result<(), Response> {
+     |                                                                                               ^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+     |
+     = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: the `Err`-variant returned from this function is very large
+    --> apps/server/src/model_catalog.rs:1159:175
+     |
+1159 | ...n<ModelCredentialRequest>) -> Result<Response, Response> {
+     |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+     |
+     = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: unneeded `return` statement
+    --> apps/server/src/model_catalog.rs:1245:59
+     |
+1245 |         Some((run_repo, _, ..)) if run_repo != repo_id => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+     |                                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#needless_return
+     = note: `-D clippy::needless-return` implied by `-D warnings`
+     = help: to override `-D warnings` add `#[allow(clippy::needless_return)]`
+help: remove `return`
+     |
+1245 -         Some((run_repo, _, ..)) if run_repo != repo_id => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+1245 +         Some((run_repo, _, ..)) if run_repo != repo_id => Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+     |
+
+error: unneeded `return` statement
+    --> apps/server/src/model_catalog.rs:1246:87
+     |
+1246 | ...=> return Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into()))),
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#needless_return
+help: remove `return`
+     |
+1246 -         Some((_, status, ..)) if !matches!(status.as_str(), "created" | "running") => return Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into()))),
+1246 +         Some((_, status, ..)) if !matches!(status.as_str(), "created" | "running") => Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into()))),
+     |
+
+error: unneeded `return` statement
+    --> apps/server/src/model_catalog.rs:1247:20
+     |
+1247 |         Some(_) => return Err(error_response(Error::Forbidden("the run has no complete managed model credential binding".into()))),
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#needless_return
+help: remove `return`
+     |
+1247 -         Some(_) => return Err(error_response(Error::Forbidden("the run has no complete managed model credential binding".into()))),
+1247 +         Some(_) => Err(error_response(Error::Forbidden("the run has no complete managed model credential binding".into()))),
+     |
+
+error: unneeded `return` statement
+    --> apps/server/src/model_catalog.rs:1248:17
+     |
+1248 |         None => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#needless_return
+help: remove `return`
+     |
+1248 -         None => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+1248 +         None => Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+     |
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1193:20
+     |
+1193 |                 if deployment.body["enabled"] != true {
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1198:33
+     |
+1198 |                     .filter(|p| p.body["ready"] == true)
+     |                                 ^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1207:21
+     |
+1207 |                     runtime.body["enabled"] == true
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1208:28
+     |
+1208 |                         && runtime.body["profile_id"] == profile.slug
+     |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1209:28
+     |
+1209 |                         && runtime.body["deployment"] == deployment.slug
+     |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1213:37
+     |
+1213 |                 let provider_slug = deployment.body["provider"].as_str().unwrap_or_default();
+     |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1216:40
+     |
+1216 |                     .filter(|provider| provider.body["enabled"] == true)
+     |                                        ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: the `Err`-variant returned from this function is very large
+    --> apps/server/src/model_catalog.rs:1257:133
+     |
+1257 | ...t: ModelCredentialRequest) -> Result<Response, Response> {
+     |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+     |
+     = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1272:79
+     |
+1272 |     let profile = profiles.iter().find(|p| p.slug == profile_slug).filter(|p| p.body["ready"] == true)
+     |                                                                               ^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1274:24
+     |
+1274 |     let advisor_slug = profile.body["advisor_deployment"].as_str().filter(|slug| !slug.is_empty())
+     |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1276:8
+     |
+1276 |     if profile.body["advisor_consultations_per_attempt"].as_u64() == Some(0) {
+     |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1287:8
+     |
+1287 |     if current.body["enabled"] != true {
+     |        ^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1290:25
+     |
+1290 |     let provider_slug = current.body["provider"].as_str().unwrap_or_default();
+     |                         ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1292:82
+     |
+1292 |     let provider = providers.iter().find(|p| p.slug == provider_slug).filter(|p| p.body["enabled"] == true)
+     |                                                                                  ^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+    --> apps/server/src/model_catalog.rs:1294:23
+     |
+1294 |     let secret_ref = &provider.body["secret_ref"];
+     |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+  --> apps/server/src/model_catalog_import.rs:64:23
+   |
+64 |         let (a, b) = (octets[0], octets[1]);
+   |                       ^^^^^^^^^
+   |
+   = help: consider using `.get(n)` or `.get_mut(n)` instead
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+  --> apps/server/src/model_catalog_import.rs:64:34
+   |
+64 |         let (a, b) = (octets[0], octets[1]);
+   |                                  ^^^^^^^^^
+   |
+   = help: consider using `.get(n)` or `.get_mut(n)` instead
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog_import.rs:104:13
+    |
+104 |             secret["version"] = json!(version);
+    |             ^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: the `Err`-variant returned from this function is very large
+   --> apps/server/src/model_catalog_import.rs:156:138
+    |
+156 | ...y: axum::body::Bytes) -> Result<Json<ImportSummary>, Response> {
+    |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `axum::http::Response<axum::body::Body>`, for example by boxing large elements or replacing it with `Box<axum::http::Response<axum::body::Body>>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#result_large_err
+
+error: indexing may panic
+   --> apps/server/src/model_catalog_import.rs:203:9
+    |
+203 |         rolled["image_digest"] = digest.clone();
+    |         ^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog_import.rs:207:9
+    |
+207 |         body["image_digest"] = Value::Null;
+    |         ^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_catalog_import.rs:218:50
+    |
+218 |     if entity.kind != CatalogKind::Deployment || entity.body["enabled"].as_bool() != Some(true) {
+    |                                                  ^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_verify.rs:124:38
+    |
+124 | ...   let names: Vec<String> = body["data"].as_array().into_iter().chain(body["models"].as_array()).flatten().filter_map(|m| m["id"...
+    |                                ^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: indexing may panic
+   --> apps/server/src/model_verify.rs:124:80
+    |
+124 | ...   let names: Vec<String> = body["data"].as_array().into_iter().chain(body["models"].as_array()).flatten().filter_map(|m| m["id"...
+    |                                                                          ^^^^^^^^^^^^^^
+    |
+    = help: consider using `.get(n)` or `.get_mut(n)` instead
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: this `if` statement can be collapsed
+   --> apps/server/src/model_verify.rs:207:5
+    |
+207 | /     if let (Some(budget), Some(key)) = (budget, request_key.as_deref()) {
+208 | |         if let Err(error) = budget.report(key, input_tokens, output_tokens).await {
+209 | |             checks.push(check("usage_report", false, format!("usage report failed: {error}")));
+210 | |             return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None };
+211 | |         }
+212 | |     }
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+207 ~     if let (Some(budget), Some(key)) = (budget, request_key.as_deref())
+208 ~         && let Err(error) = budget.report(key, input_tokens, output_tokens).await {
+209 |             checks.push(check("usage_report", false, format!("usage report failed: {error}")));
+210 |             return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None };
+211 ~         }
+    |
+
+error: indexing may panic
+   --> a…38502 tokens truncated…        subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
+...    |
+1193 | |                     model_secret_store: None, model_secret_name: None, model_secret_version: None,
+1194 | |                 }).await.unwrap();
+     | |_________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1195:17
+     |
+1195 |                 PostgresAgentTaskRepository::new(pool).claim(task_id, "controller").await.unwrap();
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1201:30
+     |
+1201 |           let run_count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE agent_task_id = $1")
+     |  ______________________________^
+1202 | |             .bind(task_id).fetch_one(&pool).await.unwrap();
+     | |__________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1204:35
+     |
+1204 |           let task_status: String = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1")
+     |  ___________________________________^
+1205 | |             .bind(task_id).fetch_one(&pool).await.unwrap();
+     | |__________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1207:29
+     |
+1207 |           let state: String = sqlx::query_scalar("SELECT state FROM managed_job_intent WHERE id = $1")
+     |  _____________________________^
+1208 | |             .bind(intent_id)
+1209 | |             .fetch_one(&pool)
+1210 | |             .await
+1211 | |             .unwrap();
+     | |_____________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1219:21
+     |
+1219 |         let first = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1220:22
+     |
+1220 |         let second = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on an `Option` value
+    --> apps/server/src/managed_job_intents.rs:1224:27
+     |
+1224 |         let first_retry = first.retry.unwrap();
+     |                           ^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on an `Option` value
+    --> apps/server/src/managed_job_intents.rs:1225:28
+     |
+1225 |         let second_retry = second.retry.unwrap();
+     |                            ^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1235:9
+     |
+1235 | /         child_runs.create(NewAgentRun {
+1236 | |             id: first_retry.child_run_id,
+1237 | |             repo_id,
+1238 | |             system_id: None,
+...    |
+1255 | |             model_secret_version: None,
+1256 | |         }).await.unwrap();
+     | |_________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1257:9
+     |
+1257 | /         child_runs.transition(
+1258 | |             first_retry.child_run_id,
+1259 | |             "controller",
+1260 | |             AgentRunStatus::Failed,
+...    |
+1263 | |             &AgentRunUsageReport::default(),
+1264 | |         ).await.unwrap();
+     | |________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1265:9
+     |
+1265 | /         sqlx::query(
+1266 | |             "UPDATE managed_job_intent SET run_id = $2, attempt = 2, state = 'blocked' WHERE id = $1",
+1267 | |         ).bind(intent_id).bind(first_retry.child_run_id).execute(&pool).await.unwrap();
+     | |______________________________________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1268:9
+     |
+1268 | /         sqlx::query(
+1269 | |             "UPDATE managed_job_retry SET state = 'job_created' WHERE id = $1",
+1270 | |         ).bind(first_retry.id).execute(&pool).await.unwrap();
+     | |____________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1272:25
+     |
+1272 |           let successor = reserve_retry_in_db(
+     |  _________________________^
+1273 | |             &pool, repo_id, intent_id, first_retry.child_run_id, 3, 0, None, false,
+1274 | |         ).await.unwrap();
+     | |________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on an `Option` value
+    --> apps/server/src/managed_job_intents.rs:1276:20
+     |
+1276 |         assert_eq!(successor.retry.as_ref().unwrap().attempt, 3);
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1277:35
+     |
+1277 |           let prior_state: String = sqlx::query_scalar(
+     |  ___________________________________^
+1278 | |             "SELECT state FROM managed_job_retry WHERE id = $1",
+1279 | |         ).bind(first_retry.id).fetch_one(&pool).await.unwrap();
+     | |______________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1282:30
+     |
+1282 |           let row_count: i64 = sqlx::query_scalar(
+     |  ______________________________^
+1283 | |             "SELECT count(*) FROM managed_job_retry WHERE intent_id = $1",
+1284 | |         ).bind(intent_id).fetch_one(&pool).await.unwrap();
+     | |_________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1286:35
+     |
+1286 |           let task_status: String = sqlx::query_scalar(
+     |  ___________________________________^
+1287 | |             "SELECT status FROM agent_task WHERE id = $1",
+1288 | |         ).bind(first_retry.task_id).fetch_one(&pool).await.unwrap();
+     | |___________________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1298:9
+     |
+1298 | ...   sqlx::query("UPDATE agent_run SET outcome = 'needs_clarification' WHERE id = $1").bind(root_run).execute(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1302:22
+     |
+1302 |         let result = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation), false).await.unwrap();
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1305:25
+     |
+1305 | ... = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1316:9
+     |
+1316 | ...   sqlx::query("UPDATE managed_job_intent SET process = $2 WHERE id = $1").bind(intent_id).bind(&pinned).execute(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1317:27
+     |
+1317 |         let reservation = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1320:34
+     |
+1320 |         let due: Vec<RetryRow> = sqlx::query_as(LIST_DUE_RETRIES_SQL).fetch_all(&pool).await.unwrap();
+     |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1326:22
+     |
+1326 | ... = sqlx::query("UPDATE agent_run SET status = 'completed', outcome = 'verified_noop' WHERE id = $1").bind(run_id).execute(pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1338:27
+     |
+1338 |         let reservation = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, true).await.unwrap();
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1342:25
+     |
+1342 | ... = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1344:29
+     |
+1344 | ... = sqlx::query_scalar("SELECT count(*) FROM agent_run_failure WHERE run_id = $1").bind(parent_run_id).fetch_one(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1356:27
+     |
+1356 |         let reservation = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1360:58
+     |
+1360 | ... = sqlx::query_as("SELECT class, data FROM agent_run_failure WHERE run_id = $1").bind(parent_run_id).fetch_one(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: indexing may panic
+    --> apps/server/src/managed_job_intents.rs:1362:20
+     |
+1362 |         assert_eq!(data["reclassified_from"], "verified_noop");
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: consider using `.get(n)` or `.get_mut(n)` instead
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1363:21
+     |
+1363 |         let again = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1379:27
+     |
+1379 |         let reservation = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap();
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1383:20
+     |
+1383 |         let last = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 1, 0, None, false).await.unwrap();
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1395:26
+     |
+1395 | ... { sqlx::query_scalar::<_, Option<f64>>("SELECT EXTRACT(EPOCH FROM (not_before - now()))::float8 FROM managed_job_retry WHERE id = $1").bind(retry_id).fetch_one(&pool).await.unwrap() }
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1399:26
+     |
+1399 | ...   async move { sqlx::query_as::<_, RetryRow>(LIST_DUE_RETRIES_SQL).fetch_all(&pool).await.unwrap().into_iter().any(|retry| ret...
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1408:13
+     |
+1408 | ...   sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)").bind(parent_run_id).bind(&data).execute(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1410:31
+     |
+1410 | ...ation = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, profile_delay).await.unwrap();
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on an `Option` value
+    --> apps/server/src/managed_job_intents.rs:1414:31
+     |
+1414 |             assert!((waited - expected.unwrap()).abs() < 5.0, "{data}: waits {waited} s, expected {expected:?}");
+     |                               ^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1417:13
+     |
+1417 | ...   sqlx::query("UPDATE managed_job_retry SET not_before = now() - interval '1 second' WHERE id = $1").bind(retry.id).execute(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1422:9
+     |
+1422 | ...   sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'test_failed', '{}'::jsonb)").bind(parent_run_id).execute(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1423:27
+     |
+1423 |         let reservation = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, 300).await.unwrap();
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on an `Option` value
+    --> apps/server/src/managed_job_intents.rs:1424:34
+     |
+1424 |         assert_eq!(seconds_until(reservation.retry.unwrap().id).await, None);
+     |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1434:9
+     |
+1434 | ...   sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', '{}'::jsonb)").bind(parent_run_id).execute(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1436:22
+     |
+1436 |         let result = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 1, 0, None, false, 300).await.unwrap();
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1439:42
+     |
+1439 | ... = sqlx::query_scalar("SELECT last_error FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1451:21
+     |
+1451 | ...   let retry = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false).await.unwrap().retry.expect("a ...
+     |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1455:30
+     |
+1455 |                 let mut tx = pool.begin().await.unwrap();
+     |                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1456:27
+     |
+1456 | ...   let row = set_retry_state(&mut tx, repo_id, retry.id, state, message, expected).await.unwrap().expect("the retry exists");
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1457:17
+     |
+1457 |                 tx.commit().await.unwrap();
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1472:22
+     |
+1472 |         let mut tx = pool.begin().await.unwrap();
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1473:17
+     |
+1473 |         assert!(set_retry_state(&mut tx, repo_id, Uuid::new_v4(), "blocked", None, None).await.unwrap().is_none());
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1480:22
+     |
+1480 |         let result = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 1, 0, None, false).await.unwrap();
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1483:61
+     |
+1483 |           let (intent_state, task_status): (String, String) = sqlx::query_as(
+     |  _____________________________________________________________^
+1484 | |             "SELECT intent.state, task.status
+1485 | |                FROM managed_job_intent intent JOIN agent_task task ON task.id = intent.task_id
+1486 | |               WHERE intent.id = $1",
+1487 | |         ).bind(intent_id).fetch_one(&pool).await.unwrap();
+     | |_________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1501:28
+     |
+1501 |             let reserved = reserve_retry_in_db(&pool, repo_id, intent_id, parent_id, 2, 1, Some(&escalation), false).await.unwrap();
+     |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on an `Option` value
+    --> apps/server/src/managed_job_intents.rs:1503:25
+     |
+1503 |             let retry = reserved.retry.unwrap();
+     |                         ^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1509:13
+     |
+1509 | /             runs.create(NewAgentRun {
+1510 | |                 id: retry.child_run_id, repo_id, system_id: None, spec_change_id: None,
+1511 | |                 agent_task_id: Some(retry.task_id), repository_change_id: None, parent_run_id: Some(parent_id),
+1512 | |                 subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
+...    |
+1516 | |                 model_secret_version: None,
+1517 | |             }).await.unwrap();
+     | |_____________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1518:13
+     |
+1518 | /             runs.transition(retry.child_run_id, "controller", AgentRunStatus::Failed,
+1519 | |                 Some("chain fixture failure"), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
+     | |______________________________________________________________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1520:13
+     |
+1520 | /             sqlx::query("UPDATE managed_job_intent SET run_id = $2, attempt = $3, state = 'blocked' WHERE id = $1")
+1521 | |                 .bind(intent_id).bind(retry.child_run_id).bind(retry.attempt).execute(&pool).await.unwrap();
+     | |___________________________________________________________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1522:13
+     |
+1522 | /             sqlx::query("UPDATE managed_job_retry SET state = 'job_created' WHERE id = $1")
+1523 | |                 .bind(retry.id).execute(&pool).await.unwrap();
+     | |_____________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1528:24
+     |
+1528 |         let terminal = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 2, 1, Some(&escalation), false).await.unwrap();
+     |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1531:25
+     |
+1531 |           let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1")
+     |  _________________________^
+1532 | |             .bind(intent_id).fetch_one(&pool).await.unwrap();
+     | |____________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1534:54
+     |
+1534 |   ...   let (state, task_status): (String, String) = sqlx::query_as(
+     |  ____________________________________________________^
+1535 | | ...       "SELECT intent.state, task.status FROM managed_job_intent intent JOIN agent_task task ON task.id = intent.task_id WHER...
+1536 | | ...   ).bind(intent_id).fetch_one(&pool).await.unwrap();
+     | |_______________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1545:9
+     |
+1545 | /         runs.create(NewAgentRun {
+1546 | |             id: retry.child_run_id, repo_id, system_id: None, spec_change_id: None,
+1547 | |             agent_task_id: Some(retry.task_id), repository_change_id: None, parent_run_id: Some(retry.parent_run_id),
+1548 | |             subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
+...    |
+1552 | |             model_secret_version: None,
+1553 | |         }).await.unwrap();
+     | |_________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1554:9
+     |
+1554 | /         runs.transition(retry.child_run_id, "controller", AgentRunStatus::Failed,
+1555 | |             Some(&format!("{class}: fixture")), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
+     | |_______________________________________________________________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1556:9
+     |
+1556 |         runs.record_failure(retry.child_run_id, "controller", class, &serde_json::json!({})).await.unwrap();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1557:9
+     |
+1557 | /         sqlx::query("UPDATE managed_job_intent SET run_id = $2, attempt = $3, state = 'blocked' WHERE id = $1")
+1558 | |             .bind(intent_id).bind(retry.child_run_id).bind(retry.attempt).execute(pool).await.unwrap();
+     | |______________________________________________________________________________________________________^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1559:9
+     |
+1559 |         sqlx::query("UPDATE managed_job_retry SET state = 'job_created' WHERE id = $1").bind(retry.id).execute(pool).await.unwrap();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1563:9
+     |
+1563 | ...   PostgresAgentRunRepository::new(pool.clone()).record_failure(run_id, "controller", class, &serde_json::json!({})).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1575:22
+     |
+1575 |         let second = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation), false).await.unwrap();
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1580:20
+     |
+1580 | ...ext = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 1, Some(&escalation), false).await.unwrap();
+     |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on an `Option` value
+    --> apps/server/src/managed_job_intents.rs:1582:20
+     |
+1582 |         let next = next.retry.unwrap();
+     |                    ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on an `Option` value
+    --> apps/server/src/managed_job_intents.rs:1593:22
+     |
+1593 |         let second = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 0, None, false).await.unwrap().retry.unwrap();
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1593:22
+     |
+1593 |         let second = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 0, None, false).await.unwrap().retry.unwrap();
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1596:20
+     |
+1596 |         let stop = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 0, None, false).await.unwrap();
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1600:13
+     |
+1600 | ...   sqlx::query_as("SELECT status, blocked_reason, claimed_by FROM agent_task WHERE id = $1").bind(second.task_id).fetch_one(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1603:13
+     |
+1603 | ...   sqlx::query_as("SELECT outcome, summary FROM agent_run WHERE id = $1").bind(second.child_run_id).fetch_one(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on an `Option` value
+    --> apps/server/src/managed_job_intents.rs:1605:23
+     |
+1605 |         let summary = summary.unwrap();
+     |                       ^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1607:36
+     |
+1607 | ... = sqlx::query_scalar("SELECT state FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1609:25
+     |
+1609 | ... = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1612:21
+     |
+1612 |         let again = reserve_retry_in_db(&pool, repo_id, intent_id, second.child_run_id, 3, 0, None, false).await.unwrap();
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on an `Option` value
+    --> apps/server/src/managed_job_intents.rs:1624:26
+     |
+1624 | ...b = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 1, 1, Some(&escalation), false).await.unwrap().retry.unwrap();
+     |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1624:26
+     |
+1624 | ...   let first_of_b = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 1, 1, Some(&escalation), false).await.unwrap().ret...
+     |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1628:20
+     |
+1628 | ...t = reserve_retry_in_db(&pool, repo_id, intent_id, first_of_b.child_run_id, 2, 1, Some(&escalation), false).await.unwrap();
+     |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on an `Option` value
+    --> apps/server/src/managed_job_intents.rs:1630:20
+     |
+1630 |         let next = next.retry.unwrap();
+     |                    ^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1639:9
+     |
+1639 | ...   sqlx::query("UPDATE agent_run SET outcome = 'needs_decomposition' WHERE id = $1").bind(root_run).execute(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1643:22
+     |
+1643 |         let result = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation), false).await.unwrap();
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+    --> apps/server/src/managed_job_intents.rs:1645:25
+     |
+1645 | ... = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `unwrap()` on a `Result` value
+  --> apps/server/src/rework.rs:80:67
+   |
+80 |             id: Uuid::new_v4(), repo_id: RepoId::generate(), sha: Oid::new("a".repeat(40)).unwrap(),
+   |                                                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: if this value is an `Err`, it will panic
+   = help: consider using `expect()` to provide a better panic message
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: indexing may panic
+  --> apps/server/src/rework.rs:86:20
+   |
+86 |         assert_eq!(evidence["truncated"], true);
+   |                    ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: consider using `.get(n)` or `.get_mut(n)` instead
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#indexing_slicing
+
+error: used `unwrap()` on a `Result` value
+  --> apps/server/src/rework.rs:87:17
+   |
+87 |         assert!(serde_json::to_vec(&evidence).unwrap().len() < MAX_EVIDENCE_BYTES);
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: if this value is an `Err`, it will panic
+   = help: consider using `expect()` to provide a better panic message
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#unwrap_used
+
+error: used `assert_eq!` with a literal bool
+    --> apps/server/src/main.rs:4069:9
+     |
+4069 |         assert_eq!(org["id"].as_str().is_some(), true, "{org}");
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#bool_assert_comparison
+     = note: `-D clippy::bool-assert-comparison` implied by `-D warnings`
+     = help: to override `-D warnings` add `#[allow(clippy::bool_assert_comparison)]`
+help: replace it with `assert!(..)`
+     |
+4069 -         assert_eq!(org["id"].as_str().is_some(), true, "{org}");
+4069 +         assert!(org["id"].as_str().is_some(), "{org}");
+     |
+
+error: used `assert_eq!` with a literal bool
+    --> apps/server/src/main.rs:4077:9
+     |
+4077 |         assert_eq!(repo["id"].as_str().is_some(), true, "{repo}");
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#bool_assert_comparison
+help: replace it with `assert!(..)`
+     |
+4077 -         assert_eq!(repo["id"].as_str().is_some(), true, "{repo}");
+4077 +         assert!(repo["id"].as_str().is_some(), "{repo}");
+     |
+
+error: used `assert_eq!` with a literal bool
+    --> apps/server/src/main.rs:8494:9
+     |
+8494 |         assert_eq!(feed(admin.clone(), None).await.2.len() > 0, true);
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#bool_assert_comparison
+help: replace it with `assert!(..)`
+     |
+8494 -         assert_eq!(feed(admin.clone(), None).await.2.len() > 0, true);
+8494 +         assert!(feed(admin.clone(), None).await.2.len() > 0);
+     |
+
+error: length comparison to zero
+    --> apps/server/src/main.rs:8494:20
+     |
+8494 |         assert_eq!(feed(admin.clone(), None).await.2.len() > 0, true);
+     |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: using `!is_empty` is clearer and more explicit: `!feed(admin.clone(), None).await.2.is_empty()`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#len_zero
+     = note: `-D clippy::len-zero` implied by `-D warnings`
+     = help: to override `-D warnings` add `#[allow(clippy::len_zero)]`
+
+error: using `clone` on type `{closure@main.rs:10116:20}` which implements the `Copy` trait
+     --> apps/server/src/main.rs:10126:76
+      |
+10126 | ...   let (pool, call, agent, repository_change_id) = (pool.clone(), call.clone(), agent.clone(), repository_change_id.clone());
+      |                                                                      ^^^^^^^^^^^^ help: try removing the `clone` call: `call`
+      |
+      = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#clone_on_copy
+      = note: `-D clippy::clone-on-copy` implied by `-D warnings`
+      = help: to override `-D warnings` add `#[allow(clippy::clone_on_copy)]`
+
+error: unnecessary use of `clone` to create a slice from a reference
+     --> apps/server/src/main.rs:13809:28
+      |
+13809 |             repo_id, tree, &[base_oid.clone()],
+      |                            ^^^^^^^^^^^^^^^^^^^ help: try: `std::slice::from_ref(&base_oid)`
+      |
+      = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#cloned_ref_to_slice_refs
+      = note: `-D clippy::cloned-ref-to-slice-refs` implied by `-D warnings`
+      = help: to override `-D warnings` add `#[allow(clippy::cloned_ref_to_slice_refs)]`
+
+error: could not compile `server` (bin "server" test) due to 484 previous errors

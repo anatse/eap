@@ -217,6 +217,10 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
 
     let token_limit = entity.body.get("token_limit").and_then(Value::as_i64);
     let window_seconds = entity.body.get("token_window_seconds").and_then(Value::as_i64);
+    let max_output_tokens = match entity.body.get("max_output_tokens").and_then(Value::as_i64) {
+        Some(tokens) => tokens,
+        None => 0,
+    };
     let Some((token_limit, window_seconds)) = token_limit.zip(window_seconds) else {
         let history_started_at = state.agent_runs.deployment_usage_history_started_at(id).await.map_err(error_response)?;
         return Ok(Json(serde_json::json!({
@@ -228,20 +232,26 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
     };
     let snapshot = state.agent_runs.deployment_usage_window(id, window_seconds).await.map_err(error_response)?;
     let is_unknown = |event: &metadata::DeploymentTokenUsageEvent| {
-        event.is_unknown || event.input_tokens.is_none_or(|tokens| tokens < 0) || event.output_tokens.is_none_or(|tokens| tokens < 0)
+        event.request_state == "unknown" || event.is_unknown || event.input_tokens.is_none_or(|tokens| tokens < 0) || event.output_tokens.is_none_or(|tokens| tokens < 0)
     };
     let event_tokens = |event: &metadata::DeploymentTokenUsageEvent| {
         u128::try_from(event.input_tokens.unwrap_or_default()).unwrap_or_default()
             .saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())
     };
-    let used: u128 = snapshot.events.iter().filter(|e| !is_unknown(e))
+    let used: u128 = snapshot.events.iter().filter(|e| e.request_state == "known" && !is_unknown(e))
         .fold(0_u128, |total, e| total.saturating_add(event_tokens(e)))
         .saturating_add(snapshot.diagnostic_events.iter().filter(|e| e.request_state == "known")
             .fold(0_u128, |total, e| total.saturating_add(u128::try_from(e.input_tokens.unwrap_or_default()).unwrap_or_default()).saturating_add(u128::try_from(e.output_tokens.unwrap_or_default()).unwrap_or_default())));
-    let reserved: u128 = snapshot.diagnostic_events.iter().filter(|e| e.request_state == "reserved")
-        .fold(0_u128, |total, e| total.saturating_add(u128::try_from(e.reserved_tokens).unwrap_or_default()));
+    let reserved: u128 = snapshot.events.iter().filter(|event| event.request_state == "reserved")
+        .fold(0_u128, |total, event| {
+            let tokens = if event.reserved_tokens > 0 { event.reserved_tokens }
+                else { event.estimated_input_tokens.saturating_add(max_output_tokens) };
+            total.saturating_add(tokens as u128)
+        })
+        .saturating_add(snapshot.diagnostic_events.iter().filter(|event| event.request_state == "reserved")
+        .fold(0_u128, |total, event| total.saturating_add(event.reserved_tokens as u128)));
     let diagnostic_unknown = snapshot.diagnostic_events.iter().filter(|e| e.request_state == "unknown" || (e.request_state == "known" && (e.input_tokens.is_none() || e.output_tokens.is_none()))).count();
-    let unknown = snapshot.events.iter().filter(|e| is_unknown(e)).count() + diagnostic_unknown;
+    let unknown = snapshot.events.iter().filter(|e| e.request_state == "unknown" || (e.request_state == "known" && is_unknown(e))).count() + diagnostic_unknown;
     let status = if unknown > 0 { "unknown" } else if used.saturating_add(reserved) >= token_limit as u128 { "exhausted" } else { "available" };
     let remaining = if status == "unknown" { 0 } else { (token_limit as u128).saturating_sub(used).saturating_sub(reserved).min(i64::MAX as u128) as i64 };
     let expiry = |event: &metadata::DeploymentTokenUsageEvent| {
@@ -249,9 +259,9 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
     };
     let diagnostic_expiries = snapshot.diagnostic_events.iter().filter(|e| e.request_state != "reserved")
         .filter_map(|e| e.server_recorded_at.and_then(|at| chrono::Duration::try_seconds(window_seconds).and_then(|window| at.checked_add_signed(window))));
-    let next_expiry = snapshot.events.iter().filter_map(expiry).chain(diagnostic_expiries).min();
+    let next_expiry = snapshot.events.iter().filter(|event| event.request_state != "reserved").filter_map(expiry).chain(diagnostic_expiries).min();
     let retry_at = if status == "available" { Some(snapshot.now) } else {
-        let mut expiries = snapshot.events.iter().filter_map(|event| expiry(event).map(|at| (at, Some(event), None)))
+        let mut expiries = snapshot.events.iter().filter(|event| event.request_state != "reserved").filter_map(|event| expiry(event).map(|at| (at, Some(event), None)))
             .chain(snapshot.diagnostic_events.iter().filter(|e| e.request_state != "reserved").filter_map(|event| event.server_recorded_at.and_then(|recorded| chrono::Duration::try_seconds(window_seconds).and_then(|window| recorded.checked_add_signed(window))).map(|at| (at, None, Some(event)))))
             .collect::<Vec<_>>();
         expiries.sort_by_key(|(at, _, _)| *at);
@@ -1232,7 +1242,7 @@ pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap,
                 response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
                 Ok(response)
             }
-        Some((run_repo, _, ..)) if run_repo != repo_id => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+        Some((run_repo, ..)) if run_repo != repo_id => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
         Some((_, status, ..)) if !matches!(status.as_str(), "created" | "running") => return Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into()))),
         Some(_) => return Err(error_response(Error::Forbidden("the run has no complete managed model credential binding".into()))),
         None => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),

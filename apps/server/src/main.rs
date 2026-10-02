@@ -1429,6 +1429,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/tasks/{task_id}/blocked", get(agent_tasks::list_task_blocked))
         .route("/repos/{id}/tasks/{task_id}/attempts", get(agent_tasks::list_task_attempts))
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
+        .route("/repos/{id}/agent-runs/{run_id}/model-requests/admit", post(agent_runs::admit_deployment_model_request))
         .route("/agent-catalog", get(agent_catalog::get))
         .route("/orgs/{id}/model-catalog", get(model_catalog::list).post(model_catalog::create))
         .route("/orgs/{id}/model-catalog/import", post(model_catalog_import::import))
@@ -2508,6 +2509,7 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/managed-job-intents/{intent_id}/lease", body: Some(r#"{"lease_owner":"00000000-0000-0000-0000-000000000000"}"#) },
         RouteSpec { method: "GET", path: "/managed-job-intents/due", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/model-requests/admit", body: Some(r#"{"request_key":"explore:turn-1","origin":"explore","estimated_input_tokens":20}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/context-pack", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/policy-evaluations/pending", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/policy-evaluations", body: None },
@@ -9071,6 +9073,307 @@ rules:
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1")
             .bind(deployment_id).fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 3, "same-key retries and refusals do not create additional ledger events");
+    }
+
+    /// model-deployment-token-budget task 2.1 (REQ-AOBS-005): a model request
+    /// must have a durable admission before its caller can send it to the model.
+    #[tokio::test]
+    async fn managed_model_request_admission_is_durable_and_idempotent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo_root = tempfile::tempdir()?;
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(
+                org_id,
+                None,
+                "Admission Org",
+                common::OrgSlug::new(format!("admission_{}", Uuid::new_v4().simple()))?,
+            )
+            .await?;
+        bind_and_invalidate(
+            &state,
+            org_id,
+            "admission-agent",
+            metadata::Role::Developer,
+            metadata::Effect::Allow,
+        )
+        .await;
+        bind_and_invalidate(
+            &state,
+            org_id,
+            "admission-agent-two",
+            metadata::Role::Developer,
+            metadata::Effect::Allow,
+        )
+        .await;
+        let repo_id = create_repo_in_org(
+            &state,
+            org_id,
+            &format!("admission-{}", Uuid::new_v4().simple()),
+        )
+        .await;
+        let second_repo_id = create_repo_in_org(
+            &state,
+            org_id,
+            &format!("admission-{}", Uuid::new_v4().simple()),
+        )
+        .await;
+        state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Provider, "admission-provider",
+            &serde_json::json!({
+                "display_name":"Admission test", "kind":"openai-compatible", "base_url":"http://model.test/v1",
+                "secret_ref":{"store":"platform", "name":"admission-key"}, "external":false, "enabled":true
+            }),
+            "test-admin",
+        ).await?;
+        let deployment = state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Deployment, "admission-model",
+            &serde_json::json!({
+                "provider":"admission-provider", "model_id":"test-model", "compatibility_profile":"openai-chat-completions-v1",
+                "capabilities":[], "max_concurrency":1, "enabled":true,
+                "token_limit":140, "token_window_seconds":3600, "max_output_tokens":60
+            }),
+            "test-admin",
+        ).await?;
+        let make_run = |id, repo_id, subject: &str| metadata::NewAgentRun {
+            id,
+            repo_id,
+            system_id: None,
+            spec_change_id: None,
+            agent_task_id: None,
+            repository_change_id: None,
+            parent_run_id: None,
+            subject: subject.into(),
+            token_kind: "agent".into(),
+            harness: "test".into(),
+            provider: Some("admission-provider".into()),
+            model_id: Some("test-model".into()),
+            profile_id: None,
+            profile_version: None,
+            deployment_id: Some("admission-model".into()),
+            deployment_catalog_entity_id: Some(deployment.id),
+            deployment_version: Some(1),
+            model_secret_store: Some("platform".into()),
+            model_secret_name: Some("admission-key".into()),
+            model_secret_version: Some(1),
+        };
+        let run_id = Uuid::new_v4();
+        let second_run_id = Uuid::new_v4();
+        state
+            .agent_runs
+            .create(make_run(run_id, repo_id, "admission-agent"))
+            .await?;
+        state
+            .agent_runs
+            .create(make_run(
+                second_run_id,
+                second_repo_id,
+                "admission-agent-two",
+            ))
+            .await?;
+        let app = build_app(state);
+        let owner = authenticated_as(&pool, "admission-agent").await;
+        let second_owner = authenticated_as(&pool, "admission-agent-two").await;
+        let path = format!(
+            "/repos/{}/agent-runs/{run_id}/model-requests/admit",
+            repo_id.as_uuid()
+        );
+        let second_path = format!(
+            "/repos/{}/agent-runs/{second_run_id}/model-requests/admit",
+            second_repo_id.as_uuid()
+        );
+        let request = serde_json::json!({"request_key":"explore:turn-1", "origin":"explore", "estimated_input_tokens":20});
+        let second_request = serde_json::json!({"request_key":"explore:turn-2", "origin":"explore", "estimated_input_tokens":20});
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let first_barrier = barrier.clone();
+        let first_app = app.clone();
+        let first_path = path.clone();
+        let first_owner = owner.clone();
+        let first_call = tokio::spawn(async move {
+            first_barrier.wait().await;
+            post_json_as(&first_app, Some(&first_owner), &first_path, request).await
+        });
+        let second_barrier = barrier.clone();
+        let second_app = app.clone();
+        let second_owner_for_call = second_owner.clone();
+        let second_path_for_call = second_path.clone();
+        let second_call = tokio::spawn(async move {
+            second_barrier.wait().await;
+            post_json_as(
+                &second_app,
+                Some(&second_owner_for_call),
+                &second_path_for_call,
+                second_request,
+            )
+            .await
+        });
+        let (first_response, second_response) = tokio::join!(first_call, second_call);
+        let (first_status, first_body) = first_response?;
+        let (second_status, second_body) = second_response?;
+        let created = [first_status, second_status]
+            .iter()
+            .filter(|status| **status == StatusCode::CREATED)
+            .count();
+        let denied = [first_status, second_status]
+            .iter()
+            .filter(|status| **status == StatusCode::TOO_MANY_REQUESTS)
+            .count();
+        assert_eq!(
+            (created, denied),
+            (1, 1),
+            "independent runs share an atomic reservation: first={first_body}, second={second_body}"
+        );
+        let (winner_owner, winner_path, winner_run_id, winner_repo_id, winner_key, admitted) =
+            if first_status == StatusCode::CREATED {
+                (owner, path, run_id, repo_id, "explore:turn-1", first_body)
+            } else {
+                (
+                    second_owner.clone(),
+                    second_path.clone(),
+                    second_run_id,
+                    second_repo_id,
+                    "explore:turn-2",
+                    second_body,
+                )
+            };
+        assert_eq!(admitted.get("send_to_model").and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(
+            admitted.get("reserved_tokens").and_then(serde_json::Value::as_i64), Some(80),
+            "server uses the deployment's current output cap"
+        );
+        let persisted: (String, i64, Option<i64>, bool) = sqlx::query_as(
+            "SELECT request_state, reserved_tokens, max_output_tokens, server_recorded_at IS NOT NULL FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = $2",
+        )
+        .bind(deployment.id)
+        .bind(winner_key)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            persisted,
+            ("reserved".into(), 80, Some(60), true),
+            "the admission is durable before its caller can continue to outbound HTTP"
+        );
+        let remaining: i64 = sqlx::query_scalar("SELECT 140::bigint - COALESCE(sum(reserved_tokens), 0)::bigint FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1")
+            .bind(deployment.id).fetch_one(&pool).await?;
+        assert_eq!(
+            remaining, 60,
+            "a nonzero remainder can still be too small for the next full reservation"
+        );
+
+        let repeated_request = serde_json::json!({"request_key":winner_key, "origin":"explore", "estimated_input_tokens":20});
+        let (status, repeated) =
+            post_json_as(&app, Some(&winner_owner), &winner_path, repeated_request).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "same durable identity is a read of the existing admission: {repeated}"
+        );
+        assert_eq!(
+            repeated.get("send_to_model").and_then(serde_json::Value::as_bool), Some(false),
+            "an ambiguous admission retry must never authorize a second paid call"
+        );
+        assert_eq!(repeated.get("request_id"), admitted.get("request_id"));
+
+        let (status, conflict) = post_json_as(
+            &app,
+            Some(&winner_owner),
+            &winner_path,
+            serde_json::json!({
+                "request_key":winner_key, "origin":"explore", "estimated_input_tokens":21
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "a stable key cannot be reused for a different request: {conflict}"
+        );
+        let usage_path = format!(
+            "/repos/{}/agent-runs/{winner_run_id}/usage",
+            winner_repo_id.as_uuid()
+        );
+        let (status, known) = post_json_as(
+            &app,
+            Some(&winner_owner),
+            &usage_path,
+            serde_json::json!({
+                "request_key":winner_key, "origin":"explore", "input_tokens":5, "output_tokens":10
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "complete usage finalizes the existing reservation: {known}"
+        );
+        assert_eq!(known.get("is_unknown").and_then(serde_json::Value::as_bool), Some(false));
+        let (status, budget) = get_json_as(
+            &app,
+            Some(&winner_owner),
+            &format!("/model-catalog/{}/budget", deployment.id),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "budget remains visible after reservation finalization: {budget}"
+        );
+        assert_eq!(
+            budget.get("used_tokens").and_then(serde_json::Value::as_i64), Some(15),
+            "actual usage replaces the reservation instead of being added to it"
+        );
+        assert_eq!(budget.get("reserved_tokens").and_then(serde_json::Value::as_i64), Some(0));
+
+        let unknown_key = "explore:unknown";
+        let (status, second_admission) = post_json_as(
+            &app,
+            Some(&winner_owner),
+            &winner_path,
+            serde_json::json!({"request_key":unknown_key,"origin":"explore","estimated_input_tokens":20}),
+        ).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "actual usage frees capacity for another reservation: {second_admission}"
+        );
+        assert_eq!(second_admission.get("reserved_tokens").and_then(serde_json::Value::as_i64), Some(80));
+        let (status, unknown) = post_json_as(
+            &app,
+            Some(&winner_owner),
+            &usage_path,
+            serde_json::json!({"request_key":unknown_key,"origin":"explore","input_tokens":20}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "partial usage finalizes the existing reservation as unknown: {unknown}"
+        );
+        assert_eq!(unknown.get("is_unknown").and_then(serde_json::Value::as_bool), Some(true));
+        let (status, denied_for_unknown) = post_json_as(
+            &app,
+            Some(&second_owner),
+            &second_path,
+            serde_json::json!({
+                "request_key":"explore:turn-3", "origin":"explore", "estimated_input_tokens":1
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "unknown usage blocks subsequent admission: {denied_for_unknown}"
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1")
+            .bind(deployment.id).fetch_one(&pool).await?;
+        assert_eq!(
+            rows, 2,
+            "duplicate admission, budget denial and conflicting payload do not create extra ledger rows"
+        );
+        Ok(())
     }
 
     /// model-deployment-token-budget task 1.4 (REQ-AOBS-004): the live

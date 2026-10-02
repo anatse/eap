@@ -1,0 +1,2411 @@
+Warning: truncated output (original token count: 1913945)
+... 6607202 bytes omitted ...
+
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1:
+-use anyhow::{anyhow, bail, Context, Result};
+ use agent_controller_core::openai_stream::ChatCompletionDecoder;
+ use agent_controller_core::stages::StageFlow;
++use anyhow::{Context, Result, anyhow, bail};
+ use base64::Engine;
+ use futures_util::StreamExt;
+-use reqwest::{header, Client};
++use reqwest::{Client, header};
+ use serde::{Deserialize, Serialize};
+-use serde_json::{json, Value};
++use serde_json::{Value, json};
+ use std::{
+     collections::BTreeMap,
+     env,
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:15:
+ use tokio::{
+     fs,
+     process::Command,
+-    time::{timeout, Duration},
++    time::{Duration, timeout},
+ };
+ 
+ // Read-only explore mode lives in its own file so it never shares a diff
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:22:
+ // with the coding path below.
++#[path = "worker_advisor.rs"]
++mod advisor;
++#[path = "worker_context.rs"]
++mod context;
+ #[path = "worker_explore.rs"]
+ mod explore;
+ #[path = "worker_history.rs"]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:26:
+ mod history;
+-#[path = "worker_skills.rs"]
+-mod skills;
+ #[path = "worker_propose.rs"]
+ mod propose;
+-#[path = "worker_context.rs"]
+-mod context;
+-#[path = "worker_advisor.rs"]
+-mod advisor;
+ #[path = "worker_repo_settings.rs"]
+ mod repo_settings;
++#[path = "worker_skills.rs"]
++mod skills;
+ 
+ const MAX_TOOL_OUTPUT: usize = 64 * 1024;
+ /// `workspace__search`: the longest text looked for, the lines kept per file, in all, and per line.
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:51:
+ /// The harness events that are milestones of an attempt and go to the platform (task 5.1): the platform keeps the
+ /// same list and refuses any other. Everything else (every turn, every tool call) stays in the Job's log.
+ const RELAYED_EVENTS: &[&str] = &[
+-    "started", "checkout_completed", "checkpoint_restored", "checkpoint_not_restored", "context_injected", "context_skipped",
+-    "context_unavailable", "stage_skipped", "skill_variant", "plan_accepted", "plan_invalid", "evidence_test_named", "evidence_red",
+-    "declared_check", "check_finished", "advisor_consulted", "advisor_refused", "tool_history_trimmed", "committed",
+-    "merge_request_opened", "no_op", "finished",
++    "started",
++    "checkout_completed",
++    "checkpoint_restored",
++    "checkpoint_not_restored",
++    "context_injected",
++    "context_skipped",
++    "context_unavailable",
++    "stage_skipped",
++    "skill_variant",
++    "plan_accepted",
++    "plan_invalid",
++    "evidence_test_named",
++    "evidence_red",
++    "declared_check",
++    "check_finished",
++    "advisor_consulted",
++    "advisor_refused",
++    "tool_history_trimmed",
++    "committed",
++    "merge_request_opened",
++    "no_op",
++    "finished",
+ ];
+ 
+ /// Longest string a relayed event carries: a milestone says what happened, it is not the output of a command.
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:67:
+             clipped.push('…');
+             *text = clipped;
+         }
+-        Value::Array(items) => items.iter_mut().for_each(|item| clip_strings(item, max_chars)),
+-        Value::Object(fields) => fields.values_mut().for_each(|item| clip_strings(item, max_chars)),
++        Value::Array(items) => items
++            .iter_mut()
++            .for_each(|item| clip_strings(item, max_chars)),
++        Value::Object(fields) => fields
++            .values_mut()
++            .for_each(|item| clip_strings(item, max_chars)),
+         _ => {}
+     }
+ }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:77:
+ const KEPT_RECENT_MESSAGES: usize = 8;
+ 
+ fn message_chars(message: &Value) -> usize {
+-    let content = message["content"].as_str().map_or(0, |text| text.chars().count());
+-    let calls: usize = message["tool_calls"].as_array().into_iter().flatten().map(|call| call.to_string().chars().count()).sum();
++    let content = message["content"]
++        .as_str()
++        .map_or(0, |text| text.chars().count());
++    let calls: usize = message["tool_calls"]
++        .as_array()
++        .into_iter()
++        .flatten()
++        .map(|call| call.to_string().chars().count())
++        .sum();
+     content + calls
+ }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:194:
+         let mode = parse_worker_mode(&env::var("AGENT_WORKER_MODE").unwrap_or_default())?;
+         // An explore run has no checkout and runs no commands, so the
+         // coding-only settings are neither required nor read there.
+-        let (check_command, proof_stages, evidence_test_command, allowed_commands) = if mode.is_read_only() {
+-            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+-        } else {
+-            // Not required: the repository may name its own (`.platform/agent.yaml`, read after the clone); a worker that
+-            // ends with none from either source stops before the model is asked.
+-            let check_command = parse_command(&env::var("AGENT_WORKER_CHECK_COMMAND").unwrap_or_default())?;
+-            let proof_stages = env::var("AGENT_WORKER_PROOF_STAGES")
+-                .unwrap_or_default()
+-                .lines()
+-                .map(str::trim)
+-                .filter(|line| !line.is_empty())
+-                .map(parse_command)
+-                .collect::<Result<Vec<_>>>()?;
+-            let allowed_commands = env::var("AGENT_WORKER_ALLOWED_COMMANDS")
+-                .unwrap_or_else(|_| "cargo,git".into())
+-                .split(',')
+-                .map(str::trim)
+-                .filter(|value| !value.is_empty())
+-                .map(ToOwned::to_owned)
+-                .collect::<Vec<_>>();
+-            if allowed_commands.is_empty() {
+-                bail!("AGENT_WORKER_ALLOWED_COMMANDS must not be empty");
+-            }
+-            let evidence_test_command = parse_command(
+-                &env::var("AGENT_WORKER_EVIDENCE_TEST_COMMAND").unwrap_or_else(|_| DEFAULT_EVIDENCE_TEST_COMMAND.into()),
+-            )?;
+-            (check_command, proof_stages, evidence_test_command, allowed_commands)
+-        };
++        let (check_command, proof_stages, evidence_test_command, allowed_commands) =
++            if mode.is_read_only() {
++                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
++            } else {
++                // Not required: the repository may name its own (`.platform/agent.yaml`, read after the clone); a worker that
++                // ends with none from either source stops before the model is asked.
++                let check_command =
++                    parse_command(&env::var("AGENT_WORKER_CHECK_COMMAND").unwrap_or_default())?;
++                let proof_stages = env::var("AGENT_WORKER_PROOF_STAGES")
++                    .unwrap_or_default()
++                    .lines()
++                    .map(str::trim)
++                    .filter(|line| !line.is_empty())
++                    .map(parse_command)
++                    .collect::<Result<Vec<_>>>()?;
++                let allowed_commands = env::var("AGENT_WORKER_ALLOWED_COMMANDS")
++                    .unwrap_or_else(|_| "cargo,git".into())
++                    .split(',')
++                    .map(str::trim)
++                    .filter(|value| !value.is_empty())
++                    .map(ToOwned::to_owned)
++                    .collect::<Vec<_>>();
++                if allowed_commands.is_empty() {
++                    bail!("AGENT_WORKER_ALLOWED_COMMANDS must not be empty");
++                }
++                let evidence_test_command = parse_command(
++                    &env::var("AGENT_WORKER_EVIDENCE_TEST_COMMAND")
++                        .unwrap_or_else(|_| DEFAULT_EVIDENCE_TEST_COMMAND.into()),
++                )?;
++                (
++                    check_command,
++                    proof_stages,
++                    evidence_test_command,
++                    allowed_commands,
++                )
++            };
+         let coding_only = |name: &str| -> Result<String> {
+             if mode.is_read_only() {
+                 Ok(env::var(name).unwrap_or_default())
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:257:
+             check_command,
+             proof_stages,
+             evidence_test_command,
+-            validation_image: env::var("AGENT_WORKER_VALIDATION_IMAGE").ok().filter(|image| !image.trim().is_empty()),
++            validation_image: env::var("AGENT_WORKER_VALIDATION_IMAGE")
++                .ok()
++                .filter(|image| !image.trim().is_empty()),
+             allowed_commands,
+             max_command_seconds: env::var("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS")
+                 .unwrap_or_else(|_| "300".into())
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:264:
+                 .parse()
+                 .context("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")?,
+             tls_insecure: env::var("AGENT_WORKER_TLS_INSECURE").is_ok_and(|value| value == "true"),
+-            skills: skills::parse_skills_profile(&env::var("AGENT_WORKER_SKILLS").unwrap_or_default())?,
+-            history_max_chars: history::parse_history_budget(&env::var("AGENT_WORKER_HISTORY_MAX_CHARS").unwrap_or_default())?,
++            skills: skills::parse_skills_profile(
++                &env::var("AGENT_WORKER_SKILLS").unwrap_or_default(),
++            )?,
++            history_max_chars: history::parse_history_budget(
++                &env::var("AGENT_WORKER_HISTORY_MAX_CHARS").unwrap_or_default(),
++            )?,
+             process: parse_process(&env::var("AGENT_WORKER_PROCESS").unwrap_or_default())?,
+             advisor: advisor::advisor_from_env()?,
+         })
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:280:
+     if text.is_empty() {
+         return Ok(None);
+     }
+-    let process: agent_controller_core::ProcessDefinition = serde_json::from_str(text).context("AGENT_WORKER_PROCESS is not a process definition")?;
++    let process: agent_controller_core::ProcessDefinition =
++        serde_json::from_str(text).context("AGENT_WORKER_PROCESS is not a process definition")?;
+     if process.stages.is_empty() {
+         bail!("AGENT_WORKER_PROCESS names no stage");
+     }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:317:
+ #[derive(Debug, Serialize)]
+ #[serde(tag = "event", rename_all = "snake_case")]
+ pub enum HarnessEvent {
+-    Started { model: String, workspace: String },
+-    CheckoutCompleted { reference: String },
+-    WaitingForHuman { summary: String },
+-    ModelTurnStarted { round: usize },
+-    ModelText { text: String },
++    Started {
++        model: String,
++        workspace: String,
++    },
++    CheckoutCompleted {
++        reference: String,
++    },
++    WaitingForHuman {
++        summary: String,
++    },
++    ModelTurnStarted {
++        round: usize,
++    },
++    ModelText {
++        text: String,
++    },
+     /// `detail`: what the call looks at (a path and lines, a searched text), so a log can be read afterwards.
+-    ToolStarted { name: String, call_id: String, #[serde(skip_serializing_if = "Option::is_none")] detail: Option<String> },
+-    ToolFinished { name: String, call_id: String, ok: bool, error: Option<String> },
+-    CheckStarted { command: Vec<String> },
+-    CheckFinished { command: Vec<String>, exit_code: i32, output: String },
+-    CheckpointPublished { id: String, reason: String },
++    ToolStarted {
++        name: String,
++        call_id: String,
++        #[serde(skip_serializing_if = "Option::is_none")]
++        detail: Option<String>,
++    },
++    ToolFinished {
++        name: String,
++        call_id: String,
++        ok: bool,
++        error: Option<String>,
++    },
++    CheckStarted {
++        command: Vec<String>,
++    },
++    CheckFinished {
++        command: Vec<String>,
++        exit_code: i32,
++        output: String,
++    },
++    CheckpointPublished {
++        id: String,
++        reason: String,
++    },
+     /// REQ-ACI-014: the attempt began from the best checkpoint of its chain, not from the base tree.
+-    CheckpointRestored { id: String, from_run_id: String, rank: usize, files: usize },
++    CheckpointRestored {
++        id: String,
++        from_run_id: String,
++        rank: usize,
++        files: usize,
++    },
+     /// The best checkpoint of the chain was not applied, and why; the attempt began from the base tree.
+-    CheckpointNotRestored { id: String, reason: String },
+-    Committed { sha: String },
+-    MergeRequestOpened { id: String, commit: String },
+-    NoOp { reason: String },
+-    StageSkipped { stage: String, reason: String },
++    CheckpointNotRestored {
++        id: String,
++        reason: String,
++    },
++    Committed {
++        sha: String,
++    },
++    MergeRequestOpened {
++        id: String,
++        commit: String,
++    },
++    NoOp {
++        reason: String,
++    },
++    StageSkipped {
++        stage: String,
++        reason: String,
++    },
+     /// REQ-ACI-003: the skill variant a model stage took for the failure class of the previous attempt.
+-    SkillVariant { stage: String, variant: String, failure_class: Option<String> },
++    SkillVariant {
++        stage: String,
++        variant: String,
++        failure_class: Option<String>,
++    },
+     /// The settings the repository names for its own checks (`.platform/agent.yaml`) were put over the controller's; `fields` names them.
+-    RepoSettingsApplied { path: String, fields: Vec<String> },
++    RepoSettingsApplied {
++        path: String,
++        fields: Vec<String>,
++    },
+     /// REQ-ACI-016: the advisor answered; `used` of `limit` consultations of this attempt are spent.
+-    AdvisorConsulted { purpose: String, used: u32, limit: u32, advice_chars: usize },
++    AdvisorConsulted {
++        purpose: String,
++        used: u32,
++        limit: u32,
++        advice_chars: usize,
++    },
+     /// REQ-ACI-016: no consultation happened, and why (limit spent, advisor disabled, count unavailable, model failed).
+-    AdvisorRefused { purpose: String, reason: String },
++    AdvisorRefused {
++        purpose: String,
++        reason: String,
++    },
+     /// Older tool results were cut out of the stage's history to fit the model's context; the model sees a note in their place.
+-    ToolHistoryTrimmed { results: usize, chars: usize },
+-    PlanAccepted { places: usize },
+-    PlanInvalid { problems: Vec<String> },
+-    EvidenceTestNamed { package: String, name: String },
+-    EvidenceRed { command: Vec<String>, failed: u64 },
+-    DeclaredCheck { context: String, verdict: String },
+-    Finished { outcome: String },
++    ToolHistoryTrimmed {
++        results: usize,
++        chars: usize,
++    },
++    PlanAccepted {
++        places: usize,
++    },
++    PlanInvalid {
++        problems: Vec<String>,
++    },
++    EvidenceTestNamed {
++        package: String,
++        name: String,
++    },
++    EvidenceRed {
++        command: Vec<String>,
++        failed: u64,
++    },
++    DeclaredCheck {
++        context: String,
++        verdict: String,
++    },
++    Finished {
++        outcome: String,
++    },
+     /// One explore tool call with its arguments and how many sources it
+     /// actually returned -- the trace a reader needs to see that the answer
+     /// was worked out, not templated.
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:381:
+     },
+     /// The reply named requirement keys no tool returned in this turn, so it was
+     /// sent back once with what was really found instead of being shown.
+-    ExploreRepair { invented: Vec<String>, found: Vec<String>, text: String },
++    ExploreRepair {
++        invented: Vec<String>,
++        found: Vec<String>,
++        text: String,
++    },
+     /// One tool call of a propose run: what was asked and whether the platform answered.
+-    ProposeTool { round: usize, name: String, call_id: String, arguments: Value, ok: bool, error: Option<String> },
++    ProposeTool {
++        round: usize,
++        name: String,
++        call_id: String,
++        arguments: Value,
++        ok: bool,
++        error: Option<String>,
++    },
+     /// What the platform decided about a submitted proposal: `created`, `repair` (one more
+     /// submission is allowed) or `proposal_invalid` (the run is over), and why.
+-    ProposeSubmission { outcome: String, attempt: i64, problems: Vec<Value>, merge_request_id: Option<String> },
++    ProposeSubmission {
++        outcome: String,
++        attempt: i64,
++        problems: Vec<Value>,
++        merge_request_id: Option<String>,
++    },
+     /// The model asked the person for input instead of inventing scope.
+-    ProposeInputRequested { questions: Vec<String> },
++    ProposeInputRequested {
++        questions: Vec<String>,
++    },
+     /// Publishing the result into the conversation failed. The run still
+     /// completes: a manual run that answers no conversation question has
+     /// nowhere to publish, and the answer is in the events regardless.
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:395:
+-    ExplorePublishFailed { error: String },
++    ExplorePublishFailed {
++        error: String,
++    },
+     /// Tool skills went into the model's context: which tools, which did not
+     /// fit the profile's budget, and how many characters they took.
+-    SkillsInjected { tools: Vec<String>, omitted: Vec<String>, chars: usize, notes_chars: usize },
++    SkillsInjected {
++        tools: Vec<String>,
++        omitted: Vec<String>,
++        chars: usize,
++        notes_chars: usize,
++    },
+     /// The deployment declares skills but the platform could not produce them;
+     /// the run continues without.
+-    SkillsUnavailable { error: String },
++    SkillsUnavailable {
++        error: String,
++    },
+     /// Earlier turns of the conversation went into the prompt: how many, which
+     /// older ones did not fit the budget (their questions), and the size.
+-    HistoryInjected { turns: usize, dropped: Vec<String>, chars: usize },
++    HistoryInjected {
++        turns: usize,
++        dropped: Vec<String>,
++        chars: usize,
++    },
+     /// The deployment declares no history, so the question is answered alone.
+-    HistorySkipped { reason: String },
++    HistorySkipped {
++        reason: String,
++    },
+     /// The deployment declares history but the platform could not supply it;
+     /// the run continues without.
+-    HistoryUnavailable { error: String },
++    HistoryUnavailable {
++        error: String,
++    },
+     /// The quoted context of an adopted task went into the prompt: files of the approved
+     /// change shown, files left out for size, dependencies, and the commit it was read at.
+-    ContextInjected { files: usize, scope_files: usize, left_out: Vec<String>, dependencies: usize, source_sha: Option<String>, chars: usize },
++    ContextInjected {
++        files: usize,
++        scope_files: usize,
++        left_out: Vec<String>,
++        dependencies: usize,
++        source_sha: Option<String>,
++        chars: usize,
++    },
+     /// The task has no approved change behind it, so it is run as written.
+-    ContextSkipped { reason: String },
++    ContextSkipped {
++        reason: String,
++    },
+     /// The platform could not supply the context; the run continues without it.
+-    ContextUnavailable { error: String },
++    ContextUnavailable {
++        error: String,
++    },
+ }
+ 
+ #[derive(Debug, Clone, Deserialize, Serialize)]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:432:
+ }
+ 
+ fn accumulate_usage(total: &mut Option<Usage>, reported: Option<&Usage>) {
+-    let Some((input, output)) = reported.and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens)) else {
++    let Some((input, output)) =
++        reported.and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens))
++    else {
+         return;
+     };
+-    let sum = total.get_or_insert(Usage { prompt_tokens: Some(0), completion_tokens: Some(0), total_tokens: Some(0) });
++    let sum = total.get_or_insert(Usage {
++        prompt_tokens: Some(0),
++        completion_tokens: Some(0),
++        total_tokens: Some(0),
++    });
+     sum.prompt_tokens = sum.prompt_tokens.and_then(|value| value.checked_add(input));
+-    sum.completion_tokens = sum.completion_tokens.and_then(|value| value.checked_add(output));
+-    sum.total_tokens = sum.total_tokens.and_then(|value| value.checked_add(input.checked_add(output)?));
++    sum.completion_tokens = sum
++        .completion_tokens
++        .and_then(|value| value.checked_add(output));
++    sum.total_tokens = sum
++        .total_tokens
++        .and_then(|value| value.checked_add(input.checked_add(output)?));
+ }
+ 
+ #[derive(Debug)]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:490:
+ /// `429`), a server error (`5xx`), or a request that went silent twice. Not `400` (the request was the worker's:
+ /// too long, malformed) and not `401`/`403` (the key or the deployment is misconfigured; waiting does not mend it).
+ fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
+-    if let Some(http) = error.chain().find_map(|cause| cause.downcast_ref::<ModelHttpError>())
++    if let Some(http) = error
++        .chain()
++        .find_map(|cause| cause.downcast_ref::<ModelHttpError>())
+         && matches!(http.status, 402 | 408 | 429 | 500..=599)
+     {
+         return Some(AttemptFailure::new(
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:500:
+         ));
+     }
+     if is_model_timeout(error) {
+-        return Some(AttemptFailure::new("provider_unavailable", "provider_unavailable: the model request went silent twice".to_owned(), json!({ "status": null, "message": "timeout" })));
++        return Some(AttemptFailure::new(
++            "provider_unavailable",
++            "provider_unavailable: the model request went silent twice".to_owned(),
++            json!({ "status": null, "message": "timeout" }),
++        ));
+     }
+     None
+ }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:516:
+ 
+ /// A request that went silent for [`MODEL_READ_TIMEOUT`] anywhere in its error chain.
+ fn is_model_timeout(error: &anyhow::Error) -> bool {
+-    error.chain().any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout))
++    error.chain().any(|cause| {
++        cause
++            .downcast_ref::<reqwest::Error>()
++            .is_some_and(reqwest::Error::is_timeout)
++    })
+ }
+ 
+ impl OpenAiCompatibleAdapter {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:532:
+ 
+     fn build_client(tls_insecure: bool, read_timeout: Duration) -> Result<Client> {
+         let mut headers = header::HeaderMap::new();
+-        headers.insert(header::ACCEPT, header::HeaderValue::from_static("text/event-stream"));
++        headers.insert(
++            header::ACCEPT,
++            header::HeaderValue::from_static("text/event-stream"),
++        );
+         Client::builder()
+             .default_headers(headers)
+             .danger_accept_invalid_certs(tls_insecure)
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:542:
+     }
+ 
+     /// An adapter for a model other than the worker's own (the advisor): its own URL, id and key.
+-    fn with(model_url: String, model: String, api_key: String, tool_call_mode: ModelToolCallMode, tls_insecure: bool) -> Result<Self> {
+-        Ok(Self { client: Self::build_client(tls_insecure, MODEL_READ_TIMEOUT)?, url: format!("{}/chat/completions", model_url.trim_end_matches('/')), api_key, model, tool_call_mode })
++    fn with(
++        model_url: String,
++        model: String,
++        api_key: String,
++        tool_call_mode: ModelToolCallMode,
++        tls_insecure: bool,
++    ) -> Result<Self> {
++        Ok(Self {
++            client: Self::build_client(tls_insecure, MODEL_READ_TIMEOUT)?,
++            url: format!("{}/chat/completions", model_url.trim_end_matches('/')),
++            api_key,
++            model,
++            tool_call_mode,
++        })
+     }
+ 
+     /// One request, repeated once if it went silent: the provider holds a request open and drops it, and
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:550:
+     /// a second try is a new request that is usually answered. A second silence ends the attempt.
+-    async fn stream_chat(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
+-        match self.stream_chat_once(messages, tools, tool_choice.clone()).await {
++    async fn stream_chat(
++        &self,
++        messages: &[Value],
++        tools: &[Value],
++        tool_choice: Option<Value>,
++    ) -> Result<AssistantTurn> {
++        match self
++            .stream_chat_once(messages, tools, tool_choice.clone())
++            .await
++        {
+             Err(error) if is_model_timeout(&error) => {
+-                eprintln!("{}", json!({ "event": "model_request_timed_out", "retrying": true }));
++                eprintln!(
++                    "{}",
++                    json!({ "event": "model_request_timed_out", "retrying": true })
++                );
+                 self.stream_chat_once(messages, tools, tool_choice).await
+             }
+             other => other,
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:558:
+         }
+     }
+ 
+-    async fn stream_chat_once(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
++    async fn stream_chat_once(
++        &self,
++        messages: &[Value],
++        tools: &[Value],
++        tool_choice: Option<Value>,
++    ) -> Result<AssistantTurn> {
+         let mut request = json!({"model": self.model, "messages": messages, "tools": tools, "stream": true, "stream_options": { "include_usage": true }});
+-        if let Some(tool_choice) = tool_choice { request["tool_choice"] = tool_choice; }
++        if let Some(tool_choice) = tool_choice {
++            request["tool_choice"] = tool_choice;
++        }
+         let response = self
+             .client
+             .post(&self.url)
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:571:
+             .context("send OpenAI-compatible chat request")?;
+         let status = response.status();
+         if !status.is_success() {
+-            let retry_after = response.headers().get(header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.trim().parse::<u64>().ok());
++            let retry_after = response
++                .headers()
++                .get(header::RETRY_AFTER)
++                .and_then(|value| value.to_str().ok())
++                .and_then(|value| value.trim().parse::<u64>().ok());
+             let body = response.text().await.unwrap_or_default();
+-            return Err(anyhow::Error::new(ModelHttpError { status: status.as_u16(), body: truncate(&body), retry_after }));
++            return Err(anyhow::Error::new(ModelHttpError {
++                status: status.as_u16(),
++                body: truncate(&body),
++                retry_after,
++            }));
+         }
+ 
+         let mut stream = response.bytes_stream();
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:582:
+             let chunk = chunk.context("read model stream")?;
+             decoder.push(&chunk).context("decode model SSE stream")?;
+         }
+-        let decoded = decoder.finish().context("finish OpenAI-compatible response stream")?;
++        let decoded = decoder
++            .finish()
++            .context("finish OpenAI-compatible response stream")?;
+         let mut text = decoded.content;
+-        let usage = decoded.usage.and_then(|value| serde_json::from_value(value).ok());
+-        let mut tool_calls = decoded.tool_calls.into_iter().map(|call| {
+-            let arguments = match call.structured_arguments {
+-                Some(value) => value,
+-                None => serde_json::from_str(&call.arguments_text)
+-                    .with_context(|| format!("decode arguments for model tool {}", call.name))?,
+-            };
+-            Ok(ToolCall { id: call.id, name: call.name, arguments })
+-        }).collect::<Result<Vec<_>>>()?;
++        let usage = decoded
++            .usage
++            .and_then(|value| serde_json::from_value(value).ok());
++        let mut tool_calls = decoded
++            .tool_calls
++            .into_iter()
++            .map(|call| {
++                let arguments = match call.structured_arguments {
++                    Some(value) => value,
++                    None => serde_json::from_str(&call.arguments_text).with_context(|| {
++                        format!("decode arguments for model tool {}", call.name)
++                    })?,
++                };
++                Ok(ToolCall {
++                    id: call.id,
++                    name: call.name,
++                    arguments,
++                })
++            })
++            .collect::<Result<Vec<_>>>()?;
+         if tool_calls.is_empty()
+             && self.tool_call_mode == ModelToolCallMode::OllamaJsonContent
+             && let Some(call) = parse_ollama_json_tool_call(&text)?
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:642:
+     else {
+         return Ok(None);
+     };
+-    let arguments = value
+-        .get("arguments")
+-        .cloned()
+-        .unwrap_or_else(|| json!({}));
++    let arguments = value.get("arguments").cloned().unwrap_or_else(|| json!({}));
+     let arguments = if let Some(arguments) = arguments.as_str() {
+         serde_json::from_str(arguments).context("decode Ollama JSON tool arguments")?
+     } else {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:791:
+ }
+ 
+ fn worker_mcp_tool_allowed(name: &str) -> bool {
+-    matches!(name, "mcp__get_working_agreement" | "mcp__transition_agent_run" | "mcp__request_clarification")
++    matches!(
++        name,
++        "mcp__get_working_agreement" | "mcp__transition_agent_run" | "mcp__request_clarification"
++    )
+ }
+ 
+ /// The platform answered 404 "Session not found": the session the worker holds expired.
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:846:
+     let Value::Object(arguments) = arguments else {
+         return;
+     };
+-    arguments.insert("checkpoint_id".into(), Value::String(checkpoint_id.to_owned()));
++    arguments.insert(
++        "checkpoint_id".into(),
++        Value::String(checkpoint_id.to_owned()),
++    );
+ }
+ 
+ struct McpBridge {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:873:
+ 
+     async fn initialize(&mut self) -> Result<()> {
+         // The handshake itself is never renewed: a failure of it is the failure.
+-        let result = self.request_once(
+-            "initialize",
+-            json!({
+-                "protocolVersion": "2025-06-18",
+-                "capabilities": {},
+-                "clientInfo": { "name": "enterprise-git-platform-worker", "version": "0.1.0" }
+-            }),
+-        )
+-        .await?;
++        let result = self
++            .request_once(
++                "initialize",
++                json!({
++                    "protocolVersion": "2025-06-18",
++                    "capabilities": {},
++                    "clientInfo": { "name": "enterprise-git-platform-worker", "version": "0.1.0" }
++                }),
++            )
++            .await?;
+         if result.get("protocolVersion").is_none() {
+             bail!("MCP initialize response has no protocolVersion");
+         }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:912:
+             .await
+             .context("send MCP initialized notification")?;
+         let status = response.status();
+-        let body = response.text().await.context("read MCP initialized response")?;
++        let body = response
++            .text()
++            .await
++            .context("read MCP initialized response")?;
+         if !status.is_success() {
+-            bail!("MCP initialized notification returned {status}: {}", truncate(&body));
++            bail!(
++                "MCP initialized notification returned {status}: {}",
++                truncate(&body)
++            );
+         }
+         Ok(())
+     }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:949:
+             .strip_prefix("mcp__")
+             .ok_or_else(|| anyhow!("invalid MCP tool name {name}"))?;
+         let result = self
+-            .request("tools/call", json!({ "name": actual, "arguments": arguments }))
++            .request(
++                "tools/call",
++                json!({ "name": actual, "arguments": arguments }),
++            )
+             .await?;
+         // MCP tool failures are represented inside a successful JSON-RPC
+         // envelope. Treating `isError: true` as a tool success made the
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:966:
+     /// handshake and the request repeated; any other failure is returned as it came.
+     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+         match self.request_once(method, params.clone()).await {
+-            Err(error) if method != "initialize" && self.session_id.is_some() && is_session_gone(&error) => {
+-                eprintln!("{}", json!({ "event": "mcp_session_renewed", "method": method }));
++            Err(error)
++                if method != "initialize"
++                    && self.session_id.is_some()
++                    && is_session_gone(&error) =>
++            {
++                eprintln!(
++                    "{}",
++                    json!({ "event": "mcp_session_renewed", "method": method })
++                );
+                 self.session_id = None;
+-                self.initialize().await.context("renew the expired MCP session")?;
++                self.initialize()
++                    .await
++                    .context("renew the expired MCP session")?;
+                 self.request_once(method, params).await
+             }
+             other => other,
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1066:
+ const NEEDS_DECOMPOSITION: &str = "needs_decomposition";
+ 
+ /// The request to split the task, worded for the person who reads the run: what happened and the trace.
+-fn decomposition_request(failure: &AttemptFailure, run_id: &str, previous: Option<&PreviousFailure>) -> String {
++fn decomposition_request(
++    failure: &AttemptFailure,
++    run_id: &str,
++    previous: Option<&PreviousFailure>,
++) -> String {
+     let trace = match previous {
+         Some(previous) => format!("эта попытка {run_id}, предыдущая {}", previous.run_id),
+         None => format!("эта попытка {run_id}"),
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1073:
+     };
+     let why = "план, каждое место которого прошло проверку, назвал больше мест правки, чем допускает одна попытка";
+-    format!("Задача слишком крупна или неточно описана для одной попытки: {why}. Цепочка остановлена, оставшиеся попытки не расходуются. Разбейте задачу на части, каждую из которых можно проверить отдельно. Трасса: {trace}. Причина: {}", failure.text)
++    format!(
++        "Задача слишком крупна или неточно описана для одной попытки: {why}. Цепочка остановлена, оставшиеся попытки не расходуются. Разбейте задачу на части, каждую из которых можно проверить отдельно. Трасса: {trace}. Причина: {}",
++        failure.text
++    )
+ }
+ 
+ /// ACI28: the outcome that stops the chain when a person must answer -- declared evidence that proves
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1081:
+ const NEEDS_CLARIFICATION: &str = "needs_clarification";
+ 
+ /// The terminal report the worker owes the platform for `error`, if it is the attempt's own failure.
+-fn terminal_failure_report(error: &anyhow::Error, run_id: &str, previous: Option<&PreviousFailure>) -> Option<(&'static str, String, &'static str)> {
++fn terminal_failure_report(
++    error: &anyhow::Error,
++    run_id: &str,
++    previous: Option<&PreviousFailure>,
++) -> Option<(&'static str, String, &'static str)> {
+     let failure = error.downcast_ref::<AttemptFailure>()?;
+     if returns_to_design(failure.class) {
+-        return Some(("failed", truncate(&decomposition_request(failure, run_id, previous)), NEEDS_DECOMPOSITION));
++        return Some((
++            "failed",
++            truncate(&decomposition_request(failure, run_id, previous)),
++            NEEDS_DECOMPOSITION,
++        ));
+     }
+     if failure.class == "evidence_invalid" {
+-        let request = format!("Объявленная проверка задачи ничего не доказывает на базовом коммите, цепочка остановлена. Поправьте сценарий или задачу репозитория, на которую он ссылается. Попытка {run_id}. Причина: {}", failure.text);
++        let request = format!(
++            "Объявленная проверка задачи ничего не доказывает на базовом коммите, цепочка остановлена. Поправьте сценарий или задачу репозитория, на которую он ссылается. Попытка {run_id}. Причина: {}",
++            failure.text
++        );
+         return Some(("failed", truncate(&request), NEEDS_CLARIFICATION));
+     }
+     if failure.class == "unclear_task" {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1094:
+-        let request = format!("Не удалось выразить доказательство задачи автоматическим тестом, цепочка остановлена и попытки не расходуются. Уточните, что считается выполнением задачи, или назовите проверку. Попытка {run_id}. Причина: {}", failure.text);
++        let request = format!(
++            "Не удалось выразить доказательство задачи автоматическим тестом, цепочка остановлена и попытки не расходуются. Уточните, что считается выполнением задачи, или назовите проверку. Попытка {run_id}. Причина: {}",
++            failure.text
++        );
+         return Some(("failed", truncate(&request), NEEDS_CLARIFICATION));
+     }
+     Some(("failed", truncate(&failure.text), "failed"))
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1099:
+ 
+ /// The arguments of the worker's terminal `transition_agent_run`; the typed failure travels in the
+ /// same call as the `failed` status, so a run is never `failed` without its class (REQ-ACI-011).
+-fn terminal_arguments(repository_id: &str, run_id: &str, status: &str, summary: &str, outcome: &str, failure: Option<(&str, Value)>) -> Value {
++fn terminal_arguments(
++    repository_id: &str,
++    run_id: &str,
++    status: &str,
++    summary: &str,
++    outcome: &str,
++    failure: Option<(&str, Value)>,
++) -> Value {
+     let mut arguments = json!({
+         "repo_id": repository_id,
+         "run_id": run_id,
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1140:
+     &text[start..]
+ }
+ 
+-use agent_controller_core::evidence::{check_output_is_compile_error, evidence_verdict, EvidenceVerdict};
++use agent_controller_core::evidence::{
++    EvidenceVerdict, check_output_is_compile_error, evidence_verdict,
++};
+ 
+ /// REQ-ACI-011: the class of an attempt whose check failed, from what the attempt did. Nothing edited
+ /// says why (refused calls, an exhausted budget, or simply no call); something edited is judged by
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1147:
+ /// the log of the check.
+-fn classify_failed_check(edited: bool, signals: &EditSignals, exit_code: i32, output: &str) -> (&'static str, Value) {
++fn classify_failed_check(
++    edited: bool,
++    signals: &EditSignals,
++    exit_code: i32,
++    output: &str,
++) -> (&'static str, Value) {
+     if !edited {
+         if signals.refused_edit_calls > 0 {
+-            return ("invalid_call", json!({ "refused_calls": signals.refused_edit_calls, "last_refusal": signals.last_refusal }));
++            return (
++                "invalid_call",
++                json!({ "refused_calls": signals.refused_edit_calls, "last_refusal": signals.last_refusal }),
++            );
+         }
+         if signals.rounds_exhausted {
+             return ("stuck", json!({ "rounds": MAX_MODEL_ROUNDS }));
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1155:
+         }
+         return ("no_edit", json!({}));
+     }
+-    let class = if check_output_is_compile_error(output) { "compile_error" } else { "test_failed" };
+-    (class, json!({ "exit_code": exit_code, "output_tail": tail(output, MAX_FAILURE_EVIDENCE) }))
++    let class = if check_output_is_compile_error(output) {
++        "compile_error"
++    } else {
++        "test_failed"
++    };
++    (
++        class,
++        json!({ "exit_code": exit_code, "output_tail": tail(output, MAX_FAILURE_EVIDENCE) }),
++    )
+ }
+ 
+ /// How the task's evidence test is run when the deployment names no other runner (ACI28 path A).
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1185:
+         return Err(invalid.to_owned());
+     }
+     let commands_of = |check: &Value| -> Option<Vec<Vec<String>>> {
+-        check["commands"].as_array()?.iter().map(|command| command.as_array()?.iter().map(|part| part.as_str().map(ToOwned::to_owned)).collect()).collect()
++        check["commands"]
++            .as_array()?
++            .iter()
++            .map(|command| {
++                command
++                    .as_array()?
++                    .iter()
++                    .map(|part| part.as_str().map(ToOwned::to_owned))
++                    .collect()
++            })
++            .collect()
+     };
+     result["checks"]
+         .as_array()
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1194:
+         .iter()
+         .map(|check| {
+             Ok(DeclaredCheck {
+-                context: check["check_context"].as_str().unwrap_or_default().to_owned(),
+-                commands: commands_of(check).filter(|commands| !commands.is_empty()).ok_or_else(|| format!("declared check {} names no command", check["check_context"]))?,
++                context: check["check_context"]
++                    .as_str()
++                    .unwrap_or_default()
++                    .to_owned(),
++                commands: commands_of(check)
++                    .filter(|commands| !commands.is_empty())
++                    .ok_or_else(|| {
++                        format!("declared check {} names no command", check["check_context"])
++                    })?,
+                 verdict: check["verdict"].as_str().unwrap_or_default().to_owned(),
+                 logs_tail: check["logs_tail"].as_str().unwrap_or_default().to_owned(),
+             })
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1219:
+     !value.is_empty()
+         && value.len() <= 200
+         && !value.starts_with('-')
+-        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'))
++        && value
++            .chars()
++            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'))
+ }
+ 
+ /// Reads the `write_test` stage's reply. Only an explicit `"test": null` with a non-empty reason is
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1226:
+ /// "not a test"; an empty or unreadable reply names nothing, so a model cannot slip into a
+ /// clarification request by saying nothing.
+ fn parse_evidence_naming(text: &str) -> EvidenceNaming {
+-    let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) else { return EvidenceNaming::Missing };
+-    let Some(reply) = text.get(start..=end).and_then(|json| serde_json::from_str::<Value>(json).ok()) else {
++    let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) else {
+         return EvidenceNaming::Missing;
+     };
++    let Some(reply) = text
++        .get(start..=end)
++        .and_then(|json| serde_json::from_str::<Value>(json).ok())
++    else {
++        return EvidenceNaming::Missing;
++    };
+     match reply.get("test") {
+         Some(Value::Null) => match reply["reason"].as_str().map(str::trim) {
+-            Some(reason) if !reason.is_empty() => EvidenceNaming::NotATest(reason.chars().take(500).collect()),
++            Some(reason) if !reason.is_empty() => {
++                EvidenceNaming::NotATest(reason.chars().take(500).collect())
++            }
+             _ => EvidenceNaming::Missing,
+         },
+         Some(test) => match (test["package"].as_str(), test["name"].as_str()) {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1239:
+-            (Some(package), Some(name)) if plain_test_identifier(package) && plain_test_identifier(name) => {
+-                EvidenceNaming::Named(EvidenceTest { package: package.to_owned(), name: name.to_owned() })
++            (Some(package), Some(name))
++                if plain_test_identifier(package) && plain_test_identifier(name) =>
++            {
++                EvidenceNaming::Named(EvidenceTest {
++                    package: package.to_owned(),
++                    name: name.to_owned(),
++                })
+             }
+             _ => EvidenceNaming::Missing,
+         },
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1247:
+ 
+ /// The deployment's evidence command with the named test put in place.
+ fn evidence_command(template: &[String], test: &EvidenceTest) -> Vec<String> {
+-    template.iter().map(|part| part.replace("{package}", &test.package).replace("{name}", &test.name)).collect()
++    template
++        .iter()
++        .map(|part| {
++            part.replace("{package}", &test.package)
++                .replace("{name}", &test.name)
++        })
++        .collect()
+ }
+ 
+ pub struct Worker {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1277:
+ impl Worker {
+     /// The process this run walks: the one the controller gave it, the built-in default otherwise.
+     fn process(&self) -> agent_controller_core::ProcessDefinition {
+-        self.config.process.clone().unwrap_or_else(agent_controller_core::ProcessDefinition::built_in_default)
++        self.config
++            .process
++            .clone()
++            .unwrap_or_else(agent_controller_core::ProcessDefinition::built_in_default)
+     }
+ 
+     pub fn new(config: WorkerConfig) -> Result<Self> {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1310:
+         self.start_event_relay();
+         // A provider that could not answer is a class of its own: reported as a failed attempt, so the chain goes on.
+         let result = self.run_coding().await.map_err(with_provider_class);
+-        if let Some((status, summary, outcome)) = result.as_ref().err().and_then(|error| terminal_failure_report(error, &self.config.agent_run_id, self.previous_failure.as_ref())) {
++        if let Some((status, summary, outcome)) = result.as_ref().err().and_then(|error| {
++            terminal_failure_report(
++                error,
++                &self.config.agent_run_id,
++                self.previous_failure.as_ref(),
++            )
++        }) {
+             // Best effort: the platform may be unreachable, and the original error is what the
+             // Job's log must show either way.
+-            let failure = result.as_ref().err().and_then(attempt_failure_of).map(|failure| (failure.class, failure.data.clone()));
+-            if let Err(report_error) = self.report_terminal_with(status, &summary, outcome, failure).await {
+-                eprintln!("{}", json!({ "event": "terminal_report_failed", "error": format!("{report_error:#}") }));
++            let failure = result
++                .as_ref()
++                .err()
++                .and_then(attempt_failure_of)
++                .map(|failure| (failure.class, failure.data.clone()));
++            if let Err(report_error) = self
++                .report_terminal_with(status, &summary, outcome, failure)
++                .await
++            {
++                eprintln!(
++                    "{}",
++                    json!({ "event": "terminal_report_failed", "error": format!("{report_error:#}") })
++                );
+             }
+         }
+         result
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1356:
+         // built-in default when it sent none; the executor walks it, the host below gives stages effect.
+         let process = self.process();
+         let mut host = CodingStages::new(self, Vec::new(), tools);
+-        let trace = agent_controller_core::stages::run_stages(&process, &mut host).await.map_err(|error| match error {
+-            agent_controller_core::stages::StageRunError::Host(error) => error,
+-            agent_controller_core::stages::StageRunError::UnknownPrimitive(name) => anyhow!("process stage {name:?} names no registered platform primitive"),
+-        })?;
++        let trace = agent_controller_core::stages::run_stages(&process, &mut host)
++            .await
++            .map_err(|error| match error {
++                agent_controller_core::stages::StageRunError::Host(error) => error,
++                agent_controller_core::stages::StageRunError::UnknownPrimitive(name) => {
++                    anyhow!("process stage {name:?} names no registered platform primitive")
++                }
++            })?;
+         let (changed, verified) = (host.changed, host.verified);
+         if trace.finished_early {
+             return Ok(());
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1372:
+             self.emit(HarnessEvent::NoOp {
+                 reason: reason.into(),
+             });
+-            self.report_terminal("completed", reason, "verified_noop").await?;
++            self.report_terminal("completed", reason, "verified_noop")
++                .await?;
+             self.emit(HarnessEvent::Finished {
+                 outcome: "verified_noop".into(),
+             });
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1455:
+             .and_then(Value::as_str)
+             .ok_or_else(|| anyhow!("open_merge_request returned no id"))?
+             .to_owned();
+-        Ok((published_branch, merge_request_id, published_commit.to_owned()))
++        Ok((
++            published_branch,
++            merge_request_id,
++            published_commit.to_owned(),
++        ))
+     }
+ 
+     async fn changed_files(&self) -> Result<Vec<Value>> {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1498:
+     /// a Pod loss. Untracked files are included because a coding task normally
+     /// creates new files before the final Git commit.
+     async fn checkpoint_workspace(&mut self, reason: &str) -> Result<String> {
+-        let base = self.run_sandbox_command(&["git".into(), "rev-parse".into(), "HEAD".into()]).await?;
++        let base = self
++            .run_sandbox_command(&["git".into(), "rev-parse".into(), "HEAD".into()])
++            .await?;
+         if base["exit_code"].as_i64() != Some(0) {
+             bail!("cannot determine checkpoint base: {}", base["output"]);
+         }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1505:
+-        let source_sha = base["output"].as_str().unwrap_or_default().trim().to_owned();
++        let source_sha = base["output"]
++            .as_str()
++            .unwrap_or_default()
++            .trim()
++            .to_owned();
+         let status = self
+             .run_sandbox_command(&git_name_status_args(&["HEAD"]))
+             .await?;
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1509:
+         if status["exit_code"].as_i64() != Some(0) {
+             bail!("cannot collect checkpoint delta: {}", status["output"]);
+         }
+-        let untracked = self.run_sandbox_command(&[
+-            "git".into(), "ls-files".into(), "--others".into(), "--exclude-standard".into(),
+-        ]).await?;
++        let untracked = self
++            .run_sandbox_command(&[
++                "git".into(),
++                "ls-files".into(),
++                "--others".into(),
++                "--exclude-standard".into(),
++            ])
++            .await?;
+         if untracked["exit_code"].as_i64() != Some(0) {
+-            bail!("cannot collect untracked checkpoint artifacts: {}", untracked["output"]);
++            bail!(
++                "cannot collect untracked checkpoint artifacts: {}",
++                untracked["output"]
++            );
+         }
+         let artifacts = checkpoint_changes(
+             status["output"].as_str().unwrap_or_default(),
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/apps/agent-controller/src/bin/../worker.rs:1535:
+             other => bail!("unsupported checkpoint status {other} for {path}"),
+         })
+         .collect::<Result<Vec<_>>>()?;
+-        let checkpoint = self.mcp.call("mcp__create_checkpoint", json!({
+-            "repo_id": self.config.repository_id,
+-            "run_id": self.config.agent_run_id,
+-            "task_id": self.config.agent_task_id,
+-            "schema_version": 1,
+-            "manifest": {
+-                "repository": { "source_sha": source_sha },
+-                "task_prompt": self.config.task_prompt,
+-                "next_step": reason,
+-                "verification": {
+-                    "rank": self.check_rank.load(std::sync::atomic::Ordering::SeqCst),
+-                    "tiers": self.check_tiers.load(std::sync::atomic::Ordering::SeqCst),
+-                },
+-            },
+-            "artifacts": artifacts,
+-        })).await.context("publish managed worker checkpoint")?;
+-        let id = structured_result(&checkpoint).get("id").and_then(Value::as_str)
++        let checkpoint = self
++            .mcp
++            .call(
++                "mcp__create_checkpoint",
++                json!({
++                    "repo_id": self.config.repository_id,
++                    "run_id": self.config.agent_run_id,
++                    "task_id": self.config.agent_task_id,
++                    "schema_version": 1,
++                    "manifest": {
++                        "repository": { "source_sha": source_sha },
++                        "task_prompt": self.config.task_prompt,
++                        "next_step": reason,
++                        "verification": {
++                            "rank": self.check_rank.load(std::sync::atomic::Ordering::SeqCst),
++                            "tiers": self.check_tiers.load(std::sync::atomic::Ordering::SeqCst),
++                        },
++      …232152 tokens truncated…home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/spec/tests/parse.rs:131:
+ fn a_duplicate_id_within_one_file_is_an_error() {
+-    let err = parse("duplicate", DUPLICATE_IN_FILE).expect_err("one id cannot name two requirements");
+-    assert_eq!(err, ParseError::DuplicateRequirementId { id: "REQ-DUP-001".to_string(), first: "First".to_string(), second: "Second".to_string() });
++    let err =
++        parse("duplicate", DUPLICATE_IN_FILE).expect_err("one id cannot name two requirements");
++    assert_eq!(
++        err,
++        ParseError::DuplicateRequirementId {
++            id: "REQ-DUP-001".to_string(),
++            first: "First".to_string(),
++            second: "Second".to_string()
++        }
++    );
+ }
+ 
+ #[test]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/spec/tests/parse.rs:137:
+ fn two_ids_on_one_requirement_are_ambiguous() {
+-    let err = parse("ambiguous", AMBIGUOUS).expect_err("a requirement with two ids has no identity");
++    let err =
++        parse("ambiguous", AMBIGUOUS).expect_err("a requirement with two ids has no identity");
+     assert_eq!(
+         err,
+-        ParseError::AmbiguousRequirementId { requirement: "Two identities".to_string(), first: "REQ-AMB-001".to_string(), second: "REQ-AMB-002".to_string() }
++        ParseError::AmbiguousRequirementId {
++            requirement: "Two identities".to_string(),
++            first: "REQ-AMB-001".to_string(),
++            second: "REQ-AMB-002".to_string()
++        }
+     );
+ }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/spec/tests/parse.rs:156:
+ #[test]
+ fn a_capability_id_that_could_escape_its_directory_is_rejected() {
+     for bad in ["../escape", "a/b", "", "Release", "with space"] {
+-        assert!(matches!(parse(bad, NO_IDS), Err(ParseError::InvalidCapabilityId { .. })), "{bad:?} must be rejected");
++        assert!(
++            matches!(
++                parse(bad, NO_IDS),
++                Err(ParseError::InvalidCapabilityId { .. })
++            ),
++            "{bad:?} must be rejected"
++        );
+     }
+ }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/spec/tests/parse.rs:163:
+ #[test]
+ fn a_scenario_outside_any_requirement_is_an_error() {
+-    let err = parse("stray", "# T\n\n#### Scenario: Orphan\n- **WHEN** x\n").expect_err("a scenario must belong to a requirement");
+-    assert!(matches!(err, ParseError::ScenarioOutsideRequirement { .. }), "{err:?}");
++    let err = parse("stray", "# T\n\n#### Scenario: Orphan\n- **WHEN** x\n")
++        .expect_err("a scenario must belong to a requirement");
++    assert!(
++        matches!(err, ParseError::ScenarioOutsideRequirement { .. }),
++        "{err:?}"
++    );
+ }
+ 
+ #[test]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/spec/tests/parse.rs:170:
+ fn an_oversized_file_is_refused_before_it_is_scanned() {
+     let huge = "x".repeat(spec::MAX_FILE_BYTES + 1);
+-    assert!(matches!(parse("big", &huge), Err(ParseError::TooLarge { .. })));
++    assert!(matches!(
++        parse("big", &huge),
++        Err(ParseError::TooLarge { .. })
++    ));
+ }
+ 
+ /// Rendering normalises the ID to its canonical position, and parsing
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/spec/tests/parse.rs:178:
+ /// instead of being silently discarded.
+ #[test]
+ fn render_round_trips_every_fixture() {
+-    for (id, source) in [("release-ids", OPENSPEC_EMITTED), ("release", NO_IDS), ("malformed", MALFORMED_ID)] {
++    for (id, source) in [
++        ("release-ids", OPENSPEC_EMITTED),
++        ("release", NO_IDS),
++        ("malformed", MALFORMED_ID),
++    ] {
+         let original = parse(id, source).unwrap();
+         let rendered = render(&original);
+-        let reparsed = parse(id, &rendered).unwrap_or_else(|e| panic!("re-parsing rendered {id} failed: {e}"));
+-        assert_eq!(reparsed, original, "round-trip changed the model for {id}\n--- rendered ---\n{rendered}");
+-        assert_eq!(render(&reparsed), rendered, "rendering is not idempotent for {id}");
++        let reparsed =
++            parse(id, &rendered).unwrap_or_else(|e| panic!("re-parsing rendered {id} failed: {e}"));
++        assert_eq!(
++            reparsed, original,
++            "round-trip changed the model for {id}\n--- rendered ---\n{rendered}"
++        );
++        assert_eq!(
++            render(&reparsed),
++            rendered,
++            "rendering is not idempotent for {id}"
++        );
+     }
+ }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/spec/tests/parse.rs:193:
+ fn render_puts_the_id_immediately_after_its_heading() {
+     let cap = parse("release-ids", OPENSPEC_EMITTED).unwrap();
+     let rendered = render(&cap);
+-    assert!(rendered.contains("### Requirement: Release creation\n<!-- id: REQ-REL-001 -->\n"), "{rendered}");
++    assert!(
++        rendered.contains("### Requirement: Release creation\n<!-- id: REQ-REL-001 -->\n"),
++        "{rendered}"
++    );
+     // A provisional key is ours, not the file's, and must never be
+     // written back as though it were an allocated identity.
+     assert!(!rendered.contains("PROV-"), "{rendered}");
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:75:
+ ) -> Result<Bytes> {
+     let metadata = store.stat(key).await?;
+     if metadata.size != expected_size || metadata.size > max_size {
+-        return Err(Error::Conflict(format!("blob {key} failed size verification")));
++        return Err(Error::Conflict(format!(
++            "blob {key} failed size verification"
++        )));
+     }
+     let mut body = store.get_stream(key).await?;
+     let mut bytes = Vec::with_capacity(metadata.size as usize);
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:83:
+         let chunk = chunk.map_err(Error::Io)?;
+         bytes.extend_from_slice(&chunk);
+         if bytes.len() as u64 > max_size {
+-            return Err(Error::Conflict(format!("blob {key} exceeded the read limit")));
++            return Err(Error::Conflict(format!(
++                "blob {key} exceeded the read limit"
++            )));
+         }
+     }
+     let digest = sha2::Sha256::digest(&bytes);
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:90:
+     let actual_sha256: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+     if bytes.len() as u64 != expected_size || actual_sha256 != expected_sha256 {
+-        return Err(Error::Conflict(format!("blob {key} failed digest verification")));
++        return Err(Error::Conflict(format!(
++            "blob {key} failed digest verification"
++        )));
+     }
+     Ok(Bytes::from(bytes))
+ }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:154:
+ #[async_trait]
+ impl BlobStore for OpenDalBlobStore {
+     async fn get_stream(&self, key: &str) -> Result<ByteStream> {
+-        let reader = self.operator.reader(key).await.map_err(|e| Error::Other(e.to_string()))?;
+-        let stream = reader.into_bytes_stream(..).await.map_err(|e| Error::Other(e.to_string()))?;
++        let reader = self
++            .operator
++            .reader(key)
++            .await
++            .map_err(|e| Error::Other(e.to_string()))?;
++        let stream = reader
++            .into_bytes_stream(..)
++            .await
++            .map_err(|e| Error::Other(e.to_string()))?;
+         Ok(Box::pin(stream))
+     }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:162:
+     async fn put_stream(&self, key: &str, mut body: ByteStream) -> Result<()> {
+-        let mut writer = self.operator.writer(key).await.map_err(|e| Error::Other(e.to_string()))?;
++        let mut writer = self
++            .operator
++            .writer(key)
++            .await
++            .map_err(|e| Error::Other(e.to_string()))?;
+         while let Some(chunk) = body.next().await {
+-            writer.write(chunk.map_err(Error::Io)?).await.map_err(|e| Error::Other(e.to_string()))?;
++            writer
++                .write(chunk.map_err(Error::Io)?)
++                .await
++                .map_err(|e| Error::Other(e.to_string()))?;
+         }
+-        writer.close().await.map_err(|e| Error::Other(e.to_string()))?;
++        writer
++            .close()
++            .await
++            .map_err(|e| Error::Other(e.to_string()))?;
+         Ok(())
+     }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:171:
+     async fn delete(&self, key: &str) -> Result<()> {
+-        self.operator.delete(key).await.map_err(|e| Error::Other(e.to_string()))
++        self.operator
++            .delete(key)
++            .await
++            .map_err(|e| Error::Other(e.to_string()))
+     }
+ 
+     async fn stat(&self, key: &str) -> Result<ObjectMeta> {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:176:
+-        let meta = self.operator.stat(key).await.map_err(|e| Error::Other(e.to_string()))?;
++        let meta = self
++            .operator
++            .stat(key)
++            .await
++            .map_err(|e| Error::Other(e.to_string()))?;
+         Ok(ObjectMeta {
+             size: meta.content_length(),
+             content_type: meta.content_type().map(String::from),
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:182:
+     }
+ 
+     async fn presign_get(&self, key: &str, ttl: Duration) -> Result<Url> {
+-        let req = self.operator.presign_read(key, ttl).await.map_err(|e| Error::Other(e.to_string()))?;
++        let req = self
++            .operator
++            .presign_read(key, ttl)
++            .await
++            .map_err(|e| Error::Other(e.to_string()))?;
+         Url::parse(&req.uri().to_string()).map_err(|e| Error::Other(e.to_string()))
+     }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:189:
+     async fn presign_put(&self, key: &str, ttl: Duration) -> Result<Url> {
+-        let req = self.operator.presign_write(key, ttl).await.map_err(|e| Error::Other(e.to_string()))?;
++        let req = self
++            .operator
++            .presign_write(key, ttl)
++            .await
++            .map_err(|e| Error::Other(e.to_string()))?;
+         Url::parse(&req.uri().to_string()).map_err(|e| Error::Other(e.to_string()))
+     }
+ }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:212:
+     }
+ 
+     fn fs_config(root: &std::path::Path) -> BlobStoreConfig {
+-        BlobStoreConfig::Fs { root: root.to_string_lossy().to_string() }
++        BlobStoreConfig::Fs {
++            root: root.to_string_lossy().to_string(),
++        }
+     }
+ 
+     /// The same body, run against two genuinely different real backends —
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:225:
+         let store = OpenDalBlobStore::new(config).unwrap();
+         let key = format!("contract-{}", uuid::Uuid::new_v4());
+ 
+-        let chunks: Vec<std::io::Result<Bytes>> =
+-            vec![Ok(Bytes::from_static(b"hello ")), Ok(Bytes::from_static(b"blob ")), Ok(Bytes::from_static(b"store"))];
++        let chunks: Vec<std::io::Result<Bytes>> = vec![
++            Ok(Bytes::from_static(b"hello ")),
++            Ok(Bytes::from_static(b"blob ")),
++            Ok(Bytes::from_static(b"store")),
++        ];
+         let body: ByteStream = Box::pin(stream::iter(chunks));
+         store.put_stream(&key, body).await.unwrap();
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:241:
+         assert_eq!(meta.size, 16);
+ 
+         store.delete(&key).await.unwrap();
+-        assert!(store.stat(&key).await.is_err(), "a deleted object must no longer stat");
++        assert!(
++            store.stat(&key).await.is_err(),
++            "a deleted object must no longer stat"
++        );
+     }
+ 
+     #[tokio::test]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:256:
+         let store = OpenDalBlobStore::new(&fs_config(root.path())).unwrap();
+         let key = "fault-injection-object";
+         let original = Bytes::from_static(b"published checkpoint bytes");
+-        let expected: String = sha2::Sha256::digest(&original).iter().map(|byte| format!("{byte:02x}")).collect();
++        let expected: String = sha2::Sha256::digest(&original)
++            .iter()
++            .map(|byte| format!("{byte:02x}"))
++            .collect();
+         let upload = original.clone();
+-        store.put_stream(key, Box::pin(stream::once(async move { Ok(upload) }))).await.unwrap();
+-        assert_eq!(read_verified(&store, key, &expected, original.len() as u64, 1024).await.unwrap(), original);
++        store
++            .put_stream(key, Box::pin(stream::once(async move { Ok(upload) })))
++            .await
++            .unwrap();
++        assert_eq!(
++            read_verified(&store, key, &expected, original.len() as u64, 1024)
++                .await
++                .unwrap(),
++            original
++        );
+ 
+         // Simulate a storage-side mutation after the immutable checkpoint row
+         // was published. Same-size corruption proves a stat-only check is not
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:266:
+         // enough and must be rejected by the digest boundary.
+         std::fs::write(root.path().join(key), b"corrupted checkpoint bytes").unwrap();
+-        let error = read_verified(&store, key, &expected, original.len() as u64, 1024).await.unwrap_err();
++        let error = read_verified(&store, key, &expected, original.len() as u64, 1024)
++            .await
++            .unwrap_err();
+         assert!(error.to_string().contains("digest verification"));
+     }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:287:
+         // gets a time-limited capability without ever holding real
+         // access-key credentials.
+         let key = format!("presign-{}", uuid::Uuid::new_v4());
+-        let put_url = store.presign_put(&key, Duration::from_secs(60)).await.unwrap();
+-        let put_resp =
+-            reqwest::Client::new().put(put_url.as_str()).body("uploaded via presigned url").send().await.unwrap();
+-        assert!(put_resp.status().is_success(), "presigned PUT should succeed: {}", put_resp.status());
++        let put_url = store
++            .presign_put(&key, Duration::from_secs(60))
++            .await
++            .unwrap();
++        let put_resp = reqwest::Client::new()
++            .put(put_url.as_str())
++            .body("uploaded via presigned url")
++            .send()
++            .await
++            .unwrap();
++        assert!(
++            put_resp.status().is_success(),
++            "presigned PUT should succeed: {}",
++            put_resp.status()
++        );
+ 
+         // Confirm it actually landed via the store's own normal read path
+         // — not just that the HTTP request didn't error.
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/blob.rs:302:
+         assert_eq!(collected, b"uploaded via presigned url");
+ 
+         // GET via a presigned URL, again with no credentials.
+-        let get_url = store.presign_get(&key, Duration::from_secs(60)).await.unwrap();
+-        let get_resp = reqwest::Client::new().get(get_url.as_str()).send().await.unwrap();
++        let get_url = store
++            .presign_get(&key, Duration::from_secs(60))
++            .await
++            .unwrap();
++        let get_resp = reqwest::Client::new()
++            .get(get_url.as_str())
++            .send()
++            .await
++            .unwrap();
+         assert_eq!(get_resp.status(), reqwest::StatusCode::OK);
+-        assert_eq!(get_resp.bytes().await.unwrap(), Bytes::from_static(b"uploaded via presigned url"));
++        assert_eq!(
++            get_resp.bytes().await.unwrap(),
++            Bytes::from_static(b"uploaded via presigned url")
++        );
+ 
+         store.delete(&key).await.unwrap();
+     }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:14:
+ 
+ pub mod blob;
+ 
+-pub use blob::{read_verified, BlobStore, BlobStoreConfig, ByteStream, ObjectMeta, OpenDalBlobStore, S3Config};
++pub use blob::{
++    BlobStore, BlobStoreConfig, ByteStream, ObjectMeta, OpenDalBlobStore, S3Config, read_verified,
++};
+ 
+ use async_trait::async_trait;
+ use bytes::Bytes;
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:72:
+ impl RepositoryStorage for LocalFilesystemRepositoryStorage {
+     fn repo_dir(&self, id: RepoId) -> PathBuf {
+         let hex = id.as_uuid().simple().to_string();
+-        self.root.join(&hex[0..2]).join(&hex[2..4]).join(format!("{id}.git"))
++        self.root
++            .join(&hex[0..2])
++            .join(&hex[2..4])
++            .join(format!("{id}.git"))
+     }
+ 
+     async fn open_pack(&self, id: RepoId, name: &str) -> Result<Mmap> {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:177:
+ 
+     fn repo_path(root: &Path, id: RepoId) -> PathBuf {
+         let hex = id.as_uuid().simple().to_string();
+-        root.join(&hex[0..2]).join(&hex[2..4]).join(format!("{id}.git"))
++        root.join(&hex[0..2])
++            .join(&hex[2..4])
++            .join(format!("{id}.git"))
+     }
+ 
+     fn active_repo_path(&self, id: RepoId) -> PathBuf {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:219:
+     }
+ 
+     fn repo_dirs(&self, id: RepoId) -> Vec<PathBuf> {
+-        self.roots.iter().map(|root| Self::repo_path(root, id)).collect()
++        self.roots
++            .iter()
++            .map(|root| Self::repo_path(root, id))
++            .collect()
+     }
+ 
+     fn replication_quorum(&self) -> usize {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:227:
+     }
+ 
+     async fn open_pack(&self, id: RepoId, name: &str) -> Result<Mmap> {
+-        let path = self.active_repo_path(id).join("objects").join("pack").join(name);
++        let path = self
++            .active_repo_path(id)
++            .join("objects")
++            .join("pack")
++            .join(name);
+         let file = std::fs::File::open(&path)?;
+         Ok(unsafe { Mmap::map(&file)? })
+     }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:272:
+         let mut confirmed = 1usize;
+         let mut failures = Vec::new();
+ 
+-        for target in self.repo_dirs(id).into_iter().filter(|target| target != &source) {
++        for target in self
++            .repo_dirs(id)
++            .into_iter()
++            .filter(|target| target != &source)
++        {
+             let result = (|| -> Result<()> {
+                 std::fs::create_dir_all(&target)?;
+                 let refs = target.join("refs");
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:315:
+     }
+ }
+ 
+-
+ /// A `RepositoryStorage` decorator (`ARCHITECTURE.md` §3.4/§4.6, P1-8):
+ /// wraps a single inner storage (the same instance resolves every repo
+ /// under one root, fork or not) and, for a repo with a
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:377:
+         match self.inner.open_pack(id, name).await {
+             Ok(mmap) => Ok(mmap),
+             Err(e) => match self.fork_network_of(id) {
+-                Some(network_root) if network_root != id => self.inner.open_pack(network_root, name).await,
++                Some(network_root) if network_root != id => {
++                    self.inner.open_pack(network_root, name).await
++                }
+                 _ => Err(e),
+             },
+         }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:387:
+         match self.inner.read_object_range(id, key, range.clone()).await {
+             Ok(bytes) => Ok(bytes),
+             Err(e) => match self.fork_network_of(id) {
+-                Some(network_root) if network_root != id => self.inner.read_object_range(network_root, key, range).await,
++                Some(network_root) if network_root != id => {
++                    self.inner.read_object_range(network_root, key, range).await
++                }
+                 _ => Err(e),
+             },
+         }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:438:
+         let hex = id.as_uuid().simple().to_string();
+         assert_eq!(
+             storage.repo_dir(id),
+-            PathBuf::from(format!("/data/repos/{}/{}/{id}.git", &hex[0..2], &hex[2..4]))
++            PathBuf::from(format!(
++                "/data/repos/{}/{}/{id}.git",
++                &hex[0..2],
++                &hex[2..4]
++            ))
+         );
+     }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:446:
+     fn repo_dir_is_stable_for_the_same_id_and_distinct_across_ids() {
+         let storage = LocalFilesystemRepositoryStorage::new("/data/repos");
+         let id = repo_id();
+-        assert_eq!(storage.repo_dir(id), storage.repo_dir(id), "resolving the same id twice must agree");
+-        assert_ne!(storage.repo_dir(id), storage.repo_dir(repo_id()), "different ids must not collide");
++        assert_eq!(
++            storage.repo_dir(id),
++            storage.repo_dir(id),
++            "resolving the same id twice must agree"
++        );
++        assert_ne!(
++            storage.repo_dir(id),
++            storage.repo_dir(repo_id()),
++            "different ids must not collide"
++        );
+     }
+ 
+     #[tokio::test]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:456:
+         let storage = LocalFilesystemRepositoryStorage::new(root.path());
+         let id = repo_id();
+ 
+-        storage.write_object(id, "info/marker", b"hello storage").await.unwrap();
+-        let bytes = storage.read_object_range(id, "info/marker", 0..13).await.unwrap();
++        storage
++            .write_object(id, "info/marker", b"hello storage")
++            .await
++            .unwrap();
++        let bytes = storage
++            .read_object_range(id, "info/marker", 0..13)
++            .await
++            .unwrap();
+         assert_eq!(&bytes[..], b"hello storage");
+     }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:467:
+         let storage = LocalFilesystemRepositoryStorage::new(root.path());
+         let id = repo_id();
+ 
+-        storage.write_object(id, "blob", b"0123456789").await.unwrap();
++        storage
++            .write_object(id, "blob", b"0123456789")
++            .await
++            .unwrap();
+         let bytes = storage.read_object_range(id, "blob", 3..6).await.unwrap();
+         assert_eq!(&bytes[..], b"345");
+     }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:478:
+         let storage = LocalFilesystemRepositoryStorage::new(root.path());
+         let id = repo_id();
+ 
+-        storage.write_object(id, "objects/pack/pack-a.pack", b"a").await.unwrap();
+-        storage.write_object(id, "objects/pack/pack-b.pack", b"b").await.unwrap();
++        storage
++            .write_object(id, "objects/pack/pack-a.pack", b"a")
++            .await
++            .unwrap();
++        storage
++            .write_object(id, "objects/pack/pack-b.pack", b"b")
++            .await
++            .unwrap();
+ 
+         let mut names = storage.list_objects(id, "objects/pack").await.unwrap();
+         names.sort();
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:486:
+-        assert_eq!(names, vec!["pack-a.pack".to_string(), "pack-b.pack".to_string()]);
++        assert_eq!(
++            names,
++            vec!["pack-a.pack".to_string(), "pack-b.pack".to_string()]
++        );
+     }
+ 
+     #[tokio::test]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:490:
+     async fn list_objects_on_missing_prefix_returns_empty_not_error() {
+         let root = tempfile::tempdir().unwrap();
+         let storage = LocalFilesystemRepositoryStorage::new(root.path());
+-        let names = storage.list_objects(repo_id(), "objects/pack").await.unwrap();
++        let names = storage
++            .list_objects(repo_id(), "objects/pack")
++            .await
++            .unwrap();
+         assert!(names.is_empty());
+     }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:521:
+         let storage = LocalFilesystemRepositoryStorage::new(&root);
+         let id = repo_id();
+ 
+-        storage.write_object(id, "info/marker", b"hello shared fs").await.unwrap();
+-        let bytes = storage.read_object_range(id, "info/marker", 0..15).await.unwrap();
++        storage
++            .write_object(id, "info/marker", b"hello shared fs")
++            .await
++            .unwrap();
++        let bytes = storage
++            .read_object_range(id, "info/marker", 0..15)
++            .await
++            .unwrap();
+         assert_eq!(&bytes[..], b"hello shared fs");
+ 
+-        let range = storage.read_object_range(id, "info/marker", 6..10).await.unwrap();
++        let range = storage
++            .read_object_range(id, "info/marker", 6..10)
++            .await
++            .unwrap();
+         assert_eq!(&range[..], b"shar");
+ 
+-        storage.write_object(id, "objects/pack/pack-a.pack", b"PACK-fake-a").await.unwrap();
+-        storage.write_object(id, "objects/pack/pack-b.pack", b"PACK-fake-b").await.unwrap();
++        storage
++            .write_object(id, "objects/pack/pack-a.pack", b"PACK-fake-a")
++            .await
++            .unwrap();
++        storage
++            .write_object(id, "objects/pack/pack-b.pack", b"PACK-fake-b")
++            .await
++            .unwrap();
+         let mut names = storage.list_objects(id, "objects/pack").await.unwrap();
+         names.sort();
+-        assert_eq!(names, vec!["pack-a.pack".to_string(), "pack-b.pack".to_string()]);
++        assert_eq!(
++            names,
++            vec!["pack-a.pack".to_string(), "pack-b.pack".to_string()]
++        );
+ 
+         let mmap = storage.open_pack(id, "pack-a.pack").await.unwrap();
+         assert_eq!(&mmap[..4], b"PACK");
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:589:
+     /// Same as [`measure_latency`], also returning the repo id used, so a
+     /// caller writing into a shared, non-self-cleaning mount can remove
+     /// exactly what it wrote afterward.
+-    async fn measure_latency_and_id(storage: &LocalFilesystemRepositoryStorage, label: &str) -> (Duration, RepoId) {
++    async fn measure_latency_and_id(
++        storage: &LocalFilesystemRepositoryStorage,
++        label: &str,
++    ) -> (Duration, RepoId) {
+         let id = repo_id();
+         let payload = vec![0x5Au8; 4096];
+         let n = 100;
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:596:
+         let start = std::time::Instant::now();
+         for i in 0..n {
+-            storage.write_object(id, &format!("objects/bench-{i}"), &payload).await.unwrap();
++            storage
++                .write_object(id, &format!("objects/bench-{i}"), &payload)
++                .await
++                .unwrap();
+         }
+         let elapsed = start.elapsed();
+         println!("{label}: {n} writes in {elapsed:?}");
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:617:
+     fn shared_fs_mount_or_skip() -> PathBuf {
+         let mount = PathBuf::from("/tmp/platform-shared-fs/mount");
+         let mounts = std::fs::read_to_string("/proc/mounts").expect("failed to read /proc/mounts");
+-        let is_mounted = mounts.lines().any(|line| line.split_whitespace().nth(1) == Some(mount.to_str().unwrap()));
++        let is_mounted = mounts
++            .lines()
++            .any(|line| line.split_whitespace().nth(1) == Some(mount.to_str().unwrap()));
+         assert!(
+             is_mounted,
+             "shared-fs mount not active at {} -- run ./scripts/setup-shared-fs-mount.sh first",
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:630:
+     /// exactly what `GitBackend::create_repo_as_fork` does at fork-creation
+     /// time — used directly here since these tests exercise the storage
+     /// decorator in isolation, without a real `git init`.
+-    async fn mark_as_fork(storage: &LocalFilesystemRepositoryStorage, fork_id: RepoId, network_root: RepoId) {
++    async fn mark_as_fork(
++        storage: &LocalFilesystemRepositoryStorage,
++        fork_id: RepoId,
++        network_root: RepoId,
++    ) {
+         let dir = storage.repo_dir(fork_id);
+         tokio::fs::create_dir_all(&dir).await.unwrap();
+-        tokio::fs::write(dir.join(FORK_NETWORK_MARKER_FILE), network_root.to_string()).await.unwrap();
++        tokio::fs::write(dir.join(FORK_NETWORK_MARKER_FILE), network_root.to_string())
++            .await
++            .unwrap();
+     }
+ 
+     #[tokio::test]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:643:
+         let network_root = repo_id();
+         let fork = repo_id();
+         mark_as_fork(&inner, fork, network_root).await;
+-        inner.write_object(network_root, "objects/pack/upstream.pack", b"upstream data").await.unwrap();
++        inner
++            .write_object(network_root, "objects/pack/upstream.pack", b"upstream data")
++            .await
++            .unwrap();
+ 
+         let storage = ForkAwareRepositoryStorage::new(inner);
+         // Nothing local under `fork` at all -- must fall all the way back.
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:650:
+-        let bytes = storage.read_object_range(fork, "objects/pack/upstream.pack", 0..8).await.unwrap();
++        let bytes = storage
++            .read_object_range(fork, "objects/pack/upstream.pack", 0..8)
++            .await
++            .unwrap();
+         assert_eq!(&bytes[..], b"upstream");
+     }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:658:
+         let network_root = repo_id();
+         let fork = repo_id();
+         mark_as_fork(&inner, fork, network_root).await;
+-        inner.write_object(network_root, "objects/shared", b"upstream version").await.unwrap();
+-        inner.write_object(fork, "objects/shared", b"forks own version").await.unwrap();
++        inner
++            .write_object(network_root, "objects/shared", b"upstream version")
++            .await
++            .unwrap();
++        inner
++            .write_object(fork, "objects/shared", b"forks own version")
++            .await
++            .unwrap();
+ 
+         let storage = ForkAwareRepositoryStorage::new(inner);
+-        let bytes = storage.read_object_range(fork, "objects/shared", 0..17).await.unwrap();
+-        assert_eq!(&bytes[..], b"forks own version", "a local hit must never be shadowed by the network root");
++        let bytes = storage
++            .read_object_range(fork, "objects/shared", 0..17)
++            .await
++            .unwrap();
++        assert_eq!(
++            &bytes[..],
++            b"forks own version",
++            "a local hit must never be shadowed by the network root"
++        );
+     }
+ 
+     #[tokio::test]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:672:
+         let inner = LocalFilesystemRepositoryStorage::new(root.path());
+         let network_root = repo_id();
+         let ordinary = repo_id(); // no marker file written -- not a fork
+-        inner.write_object(network_root, "objects/shared", b"unrelated content").await.unwrap();
++        inner
++            .write_object(network_root, "objects/shared", b"unrelated content")
++            .await
++            .unwrap();
+ 
+         let storage = ForkAwareRepositoryStorage::new(inner);
+-        let err = storage.read_object_range(ordinary, "objects/shared", 0..5).await.unwrap_err();
+-        assert!(matches!(err, common::Error::Io(_)), "an ordinary repo's miss must stay a miss, got {err:?}");
++        let err = storage
++            .read_object_range(ordinary, "objects/shared", 0..5)
++            .await
++            .unwrap_err();
++        assert!(
++            matches!(err, common::Error::Io(_)),
++            "an ordinary repo's miss must stay a miss, got {err:?}"
++        );
+     }
+ 
+     #[tokio::test]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:687:
+         let fork = repo_id();
+         mark_as_fork(&inner_for_setup, fork, network_root).await;
+ 
+-        let storage = ForkAwareRepositoryStorage::new(LocalFilesystemRepositoryStorage::new(root.path()));
+-        storage.write_object(fork, "objects/new", b"fork-unique").await.unwrap();
++        let storage =
++            ForkAwareRepositoryStorage::new(LocalFilesystemRepositoryStorage::new(root.path()));
++        storage
++            .write_object(fork, "objects/new", b"fork-unique")
++            .await
++            .unwrap();
+ 
+-        let bytes = inner_for_setup.read_object_range(fork, "objects/new", 0..11).await.unwrap();
+-        assert_eq!(&bytes[..], b"fork-unique", "the write must have landed in the fork's own directory");
+-        let missing = inner_for_setup.read_object_range(network_root, "objects/new", 0..11).await;
+-        assert!(missing.is_err(), "a fork's write must never leak into the network root's own store");
++        let bytes = inner_for_setup
++            .read_object_range(fork, "objects/new", 0..11)
++            .await
++            .unwrap();
++        assert_eq!(
++            &bytes[..],
++            b"fork-unique",
++            "the write must have landed in the fork's own directory"
++        );
++        let missing = inner_for_setup
++            .read_object_range(network_root, "objects/new", 0..11)
++            .await;
++        assert!(
++            missing.is_err(),
++            "a fork's write must never leak into the network root's own store"
++        );
+     }
+ 
+     #[tokio::test]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:703:
+         let network_root = repo_id();
+         let fork = repo_id();
+         mark_as_fork(&inner, fork, network_root).await;
+-        inner.write_object(network_root, "objects/pack/upstream.pack", b"a").await.unwrap();
+-        inner.write_object(fork, "objects/pack/fork-own.pack", b"b").await.unwrap();
++        inner
++            .write_object(network_root, "objects/pack/upstream.pack", b"a")
++            .await
++            .unwrap();
++        inner
++            .write_object(fork, "objects/pack/fork-own.pack", b"b")
++            .await
++            .unwrap();
+ 
+         let storage = ForkAwareRepositoryStorage::new(inner);
+         let mut names = storage.list_objects(fork, "objects/pack").await.unwrap();
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:711:
+         names.sort();
+-        assert_eq!(names, vec!["fork-own.pack".to_string(), "upstream.pack".to_string()]);
++        assert_eq!(
++            names,
++            vec!["fork-own.pack".to_string(), "upstream.pack".to_string()]
++        );
+     }
+     #[tokio::test]
+     async fn quorum_storage_fails_over_and_repairs_a_lagging_copy() {
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:717:
+         let root_b = tempfile::tempdir().unwrap();
+         let root_c = tempfile::tempdir().unwrap();
+         let storage = QuorumRepositoryStorage::new(
+-            vec![root_a.path().to_path_buf(), root_b.path().to_path_buf(), root_c.path().to_path_buf()],
++            vec![
++                root_a.path().to_path_buf(),
++                root_b.path().to_path_buf(),
++                root_c.path().to_path_buf(),
++            ],
+             2,
+         )
+         .unwrap();
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:724:
+         let id = repo_id();
+         let dirs = storage.repo_dirs(id);
+         for dir in &dirs {
+-            tokio::fs::create_dir_all(dir.join("objects")).await.unwrap();
++            tokio::fs::create_dir_all(dir.join("objects"))
++                .await
++                .unwrap();
+             tokio::fs::create_dir_all(dir.join("refs")).await.unwrap();
+-            tokio::fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").await.unwrap();
++            tokio::fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n")
++                .await
++                .unwrap();
+         }
+ 
+-        storage.write_object(id, "objects/probe", b"confirmed").await.unwrap();
++        storage
++            .write_object(id, "objects/probe", b"confirmed")
++            .await
++            .unwrap();
+         storage.synchronize(id).await.unwrap();
+         for dir in &dirs {
+-            assert_eq!(tokio::fs::read(dir.join("objects/probe")).await.unwrap(), b"confirmed");
++            assert_eq!(
++                tokio::fs::read(dir.join("objects/probe")).await.unwrap(),
++                b"confirmed"
++            );
+         }
+ 
+         tokio::fs::remove_dir_all(&dirs[0]).await.unwrap();
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/storage/src/lib.rs:739:
+         assert_eq!(storage.repo_dir(id), dirs[1]);
+-        storage.write_object(id, "objects/after-failover", b"survived").await.unwrap();
++        storage
++            .write_object(id, "objects/after-failover", b"survived")
++            .await
++            .unwrap();
+         storage.synchronize(id).await.unwrap();
+ 
+-        assert_eq!(tokio::fs::read(dirs[0].join("objects/after-failover")).await.unwrap(), b"survived");
+-        assert_eq!(tokio::fs::read(dirs[2].join("objects/after-failover")).await.unwrap(), b"survived");
++        assert_eq!(
++            tokio::fs::read(dirs[0].join("objects/after-failover"))
++                .await
++                .unwrap(),
++            b"survived"
++        );
++        assert_eq!(
++            tokio::fs::read(dirs[2].join("objects/after-failover"))
++                .await
++                .unwrap(),
++            b"survived"
++        );
+     }
+-
+ }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:47:
+ //! caller's runtime, avoids ever letting a pool outlive the runtime it
+ //! was born on.
+ 
+-use sqlx::postgres::PgPoolOptions;
+ use sqlx::PgPool;
++use sqlx::postgres::PgPoolOptions;
+ use std::time::{SystemTime, UNIX_EPOCH};
+ use tokio::sync::OnceCell;
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:100:
+         .acquire_timeout(std::time::Duration::from_secs(5))
+         .connect(db_url)
+         .await
+-        .unwrap_or_else(|e| panic!("test-support: failed to connect to ephemeral database at {db_url}: {e}"))
++        .unwrap_or_else(|e| {
++            panic!("test-support: failed to connect to ephemeral database at {db_url}: {e}")
++        })
+ }
+ 
+ /// PgBouncer's own frontend (`docker-compose.yml`'s `pgbouncer` service,
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:107:
+ /// transaction-pooling mode). Overridable via `TEST_PGBOUNCER_URL` for the
+ /// same reason [`maintenance_url`] is.
+ fn pgbouncer_url() -> String {
+-    std::env::var("TEST_PGBOUNCER_URL").unwrap_or_else(|_| "postgres://platform:platform@127.0.0.1:6432".to_string())
++    std::env::var("TEST_PGBOUNCER_URL")
++        .unwrap_or_else(|_| "postgres://platform:platform@127.0.0.1:6432".to_string())
+ }
+ 
+ /// The exact same ephemeral, already-migrated database [`ephemeral_db_pool`]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:122:
+ /// through a pooler meant for short OLTP transactions.
+ pub async fn ephemeral_db_pool_via_pgbouncer() -> PgPool {
+     let direct_url = DB_URL.get_or_init(create_and_migrate).await;
+-    let db_name = direct_url.rsplit_once('/').map(|(_, name)| name).unwrap_or_else(|| {
+-        panic!("test-support: expected the memoized db url {direct_url} to carry a database name")
+-    });
++    let db_name = direct_url
++        .rsplit_once('/')
++        .map(|(_, name)| name)
++        .unwrap_or_else(|| {
++            panic!(
++                "test-support: expected the memoized db url {direct_url} to carry a database name"
++            )
++        });
+     let pooled_url = format!("{}/{db_name}", pgbouncer_url());
+     PgPoolOptions::new()
+         .max_connections(20)
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:162:
+         .as_secs();
+     let db_name = format!("{DB_PREFIX}{now_secs}_{}", uuid::Uuid::new_v4().simple());
+ 
+-    sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE DATABASE "{db_name}""#)))
+-        .execute(&admin_pool)
+-        .await
+-        .unwrap_or_else(|e| panic!("test-support: failed to create ephemeral database {db_name}: {e}"));
++    sqlx::query(sqlx::AssertSqlSafe(format!(
++        r#"CREATE DATABASE "{db_name}""#
++    )))
++    .execute(&admin_pool)
++    .await
++    .unwrap_or_else(|e| panic!("test-support: failed to create ephemeral database {db_name}: {e}"));
+     drop(admin_pool);
+ 
+     let db_url = with_database(&admin_url, &db_name);
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:176:
+         .max_connections(1)
+         .connect(&db_url)
+         .await
+-        .unwrap_or_else(|e| panic!("test-support: failed to connect to freshly created {db_name}: {e}"));
++        .unwrap_or_else(|e| {
++            panic!("test-support: failed to connect to freshly created {db_name}: {e}")
++        });
+     apply_changelogs(&migration_pool).await;
+     drop(migration_pool);
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:198:
+         .expect("system clock should be after the Unix epoch")
+         .as_secs();
+ 
+-    let stale_names: Vec<(String,)> = sqlx::query_as("SELECT datname FROM pg_database WHERE datname LIKE $1")
+-        .bind(format!("{DB_PREFIX}%"))
+-        .fetch_all(admin_pool)
+-        .await
+-        .unwrap_or_default();
++    let stale_names: Vec<(String,)> =
++        sqlx::query_as("SELECT datname FROM pg_database WHERE datname LIKE $1")
++            .bind(format!("{DB_PREFIX}%"))
++            .fetch_all(admin_pool)
++            .await
++            .unwrap_or_default();
+ 
+     for (datname,) in stale_names {
+         let created_secs = datname
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:209:
+             .strip_prefix(DB_PREFIX)
+             .and_then(|rest| rest.split('_').next())
+             .and_then(|ts| ts.parse::<u64>().ok());
+-        let Some(created_secs) = created_secs else { continue };
++        let Some(created_secs) = created_secs else {
++            continue;
++        };
+         if now_secs.saturating_sub(created_secs) < STALE_AFTER_SECS {
+             continue; // could still be a live sibling test binary's database
+         }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:248:
+     let marker = format!("--changeset {changeset_id}");
+     let mut lines = migration_sql.lines();
+     assert!(
+-        lines.by_ref().any(|line| line.trim_start().starts_with(&marker)),
++        lines
++            .by_ref()
++            .any(|line| line.trim_start().starts_with(&marker)),
+         "test-support::extract_changeset: no changeset {changeset_id:?} found in the given migration text"
+     );
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:283:
+ /// that gap.
+ async fn apply_changelogs(pool: &PgPool) {
+     let mut entries: Vec<_> = std::fs::read_dir(changelog_dir())
+-        .unwrap_or_else(|e| panic!("test-support: failed to read changelog dir {}: {e}", changelog_dir().display()))
++        .unwrap_or_else(|e| {
++            panic!(
++                "test-support: failed to read changelog dir {}: {e}",
++                changelog_dir().display()
++            )
++        })
+         .filter_map(|entry| entry.ok())
+         .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("sql"))
+         .collect();
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:290:
+     entries.sort_by_key(|entry| entry.file_name());
+ 
+     for entry in entries {
+-        let sql = std::fs::read_to_string(entry.path())
+-            .unwrap_or_else(|e| panic!("test-support: failed to read {}: {e}", entry.path().display()));
++        let sql = std::fs::read_to_string(entry.path()).unwrap_or_else(|e| {
++            panic!(
++                "test-support: failed to read {}: {e}",
++                entry.path().display()
++            )
++        });
+         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+             .execute(pool)
+             .await
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:298:
+-            .unwrap_or_else(|e| panic!("test-support: failed to apply changelog {}: {e}", entry.path().display()));
++            .unwrap_or_else(|e| {
++                panic!(
++                    "test-support: failed to apply changelog {}: {e}",
++                    entry.path().display()
++                )
++            });
+     }
+ }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:305:
+ /// "what's registered" without either side being derived from the other.
+ pub fn on_disk_changelog_filenames() -> Vec<String> {
+     let mut names: Vec<String> = std::fs::read_dir(changelog_dir())
+-        .unwrap_or_else(|e| panic!("test-support: failed to read changelog dir {}: {e}", changelog_dir().display()))
++        .unwrap_or_else(|e| {
++            panic!(
++                "test-support: failed to read changelog dir {}: {e}",
++                changelog_dir().display()
++            )
++        })
+         .filter_map(|entry| entry.ok())
+         .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("sql"))
+         .map(|entry| entry.file_name().to_string_lossy().into_owned())
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:329:
+ /// doesn't add an XML-parsing dependency for one regression test.
+ pub fn registered_changelog_filenames() -> Vec<String> {
+     let path = changelog_dir().join("changelog-master.xml");
+-    let xml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("test-support: failed to read {}: {e}", path.display()));
++    let xml = std::fs::read_to_string(&path)
++        .unwrap_or_else(|e| panic!("test-support: failed to read {}: {e}", path.display()));
+     xml.lines()
+         .filter_map(|line| {
+             let after_include = line.trim_start().strip_prefix("<include file=\"")?;
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:349:
+ pub async fn apply_registered_changelogs(pool: &PgPool) {
+     for name in registered_changelog_filenames() {
+         let path = changelog_dir().join(&name);
+-        let sql = std::fs::read_to_string(&path)
+-            .unwrap_or_else(|e| panic!("test-support: changelog-master.xml registers {name}, but it could not be read: {e}"));
++        let sql = std::fs::read_to_string(&path).unwrap_or_else(|e| {
++            panic!(
++                "test-support: changelog-master.xml registers {name}, but it could not be read: {e}"
++            )
++        });
+         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+             .execute(pool)
+             .await
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:357:
+-            .unwrap_or_else(|e| panic!("test-support: failed to apply registered changelog {name}: {e}"));
++            .unwrap_or_else(|e| {
++                panic!("test-support: failed to apply registered changelog {name}: {e}")
++            });
+     }
+ }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:378:
+         let registered = registered_changelog_filenames();
+ 
+         let mut seen = std::collections::HashSet::new();
+-        let duplicates: Vec<&String> = registered.iter().filter(|name| !seen.insert(name.as_str())).collect();
+-        assert!(duplicates.is_empty(), "changelog-master.xml registers these files more than once: {duplicates:?}");
++        let duplicates: Vec<&String> = registered
++            .iter()
++            .filter(|name| !seen.insert(name.as_str()))
++            .collect();
++        assert!(
++            duplicates.is_empty(),
++            "changelog-master.xml registers these files more than once: {duplicates:?}"
++        );
+ 
+-        let registered_set: std::collections::HashSet<&str> = registered.iter().map(String::as_str).collect();
+-        let on_disk_set: std::collections::HashSet<&str> = on_disk.iter().map(String::as_str).collect();
++        let registered_set: std::collections::HashSet<&str> =
++            registered.iter().map(String::as_str).collect();
++        let on_disk_set: std::collections::HashSet<&str> =
++            on_disk.iter().map(String::as_str).collect();
+ 
+         let unregistered: Vec<&&str> = on_disk_set.difference(&registered_set).collect();
+         assert!(
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:393:
+         );
+ 
+         let dangling: Vec<&&str> = registered_set.difference(&on_disk_set).collect();
+-        assert!(dangling.is_empty(), "changelog-master.xml registers these files, but they don't exist in db/changelogs/: {dangling:?}");
++        assert!(
++            dangling.is_empty(),
++            "changelog-master.xml registers these files, but they don't exist in db/changelogs/: {dangling:?}"
++        );
+     }
+ 
+     /// REQ-OPS-006, task 1.2. Booting a schema through the *registered*
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:407:
+     /// but is missing a column `record_projection_coverage`'s own INSERT
+     /// needs would fail this too.
+     #[tokio::test]
+-    async fn semantic_projection_coverage_is_real_and_writable_after_the_registered_migration_path() {
++    async fn semantic_projection_coverage_is_real_and_writable_after_the_registered_migration_path()
++    {
+         let pool = ephemeral_db_pool_with_no_migrations().await;
+         apply_registered_changelogs(&pool).await;
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:443:
+     /// registered subset itself instead.
+     async fn ephemeral_db_pool_with_no_migrations() -> PgPool {
+         let admin_url = maintenance_url();
+-        let admin_pool = PgPoolOptions::new().max_connections(2).connect(&admin_url).await.unwrap_or_else(|e| {
+-            panic!(
+-                "test-support: failed to connect to maintenance Postgres at {admin_url}: {e}\n\
++        let admin_pool = PgPoolOptions::new()
++            .max_connections(2)
++            .connect(&admin_url)
++            .await
++            .unwrap_or_else(|e| {
++                panic!(
++                    "test-support: failed to connect to maintenance Postgres at {admin_url}: {e}\n\
+                  This needs the real dev stack running (IMPLEMENTATION_PRINCIPLES.md §1).\n\
+                  Run: podman compose up -d   (or: docker compose up -d)"
+-            )
+-        });
++                )
++            });
+         sweep_stale(&admin_pool).await;
+ 
+-        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock should be after the Unix epoch").as_secs();
++        let now_secs = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .expect("system clock should be after the Unix epoch")
++            .as_secs();
+         let db_name = format!("{DB_PREFIX}{now_secs}_{}", uuid::Uuid::new_v4().simple());
+-        sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE DATABASE "{db_name}""#)))
+-            .execute(&admin_pool)
+-            .await
+-            .unwrap_or_else(|e| panic!("test-support: failed to create ephemeral database {db_name}: {e}"));
++        sqlx::query(sqlx::AssertSqlSafe(format!(
++            r#"CREATE DATABASE "{db_name}""#
++        )))
++        .execute(&admin_pool)
++        .await
++        .unwrap_or_else(|e| {
++            panic!("test-support: failed to create ephemeral database {db_name}: {e}")
++        });
+         drop(admin_pool);
+ 
+         let db_url = with_database(&admin_url, &db_name);
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:465:
+             .max_connections(4)
+             .connect(&db_url)
+             .await
+-            .unwrap_or_else(|e| panic!("test-support: failed to connect to freshly created {db_name}: {e}"))
++            .unwrap_or_else(|e| {
++                panic!("test-support: failed to connect to freshly created {db_name}: {e}")
++            })
+     }
+ }
+ 
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:482:
+ mod formatted_sql_lint_tests {
+     use super::*;
+ 
+-    const DIRECTIVES: &[&str] = &["comment", "rollback", "precondition", "validchecksum", "property", "include", "changeset"];
++    const DIRECTIVES: &[&str] = &[
++        "comment",
++        "rollback",
++        "precondition",
++        "validchecksum",
++        "property",
++        "include",
++        "changeset",
++    ];
+ 
+     /// `(1-based line, text)` of every header comment line that Liquibase
+     /// would parse as a directive.
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:496:
+             if i == 0 && t.starts_with("--liquibase formatted sql") {
+                 continue;
+             }
+-            let Some(rest) = t.strip_prefix("--") else { continue };
++            let Some(rest) = t.strip_prefix("--") else {
++                continue;
++            };
+             let rest = rest.trim_start().to_ascii_lowercase();
+             for d in DIRECTIVES {
+                 if let Some(after) = rest.strip_prefix(d)
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:512:
+     #[test]
+     fn the_detector_flags_the_line_that_stopped_the_server_from_starting() {
+         let bad = "--liquibase formatted sql\n\n-- `root_id` is `NULL` for a root\n-- comment too (its own id)\n\n--changeset a:1\nSELECT 1;\n";
+-        assert_eq!(header_directive_violations(bad), vec![(4, "-- comment too (its own id)".to_string())]);
++        assert_eq!(
++            header_directive_violations(bad),
++            vec![(4, "-- comment too (its own id)".to_string())]
++        );
+     }
+ 
+     #[test]
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:526:
+         let mut problems = Vec::new();
+         for name in on_disk_changelog_filenames() {
+             let path = changelog_dir().join(&name);
+-            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
++            let text = std::fs::read_to_string(&path)
++                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+             for (line, content) in header_directive_violations(&text) {
+                 problems.push(format!("{name}:{line}: {content}"));
+             }
+Diff in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/model-deployment-token-budget-2-1-next/crates/test-support/src/lib.rs:533:
+         }
+-        assert!(problems.is_empty(), "changelog header lines Liquibase would parse as directives:\n{}", problems.join("\n"));
++        assert!(
++            problems.is_empty(),
++            "changelog header lines Liquibase would parse as directives:\n{}",
++            problems.join("\n")
++        );
+     }
+ }
+ 
