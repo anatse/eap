@@ -10487,7 +10487,7 @@ rules:
     /// `contaminated`, fails its check and makes a rework task; a build that reports no deployed version is
     /// `unknown`, never green; a build that left the desired commit is `succeeded` and releases the lease.
     #[derive(Clone, Default)]
-    pub(super) struct FakeJenkins { builds: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>, deployed: Arc<std::sync::Mutex<Option<String>>>, base: Arc<std::sync::Mutex<String>> }
+    pub(super) struct FakeJenkins { builds: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>, deployed: Arc<std::sync::Mutex<Option<String>>>, building: Arc<std::sync::Mutex<bool>>, base: Arc<std::sync::Mutex<String>> }
     async fn trigger(axum::extract::State(fake): axum::extract::State<FakeJenkins>, axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>) -> impl axum::response::IntoResponse {
         fake.builds.lock().unwrap().push(form);
         let base = fake.base.lock().unwrap().clone();
@@ -10502,7 +10502,8 @@ rules:
             Some(sha) => serde_json::json!([{ "parameters": [{ "name": "PLATFORM_DEPLOYED_CODE_SHA", "value": sha }] }]),
             None => serde_json::json!([]),
         };
-        axum::Json(serde_json::json!({ "building": false, "result": "SUCCESS", "actions": actions }))
+        let building = *fake.building.lock().unwrap();
+            axum::Json(serde_json::json!({ "building": building, "result": if building { serde_json::Value::Null } else { serde_json::json!("SUCCESS") }, "actions": actions }))
     }
     struct DevVerifyFixture { fake: FakeJenkins, state: AppState, pool: sqlx::PgPool, repo_id: RepoId, plan_id: Uuid, alice: String, environment_id: Uuid, desired_sha: String, other_sha: String, _repo_root: tempfile::TempDir, _env: tokio::sync::MutexGuard<'static, ()> }
 
@@ -10588,6 +10589,19 @@ rules:
         }
         let (session_status, desired): (String, serde_json::Value) = sqlx::query_as("SELECT status, desired_versions FROM dev_verification_session WHERE operation_id = $1").bind(&operation).fetch_one(&pool).await.unwrap();
         assert_eq!((session_status.as_str(), &desired), ("submitted", &serde_json::json!({ "code_sha": desired_sha })));
+
+        // The build is still going and has reported no version yet: that is not a verdict. The verification keeps
+        // its lease and says it is running, and the check is in progress, not a finished one without a conclusion.
+        *fake.building.lock().unwrap() = true;
+        let (code, going) = status_of(operation.clone()).await;
+        assert_eq!((code, going["status"].as_str()), (StatusCode::OK, Some("running")), "a build that is not finished is not unknown: {going}");
+        let lease_now: String = sqlx::query_scalar("SELECT status FROM environment_verification_lease WHERE id = $1").bind(started["lease"]["id"].as_str().unwrap().parse::<Uuid>().unwrap()).fetch_one(&pool).await.unwrap();
+        assert_eq!(lease_now, "active", "the lease is kept while the build runs");
+        let (check_status, conclusion): (String, Option<String>) = sqlx::query_as("SELECT status, conclusion FROM mr_status_check WHERE repo_id = $1 AND sha = $2 AND context = 'dev-verification/dev'").bind(repo_id.as_uuid()).bind(&desired_sha).fetch_one(&pool).await.unwrap();
+        assert_eq!((check_status.as_str(), conclusion), ("in_progress", None), "no verdict yet, so no finished check");
+        let (session_state,): (String,) = sqlx::query_as("SELECT status FROM dev_verification_session WHERE operation_id = $1").bind(&operation).fetch_one(&pool).await.unwrap();
+        assert_eq!(session_state, "running");
+        *fake.building.lock().unwrap() = false;
 
         // The build succeeded, but the stand runs another commit: not green, a failing check, a rework task.
         *fake.deployed.lock().unwrap() = Some(other_sha.clone());

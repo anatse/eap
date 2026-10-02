@@ -220,12 +220,15 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap, Path((id,
     let desired: BTreeMap<String, String> = serde_json::from_value(desired_versions.clone()).unwrap_or_default();
     let actual = (!observed.deployed_versions.is_empty()).then_some(observed.deployed_versions.clone());
     let verification = verify_deployed_versions(&desired, actual.as_ref());
+    // The state of the build decides first: a build that is still queued or running has reported no versions yet, and
+    // that is not "unknown" -- the verification goes on and keeps its lease. Only a build that has finished is judged by
+    // the versions it left on the stand.
     let (status, conclusion) = match (&observed.state, &verification) {
-        (DeploymentState::Succeeded, DeploymentVerification::Matched) => ("succeeded", Some(CheckConclusion::Success)),
-        (_, DeploymentVerification::Contaminated { .. }) => ("contaminated", Some(CheckConclusion::Failure)),
         (DeploymentState::Failed | DeploymentState::Cancelled, _) => ("failed", Some(CheckConclusion::Failure)),
-        (DeploymentState::Unknown(_), _) | (_, DeploymentVerification::Unknown { .. }) => ("unknown", None),
-        _ => ("running", None),
+        (DeploymentState::Queued | DeploymentState::Running, _) => ("running", None),
+        (DeploymentState::Succeeded, DeploymentVerification::Matched) => ("succeeded", Some(CheckConclusion::Success)),
+        (DeploymentState::Succeeded, DeploymentVerification::Contaminated { .. }) => ("contaminated", Some(CheckConclusion::Failure)),
+        (DeploymentState::Succeeded, DeploymentVerification::Unknown { .. }) | (DeploymentState::Unknown(_), _) => ("unknown", None),
     };
     let evidence = serde_json::json!({"status_url": observed.status_url, "logs_url": observed.logs_url, "message": observed.message, "verification": format!("{verification:?}")});
     sqlx::query("UPDATE dev_verification_session SET actual_versions = $2, status = $3, external_job_id = $4, evidence = $5, updated_at = now() WHERE id = $1")
@@ -233,8 +236,15 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap, Path((id,
     if matches!(status, "succeeded" | "failed" | "contaminated" | "unknown") { let _ = verification_lease::release(&state.db_pool, lease_id, status).await; launch_pending(&state).await; }
     if let Ok(sha) = common::Oid::new(desired.get("code_sha").cloned().unwrap_or_default()) {
         let context = format!("dev-verification/{environment}");
-        // Recording a failed check also makes its rework task (`rework::ReworkOnFailure`).
-        if let Err(error) = state.check_runs.upsert_check_run(repo_id, &sha, &context, CheckStatus::Completed, conclusion, serde_json::json!({"session_id": session_id, "desired_versions": desired, "actual_versions": actual, "evidence": evidence}), observed.status_url.as_deref(), &[]).await {
+        // A verdict is a completed check; a build still going is a check in progress; what cannot be judged records
+        // none. Recording a failed check also makes its rework task (`rework::ReworkOnFailure`).
+        let check_status = match (status, conclusion) {
+            (_, Some(_)) => Some(CheckStatus::Completed),
+            ("running", None) => Some(CheckStatus::InProgress),
+            _ => None,
+        };
+        if let Some(check_status) = check_status
+            && let Err(error) = state.check_runs.upsert_check_run(repo_id, &sha, &context, check_status, conclusion, serde_json::json!({"session_id": session_id, "desired_versions": desired, "actual_versions": actual, "evidence": evidence}), observed.status_url.as_deref(), &[]).await {
             tracing::error!(%error, %repo_id, %sha, context = %context, "failed to record the Dev verification check run");
         }
     }
