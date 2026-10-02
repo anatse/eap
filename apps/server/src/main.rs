@@ -13418,17 +13418,31 @@ rules:
 
     #[tokio::test]
     async fn merged_approved_proposal_reconciles_once_after_repeated_delivery() {
-        merged_proposal_scenario(false).await;
+        merged_proposal_scenario(false, false).await;
+    }
+
+    /// A person edits the proposal on its branch after approving it and then merges: what is merged is not
+    /// what was approved, so the queue refuses and nothing is adopted. The branch is still there.
+    #[tokio::test]
+    async fn a_proposal_edited_on_its_branch_after_approval_does_not_reach_the_queue() {
+        merged_proposal_scenario(false, true).await;
+    }
+
+    /// The same edit, and the branch is deleted after the merge, so the branch tip can no longer be compared
+    /// with the approved commit: the merged file is compared with the approved one instead.
+    #[tokio::test]
+    async fn a_proposal_edited_after_approval_and_merged_with_its_branch_deleted_does_not_reach_the_queue() {
+        merged_proposal_scenario(true, true).await;
     }
 
     /// Live stand 2026-09-26: the person merged the proposal and deleted its branch, which is what one
     /// does after a merge, and adoption never happened: it asked for the branch to still exist.
     #[tokio::test]
     async fn a_merged_proposal_whose_branch_was_deleted_afterwards_is_still_adopted() {
-        merged_proposal_scenario(true).await;
+        merged_proposal_scenario(true, false).await;
     }
 
-    async fn merged_proposal_scenario(delete_branch_after_merge: bool) {
+    async fn merged_proposal_scenario(delete_branch_after_merge: bool, edit_after_approval: bool) {
         let repo_root = tempfile::tempdir().unwrap();
         let state = test_state_real_db(repo_root.path()).await;
         let pool = state.db_pool.clone();
@@ -13479,7 +13493,7 @@ rules:
                 text: "Implement the accepted behavior".to_string(), done: false, id: None,
             }],
         };
-        let initial_scope = if delete_branch_after_merge { Vec::new() } else { vec![repo_id.as_uuid()] };
+        let initial_scope = if delete_branch_after_merge && !edit_after_approval { Vec::new() } else { vec![repo_id.as_uuid()] };
         state.spec.replace_changes(repo_id, system_id.as_uuid(), &[change(initial_scope)]).await.unwrap();
         let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
             .bind(system_id.as_uuid()).bind(&slug).fetch_one(&pool).await.unwrap();
@@ -13511,6 +13525,21 @@ rules:
             repo_id, &format!("refs/heads/{branch}"), common::Oid::new("0".repeat(40)).unwrap(), approved_commit.clone(),
         ).await.unwrap();
 
+        if edit_after_approval {
+            // One byte of the approved file changes on the branch after the approval was given.
+            let edited_tree = state.git_backend.write_tree_with_files(repo_id, approved_commit.clone(), &[git::FileOp::Write {
+                path: "openspec/changes/accepted/proposal.md".to_string(), mode: git::FileMode::Regular,
+                content: b"approved proposal, edited
+".to_vec(),
+            }]).await.unwrap();
+            let edited_commit = state.git_backend.create_commit(
+                repo_id, edited_tree, &[approved_commit.clone()],
+                git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
+                "edit after approval",
+            ).await.unwrap();
+            state.git_backend.update_ref(repo_id, &format!("refs/heads/{branch}"), approved_commit.clone(), edited_commit.clone()).await.unwrap();
+        }
+
         let mr_id = Uuid::new_v4();
         state.merge_requests.create(
             mr_id, repo_id, "main", repo_id, &branch, "Approved implementation", "", "human-reviewer", false, None,
@@ -13534,6 +13563,20 @@ rules:
         ).await;
         assert_eq!(merge_status, StatusCode::OK, "the normal Merge Gate and merge route must perform this proposal merge: {merge_response}");
         assert_eq!(merge_response["status"], "merged");
+        if edit_after_approval {
+            if delete_branch_after_merge {
+                let tip = state.git_backend.list_refs(repo_id).await.unwrap().into_iter().find(|r| r.name == format!("refs/heads/{branch}")).expect("the edited branch still exists after the merge").target;
+                state.git_backend.update_ref(repo_id, &format!("refs/heads/{branch}"), tip, common::Oid::new("0".repeat(40)).unwrap()).await.unwrap();
+            }
+            let mr_uuid = mr_id;
+            let refused = crate::proposal_adoption::reconcile_merged_proposal(&state, mr_uuid).await.expect_err("a proposal edited after its approval must not be adopted");
+            assert!(refused.to_string().contains("proposal queue is blocked"), "the refusal names the blocked queue: {refused}");
+            crate::proposal_adoption::reconcile_all_merged_proposals(&state).await.unwrap();
+            let plans: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).fetch_one(&pool).await.unwrap();
+            let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1)").bind(spec_change_id).fetch_one(&pool).await.unwrap();
+            assert_eq!((plans, tasks), (0, 0), "nothing is planned or adopted from a proposal that is not what was approved");
+            return;
+        }
         if delete_branch_after_merge {
             state.git_backend.update_ref(repo_id, &format!("refs/heads/{branch}"), approved_commit.clone(), common::Oid::new("0".repeat(40)).unwrap()).await.unwrap();
             assert!(!state.git_backend.list_refs(repo_id).await.unwrap().iter().any(|r| r.name == format!("refs/heads/{branch}")), "the branch is gone");
