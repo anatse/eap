@@ -121,9 +121,12 @@ pub fn passage_text(path: &str, chunk: &CodeChunk) -> String {
     format!("passage: file {path} lines {}-{}\n{}", chunk.start_line, chunk.end_line, chunk.text)
 }
 
-/// The first line of a window that says something, for a list of results.
+/// The first line of a window that says something, for a list of results: one with at least twelve letters or
+/// digits, not the `}` or `};` a window often starts with when it begins inside the previous item. A window of
+/// nothing but such lines gets its first non-empty line.
 pub fn preview(chunk: &CodeChunk) -> String {
-    let line = chunk.text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+    let says_something = |line: &&str| line.chars().filter(|c| c.is_alphanumeric()).count() >= 12;
+    let line = chunk.text.lines().find(says_something).or_else(|| chunk.text.lines().find(|line| !line.trim().is_empty())).unwrap_or("");
     line.trim().chars().take(PREVIEW_MAX_CHARS).collect()
 }
 
@@ -205,6 +208,9 @@ mod tests {
         assert_eq!(passage_text("src/auth.rs", &chunk), "passage: file src/auth.rs lines 10-12\nfn login() {}");
         assert_eq!(preview(&CodeChunk { start_line: 1, end_line: 3, text: "\n\n   fn login() {}\nmore".into(), in_tests: false }), "fn login() {}");
         assert!(preview(&CodeChunk { start_line: 1, end_line: 1, text: "x".repeat(500), in_tests: false }).chars().count() <= PREVIEW_MAX_CHARS);
+        let mid_item = CodeChunk { start_line: 5, end_line: 9, text: "    }\n};\n\n</ul>\n    .into_iter()\nasync fn publish_explore_result(&self) {}".into(), in_tests: false };
+        assert_eq!(preview(&mid_item), "async fn publish_explore_result(&self) {}", "a window that starts inside the previous item is previewed by its first line with words");
+        assert_eq!(preview(&CodeChunk { start_line: 1, end_line: 2, text: "}\n};\n".into(), in_tests: false }), "}", "nothing with words: the first non-empty line");
     }
 
     /// Test code is told from product code, so a search for the code that does something can leave it out: the
