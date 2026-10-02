@@ -723,11 +723,11 @@ mod tests {
         repo.reopen(first.id).await.expect("once the other MR is merged the branch is free and the first can be reopened");
     }
 
-    /// The migration closes open duplicates that already exist and keeps the newest of each branch, so the
+    /// The migration closes open duplicates that already exist and keeps the earliest of each branch, so the
     /// index can be built on a database that has them. The migration's own UPDATE is run against a scratch
     /// copy of the table, because the real table of this shared test database carries the index.
     #[tokio::test]
-    async fn the_migration_keeps_the_newest_open_merge_request_of_a_branch() {
+    async fn the_migration_keeps_the_earliest_open_merge_request_of_a_branch() {
         let pool = test_support::ephemeral_db_pool().await;
         let mut connection = pool.acquire().await.unwrap();
         sqlx::query("CREATE TEMP TABLE scratch_mr (LIKE merge_request INCLUDING DEFAULTS)").execute(&mut *connection).await.unwrap();
@@ -751,8 +751,8 @@ mod tests {
 
         let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, status FROM scratch_mr").fetch_all(&mut *connection).await.unwrap();
         let status = |id: Uuid| rows.iter().find(|(row, _)| *row == id).map(|(_, status)| status.clone()).unwrap();
-        assert_eq!(status(old), "closed", "the older duplicate is closed");
-        assert_eq!(status(new), "open", "the newest stays open");
+        assert_eq!(status(new), "closed", "the later duplicate is closed");
+        assert_eq!(status(old), "open", "the earliest stays open");
         assert_eq!(status(alone), "open");
         assert_eq!(status(merged), "merged", "a merged MR is never touched");
     }
