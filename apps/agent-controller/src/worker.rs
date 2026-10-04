@@ -331,12 +331,12 @@ pub enum HarnessEvent {
     /// REQ-ACI-014: the attempt began from the best checkpoint of its chain, not from the base tree.
     /// `continuation`: the checkpoint was the parent's last one after a model provider's limit (REQ-ACI-027).
     CheckpointRestored { id: String, from_run_id: String, rank: usize, files: usize, continuation: bool },
-    /// REQ-ACI-027: a model stage the interrupted attempt finished is not run again; its output is in the context.
-    StageResumed { stage: String },
-    /// REQ-ACI-027: the process state of the checkpoint is not applied, and why; the stages run from the first one.
-    ProcessStateIgnored { reason: String },
     /// The best checkpoint of the chain was not applied, and why; the attempt began from the base tree.
     CheckpointNotRestored { id: String, reason: String },
+    /// The checkpoint belongs to another process version or does not match the continuation schema.
+    ProcessStateIgnored { reason: String },
+    /// A model stage already completed in the paused attempt and is restored without another model request.
+    StageResumed { stage: String },
     /// REQ-ACI-027: the process state was over 64 KiB and was cut to fit; `dropped` names what was cut.
     ProcessStateTrimmed { bytes: usize, dropped: Vec<String> },
     /// REQ-ACI-027: the process state was still over the limit after the cuts; the checkpoint goes without it.
@@ -605,6 +605,16 @@ impl std::error::Error for ModelHttpError {}
 /// `429`), a server error (`5xx`), or a request that went silent twice. Not `400` (the request was the worker's:
 /// too long, malformed) and not `401`/`403` (the key or the deployment is misconfigured; waiting does not mend it).
 fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
+    if let Some(budget) = error.chain().find_map(|cause| cause.downcast_ref::<DeploymentBudgetUnavailable>()) {
+        let retry_after_seconds = budget.retry_at.as_deref()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| (value.timestamp() - chrono::Utc::now().timestamp()).max(1) as u64);
+        return Some(AttemptFailure::new(
+            "provider_unavailable",
+            "provider_unavailable: deployment token budget is exhausted".to_owned(),
+            json!({ "status": 429, "retry_after_seconds": retry_after_seconds, "retry_at": budget.retry_at, "limit_source": "deployment_budget" }),
+        ));
+    }
     if let Some(http) = error.chain().find_map(|cause| cause.downcast_ref::<ModelHttpError>())
         && matches!(http.status, 402 | 408 | 429 | 500..=599)
     {
@@ -1387,6 +1397,7 @@ pub struct Worker {
     repo_wait_limit_seconds: Option<u64>,
     /// REQ-ACI-027: the process state of the parent's checkpoint, when this attempt continues after a model limit.
     resume_state: Option<Value>,
+    checkpoint_continuation: bool,
     terminal_usage: Option<(u64, u64)>,
     known_usage_count: u64,
     /// Where the milestones of this attempt go to be sent to the platform (task 5.1); `None` until the relay starts.
@@ -1417,6 +1428,7 @@ impl Worker {
             advisor_consultations_used: 0,
             repo_wait_limit_seconds: None,
             resume_state: None,
+            checkpoint_continuation: false,
             terminal_usage: Some((0, 0)),
             known_usage_count: 0,
             events_tx: None,
@@ -1482,9 +1494,11 @@ impl Worker {
         // The process the controller resolved from the profile's `process_ref` (REQ-ACI-018), the
         // built-in default when it sent none; the executor walks it, the host below gives stages effect.
         let process = self.process();
+        let checkpoint_continuation = self.checkpoint_continuation;
         let resume_state = self.resume_state.take();
         let mut host = CodingStages::new(self, Vec::new(), tools);
         host.process_identity = json!({ "id": process.id, "version": process.version });
+        host.checkpoint_continuation = checkpoint_continuation;
         if let Some(state) = resume_state {
             host.resume_from(&state);
         }
@@ -1743,6 +1757,7 @@ impl Worker {
         self.check_rank.fetch_max(rank, std::sync::atomic::Ordering::SeqCst);
         let from_run_id = checkpoint["run_id"].as_str().unwrap_or_default().to_owned();
         if continuation {
+            self.checkpoint_continuation = true;
             self.resume_state = Some(checkpoint["manifest"]["process_state"].clone()).filter(|state| !state.is_null());
         }
         self.emit(HarnessEvent::CheckpointRestored { id, from_run_id, rank, files, continuation });
@@ -2481,6 +2496,9 @@ struct CodingStages<'a> {
     accepted_plan: Option<Value>,
     /// The process this attempt walks, by id and version: a continuation applies only to the same process.
     process_identity: Value,
+    checkpoint_continuation: bool,
+    stage_rounds_used: BTreeMap<String, usize>,
+    current_stage: Option<String>,
     /// The stages the interrupted attempt finished (REQ-ACI-027): not run again, their output restored.
     resumed_stages: Vec<String>,
 }
@@ -2505,6 +2523,9 @@ impl<'a> CodingStages<'a> {
             completed_stages: Vec::new(),
             accepted_plan: None,
             process_identity: Value::Null,
+            checkpoint_continuation: false,
+            stage_rounds_used: BTreeMap::new(),
+            current_stage: None,
             resumed_stages: Vec::new(),
         }
     }
@@ -2672,7 +2693,14 @@ impl CodingStages<'_> {
         use agent_controller_core::plan::{check_plan, parse_plan, PlanProblem};
         let mut asked = self.messages.clone();
         asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
-        let turn = self.worker.managed_model_turn("coding-plan", &asked, &[], None).await?;
+        let turn = match self.worker.managed_model_turn("coding-plan", &asked, &[], None).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                self.checkpoint_budget_refusal(&error).await?;
+                return Err(error);
+            }
+        };
+        self.record_stage_round();
         accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
         if !turn.text.is_empty() {
             self.worker.emit(HarnessEvent::ModelText { text: turn.text.clone() });
@@ -2741,6 +2769,7 @@ impl CodingStages<'_> {
         }
         self.found_paths = state["found_paths"].as_array().into_iter().flatten().filter_map(|path| path.as_str().map(str::to_owned)).collect();
         self.worker.advisor_consultations_used = state["advisor_consultations_used"].as_u64().unwrap_or(0) as u32;
+        self.stage_rounds_used = serde_json::from_value(state["stage_rounds_used"].clone()).unwrap_or_default();
         self.completed_stages = stages.clone();
         self.resumed_stages = stages;
     }
@@ -2773,6 +2802,23 @@ impl CodingStages<'_> {
 const MAX_PROCESS_STATE_BYTES: usize = 64 * 1024;
 
 impl CodingStages<'_> {
+    async fn checkpoint_budget_refusal(&mut self, error: &anyhow::Error) -> Result<()> {
+        let Some(unavailable) = error.chain().find_map(|cause| cause.downcast_ref::<DeploymentBudgetUnavailable>()) else {
+            return Ok(());
+        };
+        let reason = unavailable.retry_at.as_ref()
+            .map(|retry_at| format!("deployment budget recheck at {retry_at}"))
+            .unwrap_or_else(|| "deployment budget wait".to_owned());
+        self.checkpoint(&reason).await.context("checkpoint coding workspace before deployment budget wait")?;
+        Ok(())
+    }
+
+    fn record_stage_round(&mut self) {
+        let stage = self.current_stage.as_deref().unwrap_or("unknown").to_owned();
+        let rounds = self.stage_rounds_used.entry(stage).or_default();
+        *rounds = rounds.saturating_add(1);
+    }
+
     /// The attempt's process state at a boundary, schema 1 (design.md §5.1). Over the limit, `found_paths` go first and
     /// then the declared checks; each cut is an event. `None` when it is still over the limit after both.
     fn checkpoint_state(&self) -> Option<Value> {
@@ -2815,6 +2861,7 @@ impl CodingStages<'_> {
             "schema": 1,
             "process": self.process_identity,
             "completed_stages": self.completed_stages,
+            "stage_rounds_used": self.stage_rounds_used,
             "stage_outputs": outputs,
             "declared_checks": declared,
             "found_paths": self.found_paths,
@@ -2856,6 +2903,9 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
             // The platform builds the scope of the attempt (the Context Pack) before any model call.
             PlatformPrimitive::Locate => {
                 self.messages = self.worker.coding_messages().await;
+                if self.checkpoint_continuation && self.worker.previous_failure.as_ref().is_some_and(|failure| failure.class == "provider_unavailable") {
+                    self.worker.previous_failure = None;
+                }
                 if let Some(context) = self.resumed_context() {
                     self.messages.push(json!({ "role": "user", "content": context }));
                 }
@@ -2926,6 +2976,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
             });
             return Ok(StageFlow::Continue);
         };
+        self.current_stage = Some(stage.name.clone());
         self.put_skill_variant(stage);
         self.stage_tools = stage.tools.clone();
         self.consult_for_stage(&skill).await;
@@ -2942,6 +2993,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
             self.tool_loop().await.map(|(flow, _)| flow)
         };
         self.stage_tools.clear();
+        self.current_stage = None;
         flow
     }
 }
@@ -3017,7 +3069,9 @@ impl CodingStages<'_> {
     async fn tool_loop(&mut self) -> Result<(StageFlow, String)> {
         let mut last_text = String::new();
         let mut ended = false;
-        for round in 0..MAX_MODEL_ROUNDS {
+        let stage_key = self.current_stage.clone().unwrap_or_else(|| "unknown".into());
+        let rounds_used = self.stage_rounds_used.get(&stage_key).copied().unwrap_or(0).min(MAX_MODEL_ROUNDS);
+        for round in rounds_used..MAX_MODEL_ROUNDS {
             self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
             let budget = self.worker.config.history_max_chars.unwrap_or(DEFAULT_TOOL_HISTORY_CHARS);
             let (cut, freed) = fit_tool_history(&mut self.messages, budget);
@@ -3025,7 +3079,14 @@ impl CodingStages<'_> {
                 self.worker.emit(HarnessEvent::ToolHistoryTrimmed { results: cut, chars: freed });
             }
             let offered_tools = self.offered_tools();
-            let turn = self.worker.managed_model_turn("coding-edit", &self.messages, &offered_tools, None).await?;
+            let turn = match self.worker.managed_model_turn("coding-edit", &self.messages, &offered_tools, None).await {
+                Ok(turn) => turn,
+                Err(error) => {
+                    self.checkpoint_budget_refusal(&error).await?;
+                    return Err(error);
+                }
+            };
+            self.record_stage_round();
             accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
             if !turn.text.is_empty() {
                 self.worker.emit(HarnessEvent::ModelText {
@@ -3171,6 +3232,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
     use std::path::PathBuf;
+    use base64::Engine;
     use anyhow::anyhow;
     use serde_json::{json, Value};
     use tokio::io::AsyncWriteExt;
@@ -4400,6 +4462,114 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    #[tokio::test]
+    async fn coding_budget_refusal_checkpoints_workspace_and_the_last_completed_stage() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/fixtures")
+            .join(format!("coding-budget-{unique}"));
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/lib.rs"), "pub fn changed() -> bool { false }\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status().unwrap().success(), "git {args:?}");
+        }
+        fs::write(workspace.join("src/lib.rs"), "pub fn changed() -> bool { true }\n").unwrap();
+        let (platform, calls) = mock_platform_budget_refusal(json!({ "checkpoint": null, "rank": 0 })).await;
+        let mut worker = worker_talking_to(workspace.clone(), "http://127.0.0.1:1");
+        worker.config.platform_url = platform;
+        worker.config.allowed_commands.push("git".into());
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        host.process_identity = json!({ "id": "t", "version": 1 });
+        host.completed_stages = vec!["plan".into()];
+        host.accepted_plan = Some(json!([{ "file": "src/lib.rs", "symbol": "changed", "change": "keep the edit" }]));
+
+        let error = host.tool_loop().await.expect_err("admission refuses the next coding request");
+        let failure = super::provider_unavailable(&error).unwrap_or_else(|| panic!("budget refusal is resumable: {error:#}"));
+        let checkpoint = test_lock(&calls).iter().rev().find(|call| call["name"] == "create_checkpoint").cloned()
+            .expect("budget refusal publishes a coding checkpoint");
+        let state = &checkpoint["arguments"]["manifest"]["process_state"];
+        assert_eq!(state["completed_stages"], json!(["plan"]));
+        assert_eq!(state["stage_outputs"]["plan"]["accepted_plan"][0]["symbol"], "changed");
+        let artifact = checkpoint["arguments"]["artifacts"].as_array().unwrap().iter().find(|item| item["path"] == "src/lib.rs").unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(artifact["content_base64"].as_str().unwrap()).unwrap();
+        assert_eq!(bytes, b"pub fn changed() -> bool { true }\n");
+        assert_eq!(failure.data["limit_source"], "deployment_budget");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn coding_continuation_restores_workspace_and_skips_completed_stages_but_still_verifies() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/fixtures")
+            .join(format!("coding-continuation-{unique}"));
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/lib.rs"), "pub fn changed() -> bool { false }\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status().unwrap().success(), "git {args:?}");
+        }
+        let head = StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&workspace).output().unwrap();
+        let head = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+        let process_state = json!({
+            "schema": 1,
+            "process": { "id": "t", "version": 1 },
+            "completed_stages": ["write_test", "prove_red", "plan"],
+            "stage_outputs": {
+                "write_test": { "evidence": null, "test_written": false },
+                "prove_red": { "red_seen": true },
+                "plan": { "accepted_plan": [{ "file": "src/lib.rs", "symbol": "changed", "change": "keep the prior edit" }] }
+            },
+            "declared_checks": [{ "context": "ci", "verdict": "red", "commands": [["sh", "-c", "echo 'test result: ok. 1 passed'"]] }],
+            "found_paths": [], "advisor_consultations_used": 2, "stage_rounds_used": { "edit": 4 }
+        });
+        let restored = b"pub fn changed() -> bool { true }\n";
+        let best = json!({
+            "checkpoint": {
+                "id": "paused-checkpoint", "run_id": "parent-run",
+                "manifest": { "repository": { "source_sha": head }, "process_state": process_state },
+                "artifacts": [{ "path": "src/lib.rs", "content_base64": base64::engine::general_purpose::STANDARD.encode(restored), "is_deleted": false }]
+            },
+            "rank": 0, "continuation": true
+        });
+        let (platform, _) = mock_platform_answering_best_with_budget(json!({}), best, false).await;
+        let (model, hits, requests) = mock_model_recording(vec!["edit stage resumed".into()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &model);
+        worker.config.platform_url = platform;
+        worker.config.allowed_commands.push("git".into());
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+
+        worker.restore_best_checkpoint().await.unwrap();
+        assert!(worker.checkpoint_continuation);
+        assert_eq!(fs::read(workspace.join("src/lib.rs")).unwrap(), restored);
+        let process = process_of(vec![
+            stage_of("locate", Platform, &[]),
+            stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[]),
+            stage_of("plan", Model, &["plan"]), stage_of("edit", Model, &["edit"]), stage_of("verify", Platform, &[]),
+        ]);
+        let resume_state = worker.resume_state.take().unwrap();
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        host.process_identity = json!({ "id": "t", "version": 1 });
+        host.checkpoint_continuation = true;
+        host.resume_from(&resume_state);
+
+        let trace = run_stages(&process, &mut host).await.unwrap();
+
+        assert_eq!(trace.ran, ["locate", "write_test", "prove_red", "plan", "edit", "verify"]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "the completed plan is not requested again");
+        assert!(requests.lock().unwrap()[0]["messages"].to_string().contains("keep the prior edit"), "the accepted plan is reconstructed for edit");
+        let seen = events.lock().unwrap().clone();
+        assert!(seen.iter().any(|event| event["event"] == "stage_resumed" && event["stage"] == "plan"), "{seen:?}");
+        assert!(seen.iter().any(|event| event["event"] == "stage_resumed" && event["stage"] == "prove_red"), "{seen:?}");
+        assert!(seen.iter().any(|event| event["event"] == "model_turn_started" && event["round"] == 5), "the edit stage's round allowance continues from the checkpoint: {seen:?}");
+        assert!(host.verified, "verification always runs on the restored workspace");
+        assert_eq!(host.worker.advisor_consultations_used, 2);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     /// REQ-ACI-027: a process state over 64 KiB is cut -- found paths first, then the checks -- and the cut is an event;
     /// one still over the limit after both is not published at all, and that is an event too.
     #[tokio::test]
@@ -4724,6 +4894,14 @@ mod tests {
 
     /// [`mock_platform_answering`] whose `get_best_checkpoint` answers `best`.
     async fn mock_platform_answering_best(declared: serde_json::Value, best: serde_json::Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        mock_platform_answering_best_with_budget(declared, best, false).await
+    }
+
+    async fn mock_platform_budget_refusal(best: serde_json::Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        mock_platform_answering_best_with_budget(json!({}), best, true).await
+    }
+
+    async fn mock_platform_answering_best_with_budget(declared: serde_json::Value, best: serde_json::Value, refuse_budget: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use tokio::io::AsyncReadExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -4745,12 +4923,13 @@ mod tests {
                 };
                 let path = String::from_utf8_lossy(&request).lines().next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
                 if path.ends_with("/model-requests/admit") {
-                    let admission = match serde_json::from_slice::<serde_json::Value>(&body) {
-                        Ok(value) => value,
-                        Err(_) => Value::Null,
+                    let (status, reply) = if refuse_budget {
+                        ("429 Too Many Requests", json!({ "code": "token_budget", "retry_at": "2030-01-01T00:00:00Z" }).to_string())
+                    } else {
+                        let admission = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or(Value::Null);
+                        ("200 OK", json!({ "request_id": "request", "request_key": admission.get("request_key"), "send_to_model": true, "request_state": "reserved", "reserved_tokens": 100, "max_output_tokens": 64 }).to_string())
                     };
-                    let reply = json!({ "request_id": "request", "request_key": admission.get("request_key"), "send_to_model": true, "request_state": "reserved", "reserved_tokens": 100, "max_output_tokens": 64 }).to_string();
-                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply);
+                    let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply);
                     let _ = socket.write_all(response.as_bytes()).await;
                     continue;
                 }
@@ -5165,6 +5344,20 @@ mod tests {
         assert_eq!(failure.class, "provider_unavailable");
         assert_eq!(failure.data["limit_source"], "provider_body");
         assert!(failure.data["retry_after_seconds"].as_u64().is_some(), "the reset named in the body is the wait");
+    }
+
+    #[test]
+    fn deployment_budget_refusal_is_a_resumable_provider_failure() {
+        let error = anyhow::Error::new(super::DeploymentBudgetUnavailable {
+            retry_at: Some("2030-01-01T00:00:00Z".into()),
+        });
+
+        let failure = super::provider_unavailable(&error).expect("budget refusal pauses a coding attempt");
+
+        assert_eq!(failure.class, "provider_unavailable");
+        assert_eq!(failure.data["limit_source"], "deployment_budget");
+        assert_eq!(failure.data["retry_at"], "2030-01-01T00:00:00Z");
+        assert!(failure.data["retry_after_seconds"].as_i64().is_some_and(|seconds| seconds > 0));
     }
 
     /// Live stand 2026-10-01 (task 8.7): a provider that cannot answer (no credits, a daily limit, a server error)
