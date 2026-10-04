@@ -1577,6 +1577,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/architecture/sources/edit", post(architecture_edit::propose_source_edit))
         // Phase 9, 9a-5: the stored OpenSpec projection -- health plus the capability/finding list.
         .route("/repos/{id}/spec", get(spec_api::get_spec))
+        // Product-process definitions are read from the Git importer projection.
+        .route("/repos/{id}/product-processes", get(spec_api::get_product_processes))
         // add-working-agreement-tool 1.5: this repository's own working
         // agreement (openspec/config.yaml), same source as the
         // get_working_agreement MCP tool.
@@ -1991,6 +1993,36 @@ mod tests {
     use std::time::Duration;
     use tower::ServiceExt;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn product_process_read_route_returns_a_real_validated_git_definition() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let (repo_id, _) = create_test_repo(&state, &format!("product-process-{}", Uuid::new_v4())).await;
+        let source_sha = "6371cb19c4c030de2963cd2098f14262b5e67923";
+        let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let parsed = spec::parse_product_process("ai-product-lifecycle", process).expect("the checked-in Git document must validate");
+        let content_sha = parsed.content_sha.clone();
+        state
+            .spec
+            .replace_specs(repo_id, None, spec::SpecScope::Repository, source_sha, &[])
+            .await
+            .unwrap();
+        state.spec.replace_process_definitions(repo_id, source_sha, &[parsed]).await.unwrap();
+
+        let auth = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+        let (status, body) = get_json_as(&app, Some(&auth), &format!("/repos/{}/product-processes", repo_id.as_uuid())).await;
+
+        assert_eq!(status, StatusCode::OK, "the published process read route must exist: {body}");
+        assert_eq!(body[0]["slug"], "ai-product-lifecycle");
+        assert_eq!(body[0]["source_sha"], source_sha);
+        assert_eq!(body[0]["content_sha"], content_sha);
+        assert_eq!(body[0]["document"]["stages"].as_array().unwrap().len(), 9);
+        assert_eq!(body[0]["document"]["stages"][0]["track"], "discovery");
+        assert_eq!(body[0]["document"]["stages"][4]["track"], "delivery");
+        assert_eq!(body[0]["document"]["transitions"][0]["condition"], "always");
+    }
     /// P1-11: every `build_state` call site needs a `VaultTransitConfig` —
     /// none of these tests exercise `SecretStore` directly (that's
     /// `crates/secrets`'s own test suite, against the same real dev-mode
@@ -2446,6 +2478,7 @@ mod tests {
             body: Some(r#"{"source_sha":"x","path":"x","content":"x","branch":"x","title":"x"}"#),
         },
         RouteSpec { method: "GET", path: "/repos/{id}/spec", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/product-processes", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/working-agreement", body: None },
         RouteSpec { method: "PUT", path: "/repos/{id}/working-agreement/declaration", body: Some("{}") },
         RouteSpec { method: "PUT", path: "/orgs/{id}/working-agreement/declaration", body: Some("{}") },

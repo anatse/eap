@@ -17,6 +17,7 @@ import { SearchPage } from "@/pages/SearchPage";
 import { ClusterPage } from "@/pages/ClusterPage";
 import { RepoArchitecturePage } from "@/pages/RepoArchitecturePage";
 import { RepoSpecPage } from "@/pages/RepoSpecPage";
+import { RepoProductProcessesPage } from "@/pages/RepoProductProcessesPage";
 import { RepoBranchesPage } from "@/pages/RepoBranchesPage";
 import { RepoReleasesPage } from "@/pages/RepoReleasesPage";
 import { RepoTasksPage } from "@/pages/RepoTasksPage";
@@ -129,6 +130,7 @@ function App() {
           <Route path="/repos/:repoId/merge-requests/:mrId" element={<MergeRequestDetailPage />} />
           <Route path="/repos/:repoId/architecture" element={<RepoArchitecturePage />} />
           <Route path="/repos/:repoId/spec" element={<RepoSpecPage />} />
+          <Route path="/repos/:repoId/product-processes" element={<RepoProductProcessesPage />} />
           <Route path="/repos/:repoId/mirrors" element={<RepoMirrorsPage />} />
           <Route path="/repos/:repoId/webhooks" element={<RepoWebhooksPage />} />
           <Route path="/repos/:repoId/access" element={<RepoAccessPage />} />

@@ -753,6 +753,23 @@ pub async fn get_spec(State(state): State<AppState>, headers: HeaderMap, Path(id
     .into_response()
 }
 
+/// Returns the latest validated product-process definitions projected from Git.
+/// The request reads the projection only; it never reparses the repository tree.
+pub async fn get_product_processes(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(error);
+    }
+    match state.spec.get_process_definitions(repo_id).await {
+        Ok(definitions) => Json(definitions).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
 /// `GET /repos/{id}/spec/status` — distinguishes an actually empty
 /// repository from a commit whose OpenSpec projection is still being built.
 /// This endpoint may inspect only the tiny `openspec/specs/` path while the

@@ -2811,6 +2811,54 @@ export async function getSpec(repoId: string): Promise<SpecInfo | NotFound> {
   return (await res.json()) as SpecInfo;
 }
 
+export type ProductProcessTrack = "discovery" | "delivery";
+export type ProductProcessAdapter = "discussion_intent" | "approved_specification" | "task_plan" | "managed_coding_chain" | "checks" | "dev_verification" | "review" | "human_acceptance_archive";
+export type ProductProcessJoin = "all" | "any";
+export type ProductProcessGate = "none" | "specification_approved" | "checks_passed" | "dev_verified" | "review_resolved" | "human_acceptance" | "archived";
+export type ProductProcessCondition = "always" | "specification_approved" | "checks_passed" | "dev_verified" | "review_resolved" | "human_acceptance" | "archived" | "rework_requested";
+
+export interface ProductProcessStage {
+  id: string;
+  track: ProductProcessTrack;
+  adapter: ProductProcessAdapter;
+  role: string;
+  inputs: string[];
+  outputs: string[];
+  join: ProductProcessJoin;
+  gate: ProductProcessGate;
+}
+
+export interface ProductProcessTransition {
+  id: string;
+  from: string;
+  to: string;
+  kind: "forward" | "rework";
+  condition: ProductProcessCondition;
+  human_decision?: "specification_rework" | "review_rework";
+}
+
+export interface ProductProcessDefinition {
+  schema_version: number;
+  slug: string;
+  source_sha: string;
+  content_sha: string;
+  document: {
+    schema_version: number;
+    slug: string;
+    name: string;
+    description?: string;
+    entry_stage: string;
+    stages: ProductProcessStage[];
+    transitions: ProductProcessTransition[];
+  };
+}
+
+export async function getProductProcesses(repoId: string): Promise<ProductProcessDefinition[]> {
+  const res = await apiFetch(`/repos/${repoId}/product-processes`);
+  await expectOk(res, "GET product processes");
+  return (await res.json()) as ProductProcessDefinition[];
+}
+
 export async function getSpecStatus(repoId: string): Promise<SpecStatusInfo> {
   const res = await apiFetch(`/repos/${repoId}/spec/status`);
   await expectOk(res, "GET spec status");
