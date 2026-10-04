@@ -1583,6 +1583,10 @@ fn build_app(state: AppState) -> Router {
             "/repos/{id}/changes/{change_id}/product-process-executions",
             get(spec_api::list_product_process_executions).post(spec_api::start_product_process_execution),
         )
+        .route(
+            "/repos/{id}/changes/{change_id}/product-process-executions/{execution_id}/discovery-results",
+            post(spec_api::record_product_process_discovery_result),
+        )
         // add-working-agreement-tool 1.5: this repository's own working
         // agreement (openspec/config.yaml), same source as the
         // get_working_agreement MCP tool.
@@ -2141,6 +2145,101 @@ mod tests {
         .await;
         assert_eq!(mcp_list["result"]["structuredContent"]["executions"].as_array().unwrap().len(), 3);
     }
+    #[tokio::test]
+    async fn discovery_result_route_links_real_git_and_conversation_sources() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let (repo_id, bare_path) = create_test_repo(&state, &format!("product-process-discovery-{}", Uuid::new_v4())).await;
+        let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let work = tempfile::tempdir().unwrap();
+        let work_path = work.path().to_string_lossy().to_string();
+        run_git(&["init", "--initial-branch=main"], &work_path).await;
+        run_git(&["config", "user.email", "product-process@example.test"], &work_path).await;
+        run_git(&["config", "user.name", "Product Process Test"], &work_path).await;
+        let process_path = work.path().join("openspec/processes/ai-product-lifecycle.yaml");
+        std::fs::create_dir_all(process_path.parent().unwrap()).unwrap();
+        std::fs::write(&process_path, process).unwrap();
+        let research_path = work.path().join("openspec/research/problem.md");
+        std::fs::create_dir_all(research_path.parent().unwrap()).unwrap();
+        std::fs::write(&research_path, "# Observed problem\n\nResearch shows this hypothesis is not supported.\n").unwrap();
+        run_git(&["add", "-A"], &work_path).await;
+        run_git(&["commit", "-m", "publish product process and research"], &work_path).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "HEAD:refs/heads/main"], &work_path).await;
+        let source_sha = rev_parse(&work_path, "HEAD").await;
+        let importer = spec_import::SpecImportDeps {
+            git_backend: state.git_backend.clone(),
+            system_repositories: state.system_repositories.clone(),
+            store: (*state.spec).clone(),
+        };
+        let import = serde_json::to_vec(&events::RepositoryUpdated {
+            repo: repo_id.to_string(),
+            r#ref: "refs/heads/main".into(),
+            old: "0".repeat(40),
+            new: source_sha.clone(),
+        })
+        .unwrap();
+        assert!(matches!(spec_import::import(&importer, &import).await, dlq::HandlerOutcome::Handled));
+        let projected = state.spec.get_process_definitions(repo_id).await.unwrap();
+        assert_eq!(projected[0].source_sha, source_sha);
+        let change = state.spec.ensure_operations_change(repo_id).await.unwrap();
+        let (execution, created) = state.spec.start_product_process_execution(repo_id, change.id, "ai-product-lifecycle", "discovery-test", "alice").await.unwrap();
+        assert!(created);
+
+        let conversation_id = Uuid::new_v4();
+        let event_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO conversation_session (id, repo_id, subject, title) VALUES ($1, $2, 'alice', 'Discovery evidence')")
+            .bind(conversation_id).bind(repo_id.as_uuid()).execute(&state.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO conversation_event (id, session_id, sequence, client_event_id, kind, actor_subject, payload) VALUES ($1, $2, 1, 'discovery-event', 'message', 'alice', $3)")
+            .bind(event_id).bind(conversation_id).bind(serde_json::json!({"text": "The proposed hypothesis is contradicted by the research."}))
+            .execute(&state.db_pool).await.unwrap();
+        sqlx::query("UPDATE conversation_session SET intent_sha = '1111111111111111111111111111111111111111', spec_sha = '2222222222222222222222222222222222222222' WHERE id = $1")
+            .bind(conversation_id).execute(&state.db_pool).await.unwrap();
+        let auth = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+        let endpoint = format!("/repos/{}/changes/{}/product-process-executions/{}/discovery-results", repo_id.as_uuid(), change.id, execution.id);
+        let request = serde_json::json!({
+            "stage_id": "hypothesis", "output": "validated_hypothesis", "outcome": "negative",
+            "summary": "Evidence contradicts the hypothesis.",
+            "reason": "Observed user behavior does not support the proposed need.",
+            "intent_sha": "1111111111111111111111111111111111111111",
+            "spec_sha": "2222222222222222222222222222222222222222",
+            "sources": [
+                {"kind": "git_document", "sha": source_sha, "path": "openspec/research/problem.md"},
+                {"kind": "conversation_event", "session_id": conversation_id, "event_id": event_id}
+            ]
+        });
+        let mut missing_source_request = request.clone();
+        missing_source_request["sources"][0]["path"] = serde_json::Value::String("openspec/research/missing.md".into());
+        let (missing_source_status, _) = post_json_as(&app, Some(&auth), &endpoint, missing_source_request).await;
+        assert_eq!(missing_source_status, StatusCode::BAD_REQUEST, "unresolvable Git references must not be persisted");
+        let mut mismatched_version_request = request.clone();
+        mismatched_version_request["intent_sha"] = serde_json::Value::String("3333333333333333333333333333333333333333".into());
+        let (mismatched_version_status, _) = post_json_as(&app, Some(&auth), &endpoint, mismatched_version_request).await;
+        assert_eq!(mismatched_version_status, StatusCode::BAD_REQUEST, "intent/spec must match the linked durable conversation");
+        let (status, result) = post_json_as(&app, Some(&auth), &endpoint, request).await;
+        assert_eq!(status, StatusCode::CREATED, "the Discovery result should persist against the real execution: {result}");
+        assert_eq!(result["execution_id"], execution.id.to_string());
+        assert_eq!(result["outcome"], "negative");
+        assert_eq!(result["sources"][0]["sha"], source_sha);
+        assert_eq!(result["sources"][1]["event_id"], event_id.to_string());
+        assert_eq!(result["intent_sha"], "1111111111111111111111111111111111111111");
+        assert_eq!(result["spec_sha"], "2222222222222222222222222222222222222222");
+
+        let (list_status, executions) = get_json_as(&app, Some(&auth), &format!("/repos/{}/changes/{}/product-process-executions", repo_id.as_uuid(), change.id)).await;
+        assert_eq!(list_status, StatusCode::OK);
+        assert_eq!(executions[0]["status"], "discovery_rejected");
+        assert_eq!(executions[0]["current_stage_id"], "hypothesis");
+        assert_eq!(executions[0]["discovery_results"][0]["id"], result["id"]);
+        let (terminal_status, _) = post_json_as(&app, Some(&auth), &endpoint, serde_json::json!({
+            "stage_id": "hypothesis", "output": "validated_hypothesis", "outcome": "positive",
+            "summary": "A later result cannot reopen this Discovery.",
+            "intent_sha": "1111111111111111111111111111111111111111",
+            "spec_sha": "2222222222222222222222222222222222222222",
+            "sources": [{"kind": "conversation_event", "session_id": conversation_id, "event_id": event_id}]
+        })).await;
+        assert_eq!(terminal_status, StatusCode::CONFLICT, "a negative result must keep the execution terminal before Delivery");
+    }
+
     /// P1-11: every `build_state` call site needs a `VaultTransitConfig` —
     /// none of these tests exercise `SecretStore` directly (that's
     /// `crates/secrets`'s own test suite, against the same real dev-mode
@@ -2602,6 +2701,11 @@ mod tests {
             method: "POST",
             path: "/repos/{id}/changes/{change_id}/product-process-executions",
             body: Some(r#"{"process_slug":"ai-product-lifecycle","idempotency_key":"request-1"}"#),
+        },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/changes/{change_id}/product-process-executions/{execution_id}/discovery-results",
+            body: Some(r#"{"stage_id":"hypothesis","output":"validated_hypothesis","outcome":"negative","summary":"No evidence","reason":"Contradicted","intent_sha":"1111111111111111111111111111111111111111","spec_sha":"2222222222222222222222222222222222222222","sources":[{"kind":"conversation_event","session_id":"00000000-0000-0000-0000-000000000000","event_id":"00000000-0000-0000-0000-000000000000"}]}"#),
         },
         RouteSpec { method: "GET", path: "/repos/{id}/working-agreement", body: None },
         RouteSpec { method: "PUT", path: "/repos/{id}/working-agreement/declaration", body: Some("{}") },

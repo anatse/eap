@@ -2873,6 +2873,27 @@ export interface ProductProcessExecution {
   revision: number;
   started_by: string;
   created_at: string;
+  discovery_results: ProductProcessDiscoveryResult[];
+}
+
+export type ProductProcessDiscoverySource =
+  | { kind: "git_document"; sha: string; path: string }
+  | { kind: "conversation_event"; session_id: string; event_id: string }
+  | { kind: "dev_verification"; session_id: string };
+
+export interface ProductProcessDiscoveryResult {
+  id: string;
+  execution_id: string;
+  stage_id: string;
+  output: string;
+  outcome: "positive" | "negative" | "unknown";
+  summary: string;
+  reason: string | null;
+  intent_sha: string;
+  spec_sha: string;
+  sources: ProductProcessDiscoverySource[];
+  recorded_by: string;
+  created_at: string;
 }
 
 export async function listProductProcessExecutions(repoId: string, changeId: string): Promise<ProductProcessExecution[]> {

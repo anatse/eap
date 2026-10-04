@@ -28,7 +28,7 @@
 //! commit sha against [`SpecStore::current_source_sha`] and acts on any
 //! divergence; this module does not try to reconstruct history itself.
 
-use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, ParsedProductProcess, Requirement, RequirementId, Scenario};
+use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, ParsedProductProcess, ProductProcessDiscoveryOutcome, ProductProcessDiscoveryResult, ProductProcessDiscoverySource, Requirement, RequirementId, Scenario};
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
 use regex::Regex;
@@ -361,6 +361,7 @@ pub struct StoredProductProcessExecution {
     pub revision: i64,
     pub started_by: String,
     pub created_at: DateTime<Utc>,
+    pub discovery_results: Vec<ProductProcessDiscoveryResult>,
 }
 
 /// The full stored projection for one repo's spec tree, as
@@ -429,6 +430,7 @@ impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
             revision: row.10,
             started_by: row.11,
             created_at: row.12,
+            discovery_results: Vec::new(),
         }
     }
 }
@@ -598,7 +600,147 @@ impl SpecStore {
         .fetch_all(&self.db_pool)
         .await
         .map_err(|error| Error::Other(format!("failed to list product-process executions: {error}")))?;
-        Ok(rows.into_iter().map(Into::into).collect())
+        let mut executions: Vec<StoredProductProcessExecution> = rows.into_iter().map(Into::into).collect();
+        for execution in &mut executions {
+            execution.discovery_results = self.list_product_process_discovery_results(execution.id).await?;
+        }
+        Ok(executions)
+    }
+
+    async fn list_product_process_discovery_results(&self, execution_id: Uuid) -> Result<Vec<ProductProcessDiscoveryResult>> {
+        let rows: Vec<(Uuid, Uuid, String, String, String, String, Option<String>, String, String, serde_json::Value, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, execution_id, stage_id, output, outcome, summary, reason, intent_sha, spec_sha, sources, recorded_by, created_at
+             FROM product_process_discovery_result WHERE execution_id = $1 ORDER BY created_at, id",
+        )
+        .bind(execution_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read product-process Discovery results: {error}")))?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(ProductProcessDiscoveryResult {
+                    id: row.0,
+                    execution_id: row.1,
+                    stage_id: row.2,
+                    output: row.3,
+                    outcome: serde_json::from_value(serde_json::Value::String(row.4))
+                        .map_err(|error| Error::Other(format!("stored Discovery outcome is invalid: {error}")))?,
+                    summary: row.5,
+                    reason: row.6,
+                    intent_sha: row.7,
+                    spec_sha: row.8,
+                    sources: serde_json::from_value(row.9)
+                        .map_err(|error| Error::Other(format!("stored Discovery sources are invalid: {error}")))?,
+                    recorded_by: row.10,
+                    created_at: row.11,
+                })
+            })
+            .collect()
+    }
+
+    /// Appends one typed result for a declared Discovery output. Negative
+    /// hypothesis results terminate this execution before its Delivery track.
+    pub async fn record_product_process_discovery_result(
+        &self,
+        repo_id: RepoId,
+        repository_change_id: Uuid,
+        execution_id: Uuid,
+        stage_id: &str,
+        output: &str,
+        outcome: ProductProcessDiscoveryOutcome,
+        summary: &str,
+        reason: Option<&str>,
+        intent_sha: &str,
+        spec_sha: &str,
+        sources: &[ProductProcessDiscoverySource],
+        recorded_by: &str,
+    ) -> Result<ProductProcessDiscoveryResult> {
+        let summary = summary.trim();
+        if summary.is_empty() || summary.len() > 4000 || intent_sha.trim().is_empty() || spec_sha.trim().is_empty() || recorded_by.trim().is_empty() || sources.is_empty() {
+            return Err(Error::InvalidInput("summary, intent/spec versions, author and at least one source are required".into()));
+        }
+        if outcome == ProductProcessDiscoveryOutcome::Negative && reason.is_none_or(|value| value.trim().is_empty()) {
+            return Err(Error::InvalidInput("negative Discovery results require a reason".into()));
+        }
+
+        let mut tx = self.db_pool.begin().await.map_err(|error| Error::Other(format!("failed to begin product-process Discovery result: {error}")))?;
+        let execution: Option<(serde_json::Value, String)> = sqlx::query_as(
+            "SELECT definition, status FROM product_process_execution
+             WHERE id = $1 AND repo_id = $2 AND repository_change_id = $3 FOR UPDATE",
+        )
+        .bind(execution_id)
+        .bind(repo_id.as_uuid())
+        .bind(repository_change_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read product-process execution: {error}")))?;
+        let Some((definition, status)) = execution else {
+            return Err(Error::NotFound("product-process execution not found".into()));
+        };
+        if status != "active" {
+            return Err(Error::Conflict("product-process execution is terminal".into()));
+        }
+        let process: crate::ProductProcessDefinition = serde_json::from_value(definition)
+            .map_err(|error| Error::Other(format!("stored product-process definition is invalid: {error}")))?;
+        let stage = process.stages.iter().find(|stage| stage.id == stage_id)
+            .ok_or_else(|| Error::InvalidInput("stage_id is not declared by the pinned definition".into()))?;
+        if stage.track != crate::ProductProcessTrack::Discovery || !stage.outputs.iter().any(|declared| declared == output) {
+            return Err(Error::InvalidInput("output must be declared by the selected Discovery stage".into()));
+        }
+        if outcome == ProductProcessDiscoveryOutcome::Negative && output != "validated_hypothesis" {
+            return Err(Error::InvalidInput("only a validated_hypothesis result can terminate Discovery".into()));
+        }
+
+        let id = Uuid::new_v4();
+        let sources_json = serde_json::to_value(sources).map_err(|error| Error::Other(format!("failed to encode Discovery sources: {error}")))?;
+        let outcome_text = match outcome {
+            ProductProcessDiscoveryOutcome::Positive => "positive",
+            ProductProcessDiscoveryOutcome::Negative => "negative",
+            ProductProcessDiscoveryOutcome::Unknown => "unknown",
+        };
+        let row: (Uuid, Uuid, String, String, String, String, Option<String>, String, String, serde_json::Value, String, DateTime<Utc>) = sqlx::query_as(
+            "INSERT INTO product_process_discovery_result
+               (id, execution_id, stage_id, output, outcome, summary, reason, intent_sha, spec_sha, sources, recorded_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             RETURNING id, execution_id, stage_id, output, outcome, summary, reason, intent_sha, spec_sha, sources, recorded_by, created_at",
+        )
+        .bind(id)
+        .bind(execution_id)
+        .bind(stage_id)
+        .bind(output)
+        .bind(outcome_text)
+        .bind(summary)
+        .bind(reason.map(str::trim))
+        .bind(intent_sha)
+        .bind(spec_sha)
+        .bind(&sources_json)
+        .bind(recorded_by)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to save product-process Discovery result: {error}")))?;
+        if outcome == ProductProcessDiscoveryOutcome::Negative {
+            sqlx::query("UPDATE product_process_execution SET current_stage_id = $2, status = 'discovery_rejected', revision = revision + 1 WHERE id = $1")
+                .bind(execution_id)
+                .bind(stage_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| Error::Other(format!("failed to finish negative Discovery execution: {error}")))?;
+        }
+        tx.commit().await.map_err(|error| Error::Other(format!("failed to commit product-process Discovery result: {error}")))?;
+        Ok(ProductProcessDiscoveryResult {
+            id: row.0,
+            execution_id: row.1,
+            stage_id: row.2,
+            output: row.3,
+            outcome: serde_json::from_value(serde_json::Value::String(row.4)).map_err(|error| Error::Other(format!("stored Discovery outcome is invalid: {error}")))?,
+            summary: row.5,
+            reason: row.6,
+            intent_sha: row.7,
+            spec_sha: row.8,
+            sources: serde_json::from_value(row.9).map_err(|error| Error::Other(format!("stored Discovery sources are invalid: {error}")))?,
+            recorded_by: row.10,
+            created_at: row.11,
+        })
     }
 
     /// Reconciles the current product-process projection from one Git tree.
