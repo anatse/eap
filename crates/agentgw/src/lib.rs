@@ -11210,6 +11210,36 @@ impl AgentGateway {
     }
 
     /// The published form of a checkpoint with every artifact read back and verified against its digest.
+    /// The checkpoint's output, once its manifest is checked against the hash the platform stored (REQ-ACI-014).
+    async fn verified_checkpoint_output(&self, checkpoint: metadata::Checkpoint) -> Result<serde_json::Value, McpError> {
+        if checkpoint_digest(serde_json::to_vec(&checkpoint.manifest).map_err(|error| McpError::internal_error(format!("failed to hash checkpoint manifest: {error}"), None))?) != checkpoint.manifest_hash {
+            return Err(McpError::internal_error("checkpoint manifest hash mismatch", None));
+        }
+        self.checkpoint_output(checkpoint).await
+    }
+
+    /// REQ-ACI-027 (task 3.2): the last unexpired checkpoint of the nearest ancestor that has one, walking up only through
+    /// runs that ended with `provider_unavailable`. `None` when the parent did not end that way, or when no ancestor on
+    /// that way has a checkpoint; the caller then takes the best by rung as before.
+    async fn continuation_checkpoint(&self, parent: Option<Uuid>) -> Result<Option<metadata::Checkpoint>, McpError> {
+        let mut current = parent;
+        while let Some(run_id) = current {
+            let for_provider: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM agent_run_failure WHERE run_id = $1 AND class = 'provider_unavailable')")
+                .bind(run_id).fetch_one(&self.db_pool).await
+                .map_err(|error| McpError::internal_error(format!("failed to read the failure of the run: {error}"), None))?;
+            if !for_provider { return Ok(None); }
+            let latest = self.checkpoints.list_for_run(run_id).await.map_err(Self::map_agent_run_error)?
+                .into_iter()
+                .filter(|checkpoint| checkpoint.expires_at > chrono::Utc::now())
+                .max_by_key(|checkpoint| checkpoint.created_at);
+            if latest.is_some() { return Ok(latest); }
+            current = sqlx::query_scalar::<_, Option<Uuid>>("SELECT parent_run_id FROM agent_run WHERE id = $1")
+                .bind(run_id).fetch_one(&self.db_pool).await
+                .map_err(|error| McpError::internal_error(format!("failed to read the parent of the run: {error}"), None))?;
+        }
+        Ok(None)
+    }
+
     async fn checkpoint_output(&self, checkpoint: metadata::Checkpoint) -> Result<serde_json::Value, McpError> {
         let mut output = Vec::new();
         for artifact in checkpoint.artifacts {
@@ -11229,7 +11259,7 @@ impl AgentGateway {
     /// the checkpoints it holds, never named by the caller. Only the bound run's own ancestors are read, so a
     /// grant sees nothing outside its chain. `checkpoint` is `null` when no earlier attempt got past rung 0:
     /// the next attempt then starts from the base, as the first one did.
-    #[tool(name = "get_best_checkpoint", description = "The checkpoint of the earlier attempts of this run's chain that passed the highest verification rung, with its artifacts; null when none beats the base")]
+    #[tool(name = "get_best_checkpoint", description = "The checkpoint of the earlier attempts of this run's chain that passed the highest verification rung, with its artifacts; null when none beats the base. After a model provider's limit, the parent's last checkpoint with continuation true")]
     async fn get_best_checkpoint(&self, Parameters(params): Parameters<GetAgentRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<serde_json::Value>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
@@ -11237,6 +11267,12 @@ impl AgentGateway {
         Self::validate_bound_run(claims.agent_scope.agent_run_id, params.run_id)?;
         let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if run.repo_id != repo_id { return Err(McpError::invalid_request("run is not in this repository", None)); }
+        // REQ-ACI-027 (task 3.2): the parent ended for its model provider's limit, so the attempt continues from the
+        // parent's last checkpoint whatever its rung was. The rung it had is the rung of that checkpoint.
+        if let Some(checkpoint) = self.continuation_checkpoint(run.parent_run_id).await? {
+            let rank = checkpoint.manifest["verification"]["rank"].as_u64().unwrap_or(0);
+            return Ok(Json(serde_json::json!({"checkpoint": self.verified_checkpoint_output(checkpoint).await?, "rank": rank, "continuation": true})));
+        }
         let ancestors: Vec<Uuid> = sqlx::query_scalar(
             "WITH RECURSIVE lineage AS (
                  SELECT id, parent_run_id FROM agent_run WHERE id = $1
@@ -11256,12 +11292,9 @@ impl AgentGateway {
             }
         }
         let Some((rank, checkpoint)) = best.filter(|(rank, _)| *rank > 0) else {
-            return Ok(Json(serde_json::json!({"checkpoint": null, "rank": 0})));
+            return Ok(Json(serde_json::json!({"checkpoint": null, "rank": 0, "continuation": false})));
         };
-        if checkpoint_digest(serde_json::to_vec(&checkpoint.manifest).map_err(|error| McpError::internal_error(format!("failed to hash checkpoint manifest: {error}"), None))?) != checkpoint.manifest_hash {
-            return Err(McpError::internal_error("checkpoint manifest hash mismatch", None));
-        }
-        Ok(Json(serde_json::json!({"checkpoint": self.checkpoint_output(checkpoint).await?, "rank": rank})))
+        Ok(Json(serde_json::json!({"checkpoint": self.verified_checkpoint_output(checkpoint).await?, "rank": rank, "continuation": false})))
     }
 
     #[tool(name = "list_checkpoints", description = "List immutable checkpoints for an Agent Run")]
