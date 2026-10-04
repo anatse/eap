@@ -158,6 +158,20 @@ fn deployment_budget_usage(
     }
 }
 
+/// REQ-ACI-026 (ACI 5.1): when a refused admission may next be re-estimated, from the same window the budget endpoint
+/// reads. `None` when the window has no event that frees room.
+pub(crate) async fn admission_retry_at(
+    state: &AppState,
+    deployment_id: Uuid,
+    token_limit: i64,
+    window_seconds: i64,
+    max_output_tokens: i64,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, Error> {
+    let snapshot = state.agent_runs.deployment_usage_window(deployment_id, window_seconds).await?;
+    let usage = deployment_budget_usage(&snapshot, max_output_tokens);
+    Ok(deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds))
+}
+
 pub(crate) async fn managed_deployment_budget_available(
     state: &AppState,
     id: Uuid,

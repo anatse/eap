@@ -1557,6 +1557,28 @@ mod managed_retry_tests {
         }
     }
 
+    /// REQ-ACI-026 / ACI 5.1: a refused admission with the budget's `retry_at` is a provider failure whose named reset is
+    /// the budget's own time, and it pauses the intent's deployment until then, with the source `deployment_budget`.
+    #[tokio::test]
+    async fn a_budget_refusal_pauses_the_deployment_until_the_budgets_retry_time() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        let deployment = Uuid::new_v4();
+        sqlx::query("UPDATE managed_job_intent SET deployment_catalog_entity_id = $2 WHERE id = $1").bind(intent_id).bind(deployment).execute(&pool).await.unwrap();
+        // What the worker reports for a refusal whose retry_at is two minutes away.
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)")
+            .bind(parent_run_id)
+            .bind(serde_json::json!({"status": 429, "retry_after_seconds": 120, "retry_at": "2030-01-01T00:00:00Z", "limit_source": "deployment_budget"}))
+            .execute(&pool).await.unwrap();
+
+        reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, 300, 172_800).await.unwrap();
+
+        let (left, source): (f64, String) = sqlx::query_as("SELECT EXTRACT(EPOCH FROM (paused_until - now()))::float8, limit_source FROM model_deployment_pause WHERE deployment_catalog_entity_id = $1")
+            .bind(deployment).fetch_one(&pool).await.unwrap();
+        assert!((left - 120.0).abs() < 5.0, "paused until the budget's retry time: {left} s");
+        assert_eq!(source, "deployment_budget");
+    }
+
     /// REQ-ACI-028 (task 4.1): a retry whose intent's deployment is paused is not due, even when its own wait is over;
     /// it becomes due once the pause is over.
     #[tokio::test]
