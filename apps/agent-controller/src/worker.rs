@@ -329,7 +329,12 @@ pub enum HarnessEvent {
     CheckFinished { command: Vec<String>, exit_code: i32, output: String },
     CheckpointPublished { id: String, reason: String },
     /// REQ-ACI-014: the attempt began from the best checkpoint of its chain, not from the base tree.
-    CheckpointRestored { id: String, from_run_id: String, rank: usize, files: usize },
+    /// `continuation`: the checkpoint was the parent's last one after a model provider's limit (REQ-ACI-027).
+    CheckpointRestored { id: String, from_run_id: String, rank: usize, files: usize, continuation: bool },
+    /// REQ-ACI-027: a model stage the interrupted attempt finished is not run again; its output is in the context.
+    StageResumed { stage: String },
+    /// REQ-ACI-027: the process state of the checkpoint is not applied, and why; the stages run from the first one.
+    ProcessStateIgnored { reason: String },
     /// The best checkpoint of the chain was not applied, and why; the attempt began from the base tree.
     CheckpointNotRestored { id: String, reason: String },
     /// REQ-ACI-027: the process state was over 64 KiB and was cut to fit; `dropped` names what was cut.
@@ -1365,6 +1370,8 @@ pub struct Worker {
     advisor_consultations_used: u32,
     /// REQ-ACI-025: the repository's `max_model_limit_wait_hours` in seconds, carried with a provider failure.
     repo_wait_limit_seconds: Option<u64>,
+    /// REQ-ACI-027: the process state of the parent's checkpoint, when this attempt continues after a model limit.
+    resume_state: Option<Value>,
     terminal_usage: Option<(u64, u64)>,
     known_usage_count: u64,
     /// Where the milestones of this attempt go to be sent to the platform (task 5.1); `None` until the relay starts.
@@ -1394,6 +1401,7 @@ impl Worker {
             check_tiers: std::sync::atomic::AtomicUsize::new(0),
             advisor_consultations_used: 0,
             repo_wait_limit_seconds: None,
+            resume_state: None,
             terminal_usage: Some((0, 0)),
             known_usage_count: 0,
             events_tx: None,
@@ -1459,8 +1467,12 @@ impl Worker {
         // The process the controller resolved from the profile's `process_ref` (REQ-ACI-018), the
         // built-in default when it sent none; the executor walks it, the host below gives stages effect.
         let process = self.process();
+        let resume_state = self.resume_state.take();
         let mut host = CodingStages::new(self, Vec::new(), tools);
         host.process_identity = json!({ "id": process.id, "version": process.version });
+        if let Some(state) = resume_state {
+            host.resume_from(&state);
+        }
         let trace = agent_controller_core::stages::run_stages(&process, &mut host).await.map_err(|error| match error {
             agent_controller_core::stages::StageRunError::Host(error) => error,
             agent_controller_core::stages::StageRunError::UnknownPrimitive(name) => anyhow!("process stage {name:?} names no registered platform primitive"),
@@ -1683,6 +1695,7 @@ impl Worker {
         let reply = structured_result(&reply);
         let Some(checkpoint) = reply.get("checkpoint").filter(|checkpoint| !checkpoint.is_null()) else { return Ok(()) };
         let id = checkpoint["id"].as_str().unwrap_or_default().to_owned();
+        let continuation = reply["continuation"].as_bool() == Some(true);
         let head = self.run_sandbox_command(&["git".into(), "rev-parse".into(), "HEAD".into()]).await?;
         let head = head["output"].as_str().unwrap_or_default().trim().to_owned();
         if checkpoint["manifest"]["repository"]["source_sha"].as_str() != Some(head.as_str()) {
@@ -1714,7 +1727,10 @@ impl Worker {
         let rank = reply["rank"].as_u64().unwrap_or(0) as usize;
         self.check_rank.fetch_max(rank, std::sync::atomic::Ordering::SeqCst);
         let from_run_id = checkpoint["run_id"].as_str().unwrap_or_default().to_owned();
-        self.emit(HarnessEvent::CheckpointRestored { id, from_run_id, rank, files });
+        if continuation {
+            self.resume_state = Some(checkpoint["manifest"]["process_state"].clone()).filter(|state| !state.is_null());
+        }
+        self.emit(HarnessEvent::CheckpointRestored { id, from_run_id, rank, files, continuation });
         Ok(())
     }
 
@@ -2443,6 +2459,8 @@ struct CodingStages<'a> {
     accepted_plan: Option<Value>,
     /// The process this attempt walks, by id and version: a continuation applies only to the same process.
     process_identity: Value,
+    /// The stages the interrupted attempt finished (REQ-ACI-027): not run again, their output restored.
+    resumed_stages: Vec<String>,
 }
 
 impl<'a> CodingStages<'a> {
@@ -2465,6 +2483,7 @@ impl<'a> CodingStages<'a> {
             completed_stages: Vec::new(),
             accepted_plan: None,
             process_identity: Value::Null,
+            resumed_stages: Vec::new(),
         }
     }
 
@@ -2669,6 +2688,65 @@ impl CodingStages<'_> {
 }
 
 
+impl CodingStages<'_> {
+    /// REQ-ACI-027 (task 3.3): takes over what the interrupted attempt left, from its checkpoint's process state. Only
+    /// the same process (id and version) and schema 1 are applied; anything else runs from the first stage, and says why.
+    fn resume_from(&mut self, state: &Value) {
+        if state["schema"].as_u64() != Some(1) || state["process"] != self.process_identity {
+            self.worker.emit(HarnessEvent::ProcessStateIgnored { reason: "the state is of another process or schema".into() });
+            return;
+        }
+        let stages: Vec<String> = state["completed_stages"].as_array().into_iter().flatten().filter_map(|name| name.as_str().map(str::to_owned)).collect();
+        let outputs = &state["stage_outputs"];
+        if let Some(write_test) = outputs.get("write_test") {
+            self.evidence = match (write_test["evidence"]["package"].as_str(), write_test["evidence"]["name"].as_str()) {
+                (Some(package), Some(name)) => Some(EvidenceTest { package: package.to_owned(), name: name.to_owned() }),
+                _ => None,
+            };
+            self.test_written = write_test["test_written"].as_bool() == Some(true);
+        }
+        if let Some(red) = outputs.get("prove_red") {
+            self.red_seen = red["red_seen"].as_bool() == Some(true);
+        }
+        if let Some(plan) = outputs.get("plan").map(|plan| plan["accepted_plan"].clone()).filter(|plan| !plan.is_null()) {
+            self.accepted_plan = Some(plan);
+        }
+        let declared: Vec<DeclaredCheck> = state["declared_checks"].as_array().into_iter().flatten().filter_map(|check| {
+            Some(DeclaredCheck { context: check["context"].as_str()?.to_owned(), commands: serde_json::from_value(check["commands"].clone()).ok()?, verdict: check["verdict"].as_str()?.to_owned(), logs_tail: String::new() })
+        }).collect();
+        if !declared.is_empty() {
+            self.declared = Some(declared);
+        }
+        self.found_paths = state["found_paths"].as_array().into_iter().flatten().filter_map(|path| path.as_str().map(str::to_owned)).collect();
+        self.worker.advisor_consultations_used = state["advisor_consultations_used"].as_u64().unwrap_or(0) as u32;
+        self.completed_stages = stages.clone();
+        self.resumed_stages = stages;
+    }
+
+    /// Whether a stage is not run again: the model stages the interrupted attempt finished, and `prove_red` once its red
+    /// was seen. `locate`, `verify` and the publication always run.
+    fn skips(&self, stage: &str) -> bool {
+        match stage {
+            "locate" | "verify" | "classify" => false,
+            "prove_red" => self.red_seen && self.resumed_stages.iter().any(|name| name == stage),
+            _ => self.resumed_stages.iter().any(|name| name == stage),
+        }
+    }
+
+    /// The one message the continuation starts with: the evidence test and the accepted plan the attempt had. The model's
+    /// own dialogue is not kept (REQ-ACI-027).
+    fn resumed_context(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(test) = self.evidence.as_ref().filter(|_| self.resumed_stages.iter().any(|name| name == "write_test")) {
+            parts.push(format!("The evidence test of this task is {} in package {}; the platform wrote it in an earlier run of this task and it is in the workspace.", test.name, test.package));
+        }
+        if let Some(plan) = &self.accepted_plan {
+            parts.push(format!("The platform checked and accepted this plan in an earlier run of this task. Carry it out place by place with workspace__edit_file, and change nothing outside these places: {plan}"));
+        }
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    }
+}
+
 /// REQ-ACI-027: the process state is cut to this many bytes of JSON before it goes into a checkpoint.
 const MAX_PROCESS_STATE_BYTES: usize = 64 * 1024;
 
@@ -2735,6 +2813,10 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
     /// REQ-ACI-027: every finished stage is a boundary. A failed checkpoint there costs only the continuation, as a
     /// failed verification checkpoint does, so the attempt goes on.
     async fn stage_finished(&mut self, stage: &agent_controller_core::ProcessStage) -> Result<()> {
+        // A stage the continuation skipped is already among the finished ones, and its boundary is the one already kept.
+        if self.skips(&stage.name) {
+            return Ok(());
+        }
         self.completed_stages.push(stage.name.clone());
         if let Err(error) = self.checkpoint(&format!("stage {} finished", stage.name)).await {
             eprintln!("{}", json!({ "event": "stage_checkpoint_failed", "stage": stage.name, "error": format!("{error:#}") }));
@@ -2744,10 +2826,17 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
 
     async fn platform(&mut self, primitive: agent_controller_core::stages::PlatformPrimitive) -> Result<StageFlow> {
         use agent_controller_core::stages::PlatformPrimitive;
+        if self.skips(primitive.name()) {
+            self.worker.emit(HarnessEvent::StageResumed { stage: primitive.name().into() });
+            return Ok(StageFlow::Continue);
+        }
         match primitive {
             // The platform builds the scope of the attempt (the Context Pack) before any model call.
             PlatformPrimitive::Locate => {
                 self.messages = self.worker.coding_messages().await;
+                if let Some(context) = self.resumed_context() {
+                    self.messages.push(json!({ "role": "user", "content": context }));
+                }
             }
             PlatformPrimitive::Verify => {
                 if self.total_usage.is_some() {
@@ -2802,6 +2891,10 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
     }
 
     async fn model(&mut self, stage: &agent_controller_core::ProcessStage) -> Result<StageFlow> {
+        if self.skips(&stage.name) {
+            self.worker.emit(HarnessEvent::StageResumed { stage: stage.name.clone() });
+            return Ok(StageFlow::Continue);
+        }
         // A catalog slug has no underscore (`valid_slug`), so a process document can only spell the
         // `write_test` skill `write-test`; both spellings name the same skill.
         let Some(skill) = stage.skills.iter().map(|skill| skill.replace('-', "_")).find(|skill| RUNNABLE_STAGE_SKILLS.contains(&skill.as_str())) else {
@@ -4312,6 +4405,98 @@ mod tests {
         host.accepted_plan = Some(json!((0..2000).map(|n| json!({ "file": "src/lib.rs", "symbol": format!("symbol_{n}"), "change": "y".repeat(60) })).collect::<Vec<_>>()));
         assert!(host.checkpoint_state().is_none(), "a state still over the limit after the cuts is not published");
         assert!(events.lock().unwrap().iter().any(|e| e["event"] == "process_state_dropped" && e["bytes"].as_u64().unwrap() > super::MAX_PROCESS_STATE_BYTES as u64));
+    }
+
+    /// REQ-ACI-027 (task 3.3): the platform's answer on a continuation carries the parent's process state; the worker keeps
+    /// it for the stages, and an ordinary restore keeps nothing of the kind.
+    #[tokio::test]
+    async fn a_continuation_keeps_the_process_state_of_the_parents_checkpoint_and_a_restore_does_not() {
+        let workspace = cargo_fixture("resume-state", FIXTURE_LIB);
+        let head = String::from_utf8(StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&workspace).output().unwrap().stdout).unwrap().trim().to_owned();
+        let state = json!({ "schema": 1, "process": { "id": "t", "version": 1 }, "completed_stages": ["write_test"], "stage_outputs": {}, "declared_checks": [], "found_paths": [], "advisor_consultations_used": 0 });
+        for (continuation, expected) in [(true, Some(state.clone())), (false, None)] {
+            let answer = json!({ "checkpoint": {
+                "id": "parent", "run_id": "parent-run", "manifest": { "repository": { "source_sha": head }, "verification": { "rank": 0, "tiers": 3 }, "process_state": state },
+                "artifacts": [] }, "rank": 0, "continuation": continuation });
+            let (platform, _) = mock_platform_answering_best(json!({}), answer).await;
+            let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
+            worker.config.platform_url = platform;
+            worker.config.allowed_commands = vec!["git".into()];
+            worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+
+            worker.restore_best_checkpoint().await.unwrap();
+
+            assert_eq!(worker.resume_state, expected, "continuation {continuation}");
+        }
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-027 (task 3.3): a continuation after a limit on `edit` does not run `write_test`, `prove_red` or `plan` again,
+    /// starts `edit` with the test name and the accepted plan in its first message, and still runs `verify`. The model is
+    /// asked once, for the edit.
+    #[tokio::test]
+    async fn a_continuation_skips_the_finished_model_stages_and_still_verifies() {
+        use agent_controller_core::ProcessStageKind::{Model, Platform};
+        use agent_controller_core::stages::run_stages;
+        let workspace = cargo_fixture("continuation", &FIXTURE_LIB.replace("    // evidence tests go here", EVIDENCE_TEST).replace("41", "42"));
+        let (platform, _) = mock_platform_answering(json!({})).await;
+        let (url, hits, requests) = mock_model_recording(vec!["the edit is already in the tree".to_owned()]).await;
+        let mut worker = evidence_worker(workspace.clone(), &url);
+        worker.config.platform_url = platform;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let process = process_of(vec![
+            stage_of("locate", Platform, &[]),
+            stage_of("write_test", Model, &["write_test"]),
+            stage_of("prove_red", Platform, &[]),
+            stage_of("plan", Model, &["plan"]),
+            stage_of("edit", Model, &["edit"]),
+            stage_of("verify", Platform, &[]),
+        ]);
+        let mut host = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        host.process_identity = json!({ "id": "t", "version": 1 });
+        host.resume_from(&json!({
+            "schema": 1, "process": { "id": "t", "version": 1 }, "completed_stages": ["write_test", "prove_red", "plan"],
+            "stage_outputs": {
+                "write_test": { "evidence": { "package": "fixture", "name": "answer_is_forty_two" }, "test_written": true },
+                "prove_red": { "red_seen": true },
+                "plan": { "accepted_plan": [{ "file": "src/lib.rs", "symbol": "answer", "change": "return 42" }] }
+            },
+            "declared_checks": [], "found_paths": [], "advisor_consultations_used": 0
+        }));
+
+        let trace = run_stages(&process, &mut host).await.unwrap();
+
+        assert_eq!(trace.ran, ["locate", "write_test", "prove_red", "plan", "edit", "verify"]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "the model is asked for the edit only");
+        let first = requests.lock().unwrap()[0]["messages"].to_string();
+        assert!(first.contains("answer_is_forty_two") && first.contains("return 42"), "{first}");
+        assert!(host.verified, "verify ran and passed");
+        let seen = events.lock().unwrap().clone();
+        let resumed: Vec<&str> = seen.iter().filter(|e| e["event"] == "stage_resumed").filter_map(|e| e["stage"].as_str()).collect();
+        assert_eq!(resumed, ["write_test", "prove_red", "plan"], "{seen:?}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-027 (task 3.3): a state of another process or schema is not applied, and says why; `prove_red` is not
+    /// skipped unless its red was seen.
+    #[test]
+    fn a_state_of_another_process_is_not_applied_and_prove_red_is_skipped_only_after_its_red() {
+        let mut worker = evidence_worker(PathBuf::from("unused-resume-test"), "http://127.0.0.1:1");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        host.process_identity = json!({ "id": "t", "version": 1 });
+        host.resume_from(&json!({ "schema": 1, "process": { "id": "other", "version": 1 }, "completed_stages": ["write_test"], "stage_outputs": {} }));
+        assert!(host.resumed_stages.is_empty() && !host.skips("write_test"));
+        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "process_state_ignored"));
+
+        host.resume_from(&json!({ "schema": 1, "process": { "id": "t", "version": 1 }, "completed_stages": ["prove_red"], "stage_outputs": { "prove_red": { "red_seen": false } } }));
+        assert!(!host.skips("prove_red"), "no red was seen, so the stage runs");
+        host.red_seen = true;
+        assert!(host.skips("prove_red"));
+        assert!(!host.skips("verify") && !host.skips("locate"), "verify and locate always run");
     }
 
     /// REQ-ACI-014: a check's rung is how many of its tiers passed, the highest ever reached is kept, and
