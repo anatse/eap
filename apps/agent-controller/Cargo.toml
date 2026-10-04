@@ -12,6 +12,7 @@ controller = ["dep:rdbroker"]
 [dependencies]
 agent-controller-core = { package = "agent-controller-core", path = "../../crates/agent-controller" }
 base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 futures-util = "0.3"
 anyhow = "1"
 axum = "0.8"
