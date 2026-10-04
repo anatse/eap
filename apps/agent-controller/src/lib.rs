@@ -1719,6 +1719,7 @@ impl PlatformTaskClient {
         max_concurrency: u32,
         selection_explanation: &serde_json::Value,
         process: Option<&str>,
+        deployment_id: Option<&str>,
     ) -> anyhow::Result<ManagedJobIntent> {
         let process: Option<serde_json::Value> = process.map(serde_json::from_str).transpose()?;
         let url = format!("{}/repos/{}/managed-job-intents", self.base_url, plan.repo_id);
@@ -1732,6 +1733,8 @@ impl PlatformTaskClient {
                 "max_concurrency": max_concurrency,
                 "selection_explanation": selection_explanation,
                 "process": process,
+                // REQ-ACI-028: the deployment the intent runs on, so a pause of that deployment holds it back before its claim.
+                "deployment_catalog_entity_id": deployment_id.and_then(|id| uuid::Uuid::parse_str(id).ok()),
             }))
             .send().await?;
         let status = response.status();
@@ -3384,6 +3387,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                 max_concurrency,
                                 &explanation,
                                 process_to_pin.as_deref(),
+                                Some(selection.deployment.id.as_str()),
                             ),
                             Duration::from_secs(5),
                             capacity_wait,
@@ -4021,11 +4025,11 @@ mod tests {
         let plan = |repo: &str| agent_controller_core::DispatchPlan { repo_id: repo.into(), task_id: "t".into(), operation_key: "k".into(), decision: agent_controller_core::DispatchDecision::ManagedWorker, skill_tags: vec!["explore".into()] };
         let profile: agent_controller_core::AgentProfile = serde_json::from_value(serde_json::json!({"id": "p", "version": 1, "ready": true, "capabilities": ["explore"], "isolation": "standard", "image_digest": "i", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).unwrap();
         let explanation = serde_json::json!({});
-        let full = client.reserve_managed_intent(&plan("full"), &profile, 1, &explanation, None).await.unwrap_err();
+        let full = client.reserve_managed_intent(&plan("full"), &profile, 1, &explanation, None, None).await.unwrap_err();
         assert!(full.downcast_ref::<ProfileAtCapacity>().is_some(), "a 409 that says the profile is at capacity: {full}");
-        let other = client.reserve_managed_intent(&plan("other"), &profile, 1, &explanation, None).await.unwrap_err();
+        let other = client.reserve_managed_intent(&plan("other"), &profile, 1, &explanation, None, None).await.unwrap_err();
         assert!(other.downcast_ref::<ProfileAtCapacity>().is_none(), "another 409 must not be waited on: {other}");
-        assert!(client.reserve_managed_intent(&plan("ok"), &profile, 1, &explanation, None).await.is_ok());
+        assert!(client.reserve_managed_intent(&plan("ok"), &profile, 1, &explanation, None, None).await.is_ok());
     }
 
     #[tokio::test]

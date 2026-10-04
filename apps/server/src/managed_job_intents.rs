@@ -77,6 +77,9 @@ pub struct ReserveIntentRequest {
     /// the intent when its first attempt is reserved; a redelivered reservation keeps the original.
     #[serde(default)]
     pub process: Option<serde_json::Value>,
+    /// REQ-ACI-028: the deployment the controller selected for this intent, so its lease can refuse a paused deployment.
+    #[serde(default)]
+    pub deployment_catalog_entity_id: Option<Uuid>,
 }
 
 fn empty_explanation() -> serde_json::Value {
@@ -349,8 +352,8 @@ pub async fn reserve(
     // row under the same transaction lock below.
     let inserted = match sqlx::query_as::<_, IntentRow>(
         "INSERT INTO managed_job_intent
-            (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation, process)
-         VALUES ($1, $2, $3, $3, $4, $5, $6, $7)
+            (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation, process, deployment_catalog_entity_id)
+         VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (repo_id, dedup_key) DO NOTHING
          RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
                    profile_version, attempt, run_id, state, last_error, selection_explanation, process",
@@ -362,6 +365,7 @@ pub async fn reserve(
     .bind(request.profile_version as i32)
     .bind(&selection_explanation)
     .bind(&request.process)
+    .bind(request.deployment_catalog_entity_id)
     .fetch_optional(&mut *transaction)
     .await
     {
@@ -529,6 +533,9 @@ pub async fn acquire_lease(
             SET lease_owner = $3, lease_expires_at = now() + interval '2 minutes'
           WHERE id = $1 AND repo_id = $2 AND state IN ('pending', 'run_created', 'job_created')
             AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+            AND NOT EXISTS (SELECT 1 FROM model_deployment_pause pause
+                             WHERE pause.deployment_catalog_entity_id = managed_job_intent.deployment_catalog_entity_id
+                               AND pause.paused_until > now() AND pause.lifted_at IS NULL)
       RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
                 profile_version, attempt, run_id, state, last_error, selection_explanation, lease_owner, lease_expires_at",
     )
@@ -542,7 +549,14 @@ pub async fn acquire_lease(
         Ok(None) => {
             let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_job_intent WHERE id = $1 AND repo_id = $2)")
                 .bind(intent_id).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap_or(false);
-            return if exists {
+            let paused: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM managed_job_intent intent JOIN model_deployment_pause pause
+                                  ON pause.deployment_catalog_entity_id = intent.deployment_catalog_entity_id
+                                WHERE intent.id = $1 AND pause.paused_until > now() AND pause.lifted_at IS NULL)",
+            ).bind(intent_id).fetch_one(&state.db_pool).await.unwrap_or(false);
+            return if paused {
+                error_response(Error::Conflict("the model deployment of this intent is paused until its provider's limit resets".into()))
+            } else if exists {
                 error_response(Error::Conflict("managed Job intent is already leased or no longer claimable".into()))
             } else {
                 error_response(Error::NotFound("managed Job intent not found".into()))
@@ -945,6 +959,30 @@ async fn reserve_retry_paused(
         .bind(attempt).bind(expected_run_id).bind(child_run_id).bind(operation_key).bind(next_profile_id)
         .bind(next_profile_version).bind(next_profile_attempt).bind(next_escalation).bind(root_profile_id)
         .bind(root_profile_version).bind(pause_seconds).bind(waiting).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    // REQ-ACI-028 (design §6): a failure that named its reset time pauses the intent's deployment until then. A later
+    // pause extends the current one; an earlier one never shortens it. A failure without a reset time pauses nothing.
+    let named_reset = provider_failure.as_ref().and_then(|data| data["retry_after_seconds"].as_i64()).is_some_and(|seconds| seconds > 0);
+    let deployment = sqlx::query_scalar::<_, Option<Uuid>>("SELECT deployment_catalog_entity_id FROM managed_job_intent WHERE id = $1")
+        .bind(intent_id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    if let (Some(seconds), Some(deployment), true) = (pause_seconds, deployment, named_reset) {
+        let source = match provider_failure.as_ref().and_then(|data| data["limit_source"].as_str()) {
+            Some("provider_header") => "provider_header",
+            Some("deployment_budget") => "deployment_budget",
+            _ => "provider_body",
+        };
+        sqlx::query(
+            "INSERT INTO model_deployment_pause (deployment_catalog_entity_id, paused_until, limit_source, set_by_run_id)
+             VALUES ($1, now() + ($2::bigint * interval '1 second'), $3, $4)
+             ON CONFLICT (deployment_catalog_entity_id) DO UPDATE SET
+                 paused_until = GREATEST(model_deployment_pause.paused_until, EXCLUDED.paused_until),
+                 limit_source = CASE WHEN EXCLUDED.paused_until >= model_deployment_pause.paused_until THEN EXCLUDED.limit_source ELSE model_deployment_pause.limit_source END,
+                 set_by_run_id = CASE WHEN EXCLUDED.paused_until >= model_deployment_pause.paused_until THEN EXCLUDED.set_by_run_id ELSE model_deployment_pause.set_by_run_id END,
+                 lifted_by = CASE WHEN EXCLUDED.paused_until >= model_deployment_pause.paused_until THEN NULL ELSE model_deployment_pause.lifted_by END,
+                 lifted_at = CASE WHEN EXCLUDED.paused_until >= model_deployment_pause.paused_until THEN NULL ELSE model_deployment_pause.lifted_at END,
+                 updated_at = now()",
+        ).bind(deployment).bind(seconds).bind(source).bind(expected_run_id)
+            .execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    }
     sqlx::query("UPDATE managed_job_retry SET state = 'finished', updated_at = now() WHERE intent_id = $1 AND child_run_id = $2 AND state = 'job_created'")
         .bind(intent_id).bind(expected_run_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = 'managed retry is tracked by the durable retry ledger', updated_at = now() WHERE id = $1 AND repo_id = $2")
@@ -1083,7 +1121,10 @@ const LIST_DUE_RETRIES_SQL: &str = "SELECT retry.id, retry.intent_id, retry.repo
                 retry.root_profile_id, retry.root_profile_version, retry.state, retry.last_error,
                 (SELECT intent.process FROM managed_job_intent intent WHERE intent.id = retry.intent_id) AS process
            FROM managed_job_retry retry
-          WHERE (retry.state IN ('reserved', 'run_created') AND (retry.not_before IS NULL OR retry.not_before <= now()))
+          WHERE (retry.state IN ('reserved', 'run_created') AND (retry.not_before IS NULL OR retry.not_before <= now())
+                 AND NOT EXISTS (SELECT 1 FROM managed_job_intent intent JOIN model_deployment_pause pause
+                                   ON pause.deployment_catalog_entity_id = intent.deployment_catalog_entity_id
+                                 WHERE intent.id = retry.intent_id AND pause.paused_until > now() AND pause.lifted_at IS NULL))
              OR (retry.state = 'job_created' AND EXISTS (
                     SELECT 1 FROM agent_run
                      WHERE agent_run.id = retry.child_run_id
@@ -1482,6 +1523,57 @@ mod managed_retry_tests {
         let reservation = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, 300, 172_800).await.unwrap();
         assert_eq!(seconds_until(reservation.retry.unwrap().id).await, None);
         assert!(due(intent_id).await, "a failure of the attempt's own work is retried at once");
+    }
+
+    /// REQ-ACI-028 (task 4.1): a failure that named its reset pauses the intent's deployment until then; a later reset
+    /// extends the pause, an earlier one never shortens it, and a failure that named no reset pauses nothing.
+    #[tokio::test]
+    async fn a_named_reset_pauses_the_deployment_and_only_a_later_one_extends_the_pause() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let deployment = Uuid::new_v4();
+        let pause_left = |pool: PgPool| async move {
+            sqlx::query_as::<_, (f64, String)>("SELECT EXTRACT(EPOCH FROM (paused_until - now()))::float8, limit_source FROM model_deployment_pause WHERE deployment_catalog_entity_id = $1")
+                .bind(deployment).fetch_optional(&pool).await.unwrap()
+        };
+        // (failure data, the limit's seconds): the first failure sets the pause, the others only move it.
+        let steps = [
+            (serde_json::json!({"status": 429, "retry_after_seconds": 90, "limit_source": "provider_header"}), 90.0, "provider_header"),
+            (serde_json::json!({"status": 429, "retry_after_seconds": 30, "limit_source": "provider_body"}), 90.0, "provider_header"),
+            (serde_json::json!({"status": 429, "retry_after_seconds": 600, "limit_source": "provider_body"}), 600.0, "provider_body"),
+            // No reset named: the profile's own delay (9 000 s here, longer than the pause) must still not pause the deployment.
+            (serde_json::json!({"status": 429, "retry_after_seconds": null, "limit_source": "unknown"}), 600.0, "provider_body"),
+        ];
+        for (index, (data, expected, source)) in steps.into_iter().enumerate() {
+            let profile_delay = if index == 3 { 9_000 } else { 300 };
+            let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+            sqlx::query("UPDATE managed_job_intent SET deployment_catalog_entity_id = $2 WHERE id = $1").bind(intent_id).bind(deployment).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)").bind(parent_run_id).bind(&data).execute(&pool).await.unwrap();
+
+            reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, profile_delay, 172_800).await.unwrap();
+
+            let (left, recorded) = pause_left(pool.clone()).await.expect("the pause is recorded after the first named reset");
+            assert!((left - expected).abs() < 5.0, "step {index}: {left} s left, expected {expected}");
+            assert_eq!(recorded, source, "step {index}");
+        }
+    }
+
+    /// REQ-ACI-028 (task 4.1): a retry whose intent's deployment is paused is not due, even when its own wait is over;
+    /// it becomes due once the pause is over.
+    #[tokio::test]
+    async fn a_retry_waits_while_its_intents_deployment_is_paused() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        let deployment = Uuid::new_v4();
+        sqlx::query("UPDATE managed_job_intent SET deployment_catalog_entity_id = $2 WHERE id = $1").bind(intent_id).bind(deployment).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO model_deployment_pause (deployment_catalog_entity_id, paused_until, limit_source) VALUES ($1, now() + interval '10 minutes', 'provider_header')")
+            .bind(deployment).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'test_failed', '{}'::jsonb)").bind(parent_run_id).execute(&pool).await.unwrap();
+        let retry = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, 300, 172_800).await.unwrap().retry.expect("a retry is reserved");
+        let due = |pool: PgPool| async move { sqlx::query_as::<_, RetryRow>(LIST_DUE_RETRIES_SQL).fetch_all(&pool).await.unwrap().into_iter().any(|row| row.id == retry.id) };
+        assert!(!due(pool.clone()).await, "the deployment is paused: the retry is not due");
+
+        sqlx::query("UPDATE model_deployment_pause SET paused_until = now() - interval '1 second' WHERE deployment_catalog_entity_id = $1").bind(deployment).execute(&pool).await.unwrap();
+        assert!(due(pool.clone()).await, "the pause is over: the retry is due");
     }
 
     /// A wait for the provider's limit is not a try of the profile: the retry stays on the same profile attempt and

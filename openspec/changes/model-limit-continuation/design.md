@@ -211,6 +211,8 @@ Checkpoint с `process_state` снимается **на каждой грани�
 на том же ключе один раз получит 429 и поставит свою паузу. Это один лишний Job, а не цепочка
 Job'ов.
 
+**Решение по развилке 4.1 (2026-10-04, пользователь):** deployment записывается на intent при резервировании. Контроллер передаёт выбранный deployment (`deployment_catalog_entity_id`) вместе с `reserve`; lease проверяет паузу этого deployment до claim. Причина: deployment выбирается контроллером до lease, и без записи на intent проверка до claim не имела бы ключа. Повторы проверяют паузу по deployment своего intent.
+
 ## 7. Видимость и управление (REQ-ACI-029)
 
 - `GET /repos/{id}/tasks/{task_id}` (и MCP `list_tasks` тем же полем) отдаёт `model_limit_wait`:
