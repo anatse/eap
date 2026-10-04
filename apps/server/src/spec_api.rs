@@ -103,7 +103,7 @@ use axum::{
 use common::{Error, OrgId, RepoId};
 use metadata::SystemRepositoryRole;
 use serde::{Deserialize, Serialize};
-use spec::{validate_allocation_count, validate_allocation_prefix, FindingKind, SpecScope, StoredSpecs};
+use spec::{validate_allocation_count, validate_allocation_prefix, FindingKind, SpecScope, StoredProductProcessExecution, StoredSpecs};
 use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
@@ -766,6 +766,56 @@ pub async fn get_product_processes(State(state): State<AppState>, headers: Heade
     }
     match state.spec.get_process_definitions(repo_id).await {
         Ok(definitions) => Json(definitions).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StartProductProcessExecutionRequest {
+    pub process_slug: String,
+    pub idempotency_key: String,
+}
+
+/// Starts one immutable, idempotent process execution for an existing repository change.
+pub async fn start_product_process_execution(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_uuid, change_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<StartProductProcessExecutionRequest>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await {
+        return authn::forbidden(error);
+    }
+    match state
+        .spec
+        .start_product_process_execution(repo_id, change_id, &request.process_slug, &request.idempotency_key, &claims.subject)
+        .await
+    {
+        Ok((execution, created)) => {
+            let status = if created { StatusCode::CREATED } else { StatusCode::OK };
+            (status, Json(execution)).into_response()
+        }
+        Err(error) => error_response(error),
+    }
+}
+
+/// Lists only executions owned by the requested repository change.
+pub async fn list_product_process_executions(State(state): State<AppState>, headers: HeaderMap, Path((repo_uuid, change_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(error);
+    }
+    match state.spec.list_product_process_executions(repo_id, change_id).await {
+        Ok(executions) => Json::<Vec<StoredProductProcessExecution>>(executions).into_response(),
         Err(error) => error_response(error),
     }
 }

@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
-import { acceptChange, getChangeView, getConversationSession, type ChangeViewInfo } from "@/api";
+import { acceptChange, getChangeView, getConversationSession, getProductProcesses, listProductProcessExecutions, startProductProcessExecution, type ChangeViewInfo, type ProductProcessDefinition, type ProductProcessExecution } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -33,16 +34,24 @@ function acceptanceMissing(items: string[]): string {
 /// Every relationship is rendered from the backend's stable ids, while
 /// missing usage remains visibly unknown instead of becoming zero.
 export function RepoChangeViewPage() {
+  const { t } = useTranslation();
   const { repoId = "", changeId = "" } = useParams<{ repoId: string; changeId: string }>();
   const [view, setView] = useState<ChangeViewInfo | null>(null);
+  const [processes, setProcesses] = useState<ProductProcessDefinition[]>([]);
+  const [executions, setExecutions] = useState<ProductProcessExecution[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [acceptanceMessage, setAcceptanceMessage] = useState<string | null>(null);
   const [accepting, setAccepting] = useState(false);
+  const [startingSlug, setStartingSlug] = useState<string | null>(null);
+  const [processMessage, setProcessMessage] = useState<string | null>(null);
+  const launchKeys = useRef<Record<string, string>>({});
 
   useEffect(() => {
     setView(null);
     setError(null);
     void getChangeView(repoId, changeId).then(setView).catch((reason: unknown) => setError(String(reason)));
+    void getProductProcesses(repoId).then(setProcesses).catch((reason: unknown) => setProcessMessage(String(reason)));
+    void listProductProcessExecutions(repoId, changeId).then(setExecutions).catch((reason: unknown) => setProcessMessage(String(reason)));
   }, [repoId, changeId]);
 
   if (error) {
@@ -73,9 +82,40 @@ export function RepoChangeViewPage() {
     }
   };
 
+  const startProcess = async (processSlug: string) => {
+    const idempotencyKey = launchKeys.current[processSlug] ?? crypto.randomUUID();
+    launchKeys.current[processSlug] = idempotencyKey;
+    setStartingSlug(processSlug);
+    setProcessMessage(null);
+    try {
+      await startProductProcessExecution(repoId, changeId, processSlug, idempotencyKey);
+      delete launchKeys.current[processSlug];
+      setExecutions(await listProductProcessExecutions(repoId, changeId));
+      setProcessMessage(t("product_processes.started"));
+    } catch (reason) {
+      setProcessMessage(String(reason));
+    } finally {
+      setStartingSlug(null);
+    }
+  };
+
   return (
     <main className="mx-auto max-w-5xl space-y-4 p-6">
       <div><h1 className="text-2xl font-semibold">Change {view.id}</h1><p className="text-sm text-muted-foreground">{view.kind} · {view.status}</p></div>
+      {(processes.length > 0 || executions.length > 0) && <Card><CardHeader><CardTitle>{t("product_processes.execution_title")}</CardTitle></CardHeader><CardContent className="space-y-3">
+        <p className="text-sm text-muted-foreground">{t("product_processes.execution_description")}</p>
+        {processes.map((process) => <div key={process.slug} className="flex flex-wrap items-center justify-between gap-3 rounded border p-3">
+          <div><p className="font-medium">{process.document.name}</p><p className="text-xs text-muted-foreground">{process.slug} · {t("product_processes.source_sha")}: {process.source_sha}</p></div>
+          <div className="flex items-center gap-3"><Link className="text-sm text-primary underline" to={`/repos/${repoId}/product-processes`}>{t("product_processes.open_definition")}</Link><button type="button" className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50" disabled={startingSlug !== null} onClick={() => void startProcess(process.slug)}>{startingSlug === process.slug ? t("product_processes.starting") : t("product_processes.start")}</button></div>
+        </div>)}
+        {processMessage && <p role="status" className="text-sm">{processMessage}</p>}
+        {executions.length === 0 && <p className="text-sm text-muted-foreground">{t("product_processes.no_executions")}</p>}
+        {executions.map((execution) => <div key={execution.id} className="rounded border p-3 text-sm">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1"><Badge variant="outline">{execution.status}</Badge><span>{execution.process_slug} · {t("product_processes.current_stage")}: {execution.current_stage_id}</span></div>
+          <p className="mt-2 break-all text-xs text-muted-foreground">{t("product_processes.execution_id")}: {execution.id}</p>
+          <p className="break-all text-xs text-muted-foreground">{t("product_processes.pinned_version")}: {execution.definition_sha} · {execution.content_sha}</p>
+        </div>)}
+      </CardContent></Card>}
       <Card><CardHeader><CardTitle>Приёмка результата</CardTitle></CardHeader><CardContent className="space-y-2">
         <p className="text-sm text-muted-foreground">Подтверждение проверит, что работа по change подтверждена реальными данными, и запишет ваше решение для конкретной версии кода. При успешной приёмке change будет архивирован.</p>
         {view.conversations.length > 0 && <p className="text-sm">Беседа: {view.conversations[0].title ?? "Без названия"}</p>}

@@ -4128,6 +4128,20 @@ pub struct ListSpecChangesParams {
     pub system_id: Uuid,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StartProductProcessExecutionParams {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub process_slug: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListProductProcessExecutionsParams {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SpecChangeSummaryOutput {
     pub slug: String,
@@ -7329,7 +7343,7 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     // Human decisions and identity: never an agent's own call.
     "approve_agent_run_policy", "submit_conversation_action", "ensure_system_for_repository",
     // Spawning more executions, or destroying refs, is not a default run power.
-    "create_agent_run", "delete_branch",
+    "create_agent_run", "delete_branch", "start_product_process_execution",
     // Writes into the review/conversation/dependency graph: a profile that
     // needs one asks for it explicitly.
     "post_comment", "open_change_set", "add_task_dependency", "remove_task_dependency",
@@ -7346,7 +7360,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     // Read-only: which build and schema this backend runs, so a run can tell a stale server from a bug.
     "get_backend_build_info",
     "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
-    "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks",
+    "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "list_product_process_executions",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
@@ -12732,6 +12746,51 @@ impl AgentGateway {
                 })
                 .collect(),
         }))
+    }
+
+    /// Lists the durable product-process launches for one existing repository change.
+    #[tool(name = "list_product_process_executions", description = "List version-pinned product-process executions for one repository change")]
+    async fn list_product_process_executions(
+        &self,
+        Parameters(params): Parameters<ListProductProcessExecutionsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<serde_json::Value>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "list_product_process_executions")?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorizer
+            .enforce(&claims, Resource::Repository(repo_id), Action::Read)
+            .await
+            .map_err(|_| McpError::invalid_request("repository change is not readable", None))?;
+        let executions = self
+            .spec
+            .list_product_process_executions(repo_id, params.repository_change_id)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to list product-process executions: {error}"), None))?;
+        Ok(Json(serde_json::json!({"executions": executions})))
+    }
+
+    /// Starts one product-process execution for a repository change. Agent Run grants do not
+    /// receive this tool by default; an authorized human can start it through MCP or REST.
+    #[tool(name = "start_product_process_execution", description = "Start one version-pinned product-process execution for an existing repository change")]
+    async fn start_product_process_execution(
+        &self,
+        Parameters(params): Parameters<StartProductProcessExecutionParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<serde_json::Value>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "start_product_process_execution")?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorizer
+            .enforce(&claims, Resource::Repository(repo_id), Action::Write)
+            .await
+            .map_err(|_| McpError::invalid_request("repository change is not writable", None))?;
+        let (execution, created) = self
+            .spec
+            .start_product_process_execution(repo_id, params.repository_change_id, &params.process_slug, &params.idempotency_key, &claims.subject)
+            .await
+            .map_err(Self::map_conversation_error)?;
+        Ok(Json(serde_json::json!({"execution": execution, "created": created})))
     }
 
     /// Phase 9/9c-1: read a complete System-level change, including its
