@@ -1256,6 +1256,22 @@ pub struct GetProposalContextOutput {
     pub published_proposal: Option<serde_json::Value>,
 }
 
+/// Checkpoint and publication state for the explore task bound to a run.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetExploreContextParams {
+    pub repo_id: Uuid,
+    pub agent_run_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetExploreContextOutput {
+    pub task_id: Option<Uuid>,
+    /// The newest explore loop snapshot in this run's ancestor chain.
+    pub resume_checkpoint: Option<serde_json::Value>,
+    /// A result already published by this run or one of its ancestors.
+    pub published_result: Option<serde_json::Value>,
+}
+
 /// A person asks an agent to write the proposal for an approved conversation.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RequestProposalParams {
@@ -6772,10 +6788,17 @@ pub fn run_scope_for_chain(
             }
         }
     }
+    if exploring && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
+        for tool in EXPLORE_WORKER_OWN_TOOLS {
+            if ordinary.iter().any(|held| held == tool) && !granted_tools.iter().any(|held| held == tool) {
+                granted_tools.push((*tool).to_owned());
+            }
+        }
+    }
     // The tools the coding worker itself calls stay in the grant whatever the profile and process name: a
     // profile written before one of them existed would otherwise break every attempt at its start. Only what
-    // the ordinary scope already holds is put back, so this widens nothing a caller was not given; a proposal
-    // run and an explore run, which call none of them, do not get them. Decided 2026-10-01 (task 8.7).
+    // the ordinary scope already holds is put back, so this widens nothing a caller was not given; proposal
+    // and explore workers use their separate bookkeeping lists above. Decided 2026-10-01 (task 8.7).
     if !proposing && !exploring && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
         for tool in CODING_WORKER_OWN_TOOLS {
             if ordinary.iter().any(|held| held == tool) && !granted_tools.iter().any(|held| held == tool) {
@@ -6801,6 +6824,7 @@ const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "create_checkp
 
 /// Bookkeeping only the proposal worker performs on its own so a profile cannot disable cold recovery.
 const PROPOSE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint"];
+const EXPLORE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "get_explore_context"];
 
 /// The tools a process document names across all its `model` stages, as platform tool names (stages write
 /// them `mcp__<name>`): the union REQ-ACI-023 grants for the whole chain. `None` when no stage names any --
@@ -7329,7 +7353,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "index_repository", "find_code_references", "search_code", "semantic_search_code", "explain_commit", "record_decision",
     "semantic_search_commits", "semantic_search_files", "semantic_search_specifications",
     "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
-    "publish_explore_result", "get_tool_skills", "get_conversation_history",
+    "publish_explore_result", "get_explore_context", "get_tool_skills", "get_conversation_history",
     "request_clarification", "submit_proposal", "request_proposal_input",
     "validate_proposed_change", "run_required_acceptance", "prove_task_evidence", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
@@ -10141,6 +10165,87 @@ impl AgentGateway {
             .await
             .map_err(Self::map_conversation_error)?;
         Ok(Json(GetProposalContextOutput { session_id: session.id, task_id, instruction: request.instruction, intent_sha: session.intent_sha, spec_sha: session.spec_sha, messages, resume_checkpoint, published_proposal }))
+    }
+
+    /// The checkpoint and answer already published for an explore run's own task.
+    /// Both are discovered through the run's task and ancestor lineage.
+    #[tool(
+        name = "get_explore_context",
+        description = "Read the latest durable explore checkpoint and any answer already published by this run or its ancestors"
+    )]
+    async fn get_explore_context(&self, Parameters(params): Parameters<GetExploreContextParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<GetExploreContextOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_explore_context", path: None, resource_ref: "" }).await?;
+        Self::validate_bound_run(claims.agent_scope.agent_run_id, params.agent_run_id)?;
+        let run = self.agent_runs.get(params.agent_run_id).await.map_err(Self::map_agent_run_error)?;
+        if run.repo_id != repo_id {
+            return Err(McpError::invalid_request("run is not in this repository", None));
+        }
+        let Some(task_id) = run.agent_task_id else {
+            return Ok(Json(GetExploreContextOutput { task_id: None, resume_checkpoint: None, published_result: None }));
+        };
+        let checkpoint_id: Option<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE lineage AS (
+                 SELECT id, parent_run_id FROM agent_run WHERE id = $1
+                 UNION ALL
+                 SELECT parent.id, parent.parent_run_id FROM agent_run parent JOIN lineage child ON child.parent_run_id = parent.id
+             )
+             SELECT checkpoint.id FROM agent_checkpoint checkpoint
+             JOIN lineage ON lineage.id = checkpoint.run_id
+             WHERE checkpoint.task_id = $2 AND checkpoint.state = 'PUBLISHED'
+               AND checkpoint.expires_at > now() AND checkpoint.manifest->>'kind' = 'explore-loop'
+             ORDER BY checkpoint.created_at DESC LIMIT 1",
+        )
+        .bind(params.agent_run_id)
+        .bind(task_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to find this explore run's recovery checkpoint: {error}"), None))?;
+        let resume_checkpoint = if let Some(checkpoint_id) = checkpoint_id {
+            let checkpoint = self.checkpoints.get(checkpoint_id).await.map_err(Self::map_agent_run_error)?;
+            if checkpoint_digest(serde_json::to_vec(&checkpoint.manifest).map_err(|error| McpError::internal_error(format!("failed to hash explore checkpoint manifest: {error}"), None))?) != checkpoint.manifest_hash {
+                return Err(McpError::internal_error("explore checkpoint manifest hash mismatch", None));
+            }
+            Some(self.checkpoint_output(checkpoint).await?)
+        } else {
+            None
+        };
+
+        let Some(request) = metadata::PostgresConversationRepository::new(self.db_pool.clone())
+            .explore_request_for_task(task_id).await.map_err(Self::map_conversation_error)? else {
+                return Ok(Json(GetExploreContextOutput { task_id: Some(task_id), resume_checkpoint, published_result: None }));
+            };
+        let session = self.owned_conversation(repo_id, request.session_id).await?;
+        let lineage: Vec<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE lineage AS (
+                 SELECT id, parent_run_id FROM agent_run WHERE id = $1
+                 UNION ALL
+                 SELECT parent.id, parent.parent_run_id FROM agent_run parent JOIN lineage child ON child.parent_run_id = parent.id
+             ) SELECT id FROM lineage",
+        ).bind(params.agent_run_id).fetch_all(&self.db_pool).await
+            .map_err(|error| McpError::internal_error(format!("failed to read the explore run lineage: {error}"), None))?;
+        let lineage_ids = lineage.iter().map(Uuid::to_string).collect::<Vec<_>>();
+        let published: Option<(String, bool, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
+            "SELECT message.payload->>'text', COALESCE((message.payload->>'grounded')::boolean, false),
+                    message.payload->>'agent_run_id', provenance.payload->'sources'
+             FROM conversation_event message
+             LEFT JOIN conversation_event provenance
+               ON provenance.session_id = message.session_id AND provenance.kind = 'provenance'
+              AND provenance.payload->>'agent_run_id' = message.payload->>'agent_run_id'
+             WHERE message.session_id = $1 AND message.kind = 'message'
+               AND message.payload->>'role' = 'agent'
+               AND message.payload->>'agent_run_id' = ANY($2)
+             ORDER BY message.sequence DESC LIMIT 1",
+        ).bind(session.id).bind(&lineage_ids).fetch_optional(&self.db_pool).await
+            .map_err(|error| McpError::internal_error(format!("failed to read the published explore answer: {error}"), None))?;
+        let published_result = published.map(|(answer, grounded, source_run_id, sources)| serde_json::json!({
+            "answer": answer,
+            "grounded": grounded,
+            "run_id": source_run_id,
+            "sources": sources.unwrap_or_else(|| serde_json::json!([])),
+        }));
+        Ok(Json(GetExploreContextOutput { task_id: Some(task_id), resume_checkpoint, published_result }))
     }
 
     #[tool(name = "request_proposal", description = "Ask an agent to write the OpenSpec proposal for a conversation whose exact intent/spec version a person approved; creates one idempotently linked propose task (agent-authored-proposal)")]
@@ -13433,15 +13538,27 @@ mod merge_tool_surface_tests {
         let asked = AgentScope { tool_allowlist: Some(vec!["get_file_content".to_string()]), ..AgentScope::default() };
         let narrow = run_scope_for_chain(repo, &asked, &[], Some(&profile), None).tool_allowlist.unwrap();
         assert_eq!(narrow, vec!["get_file_content".to_string()], "nothing outside the ordinary scope is added");
-        // The proposal worker gets only its checkpoint bookkeeping tool; explore gets none.
-        let proposal = run_scope_for_chain(repo, &AgentScope::default(), &["propose".to_string()], Some(&profile), None).tool_allowlist.unwrap();
+        // The proposal worker's checkpoint bookkeeping survives a profile that exposes only proposal submission.
+        let proposal_profile = ["submit_proposal".to_string()];
+        let proposal = run_scope_for_chain(repo, &AgentScope::default(), &["propose".to_string()], Some(&proposal_profile), None).tool_allowlist.unwrap();
         assert!(proposal.iter().any(|t| t == "create_checkpoint"));
         assert!(!proposal.iter().any(|t| t == "get_file_content"), "the model's read tools remain narrowed: {proposal:?}");
         for tag in ["propose", "explore"] {
             let other = run_scope_for_chain(repo, &AgentScope::default(), &[tag.to_string()], Some(&profile), None).tool_allowlist.unwrap();
             assert!(!other.iter().any(|t| t == "prove_task_evidence"), "{tag}: {other:?}");
-            if tag == "explore" { assert!(!other.iter().any(|t| t == "create_checkpoint"), "{tag}: {other:?}"); }
+            if tag == "explore" { assert!(other.iter().any(|t| t == "create_checkpoint") && other.iter().any(|t| t == "get_explore_context"), "{tag}: {other:?}"); }
         }
+    }
+
+    #[test]
+    fn explore_worker_recovery_tools_survive_profile_and_process_narrowing() {
+        let repo = RepoId::generate();
+        let profile = ["semantic_search_files".to_string()];
+        let process = ["semantic_search_files".to_string()];
+        let grant = run_scope_for_chain(repo, &AgentScope::default(), &["explore".to_string()], Some(&profile), Some(&process)).tool_allowlist.unwrap();
+        assert!(grant.iter().any(|tool| tool == "create_checkpoint"), "the worker must save recovery state: {grant:?}");
+        assert!(grant.iter().any(|tool| tool == "get_explore_context"), "the worker must read recovery state: {grant:?}");
+        assert!(!grant.iter().any(|tool| tool == "get_file_content"), "profile and process narrowing still applies to model tools: {grant:?}");
     }
 
     /// REQ-ACI-023: the grant is the union of the tools of all `model` stages, narrowed by the profile --

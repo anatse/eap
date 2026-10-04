@@ -445,7 +445,7 @@ fn accumulate_usage(total: &mut Option<Usage>, reported: Option<&Usage>) {
     sum.total_tokens = sum.total_tokens.and_then(|value| value.checked_add(input.checked_add(output)?));
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct ToolCall {
     id: String,
     name: String,
@@ -572,6 +572,21 @@ struct ModelHttpError {
     retry_after: Option<u64>,
     limit_source: LimitSource,
 }
+
+/// Admission refused a model request because the deployment budget is exhausted.
+/// The controller uses the retry time to keep the durable intent waiting.
+#[derive(Debug)]
+pub(super) struct DeploymentBudgetUnavailable {
+    pub retry_at: Option<String>,
+}
+
+impl std::fmt::Display for DeploymentBudgetUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "deployment token budget is unavailable (token_budget)")
+    }
+}
+
+impl std::error::Error for DeploymentBudgetUnavailable {}
 
 impl std::fmt::Display for ModelHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1793,6 +1808,13 @@ impl Worker {
         let status = response.status();
         let body = response.text().await.context("read managed model admission")?;
         if !status.is_success() {
+            if let Ok(value) = serde_json::from_str::<Value>(&body)
+                && value.get("code").and_then(Value::as_str) == Some("token_budget")
+            {
+                return Err(anyhow::Error::new(DeploymentBudgetUnavailable {
+                    retry_at: value.get("retry_at").and_then(Value::as_str).map(str::to_owned),
+                }));
+            }
             bail!("managed model admission returned {status}: {}", truncate(&body));
         }
         let admission: Value = serde_json::from_str(&body).context("decode managed model admission")?;
