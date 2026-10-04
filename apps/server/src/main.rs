@@ -11464,6 +11464,88 @@ rules:
         assert!(answer["error"]["message"].as_str().is_some_and(|message| message.contains("bound run")), "{answer}");
     }
 
+    /// REQ-ACI-027 (task 3.2): after its parent ended for a model provider's limit, an attempt continues from the
+    /// parent's last checkpoint whatever the rung; the walk goes up only through provider failures; a parent that did
+    /// not end that way gets the best by rung as before, with `continuation` false.
+    #[tokio::test]
+    async fn after_a_provider_limit_the_attempt_continues_from_the_parents_last_checkpoint() {
+        use sha2::Digest;
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Limit Org", common::OrgSlug::new(format!("limit_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("limit-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "limit", "task text", metadata::AgentTaskPriority::Normal, "worker", None, None, &[]).await.unwrap();
+        bind_and_invalidate(&state, org_id, "worker", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let new_run = |parent: Option<Uuid>| metadata::NewAgentRun {
+            id: Uuid::new_v4(), repo_id, system_id: None, spec_change_id: None, agent_task_id: Some(task.id), repository_change_id: None, parent_run_id: parent,
+            subject: "worker".into(), token_kind: "agent".into(), harness: "claude".into(), provider: None, model_id: None, profile_id: None, profile_version: None,
+            deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None, model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        };
+        // A (own work failed) <- B (provider, no checkpoint) <- C ; F (provider, checkpoints) <- E (provider, none) <- D ;
+        // H (provider, checkpoint) <- G
+        let a = state.agent_runs.create(new_run(None)).await.unwrap().id;
+        let b = state.agent_runs.create(new_run(Some(a))).await.unwrap().id;
+        let c = state.agent_runs.create(new_run(Some(b))).await.unwrap().id;
+        let f = state.agent_runs.create(new_run(None)).await.unwrap().id;
+        let e = state.agent_runs.create(new_run(Some(f))).await.unwrap().id;
+        let d = state.agent_runs.create(new_run(Some(e))).await.unwrap().id;
+        let h = state.agent_runs.create(new_run(None)).await.unwrap().id;
+        let g = state.agent_runs.create(new_run(Some(h))).await.unwrap().id;
+        for (run, class) in [(a, "test_failed"), (b, "provider_unavailable"), (f, "provider_unavailable"), (e, "provider_unavailable"), (h, "provider_unavailable")] {
+            sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, $2, '{}'::jsonb)").bind(run).bind(class).execute(&pool).await.unwrap();
+        }
+        let checkpoint = |run: Uuid, rank: u64, marker: &str| {
+            let manifest = serde_json::json!({"repository": {"source_sha": "b".repeat(40)}, "verification": {"rank": rank, "tiers": 3}, "marker": marker});
+            let hash: String = sha2::Sha256::digest(serde_json::to_vec(&manifest).unwrap()).iter().map(|byte| format!("{byte:02x}")).collect();
+            let state = state.clone();
+            async move {
+                state.checkpoints.create(metadata::NewCheckpoint {
+                    id: Uuid::new_v4(), run_id: run, task_id: task.id, workspace_id: None, context_pack_id: None, schema_version: 1, state: metadata::CheckpointState::Published,
+                    manifest, manifest_hash: hash, expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+                    artifacts: vec![metadata::CheckpointArtifact { path: "src/gone.rs".into(), blob_key: String::new(), sha256: String::new(), size_bytes: 0, file_mode: 0o100644, is_deleted: true, required: true, content_type: None }],
+                }).await.unwrap().id
+            }
+        };
+        let _a_early = checkpoint(a, 2, "a-early").await;
+        let _f_early = checkpoint(f, 1, "f-early").await;
+        let f_late = checkpoint(f, 0, "f-late").await;
+        let _h_late = checkpoint(h, 0, "h-late").await;
+        let grant_of = |run: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let grant = auth::pat::create_agent_scoped(&pool, "worker", "attempt grant", None, auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: Some(run) }).await.unwrap();
+                format!("Bearer {}", grant.token)
+            }
+        };
+        let app = build_app(state.clone());
+        let session = mcp_initialize(&app).await;
+        let ask = |grant: String, run: Uuid| {
+            let (app, session) = (app.clone(), session.clone());
+            async move { mcp_call_tool(&app, &session, Some(&grant), "get_best_checkpoint", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run})).await }
+        };
+
+        // C's parent B ended for the provider and has no checkpoint; B's parent A ended on its own work: the rung rule.
+        let answer = ask(grant_of(c).await, c).await;
+        let best = &answer["result"]["structuredContent"];
+        assert_eq!((best["rank"].as_u64(), best["continuation"].as_bool()), (Some(2), Some(false)), "{answer}");
+        assert_eq!(best["checkpoint"]["manifest"]["marker"], "a-early", "{answer}");
+
+        // D's parent E ended for the provider with no checkpoint, E's parent F too with checkpoints: F's last one, whatever its rung.
+        let answer = ask(grant_of(d).await, d).await;
+        let best = &answer["result"]["structuredContent"];
+        assert_eq!((best["rank"].as_u64(), best["continuation"].as_bool()), (Some(0), Some(true)), "{answer}");
+        assert_eq!((best["checkpoint"]["id"].as_str(), best["checkpoint"]["manifest"]["marker"].as_str()), (Some(f_late.to_string().as_str()), Some("f-late")), "{answer}");
+
+        // G's parent H ended for the provider and has a checkpoint of rank 0: it is taken, not refused for rank 0.
+        let answer = ask(grant_of(g).await, g).await;
+        let best = &answer["result"]["structuredContent"];
+        assert_eq!((best["rank"].as_u64(), best["continuation"].as_bool(), best["checkpoint"]["manifest"]["marker"].as_str()), (Some(0), Some(true), Some("h-late")), "{answer}");
+    }
+
     /// `agent-authored-proposal` task 4.1 (REQ-AAP-009): the run of an adopted task
     /// is given the change's text, its own task with proof and trap, and what the
     /// tasks it waits for produced -- all of it as of the commit the change was
