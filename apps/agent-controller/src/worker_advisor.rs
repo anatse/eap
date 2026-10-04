@@ -70,6 +70,7 @@ impl Worker {
         if !grant.granted {
             return self.advisor_refused(purpose, &format!("the limit is spent: {} of {} consultations used", grant.used, grant.limit));
         }
+        self.advisor_consultations_used = grant.used;
         match ask_advisor(self, &advisor, purpose, question, context).await {
             Ok(text) => {
                 let advice = text.trim().to_owned();

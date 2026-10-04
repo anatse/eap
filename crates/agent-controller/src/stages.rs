@@ -60,6 +60,10 @@ pub trait StageHost {
     type Error;
     async fn platform(&mut self, primitive: PlatformPrimitive) -> Result<StageFlow, Self::Error>;
     async fn model(&mut self, stage: &ProcessStage) -> Result<StageFlow, Self::Error>;
+    /// A stage finished and the run goes on: the boundary a checkpoint is taken at (REQ-ACI-027). Nothing by default.
+    async fn stage_finished(&mut self, _stage: &ProcessStage) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -93,6 +97,7 @@ pub async fn run_stages<H: StageHost>(process: &ProcessDefinition, host: &mut H)
             trace.finished_early = true;
             break;
         }
+        host.stage_finished(stage).await.map_err(StageRunError::Host)?;
     }
     Ok(trace)
 }
