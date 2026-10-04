@@ -41,6 +41,7 @@ mod archive;
 mod change;
 mod config;
 mod parser;
+mod product_process;
 mod task_graph;
 mod proposal_check;
 mod render;
@@ -56,6 +57,7 @@ pub use parser::{
     check_unique_ids, parse, scenario_requires_verification, scenario_verifications, Capability, DuplicateId, Finding, FindingKind, ParseError, Requirement, RequirementId, Scenario,
     ScenarioVerification, MAX_FILE_BYTES, MAX_REQUIREMENTS, MAX_SCENARIOS_PER_REQUIREMENT,
 };
+pub use product_process::{parse_product_process, validate_product_process, ParsedProductProcess, ProductProcessAdapter, ProductProcessCondition, ProductProcessDefinition, ProductProcessError, ProductProcessGate, ProductProcessHumanDecision, ProductProcessJoin, ProductProcessStage, ProductProcessTrack, ProductProcessTransition, ProductProcessTransitionKind, MAX_PRODUCT_PROCESS_BYTES};
 pub use task_graph::{
     bind_scenario_tasks, declared_task_checks, parse_repository_task_graph, DeclaredCheckError, scenario_key, select_scenario_tasks, RepositoryTask,
     RepositoryTaskGraph, ScenarioTaskBinding, ScenarioTaskExecution, TaskBindingError,
@@ -65,5 +67,5 @@ pub use proposal_check::{check_proposal, check_sources, requirement_ids_in, Prop
 pub use render::render;
 pub use store::{
     validate_allocation_count, validate_allocation_prefix, ChangeSnapshotInput, OperationsChange, ParsedChangeInput, RepositoryChangeProgress, RepositoryChangeStatus, SpecScope, SpecStore,
-    StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredExecutionPlan, StoredRepositoryChange, StoredSpecs, DEFAULT_ALLOCATION_COUNT, MAX_ALLOCATION_COUNT, MAX_ALLOCATION_PREFIX_LEN,
+    StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredExecutionPlan, StoredProcessDefinition, StoredRepositoryChange, StoredSpecs, DEFAULT_ALLOCATION_COUNT, MAX_ALLOCATION_COUNT, MAX_ALLOCATION_PREFIX_LEN,
 };
