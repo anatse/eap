@@ -602,9 +602,15 @@ fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
 
 /// The run's error, with the provider's failure made the attempt's own class; an error that already is the attempt's
 /// own failure (a plan that could not be verified, a check that failed) keeps its class.
-fn with_provider_class(error: anyhow::Error) -> anyhow::Error {
+fn with_provider_class(error: anyhow::Error, repository_limit: Option<u64>) -> anyhow::Error {
     match provider_unavailable(&error) {
-        Some(failure) if attempt_failure_of(&error).is_none() => anyhow::Error::new(failure),
+        Some(mut failure) if attempt_failure_of(&error).is_none() => {
+            // REQ-ACI-025: the repository's own limit travels with the failure; the platform takes the smaller of it and the profile's.
+            if let Some(seconds) = repository_limit {
+                failure.data["repository_wait_limit_seconds"] = json!(seconds);
+            }
+            anyhow::Error::new(failure)
+        }
         _ => error,
     }
 }
@@ -1357,6 +1363,8 @@ pub struct Worker {
     check_tiers: std::sync::atomic::AtomicUsize,
     /// REQ-ACI-016/027: consultations of the advisor the platform counted for this attempt, carried in the process state.
     advisor_consultations_used: u32,
+    /// REQ-ACI-025: the repository's `max_model_limit_wait_hours` in seconds, carried with a provider failure.
+    repo_wait_limit_seconds: Option<u64>,
     terminal_usage: Option<(u64, u64)>,
     known_usage_count: u64,
     /// Where the milestones of this attempt go to be sent to the platform (task 5.1); `None` until the relay starts.
@@ -1385,6 +1393,7 @@ impl Worker {
             check_rank: std::sync::atomic::AtomicUsize::new(0),
             check_tiers: std::sync::atomic::AtomicUsize::new(0),
             advisor_consultations_used: 0,
+            repo_wait_limit_seconds: None,
             terminal_usage: Some((0, 0)),
             known_usage_count: 0,
             events_tx: None,
@@ -1403,7 +1412,8 @@ impl Worker {
         }
         self.start_event_relay();
         // A provider that could not answer is a class of its own: reported as a failed attempt, so the chain goes on.
-        let result = self.run_coding().await.map_err(with_provider_class);
+        let repository_limit = self.repo_wait_limit_seconds;
+        let result = self.run_coding().await.map_err(|error| with_provider_class(error, repository_limit));
         if let Some((status, summary, outcome)) = result.as_ref().err().and_then(|error| terminal_failure_report(error, &self.config.agent_run_id, self.previous_failure.as_ref())) {
             // Best effort: the platform may be unreachable, and the original error is what the
             // Job's log must show either way.
@@ -4984,11 +4994,16 @@ mod tests {
         // What the run returns: a provider error becomes the attempt's failure (through the context the run adds), a
         // class the attempt already has is kept, and the worker's own 400 stays a plain error.
         let rate_limited = anyhow::Error::new(super::ModelHttpError { status: 429, body: "limit".into(), retry_after: None, limit_source: super::LimitSource::Unknown }).context("run the model stage");
-        assert_eq!(attempt_failure_of(&super::with_provider_class(rate_limited)).map(|f| f.class), Some("provider_unavailable"));
+        assert_eq!(attempt_failure_of(&super::with_provider_class(rate_limited, None)).map(|f| f.class), Some("provider_unavailable"));
         let own = anyhow::Error::new(AttemptFailure::new("plan_invalid", "plan_invalid: x".into(), json!({})));
-        assert_eq!(attempt_failure_of(&super::with_provider_class(own)).map(|f| f.class), Some("plan_invalid"));
+        assert_eq!(attempt_failure_of(&super::with_provider_class(own, None)).map(|f| f.class), Some("plan_invalid"));
         let too_long = anyhow::Error::new(super::ModelHttpError { status: 400, body: "too long".into(), retry_after: None, limit_source: super::LimitSource::Unknown });
-        assert!(attempt_failure_of(&super::with_provider_class(too_long)).is_none());
+        assert!(attempt_failure_of(&super::with_provider_class(too_long, None)).is_none());
+        // REQ-ACI-025: the repository's limit travels with the provider's failure, for the platform to take the smaller.
+        let limited = anyhow::Error::new(super::ModelHttpError { status: 429, body: "limit".into(), retry_after: Some(60), limit_source: super::LimitSource::ProviderHeader });
+        let wrapped = super::with_provider_class(limited, Some(36_000));
+        let failure = attempt_failure_of(&wrapped).expect("a provider's limit is the attempt's failure");
+        assert_eq!(failure.data["repository_wait_limit_seconds"], 36_000);
         // A request that went silent twice is the provider's too.
         let silent = anyhow::Error::new(reqwest::Client::new().get("http://127.0.0.1:1").timeout(std::time::Duration::from_millis(1)).send().await.unwrap_err());
         assert!(super::provider_unavailable(&silent).is_none(), "a refused connection is not a timeout");

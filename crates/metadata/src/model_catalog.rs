@@ -212,6 +212,7 @@ fn default_profile_max_attempts() -> u32 { 3 }
 fn default_profile_escalation_depth() -> u32 { 1 }
 fn default_profile_advisor_consultations_per_attempt() -> u32 { 1 }
 fn default_profile_provider_retry_delay_seconds() -> u32 { 300 }
+fn default_profile_max_model_limit_wait_seconds() -> u32 { 172_800 }
 
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
@@ -252,6 +253,10 @@ struct ProfileBody {
     /// REQ-ACI-011: seconds a retry waits after the model provider could not answer and named no `Retry-After`.
     #[serde(default = "default_profile_provider_retry_delay_seconds")]
     provider_retry_delay_seconds: u32,
+    /// REQ-ACI-025: the whole time a chain may wait on model limits, in seconds (0 to 604800). Zero: no wait, the
+    /// provider's failure spends a try. Absent: 48 hours.
+    #[serde(default = "default_profile_max_model_limit_wait_seconds")]
+    max_model_limit_wait_seconds: u32,
 }
 
 /// Shape-only: the fields are read by serde into a validated type, not by callers.
@@ -427,6 +432,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.provider_retry_delay_seconds > 3600 {
                 return Err(invalid("provider_retry_delay_seconds must not exceed 3600"));
+            }
+            if body.max_model_limit_wait_seconds > 604_800 {
+                return Err(invalid("max_model_limit_wait_seconds must not exceed 604800 (7 days)"));
             }
             let mut references = Vec::new();
             if let Some(process) = process_reference(&body.process_ref)? {
@@ -1142,9 +1150,19 @@ mod role_tests {
         let mut at_cap = base.clone();
         at_cap["provider_retry_delay_seconds"] = json!(3600);
         assert!(validate_body(CatalogKind::Profile, &at_cap).is_ok());
-        let mut over = base;
+        let mut over = base.clone();
         over["provider_retry_delay_seconds"] = json!(3601);
         assert!(validate_body(CatalogKind::Profile, &over).is_err());
+        // REQ-ACI-025: the model limit wait is capped at 7 days; zero is a legitimate choice (no wait).
+        let mut wait_at_cap = base.clone();
+        wait_at_cap["max_model_limit_wait_seconds"] = json!(604_800);
+        assert!(validate_body(CatalogKind::Profile, &wait_at_cap).is_ok());
+        let mut wait_zero = base.clone();
+        wait_zero["max_model_limit_wait_seconds"] = json!(0);
+        assert!(validate_body(CatalogKind::Profile, &wait_zero).is_ok());
+        let mut wait_over = base.clone();
+        wait_over["max_model_limit_wait_seconds"] = json!(604_801);
+        assert!(validate_body(CatalogKind::Profile, &wait_over).is_err());
     }
 
     /// REQ-ACI-018: `process_ref` is validated as a slug the same way
