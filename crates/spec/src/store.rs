@@ -336,7 +336,7 @@ pub struct StoredChange {
 }
 
 /// The current Git projection of one product-process document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoredProcessDefinition {
     pub slug: String,
     pub schema_version: i32,

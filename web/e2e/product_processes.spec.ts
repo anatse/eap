@@ -1,0 +1,57 @@
+import { test, expect } from "@playwright/test";
+
+const repoId = "b55623ed-10b1-414b-8985-3f8da06df039";
+const sourceSha = "6371cb19c4c030de2963cd2098f14262b5e67923";
+
+test("published product process shows versioned tracks, stage contracts, and transitions", async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("access_token", "ui-test-token");
+    sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
+  });
+  await page.route("https://127.0.0.1:8080/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === `/repos/${repoId}`) {
+      await route.fulfill({ json: { id: repoId, path: "demo/product" } });
+    } else if (url.pathname === `/repos/${repoId}/product-processes`) {
+      await route.fulfill({
+        json: [{
+          slug: "ai-product-lifecycle",
+          schema_version: 1,
+          source_sha: sourceSha,
+          content_sha: "8f".repeat(32),
+          document: {
+            schema_version: 1,
+            slug: "ai-product-lifecycle",
+            name: "AI product lifecycle",
+            description: "Discovery to delivery.",
+            entry_stage: "problem",
+            stages: [
+              { id: "problem", track: "discovery", adapter: "discussion_intent", role: "reader", inputs: [], outputs: ["problem_statement"], join: "all", gate: "none" },
+              { id: "coding", track: "delivery", adapter: "managed_coding_chain", role: "developer", inputs: ["task_dag"], outputs: ["merge_request"], join: "all", gate: "none" },
+            ],
+            transitions: [{ id: "problem_to_coding", from: "problem", to: "coding", kind: "forward", condition: "specification_approved" }],
+          },
+        }],
+      });
+    } else if (url.pathname === "/users") {
+      await route.fulfill({ json: { items: [], has_more: false } });
+    } else {
+      await route.fulfill({ json: [] });
+    }
+  });
+
+  await page.goto(`/repos/${repoId}/product-processes`);
+  await expect(page.getByRole("heading", { name: "Product lifecycles" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "AI product lifecycle" })).toBeVisible();
+  await expect(page.getByText(sourceSha)).toBeVisible();
+  await expect(page.getByText("8f".repeat(32))).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Discovery" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Delivery" })).toBeVisible();
+  await expect(page.getByText("problem → coding")).toBeVisible();
+  await expect(page.getByText("Role", { exact: true }).first()).toBeVisible();
+
+  const related = page.getByRole("link", { name: "Open related objects" }).first();
+  await related.focus();
+  await expect(related).toBeFocused();
+  await expect(related).toHaveAttribute("href", `/repos/${repoId}/conversations`);
+});
