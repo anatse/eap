@@ -332,6 +332,10 @@ pub enum HarnessEvent {
     CheckpointRestored { id: String, from_run_id: String, rank: usize, files: usize },
     /// The best checkpoint of the chain was not applied, and why; the attempt began from the base tree.
     CheckpointNotRestored { id: String, reason: String },
+    /// REQ-ACI-027: the process state was over 64 KiB and was cut to fit; `dropped` names what was cut.
+    ProcessStateTrimmed { bytes: usize, dropped: Vec<String> },
+    /// REQ-ACI-027: the process state was still over the limit after the cuts; the checkpoint goes without it.
+    ProcessStateDropped { bytes: usize },
     Committed { sha: String },
     MergeRequestOpened { id: String, commit: String },
     NoOp { reason: String },
@@ -1351,6 +1355,8 @@ pub struct Worker {
     /// checkpoint, so the platform can tell which state of a chain went furthest.
     check_rank: std::sync::atomic::AtomicUsize,
     check_tiers: std::sync::atomic::AtomicUsize,
+    /// REQ-ACI-016/027: consultations of the advisor the platform counted for this attempt, carried in the process state.
+    advisor_consultations_used: u32,
     terminal_usage: Option<(u64, u64)>,
     known_usage_count: u64,
     /// Where the milestones of this attempt go to be sent to the platform (task 5.1); `None` until the relay starts.
@@ -1378,6 +1384,7 @@ impl Worker {
             previous_failure: None,
             check_rank: std::sync::atomic::AtomicUsize::new(0),
             check_tiers: std::sync::atomic::AtomicUsize::new(0),
+            advisor_consultations_used: 0,
             terminal_usage: Some((0, 0)),
             known_usage_count: 0,
             events_tx: None,
@@ -1443,6 +1450,7 @@ impl Worker {
         // built-in default when it sent none; the executor walks it, the host below gives stages effect.
         let process = self.process();
         let mut host = CodingStages::new(self, Vec::new(), tools);
+        host.process_identity = json!({ "id": process.id, "version": process.version });
         let trace = agent_controller_core::stages::run_stages(&process, &mut host).await.map_err(|error| match error {
             agent_controller_core::stages::StageRunError::Host(error) => error,
             agent_controller_core::stages::StageRunError::UnknownPrimitive(name) => anyhow!("process stage {name:?} names no registered platform primitive"),
@@ -1585,6 +1593,11 @@ impl Worker {
     /// a Pod loss. Untracked files are included because a coding task normally
     /// creates new files before the final Git commit.
     async fn checkpoint_workspace(&mut self, reason: &str) -> Result<String> {
+        self.checkpoint_workspace_with(reason, None).await
+    }
+
+    /// [`checkpoint_workspace`] with the attempt's process state (REQ-ACI-027) when there is one to carry.
+    async fn checkpoint_workspace_with(&mut self, reason: &str, process_state: Option<Value>) -> Result<String> {
         let base = self.run_sandbox_command(&["git".into(), "rev-parse".into(), "HEAD".into()]).await?;
         if base["exit_code"].as_i64() != Some(0) {
             bail!("cannot determine checkpoint base: {}", base["output"]);
@@ -1622,20 +1635,24 @@ impl Worker {
             other => bail!("unsupported checkpoint status {other} for {path}"),
         })
         .collect::<Result<Vec<_>>>()?;
+        let mut manifest = json!({
+            "repository": { "source_sha": source_sha },
+            "task_prompt": self.config.task_prompt,
+            "next_step": reason,
+            "verification": {
+                "rank": self.check_rank.load(std::sync::atomic::Ordering::SeqCst),
+                "tiers": self.check_tiers.load(std::sync::atomic::Ordering::SeqCst),
+            },
+        });
+        if let Some(process_state) = process_state {
+            manifest["process_state"] = process_state;
+        }
         let checkpoint = self.mcp.call("mcp__create_checkpoint", json!({
             "repo_id": self.config.repository_id,
             "run_id": self.config.agent_run_id,
             "task_id": self.config.agent_task_id,
             "schema_version": 1,
-            "manifest": {
-                "repository": { "source_sha": source_sha },
-                "task_prompt": self.config.task_prompt,
-                "next_step": reason,
-                "verification": {
-                    "rank": self.check_rank.load(std::sync::atomic::Ordering::SeqCst),
-                    "tiers": self.check_tiers.load(std::sync::atomic::Ordering::SeqCst),
-                },
-            },
+            "manifest": manifest,
             "artifacts": artifacts,
         })).await.context("publish managed worker checkpoint")?;
         let id = structured_result(&checkpoint).get("id").and_then(Value::as_str)
@@ -2410,6 +2427,12 @@ struct CodingStages<'a> {
     /// `mcp__semantic_search_files`): real files the model did not invent, so a plan may name them even though
     /// the platform's area did not.
     found_paths: Vec<String>,
+    /// The stages that finished, in order: the boundaries a checkpoint is taken at (REQ-ACI-027).
+    completed_stages: Vec<String>,
+    /// The plan as the platform verified it (the parsed places), not the model's text (REQ-ACI-027).
+    accepted_plan: Option<Value>,
+    /// The process this attempt walks, by id and version: a continuation applies only to the same process.
+    process_identity: Value,
 }
 
 impl<'a> CodingStages<'a> {
@@ -2429,6 +2452,9 @@ impl<'a> CodingStages<'a> {
             declared: None,
             stage_tools: Vec::new(),
             found_paths: Vec::new(),
+            completed_stages: Vec::new(),
+            accepted_plan: None,
+            process_identity: Value::Null,
         }
     }
 
@@ -2607,6 +2633,7 @@ impl CodingStages<'_> {
                 let problems = check_plan(&places, &area, &WorkspaceView(self.worker));
                 if problems.is_empty() {
                     self.worker.emit(HarnessEvent::PlanAccepted { places: places.len() });
+                    self.accepted_plan = Some(serde_json::to_value(&places)?);
                     // The edit stage sees the plan the platform verified, not the model's raw reply.
                     self.messages.push(json!({ "role": "assistant", "content": serde_json::to_string(&places)? }));
                     self.messages.push(json!({ "role": "user", "content": "The platform checked this plan: every file and symbol exists inside the area found for the task. Carry it out place by place with workspace__edit_file, and change nothing outside these places." }));
@@ -2632,8 +2659,78 @@ impl CodingStages<'_> {
 }
 
 
+/// REQ-ACI-027: the process state is cut to this many bytes of JSON before it goes into a checkpoint.
+const MAX_PROCESS_STATE_BYTES: usize = 64 * 1024;
+
+impl CodingStages<'_> {
+    /// The attempt's process state at a boundary, schema 1 (design.md §5.1). Over the limit, `found_paths` go first and
+    /// then the declared checks; each cut is an event. `None` when it is still over the limit after both.
+    fn checkpoint_state(&self) -> Option<Value> {
+        let size = |state: &Value| serde_json::to_vec(state).map_or(usize::MAX, |bytes| bytes.len());
+        let mut state = self.process_state();
+        if size(&state) <= MAX_PROCESS_STATE_BYTES {
+            return Some(state);
+        }
+        let mut dropped = vec!["found_paths".to_owned()];
+        state["found_paths"] = json!([]);
+        if size(&state) > MAX_PROCESS_STATE_BYTES {
+            dropped.push("declared_checks".to_owned());
+            state["declared_checks"] = json!([]);
+        }
+        let bytes = size(&state);
+        if bytes > MAX_PROCESS_STATE_BYTES {
+            self.worker.emit(HarnessEvent::ProcessStateDropped { bytes });
+            return None;
+        }
+        self.worker.emit(HarnessEvent::ProcessStateTrimmed { bytes, dropped });
+        Some(state)
+    }
+
+    /// The state a continuation starts from: what each finished stage left, the checks, and the advisor's count.
+    fn process_state(&self) -> Value {
+        let finished = |stage: &str| self.completed_stages.iter().any(|name| name == stage);
+        let mut outputs = serde_json::Map::new();
+        if finished("write_test") {
+            let evidence = self.evidence.as_ref().map(|test| json!({ "package": test.package, "name": test.name }));
+            outputs.insert("write_test".into(), json!({ "evidence": evidence, "test_written": self.test_written }));
+        }
+        if finished("prove_red") {
+            outputs.insert("prove_red".into(), json!({ "red_seen": self.red_seen }));
+        }
+        if finished("plan") {
+            outputs.insert("plan".into(), json!({ "accepted_plan": self.accepted_plan }));
+        }
+        let declared: Vec<Value> = self.declared.iter().flatten().map(|check| json!({ "context": check.context, "verdict": check.verdict, "commands": check.commands })).collect();
+        json!({
+            "schema": 1,
+            "process": self.process_identity,
+            "completed_stages": self.completed_stages,
+            "stage_outputs": outputs,
+            "declared_checks": declared,
+            "found_paths": self.found_paths,
+            "advisor_consultations_used": self.worker.advisor_consultations_used,
+        })
+    }
+
+    /// A checkpoint of the workspace that carries the attempt's process state (REQ-ACI-027).
+    async fn checkpoint(&mut self, reason: &str) -> Result<String> {
+        let state = self.checkpoint_state();
+        self.worker.checkpoint_workspace_with(reason, state).await
+    }
+}
+
 impl agent_controller_core::stages::StageHost for CodingStages<'_> {
     type Error = anyhow::Error;
+
+    /// REQ-ACI-027: every finished stage is a boundary. A failed checkpoint there costs only the continuation, as a
+    /// failed verification checkpoint does, so the attempt goes on.
+    async fn stage_finished(&mut self, stage: &agent_controller_core::ProcessStage) -> Result<()> {
+        self.completed_stages.push(stage.name.clone());
+        if let Err(error) = self.checkpoint(&format!("stage {} finished", stage.name)).await {
+            eprintln!("{}", json!({ "event": "stage_checkpoint_failed", "stage": stage.name, "error": format!("{error:#}") }));
+        }
+        Ok(())
+    }
 
     async fn platform(&mut self, primitive: agent_controller_core::stages::PlatformPrimitive) -> Result<StageFlow> {
         use agent_controller_core::stages::PlatformPrimitive;
@@ -2656,7 +2753,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
                 let (check_exit, check_output, verdict) = self.worker.run_check(&evidence).await?;
                 // The state this check judged, with the rung it reached: what the next attempt of the chain may
                 // start from (REQ-ACI-014). Losing it only costs the rollback, never the attempt.
-                if let Err(error) = self.worker.checkpoint_workspace("verification").await {
+                if let Err(error) = self.checkpoint("verification").await {
                     eprintln!("{}", json!({ "event": "verification_checkpoint_failed", "error": format!("{error:#}") }));
                 }
                 if check_exit != 0 {
@@ -2851,10 +2948,10 @@ impl CodingStages<'_> {
                         &self.worker.config.repository_id,
                         &self.worker.config.agent_run_id,
                     );
-                    self.worker.checkpoint_workspace("waiting for human feedback").await?;
+                    self.checkpoint("waiting for human feedback").await?;
                 }
                 let clarification_checkpoint = if requesting_clarification {
-                    Some(self.worker.checkpoint_workspace("clarification requested").await?)
+                    Some(self.checkpoint("clarification requested").await?)
                 } else {
                     None
                 };
@@ -2914,7 +3011,7 @@ impl CodingStages<'_> {
                     }
                 }
                 if ok && matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file" | "workspace__run_command") {
-                    self.worker.checkpoint_workspace(&format!("completed tool {}", call.name)).await?;
+                    self.checkpoint(&format!("completed tool {}", call.name)).await?;
                 }
                 self.worker.emit(HarnessEvent::ToolFinished {
                     name: call.name.clone(),
@@ -4141,6 +4238,70 @@ mod tests {
         ], "each stage offers what it names; the worker's own tools stay; a stage naming none, or `*`, offers all");
         assert!(host.stage_tools.is_empty(), "no stage's list outlives it");
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-027: every finished stage is a checkpoint boundary, and the state it carries holds the stages done, the
+    /// plan as the platform accepted it (the parsed places, not the model's text) and the evidence test's name.
+    #[tokio::test]
+    async fn a_stage_boundary_checkpoint_carries_the_plan_the_platform_accepted_and_the_test_name() {
+        use agent_controller_core::ProcessStageKind::Model;
+        use agent_controller_core::stages::StageHost;
+        use super::EvidenceTest;
+        let workspace = cargo_fixture("process-state", FIXTURE_LIB);
+        let (platform, calls) = mock_platform_answering(json!({})).await;
+        let plan = r#"[{"file":"src/lib.rs","symbol":"answer","change":"return 42"}]"#;
+        let (url, _) = mock_model(vec![plan.to_owned()]).await;
+        let mut worker = evidence_worker(workspace.clone(), &url);
+        worker.config.platform_url = platform;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        worker.scope_paths = vec!["src/lib.rs".into()];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role": "user", "content": "task"})], Vec::new());
+
+        agent_controller_core::stages::run_stages(&process_of(vec![stage_of("plan", Model, &["plan"])]), &mut host).await.unwrap();
+        host.process_identity = json!({ "id": "t", "version": 1 });
+        host.evidence = Some(EvidenceTest { package: "fixture".into(), name: "answer_is_forty_two".into() });
+        host.test_written = true;
+        host.stage_finished(&stage_of("write_test", Model, &["write_test"])).await.unwrap();
+
+        let checkpoints: Vec<Value> = test_lock(&calls).iter().filter(|call| call["name"] == "mcp__create_checkpoint" || call["name"] == "create_checkpoint").cloned().collect();
+        assert_eq!(checkpoints.len(), 2, "one checkpoint per finished stage");
+        let state = &checkpoints[1]["arguments"]["manifest"]["process_state"];
+        assert_eq!(state["schema"], 1);
+        assert_eq!(state["process"], json!({ "id": "t", "version": 1 }));
+        assert_eq!(state["completed_stages"], json!(["plan", "write_test"]));
+        assert_eq!(state["stage_outputs"]["plan"]["accepted_plan"][0]["symbol"], "answer", "{state}");
+        assert_eq!(state["stage_outputs"]["write_test"], json!({ "evidence": { "package": "fixture", "name": "answer_is_forty_two" }, "test_written": true }));
+        assert!(state["stage_outputs"].get("prove_red").is_none(), "a stage that did not finish leaves no output");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-027: a process state over 64 KiB is cut -- found paths first, then the checks -- and the cut is an event;
+    /// one still over the limit after both is not published at all, and that is an event too.
+    #[tokio::test]
+    async fn a_process_state_over_the_limit_is_cut_and_each_cut_is_an_event() {
+        let mut worker = evidence_worker(PathBuf::from("unused-process-state-test"), "http://127.0.0.1:1");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        let size = |state: &Value| serde_json::to_vec(state).unwrap().len();
+
+        host.found_paths = (0..3000).map(|n| format!("crates/some/long/path/file_number_{n:05}.rs")).collect();
+        let trimmed = host.checkpoint_state().expect("cut to fit");
+        assert!(trimmed["found_paths"].as_array().unwrap().is_empty());
+        assert!(size(&trimmed) <= super::MAX_PROCESS_STATE_BYTES);
+        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "process_state_trimmed" && e["dropped"] == json!(["found_paths"])));
+
+        host.declared = Some(vec![super::DeclaredCheck { context: "ci".into(), commands: vec![vec!["x".repeat(4000)]; 30], verdict: "green".into(), logs_tail: String::new() }]);
+        let cut_checks = host.checkpoint_state().expect("cut to fit");
+        assert!(cut_checks["declared_checks"].as_array().unwrap().is_empty(), "the checks go when the paths did not make it fit");
+        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "process_state_trimmed" && e["dropped"] == json!(["found_paths", "declared_checks"])));
+
+        host.declared = None;
+        host.found_paths.clear();
+        host.completed_stages = vec!["plan".into()];
+        host.accepted_plan = Some(json!((0..2000).map(|n| json!({ "file": "src/lib.rs", "symbol": format!("symbol_{n}"), "change": "y".repeat(60) })).collect::<Vec<_>>()));
+        assert!(host.checkpoint_state().is_none(), "a state still over the limit after the cuts is not published");
+        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "process_state_dropped" && e["bytes"].as_u64().unwrap() > super::MAX_PROCESS_STATE_BYTES as u64));
     }
 
     /// REQ-ACI-014: a check's rung is how many of its tiers passed, the highest ever reached is kept, and
