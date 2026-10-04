@@ -476,15 +476,85 @@ struct OpenAiCompatibleAdapter {
 /// back to a limit that is still shut.
 fn seconds_until_reset(headers: &header::HeaderMap, now: std::time::SystemTime) -> Option<u64> {
     let number = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).and_then(|value| value.trim().parse::<f64>().ok()).filter(|value| value.is_finite() && *value > 0.0);
-    let now_seconds = now.duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs_f64()).unwrap_or(0.0);
+    let now_seconds = unix_seconds(now);
     let retry_after = number("retry-after").map(|seconds| seconds.ceil() as u64);
-    let reset = number("x-ratelimit-reset").map(|value| {
-        let at_seconds = if value > 1e11 { value / 1000.0 } else { value };
-        if at_seconds > 1e9 { (at_seconds - now_seconds).max(1.0).ceil() as u64 } else { value.ceil() as u64 }
-    });
+    let reset = number("x-ratelimit-reset").map(|value| reset_moment_seconds(value, now_seconds));
     match (retry_after, reset) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
+    }
+}
+
+fn unix_seconds(now: std::time::SystemTime) -> f64 {
+    now.duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// A reset given as a moment (epoch milliseconds or seconds) becomes the seconds left; a small number is already seconds left.
+fn reset_moment_seconds(value: f64, now_seconds: f64) -> u64 {
+    let at_seconds = if value > 1e11 { value / 1000.0 } else { value };
+    if at_seconds > 1e9 { (at_seconds - now_seconds).max(1.0).ceil() as u64 } else { value.ceil() as u64 }
+}
+
+/// A wait longer than this is a format error, not a limit to sit out (REQ-ACI-026): a reset read wrong must not hold a
+/// profile for weeks.
+const MAX_RESET_WAIT_SECONDS: u64 = 7 * 24 * 3600;
+
+/// The reset time the error body names in structured fields: OpenRouter's `error.metadata.headers.X-RateLimit-Reset` and
+/// Google's `google.rpc.RetryInfo` in `error.details`, which the OpenAI-compatible path answers as the first element of an
+/// array. Free text is not read: what is not a field is not a contract.
+fn seconds_until_reset_in_body(body: &str, now: std::time::SystemTime) -> Option<u64> {
+    let answer: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = answer.get("error").or_else(|| answer.get(0)?.get("error"))?;
+    let now_seconds = unix_seconds(now);
+    let openrouter = error
+        .pointer("/metadata/headers/X-RateLimit-Reset")
+        .and_then(|value| value.as_f64().or_else(|| value.as_str()?.trim().parse::<f64>().ok()))
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| reset_moment_seconds(value, now_seconds));
+    let google = error
+        .get("details")
+        .and_then(|details| details.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|detail| detail.get("@type").and_then(|kind| kind.as_str()) == Some("type.googleapis.com/google.rpc.RetryInfo"))
+        .filter_map(|detail| detail.get("retryDelay")?.as_str()?.strip_suffix('s')?.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| value.ceil() as u64)
+        .max();
+    [openrouter, google].into_iter().flatten().filter(|seconds| *seconds <= MAX_RESET_WAIT_SECONDS).max()
+}
+
+/// Where the wait came from, as the failure's `limit_source` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitSource {
+    ProviderHeader,
+    ProviderBody,
+    Unknown,
+}
+
+impl LimitSource {
+    fn name(self) -> &'static str {
+        match self {
+            Self::ProviderHeader => "provider_header",
+            Self::ProviderBody => "provider_body",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The wait the answer names, from the headers or the error body, the later one winning as in [`seconds_until_reset`].
+/// The body is read only for the statuses that are the provider's state (`402`, `429`, `5xx`).
+fn reset_wait(status: u16, headers: &header::HeaderMap, body: &str, now: std::time::SystemTime) -> (Option<u64>, LimitSource) {
+    let from_headers = seconds_until_reset(headers, now).filter(|seconds| *seconds <= MAX_RESET_WAIT_SECONDS);
+    let from_body = match status {
+        402 | 429 | 500..=599 => seconds_until_reset_in_body(body, now),
+        _ => None,
+    };
+    match (from_headers, from_body) {
+        (Some(header), Some(body)) if body > header => (Some(body), LimitSource::ProviderBody),
+        (Some(header), _) => (Some(header), LimitSource::ProviderHeader),
+        (None, Some(body)) => (Some(body), LimitSource::ProviderBody),
+        (None, None) => (None, LimitSource::Unknown),
     }
 }
 
@@ -494,8 +564,9 @@ fn seconds_until_reset(headers: &header::HeaderMap, now: std::time::SystemTime) 
 struct ModelHttpError {
     status: u16,
     body: String,
-    /// Seconds until the provider's limit resets, when the answer said (`Retry-After`, `X-RateLimit-Reset`).
+    /// Seconds until the provider's limit resets, when the answer said (headers or error body).
     retry_after: Option<u64>,
+    limit_source: LimitSource,
 }
 
 impl std::fmt::Display for ModelHttpError {
@@ -516,7 +587,7 @@ fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
         return Some(AttemptFailure::new(
             "provider_unavailable",
             format!("provider_unavailable: {http}"),
-            json!({ "status": http.status, "retry_after_seconds": http.retry_after, "message": tail(&http.body, 500) }),
+            json!({ "status": http.status, "retry_after_seconds": http.retry_after, "limit_source": http.limit_source.name(), "message": tail(&http.body, 500) }),
         ));
     }
     if is_model_timeout(error) {
@@ -585,9 +656,10 @@ impl OpenAiCompatibleAdapter {
             .context("send OpenAI-compatible chat request")?;
         let status = response.status();
         if !status.is_success() {
-            let retry_after = seconds_until_reset(response.headers(), std::time::SystemTime::now());
+            let headers = response.headers().clone();
             let body = response.text().await.unwrap_or_default();
-            return Err(anyhow::Error::new(ModelHttpError { status: status.as_u16(), body: truncate(&body), retry_after }));
+            let (retry_after, limit_source) = reset_wait(status.as_u16(), &headers, &body, std::time::SystemTime::now());
+            return Err(anyhow::Error::new(ModelHttpError { status: status.as_u16(), body: truncate(&body), retry_after, limit_source }));
         }
 
         let mut stream = response.bytes_stream();
@@ -4620,13 +4692,16 @@ mod tests {
 
     /// A mock model endpoint that answers every request with `status` (and `extra` headers) and a short body.
     async fn mock_model_status(status: &'static str, extra: &'static str) -> String {
+        mock_model_answer(status, extra, r#"{"error":{"message":"nope"}}"#.to_owned()).await
+    }
+
+    async fn mock_model_answer(status: &'static str, extra: &'static str, body: String) -> String {
         use tokio::io::AsyncWriteExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let _ = read_request(&mut socket).await;
-                let body = r#"{"error":{"message":"nope"}}"#;
                 let _ = socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
             }
         });
@@ -4647,6 +4722,71 @@ mod tests {
         assert_eq!(super::seconds_until_reset(&headers(&[("retry-after", "30"), ("x-ratelimit-reset", "1790086400000")]), now), Some(86_400), "the later answer wins");
         assert_eq!(super::seconds_until_reset(&headers(&[("x-ratelimit-reset", "1789999000000")]), now), Some(1), "a reset moment already past is not a wait for ever");
         assert_eq!(super::seconds_until_reset(&headers(&[("retry-after", "soon")]), now), None, "what cannot be read is not guessed");
+    }
+
+    /// The `body` of a sample answer kept in `tests/fixtures`, as the worker reads it off the wire.
+    fn sample_body(fixture: &str) -> String {
+        serde_json::from_str::<serde_json::Value>(fixture).unwrap()["body"].to_string()
+    }
+
+    /// Ninety seconds before the OpenRouter sample's reset (`1790985600000`, 2026-10-03 00:00 UTC).
+    fn ninety_seconds_before_the_sample_reset() -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_790_985_510)
+    }
+
+    /// REQ-ACI-026: a provider that puts the reset in the error body. The samples are the files in `tests/fixtures`,
+    /// read at compile time: OpenRouter's is a copy of the stand's answer, Google's is the documented format and is
+    /// marked as not taken live in the file itself.
+    #[test]
+    fn the_reset_time_in_the_error_body_is_read_from_the_provider_fields() {
+        use super::LimitSource::{ProviderBody, Unknown};
+        let headers = reqwest::header::HeaderMap::new();
+        let now = ninety_seconds_before_the_sample_reset();
+        let openrouter = sample_body(include_str!("../tests/fixtures/provider-limit-openrouter.json"));
+        assert_eq!(super::reset_wait(429, &headers, &openrouter, now), (Some(90), ProviderBody), "OpenRouter names the reset in the body");
+        let google = sample_body(include_str!("../tests/fixtures/provider-limit-google.json"));
+        assert_eq!(super::reset_wait(429, &headers, &google, now), (Some(37), ProviderBody), "Google's RetryInfo, first element of the array");
+        let object_form = r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1.5s"}]}}"#;
+        assert_eq!(super::reset_wait(429, &headers, object_form, now), (Some(2), ProviderBody), "a fractional delay rounds up, the object form answers too");
+        assert_eq!(super::reset_wait(429, &headers, r#"{"error":{"message":"try again in 7.66s"}}"#, now), (None, Unknown), "free text is not read");
+        assert_eq!(super::reset_wait(400, &headers, &openrouter, now), (None, Unknown), "a 400 is the worker's request, its body is not read for a reset");
+        let far = r#"{"error":{"metadata":{"headers":{"X-RateLimit-Reset":"1791600000000000"}}}}"#;
+        assert_eq!(super::reset_wait(429, &headers, far, now), (None, Unknown), "a reset more than seven days away is a format error");
+    }
+
+    /// REQ-ACI-026: of the header and the body, the later reset wins and says where it came from.
+    #[test]
+    fn the_later_of_the_header_and_the_body_wins_and_names_its_source() {
+        use super::LimitSource::{ProviderBody, ProviderHeader};
+        let now = ninety_seconds_before_the_sample_reset();
+        let body = sample_body(include_str!("../tests/fixtures/provider-limit-openrouter.json"));
+        let with_retry_after = |seconds: &str| {
+            let mut map = reqwest::header::HeaderMap::new();
+            map.insert(reqwest::header::RETRY_AFTER, reqwest::header::HeaderValue::from_str(seconds).unwrap());
+            map
+        };
+        assert_eq!(super::reset_wait(429, &with_retry_after("120"), &body, now), (Some(120), ProviderHeader), "a longer Retry-After than the body's reset");
+        assert_eq!(super::reset_wait(429, &with_retry_after("30"), &body, now), (Some(90), ProviderBody), "the body's reset is the later one");
+    }
+
+    /// REQ-ACI-026 on the wire: the stand's answer from a provider that gives no header. The attempt's failure carries the
+    /// reset from the body and `limit_source` `provider_body`. The sample's reset is in the past for the clock of this run,
+    /// so the wait it names is the floor of one second; only the source and the presence of a wait are asserted here.
+    #[tokio::test]
+    async fn a_limit_named_in_the_body_is_the_attempt_failure_with_its_source() {
+        let fixture = include_str!("../tests/fixtures/provider-limit-openrouter.json");
+        let url = mock_model_answer("429 Too Many Requests", "", sample_body(fixture)).await;
+        let adapter = OpenAiCompatibleAdapter {
+            client: OpenAiCompatibleAdapter::build_client(false, std::time::Duration::from_secs(5)).unwrap(),
+            url: format!("{url}/chat/completions"), api_key: "k".into(), model: "m".into(), tool_call_mode: ModelToolCallMode::Standard,
+        };
+        let error = adapter.stream_chat(&[json!({"role": "user", "content": "q"})], &[], None).await.unwrap_err();
+
+        let failure = super::provider_unavailable(&error).expect("a 429 is the provider's limit");
+
+        assert_eq!(failure.class, "provider_unavailable");
+        assert_eq!(failure.data["limit_source"], "provider_body");
+        assert!(failure.data["retry_after_seconds"].as_u64().is_some(), "the reset named in the body is the wait");
     }
 
     /// Live stand 2026-10-01 (task 8.7): a provider that cannot answer (no credits, a daily limit, a server error)
@@ -4682,11 +4822,11 @@ mod tests {
         }
         // What the run returns: a provider error becomes the attempt's failure (through the context the run adds), a
         // class the attempt already has is kept, and the worker's own 400 stays a plain error.
-        let rate_limited = anyhow::Error::new(super::ModelHttpError { status: 429, body: "limit".into(), retry_after: None }).context("run the model stage");
+        let rate_limited = anyhow::Error::new(super::ModelHttpError { status: 429, body: "limit".into(), retry_after: None, limit_source: super::LimitSource::Unknown }).context("run the model stage");
         assert_eq!(attempt_failure_of(&super::with_provider_class(rate_limited)).map(|f| f.class), Some("provider_unavailable"));
         let own = anyhow::Error::new(AttemptFailure::new("plan_invalid", "plan_invalid: x".into(), json!({})));
         assert_eq!(attempt_failure_of(&super::with_provider_class(own)).map(|f| f.class), Some("plan_invalid"));
-        let too_long = anyhow::Error::new(super::ModelHttpError { status: 400, body: "too long".into(), retry_after: None });
+        let too_long = anyhow::Error::new(super::ModelHttpError { status: 400, body: "too long".into(), retry_after: None, limit_source: super::LimitSource::Unknown });
         assert!(attempt_failure_of(&super::with_provider_class(too_long)).is_none());
         // A request that went silent twice is the provider's too.
         let silent = anyhow::Error::new(reqwest::Client::new().get("http://127.0.0.1:1").timeout(std::time::Duration::from_millis(1)).send().await.unwrap_err());
