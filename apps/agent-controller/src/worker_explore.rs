@@ -575,6 +575,7 @@ impl Worker {
                 from_run_id: context["resume_checkpoint"]["run_id"].as_str().unwrap_or_default().to_owned(),
                 rank: 0,
                 files: messages.len(),
+                continuation: false,
             });
         }
         for round in completed_round.saturating_add(1)..=EXPLORE_MAX_ROUNDS {
