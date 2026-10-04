@@ -19,7 +19,7 @@ const EXPLORE_MAX_TOOL_OUTPUT_CHARS: usize = 8 * 1024;
 
 /// Where one piece of evidence came from, as reported by the tool that
 /// returned it.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExploreSource {
     pub tool: String,
     /// `file`, `specification`, `architecture` or `reference`.
@@ -30,7 +30,7 @@ pub struct ExploreSource {
 }
 
 /// One tool call as published to the conversation.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct ExploreTrace {
     round: usize,
     name: String,
@@ -38,6 +38,100 @@ struct ExploreTrace {
     ok: bool,
     error: Option<String>,
     sources: usize,
+}
+
+const EXPLORE_CHECKPOINT_VERSION: u64 = 1;
+const MAX_EXPLORE_CHECKPOINT_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ExploreCallRecord {
+    name: String,
+    arguments: Value,
+    error: Option<String>,
+}
+
+/// Bounded, credential-free state required to continue an explore loop after
+/// the deployment admission gate pauses the worker between model requests.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ExploreLoopCheckpoint {
+    schema_version: u64,
+    messages: Vec<Value>,
+    completed_round: usize,
+    sources: Vec<ExploreSource>,
+    tool_calls: usize,
+    successful_tool_calls: usize,
+    argument_validation_failures: usize,
+    nudged: bool,
+    asked_to_conclude: bool,
+    repaired: bool,
+    corrected_tool_call: bool,
+    last_platform_refusal: Option<String>,
+    asked_to_search_after_refusal: bool,
+    made_calls: Vec<ExploreCallRecord>,
+    trace: Vec<ExploreTrace>,
+}
+
+fn restore_explore_checkpoint(context: &Value) -> Result<Option<ExploreLoopCheckpoint>> {
+    let Some(checkpoint) = context.get("resume_checkpoint").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    if checkpoint["manifest"]["kind"].as_str() != Some("explore-loop")
+        || checkpoint["manifest"]["schema_version"].as_u64() != Some(EXPLORE_CHECKPOINT_VERSION)
+    {
+        bail!("the explore checkpoint has an unsupported kind or schema version");
+    }
+    let artifact = checkpoint["artifacts"].as_array().into_iter().flatten()
+        .find(|artifact| artifact["path"].as_str() == Some("explore/state.json"))
+        .context("the explore checkpoint has no explore/state.json artifact")?;
+    let encoded = artifact["content_base64"].as_str().context("the explore checkpoint state has no content")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).context("the explore checkpoint state is not base64")?;
+    if bytes.len() > MAX_EXPLORE_CHECKPOINT_BYTES {
+        bail!("the explore checkpoint state exceeds its size limit");
+    }
+    let state: ExploreLoopCheckpoint = serde_json::from_slice(&bytes).context("decode the explore checkpoint state")?;
+    if state.schema_version != EXPLORE_CHECKPOINT_VERSION || state.completed_round > EXPLORE_MAX_ROUNDS {
+        bail!("the explore checkpoint state is inconsistent");
+    }
+    Ok(Some(state))
+}
+
+fn explore_checkpoint_state(
+    messages: &[Value],
+    completed_round: usize,
+    sources: &[ExploreSource],
+    tool_calls: usize,
+    successful_tool_calls: usize,
+    argument_validation_failures: usize,
+    nudged: bool,
+    asked_to_conclude: bool,
+    repaired: bool,
+    corrected_tool_call: bool,
+    last_platform_refusal: Option<&str>,
+    asked_to_search_after_refusal: bool,
+    made_calls: &std::collections::HashMap<(String, String), Option<String>>,
+    trace: &[ExploreTrace],
+) -> ExploreLoopCheckpoint {
+    ExploreLoopCheckpoint {
+        schema_version: EXPLORE_CHECKPOINT_VERSION,
+        messages: messages.to_vec(),
+        completed_round,
+        sources: sources.to_vec(),
+        tool_calls,
+        successful_tool_calls,
+        argument_validation_failures,
+        nudged,
+        asked_to_conclude,
+        repaired,
+        corrected_tool_call,
+        last_platform_refusal: last_platform_refusal.map(str::to_owned),
+        asked_to_search_after_refusal,
+        made_calls: made_calls.iter().map(|((name, encoded_args), error)| ExploreCallRecord {
+            name: name.clone(),
+            arguments: serde_json::from_str(encoded_args).unwrap_or(Value::Null),
+            error: error.clone(),
+        }).collect(),
+        trace: trace.to_vec(),
+    }
 }
 
 /// What one explore tool declares, after compaction: the argument names it
@@ -314,6 +408,35 @@ fn normalize_requirement_key(arguments: &mut Value) {
 }
 
 impl Worker {
+    async fn checkpoint_explore(&mut self, state: &ExploreLoopCheckpoint, reason: &str) -> Result<()> {
+        let bytes = serde_json::to_vec(state).context("serialize the explore loop checkpoint")?;
+        if bytes.len() > MAX_EXPLORE_CHECKPOINT_BYTES {
+            bail!("the explore loop checkpoint is {} bytes; the limit is {}", bytes.len(), MAX_EXPLORE_CHECKPOINT_BYTES);
+        }
+        let created = self.mcp.call("mcp__create_checkpoint", json!({
+            "repo_id": self.config.repository_id,
+            "run_id": self.config.agent_run_id,
+            "task_id": self.config.agent_task_id,
+            "schema_version": 1,
+            "manifest": {
+                "kind": "explore-loop",
+                "schema_version": EXPLORE_CHECKPOINT_VERSION,
+                "next_step": reason,
+                "explore": { "completed_round": state.completed_round, "tool_calls": state.tool_calls },
+            },
+            "artifacts": [{
+                "path": "explore/state.json",
+                "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "content_type": "application/json",
+                "required": true,
+            }],
+        })).await.context("publish the explore loop checkpoint")?;
+        let id = structured_result(&created).get("id").and_then(Value::as_str)
+            .context("create_checkpoint returned no explore checkpoint id")?;
+        self.emit(HarnessEvent::CheckpointPublished { id: id.to_owned(), reason: reason.to_owned() });
+        Ok(())
+    }
+
     /// Puts the trace, the sources and the answer into the conversation this
     /// run was asked in. Always before the run reports completion: completing
     /// revokes the run's grant, and with it the right to publish.
@@ -366,6 +489,17 @@ impl Worker {
                 }),
             )
             .await;
+        let context = self.mcp.call("mcp__get_explore_context", json!({
+            "repo_id": self.config.repository_id,
+            "agent_run_id": self.config.agent_run_id,
+        })).await.context("read this explore run's recovery context")?;
+        let context = structured_result(&context).clone();
+        if context.get("published_result").is_some_and(Value::is_object) {
+            self.report_terminal("completed", "the explore answer was already published by an earlier run", "explore_answered").await?;
+            self.emit(HarnessEvent::Finished { outcome: "explore_answered".into() });
+            return Ok(());
+        }
+        let restored = restore_explore_checkpoint(&context)?;
         let mut tools = self
             .mcp
             .tools()
@@ -397,7 +531,7 @@ impl Worker {
         let offered: Vec<String> = tools.iter().filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned)).collect();
         let skills = self.skills_section(&offered).await.map(|text| format!("\n\n{text}")).unwrap_or_default();
         let user_prompt = self.history_prompt().await;
-        let mut messages = vec![
+        let initial_messages = vec![
             json!({
                 "role": "system",
                 "content": format!(
@@ -413,29 +547,47 @@ impl Worker {
             json!({ "role": "user", "content": user_prompt }),
         ];
 
-        let mut sources: Vec<ExploreSource> = Vec::new();
-        let mut tool_calls = 0usize;
-        let mut successful_tool_calls = 0usize;
-        let mut argument_validation_failures = 0usize;
-        let mut nudged = false;
-        let mut asked_to_conclude = false;
-        let mut repaired = false;
-        let mut corrected_tool_call = false;
+        let mut messages = restored.as_ref().map(|state| state.messages.clone()).unwrap_or(initial_messages);
+        let mut sources = restored.as_ref().map(|state| state.sources.clone()).unwrap_or_default();
+        let mut tool_calls = restored.as_ref().map_or(0, |state| state.tool_calls);
+        let mut successful_tool_calls = restored.as_ref().map_or(0, |state| state.successful_tool_calls);
+        let mut argument_validation_failures = restored.as_ref().map_or(0, |state| state.argument_validation_failures);
+        let mut nudged = restored.as_ref().is_some_and(|state| state.nudged);
+        let mut asked_to_conclude = restored.as_ref().is_some_and(|state| state.asked_to_conclude);
+        let mut repaired = restored.as_ref().is_some_and(|state| state.repaired);
+        let mut corrected_tool_call = restored.as_ref().is_some_and(|state| state.corrected_tool_call);
         // The last refusal the platform itself gave, and whether the model has been
         // asked (once) to search instead of answering from it.
-        let mut last_platform_refusal: Option<String> = None;
-        let mut asked_to_search_after_refusal = false;
+        let mut last_platform_refusal = restored.as_ref().and_then(|state| state.last_platform_refusal.clone());
+        let mut asked_to_search_after_refusal = restored.as_ref().is_some_and(|state| state.asked_to_search_after_refusal);
         // Calls of this run that reached the platform, by tool and cleaned arguments,
         // with the error if one came back: a model that sent the same call again has
         // the result (or the refusal) already. A call the worker itself refused never
         // reaches this map.
-        let mut made_calls: std::collections::HashMap<(String, String), Option<String>> = std::collections::HashMap::new();
-        let mut trace: Vec<ExploreTrace> = Vec::new();
-        for round in 1..=EXPLORE_MAX_ROUNDS {
+        let mut made_calls: std::collections::HashMap<(String, String), Option<String>> = restored.as_ref().map(|state| {
+            state.made_calls.iter().map(|call| ((call.name.clone(), call.arguments.to_string()), call.error.clone())).collect()
+        }).unwrap_or_default();
+        let mut trace = restored.as_ref().map(|state| state.trace.clone()).unwrap_or_default();
+        let completed_round = restored.as_ref().map_or(0, |state| state.completed_round);
+        if completed_round > 0 {
+            self.emit(HarnessEvent::CheckpointRestored {
+                id: context["resume_checkpoint"]["id"].as_str().unwrap_or_default().to_owned(),
+                from_run_id: context["resume_checkpoint"]["run_id"].as_str().unwrap_or_default().to_owned(),
+                rank: 0,
+                files: messages.len(),
+            });
+        }
+        for round in completed_round.saturating_add(1)..=EXPLORE_MAX_ROUNDS {
             self.emit(HarnessEvent::ModelTurnStarted { round });
             let turn = match self.managed_model_turn("explore", &messages, &tools, None).await {
                 Ok(turn) => turn,
                 Err(error) => {
+                    if let Some(unavailable) = error.downcast_ref::<DeploymentBudgetUnavailable>() {
+                        let state = explore_checkpoint_state(&messages, round.saturating_sub(1), &sources, tool_calls, successful_tool_calls, argument_validation_failures, nudged, asked_to_conclude, repaired, corrected_tool_call, last_platform_refusal.as_deref(), asked_to_search_after_refusal, &made_calls, &trace);
+                        let reason = unavailable.retry_at.as_ref().map(|retry_at| format!("deployment budget recheck at {retry_at}")).unwrap_or_else(|| "deployment budget wait".to_owned());
+                        self.checkpoint_explore(&state, &reason).await?;
+                        return Err(error);
+                    }
                     self.publish_explore("No answer: the model endpoint failed before an answer was produced.", false, &sources, &trace, None).await;
                     return Err(error);
                 }
@@ -690,6 +842,8 @@ impl Worker {
                     "content": truncate_chars(&content, EXPLORE_MAX_TOOL_OUTPUT_CHARS)
                 }));
             }
+            let state = explore_checkpoint_state(&messages, round, &sources, tool_calls, successful_tool_calls, argument_validation_failures, nudged, asked_to_conclude, repaired, corrected_tool_call, last_platform_refusal.as_deref(), asked_to_search_after_refusal, &made_calls, &trace);
+            self.checkpoint_explore(&state, "after tool results").await?;
             // Asking again for what it already has is a model that will not conclude:
             // ask it once to answer, the same request an empty turn gets.
             if repeated_a_call && !asked_to_conclude {
@@ -777,9 +931,10 @@ pub(super) mod tests {
                     }
                     let body: Value = serde_json::from_slice(&raw[header_end..]).unwrap_or(Value::Null);
                     let (content_type, headers, reply) = handler(path, body);
-                    let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+                    let status = headers.iter().find(|(key, _)| *key == "X-Test-Status").map(|(_, value)| value.as_str()).unwrap_or("200 OK");
+                    let extra: String = headers.iter().filter(|(key, _)| *key != "X-Test-Status").map(|(k, v)| format!("{k}: {v}\r\n")).collect();
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{reply}",
                         reply.len()
                     );
                     let _ = socket.write_all(response.as_bytes()).await;
@@ -817,7 +972,12 @@ pub(super) mod tests {
         let seen = calls.clone();
         let address = serve(move |path, body| {
             if path.ends_with("/model-requests/admit") {
+                let previous_admissions = seen.lock().unwrap().iter().filter(|(name, _)| name == "admit_model_request").count();
+                let deny_second = previous_admissions == 1 && seen.lock().unwrap().iter().any(|(name, value)| name == "test_deny_second_admission" && value == &json!(true));
                 seen.lock().unwrap().push(("admit_model_request".into(), body.clone()));
+                if deny_second {
+                    return ("application/json", vec![("X-Test-Status", "429 Too Many Requests".to_owned())], json!({"code": "token_budget", "retry_at": "2030-01-01T00:00:00Z"}).to_string());
+                }
                 let request_key = body.get("request_key").cloned().unwrap_or(Value::Null);
                 return ("application/json", vec![], json!({
                     "request_id": "request-1",
@@ -861,6 +1021,20 @@ pub(super) mod tests {
                             Ok(turns) => json!({"structuredContent": {"turns": turns.clone()}}),
                             Err(()) => json!({"isError": true, "content": [{"type": "text", "text": "history is down"}]}),
                         },
+                        "get_explore_context" => {
+                            let recorded = seen.lock().unwrap().clone();
+                            if let Some((_, context)) = recorded.iter().find(|(name, _)| name == "test_resume_context") {
+                                json!({"structuredContent": context.clone()})
+                            } else if let Some((_, checkpoint)) = recorded.iter().rev().find(|(name, _)| name == "create_checkpoint") {
+                                json!({"structuredContent": {
+                                    "task_id": "task-1", "published_result": null,
+                                    "resume_checkpoint": {"id": "checkpoint-budget", "run_id": "run-1", "manifest": checkpoint["manifest"], "artifacts": checkpoint["artifacts"]}
+                                }})
+                            } else {
+                                json!({"structuredContent": {"task_id": "task-1", "resume_checkpoint": null, "published_result": null}})
+                            }
+                        },
+                        "create_checkpoint" => json!({"structuredContent": {"id": "checkpoint-budget"}}),
                         "publish_explore_result" if publish_fails => json!({"isError": true, "content": [{"type": "text", "text": "this run is not answering a conversation question"}]}),
                         _ => json!({"structuredContent": {}}),
                     }
@@ -985,6 +1159,108 @@ pub(super) mod tests {
         assert_eq!(end["status"], "completed");
         assert_eq!(end["outcome"], "explore_answered");
         assert_eq!(events.iter().find(|e| e["event"] == "finished").unwrap()["outcome"], "explore_answered");
+    }
+
+    #[tokio::test]
+    async fn cold_explore_continuation_restores_tool_results_without_repeating_search() {
+        let source = ExploreSource { tool: "semantic_search_files".into(), kind: "file".into(), reference: "src/lib.rs".into(), revision: Some("blob-1".into()) };
+        let prior_arguments = json!({"repo_id": "repo-1", "query": "conversation events"});
+        let state = ExploreLoopCheckpoint {
+            schema_version: EXPLORE_CHECKPOINT_VERSION,
+            messages: vec![
+                json!({"role": "system", "content": "read only"}),
+                json!({"role": "user", "content": "where are conversation events stored?"}),
+                json!({"role": "assistant", "content": null, "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "mcp__semantic_search_files", "arguments": "{\\\"query\\\":\\\"conversation events\\\"}"}}]}),
+                json!({"role": "tool", "tool_call_id": "call_0", "content": "src/lib.rs: conversation events"}),
+            ],
+            completed_round: 1,
+            sources: vec![source],
+            tool_calls: 1,
+            successful_tool_calls: 1,
+            argument_validation_failures: 0,
+            nudged: false,
+            asked_to_conclude: false,
+            repaired: false,
+            corrected_tool_call: false,
+            last_platform_refusal: None,
+            asked_to_search_after_refusal: false,
+            made_calls: vec![ExploreCallRecord { name: "mcp__semantic_search_files".into(), arguments: prior_arguments, error: None }],
+            trace: vec![ExploreTrace { round: 1, name: "semantic_search_files".into(), arguments: json!({"repo_id": "repo-1", "query": "conversation events"}), ok: true, error: None, sources: 1 }],
+        };
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let context = json!({
+            "task_id": "task-1",
+            "resume_checkpoint": {
+                "id": "checkpoint-1", "run_id": "run-1",
+                "manifest": {"kind": "explore-loop", "schema_version": EXPLORE_CHECKPOINT_VERSION},
+                "artifacts": [{"path": "explore/state.json", "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes)}]
+            },
+            "published_result": null
+        });
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        calls.lock().unwrap().push(("test_resume_context".into(), context));
+        let (model, requests) = mock_model(vec![Ok("Conversation events are stored in src/lib.rs.")]).await;
+        let mut config = explore_config(model, mcp);
+        config.agent_run_id = "run-2".into();
+
+        let (result, events) = run_explore(config).await;
+        result.unwrap();
+
+        assert_eq!(events.iter().find(|event| event["event"] == "checkpoint_restored").unwrap()["from_run_id"], "run-1");
+        assert!(requests.lock().unwrap()[0]["messages"].as_array().unwrap().iter().any(|message| message["content"].as_str().is_some_and(|text| text.contains("src/lib.rs: conversation events"))));
+        assert!(!calls.lock().unwrap().iter().any(|(name, _)| name == "semantic_search_files"), "a completed search must not be repeated after continuation");
+        assert_eq!(events.iter().find(|event| event["event"] == "explore_answer").unwrap()["grounded"], true);
+    }
+
+    #[tokio::test]
+    async fn deployment_budget_refusal_checkpoints_explore_before_cold_resume() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "src/lib.rs", "blob_oid": "blob-budget", "distance": 0.1}])).await;
+        calls.lock().unwrap().push(("test_deny_second_admission".into(), json!(true)));
+        let (first_model, first_requests) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "conversation events"})))]).await;
+        let mut first_config = explore_config(first_model, mcp);
+        first_config.platform_token = "platform-secret-marker".into();
+        first_config.model_api_key = "model-secret-marker".into();
+        let (first_result, _) = run_explore(first_config).await;
+        let error = first_result.unwrap_err();
+        assert!(error.to_string().contains("token_budget"), "the server's deployment budget refusal is preserved: {error:#}");
+        assert_eq!(first_requests.lock().unwrap().len(), 1, "the denied second request never reaches the model endpoint");
+        assert!(!calls.lock().unwrap().iter().any(|(name, _)| name == "publish_explore_result"), "a budget wait is not published as an answer");
+
+        let checkpoint = calls.lock().unwrap().iter().rev().find(|(name, _)| name == "create_checkpoint").unwrap().1.clone();
+        assert_eq!(checkpoint["manifest"]["next_step"], "deployment budget recheck at 2030-01-01T00:00:00Z");
+        let state_bytes = base64::engine::general_purpose::STANDARD.decode(checkpoint["artifacts"][0]["content_base64"].as_str().unwrap()).unwrap();
+        let state_text = String::from_utf8(state_bytes).unwrap();
+        assert!(state_text.contains("src/lib.rs") && state_text.contains("conversation events"), "the search result and request survive: {state_text}");
+        assert!(!state_text.contains("platform-secret-marker") && !state_text.contains("model-secret-marker"), "credentials are not serialized into recovery state");
+
+        let (second_model, second_requests) = mock_model(vec![Ok("Conversation events are stored in src/lib.rs.")]).await;
+        let mut second_config = explore_config(second_model, mcp);
+        second_config.agent_run_id = "run-2".into();
+        let (second_result, events) = run_explore(second_config).await;
+        second_result.unwrap();
+        assert_eq!(second_requests.lock().unwrap().len(), 1);
+        assert_eq!(events.iter().find(|event| event["event"] == "checkpoint_restored").unwrap()["from_run_id"], "run-1");
+        assert_eq!(calls.lock().unwrap().iter().filter(|(name, _)| name == "semantic_search_files").count(), 1, "continuation uses the saved search result instead of paying for another one");
+        assert_eq!(calls.lock().unwrap().iter().filter(|(name, _)| name == "publish_explore_result").count(), 1, "only the resumed completed answer is published");
+    }
+
+    #[tokio::test]
+    async fn cold_explore_continuation_does_not_republish_an_existing_answer() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        calls.lock().unwrap().push(("test_resume_context".into(), json!({
+            "task_id": "task-1", "resume_checkpoint": null,
+            "published_result": {"answer": "Already published", "grounded": true, "run_id": "run-1", "sources": []}
+        })));
+        let (model, requests) = mock_model(vec![Ok("This reply must never be requested.")]).await;
+        let mut config = explore_config(model, mcp);
+        config.agent_run_id = "run-2".into();
+
+        let (result, events) = run_explore(config).await;
+        result.unwrap();
+
+        assert!(requests.lock().unwrap().is_empty(), "the already published answer ends continuation before paid model admission");
+        assert!(!calls.lock().unwrap().iter().any(|(name, _)| name == "publish_explore_result"), "the same answer must not be published again");
+        assert_eq!(events.iter().find(|event| event["event"] == "finished").unwrap()["outcome"], "explore_answered");
     }
 
     #[tokio::test]

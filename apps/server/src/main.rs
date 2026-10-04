@@ -7676,6 +7676,26 @@ rules:
         let stray_run_id = Uuid::parse_str(stray["result"]["structuredContent"]["id"].as_str().unwrap()).unwrap();
         let stray_grant = format!("Bearer {}", stray["result"]["structuredContent"]["grant_token"].as_str().unwrap());
 
+        macro_rules! recovery {
+            ($grant:expr, $run:expr) => {{
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some($grant), "get_explore_context", serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": $run })).await
+            }};
+        }
+        let before = recovery!(&grant, run_id);
+        assert_eq!(before["result"]["structuredContent"]["task_id"], task_id.to_string(), "the explore run resolves its linked question: {before}");
+        assert!(before["result"]["structuredContent"]["resume_checkpoint"].is_null());
+        assert!(before["result"]["structuredContent"]["published_result"].is_null());
+        let saved = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&grant), "create_checkpoint", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "run_id": run_id, "task_id": task_id, "schema_version": 1,
+            "manifest": { "kind": "explore-loop", "schema_version": 1, "next_step": "deployment budget wait", "explore": { "completed_round": 1 } },
+            "artifacts": [{ "path": "explore/state.json", "content_base64": "eyJzY2hlbWFfdmVyc2lvbiI6MX0=", "content_type": "application/json", "required": true }]
+        })).await;
+        assert!(saved["result"]["structuredContent"]["id"].is_string(), "the linked explore run can persist a recovery checkpoint: {saved}");
+        let resumed = recovery!(&grant, run_id);
+        assert_eq!(resumed["result"]["structuredContent"]["resume_checkpoint"]["manifest"]["kind"], "explore-loop", "the real checkpoint endpoint returns the published manifest: {resumed}");
+        assert_eq!(resumed["result"]["structuredContent"]["resume_checkpoint"]["artifacts"][0]["content_base64"], "eyJzY2hlbWFfdmVyc2lvbiI6MX0=", "the blob-backed artifact round-trips: {resumed}");
+
         let publish = |run: Uuid| serde_json::json!({
             "repo_id": repo_id.as_uuid(),
             "agent_run_id": run,
@@ -7700,6 +7720,15 @@ rules:
         assert_eq!(events[3]["payload"]["text"], "It is defined in crates/metadata/src/conversation.rs.");
         assert_eq!(events[3]["payload"]["role"], "agent");
         assert_eq!(events[3]["payload"]["agent_run_id"], run_id.to_string());
+        let published_context = recovery!(&grant, run_id);
+        assert_eq!(published_context["result"]["structuredContent"]["published_result"]["answer"], "It is defined in crates/metadata/src/conversation.rs.", "the run sees the answer it already published: {published_context}");
+
+        let child = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "explore-resume", "agent_task_id": task_id, "repository_change_id": change_id, "parent_run_id": run_id })).await;
+        let child_run_id = Uuid::parse_str(child["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("create child run failed: {child}"))).unwrap();
+        let child_grant = format!("Bearer {}", child["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+        let child_context = recovery!(&child_grant, child_run_id);
+        assert_eq!(child_context["result"]["structuredContent"]["resume_checkpoint"]["manifest"]["kind"], "explore-loop", "a continuation can restore its ancestor's checkpoint: {child_context}");
+        assert_eq!(child_context["result"]["structuredContent"]["published_result"]["answer"], "It is defined in crates/metadata/src/conversation.rs.", "a continuation sees an ancestor's published answer and can avoid publishing twice: {child_context}");
 
         // The other conversation got nothing.
         let (_, other) = get_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{bystander_id}/events", repo_id.as_uuid())).await;
