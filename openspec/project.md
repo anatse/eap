@@ -250,6 +250,17 @@ capability `agent-coding-iteration`: ожидание лимита модели 
 Решения MLC1–MLC5 приняты пользователем. На него опираются задачи 3.1, 3.4, 3.5
 `model-deployment-token-budget`.
 
+### Продуктовый AI-процесс — постановка 04.10.2026
+
+Новый change [ai-product-lifecycle-workbench](changes/ai-product-lifecycle-workbench/proposal.md)
+развивает интеграцию `ai-programming-lifecycle` и раскрывает `agent-coding-iteration`
+в общем процессе Discovery/Delivery. V1: контракт определения, просмотрщик и
+запуск/пауза/продолжение/отмена; согласования на существующих страницах.
+V2: визуальный редактор того же контракта. Каждый execution сохраняет свою версию.
+Это постановка для ревью, не заявление о готовности; открытые задачи ACI/MVP
+и их доказательства остаются самостоятельными. Порядок — [tasks.md](changes/ai-product-lifecycle-workbench/tasks.md),
+решения и границы — [design.md](changes/ai-product-lifecycle-workbench/design.md).
+
 ### Audit & Improvements — аудит 26.09.2026
 
 Предложение [audit-improvements](changes/audit-improvements/proposal.md)
