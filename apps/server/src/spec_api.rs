@@ -103,7 +103,7 @@ use axum::{
 use common::{Error, OrgId, RepoId};
 use metadata::SystemRepositoryRole;
 use serde::{Deserialize, Serialize};
-use spec::{validate_allocation_count, validate_allocation_prefix, FindingKind, SpecScope, StoredProductProcessExecution, StoredSpecs};
+use spec::{validate_allocation_count, validate_allocation_prefix, FindingKind, ProductProcessDiscoveryOutcome, ProductProcessDiscoverySource, SpecScope, StoredProductProcessExecution, StoredSpecs};
 use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
@@ -816,6 +816,139 @@ pub async fn list_product_process_executions(State(state): State<AppState>, head
     }
     match state.spec.list_product_process_executions(repo_id, change_id).await {
         Ok(executions) => Json::<Vec<StoredProductProcessExecution>>(executions).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordProductProcessDiscoveryResultRequest {
+    pub stage_id: String,
+    pub output: String,
+    pub outcome: ProductProcessDiscoveryOutcome,
+    pub summary: String,
+    pub reason: Option<String>,
+    pub intent_sha: String,
+    pub spec_sha: String,
+    pub sources: Vec<ProductProcessDiscoverySource>,
+}
+
+fn is_full_git_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Records a typed Discovery result against a pinned execution and verifies
+/// every source reference resolves inside the owning repository.
+pub async fn record_product_process_discovery_result(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_uuid, change_id, execution_id)): Path<(Uuid, Uuid, Uuid)>,
+    Json(request): Json<RecordProductProcessDiscoveryResultRequest>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await {
+        return authn::forbidden(error);
+    }
+    if !is_full_git_sha(&request.intent_sha) || !is_full_git_sha(&request.spec_sha) {
+        return error_response(Error::InvalidInput("intent_sha and spec_sha must be full lowercase Git object IDs".into()));
+    }
+    let mut conversation_version_found = false;
+    for source in &request.sources {
+        match source {
+            ProductProcessDiscoverySource::GitDocument { sha, path } => {
+                if !is_full_git_sha(sha)
+                    || path.is_empty()
+                    || path.starts_with('/')
+                    || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+                {
+                    return error_response(Error::InvalidInput("Git document source must use a full commit SHA and a repository-relative file path".into()));
+                }
+                let oid = match common::Oid::new(sha.clone()) {
+                    Ok(oid) => oid,
+                    Err(error) => return error_response(error),
+                };
+                match state.git_backend.read_blob_at_path(repo_id, oid, path).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return error_response(Error::InvalidInput("Git document source does not exist at the specified SHA".into())),
+                    Err(error) => {
+                        tracing::error!(error = %error, repo_id = %repo_id, sha, path, "failed to verify Discovery Git document source");
+                        return error_response(Error::Other("failed to verify Git document source".into()));
+                    }
+                }
+            }
+            ProductProcessDiscoverySource::ConversationEvent { session_id, event_id } => {
+                let version: Option<(Option<String>, Option<String>)> = match sqlx::query_as(
+                    "SELECT cs.intent_sha, cs.spec_sha FROM conversation_session cs
+                     JOIN conversation_event ce ON ce.session_id = cs.id
+                     WHERE cs.id = $1 AND ce.id = $2 AND cs.repo_id = $3",
+                )
+                .bind(session_id)
+                .bind(event_id)
+                .bind(repo_id.as_uuid())
+                .fetch_optional(&state.db_pool)
+                .await
+                {
+                    Ok(row) => row,
+                    Err(error) => {
+                        tracing::error!(error = %error, "failed to verify Discovery conversation event");
+                        return error_response(Error::Other("failed to verify conversation source".into()));
+                    }
+                };
+                let Some((Some(intent_sha), Some(spec_sha))) = version else {
+                    return error_response(Error::InvalidInput("conversation event must belong to this repository and have pinned intent/spec versions".into()));
+                };
+                if intent_sha != request.intent_sha || spec_sha != request.spec_sha {
+                    return error_response(Error::InvalidInput("Discovery intent/spec versions must match the linked conversation".into()));
+                }
+                conversation_version_found = true;
+            }
+            ProductProcessDiscoverySource::DevVerification { session_id } => {
+                let exists: Result<bool, sqlx::Error> = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                       SELECT 1 FROM dev_verification_session d
+                       JOIN spec_execution_plan p ON p.id = d.execution_plan_id
+                       JOIN repository_change rc ON rc.spec_change_id = p.spec_change_id AND rc.repo_id = d.repo_id
+                       WHERE d.id = $1 AND d.repo_id = $2 AND rc.id = $3
+                     )",
+                )
+                .bind(session_id)
+                .bind(repo_id.as_uuid())
+                .bind(change_id)
+                .fetch_one(&state.db_pool)
+                .await;
+                match exists {
+                    Ok(true) => {}
+                    Ok(false) => return error_response(Error::InvalidInput("Dev verification evidence does not belong to this repository".into())),
+                    Err(error) => {
+                        tracing::error!(error = %error, "failed to verify Discovery Dev evidence");
+                        return error_response(Error::Other("failed to verify Dev evidence source".into()));
+                    }
+                }
+            }
+        }
+    }
+    if !conversation_version_found {
+        return error_response(Error::InvalidInput("Discovery result must link a conversation event carrying its intent/spec versions".into()));
+    }
+    match state.spec.record_product_process_discovery_result(
+        repo_id,
+        change_id,
+        execution_id,
+        &request.stage_id,
+        &request.output,
+        request.outcome,
+        &request.summary,
+        request.reason.as_deref(),
+        &request.intent_sha,
+        &request.spec_sha,
+        &request.sources,
+        &claims.subject,
+    ).await {
+        Ok(result) => (StatusCode::CREATED, Json(result)).into_response(),
         Err(error) => error_response(error),
     }
 }

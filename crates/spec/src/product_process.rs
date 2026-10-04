@@ -7,6 +7,7 @@ use metadata::Role;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
+use uuid::Uuid;
 
 pub const MAX_PRODUCT_PROCESS_BYTES: usize = 64 * 1024;
 
@@ -127,6 +128,40 @@ pub struct ProductProcessError(String);
 pub struct ParsedProductProcess {
     pub definition: ProductProcessDefinition,
     pub content_sha: String,
+}
+
+/// A typed link to a durable source supporting one Discovery output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProductProcessDiscoverySource {
+    GitDocument { sha: String, path: String },
+    ConversationEvent { session_id: Uuid, event_id: Uuid },
+    DevVerification { session_id: Uuid },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProductProcessDiscoveryOutcome {
+    Positive,
+    Negative,
+    Unknown,
+}
+
+/// One append-only result for a declared output of a Discovery stage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductProcessDiscoveryResult {
+    pub id: Uuid,
+    pub execution_id: Uuid,
+    pub stage_id: String,
+    pub output: String,
+    pub outcome: ProductProcessDiscoveryOutcome,
+    pub summary: String,
+    pub reason: Option<String>,
+    pub intent_sha: String,
+    pub spec_sha: String,
+    pub sources: Vec<ProductProcessDiscoverySource>,
+    pub recorded_by: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Parses one real process document and validates its references and graph.
