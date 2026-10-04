@@ -2859,6 +2859,41 @@ export async function getProductProcesses(repoId: string): Promise<ProductProces
   return (await res.json()) as ProductProcessDefinition[];
 }
 
+export interface ProductProcessExecution {
+  id: string;
+  repo_id: string;
+  repository_change_id: string;
+  process_slug: string;
+  definition_sha: string;
+  content_sha: string;
+  schema_version: number;
+  definition: ProductProcessDefinition["document"];
+  current_stage_id: string;
+  status: string;
+  revision: number;
+  started_by: string;
+  created_at: string;
+}
+
+export async function listProductProcessExecutions(repoId: string, changeId: string): Promise<ProductProcessExecution[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/changes/${changeId}/product-process-executions`), "GET product-process executions");
+  return (await res.json()) as ProductProcessExecution[];
+}
+
+export async function startProductProcessExecution(
+  repoId: string,
+  changeId: string,
+  processSlug: string,
+  idempotencyKey: string,
+): Promise<ProductProcessExecution> {
+  const res = await apiMutate(`/repos/${repoId}/changes/${changeId}/product-process-executions`, "POST", {
+    process_slug: processSlug,
+    idempotency_key: idempotencyKey,
+  });
+  await expectOk(res, "POST product-process execution");
+  return (await res.json()) as ProductProcessExecution;
+}
+
 export async function getSpecStatus(repoId: string): Promise<SpecStatusInfo> {
   const res = await apiFetch(`/repos/${repoId}/spec/status`);
   await expectOk(res, "GET spec status");

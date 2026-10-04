@@ -345,6 +345,24 @@ pub struct StoredProcessDefinition {
     pub document: serde_json::Value,
 }
 
+/// One durable launch, pinned to the exact definition imported from Git.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoredProductProcessExecution {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub process_slug: String,
+    pub definition_sha: String,
+    pub content_sha: String,
+    pub schema_version: i32,
+    pub definition: serde_json::Value,
+    pub current_stage_id: String,
+    pub status: String,
+    pub revision: i64,
+    pub started_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// The full stored projection for one repo's spec tree, as
 /// [`SpecStore::get_specs`] read it back — `spec_source`'s own metadata
 /// plus the reconstructed capabilities and findings. A caller (9a-5's own
@@ -393,6 +411,55 @@ type CapabilityRow = (Uuid, String, Option<String>, Option<String>, i32);
 type RequirementRow = (Uuid, Uuid, String, bool, String, String, i32);
 type ScenarioRow = (Uuid, String, String, i32);
 type ExecutionPlanRow = (Uuid, Uuid, Uuid, String, String, String, DateTime<Utc>);
+type ProductProcessExecutionRow = (Uuid, Uuid, Uuid, String, String, String, i32, serde_json::Value, String, String, i64, String, DateTime<Utc>);
+
+impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
+    fn from(row: ProductProcessExecutionRow) -> Self {
+        Self {
+            id: row.0,
+            repo_id: row.1,
+            repository_change_id: row.2,
+            process_slug: row.3,
+            definition_sha: row.4,
+            content_sha: row.5,
+            schema_version: row.6,
+            definition: row.7,
+            current_stage_id: row.8,
+            status: row.9,
+            revision: row.10,
+            started_by: row.11,
+            created_at: row.12,
+        }
+    }
+}
+
+const PRODUCT_PROCESS_EXECUTION_BY_KEY_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 AND idempotency_key = $3";
+const PRODUCT_PROCESS_EXECUTION_BY_ID_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at FROM product_process_execution WHERE id = $1";
+
+async fn load_product_process_execution(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: RepoId,
+    repository_change_id: Uuid,
+    idempotency_key: &str,
+) -> Result<Option<StoredProductProcessExecution>> {
+    sqlx::query_as::<_, ProductProcessExecutionRow>(PRODUCT_PROCESS_EXECUTION_BY_KEY_QUERY)
+        .bind(repo_id.as_uuid())
+        .bind(repository_change_id)
+        .bind(idempotency_key)
+        .fetch_optional(&mut **tx)
+        .await
+        .map(|row| row.map(Into::into))
+        .map_err(|error| Error::Other(format!("failed to read idempotent product-process execution: {error}")))
+}
+
+async fn load_product_process_execution_by_id(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, id: Uuid) -> Result<StoredProductProcessExecution> {
+    sqlx::query_as::<_, ProductProcessExecutionRow>(PRODUCT_PROCESS_EXECUTION_BY_ID_QUERY)
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+        .map(Into::into)
+        .map_err(|error| Error::Other(format!("failed to read created product-process execution: {error}")))
+}
 
 #[derive(Clone)]
 pub struct SpecStore {
@@ -431,6 +498,107 @@ impl SpecStore {
             .into_iter()
             .map(|(slug, schema_version, source_sha, content_sha, document)| StoredProcessDefinition { slug, schema_version, source_sha, content_sha, document })
             .collect())
+    }
+
+    /// Starts a process for a repository change, or returns the original
+    /// launch when the same idempotency key is retried. The definition is
+    /// copied into the execution so a later Git import cannot retarget it.
+    pub async fn start_product_process_execution(
+        &self,
+        repo_id: RepoId,
+        repository_change_id: Uuid,
+        process_slug: &str,
+        idempotency_key: &str,
+        started_by: &str,
+    ) -> Result<(StoredProductProcessExecution, bool)> {
+        let idempotency_key = idempotency_key.trim();
+        if idempotency_key.is_empty() || idempotency_key.len() > 200 {
+            return Err(Error::InvalidInput("idempotency_key must contain 1 to 200 bytes".into()));
+        }
+        if process_slug.trim().is_empty() || started_by.trim().is_empty() {
+            return Err(Error::InvalidInput("process_slug and started_by must not be empty".into()));
+        }
+
+        let mut tx = self.db_pool.begin().await.map_err(|error| Error::Other(format!("failed to begin product-process execution: {error}")))?;
+        if let Some(existing) = load_product_process_execution(&mut tx, repo_id, repository_change_id, idempotency_key).await? {
+            if existing.process_slug != process_slug {
+                return Err(Error::Conflict("idempotency_key was already used for a different product process".into()));
+            }
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to finish product-process execution retry: {error}")))?;
+            return Ok((existing, false));
+        }
+
+        let definition: Option<(String, String, i32, serde_json::Value)> = sqlx::query_as(
+            "SELECT d.source_sha, d.content_sha, d.schema_version, d.document
+             FROM spec_process_definition d
+             JOIN repository_change rc ON rc.repo_id = d.repo_id
+             WHERE rc.id = $1 AND rc.repo_id = $2 AND d.slug = $3
+             FOR SHARE OF d",
+        )
+        .bind(repository_change_id)
+        .bind(repo_id.as_uuid())
+        .bind(process_slug)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read the published product-process definition: {error}")))?;
+        let Some((definition_sha, content_sha, schema_version, document)) = definition else {
+            return Err(Error::NotFound("repository change or published product process not found".into()));
+        };
+        let current_stage_id = document
+            .get("entry_stage")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::Other("published product-process definition has no entry_stage".into()))?
+            .to_owned();
+        let inserted: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO product_process_execution
+                (id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, idempotency_key, started_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (repository_change_id, idempotency_key) DO NOTHING
+             RETURNING id",
+        )
+        .bind(Uuid::new_v4())
+        .bind(repo_id.as_uuid())
+        .bind(repository_change_id)
+        .bind(process_slug)
+        .bind(&definition_sha)
+        .bind(&content_sha)
+        .bind(schema_version)
+        .bind(&document)
+        .bind(&current_stage_id)
+        .bind(idempotency_key)
+        .bind(started_by)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to create product-process execution: {error}")))?;
+
+        let (execution, created) = match inserted {
+            Some(id) => (load_product_process_execution_by_id(&mut tx, id).await?, true),
+            None => {
+                let existing = load_product_process_execution(&mut tx, repo_id, repository_change_id, idempotency_key)
+                    .await?
+                    .ok_or_else(|| Error::Other("idempotent product-process execution disappeared".into()))?;
+                if existing.process_slug != process_slug {
+                    return Err(Error::Conflict("idempotency_key was already used for a different product process".into()));
+                }
+                (existing, false)
+            }
+        };
+        tx.commit().await.map_err(|error| Error::Other(format!("failed to commit product-process execution: {error}")))?;
+        Ok((execution, created))
+    }
+
+    /// Lists launches for exactly one repository change.
+    pub async fn list_product_process_executions(&self, repo_id: RepoId, repository_change_id: Uuid) -> Result<Vec<StoredProductProcessExecution>> {
+        let rows = sqlx::query_as::<_, ProductProcessExecutionRow>(
+            "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at
+             FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 ORDER BY created_at, id",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(repository_change_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to list product-process executions: {error}")))?;
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 
     /// Reconciles the current product-process projection from one Git tree.

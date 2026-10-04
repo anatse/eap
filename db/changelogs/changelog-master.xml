@@ -191,4 +191,5 @@
     <include file="0174-managed-job-intent-budget-wait.sql" relativeToChangelogFile="true"/>
     <include file="0175-model-deployment-pause.sql" relativeToChangelogFile="true"/>
     <include file="0176-product-process-projection.sql" relativeToChangelogFile="true"/>
+    <include file="0177-product-process-execution.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

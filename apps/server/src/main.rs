@@ -1579,6 +1579,10 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/spec", get(spec_api::get_spec))
         // Product-process definitions are read from the Git importer projection.
         .route("/repos/{id}/product-processes", get(spec_api::get_product_processes))
+        .route(
+            "/repos/{id}/changes/{change_id}/product-process-executions",
+            get(spec_api::list_product_process_executions).post(spec_api::start_product_process_execution),
+        )
         // add-working-agreement-tool 1.5: this repository's own working
         // agreement (openspec/config.yaml), same source as the
         // get_working_agreement MCP tool.
@@ -2022,6 +2026,120 @@ mod tests {
         assert_eq!(body[0]["document"]["stages"][0]["track"], "discovery");
         assert_eq!(body[0]["document"]["stages"][4]["track"], "delivery");
         assert_eq!(body[0]["document"]["transitions"][0]["condition"], "always");
+    }
+
+    #[tokio::test]
+    async fn product_process_start_is_idempotent_and_keeps_the_published_version() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let (repo_id, bare_path) = create_test_repo(&state, &format!("product-process-start-{}", Uuid::new_v4())).await;
+        let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let work = tempfile::tempdir().unwrap();
+        let work_path = work.path().to_string_lossy().to_string();
+        run_git(&["init", "--initial-branch=main"], &work_path).await;
+        run_git(&["config", "user.email", "product-process@example.test"], &work_path).await;
+        run_git(&["config", "user.name", "Product Process Test"], &work_path).await;
+        let process_path = work.path().join("openspec/processes/ai-product-lifecycle.yaml");
+        std::fs::create_dir_all(process_path.parent().unwrap()).unwrap();
+        std::fs::write(&process_path, process).unwrap();
+        run_git(&["add", "-A"], &work_path).await;
+        run_git(&["commit", "-m", "publish product process"], &work_path).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "HEAD:refs/heads/main"], &work_path).await;
+        let source_sha = rev_parse(&work_path, "HEAD").await;
+        let importer = spec_import::SpecImportDeps {
+            git_backend: state.git_backend.clone(),
+            system_repositories: state.system_repositories.clone(),
+            store: (*state.spec).clone(),
+        };
+        let first_import = serde_json::to_vec(&events::RepositoryUpdated {
+            repo: repo_id.to_string(),
+            r#ref: "refs/heads/main".into(),
+            old: "0".repeat(40),
+            new: source_sha.clone(),
+        })
+        .unwrap();
+        assert!(matches!(spec_import::import(&importer, &first_import).await, dlq::HandlerOutcome::Handled));
+        let projected = state.spec.get_process_definitions(repo_id).await.unwrap();
+        let first_content_sha = projected[0].content_sha.clone();
+        let change = state.spec.ensure_operations_change(repo_id).await.unwrap();
+
+        let auth = authenticated_as(&state.db_pool, "alice").await;
+        let mcp_pat = auth::pat::create(&state.db_pool, "alice", "product process MCP test", None).await.unwrap();
+        let mcp_bearer = format!("Bearer {}", mcp_pat.token);
+        let app = build_app(state.clone());
+        let endpoint = format!("/repos/{}/changes/{}/product-process-executions", repo_id.as_uuid(), change.id);
+        let request = serde_json::json!({"process_slug": "ai-product-lifecycle", "idempotency_key": "start-process-once"});
+        let (status, first) = post_json_as(&app, Some(&auth), &endpoint, request.clone()).await;
+
+        assert_eq!(status, StatusCode::CREATED, "the real process document should start for its repository change: {first}");
+        assert_eq!(first["repo_id"], repo_id.as_uuid().to_string());
+        assert_eq!(first["repository_change_id"], change.id.to_string());
+        assert_eq!(first["definition_sha"], source_sha);
+        assert_eq!(first["content_sha"], first_content_sha);
+
+        let newer_process = process.replace("name: Жизненный цикл AI-продукта", "name: Новая публикация продуктового процесса");
+        std::fs::write(&process_path, newer_process).unwrap();
+        run_git(&["add", "-A"], &work_path).await;
+        run_git(&["commit", "-m", "republish product process"], &work_path).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "HEAD:refs/heads/main"], &work_path).await;
+        let newer_source_sha = rev_parse(&work_path, "HEAD").await;
+        let second_import = serde_json::to_vec(&events::RepositoryUpdated {
+            repo: repo_id.to_string(),
+            r#ref: "refs/heads/main".into(),
+            old: source_sha.clone(),
+            new: newer_source_sha.clone(),
+        })
+        .unwrap();
+        assert!(matches!(spec_import::import(&importer, &second_import).await, dlq::HandlerOutcome::Handled));
+        let republished = state.spec.get_process_definitions(repo_id).await.unwrap();
+        let newer_content_sha = republished[0].content_sha.clone();
+
+        let (retry_status, retry) = post_json_as(&app, Some(&auth), &endpoint, request.clone()).await;
+        assert_eq!(retry_status, StatusCode::OK, "repeating a launch key must return its original execution: {retry}");
+        assert_eq!(retry["id"], first["id"]);
+        assert_eq!(retry["definition_sha"], source_sha, "publishing a new definition must not retarget an existing execution");
+        assert_eq!(retry["content_sha"], first_content_sha);
+
+        let (next_status, next) = post_json_as(
+            &app,
+            Some(&auth),
+            &endpoint,
+            serde_json::json!({"process_slug": "ai-product-lifecycle", "idempotency_key": "start-process-next"}),
+        )
+        .await;
+        assert_eq!(next_status, StatusCode::CREATED, "a fresh launch must use the current published version: {next}");
+        assert_ne!(next["id"], first["id"]);
+        assert_eq!(next["definition_sha"], newer_source_sha);
+        assert_eq!(next["content_sha"], newer_content_sha);
+
+        let (list_status, listed) = get_json_as(&app, Some(&auth), &endpoint).await;
+        assert_eq!(list_status, StatusCode::OK);
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+
+        let mcp_session = mcp_initialize(&app).await;
+        let mcp_args = serde_json::json!({
+            "repo_id": repo_id.as_uuid(),
+            "repository_change_id": change.id,
+            "process_slug": "ai-product-lifecycle",
+            "idempotency_key": "mcp-process-start-once",
+        });
+        let mcp_first = mcp_call_tool(&app, &mcp_session, Some(&mcp_bearer), "start_product_process_execution", mcp_args.clone()).await;
+        let mcp_execution = &mcp_first["result"]["structuredContent"]["execution"];
+        assert!(!mcp_execution.is_null(), "MCP should expose the durable execution: {mcp_first}");
+        assert_eq!(mcp_execution["definition_sha"], newer_source_sha);
+        assert_eq!(mcp_first["result"]["structuredContent"]["created"], true);
+        let mcp_retry = mcp_call_tool(&app, &mcp_session, Some(&mcp_bearer), "start_product_process_execution", mcp_args).await;
+        assert_eq!(mcp_retry["result"]["structuredContent"]["execution"]["id"], mcp_execution["id"]);
+        assert_eq!(mcp_retry["result"]["structuredContent"]["created"], false);
+        let mcp_list = mcp_call_tool(
+            &app,
+            &mcp_session,
+            Some(&mcp_bearer),
+            "list_product_process_executions",
+            serde_json::json!({"repo_id": repo_id.as_uuid(), "repository_change_id": change.id}),
+        )
+        .await;
+        assert_eq!(mcp_list["result"]["structuredContent"]["executions"].as_array().unwrap().len(), 3);
     }
     /// P1-11: every `build_state` call site needs a `VaultTransitConfig` —
     /// none of these tests exercise `SecretStore` directly (that's
@@ -2479,6 +2597,12 @@ mod tests {
         },
         RouteSpec { method: "GET", path: "/repos/{id}/spec", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/product-processes", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/changes/{change_id}/product-process-executions", body: None },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/changes/{change_id}/product-process-executions",
+            body: Some(r#"{"process_slug":"ai-product-lifecycle","idempotency_key":"request-1"}"#),
+        },
         RouteSpec { method: "GET", path: "/repos/{id}/working-agreement", body: None },
         RouteSpec { method: "PUT", path: "/repos/{id}/working-agreement/declaration", body: Some("{}") },
         RouteSpec { method: "PUT", path: "/orgs/{id}/working-agreement/declaration", body: Some("{}") },
