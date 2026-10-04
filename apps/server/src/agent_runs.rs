@@ -1216,10 +1216,20 @@ pub async fn admit_deployment_model_request(
                 max_output_tokens,
             }),
         ).into_response(),
-        Ok(None) => (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({"code":"token_budget","message":"deployment token budget cannot admit this model request"})),
-        ).into_response(),
+        Ok(None) => {
+            // The refusal says when the budget may admit again, so the worker waits for that instead of guessing.
+            let retry_at = match (token_limit, window_seconds, max_output_tokens) {
+                (Some(limit), Some(window), Some(output)) => match crate::model_catalog::admission_retry_at(&state, deployment_id, limit, window, output).await {
+                    Ok(at) => at,
+                    Err(error) => return error_response(error),
+                },
+                _ => None,
+            };
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({"code":"token_budget","message":"deployment token budget cannot admit this model request","retry_at":retry_at})),
+            ).into_response()
+        }
         Err(error) => error_response(error),
     }
 }

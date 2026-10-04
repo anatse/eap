@@ -9313,6 +9313,9 @@ rules:
             (1, 1),
             "independent runs share an atomic reservation: first={first_body}, second={second_body}"
         );
+        // The refusal names when the budget may be re-estimated, from the window (ACI 5.1): a timestamp, not a guess.
+        let refused = if first_status == StatusCode::TOO_MANY_REQUESTS { first_body.clone() } else { second_body.clone() };
+        assert!(refused["retry_at"].as_str().is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok()), "{refused}");
         let (winner_owner, winner_path, winner_run_id, winner_repo_id, winner_key, admitted) =
             if first_status == StatusCode::CREATED {
                 (owner.clone(), path, run_id, repo_id, "explore:turn-1", first_body)
