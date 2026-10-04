@@ -258,6 +258,7 @@ fn profile_default_max_attempts() -> u32 { 3 }
 fn profile_default_escalation_depth() -> u32 { 1 }
 fn profile_default_advisor_consultations_per_attempt() -> u32 { 1 }
 fn profile_default_provider_retry_delay_seconds() -> u32 { 300 }
+fn profile_default_max_model_limit_wait_seconds() -> u32 { 172_800 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -301,6 +302,9 @@ pub struct AgentProfile {
     /// named no `Retry-After` (0: no pause). At most 3600; the platform caps it.
     #[serde(default = "profile_default_provider_retry_delay_seconds")]
     pub provider_retry_delay_seconds: u32,
+    /// REQ-ACI-025: the whole time the chain may wait on model limits (0 to 604800 s); zero: no wait.
+    #[serde(default = "profile_default_max_model_limit_wait_seconds")]
+    pub max_model_limit_wait_seconds: u32,
 }
 
 /// agent-coding-iteration REQ-ACI-018: a named, versioned sequence of
@@ -1469,7 +1473,7 @@ mod tests {
             max_attempts: 3,
             escalation_depth: 1,
             advisor_consultations_per_attempt: 1,
-            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300,
+            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         }
     }
 

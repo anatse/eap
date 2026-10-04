@@ -115,6 +115,7 @@ pub fn build_catalog(
             escalation_depth: number_or(&e.body, "escalation_depth", 1) as u32,
             advisor_consultations_per_attempt: number_or(&e.body, "advisor_consultations_per_attempt", 1) as u32,
             provider_retry_delay_seconds: number_or(&e.body, "provider_retry_delay_seconds", 300) as u32,
+            max_model_limit_wait_seconds: number_or(&e.body, "max_model_limit_wait_seconds", 172_800).min(604_800) as u32,
             process_ref: e.body.get("process_ref").and_then(Value::as_str).map(str::to_owned),
             // The profile names its advisor by slug; the feed's deployments carry the stable catalog id, as a
             // runtime's `deployment_id` does. A slug that names no deployment of the org gives no advisor.

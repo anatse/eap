@@ -29,6 +29,9 @@ pub struct RepoAgentSettings {
     pub evidence_test_command: Option<String>,
     /// The image the platform runs the task's declared checks in.
     pub validation_image: Option<String>,
+    /// REQ-ACI-025: the most hours the chain may wait on model limits; the platform takes the smaller of this and the
+    /// profile's `max_model_limit_wait_seconds`. Carried with the provider failure, not applied to the worker's own run.
+    pub max_model_limit_wait_hours: Option<u32>,
 }
 
 impl RepoAgentSettings {
@@ -78,6 +81,10 @@ impl Worker {
             if let Some(image) = settings.validation_image.filter(|image| !image.trim().is_empty()) {
                 self.config.validation_image = Some(image.trim().to_owned());
                 applied.push("validation_image");
+            }
+            if let Some(hours) = settings.max_model_limit_wait_hours {
+                self.repo_wait_limit_seconds = Some(u64::from(hours) * 3600);
+                applied.push("max_model_limit_wait_hours");
             }
         }
         if self.config.check_command.is_empty() {

@@ -588,17 +588,18 @@ pub struct ReserveManagedRetryRequest {
     /// `provider_retry_delay_seconds`); absent: [`DEFAULT_PROVIDER_RETRY_DELAY_SECONDS`].
     #[serde(default)]
     pub provider_retry_delay_seconds: Option<u32>,
+    /// The profile's `max_model_limit_wait_seconds`: the whole time the chain may wait on model limits (REQ-ACI-025).
+    /// Absent: [`DEFAULT_MODEL_LIMIT_WAIT_SECONDS`].
+    #[serde(default)]
+    pub max_model_limit_wait_seconds: Option<u32>,
 }
 
 /// How long a retry waits after a provider failure that did not say how long to wait.
 pub const DEFAULT_PROVIDER_RETRY_DELAY_SECONDS: u32 = 300;
-
-/// The longest a retry is made to wait, whatever the provider or the profile asks: a day-long `Retry-After` would
-/// park the chain out of sight; beyond this the person decides.
-const MAX_PROVIDER_RETRY_DELAY_SECONDS: i64 = 172_800;
-/// How many waits for the provider in a row a chain makes before it ends as exhausted: a provider that never
-/// comes back must not hold a task for ever. A wait is not a try of the profile, so this is its own bound.
-const MAX_CONSECUTIVE_PROVIDER_WAITS: i64 = 12;
+/// The whole time a chain may wait on model limits, when the profile names none: 48 hours (REQ-ACI-025).
+pub const DEFAULT_MODEL_LIMIT_WAIT_SECONDS: u32 = 172_800;
+/// The longest a profile may allow: 7 days. A larger value is a configuration error, not a longer wait.
+pub const MAX_MODEL_LIMIT_WAIT_SECONDS: u32 = 604_800;
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateManagedRetryRequest {
@@ -758,7 +759,7 @@ async fn reserve_retry_in_db(
     max_attempts: u32, escalation_depth: u32, escalation_profile: Option<&RetryEscalationProfile>,
     noop_is_legitimate: bool,
 ) -> Result<ReserveManagedRetryResponse, Error> {
-    reserve_retry_paused(pool, repo_id, intent_id, expected_run_id, max_attempts, escalation_depth, escalation_profile, noop_is_legitimate, DEFAULT_PROVIDER_RETRY_DELAY_SECONDS).await
+    reserve_retry_paused(pool, repo_id, intent_id, expected_run_id, max_attempts, escalation_depth, escalation_profile, noop_is_legitimate, DEFAULT_PROVIDER_RETRY_DELAY_SECONDS, DEFAULT_MODEL_LIMIT_WAIT_SECONDS).await
 }
 
 // Deliberate: the reservation takes the chain's whole decision as arguments, as `reserve_retry_in_db` does.
@@ -766,7 +767,7 @@ async fn reserve_retry_in_db(
 async fn reserve_retry_paused(
     pool: &sqlx::PgPool, repo_id: RepoId, intent_id: Uuid, expected_run_id: Uuid,
     max_attempts: u32, escalation_depth: u32, escalation_profile: Option<&RetryEscalationProfile>,
-    noop_is_legitimate: bool, provider_retry_delay_seconds: u32,
+    noop_is_legitimate: bool, provider_retry_delay_seconds: u32, model_limit_wait_seconds: u32,
 ) -> Result<ReserveManagedRetryResponse, Error> {
     if max_attempts == 0 || max_attempts > 100 { return Err(Error::InvalidInput("max_attempts must be between 1 and 100".into())); }
     if escalation_depth > 1 { return Err(Error::InvalidInput("escalation_depth must be between 0 and 1".into())); }
@@ -862,11 +863,21 @@ async fn reserve_retry_paused(
              SELECT count(*) FROM walk w WHERE EXISTS (SELECT 1 FROM agent_run_failure f WHERE f.run_id = w.run_id AND f.class = 'provider_unavailable')"
         ).bind(intent_id).bind(expected_run_id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?
     } else { 0 };
-    let waiting_for_provider = provider_failure.is_some() && waits_in_a_row <= MAX_CONSECUTIVE_PROVIDER_WAITS;
+    // REQ-ACI-025: the chain's whole wait on model limits, the sum of its reservations' own pauses. A failure of the
+    // attempt's own work does not reset it. The limit is the smaller of the profile's and the repository's
+    // (`repository_wait_limit_seconds`, from the failure); zero means the provider's failure spends a try as before.
+    let waited_seconds: i64 = sqlx::query_scalar::<_, f64>(
+        "SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (not_before - created_at)))::float8, 0) FROM managed_job_retry WHERE intent_id = $1 AND not_before IS NOT NULL"
+    ).bind(intent_id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?.round() as i64;
+    let repository_limit = provider_failure.as_ref().and_then(|data| data["repository_wait_limit_seconds"].as_i64()).filter(|seconds| *seconds >= 0);
+    let limit = repository_limit.map_or(i64::from(model_limit_wait_seconds), |seconds| seconds.min(i64::from(model_limit_wait_seconds)));
+    let remaining = (limit - waited_seconds).max(0);
+    let waiting_for_provider = provider_failure.is_some() && limit > 0 && remaining > 0;
+    let wait_spent = provider_failure.is_some() && limit > 0 && remaining == 0;
     // Two refused plans in a row end this profile's share of the chain without spending the rest.
     let next = if waiting_for_provider {
         Some((current_profile_id, current_profile_version, profile_attempt, escalation_level))
-    } else if plan_invalid_in_a_row {
+    } else if plan_invalid_in_a_row || wait_spent {
         escalation
     } else if profile_attempt < max_attempts as i32 {
         Some((current_profile_id, current_profile_version, profile_attempt + 1, escalation_level))
@@ -889,15 +900,15 @@ async fn reserve_retry_paused(
         return Ok(ReserveManagedRetryResponse { decision: NEEDS_DECOMPOSITION.into(), retry: None, blocked_task: blocked.then_some(task_id) });
     }
     let Some((next_profile_id, next_profile_version, next_profile_attempt, next_escalation)) = next else {
-        let exhausted = if provider_failure.is_some() && waits_in_a_row > MAX_CONSECUTIVE_PROVIDER_WAITS {
-            "the model provider stayed unavailable for too many waits in a row"
+        let exhausted = if wait_spent {
+            format!("the model limit wait is spent: {waited_seconds} of {limit} seconds waited for the model provider")
         } else if provider_failure.is_some() {
-            "the model provider was unavailable on the last attempt and the profile's attempt limits are exhausted"
+            "the model provider was unavailable on the last attempt and the profile's attempt limits are exhausted".to_owned()
         } else {
-            "managed retry profile attempt and escalation limits exhausted"
+            "managed retry profile attempt and escalation limits exhausted".to_owned()
         };
         sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = $3, updated_at = now() WHERE id = $1 AND repo_id = $2")
-            .bind(intent_id).bind(repo_id.as_uuid()).bind(exhausted).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            .bind(intent_id).bind(repo_id.as_uuid()).bind(&exhausted).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         if let Some(prev) = sqlx::query_scalar::<_, Uuid>("SELECT id FROM managed_job_retry WHERE intent_id = $1 AND child_run_id = $2")
             .bind(intent_id).bind(expected_run_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))? {
             sqlx::query("UPDATE managed_job_retry SET state = 'exhausted', updated_at = now() WHERE id = $1").bind(prev).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
@@ -912,12 +923,13 @@ async fn reserve_retry_paused(
     // The provider's own `Retry-After` if the failure carries one, else the profile's setting; never beyond the cap.
     // With no word from the provider the pause doubles with each wait in a row, so a limit that lasts a day is
     // outlasted by a few waits and not by a hundred short ones.
-    let pause_seconds: Option<i64> = provider_failure.map(|data| {
+    // A wait is never longer than what the chain has left of its limit.
+    let pause_seconds: Option<i64> = provider_failure.as_ref().filter(|_| waiting_for_provider).map(|data| {
         data["retry_after_seconds"].as_i64().filter(|seconds| *seconds > 0)
             .unwrap_or_else(|| i64::from(provider_retry_delay_seconds).saturating_mul(1_i64 << (waits_in_a_row - 1).clamp(0, 20)))
-            .min(MAX_PROVIDER_RETRY_DELAY_SECONDS)
+            .min(remaining)
     });
-    let waiting = pause_seconds.map(|seconds| format!("the model provider's limit is reached; this attempt starts at {} (in {seconds} seconds), wait {waits_in_a_row} of at most {MAX_CONSECUTIVE_PROVIDER_WAITS} in a row", (chrono::Utc::now() + chrono::Duration::seconds(seconds)).format("%Y-%m-%d %H:%M UTC")));
+    let waiting = pause_seconds.map(|seconds| format!("the model provider's limit is reached; this attempt starts at {} (in {seconds} seconds), {waited_seconds} of {limit} seconds of the model limit wait spent", (chrono::Utc::now() + chrono::Duration::seconds(seconds)).format("%Y-%m-%d %H:%M UTC")));
     let retry = sqlx::query_as::<_, RetryRow>(
         "INSERT INTO managed_job_retry
             (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key,
@@ -971,6 +983,7 @@ pub async fn reserve_retry(
         request.escalation_profile.as_ref(),
         noop_is_legitimate,
         request.provider_retry_delay_seconds.unwrap_or(DEFAULT_PROVIDER_RETRY_DELAY_SECONDS),
+        request.max_model_limit_wait_seconds.unwrap_or(DEFAULT_MODEL_LIMIT_WAIT_SECONDS).min(MAX_MODEL_LIMIT_WAIT_SECONDS),
     )
     .await
     {
@@ -1453,7 +1466,7 @@ mod managed_retry_tests {
             let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
             sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)").bind(parent_run_id).bind(&data).execute(&pool).await.unwrap();
 
-            let reservation = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, profile_delay).await.unwrap();
+            let reservation = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, profile_delay, 172_800).await.unwrap();
 
             let retry = reservation.retry.expect("a retry is reserved");
             let waited = seconds_until(retry.id).await.expect("the retry has a not_before");
@@ -1466,29 +1479,29 @@ mod managed_retry_tests {
         // Any other failure: no pause.
         let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
         sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'test_failed', '{}'::jsonb)").bind(parent_run_id).execute(&pool).await.unwrap();
-        let reservation = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, 300).await.unwrap();
+        let reservation = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, 300, 172_800).await.unwrap();
         assert_eq!(seconds_until(reservation.retry.unwrap().id).await, None);
         assert!(due(intent_id).await, "a failure of the attempt's own work is retried at once");
     }
 
-    /// A wait for the provider's limit is not a try of the profile: the retry stays on the same profile attempt
-    /// and never escalates, so a limit that lasts does not spend the chain. The wait grows when the provider says
-    /// nothing, a failure of the attempt's own work starts the count again, and a provider that never comes back
-    /// ends the chain after twelve waits in a row, saying so.
+    /// A wait for the provider's limit is not a try of the profile: the retry stays on the same profile attempt and
+    /// does not escalate, so a limit that lasts does not spend the chain. The pause doubles while the provider says
+    /// nothing, and the waits add up to the profile's limit (REQ-ACI-025): the last wait is what the limit has left,
+    /// and once it is spent the chain goes on to escalation or ends, saying why.
     #[tokio::test]
-    async fn a_wait_for_the_provider_is_not_a_try_of_the_profile_and_a_dead_provider_ends_the_chain() {
+    async fn a_wait_for_the_provider_is_not_a_try_of_the_profile_and_the_limit_wait_ends_the_chain() {
         let pool = test_support::ephemeral_db_pool().await;
         let (repo_id, intent_id, root_run) = fixture(&pool).await;
         let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 3 };
         let seconds_until = |retry_id: Uuid| { let pool = pool.clone(); async move { sqlx::query_scalar::<_, Option<f64>>("SELECT EXTRACT(EPOCH FROM (not_before - now()))::float8 FROM managed_job_retry WHERE id = $1").bind(retry_id).fetch_one(&pool).await.unwrap().unwrap() } };
         classify_root(&pool, root_run, "provider_unavailable").await;
 
-        // One try allowed and escalation open: waiting spends neither.
+        // Ten doubling pauses are 300 + 600 + ... + 153 600 s; the limit of 172 800 s leaves 19 500 s for the tenth.
         let mut failed_run = root_run;
         let mut pauses = Vec::new();
-        for wait in 1..=12 {
-            let reservation = reserve_retry_paused(&pool, repo_id, intent_id, failed_run, 1, 1, Some(&escalation), false, 300).await.unwrap();
-            assert_eq!(reservation.decision, "retry_reserved", "wait {wait} of 12 is allowed");
+        for wait in 1..=10 {
+            let reservation = reserve_retry_paused(&pool, repo_id, intent_id, failed_run, 1, 1, Some(&escalation), false, 300, 172_800).await.unwrap();
+            assert_eq!(reservation.decision, "retry_reserved", "wait {wait}: allowed while the limit has time left");
             let retry = reservation.retry.unwrap();
             assert_eq!((retry.profile_id.as_str(), retry.profile_attempt, retry.escalation_level), ("test-profile", 1, 0), "wait {wait}: still the first try of the same profile");
             pauses.push(seconds_until(retry.id).await.round() as i64);
@@ -1496,13 +1509,62 @@ mod managed_retry_tests {
             failed_run = retry.child_run_id;
         }
         assert_eq!(&pauses[..4], &[300, 600, 1_200, 2_400], "with no word from the provider the pause doubles: {pauses:?}");
-        assert!(pauses.iter().all(|pause| *pause <= 172_800) && pauses[10] == 172_800 && pauses[11] == 172_800, "up to the cap of 48 hours: {pauses:?}");
+        assert_eq!(pauses[9], 19_500, "the last wait is what the limit has left: {pauses:?}");
+        assert_eq!(pauses.iter().sum::<i64>(), 172_800, "the waits add up to the profile's limit");
 
-        // The thirteenth wait in a row is too many: with no other profile to go to, the chain ends and says why.
-        let result = reserve_retry_paused(&pool, repo_id, intent_id, failed_run, 1, 0, None, false, 300).await.unwrap();
+        // The limit is spent: the chain goes on to escalation, as an exhausted profile does.
+        let spent = reserve_retry_paused(&pool, repo_id, intent_id, failed_run, 1, 1, Some(&escalation), false, 300, 172_800).await.unwrap();
+        assert_eq!(spent.retry.as_ref().map(|retry| retry.profile_id.as_str()), Some("profile-b"), "escalation once the limit is spent");
+        let spent_retry = spent.retry.unwrap();
+        fail_reserved_child(&pool, repo_id, intent_id, &spent_retry, "provider_unavailable").await;
+
+        // Without an escalation the chain ends, and says why.
+        let result = reserve_retry_paused(&pool, repo_id, intent_id, spent_retry.child_run_id, 1, 1, None, false, 300, 172_800).await.unwrap();
         assert_eq!(result.decision, "exhausted");
         let last_error: Option<String> = sqlx::query_scalar("SELECT last_error FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
-        assert!(last_error.as_deref().is_some_and(|text| text.contains("too many waits in a row")), "{last_error:?}");
+        assert!(last_error.as_deref().is_some_and(|text| text.contains("model limit wait is spent")), "{last_error:?}");
+    }
+
+    /// A model limit of zero is no wait at all: the provider's failure spends a try of the profile, as it did before
+    /// the wait existed, and no pause is set.
+    #[tokio::test]
+    async fn a_zero_model_limit_spends_a_try_of_the_profile_instead_of_waiting() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        classify_root(&pool, root_run, "provider_unavailable").await;
+
+        let reservation = reserve_retry_paused(&pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 0).await.unwrap();
+
+        let retry = reservation.retry.expect("a retry is reserved");
+        assert_eq!(retry.profile_attempt, 2, "the try is spent");
+        let waits: Option<f64> = sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM (not_before - now()))::float8 FROM managed_job_retry WHERE id = $1").bind(retry.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(waits, None, "no pause at a zero limit");
+    }
+
+    /// REQ-ACI-025: the repository's `max_model_limit_wait_hours` takes effect when it is smaller than the profile's,
+    /// and does not raise the profile's when it is larger: the chain waits the smaller one in all.
+    #[tokio::test]
+    async fn the_repository_limit_is_the_smaller_of_the_two() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)")
+            .bind(root_run).bind(serde_json::json!({"status": 429, "retry_after_seconds": null, "repository_wait_limit_seconds": 600}))
+            .execute(&pool).await.unwrap();
+
+        let first = reserve_retry_paused(&pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 172_800).await.unwrap();
+        let first = first.retry.unwrap();
+        fail_reserved_child(&pool, repo_id, intent_id, &first, "provider_unavailable").await;
+        // The worker sends its repository's limit with every provider failure, the next attempt's included.
+        sqlx::query("UPDATE agent_run_failure SET data = data || '{\"repository_wait_limit_seconds\": 600}'::jsonb WHERE run_id = $1").bind(first.child_run_id).execute(&pool).await.unwrap();
+        // 300 s spent of the 600 s the repository allows: the next wait is what is left, not the doubled 600.
+        let second = reserve_retry_paused(&pool, repo_id, intent_id, first.child_run_id, 3, 0, None, false, 300, 172_800).await.unwrap();
+        let second = second.retry.unwrap();
+        let waited: Option<f64> = sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM (not_before - created_at))::float8 FROM managed_job_retry WHERE id = $1").bind(second.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(waited.map(|seconds| seconds.round() as i64), Some(300));
+        fail_reserved_child(&pool, repo_id, intent_id, &second, "provider_unavailable").await;
+        sqlx::query("UPDATE agent_run_failure SET data = data || '{\"repository_wait_limit_seconds\": 600}'::jsonb WHERE run_id = $1").bind(second.child_run_id).execute(&pool).await.unwrap();
+        let spent = reserve_retry_paused(&pool, repo_id, intent_id, second.child_run_id, 3, 0, None, false, 300, 172_800).await.unwrap();
+        assert_eq!(spent.decision, "exhausted", "the repository's 600 s are spent");
     }
 
     /// A failure of the attempt's own work between two provider failures starts the count of waits again.
@@ -1515,7 +1577,7 @@ mod managed_retry_tests {
         let mut paused = Vec::new();
         for class in ["provider_unavailable", "provider_unavailable", "test_failed", "provider_unavailable"] {
             if failed_run == root_run { classify_root(&pool, root_run, class).await; }
-            let retry = reserve_retry_paused(&pool, repo_id, intent_id, failed_run, 9, 0, None, false, 300).await.unwrap().retry.unwrap();
+            let retry = reserve_retry_paused(&pool, repo_id, intent_id, failed_run, 9, 0, None, false, 300, 172_800).await.unwrap().retry.unwrap();
             paused.push(seconds_until(retry.id).await.map(|seconds| seconds.round() as i64));
             let next_class = match paused.len() { 1 => "provider_unavailable", 2 => "test_failed", _ => "provider_unavailable" };
             fail_reserved_child(&pool, repo_id, intent_id, &retry, next_class).await;
