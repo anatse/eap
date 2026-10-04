@@ -11575,6 +11575,50 @@ rules:
         assert_eq!((best["rank"].as_u64(), best["continuation"].as_bool(), best["checkpoint"]["manifest"]["marker"].as_str()), (Some(0), Some(true), Some("h-late")), "{answer}");
     }
 
+    /// REQ-ACI-028 (task 4.1): a paused deployment holds its intents back before any claim: their lease is refused, an
+    /// intent on another deployment is not held, and the held one is leased once the pause is over.
+    #[tokio::test]
+    async fn a_paused_deployment_holds_its_intents_back_before_the_claim() -> Result<(), Box<dyn std::error::Error>> {
+        let repo_root = tempfile::tempdir()?;
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Deployment Pause Org", common::OrgSlug::new(format!("deployment_pause_{}", Uuid::new_v4().simple()))?).await?;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await?;
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("deployment-pause-{}", Uuid::new_v4().simple()))?, Some(org_id.as_uuid()), "/tmp/unused").await?;
+        let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "deployment pause", "task text", metadata::AgentTaskPriority::Normal, "controller", None, None, &[]).await?;
+        let controller = authenticated_as(&pool, "controller").await;
+        bind_and_invalidate(&state, org_id, "controller", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let base = format!("/repos/{repo_id}/managed-job-intents");
+        let paused = Uuid::new_v4();
+        let free = Uuid::new_v4();
+        let (status, held) = post_json_as(&app, Some(&controller), &base, serde_json::json!({
+            "dedup_key":"pause-held", "task_id":task.id, "profile_id":"coding", "profile_version":1, "deployment_catalog_entity_id":paused
+        })).await;
+        assert!(status.is_success(), "{status} {held}");
+        let held_id = Uuid::parse_str(held["id"].as_str().ok_or("reserve response has no intent id")?)?;
+        let (status, other) = post_json_as(&app, Some(&controller), &base, serde_json::json!({
+            "dedup_key":"pause-free", "task_id":task.id, "profile_id":"coding", "profile_version":1, "deployment_catalog_entity_id":free
+        })).await;
+        assert!(status.is_success(), "{status} {other}");
+        let free_id = Uuid::parse_str(other["id"].as_str().ok_or("reserve response has no intent id")?)?;
+        sqlx::query("INSERT INTO model_deployment_pause (deployment_catalog_entity_id, paused_until, limit_source) VALUES ($1, now() + interval '10 minutes', 'provider_header')")
+            .bind(paused).execute(&pool).await?;
+
+        let (status, refused) = post_json_as(&app, Some(&controller), &format!("{base}/{held_id}/lease"), serde_json::json!({"lease_owner": Uuid::new_v4()})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert!(refused.to_string().contains("paused"), "{refused}");
+        let (status, _) = post_json_as(&app, Some(&controller), &format!("{base}/{free_id}/lease"), serde_json::json!({"lease_owner": Uuid::new_v4()})).await;
+        assert_eq!(status, StatusCode::OK, "an intent on another deployment is not held back");
+
+        sqlx::query("UPDATE model_deployment_pause SET paused_until = now() - interval '1 second' WHERE deployment_catalog_entity_id = $1").bind(paused).execute(&pool).await?;
+        let (status, _) = post_json_as(&app, Some(&controller), &format!("{base}/{held_id}/lease"), serde_json::json!({"lease_owner": Uuid::new_v4()})).await;
+        assert_eq!(status, StatusCode::OK, "once the pause is over the intent is leased");
+        Ok(())
+    }
+
     /// `agent-authored-proposal` task 4.1 (REQ-AAP-009): the run of an adopted task
     /// is given the change's text, its own task with proof and trap, and what the
     /// tasks it waits for produced -- all of it as of the commit the change was
