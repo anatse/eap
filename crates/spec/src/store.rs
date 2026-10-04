@@ -28,7 +28,7 @@
 //! commit sha against [`SpecStore::current_source_sha`] and acts on any
 //! divergence; this module does not try to reconstruct history itself.
 
-use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, Requirement, RequirementId, Scenario};
+use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, ParsedProductProcess, Requirement, RequirementId, Scenario};
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
 use regex::Regex;
@@ -335,6 +335,16 @@ pub struct StoredChange {
     pub tasks: Vec<ChangeTask>,
 }
 
+/// The current Git projection of one product-process document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredProcessDefinition {
+    pub slug: String,
+    pub schema_version: i32,
+    pub source_sha: String,
+    pub content_sha: String,
+    pub document: serde_json::Value,
+}
+
 /// The full stored projection for one repo's spec tree, as
 /// [`SpecStore::get_specs`] read it back — `spec_source`'s own metadata
 /// plus the reconstructed capabilities and findings. A caller (9a-5's own
@@ -405,6 +415,55 @@ impl SpecStore {
             .fetch_optional(&self.db_pool)
             .await
             .map_err(|e| Error::Other(format!("failed to read the current spec source_sha: {e}")))
+    }
+
+    /// Reads the current product-process definitions projected from Git.
+    pub async fn get_process_definitions(&self, repo_id: RepoId) -> Result<Vec<StoredProcessDefinition>> {
+        let rows: Vec<(String, i32, String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT slug, schema_version, source_sha, content_sha, document \
+             FROM spec_process_definition WHERE repo_id = $1 ORDER BY slug",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read product-process definitions: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(slug, schema_version, source_sha, content_sha, document)| StoredProcessDefinition { slug, schema_version, source_sha, content_sha, document })
+            .collect())
+    }
+
+    /// Reconciles the current product-process projection from one Git tree.
+    pub async fn replace_process_definitions(&self, repo_id: RepoId, source_sha: &str, processes: &[ParsedProductProcess]) -> Result<()> {
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start process projection transaction: {e}")))?;
+        let slugs: Vec<String> = processes.iter().map(|process| process.definition.slug.clone()).collect();
+        sqlx::query("DELETE FROM spec_process_definition WHERE repo_id = $1 AND NOT (slug = ANY($2::text[]))")
+            .bind(repo_id.as_uuid())
+            .bind(&slugs)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to remove deleted product-process definitions: {e}")))?;
+
+        for process in processes {
+            let document = serde_json::to_value(&process.definition).map_err(|e| Error::Other(format!("failed to encode product-process {:?}: {e}", process.definition.slug)))?;
+            sqlx::query(
+                "INSERT INTO spec_process_definition (repo_id, slug, schema_version, source_sha, content_sha, document) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (repo_id, slug) DO UPDATE SET schema_version = EXCLUDED.schema_version, \
+                   source_sha = EXCLUDED.source_sha, content_sha = EXCLUDED.content_sha, document = EXCLUDED.document, imported_at = now()",
+            )
+            .bind(repo_id.as_uuid())
+            .bind(&process.definition.slug)
+            .bind(i32::from(process.definition.schema_version))
+            .bind(source_sha)
+            .bind(&process.content_sha)
+            .bind(document)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to project product-process {:?}: {e}", process.definition.slug)))?;
+        }
+
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit product-process projection: {e}")))
     }
 
     /// Records that importing `source_sha` for `repo_id` failed to parse,

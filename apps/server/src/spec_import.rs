@@ -131,6 +131,8 @@ const SPEC_IMPORT_DLQ_TOPIC: &str = "spec-import.dlq";
 const SPECS_DIR_PATH: &str = "openspec/specs";
 /// `openspec/changes/<slug>/` — same 9a-2 spike, task 9b-1b.
 const CHANGES_DIR_PATH: &str = "openspec/changes";
+/// `openspec/processes/<slug>.yaml` — versioned product-process definitions.
+const PROCESSES_DIR_PATH: &str = "openspec/processes";
 
 /// Platform-owned extension to an OpenSpec change. OpenSpec ignores this
 /// file, while the platform uses stable repository UUIDs to create the
@@ -260,6 +262,10 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
         Ok(entries) => entries,
         Err(e) => return HandlerOutcome::Retry(format!("failed to list {CHANGES_DIR_PATH} for repo {repo_id}: {e}")),
     };
+    let process_entries = match deps.git_backend.list_tree(repo_id, new_oid.clone(), PROCESSES_DIR_PATH).await {
+        Ok(entries) => entries,
+        Err(e) => return HandlerOutcome::Retry(format!("failed to list {PROCESSES_DIR_PATH} for repo {repo_id}: {e}")),
+    };
     // This module's own documented boundary: no `openspec/specs/` and no
     // `openspec/changes/` at this tip at all is the ordinary "this repo
     // doesn't carry an openspec tree" case, not a failure -- no row, no
@@ -267,7 +273,7 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
     // `architecture_import`'s handling of a removed `architecture.yaml`
     // (which clears a *prior* projection): a repo that has never
     // declared one has nothing to clear.
-    if specs_entries.is_none() && changes_entries.is_none() {
+    if specs_entries.is_none() && changes_entries.is_none() && process_entries.is_none() {
         return HandlerOutcome::Handled;
     }
 
@@ -280,7 +286,7 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
     // only ever projected when this repo resolved to `SpecScope::System`
     // -- see this module's own doc.
     let project_changes = scope == SpecScope::System && changes_entries.is_some();
-    if specs_entries.is_none() && !project_changes {
+    if specs_entries.is_none() && !project_changes && process_entries.is_none() {
         // `openspec/changes/` exists but this repo isn't (or turned out
         // not to be) a System's SPEC member -- nothing this push carries
         // is ours to project.
@@ -348,6 +354,15 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
         Vec::new()
     };
 
+    let parsed_processes = match process_entries {
+        Some(entries) => match parse_processes_tree(deps, repo_id, &new_oid, entries).await {
+            Ok(processes) => processes,
+            Err(ChangesReadError::Retry(e)) => return HandlerOutcome::Retry(e),
+            Err(ChangesReadError::ParseFailed(e)) => return record_error(deps, repo_id, system_id, scope, &event.new, &e).await,
+        },
+        None => Vec::new(),
+    };
+
     if let Err(e) = deps.store.replace_specs(repo_id, system_id, scope, &event.new, &capabilities).await {
         return HandlerOutcome::Retry(format!("failed to store the spec projection for repo {repo_id}: {e}"));
     }
@@ -365,7 +380,37 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
         }
     }
 
+    if let Err(e) = deps.store.replace_process_definitions(repo_id, &event.new, &parsed_processes).await {
+        return HandlerOutcome::Retry(format!("failed to store the product-process projection for repo {repo_id}: {e}"));
+    }
+
     HandlerOutcome::Handled
+}
+
+/// Reads and validates every `openspec/processes/<slug>.yaml` file at one Git
+/// commit before any projection is changed.
+async fn parse_processes_tree(
+    deps: &SpecImportDeps,
+    repo_id: RepoId,
+    oid: &Oid,
+    entries: Vec<git::TreeEntry>,
+) -> Result<Vec<spec::ParsedProductProcess>, ChangesReadError> {
+    let mut processes = Vec::new();
+    for entry in entries {
+        if entry.is_dir || !entry.name.ends_with(".yaml") {
+            continue;
+        }
+        let Some(slug) = entry.name.strip_suffix(".yaml") else { continue };
+        if !spec::is_valid_slug(slug) {
+            return Err(ChangesReadError::ParseFailed(format!("product-process file {:?} has an invalid slug", entry.name)));
+        }
+        let path = format!("{PROCESSES_DIR_PATH}/{}", entry.name);
+        let content = read_blob_text(deps, repo_id, oid, &path).await?.ok_or_else(|| ChangesReadError::ParseFailed(format!("product-process file {path:?} disappeared from the Git tree")))?;
+        let parsed = spec::parse_product_process(slug, &content)
+            .map_err(|e| ChangesReadError::ParseFailed(format!("product-process {slug:?}, {path:?}: {e}")))?;
+        processes.push(parsed);
+    }
+    Ok(processes)
 }
 
 /// [`parse_changes_tree`]'s own failure shape — separates a transient
@@ -715,6 +760,80 @@ mod tests {
         assert_eq!(stored.capabilities.len(), 1);
         assert_eq!(stored.capabilities[0].id, "release");
         assert_eq!(stored.capabilities[0].requirements[0].id.as_str(), "REQ-REL-001");
+    }
+
+    #[tokio::test]
+    async fn pushing_the_checked_in_product_process_projects_the_real_document() {
+        const PROCESS: &str = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let (deps, repo_id, bare_path, work) = setup().await;
+        let sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(PROCESS))],
+            "add product process",
+        )
+        .await;
+
+        let outcome = import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &sha)).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
+
+        let projected = deps.store.get_process_definitions(repo_id).await.unwrap();
+        let document = projected.first().expect("the actual Git document must be projected");
+        assert_eq!(document.schema_version, 1);
+        assert_eq!(document.source_sha, sha);
+        assert_eq!(document.slug, "ai-product-lifecycle");
+        assert_eq!(document.document["stages"].as_array().unwrap().len(), 9);
+    }
+
+    #[tokio::test]
+    async fn invalid_real_process_variants_record_errors_and_keep_last_good_projection() {
+        const PROCESS: &str = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let (deps, repo_id, bare_path, work) = setup().await;
+        let good_sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(PROCESS))],
+            "add product process",
+        )
+        .await;
+        assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &good_sha)).await, HandlerOutcome::Handled));
+
+        let variants = [
+            PROCESS.replacen("role: reader", "role: unknown_role", 1),
+            PROCESS.replacen("gate: specification_approved", "gate: unknown_gate", 1),
+            PROCESS.replacen(
+                "id: hypothesis_to_specification\n    from: hypothesis\n    to: specification\n    kind: forward\n    condition: always",
+                "id: hypothesis_to_specification\n    from: hypothesis\n    to: problem\n    kind: forward\n    condition: always",
+                1,
+            ),
+            PROCESS.replacen(
+                "id: task_plan_to_coding\n    from: task_plan\n    to: coding\n    kind: forward\n    condition: always",
+                "id: task_plan_to_coding\n    from: task_plan\n    to: acceptance\n    kind: forward\n    condition: always",
+                1,
+            ),
+        ];
+        let mut previous_sha = good_sha.clone();
+        for (index, invalid) in variants.iter().enumerate() {
+            let broken_sha = commit_and_push_files(
+                &work,
+                &bare_path,
+                "main",
+                &[("openspec/processes/ai-product-lifecycle.yaml", Some(invalid))],
+                &format!("invalid product process {index}"),
+            )
+            .await;
+            assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &previous_sha, &broken_sha)).await, HandlerOutcome::Handled));
+
+            let stored = deps.store.get_process_definitions(repo_id).await.unwrap();
+            assert_eq!(stored.len(), 1, "invalid import must keep the prior definition");
+            assert_eq!(stored[0].source_sha, good_sha, "invalid import must not move the published projection");
+            let source = deps.store.get_specs(repo_id).await.unwrap().unwrap();
+            assert_eq!(source.source_sha, broken_sha);
+            assert!(source.parse_error.is_some(), "invalid variant {index} must record its parse error");
+            previous_sha = broken_sha;
+        }
     }
 
     #[tokio::test]
