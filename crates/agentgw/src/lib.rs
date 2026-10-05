@@ -4147,7 +4147,7 @@ pub struct ProductProcessExecutionCommandParams {
     pub repo_id: Uuid,
     pub repository_change_id: Uuid,
     pub execution_id: Uuid,
-    /// One of `pause` or `resume`.
+    /// One of `pause`, `resume`, or `cancel`.
     pub action: String,
     pub idempotency_key: String,
     pub expected_revision: i64,
@@ -12812,7 +12812,7 @@ impl AgentGateway {
         Ok(Json(serde_json::json!({"execution": execution, "created": created})))
     }
 
-    #[tool(name = "command_product_process_execution", description = "Durably pause or resume one product-process execution using an idempotency key and expected revision")]
+    #[tool(name = "command_product_process_execution", description = "Durably pause, resume, or cancel one product-process execution using an idempotency key and expected revision")]
     async fn command_product_process_execution(
         &self,
         Parameters(params): Parameters<ProductProcessExecutionCommandParams>,

@@ -512,6 +512,13 @@ pub async fn update(
           WHERE id = $1 AND repo_id = $2
             AND lease_owner = $7 AND lease_expires_at > now()
             AND state = $8 AND run_id IS NOT DISTINCT FROM $9
+            AND ($3 NOT IN ('run_created', 'job_created') OR NOT EXISTS (
+                SELECT 1
+                  FROM agent_task task
+                  JOIN product_process_execution execution ON execution.id = task.product_process_execution_id
+                 WHERE task.id = managed_job_intent.task_id
+                   AND execution.status <> 'active'
+            ))
       RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
                         profile_version, attempt, run_id, state, last_error, selection_explanation, lease_owner, lease_expires_at, budget_retry_at, process",
     )

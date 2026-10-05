@@ -376,6 +376,16 @@ pub struct ProductProcessExecutionHistoryEvent {
     pub created_at: DateTime<Utc>,
 }
 
+/// One managed execution object that the controller must stop before a
+/// product-process cancellation can be confirmed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct ProductProcessCancellationWork {
+    pub repo_id: Uuid,
+    pub execution_id: Uuid,
+    pub operation_key: String,
+    pub run_id: Option<Uuid>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoredProductProcessDeliveryStage {
     pub stage_id: String,
@@ -722,7 +732,7 @@ impl SpecStore {
     ) -> Result<StoredProductProcessExecution> {
         let key = idempotency_key.trim();
         let reason = reason.trim();
-        if !matches!(action, "pause" | "resume") || key.is_empty() || key.len() > 200 || reason.is_empty() || reason.len() > 2000 {
+        if !matches!(action, "pause" | "resume" | "cancel") || key.is_empty() || key.len() > 200 || reason.is_empty() || reason.len() > 2000 {
             return Err(Error::InvalidInput("action, idempotency_key, and reason are required and must be within their limits".into()));
         }
         if expected_revision < 0 { return Err(Error::InvalidInput("expected_revision must not be negative".into())); }
@@ -743,6 +753,7 @@ impl SpecStore {
         let (next, event_type) = match (action, status.as_str()) {
             ("pause", "active") => ("pausing", "pause_requested"),
             ("resume", "paused") => ("active", "resumed"),
+            ("cancel", "active" | "pausing" | "paused") => ("cancelling", "cancel_requested"),
             _ => return Err(Error::Conflict(format!("cannot {action} product-process execution from {status}"))),
         };
         let command_id = Uuid::new_v4();
@@ -781,6 +792,26 @@ impl SpecStore {
             .bind(repo_id.as_uuid()).fetch_all(&self.db_pool).await.map_err(|e| Error::Other(e.to_string()))
     }
 
+    pub async fn list_product_process_cancellation_work(&self) -> Result<Vec<ProductProcessCancellationWork>> {
+        sqlx::query_as(
+            "SELECT execution.repo_id, execution.id AS execution_id, intent.operation_key, intent.run_id
+               FROM product_process_execution execution
+               JOIN agent_task task ON task.product_process_execution_id = execution.id
+               JOIN managed_job_intent intent ON intent.task_id = task.id
+              WHERE execution.status = 'cancelling'
+             UNION ALL
+             SELECT execution.repo_id, execution.id AS execution_id, retry.operation_key, retry.child_run_id AS run_id
+               FROM product_process_execution execution
+               JOIN agent_task task ON task.product_process_execution_id = execution.id
+               JOIN managed_job_retry retry ON retry.task_id = task.id
+              WHERE execution.status = 'cancelling'
+              ORDER BY 1, 2, 3",
+        )
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to list product-process cancellation work: {e}")))
+    }
+
     pub async fn acknowledge_product_process_pause(&self, repo_id: RepoId, execution_id: Uuid, actor_subject: &str) -> Result<bool> {
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
         let status: Option<String> = sqlx::query_scalar("SELECT status FROM product_process_execution WHERE id = $1 AND repo_id = $2 FOR UPDATE")
@@ -806,6 +837,31 @@ impl SpecStore {
         sqlx::query("UPDATE product_process_execution SET status = 'paused', revision = revision + 1 WHERE id = $1")
             .bind(execution_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         sqlx::query("INSERT INTO product_process_execution_event (repo_id, execution_id, event_type, from_status, to_status, reason, actor_subject) VALUES ($1,$2,'pause_confirmed','pausing','paused','safe boundary confirmed',$3)")
+            .bind(repo_id.as_uuid()).bind(execution_id).bind(actor_subject).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(true)
+    }
+
+    pub async fn acknowledge_product_process_cancellation(&self, repo_id: RepoId, execution_id: Uuid, actor_subject: &str) -> Result<bool> {
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM product_process_execution WHERE id = $1 AND repo_id = $2 FOR UPDATE")
+            .bind(execution_id).bind(repo_id.as_uuid()).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let Some(status) = status else { return Err(Error::NotFound("product-process execution not found".into())); };
+        if status != "cancelling" { tx.commit().await.map_err(|e| Error::Other(e.to_string()))?; return Ok(status == "cancelled"); }
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM agent_run run JOIN agent_task task ON task.id = run.agent_task_id
+                 WHERE task.product_process_execution_id = $1
+                   AND run.status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+             )",
+        )
+        .bind(execution_id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        if active { tx.commit().await.map_err(|e| Error::Other(e.to_string()))?; return Ok(false); }
+        sqlx::query("UPDATE agent_task SET status = 'cancelled', updated_at = now() WHERE product_process_execution_id = $1 AND status IN ('open', 'in_progress')")
+            .bind(execution_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        sqlx::query("UPDATE product_process_execution SET status = 'cancelled', revision = revision + 1 WHERE id = $1")
+            .bind(execution_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        sqlx::query("INSERT INTO product_process_execution_event (repo_id, execution_id, event_type, from_status, to_status, reason, actor_subject) VALUES ($1,$2,'cancel_confirmed','cancelling','cancelled','owned work stopped',$3)")
             .bind(repo_id.as_uuid()).bind(execution_id).bind(actor_subject).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         Ok(true)

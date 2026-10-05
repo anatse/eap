@@ -2963,7 +2963,7 @@ export async function commandProductProcessExecution(
   repoId: string,
   changeId: string,
   executionId: string,
-  request: { action: "pause" | "resume"; idempotency_key: string; expected_revision: number; reason: string },
+  request: { action: "pause" | "resume" | "cancel"; idempotency_key: string; expected_revision: number; reason: string },
 ): Promise<ProductProcessExecution> {
   const res = await apiMutate(`/repos/${repoId}/changes/${changeId}/product-process-executions/${executionId}/commands`, "POST", request);
   if (res.status !== 202) await expectOk(res, "POST product-process command");

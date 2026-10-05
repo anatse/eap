@@ -56,7 +56,7 @@ export function RepoChangeViewPage() {
   }, [repoId, changeId]);
 
   useEffect(() => {
-    if (!executions.some((execution) => execution.status === "pausing")) return;
+    if (!executions.some((execution) => execution.status === "pausing" || execution.status === "cancelling")) return;
     const timer = window.setInterval(() => void listProductProcessExecutions(repoId, changeId).then(setExecutions).catch((reason: unknown) => setProcessMessage(String(reason))), 1500);
     return () => window.clearInterval(timer);
   }, [repoId, changeId, executions]);
@@ -106,7 +106,7 @@ export function RepoChangeViewPage() {
     }
   };
 
-  const commandExecution = async (execution: ProductProcessExecution, action: "pause" | "resume") => {
+  const commandExecution = async (execution: ProductProcessExecution, action: "pause" | "resume" | "cancel") => {
     setCommandingId(execution.id);
     setProcessMessage(null);
     try {
@@ -114,7 +114,7 @@ export function RepoChangeViewPage() {
         action,
         idempotency_key: crypto.randomUUID(),
         expected_revision: execution.revision,
-        reason: action === "pause" ? "Пауза запрошена из просмотрщика" : "Продолжение запрошено из просмотрщика",
+        reason: action === "pause" ? "Пауза запрошена из просмотрщика" : action === "resume" ? "Продолжение запрошено из просмотрщика" : "Отмена запрошена из просмотрщика",
       });
       setExecutions((current) => current.map((item) => item.id === updated.id ? updated : item));
     } catch (reason) {
@@ -155,6 +155,8 @@ export function RepoChangeViewPage() {
             {execution.status === "active" && <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={commandingId === execution.id} onClick={() => void commandExecution(execution, "pause")}>Пауза</button>}
             {execution.status === "pausing" && <span role="status" className="text-muted-foreground">Ожидается безопасная граница работающего шага</span>}
             {execution.status === "paused" && <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={commandingId === execution.id} onClick={() => void commandExecution(execution, "resume")}>Продолжить</button>}
+            {["active", "pausing", "paused"].includes(execution.status) && <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={commandingId === execution.id} onClick={() => void commandExecution(execution, "cancel")}>Отменить</button>}
+            {execution.status === "cancelling" && <span role="status" className="text-muted-foreground">Ожидается остановка принадлежащей работы</span>}
           </div>
           <p className="mt-2 break-all text-xs text-muted-foreground">{t("product_processes.execution_id")}: {execution.id}</p>
           <p className="break-all text-xs text-muted-foreground">{t("product_processes.pinned_version")}: {execution.definition_sha} · {execution.content_sha}</p>
@@ -182,7 +184,7 @@ export function RepoChangeViewPage() {
             {stage.dev_verifications.length > 0 && <div className="mt-2"><p className="font-medium">Dev verification</p><ul className="list-disc pl-5">{stage.dev_verifications.map((dev) => <li key={dev.id}><Link className="underline" to={`/repos/${repoId}/changes/${changeId}#dev-evidence-${dev.id}`}>{dev.environment} · {dev.status} · {dev.id}</Link><pre className="overflow-x-auto text-xs">Ожидалось: {JSON.stringify(dev.desired_versions)} · Получено: {JSON.stringify(dev.actual_versions)}</pre></li>)}</ul></div>}
             {stage.visits.length > 0 && <details className="mt-2"><summary className="cursor-pointer">История посещений ({stage.visits.length})</summary><ol className="list-decimal pl-5">{stage.visits.map((visit) => <li key={`${visit.visit_number}-${visit.event_number}`}>{visit.state} · {visit.reason} · {visit.source_kind}{visit.source_ref && ` ${visit.source_ref}`} · {visit.occurred_at}</li>)}</ol></details>}
           </section>)}
-          {execution.history.length > 0 && <details className="mt-3"><summary className="cursor-pointer">История команд pause/resume ({execution.history.length})</summary><ol className="mt-1 list-decimal pl-5">{execution.history.map((event, index) => <li key={`${event.event_type}-${index}`}>{event.from_status} → {event.to_status} · {event.reason} · {event.actor_subject} · {event.created_at}</li>)}</ol></details>}
+          {execution.history.length > 0 && <details className="mt-3"><summary className="cursor-pointer">История команд ({execution.history.length})</summary><ol className="mt-1 list-decimal pl-5">{execution.history.map((event, index) => <li key={`${event.event_type}-${index}`}>{event.from_status} → {event.to_status} · {event.reason} · {event.actor_subject} · {event.created_at}</li>)}</ol></details>}
         </div>)}
       </CardContent></Card>}
       <Card><CardHeader><CardTitle>Приёмка результата</CardTitle></CardHeader><CardContent className="space-y-2">

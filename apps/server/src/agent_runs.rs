@@ -573,6 +573,22 @@ async fn validate_links(
                 "agent_task_id belongs to another repository".to_string(),
             ));
         }
+        let execution_status: Option<String> = sqlx::query_scalar(
+            "SELECT execution.status
+               FROM agent_task task
+               JOIN product_process_execution execution ON execution.id = task.product_process_execution_id
+              WHERE task.id = $1 AND task.repo_id = $2",
+        )
+        .bind(task_id)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+        if execution_status.is_some_and(|status| status != "active") {
+            return Err(Error::Conflict(
+                "Agent Runs cannot start while their product-process execution is not active".to_string(),
+            ));
+        }
     }
     if let Some(repository_change_id) = request.repository_change_id {
         let linked_repo: Option<Uuid> =

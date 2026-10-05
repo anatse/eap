@@ -575,6 +575,14 @@ pub struct ManagedJobIntent {
     pub process: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ProductProcessCancellationWork {
+    repo_id: String,
+    execution_id: String,
+    operation_key: String,
+    run_id: Option<String>,
+}
+
 #[derive(Debug)]
 struct BudgetUnavailable {
     retry_at: Option<String>,
@@ -1181,6 +1189,19 @@ impl KubernetesJobClient {
         }
         Ok(())
     }
+
+    /// Requests deletion of at most one owned Job. A later reconciliation must
+    /// observe absence before it can acknowledge cancellation to the platform.
+    pub async fn cancel_for_operation_key(&self, operation_key: &str) -> anyhow::Result<bool> {
+        let observed = self.list_by_operation_key(operation_key).await?;
+        if observed.len() > 1 {
+            anyhow::bail!("refusing to cancel multiple Jobs for operation key {operation_key}");
+        }
+        let Some(job) = observed.into_iter().next() else { return Ok(true); };
+        self.jobs.delete(&job.name, &DeleteParams::default()).await?;
+        tracing::info!(namespace = %self.namespace, job = %job.name, operation_key, "managed Kubernetes Job cancellation requested");
+        Ok(false)
+    }
 }
 
 fn is_not_found(error: &kube::Error) -> bool {
@@ -1762,6 +1783,21 @@ impl PlatformTaskClient {
             if !response.status().is_success() { anyhow::bail!("platform pause confirmation returned HTTP {}", response.status()); }
         }
         Ok(())
+    }
+
+    async fn list_product_process_cancellation_work(&self) -> anyhow::Result<Vec<ProductProcessCancellationWork>> {
+        let url = format!("{}/product-process-executions/cancelling-work", self.base_url);
+        let response = self.http.get(url).basic_auth("git", Some(&self.bearer_token)).send().await?;
+        if !response.status().is_success() { anyhow::bail!("platform cancelling-execution work list returned HTTP {}", response.status()); }
+        Ok(response.json().await?)
+    }
+
+    async fn confirm_product_process_cancellation(&self, repo_id: &str, execution_id: &str) -> anyhow::Result<bool> {
+        let url = format!("{}/repos/{repo_id}/product-process-executions/{execution_id}/cancellation-confirmation", self.base_url);
+        let response = self.http.post(url).basic_auth("git", Some(&self.bearer_token)).send().await?;
+        let status = response.status();
+        if !status.is_success() { anyhow::bail!("platform cancellation confirmation returned HTTP {status}"); }
+        Ok(response.json::<serde_json::Value>().await?.get("confirmed").and_then(serde_json::Value::as_bool).unwrap_or(false))
     }
 
     pub async fn record_dispatch_evaluation(
@@ -2901,8 +2937,36 @@ async fn reconcile_managed_intents(
             }
         }
     }
+    reconcile_product_process_cancellations(client, kubernetes).await?;
     for repo_id in repositories {
         client.reconcile_product_process_pauses(&repo_id).await?;
+    }
+    Ok(())
+}
+
+async fn reconcile_product_process_cancellations(
+    client: &PlatformTaskClient,
+    kubernetes: &KubernetesJobClient,
+) -> anyhow::Result<()> {
+    for work in client.list_product_process_cancellation_work().await? {
+        if !kubernetes.cancel_for_operation_key(&work.operation_key).await? {
+            continue;
+        }
+        if let Some(run_id) = work.run_id.as_deref() {
+            let run = client.agent_run_status(&work.repo_id, run_id).await?;
+            if !is_terminal_agent_run(&run.status) {
+                client.transition_agent_run(
+                    &work.repo_id,
+                    run_id,
+                    "cancelled",
+                    "product-process cancellation confirmed after its managed Job stopped",
+                    "cancelled",
+                ).await?;
+            }
+            kubernetes.delete_managed_secret_for_run(run_id).await?;
+        }
+        let confirmed = client.confirm_product_process_cancellation(&work.repo_id, &work.execution_id).await?;
+        tracing::info!(repo_id = %work.repo_id, execution_id = %work.execution_id, confirmed, "product-process cancellation reconciled");
     }
     Ok(())
 }
