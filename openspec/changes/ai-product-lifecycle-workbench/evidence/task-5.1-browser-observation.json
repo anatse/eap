@@ -1,0 +1,197 @@
+{
+  "observed_at": "2026-10-05T13:50:32.801Z",
+  "repo_id": "b55623ed-10b1-414b-8985-3f8da06df039",
+  "repository_change_id": "e583272c-eb69-4605-8faf-78b4829ed89a",
+  "routes": {
+    "/repos/b55623ed-10b1-414b-8985-3f8da06df039/product-processes": 200,
+    "/repos/b55623ed-10b1-414b-8985-3f8da06df039/changes/e583272c-eb69-4605-8faf-78b4829ed89a/view": 200,
+    "/repos/b55623ed-10b1-414b-8985-3f8da06df039/changes/e583272c-eb69-4605-8faf-78b4829ed89a/product-process-executions": 200
+  },
+  "definition": {
+    "slug": "ai-product-lifecycle",
+    "source_sha": "5b8063363477cf78d1c5135ad04628b62bf85460",
+    "content_sha": "bbd335c6d05a736d4aa0d209b6e48483faf15ab4c05de05f7676deac43d0056d"
+  },
+  "execution": {
+    "id": "42ea632a-2ea2-4301-9044-9156201361d8",
+    "status": "cancelled",
+    "revision": 5,
+    "current_stage_id": "problem",
+    "definition_sha": "5b8063363477cf78d1c5135ad04628b62bf85460",
+    "content_sha": "bbd335c6d05a736d4aa0d209b6e48483faf15ab4c05de05f7676deac43d0056d",
+    "discovery_results": 0,
+    "stage_blockers": [
+      {
+        "stage_id": "specification",
+        "state": "not_started",
+        "reason": "no approved specification execution plan exists"
+      },
+      {
+        "stage_id": "checks",
+        "state": "failed",
+        "reason": "1 check(s) did not conclude successfully"
+      },
+      {
+        "stage_id": "dev_verification",
+        "state": "not_started",
+        "reason": "no Dev verification exists for this change"
+      },
+      {
+        "stage_id": "review",
+        "state": "unknown",
+        "reason": "adapter review has no state projection in task 2.3"
+      },
+      {
+        "stage_id": "acceptance",
+        "state": "unknown",
+        "reason": "adapter human_acceptance_archive has no state projection in task 2.3"
+      }
+    ],
+    "history": [
+      {
+        "event_type": "pause_requested",
+        "from_status": "active",
+        "to_status": "pausing",
+        "reason": "Проверка сохранения паузы на живом execution.",
+        "created_at": "2026-10-05T13:45:13.199765Z"
+      },
+      {
+        "event_type": "pause_confirmed",
+        "from_status": "pausing",
+        "to_status": "paused",
+        "reason": "safe boundary confirmed",
+        "created_at": "2026-10-05T13:46:30.789966Z"
+      },
+      {
+        "event_type": "resumed",
+        "from_status": "paused",
+        "to_status": "active",
+        "reason": "Проверка восстановления процесса после подтверждённой паузы.",
+        "created_at": "2026-10-05T13:46:42.811278Z"
+      },
+      {
+        "event_type": "cancel_requested",
+        "from_status": "active",
+        "to_status": "cancelling",
+        "reason": "Остановка демонстрационного execution после проверки durable паузы и восстановления.",
+        "created_at": "2026-10-05T13:46:51.093139Z"
+      },
+      {
+        "event_type": "cancel_confirmed",
+        "from_status": "cancelling",
+        "to_status": "cancelled",
+        "reason": "owned work stopped",
+        "created_at": "2026-10-05T13:47:17.630882Z"
+      }
+    ]
+  },
+  "change": {
+    "kind": "spec",
+    "status": "IN_PROGRESS",
+    "task_count": 10,
+    "run_ids": [
+      "1f2ff2c2-4680-468d-8a41-0d1e0f95ba4f",
+      "81113f4e-72c6-400d-af5a-5ccd10e891c2",
+      "72d655cc-179e-4601-88e5-a63a972d9665",
+      "24ad8375-b9a4-4f9d-a533-0230f8822c57",
+      "11ff9c88-f729-4539-9c4c-9eaef7969382",
+      "d9ab8872-44ac-4fec-8092-88c87799d9c5",
+      "a75bd0cb-2aff-47b5-b324-c5c2b97feea3",
+      "5955657c-6528-45b5-b0fa-63d5f17a38e0",
+      "68fb885b-321f-471e-b0b3-30cb03f7a2bf",
+      "efb091ec-7bbf-4343-8ec7-cc6f3a3020b8",
+      "4ac0fdf5-9575-4771-b173-e6861814b29d",
+      "9f97b151-4093-4ce5-8653-412f671182a2"
+    ],
+    "merged_mr_count": 9,
+    "checks": [
+      {
+        "id": "4421e25b-146a-43b5-884f-fe254c69e8fa",
+        "sha": "858c13df6ed0ee6949ae66615110297406c155a3",
+        "context": "architecture/conformance",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": "0d2defd8-18b2-4c06-81a8-95336e0d5ba7",
+        "sha": "4c6121e7082efb0b48130eac693700453137acaf",
+        "context": "architecture/conformance",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": "6559f88b-f87e-4c60-b76e-2dc858072148",
+        "sha": "270e74c8ef12725d659f185a7bd5354e86036b73",
+        "context": "architecture/conformance",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": "2e710bc0-dcad-41a2-bf21-616ea2a89b86",
+        "sha": "d6b0572229646b4271f6e63cb4c1bf6993fc1e6f",
+        "context": "architecture/conformance",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": "21310c4a-eac3-4b22-b925-a8337d73d27d",
+        "sha": "a27caa2a6d983ccc6a497f1915bd90e061676220",
+        "context": "architecture/conformance",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": "1578e3cb-792c-45c7-a72d-62408c07f7a8",
+        "sha": "8fc4352d251b5cf2652edb40c832946bbcfd3b6f",
+        "context": "agent/validate",
+        "status": "completed",
+        "conclusion": "failure"
+      },
+      {
+        "id": "645939f8-7a3b-4981-9352-7deac76b37bb",
+        "sha": "39b92bad1166b8c876e2a348507e8cb663ac0dcd",
+        "context": "agent/validate",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": "9f3de3b2-64f0-456b-84fe-93b4fad99ced",
+        "sha": "39b92bad1166b8c876e2a348507e8cb663ac0dcd",
+        "context": "architecture/conformance",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": "9f5fd86f-3597-4e6b-bca1-01bc3cfd490d",
+        "sha": "1b2e8d0a486f524f4283d85af49301ef21a2a4fd",
+        "context": "architecture/conformance",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": "8c2de1ed-2764-43a2-a3fe-c79cf19035bc",
+        "sha": "465305a330b25bb545a0f9350359eeb6d1b269c8",
+        "context": "architecture/conformance",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": "36c476b6-0657-4d49-9d03-7c60b0d758d8",
+        "sha": "99deb6af98dfaca476852b2cf6c64bdbd3563d64",
+        "context": "architecture/conformance",
+        "status": "completed",
+        "conclusion": "success"
+      }
+    ],
+    "dev_sessions": 0
+  },
+  "browser": {
+    "url": "https://127.0.0.1:5173/repos/b55623ed-10b1-414b-8985-3f8da06df039/changes/e583272c-eb69-4605-8faf-78b4829ed89a/view",
+    "title": "Enterprise Git Platform",
+    "headings": [
+      "Change e583272c-eb69-4605-8faf-78b4829ed89a"
+    ],
+    "text": "Enterprise Git Platform\nRepositories\nOrganizations\nSearch\nCluster\nSSH keys\nCredentials\nConnect MCP\nMCP tools\nDocumentation\nDemo User\nEnglish\nSign out\nChange e583272c-eb69-4605-8faf-78b4829ed89a\n\nspec · IN_PROGRESS\n\nProduct process execution\n\nStart a version-pinned execution for this change. Repeating a request with the same key returns the original execution.\n\nЖизненный цикл AI-продукта\n\nai-product-lifecycle · Source commit: 5b8063363477cf78d1c5135ad04628b62bf85460\n\nView definition\nStart\ncancelled\nai-product-lifecycle · Entry stage: problem\n\nExecution ID: 42ea632a-2ea2-4301-9044-9156201361d8\n\nPinned definition: 5b8063363477cf78d1c5135ad04628b62bf85460 · bbd335c6d05a736d4aa0d209b6e48483faf15ab4c05de05f7676deac43d0056d\n\nnot_started\nspecification\napproved_specification\n\nno approved specification execution plan exists\n\nИстория посещений (1)\nsucceeded\ntask_plan\ntask_plan\n\n10 change tasks are available\n\nЗадачи\n\nImplement OpenSpec task 4.1: Доказать авторизацию, revision conflicts и восстановление команд во всём срезе (Sonnet; REQ-PLW-002, REQ-PLW-006, REQ-PLW-007; зависит от 3.3; доказательство: реальная БД/маршруты · done · 35262669-ffc0-435f-824f-5cb32a79d073\nImplement OpenSpec task 3.3: Связать существующие согласования и return переходы с историей (Sonnet; REQ-PLW-003, REQ-PLW-008; зависит от 3.2; доказательство: решение на настоящей странице меняет проекцию, rew · done · cfc601da-7ec8-4ef9-86ea-081de72b380f\nИстория посещений (1)\nsucceeded\ncoding\nmanaged_coding_chain\n\n9 linked merge request(s) provide coding output\n\nЗадачи\n\nImplement OpenSpec task 4.1: Доказать авторизацию, revision conflicts и восстановление команд во всём срезе (Sonnet; REQ-PLW-002, REQ-PLW-006, REQ-PLW-007; зависит от 3.3; доказательство: реальная БД/маршруты · done · 35262669-ffc0-435f-824f-5cb32a79d073\nImplement OpenSpec task 3.3: Связать существующие согласования и return переходы с историей (Sonnet; REQ-PLW-003, REQ-PLW-008; зависит от 3.2; доказательство: решение на настоящей странице меняет проекцию, rew · done · cfc601da-7ec8-4ef9-86ea-081de72b380f\n\nCoding attempts\n\nfailed · efb091ec-7bbf-4343-8ec7-cc6f3a3020b8 · provider_unavailable · provider_unavailable\ncompleted · 4ac0fdf5-9575-4771-b173-e6861814b29d · task_completed\nfailed · 5955657c-6528-45b5-b0fa-63d5f17a38e0 · needs_clarification · unclear_task\ncompleted · 68fb885b-321f-471e-b0b3-30cb03f7a2bf · completed\n\nАртефакты\n\npropose_file_change · commit 465305a330b25bb545a0f9350359eeb6d1b269c8 · Merge Request 4a17e48d-6c92-42e0-8017-c23395ae4125\nopen_merge_request · Merge Request 4a17e48d-6c92-42e0-8017-c23395ae4125\npropose_file_change · commit 99deb6af98dfaca476852b2cf6c64bdbd3563d64 · Merge Request 3f4510ef-5e01-430a-b609-8b7cbbfc113a\nopen_merge_request · Merge Request 3f4510ef-5e01-430a-b609-8b7cbbfc113a\nИстория посещений (1)\nfailed\nchecks\nchecks\n\n1 check(s) did not conclude successfully\n\nАртефакты\n\npropose_file_change · commit 465305a330b25bb545a0f9350359eeb6d1b269c8 · Merge Request 4a17e48d-6c92-42e0-8017-c23395ae4125\nopen_merge_request · Merge Request 4a17e48d-6c92-42e0-8017-c23395ae4125\npropose_file_change · commit 99deb6af98dfaca476852b2cf6c64bdbd3563d64 · Merge Request 3f4510ef-5e01-430a-b609-8b7cbbfc113a\nopen_merge_request · Merge Request 3f4510ef-5e01-430a-b609-8b7cbbfc113a\n\nChecks\n\narchitecture/conformance · completed · success · 99deb6af98dfaca476852b2cf6c64bdbd3563d64\narchitecture/conformance · completed · success · 465305a330b25bb545a0f9350359eeb6d1b269c8\nИстория посещений (1)\nnot_started\ndev_verification\ndev_verification\n\nno Dev verification exists for this change\n\nИстория посещений (1)\nunknown\nreview\nreview\n\nadapter review has no state projection in task 2.3\n\nИстория посещений (1)\nunknown\nacceptance\nhuman_acceptance_archive\n\nadapter human_acceptance_archive has no state projection in task 2.3\n\nИстория посещений (1)\nИстория команд (5)\nПриёмка результата\n\nПодтверждение проверит, что работа по change подтверждена реальными данными, и запишет ваше решение для конкретной версии кода. При успешной приёмке change будет архивирован.\n\nПроверяемая версия кода: 99deb6af98dfaca476852b2cf6c64bdbd3563d64\n\nЭтот change принят напрямую, без беседы. Решение будет записано для выбранного SHA.\n\nПодтвердить приёмку этой версии\nТекущие блокеры\ntask status is in_progress (4c96a95f-c10b-4ef2-9d13-e5f3ed5e1275) · ждёт: агента · дальше: Wait for the agent that holds the task to finish it\nUsage и стоимость\nattempts: 12\ninput: unknown\noutput: unknown\ncost micros: unknown\nЗадачи и DAG\ndone Implement OpenSpec task 1.2: Предъявить опубликованную версию в просмотрщике этапов и связей (Sonnet; REQ-PLW-001, REQ-PLW-004; зависит от 1.1; доказательство: браузер показывает версию, оба tracks, переходы,\n098cfd93-ce30-4b3b-a340-642798f5a276 · вне execution\nСвязать с ai-product-lifecycle\ndone Implement OpenSpec task 3.2: Провести отмену принадлежащей работы без удаления результатов (Sonnet; REQ-PLW-006, REQ-PLW-007; зависит от 3.1; доказательство: cancelling → cancelled наблюдается на настоящем exe\n0d96425"
+  },
+  "local_screenshot": "worktree .cache/browser-observation.jpg"
+}
