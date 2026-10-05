@@ -2325,6 +2325,9 @@ mod tests {
         let task_id = Uuid::new_v4();
         sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'Lifecycle implementation', 'alice', 'open', $3)")
             .bind(task_id).bind(repo_id.as_uuid()).bind(change_id).execute(&state.db_pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET product_process_execution_id = $2 WHERE id = $1")
+            .bind(task_id).bind(started["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()).unwrap())
+            .execute(&state.db_pool).await.unwrap();
         let parent_run_id = Uuid::new_v4();
         let child_run_id = Uuid::new_v4();
         sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness, status, outcome, summary) VALUES ($1, $2, $3, $4, 'alice', 'agent', 'test', 'failed', 'retryable', 'parent attempt')")
@@ -2376,6 +2379,63 @@ mod tests {
             .bind(started["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()).unwrap())
             .fetch_one(&state.db_pool).await.unwrap();
         assert_eq!(visit_count, visit_count_after_reads, "REST and MCP reads must not append stage visits");
+
+        let review_mr_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1, $2, $2, 'main', 'agent/lifecycle-review', 'Lifecycle review', 'alice', 'open')")
+            .bind(review_mr_id).bind(repo_id.as_uuid()).execute(&state.db_pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1")
+            .bind(task_id).bind(review_mr_id).execute(&state.db_pool).await.unwrap();
+        let review_endpoint = format!("/repos/{}/merge-requests/{review_mr_id}/reviews", repo_id.as_uuid());
+        let (review_status, review) = post_json_as(&app, Some(&auth), &review_endpoint, serde_json::json!({"state":"changes_requested"})).await;
+        assert_eq!(review_status, StatusCode::OK, "the existing MR review route must accept the human decision: {review}");
+        let (projection_status, projected) = get_json_as(&app, Some(&auth), &endpoint).await;
+        assert_eq!(projection_status, StatusCode::OK);
+        let stages = projected[0]["delivery_stages"].as_array().unwrap();
+        let review_stage = stages.iter().find(|stage| stage["stage_id"] == "review").unwrap();
+        assert_eq!(review_stage["state"], "waiting", "changes_requested must remain visible as a human rework decision");
+        let review_visit = review_stage["visits"].as_array().unwrap().last().unwrap();
+        assert_eq!(review_visit["source_kind"], "mr_review");
+        assert_eq!(review_visit["source_ref"], review_mr_id.to_string());
+        assert!(review_visit["reason"].as_str().unwrap().contains(&review["id"].as_str().unwrap().to_string()));
+        assert!(review_visit["reason"].as_str().unwrap().contains("requested specification rework by alice"));
+        let specification = stages.iter().find(|stage| stage["stage_id"] == "specification").unwrap();
+        let rework_visit = specification["visits"].as_array().unwrap().last().unwrap();
+        assert_eq!(rework_visit["visit_number"], 2, "the pinned specification_rework transition must create a new specification visit");
+        assert_eq!(rework_visit["event_type"], "entered");
+        assert_eq!(rework_visit["state"], "running");
+        assert_eq!(rework_visit["source_kind"], "mr_review");
+        assert_eq!(rework_visit["source_ref"], review_mr_id.to_string());
+        assert!(rework_visit["reason"].as_str().unwrap().contains(&review["id"].as_str().unwrap().to_string()));
+        assert!(rework_visit["reason"].as_str().unwrap().contains("requested specification rework by alice"));
+        assert!(rework_visit["reason"].as_str().unwrap().contains("human_decision: specification_rework"));
+
+        let execution_id = started["id"].as_str().unwrap();
+        let command_endpoint = format!("/repos/{}/changes/{change_id}/product-process-executions/{execution_id}/commands", repo_id.as_uuid());
+        let (pause_status, pausing) = post_json_as(&app, Some(&auth), &command_endpoint, serde_json::json!({
+            "action": "pause", "idempotency_key": "pause-after-review-rework", "expected_revision": 0, "reason": "review requested specification rework"
+        })).await;
+        assert_eq!(pause_status, StatusCode::ACCEPTED, "the execution must durably pause before testing its resume gate: {pausing}");
+        let confirmation_endpoint = format!("/repos/{}/product-process-executions/{execution_id}/pause-confirmation", repo_id.as_uuid());
+        let (confirmation_status, confirmation) = post_json_as(&app, Some(&auth), &confirmation_endpoint, serde_json::json!({})).await;
+        assert_eq!(confirmation_status, StatusCode::OK, "completed associated work permits pause confirmation: {confirmation}");
+        let (resume_status, resume) = post_json_as(&app, Some(&auth), &command_endpoint, serde_json::json!({
+            "action": "resume", "idempotency_key": "resume-before-spec-approval", "expected_revision": 2, "reason": "operator tried to resume before new approval"
+        })).await;
+        assert_eq!(resume_status, StatusCode::CONFLICT, "resume must not bypass the pinned specification rework gate: {resume}");
+        assert!(resume.to_string().contains("new approved Discovery version"), "resume conflict must explain the unmet gate: {resume}");
+        let (approved_status, approved_review) = post_json_as(&app, Some(&auth), &review_endpoint, serde_json::json!({"state":"approved"})).await;
+        assert_eq!(approved_status, StatusCode::OK, "the same reviewer can update the canonical MR decision: {approved_review}");
+        let (history_status, history_projection) = get_json_as(&app, Some(&auth), &endpoint).await;
+        assert_eq!(history_status, StatusCode::OK);
+        let review_history = history_projection[0]["delivery_stages"].as_array().unwrap().iter()
+            .find(|stage| stage["stage_id"] == "review").unwrap()["visits"].as_array().unwrap();
+        assert_eq!(review_history.len(), 3, "review resubmission must append history while the canonical review row is updated in place");
+        assert!(review_history[1]["reason"].as_str().unwrap().contains("human_decision: specification_rework"));
+        assert_eq!(review_history[2]["state"], "succeeded");
+        assert!(review_history[2]["reason"].as_str().unwrap().contains(&approved_review["id"].as_str().unwrap().to_string()));
+        let latest_specification = history_projection[0]["delivery_stages"].as_array().unwrap().iter()
+            .find(|stage| stage["stage_id"] == "specification").unwrap();
+        assert_eq!(latest_specification["state"], "running", "approving the delivery MR must not erase the specification rework gate");
     }
 
     #[tokio::test]
