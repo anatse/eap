@@ -363,6 +363,17 @@ pub struct StoredProductProcessExecution {
     pub created_at: DateTime<Utc>,
     pub discovery_results: Vec<ProductProcessDiscoveryResult>,
     pub delivery_stages: Vec<StoredProductProcessDeliveryStage>,
+    pub history: Vec<ProductProcessExecutionHistoryEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProductProcessExecutionHistoryEvent {
+    pub event_type: String,
+    pub from_status: String,
+    pub to_status: String,
+    pub reason: String,
+    pub actor_subject: String,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -519,6 +530,7 @@ impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
             created_at: row.12,
             discovery_results: Vec::new(),
             delivery_stages: Vec::new(),
+            history: Vec::new(),
         }
     }
 }
@@ -617,6 +629,7 @@ impl SpecStore {
             tx.commit().await.map_err(|error| Error::Other(format!("failed to finish product-process execution retry: {error}")))?;
             existing.discovery_results = self.list_product_process_discovery_results(existing.id).await?;
             existing.delivery_stages = self.list_product_process_delivery_stages(&existing).await?;
+            existing.history = self.list_product_process_execution_history(existing.id).await?;
             return Ok((existing, false));
         }
 
@@ -679,6 +692,7 @@ impl SpecStore {
         let mut execution = execution;
         execution.discovery_results = self.list_product_process_discovery_results(execution.id).await?;
         execution.delivery_stages = self.list_product_process_delivery_stages(&execution).await?;
+        execution.history = self.list_product_process_execution_history(execution.id).await?;
         Ok((execution, created))
     }
 
@@ -697,23 +711,137 @@ impl SpecStore {
         for execution in &mut executions {
             execution.discovery_results = self.list_product_process_discovery_results(execution.id).await?;
             execution.delivery_stages = self.list_product_process_delivery_stages(execution).await?;
+            execution.history = self.list_product_process_execution_history(execution.id).await?;
         }
         Ok(executions)
     }
 
+    pub async fn command_product_process_execution(
+        &self, repo_id: RepoId, repository_change_id: Uuid, execution_id: Uuid,
+        action: &str, idempotency_key: &str, expected_revision: i64, reason: &str, actor_subject: &str,
+    ) -> Result<StoredProductProcessExecution> {
+        let key = idempotency_key.trim();
+        let reason = reason.trim();
+        if !matches!(action, "pause" | "resume") || key.is_empty() || key.len() > 200 || reason.is_empty() || reason.len() > 2000 {
+            return Err(Error::InvalidInput("action, idempotency_key, and reason are required and must be within their limits".into()));
+        }
+        if expected_revision < 0 { return Err(Error::InvalidInput("expected_revision must not be negative".into())); }
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        let current: Option<(String, i64)> = sqlx::query_as(
+            "SELECT status, revision FROM product_process_execution WHERE id = $1 AND repo_id = $2 AND repository_change_id = $3 FOR UPDATE",
+        ).bind(execution_id).bind(repo_id.as_uuid()).bind(repository_change_id)
+            .fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let Some((status, revision)) = current else { return Err(Error::NotFound("product-process execution not found".into())); };
+        if let Some((old_action, old_reason)) = sqlx::query_as::<_, (String, String)>(
+            "SELECT action, reason FROM product_process_execution_command WHERE execution_id = $1 AND idempotency_key = $2",
+        ).bind(execution_id).bind(key).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))? {
+            if old_action != action || old_reason != reason { return Err(Error::Conflict("idempotency_key was already used for a different command".into())); }
+            tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+            return self.load_execution(repo_id, repository_change_id, execution_id).await;
+        }
+        if expected_revision != revision { return Err(Error::Conflict(format!("stale product-process revision: expected {expected_revision}, current {revision}"))); }
+        let (next, event_type) = match (action, status.as_str()) {
+            ("pause", "active") => ("pausing", "pause_requested"),
+            ("resume", "paused") => ("active", "resumed"),
+            _ => return Err(Error::Conflict(format!("cannot {action} product-process execution from {status}"))),
+        };
+        let command_id = Uuid::new_v4();
+        let result_revision = revision + 1;
+        sqlx::query("INSERT INTO product_process_execution_command (id, repo_id, execution_id, idempotency_key, action, reason, expected_revision, result_revision, result_status, actor_subject) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+            .bind(command_id).bind(repo_id.as_uuid()).bind(execution_id).bind(key).bind(action).bind(reason).bind(expected_revision).bind(result_revision).bind(next).bind(actor_subject)
+            .execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        sqlx::query("UPDATE product_process_execution SET status = $2, revision = $3 WHERE id = $1")
+            .bind(execution_id).bind(next).bind(result_revision).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        sqlx::query("INSERT INTO product_process_execution_event (repo_id, execution_id, command_id, event_type, from_status, to_status, reason, actor_subject) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(repo_id.as_uuid()).bind(execution_id).bind(command_id).bind(event_type).bind(status).bind(next).bind(reason).bind(actor_subject)
+            .execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        if action == "resume" {
+            sqlx::query(
+                "WITH inserted AS (
+                    INSERT INTO outbox (repo_id, topic, event_key, payload)
+                    SELECT task.repo_id, 'task-status-changed',
+                           'product-process-resume:' || $2::text || ':' || task.id::text,
+                           jsonb_build_object('task_id', task.id, 'repo_id', task.repo_id,
+                             'old_status', 'paused', 'new_status', 'open', 'skill_tags', task.skill_tags,
+                             'coding_ready', (task.spec_change_task_id IS NOT NULL OR task.merge_request_id IS NOT NULL),
+                             'occurred_at', now())
+                    FROM agent_task task
+                    WHERE task.product_process_execution_id = $1 AND task.status = 'open'
+                    RETURNING 1
+                 ) SELECT pg_notify('platform_outbox', $3) FROM inserted",
+            ).bind(execution_id).bind(command_id).bind(repo_id.to_string())
+                .execute(&mut *tx).await.map_err(|e| Error::Other(format!("failed to queue product-process resume dispatch: {e}")))?;
+        }
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        self.load_execution(repo_id, repository_change_id, execution_id).await
+    }
+
+    pub async fn list_pausing_product_process_executions(&self, repo_id: RepoId) -> Result<Vec<Uuid>> {
+        sqlx::query_scalar("SELECT id FROM product_process_execution WHERE repo_id = $1 AND status = 'pausing' ORDER BY created_at, id")
+            .bind(repo_id.as_uuid()).fetch_all(&self.db_pool).await.map_err(|e| Error::Other(e.to_string()))
+    }
+
+    pub async fn acknowledge_product_process_pause(&self, repo_id: RepoId, execution_id: Uuid, actor_subject: &str) -> Result<bool> {
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM product_process_execution WHERE id = $1 AND repo_id = $2 FOR UPDATE")
+            .bind(execution_id).bind(repo_id.as_uuid()).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let Some(status) = status else { return Err(Error::NotFound("product-process execution not found".into())); };
+        if status != "pausing" { tx.commit().await.map_err(|e| Error::Other(e.to_string()))?; return Ok(status == "paused"); }
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM agent_run r JOIN agent_task t ON t.id = r.agent_task_id
+                 WHERE t.product_process_execution_id = $1 AND r.status IN ('created','running')
+             ) OR EXISTS (
+                SELECT 1 FROM managed_job_retry mr JOIN agent_task t ON t.id = mr.task_id
+                 WHERE t.product_process_execution_id = $1 AND mr.state IN ('reserved','run_created','job_created')
+             ) OR EXISTS (
+                SELECT 1 FROM managed_job_intent intent JOIN agent_task t ON t.id = intent.task_id
+                 WHERE t.product_process_execution_id = $1
+                   AND intent.lease_owner IS NOT NULL AND intent.lease_expires_at > now()
+                   AND intent.state IN ('pending','run_created','job_created')
+             )",
+        )
+            .bind(execution_id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        if active { tx.commit().await.map_err(|e| Error::Other(e.to_string()))?; return Ok(false); }
+        sqlx::query("UPDATE product_process_execution SET status = 'paused', revision = revision + 1 WHERE id = $1")
+            .bind(execution_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        sqlx::query("INSERT INTO product_process_execution_event (repo_id, execution_id, event_type, from_status, to_status, reason, actor_subject) VALUES ($1,$2,'pause_confirmed','pausing','paused','safe boundary confirmed',$3)")
+            .bind(repo_id.as_uuid()).bind(execution_id).bind(actor_subject).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(true)
+    }
+
+    async fn load_execution(&self, repo_id: RepoId, repository_change_id: Uuid, execution_id: Uuid) -> Result<StoredProductProcessExecution> {
+        let row = sqlx::query_as::<_, ProductProcessExecutionRow>(PRODUCT_PROCESS_EXECUTION_BY_ID_QUERY).bind(execution_id)
+            .fetch_optional(&self.db_pool).await.map_err(|e| Error::Other(e.to_string()))?
+            .filter(|row| row.1 == repo_id.as_uuid() && row.2 == repository_change_id)
+            .ok_or_else(|| Error::NotFound("product-process execution not found".into()))?;
+        let mut execution = StoredProductProcessExecution::from(row);
+        execution.discovery_results = self.list_product_process_discovery_results(execution.id).await?;
+        execution.delivery_stages = self.list_product_process_delivery_stages(&execution).await?;
+        execution.history = self.list_product_process_execution_history(execution.id).await?;
+        Ok(execution)
+    }
+
+    async fn list_product_process_execution_history(&self, execution_id: Uuid) -> Result<Vec<ProductProcessExecutionHistoryEvent>> {
+        let rows: Vec<(String, String, String, String, String, DateTime<Utc>)> = sqlx::query_as("SELECT event_type, from_status, to_status, reason, actor_subject, created_at FROM product_process_execution_event WHERE execution_id = $1 ORDER BY id")
+            .bind(execution_id).fetch_all(&self.db_pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(rows.into_iter().map(|r| ProductProcessExecutionHistoryEvent { event_type: r.0, from_status: r.1, to_status: r.2, reason: r.3, actor_subject: r.4, created_at: r.5 }).collect())
+    }
+
     async fn list_product_process_delivery_stages(&self, execution: &StoredProductProcessExecution) -> Result<Vec<StoredProductProcessDeliveryStage>> {
         let tasks: Vec<ProductProcessTaskEvidence> = sqlx::query_as::<_, (Uuid, String, String)>(
-            "SELECT id, title, status FROM agent_task WHERE repository_change_id = $1 ORDER BY created_at, id",
-        ).bind(execution.repository_change_id).fetch_all(&self.db_pool).await
+            "SELECT id, title, status FROM agent_task WHERE product_process_execution_id = $1 ORDER BY created_at, id",
+        ).bind(execution.id).fetch_all(&self.db_pool).await
             .map_err(|error| Error::Other(format!("failed to read product-process Delivery tasks: {error}")))?
             .into_iter().map(|row| ProductProcessTaskEvidence { id: row.0, title: row.1, status: row.2 }).collect();
         let attempts: Vec<ProductProcessAttemptEvidence> = sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<Uuid>, String, Option<String>, Option<String>, Option<String>, DateTime<Utc>)>(
             "SELECT r.id, r.agent_task_id, r.parent_run_id, r.status, r.outcome, r.summary, f.class, r.created_at
              FROM agent_run r JOIN agent_task t ON t.id = r.agent_task_id
              LEFT JOIN agent_run_failure f ON f.run_id = r.id
-             WHERE r.repo_id = $1 AND t.repository_change_id = $2
+             WHERE r.repo_id = $1 AND t.product_process_execution_id = $2
              ORDER BY t.id, r.created_at, r.id",
-        ).bind(execution.repo_id).bind(execution.repository_change_id).fetch_all(&self.db_pool).await
+        ).bind(execution.repo_id).bind(execution.id).fetch_all(&self.db_pool).await
             .map_err(|error| Error::Other(format!("failed to read product-process coding attempts: {error}")))?
             .into_iter().filter_map(|row| row.1.map(|task_id| ProductProcessAttemptEvidence {
                 id: row.0, task_id, parent_run_id: row.2, status: row.3, outcome: row.4, summary: row.5,
@@ -722,8 +850,8 @@ impl SpecStore {
         let checkpoints: Vec<ProductProcessCheckpointEvidence> = sqlx::query_as::<_, (Uuid, Uuid, Uuid, String, String, DateTime<Utc>)>(
             "SELECT c.id, c.run_id, c.task_id, c.state, c.manifest_hash, c.created_at
              FROM agent_checkpoint c JOIN agent_task t ON t.id = c.task_id
-             WHERE t.repository_change_id = $1 ORDER BY c.created_at, c.id",
-        ).bind(execution.repository_change_id).fetch_all(&self.db_pool).await
+             WHERE t.product_process_execution_id = $1 ORDER BY c.created_at, c.id",
+        ).bind(execution.id).fetch_all(&self.db_pool).await
             .map_err(|error| Error::Other(format!("failed to read product-process checkpoints: {error}")))?
             .into_iter().map(|row| ProductProcessCheckpointEvidence {
                 id: row.0, run_id: row.1, task_id: row.2, state: row.3, manifest_hash: row.4, created_at: row.5,
@@ -739,8 +867,9 @@ impl SpecStore {
                    AND mr.target_repo_id = p.repo_id AND mr.source_branch = p.resource_ref
                  ORDER BY candidate.created_at DESC, candidate.id DESC LIMIT 1
              ) linked ON TRUE
-             WHERE p.repo_id = $1 AND p.repository_change_id = $2 ORDER BY p.created_at, p.id",
-        ).bind(execution.repo_id).bind(execution.repository_change_id).fetch_all(&self.db_pool).await
+             JOIN agent_task task ON task.id = p.agent_task_id AND task.product_process_execution_id = $2
+             WHERE p.repo_id = $1 ORDER BY p.created_at, p.id",
+        ).bind(execution.repo_id).bind(execution.id).fetch_all(&self.db_pool).await
             .map_err(|error| Error::Other(format!("failed to read product-process coding artifacts: {error}")))?
             .into_iter().map(|row| ProductProcessArtifactEvidence {
                 id: row.0, task_id: row.1, commit_sha: row.2, merge_request_id: row.3, action: row.4,
@@ -748,8 +877,9 @@ impl SpecStore {
         let checks: Vec<ProductProcessCheckEvidence> = sqlx::query_as::<_, (Uuid, String, String, String, Option<String>, Option<String>)>(
             "SELECT DISTINCT c.id, c.sha, c.context, c.status, c.conclusion, c.target_url
              FROM mr_status_check c JOIN agent_provenance p ON p.repo_id = c.repo_id AND p.commit_sha = c.sha
-             WHERE p.repository_change_id = $1 ORDER BY c.id",
-        ).bind(execution.repository_change_id).fetch_all(&self.db_pool).await
+             JOIN agent_task task ON task.id = p.agent_task_id AND task.product_process_execution_id = $1
+             WHERE c.repo_id = $2 ORDER BY c.id",
+        ).bind(execution.id).bind(execution.repo_id).fetch_all(&self.db_pool).await
             .map_err(|error| Error::Other(format!("failed to read product-process check evidence: {error}")))?
             .into_iter().map(|row| ProductProcessCheckEvidence {
                 id: row.0, sha: row.1, context: row.2, status: row.3, conclusion: row.4, target_url: row.5,

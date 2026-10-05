@@ -1587,6 +1587,19 @@ fn build_app(state: AppState) -> Router {
             "/repos/{id}/changes/{change_id}/product-process-executions/{execution_id}/discovery-results",
             post(spec_api::record_product_process_discovery_result),
         )
+        .route(
+            "/repos/{id}/changes/{change_id}/product-process-executions/{execution_id}/commands",
+            post(spec_api::command_product_process_execution),
+        )
+        .route("/repos/{id}/tasks/{task_id}/product-process-execution", post(spec_api::attach_task_to_product_process_execution))
+        .route(
+            "/repos/{id}/product-process-executions/pausing",
+            get(spec_api::list_pausing_product_process_executions),
+        )
+        .route(
+            "/repos/{id}/product-process-executions/{execution_id}/pause-confirmation",
+            post(spec_api::confirm_product_process_pause),
+        )
         // add-working-agreement-tool 1.5: this repository's own working
         // agreement (openspec/config.yaml), same source as the
         // get_working_agreement MCP tool.
@@ -2080,6 +2093,72 @@ mod tests {
         assert_eq!(first["repository_change_id"], change.id.to_string());
         assert_eq!(first["definition_sha"], source_sha);
         assert_eq!(first["content_sha"], first_content_sha);
+
+        let task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, description, author_subject, repository_change_id) VALUES ($1,$2,'execution-scoped task','test safe-boundary ownership','alice',$3)")
+            .bind(task_id).bind(repo_id.as_uuid()).bind(change.id).execute(&state.db_pool).await.unwrap();
+        let attach_url = format!("/repos/{}/tasks/{task_id}/product-process-execution", repo_id.as_uuid());
+        let (attach_status, attached) = post_json_as(&app, Some(&auth), &attach_url, serde_json::json!({"execution_id":first["id"]})).await;
+        assert_eq!(attach_status, StatusCode::OK, "the task must be explicitly owned by this execution: {attached}");
+        let run_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness, status, started_at) VALUES ($1,$2,$3,$4,'alice','human','focused-test','running',now())")
+            .bind(run_id).bind(repo_id.as_uuid()).bind(task_id).bind(change.id).execute(&state.db_pool).await.unwrap();
+
+        let pause_endpoint = format!("{endpoint}/{}/commands", first["id"].as_str().unwrap());
+        let (pause_status, pausing) = post_json_as(
+            &app,
+            Some(&auth),
+            &pause_endpoint,
+            serde_json::json!({
+                "action": "pause",
+                "idempotency_key": "pause-process-once",
+                "expected_revision": 0,
+                "reason": "operator requested pause",
+            }),
+        )
+        .await;
+        assert_eq!(pause_status, StatusCode::ACCEPTED, "pause must be accepted durably before the controller confirms a safe boundary: {pausing}");
+        assert_eq!(pausing["status"], "pausing");
+        assert_eq!(pausing["revision"], 1);
+        let (pause_retry_status, pause_retry) = post_json_as(
+            &app, Some(&auth), &pause_endpoint,
+            serde_json::json!({"action":"pause","idempotency_key":"pause-process-once","expected_revision":0,"reason":"operator requested pause"}),
+        ).await;
+        assert_eq!(pause_retry_status, StatusCode::ACCEPTED);
+        assert_eq!(pause_retry["history"].as_array().unwrap().len(), 1, "an idempotent command retry must not append a duplicate event");
+        let confirm_endpoint = format!("/repos/{}/product-process-executions/{}/pause-confirmation", repo_id.as_uuid(), first["id"].as_str().unwrap());
+        let (confirm_status, confirmed) = post_json_as(&app, Some(&auth), &confirm_endpoint, serde_json::json!({})).await;
+        assert_eq!(confirm_status, StatusCode::ACCEPTED, "a running task owned by this execution prevents premature pause confirmation: {confirmed}");
+        assert_eq!(confirmed["confirmed"], false);
+        sqlx::query("UPDATE agent_run SET status = 'completed', finished_at = now() WHERE id = $1").bind(run_id).execute(&state.db_pool).await.unwrap();
+        let leased_intent_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO managed_job_intent (id, repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, attempt, state, selection_explanation, lease_owner, lease_expires_at) VALUES ($1,$2,$3,$4,$4,'pause-test',1,1,'pending','{}',$5,now() + interval '2 minutes')")
+            .bind(leased_intent_id).bind(repo_id.as_uuid()).bind(task_id).bind(format!("pause-lease-{leased_intent_id}")).bind(Uuid::new_v4()).execute(&state.db_pool).await.unwrap();
+        let (confirm_status, confirmed) = post_json_as(&app, Some(&auth), &confirm_endpoint, serde_json::json!({})).await;
+        assert_eq!(confirm_status, StatusCode::ACCEPTED, "pause must wait for a controller reservation acquired before pause was requested: {confirmed}");
+        assert_eq!(confirmed["confirmed"], false);
+        sqlx::query("UPDATE managed_job_intent SET lease_owner = NULL, lease_expires_at = NULL WHERE id = $1").bind(leased_intent_id).execute(&state.db_pool).await.unwrap();
+        let (confirm_status, confirmed) = post_json_as(&app, Some(&auth), &confirm_endpoint, serde_json::json!({})).await;
+        assert_eq!(confirm_status, StatusCode::OK, "the controller may confirm pause once associated work has reached a safe boundary: {confirmed}");
+        let (held_status, held) = post_json_as(
+            &app,
+            Some(&auth),
+            &format!("/repos/{}/managed-job-intents", repo_id.as_uuid()),
+            serde_json::json!({
+                "dedup_key": format!("managed:{}:{}", repo_id, task_id),
+                "task_id": task_id,
+                "profile_id": "paused-profile",
+                "profile_version": 1,
+                "selection_explanation": {"selected":{"profile_id":"paused-profile","profile_version":1}},
+            }),
+        ).await;
+        assert_eq!(held_status, StatusCode::CONFLICT, "a paused execution must reject a racing managed reservation: {held}");
+        let (resume_status, resumed) = post_json_as(&app, Some(&auth), &pause_endpoint, serde_json::json!({"action":"resume","idempotency_key":"resume-process-once","expected_revision":2,"reason":"operator resumed work"})).await;
+        assert_eq!(resume_status, StatusCode::OK, "resume must preserve the pinned process while reopening dispatch: {resumed}");
+        assert_eq!(resumed["status"], "active");
+        assert_eq!(resumed["definition_sha"], source_sha);
+        assert_eq!(resumed["history"].as_array().unwrap().len(), 3);
+        assert!(resumed["delivery_stages"].as_array().unwrap().iter().any(|stage| stage["tasks"].as_array().unwrap().iter().any(|task| task["id"] == task_id.to_string())), "only explicitly associated tasks should appear in this execution projection");
 
         let newer_process = process.replace("name: Жизненный цикл AI-продукта", "name: Новая публикация продуктового процесса");
         std::fs::write(&process_path, newer_process).unwrap();

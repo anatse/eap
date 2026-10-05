@@ -135,16 +135,16 @@ pub async fn get_change_view(
             .into_response();
     };
 
-    let tasks: Vec<Value> = match sqlx::query_as::<_, (Uuid, String, String, Option<String>, Option<Uuid>, Option<String>, Option<String>)>(
-        "SELECT t.id, t.title, t.status, t.claimed_by, t.merge_request_id, t.description, t.blocked_reason
+    let tasks: Vec<Value> = match sqlx::query_as::<_, (Uuid, String, String, Option<String>, Option<Uuid>, Option<String>, Option<String>, Option<Uuid>)>(
+        "SELECT t.id, t.title, t.status, t.claimed_by, t.merge_request_id, t.description, t.blocked_reason, t.product_process_execution_id
          FROM agent_task t WHERE t.repository_change_id = $1 ORDER BY t.created_at, t.id",
     )
     .bind(id)
     .fetch_all(&state.db_pool)
     .await
     {
-        Ok(rows) => rows.into_iter().map(|(task_id, title, task_status, claimed_by, mr_id, description, blocked_reason)|
-            json!({"id": task_id, "title": title, "status": task_status, "claimed_by": claimed_by, "merge_request_id": mr_id, "description": description, "blocked_reason": blocked_reason})
+        Ok(rows) => rows.into_iter().map(|(task_id, title, task_status, claimed_by, mr_id, description, blocked_reason, execution_id)|
+            json!({"id": task_id, "title": title, "status": task_status, "claimed_by": claimed_by, "merge_request_id": mr_id, "description": description, "blocked_reason": blocked_reason, "product_process_execution_id": execution_id})
         ).collect(),
         Err(error) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     };

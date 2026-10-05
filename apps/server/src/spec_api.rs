@@ -822,6 +822,83 @@ pub async fn list_product_process_executions(State(state): State<AppState>, head
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ProductProcessExecutionCommandRequest {
+    pub action: String,
+    pub idempotency_key: String,
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
+pub async fn command_product_process_execution(
+    State(state): State<AppState>, headers: HeaderMap, Path((repo_uuid, change_id, execution_id)): Path<(Uuid, Uuid, Uuid)>,
+    Json(request): Json<ProductProcessExecutionCommandRequest>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authn::authenticate(&state, &headers).await { Ok(claims) => claims, Err(response) => return response };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await { return authn::forbidden(error); }
+    match state.spec.command_product_process_execution(repo_id, change_id, execution_id, &request.action, &request.idempotency_key, request.expected_revision, &request.reason, &claims.subject).await {
+        Ok(execution) => {
+            let status = if request.action == "pause" { StatusCode::ACCEPTED } else { StatusCode::OK };
+            (status, Json(execution)).into_response()
+        }
+        Err(error) => error_response(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachTaskToProductProcessExecutionRequest { pub execution_id: Uuid }
+
+pub async fn attach_task_to_product_process_execution(
+    State(state): State<AppState>, headers: HeaderMap, Path((repo_uuid, task_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<AttachTaskToProductProcessExecutionRequest>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authn::authenticate(&state, &headers).await { Ok(claims) => claims, Err(response) => return response };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await { return authn::forbidden(error); }
+    let result = async {
+        let mut tx = state.db_pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        let row: Option<(Option<Uuid>, Option<Uuid>, Uuid, String)> = sqlx::query_as(
+            "SELECT t.repository_change_id, t.product_process_execution_id, e.repository_change_id, e.status
+               FROM agent_task t JOIN product_process_execution e ON e.id = $2 AND e.repo_id = $3
+              WHERE t.id = $1 AND t.repo_id = $3 FOR UPDATE OF t FOR SHARE OF e",
+        ).bind(task_id).bind(request.execution_id).bind(repo_id.as_uuid()).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let Some((task_change, existing_execution, execution_change, execution_status)) = row else { return Err(Error::NotFound("task or execution not found".into())); };
+        if execution_status != "active" { return Err(Error::Conflict("tasks cannot be attached while the execution is pausing or paused".into())); }
+        if task_change.is_none() || task_change != Some(execution_change) { return Err(Error::InvalidInput("task and product-process execution must belong to the same repository change".into())); }
+        if existing_execution.is_some_and(|id| id != request.execution_id) { return Err(Error::Conflict("task is already associated with another product-process execution".into())); }
+        let active_run: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM agent_run WHERE agent_task_id = $1 AND status IN ('created','running'))").bind(task_id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        if active_run { return Err(Error::Conflict("task with an active Agent Run cannot be attached to a product-process execution".into())); }
+        sqlx::query("UPDATE agent_task SET product_process_execution_id = $2, updated_at = now() WHERE id = $1").bind(task_id).bind(request.execution_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok::<_, Error>(())
+    }.await;
+    match result { Ok(()) => (StatusCode::OK, Json(serde_json::json!({"task_id":task_id,"execution_id":request.execution_id}))).into_response(), Err(error) => error_response(error) }
+}
+
+pub async fn list_pausing_product_process_executions(State(state): State<AppState>, headers: HeaderMap, Path(repo_uuid): Path<Uuid>) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authn::authenticate(&state, &headers).await { Ok(claims) => claims, Err(response) => return response };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await { return authn::forbidden(error); }
+    match state.spec.list_pausing_product_process_executions(repo_id).await {
+        Ok(executions) => Json(executions).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+pub async fn confirm_product_process_pause(State(state): State<AppState>, headers: HeaderMap, Path((repo_uuid, execution_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authn::authenticate(&state, &headers).await { Ok(claims) => claims, Err(response) => return response };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await { return authn::forbidden(error); }
+    match state.spec.acknowledge_product_process_pause(repo_id, execution_id, &claims.subject).await {
+        Ok(true) => (StatusCode::OK, Json(serde_json::json!({"confirmed": true}))).into_response(),
+        Ok(false) => (StatusCode::ACCEPTED, Json(serde_json::json!({"confirmed": false}))).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecordProductProcessDiscoveryResultRequest {
     pub stage_id: String,
     pub output: String,
