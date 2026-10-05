@@ -756,6 +756,27 @@ impl SpecStore {
             ("cancel", "active" | "pausing" | "paused") => ("cancelling", "cancel_requested"),
             _ => return Err(Error::Conflict(format!("cannot {action} product-process execution from {status}"))),
         };
+        if action == "resume" {
+            let specification_rework_pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM product_process_stage_visit latest
+                     WHERE latest.execution_id = $1 AND latest.stage_id = 'specification'
+                       AND latest.visit_number = (SELECT max(visit_number) FROM product_process_stage_visit WHERE execution_id = $1 AND stage_id = 'specification')
+                       AND latest.event_number = (SELECT max(event_number) FROM product_process_stage_visit WHERE execution_id = $1 AND stage_id = 'specification' AND visit_number = latest.visit_number)
+                       AND latest.state <> 'succeeded'
+                       AND EXISTS (
+                           SELECT 1 FROM product_process_stage_visit rework
+                            WHERE rework.execution_id = latest.execution_id AND rework.stage_id = latest.stage_id
+                              AND rework.visit_number = latest.visit_number
+                              AND rework.source_kind = 'mr_review'
+                              AND rework.reason LIKE '%human_decision: specification_rework%'
+                       )
+                )",
+            ).bind(execution_id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            if specification_rework_pending {
+                return Err(Error::Conflict("product-process specification rework needs a new approved Discovery version before resume".into()));
+            }
+        }
         let command_id = Uuid::new_v4();
         let result_revision = revision + 1;
         sqlx::query("INSERT INTO product_process_execution_command (id, repo_id, execution_id, idempotency_key, action, reason, expected_revision, result_revision, result_status, actor_subject) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
