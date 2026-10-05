@@ -838,7 +838,7 @@ pub async fn command_product_process_execution(
     if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await { return authn::forbidden(error); }
     match state.spec.command_product_process_execution(repo_id, change_id, execution_id, &request.action, &request.idempotency_key, request.expected_revision, &request.reason, &claims.subject).await {
         Ok(execution) => {
-            let status = if request.action == "pause" { StatusCode::ACCEPTED } else { StatusCode::OK };
+            let status = if matches!(request.action.as_str(), "pause" | "cancel") { StatusCode::ACCEPTED } else { StatusCode::OK };
             (status, Json(execution)).into_response()
         }
         Err(error) => error_response(error),
@@ -891,6 +891,25 @@ pub async fn confirm_product_process_pause(State(state): State<AppState>, header
     let claims = match authn::authenticate(&state, &headers).await { Ok(claims) => claims, Err(response) => return response };
     if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await { return authn::forbidden(error); }
     match state.spec.acknowledge_product_process_pause(repo_id, execution_id, &claims.subject).await {
+        Ok(true) => (StatusCode::OK, Json(serde_json::json!({"confirmed": true}))).into_response(),
+        Ok(false) => (StatusCode::ACCEPTED, Json(serde_json::json!({"confirmed": false}))).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+pub async fn list_product_process_cancellation_work(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authn::authenticate(&state, &headers).await { return response; }
+    match state.spec.list_product_process_cancellation_work().await {
+        Ok(work) => Json(work).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+pub async fn confirm_product_process_cancellation(State(state): State<AppState>, headers: HeaderMap, Path((repo_uuid, execution_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authn::authenticate(&state, &headers).await { Ok(claims) => claims, Err(response) => return response };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await { return authn::forbidden(error); }
+    match state.spec.acknowledge_product_process_cancellation(repo_id, execution_id, &claims.subject).await {
         Ok(true) => (StatusCode::OK, Json(serde_json::json!({"confirmed": true}))).into_response(),
         Ok(false) => (StatusCode::ACCEPTED, Json(serde_json::json!({"confirmed": false}))).into_response(),
         Err(error) => error_response(error),
