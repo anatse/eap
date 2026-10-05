@@ -1,0 +1,232 @@
+{
+  "observed_at": "2026-10-05T16:20:17.243Z",
+  "repo_id": "b55623ed-10b1-414b-8985-3f8da06df039",
+  "repository_change_id": "e583272c-eb69-4605-8faf-78b4829ed89a",
+  "task_id": "4c96a95f-c10b-4ef2-9d13-e5f3ed5e1275",
+  "run_id": "c42c1b6a-a074-4586-b5b8-f404f43be89f",
+  "execution_id": "bcf92b96-6655-4fbd-8590-af596df864e7",
+  "status": "active",
+  "revision": 3,
+  "definition_sha": "004557d5dd648728f79b61db14f390fa30f53195",
+  "content_sha": "bbd335c6d05a736d4aa0d209b6e48483faf15ab4c05de05f7676deac43d0056d",
+  "discovery_results": [
+    {
+      "id": "8e3c5d1f-ce56-4f4c-9761-8afcd03e02cc",
+      "execution_id": "bcf92b96-6655-4fbd-8590-af596df864e7",
+      "stage_id": "problem",
+      "output": "problem_statement",
+      "outcome": "positive",
+      "summary": "В живом workbench до исправления проекция могла смешивать связанные и чужие execution work и терять durable stage после acceptance/rework. Это подтверждено red-прогонами на настоящих REST маршрутах и описано в evidence, слитом в master.",
+      "reason": null,
+      "intent_sha": "8ddc333e15efc07b25faa7bbe6bbc7f2aa8f0d17",
+      "spec_sha": "65d2d9720711f964f577230e36928b499fee88d6",
+      "sources": [
+        {
+          "kind": "git_document",
+          "sha": "004557d5dd648728f79b61db14f390fa30f53195",
+          "path": "evidence/ai-product-lifecycle-workbench-5-1-recovery.md"
+        },
+        {
+          "kind": "conversation_event",
+          "session_id": "e6b89963-e233-48d7-b821-e35101ae915e",
+          "event_id": "91a58a92-d82b-40e4-9b2e-f4d2e0193493"
+        }
+      ],
+      "recorded_by": "11111111-1111-1111-1111-111111111111",
+      "created_at": "2026-10-05T16:15:53.147338Z"
+    },
+    {
+      "id": "383b68b7-73e4-4185-bcc7-957b462295be",
+      "execution_id": "bcf92b96-6655-4fbd-8590-af596df864e7",
+      "stage_id": "hypothesis",
+      "output": "validated_hypothesis",
+      "outcome": "positive",
+      "summary": "После merge 0182 новый execution закрепил определение за подтверждённым master SHA; linked task 5.1, merged commit и успешный check на том же commit видны в своей REST-проекции.",
+      "reason": null,
+      "intent_sha": "8ddc333e15efc07b25faa7bbe6bbc7f2aa8f0d17",
+      "spec_sha": "65d2d9720711f964f577230e36928b499fee88d6",
+      "sources": [
+        {
+          "kind": "git_document",
+          "sha": "004557d5dd648728f79b61db14f390fa30f53195",
+          "path": "evidence/ai-product-lifecycle-workbench-5-1-recovery.md"
+        },
+        {
+          "kind": "conversation_event",
+          "session_id": "e6b89963-e233-48d7-b821-e35101ae915e",
+          "event_id": "91a58a92-d82b-40e4-9b2e-f4d2e0193493"
+        }
+      ],
+      "recorded_by": "11111111-1111-1111-1111-111111111111",
+      "created_at": "2026-10-05T16:15:53.231087Z"
+    }
+  ],
+  "history": [
+    {
+      "event_type": "pause_requested",
+      "from_status": "active",
+      "to_status": "pausing",
+      "reason": "Проверить durable паузу нового execution на merged runtime.",
+      "actor_subject": "11111111-1111-1111-1111-111111111111",
+      "created_at": "2026-10-05T16:17:26.686206Z"
+    },
+    {
+      "event_type": "pause_confirmed",
+      "from_status": "pausing",
+      "to_status": "paused",
+      "reason": "safe boundary confirmed",
+      "actor_subject": "11111111-1111-1111-1111-111111111111",
+      "created_at": "2026-10-05T16:18:12.378088Z"
+    },
+    {
+      "event_type": "resumed",
+      "from_status": "paused",
+      "to_status": "active",
+      "reason": "Продолжить после подтверждённой durable паузы.",
+      "actor_subject": "11111111-1111-1111-1111-111111111111",
+      "created_at": "2026-10-05T16:18:24.575078Z"
+    }
+  ],
+  "delivery_projection": {
+    "specification": {
+      "state": "not_started",
+      "reason": "no approved specification execution plan exists",
+      "task_ids": [],
+      "artifact_shas": [],
+      "checks": [],
+      "dev_versions": []
+    },
+    "task_plan": {
+      "state": "succeeded",
+      "reason": "1 execution tasks are available",
+      "task_ids": [
+        "4c96a95f-c10b-4ef2-9d13-e5f3ed5e1275"
+      ],
+      "artifact_shas": [],
+      "checks": [],
+      "dev_versions": []
+    },
+    "coding": {
+      "state": "running",
+      "reason": "1 coding attempt(s) are active",
+      "task_ids": [
+        "4c96a95f-c10b-4ef2-9d13-e5f3ed5e1275"
+      ],
+      "artifact_shas": [
+        "8da04efa5e93a894c180f971815b17386aee7db0",
+        null,
+        "413bdcefbcf83c897875b3248d010259e861e91f",
+        null
+      ],
+      "checks": [],
+      "dev_versions": []
+    },
+    "checks": {
+      "state": "succeeded",
+      "reason": "3 check result(s) on linked code concluded successfully",
+      "task_ids": [],
+      "artifact_shas": [
+        "8da04efa5e93a894c180f971815b17386aee7db0",
+        null,
+        "413bdcefbcf83c897875b3248d010259e861e91f",
+        null
+      ],
+      "checks": [
+        {
+          "sha": "413bdcefbcf83c897875b3248d010259e861e91f",
+          "context": "architecture/conformance",
+          "conclusion": "success"
+        },
+        {
+          "sha": "413bdcefbcf83c897875b3248d010259e861e91f",
+          "context": "agent/validate",
+          "conclusion": "success"
+        },
+        {
+          "sha": "8da04efa5e93a894c180f971815b17386aee7db0",
+          "context": "architecture/conformance",
+          "conclusion": "success"
+        }
+      ],
+      "dev_versions": []
+    },
+    "dev_verification": {
+      "state": "not_started",
+      "reason": "no Dev verification exists for this change",
+      "task_ids": [],
+      "artifact_shas": [],
+      "checks": [],
+      "dev_versions": []
+    },
+    "review": {
+      "state": "unknown",
+      "reason": "no human review exists for this execution",
+      "task_ids": [],
+      "artifact_shas": [],
+      "checks": [],
+      "dev_versions": []
+    },
+    "acceptance": {
+      "state": "unknown",
+      "reason": "no human acceptance exists for this execution",
+      "task_ids": [],
+      "artifact_shas": [],
+      "checks": [],
+      "dev_versions": []
+    }
+  },
+  "route_statuses": {
+    "/repos/b55623ed-10b1-414b-8985-3f8da06df039/product-processes": 200,
+    "/repos/b55623ed-10b1-414b-8985-3f8da06df039/changes/e583272c-eb69-4605-8faf-78b4829ed89a/view": 200,
+    "/repos/b55623ed-10b1-414b-8985-3f8da06df039/changes/e583272c-eb69-4605-8faf-78b4829ed89a/product-process-executions": 200
+  },
+  "browser": {
+    "url": "https://127.0.0.1:5173/repos/b55623ed-10b1-414b-8985-3f8da06df039/changes/e583272c-eb69-4605-8faf-78b4829ed89a/view",
+    "title": "Enterprise Git Platform",
+    "headings": [
+      "Change e583272c-eb69-4605-8faf-78b4829ed89a"
+    ],
+    "visible_text": "Enterprise Git Platform\nRepositories\nOrganizations\nSearch\nCluster\nSSH keys\nCredentials\nConnect MCP\nMCP tools\nDocumentation\nDemo User\nEnglish\nSign out\nChange e583272c-eb69-4605-8faf-78b4829ed89a\n\nspec · IN_PROGRESS\n\nProduct process execution\n\nStart a version-pinned execution for this change. Repeating a request with the same key returns the original execution.\n\nЖизненный цикл AI-продукта\n\nai-product-lifecycle · Source commit: 004557d5dd648728f79b61db14f390fa30f53195\n\nView definition\nStart\ncancelled\nai-product-lifecycle · Entry stage: problem\n\nExecution ID: 42ea632a-2ea2-4301-9044-9156201361d8\n\nPinned definition: 5b8063363477cf78d1c5135ad04628b62bf85460 · bbd335c6d05a736d4aa0d209b6e48483faf15ab4c05de05f7676deac43d0056d\n\nnot_started\nspecification\napproved_specification\n\nno approved specification execution plan exists\n\nИстория посещений (1)\nsucceeded\ntask_plan\ntask_plan\n\n2 execution tasks are available\n\nЗадачи\n\nImplement OpenSpec task 4.1: Доказать авторизацию, revision conflicts и восстановление команд во всём срезе (Sonnet; REQ-PLW-002, REQ-PLW-006, REQ-PLW-007; зависит от 3.3; доказательство: реальная БД/маршруты · done · 35262669-ffc0-435f-824f-5cb32a79d073\nImplement OpenSpec task 3.3: Связать существующие согласования и return переходы с историей (Sonnet; REQ-PLW-003, REQ-PLW-008; зависит от 3.2; доказательство: решение на настоящей странице меняет проекцию, rew · done · cfc601da-7ec8-4ef9-86ea-081de72b380f\nИстория посещений (2)\nsucceeded\ncoding\nmanaged_coding_chain\n\n2 linked merge request(s) provide coding output\n\nЗадачи\n\nImplement OpenSpec task 4.1: Доказать авторизацию, revision conflicts и восстановление команд во всём срезе (Sonnet; REQ-PLW-002, REQ-PLW-006, REQ-PLW-007; зависит от 3.3; доказательство: реальная БД/маршруты · done · 35262669-ffc0-435f-824f-5cb32a79d073\nImplement OpenSpec task 3.3: Связать существующие согласования и return переходы с историей (Sonnet; REQ-PLW-003, REQ-PLW-008; зависит от 3.2; доказательство: решение на настоящей странице меняет проекцию, rew · done · cfc601da-7ec8-4ef9-86ea-081de72b380f\n\nCoding attempts\n\nfailed · efb091ec-7bbf-4343-8ec7-cc6f3a3020b8 · provider_unavailable · provider_unavailable\ncompleted · 4ac0fdf5-9575-4771-b173-e6861814b29d · task_completed\nfailed · 5955657c-6528-45b5-b0fa-63d5f17a38e0 · needs_clarification · unclear_task\ncompleted · 68fb885b-321f-471e-b0b3-30cb03f7a2bf · completed\n\nАртефакты\n\npropose_file_change · commit 465305a330b25bb545a0f9350359eeb6d1b269c8 · Merge Request 4a17e48d-6c92-42e0-8017-c23395ae4125\nopen_merge_request · Merge Request 4a17e48d-6c92-42e0-8017-c23395ae4125\npropose_file_change · commit 99deb6af98dfaca476852b2cf6c64bdbd3563d64 · Merge Request 3f4510ef-5e01-430a-b609-8b7cbbfc113a\nopen_merge_request · Merge Request 3f4510ef-5e01-430a-b609-8b7cbbfc113a\nИстория посещений (2)\nsucceeded\nchecks\nchecks\n\n2 check result(s) on linked code concluded successfully\n\nАртефакты\n\npropose_file_change · commit 465305a330b25bb545a0f9350359eeb6d1b269c8 · Merge Request 4a17e48d-6c92-42e0-8017-c23395ae4125\nopen_merge_request · Merge Request 4a17e48d-6c92-42e0-8017-c23395ae4125\npropose_file_change · commit 99deb6af98dfaca476852b2cf6c64bdbd3563d64 · Merge Request 3f4510ef-5e01-430a-b609-8b7cbbfc113a\nopen_merge_request · Merge Request 3f4510ef-5e01-430a-b609-8b7cbbfc113a\n\nChecks\n\narchitecture/conformance · completed · success · 99deb6af98dfaca476852b2cf6c64bdbd3563d64\narchitecture/conformance · completed · success · 465305a330b25bb545a0f9350359eeb6d1b269c8\nИстория посещений (2)\nnot_started\ndev_verification\ndev_verification\n\nno Dev verification exists for this change\n\nИстория посещений (1)\nunknown\nreview\nreview\n\nno human review exists for this execution\n\nИстория посещений (2)\nunknown\nacceptance\nhuman_acceptance_archive\n\nno human acceptance exists for this execution\n\nИстория посещений (2)\nИстория команд (5)\nactive\nai-product-lifecycle · Entry stage: problem\nПауза\nОтменить\n\nExecution ID: bcf92b96-6655-4fbd-8590-af596df864e7\n\nPinned definition: 004557d5dd648728f79b61db14f390fa30f53195 · bbd335c6d05a736d4aa0d209b6e48483faf15ab4c05de05f7676deac43d0056d\n\nDiscovery · positive\nproblem · problem_statement\n\nВ живом workbench до исправления проекция могла смешивать связанные и чужие execution work и терять durable stage после acceptance/rework. Это подтверждено red-прогонами на настоящих REST маршрутах и описано в evidence, слитом в master.\n\nIntent 8ddc333e15efc07b25faa7bbe6bbc7f2aa8f0d17 · Spec 65d2d9720711f964f577230e36928b499fee88d6\n\nGit · evidence/ai-product-lifecycle-workbench-5-1-recovery.md · 004557d5dd648728f79b61db14f390fa30f53195\nБеседа · событие 91a58a92-d82b-40e4-9b2e-f4d2e0193493\nDiscovery · positive\nhypothesis · validated_hypothesis\n\nПосле merge 0182 новый execution закрепил определение за подтверждённым master SHA; linked task 5.1, merged commit и успешный check на том же commit видны в своей REST-проекции.\n\nIntent 8ddc333e15efc07b25faa7bbe6bbc7f2aa8f0d17 · Spec 65d2d9720711f964f577230e36928b499fee88d6\n\nGit · evidence/ai-product-lifecycle-workbench-5-1-recovery.md · 004557d5dd648728f79b61db14f390fa30f53195\nБеседа · событие 91a58a92-d82b-40e4-9b2e-f4d2e0193493\nnot_started\nspecification\napproved_specification\n\nno approved specification execution plan exists\n\nИстория посещений (1)\nsucceeded\ntask_plan\ntask_plan\n\n1 execution tasks are available\n\nЗадачи\n\nImplement OpenSpec task 5.1: Предъявить сквозной Discovery/Delivery прогон и evidence просмотрщика (Sonnet; REQ-PLW-001, REQ-PLW-002, REQ-PLW-003, REQ-PLW-004, REQ-PLW-005, REQ-PLW-006, REQ-PLW-007, REQ-PLW-00 · in_progress · 4c96a95f-c10b-4ef2-9d13-e5f3ed5e1275\nИстория посещений (2)\nrunning\ncoding\nmanaged_coding_chain\n\n1 coding attempt(s) are active\n\nЗадачи\n\nImplement OpenSpec task 5.1: Предъявить сквозной Discovery/Delivery прогон и evidence просмотрщика (Sonnet; REQ-PLW-001, REQ-PLW-002, REQ-PLW-003, REQ-PLW-004, REQ-PLW-005, REQ-PLW-006, REQ-PLW-007, REQ-PLW-00 · in_progress · 4c96a95f-c10b-4ef2-9d13-e5f3ed5e1275\n\nCoding attempts\n\nfailed · 9f97b151-4093-4ce5-8653-412f671182a2 · needs_clarification · evidence_invalid\ncompleted · 509bb60e-855f-46fc-a2dc-ca4917684e17 · parent 9f97b151-4093-4ce5-8653-412f671182a2 · completed\nrunning · c42c1b6a-a074-4586-b5b8-f404f43be89f · parent 509bb60e-855f-46fc-a2dc-ca4917684e17\n\nАртефакты\n\npropose_file_change · commit 8da04efa5e93a894c180f971815b17386aee7db0 · Merge Request bbfa10bf-4b79-41c0-ad38-e5466f74d857\nopen_merge_request · Merge Request bbfa10bf-4b79-41c0-ad38-e5466f74d857\npropose_file_change · commit 413bdcefbcf83c897875b3248d010259e861e91f · Merge Request ae7159f4-eabd-4967-8741-07025ac8f50c\nopen_merge_request · Merge Request ae7159f4-eabd-4967-8741-07025ac8f50c\nИстория посещений (3)\nsucceeded\nchecks\nchecks\n\n3 check result(s) on linked code concluded successfully\n\nАртефакты\n\npropose_file_change · commit 8da04efa5e93a894c180f971815b17386aee7db0 · Merge Request bbfa10bf-4b79-41c0-ad38-e5466f74d857\nopen_merge_request · Merge Request bbfa10bf-4b79-41c0-ad38-e5466f74d857\npropose_file_change · commit 413bdcefbcf83c897875b"
+  },
+  "screenshot": "task-5.1-merged-runtime-browser.png",
+  "app_build_info": {
+    "version": "0.0.0",
+    "git_sha": "unknown",
+    "built_at": "unknown",
+    "schema_head": "0114"
+  },
+  "note": "Build-info does not expose a concrete binary SHA/version. The fresh execution pins the process definition to the verified merged master SHA.",
+  "screenshot_sha256": "f62c29b78a8e7c33342a6feb3737e0663f4cb2283e166e42072097b76dba67ed",
+  "merged_merge_request": {
+    "id": "ae7159f4-eabd-4967-8741-07025ac8f50c",
+    "implementation_sha": "413bdcefbcf83c897875b3248d010259e861e91f",
+    "merge_commit_oid": "004557d5dd648728f79b61db14f390fa30f53195",
+    "status": "merged"
+  },
+  "conversation": {
+    "session_id": "e6b89963-e233-48d7-b821-e35101ae915e",
+    "event_id": "91a58a92-d82b-40e4-9b2e-f4d2e0193493",
+    "event_kind": "tool",
+    "authored_by": "delegated agent observation"
+  },
+  "pause_confirmation": {
+    "http_status": 200,
+    "history": [
+      {
+        "event_type": "pause_requested",
+        "revision": 1,
+        "at": "2026-10-05T16:17:26.686206Z"
+      },
+      {
+        "event_type": "pause_confirmed",
+        "revision": 2,
+        "at": "2026-10-05T16:18:12.378088Z"
+      },
+      {
+        "event_type": "resumed",
+        "revision": 3,
+        "at": "2026-10-05T16:18:24.575078Z"
+      }
+    ]
+  }
+}
