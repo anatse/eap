@@ -81,6 +81,14 @@ pub fn verify_deployed_versions(desired: &BTreeMap<String, String>, actual: Opti
         return DeploymentVerification::Unknown { reason: "provider did not return actual deployed versions".to_owned() };
     };
 
+    let has_unknown_identity = desired.iter().chain(actual.iter()).any(|(name, value)| {
+        (name.ends_with("_sha") || name.ends_with("_digest") || name == "code_sha")
+            && (value.trim().is_empty() || value.trim().eq_ignore_ascii_case("unknown"))
+    });
+    if has_unknown_identity {
+        return DeploymentVerification::Unknown { reason: "a requested or observed build identity is unknown".to_owned() };
+    }
+
     let mut differences = BTreeMap::new();
     for (name, expected) in desired {
         match actual.get(name) {
@@ -161,6 +169,19 @@ mod tests {
     fn absent_actual_versions_are_unknown_not_success() {
         let desired = BTreeMap::from([("service".to_owned(), "sha256:abc".to_owned())]);
         assert!(matches!(verify_deployed_versions(&desired, None), DeploymentVerification::Unknown { .. }));
+    }
+
+    #[test]
+    fn unknown_build_identity_never_matches_itself() {
+        let unknown = BTreeMap::from([("code_sha".to_owned(), "unknown".to_owned())]);
+        assert!(matches!(verify_deployed_versions(&unknown, Some(&unknown)), DeploymentVerification::Unknown { .. }));
+    }
+
+    #[test]
+    fn unknown_observed_build_identity_is_not_a_successful_match() {
+        let desired = BTreeMap::from([("code_sha".to_owned(), "abc123".to_owned())]);
+        let actual = BTreeMap::from([("code_sha".to_owned(), "unknown".to_owned())]);
+        assert!(matches!(verify_deployed_versions(&desired, Some(&actual)), DeploymentVerification::Unknown { .. }));
     }
 
     #[tokio::test]

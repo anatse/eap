@@ -202,12 +202,42 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod backend_build_identity_tests {
+    use super::backend_build_info;
+    use std::process::Command;
+
+    #[test]
+    fn reports_the_sha_embedded_in_this_backend_binary() {
+        if std::env::var_os("APP_BUILD_SHA_PROBE").is_some() {
+            let expected = option_env!("APP_BUILD_GIT_SHA").unwrap_or("unknown");
+            assert_eq!(backend_build_info().git_sha, expected);
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().expect("test executable path"))
+            .args([
+                "--exact",
+                "backend_build_identity_tests::reports_the_sha_embedded_in_this_backend_binary",
+            ])
+            .env("APP_BUILD_SHA_PROBE", "1")
+            .env("APP_BUILD_GIT_SHA", "runtime-override-sha")
+            .output()
+            .expect("run isolated build identity probe");
+        assert!(
+            output.status.success(),
+            "isolated build identity probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 /// Build metadata for the backend process serving the request.
 ///
 /// The version can be overridden by the deployment with `APP_BUILD_VERSION`.
-/// `APP_BUILD_GIT_SHA` and `APP_BUILD_TIMESTAMP` are intentionally runtime
-/// values: the same binary can be promoted between environments without
-/// losing the identity of the artifact that is actually running.
+/// Git SHA and timestamp are embedded by the image build. Runtime values
+/// cannot identify the executable artifact because they can be changed
+/// independently when a container starts.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct BackendBuildInfo {
     pub service: String,
@@ -231,8 +261,14 @@ pub fn backend_build_info() -> BackendBuildInfo {
     BackendBuildInfo {
         service: "server".to_string(),
         version: configured_build_value("APP_BUILD_VERSION", env!("CARGO_PKG_VERSION")),
-        git_sha: configured_build_value("APP_BUILD_GIT_SHA", "unknown"),
-        built_at: configured_build_value("APP_BUILD_TIMESTAMP", "unknown"),
+        git_sha: option_env!("APP_BUILD_GIT_SHA")
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("unknown")
+            .to_string(),
+        built_at: option_env!("APP_BUILD_TIMESTAMP")
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("unknown")
+            .to_string(),
         schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0114"),
     }
 }
