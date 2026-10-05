@@ -7,6 +7,8 @@ set -Eeuo pipefail
 # pushed to this repository.
 IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-docker.io/anatolse/entegit}"
 CONTAINER_ENGINE="${CONTAINER_ENGINE:-podman}"
+APP_BUILD_GIT_SHA="${APP_BUILD_GIT_SHA:-$(git rev-parse HEAD)}"
+APP_BUILD_TIMESTAMP="${APP_BUILD_TIMESTAMP:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 
 command -v "$CONTAINER_ENGINE" >/dev/null 2>&1 || {
   echo "container engine '$CONTAINER_ENGINE' was not found" >&2
@@ -17,9 +19,13 @@ build_image() {
   local tag="$1"
   shift
   local image="${IMAGE_REPOSITORY}:${tag}"
+  local -a build_args=()
+  if [[ "$tag" == "server" || "$tag" == "server-intelligence" ]]; then
+    build_args+=(--build-arg "APP_BUILD_GIT_SHA=${APP_BUILD_GIT_SHA}" --build-arg "APP_BUILD_TIMESTAMP=${APP_BUILD_TIMESTAMP}")
+  fi
 
   echo "== building ${image} =="
-  "$CONTAINER_ENGINE" build "$@" -t "$image" .
+  "$CONTAINER_ENGINE" build "${build_args[@]}" "$@" -t "$image" .
 }
 
 push_image() {

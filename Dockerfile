@@ -76,7 +76,9 @@ COPY db/changelogs db-changelogs
 # Keep component builds independent: building only the controller or worker
 # must not compile the much larger API server (and vice versa).
 FROM builder AS server-builder
-RUN cargo build --release -p server
+ARG APP_BUILD_GIT_SHA=unknown
+ARG APP_BUILD_TIMESTAMP=unknown
+RUN APP_BUILD_GIT_SHA="$APP_BUILD_GIT_SHA" APP_BUILD_TIMESTAMP="$APP_BUILD_TIMESTAMP" cargo build --release -p server
 
 FROM builder AS managed-agents-builder
 RUN cargo build --release -p agent-controller && \

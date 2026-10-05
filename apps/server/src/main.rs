@@ -1325,6 +1325,7 @@ fn build_app(state: AppState) -> Router {
     let region_forwarding_client = reqwest::Client::new();
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/build-info", get(build_info))
         .route("/metrics", get(availability::metrics))
         // UI-1a: repo listing + content browse (`repos::list_repos`, `browse.rs`).
         .route("/repos", get(repos::list_repos).post(repos::create_repo))
@@ -1898,6 +1899,16 @@ fn build_internal_app(state: AppState) -> Router {
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+async fn build_info(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    match authn::authenticate(&state, &headers).await {
+        Ok(_) => axum::response::IntoResponse::into_response(axum::Json(agentgw::backend_build_info())),
+        Err(response) => response,
+    }
 }
 
 /// Holds the OTLP providers alive for the process's whole lifetime — see
@@ -3157,6 +3168,7 @@ mod tests {
     }
 
     const GATED_ROUTES: &[RouteSpec] = &[
+        RouteSpec { method: "GET", path: "/build-info", body: None },
         RouteSpec { method: "GET", path: "/repos", body: None },
         RouteSpec { method: "POST", path: "/repos", body: Some(r#"{"path":"x"}"#) },
         RouteSpec {
@@ -3488,6 +3500,22 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn build_info_route_requires_auth_and_reports_the_compiled_sha() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_ephemeral_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let auth = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        let (status, _) = get_json_as(&app, None, "/build-info").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = get_json_as(&app, Some(&auth), "/build-info").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["git_sha"], option_env!("APP_BUILD_GIT_SHA").unwrap_or("unknown"));
     }
 
     /// Creates a repo the way `POST /repos` does (a real `GitBackend::create_repo`

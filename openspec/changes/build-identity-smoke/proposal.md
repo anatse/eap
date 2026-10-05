@@ -2,7 +2,7 @@
 
 ## Why
 
-В платформенном master `710da35c9b99a8268b3a0f9d189cc5ee53a8cd9b` Dev verification требует параметр `code_sha` (`apps/server/src/dev_verification.rs:117`), но поиск этого master не обнаружил backend build-info endpoint или `APP_BUILD_GIT_SHA`/`get_backend_build_info`. Поэтому проверяемый commit запроса пока нельзя сопоставить с реально работающим backend.
+В платформенном master `0ac42e44d5d199430d2bf2d2ee7e32660a700cb5` уже есть MCP `get_backend_build_info` и `BackendBuildInfo` (`crates/agentgw/src/lib.rs:205-265`), но SHA читается из runtime-переменной и Docker build её не встраивает. REST-маршрута `/build-info` нет (`apps/server/src/main.rs:1326-1335`); Dev verification требует точный `code_sha` (`apps/server/src/dev_verification.rs:117-118`). Поэтому переданный SHA ещё нельзя сопоставить с исполняемым backend.
 
 ## What changes
 
