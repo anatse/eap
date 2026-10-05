@@ -64,7 +64,7 @@ pub fn chunk_source(content: &str) -> Vec<CodeChunk> {
     while start < lines.len() {
         let mut end = start; // exclusive
         let mut chars = 0usize;
-        while end < lines.len() && end - start < CHUNK_MAX_LINES && (end == start || chars + lines[end].len() + 1 <= CHUNK_MAX_CHARS) {
+        while end < lines.len() && end - start < CHUNK_MAX_LINES && (end == start || chars + lines[end].len() < CHUNK_MAX_CHARS) {
             chars += lines[end].len() + 1;
             end += 1;
         }

@@ -500,12 +500,11 @@ mod tests {
         let usage = Arc::new(usage);
         let address = serve(move |_path, mut body| {
             let index = {
-                if let Some(calls) = &platform_calls {
-                    if let Some(fields) = body.as_object_mut() {
+                if let Some(calls) = &platform_calls
+                    && let Some(fields) = body.as_object_mut() {
                         fields.insert("_usage_reports_before_request".into(), json!(test_lock(calls).iter().filter(|(name, _)| name == "record_agent_run_usage").count()));
                         fields.insert("_admissions_before_request".into(), json!(test_lock(calls).iter().filter(|(name, _)| name == "admit_model_request").count()));
                     }
-                }
                 let mut requests = test_lock(&record);
                 requests.push(body);
                 requests.len() - 1

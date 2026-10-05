@@ -328,6 +328,8 @@ pub trait CommitCommentRepository: Send + Sync {
     /// fetched so far.
     async fn count_replies(&self, root_id: Uuid) -> Result<i64>;
 
+    // Transition attribution and review fields form one atomic existing repository operation.
+    #[allow(clippy::too_many_arguments)]
     async fn transition_review_task(&self, repo_id: RepoId, comment_id: Uuid, target: ReviewTaskState, actor_subject: &str, actor_kind: ReviewAuthorKind, agent_run_id: Option<Uuid>, category_after: Option<CommentCategory>, severity_after: Option<CommentSeverity>, reason: Option<&str>) -> Result<CommitComment>;
     async fn list_review_task_history(&self, repo_id: RepoId, comment_id: Uuid) -> Result<Vec<ReviewTaskHistory>>;
 }
@@ -535,10 +537,9 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             // are the same one.
             let presenter: Option<(String, Option<String>)> = sqlx::query_as("SELECT actor_subject, actor_kind FROM commit_comment_review_history WHERE comment_id = $1 AND to_state = 'addressed' ORDER BY created_at DESC, id DESC LIMIT 1")
                 .bind(comment_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-            if let Some((subject, kind)) = presenter {
-                if subject == actor_subject && kind.as_deref() == Some(actor_kind.as_str()) {
-                    return Err(Error::Forbidden("the actor that presented the fix cannot resolve it; another reviewer or a person must".to_string()));
-                }
+            if let Some((subject, kind)) = presenter
+                && subject == actor_subject && kind.as_deref() == Some(actor_kind.as_str()) {
+                return Err(Error::Forbidden("the actor that presented the fix cannot resolve it; another reviewer or a person must".to_string()));
             }
         }
         let state = if category == Some(CommentCategory::Issue) { Some(target.as_str()) } else { None };

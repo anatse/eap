@@ -1,0 +1,79 @@
+   Compiling server v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/apps/server)
+warning: function `probe` is never used
+   --> apps/server/src/model_verify.rs:103:14
+    |
+103 | pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> Probe {
+    |              ^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `probe_proposal_repeated` is never used
+   --> apps/server/src/model_verify.rs:415:14
+    |
+415 | pub async fn probe_proposal_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Opt...
+    |              ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `probe_proposal` is never used
+   --> apps/server/src/model_verify.rs:434:14
+    |
+434 | pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>...
+    |              ^^^^^^^^^^^^^^
+
+warning: function `probe_coding` is never used
+   --> apps/server/src/model_verify.rs:663:14
+    |
+663 | pub async fn probe_coding(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) ->...
+    |              ^^^^^^^^^^^^
+
+warning: function `probe_coding_repeated` is never used
+   --> apps/server/src/model_verify.rs:772:14
+    |
+772 | pub async fn probe_coding_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, required: u3...
+    |              ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `reserve_retry_in_db` is never used
+   --> apps/server/src/managed_job_intents.rs:794:10
+    |
+794 | async fn reserve_retry_in_db(
+    |          ^^^^^^^^^^^^^^^^^^^
+
+warning: function `ensure_for_check` is never used
+  --> apps/server/src/rework.rs:51:14
+   |
+51 | pub async fn ensure_for_check(state: &AppState, repo_id: RepoId, sha: &Oid, check: &CheckRun) -> Result<Option<AgentTask>, Error> {
+   |              ^^^^^^^^^^^^^^^^
+
+warning: function `scope_repository_ids` is never used
+   --> apps/server/src/spec_import.rs:168:15
+    |
+168 | pub(crate) fn scope_repository_ids(slug: &str, content: &str) -> Result<Vec<Uuid>, String> {
+    |               ^^^^^^^^^^^^^^^^^^^^
+
+warning: `server` (bin "server") generated 8 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 17.26s
+     Running unittests src/bin/log_consumer.rs (target/debug/deps/log_consumer-83d14b5cb9821405)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/server-190a75abfe3d40bd)
+
+running 1 test
+Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpCUmmqJ/20/b4/20b4c407-5158-4a56-a769-3251498e9adc.git/
+
+thread 'mvp_acceptance::tests::human_acceptance_needs_every_fact_and_names_the_one_that_is_missing' (202096) panicked at apps/server/src/mvp_acceptance.rs:960:9:
+assertion `left == right` failed: a real accepted action must synchronize the process stage
+  left: "unknown"
+ right: "succeeded"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test mvp_acceptance::tests::human_acceptance_needs_every_fact_and_names_the_one_that_is_missing ... FAILED
+
+failures:
+
+failures:
+    mvp_acceptance::tests::human_acceptance_needs_every_fact_and_names_the_one_that_is_missing
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 464 filtered out; finished in 1.52s
+
+error: test failed, to rerun pass `-p server --bin server`

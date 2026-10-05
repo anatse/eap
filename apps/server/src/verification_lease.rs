@@ -123,6 +123,8 @@ pub struct RequestLease { pub scope_key: String, pub holder_change: String, pub 
 
 fn error_response(e: Error) -> axum::response::Response { match e { Error::InvalidInput(m) => (StatusCode::BAD_REQUEST, m).into_response(), Error::NotFound(m) => (StatusCode::NOT_FOUND, m).into_response(), Error::Conflict(m) => (StatusCode::CONFLICT, m).into_response(), other => { tracing::error!(error = %other, "verification lease request failed"); (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response() } } }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, repo_id: RepoId, action: Action) -> Result<(), axum::response::Response> { let claims = authn::authenticate(state, headers).await?; state.authorizer.enforce(&claims, Resource::Repository(repo_id), action).await.map(|_| ()).map_err(authn::forbidden) }
 
 pub async fn request_lease(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Json(req): Json<RequestLease>) -> impl IntoResponse { let repo = RepoId::new(id); if let Err(r) = authorize(&state, &headers, repo, Action::Write).await { return r; } match request(&state.db_pool, repo, &req.scope_key, &req.holder_change, req.holder_run_id, req.deadline_seconds).await { Ok(row) => (StatusCode::CREATED, Json(response(row))).into_response(), Err(e) => error_response(e) } }

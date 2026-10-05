@@ -1,0 +1,18 @@
+
+running 1 test
+Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpR5CLOQ/a5/4f/a54f7ef9-1145-4d32-a58e-598e4bbc91cf.git/
+
+thread 'tests::product_process_delivery_stages_are_shared_by_rest_and_mcp' (307636) panicked at apps/server/src/main.rs:2582:9:
+assertion `left == right` failed
+  left: String("succeeded")
+ right: "running"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test tests::product_process_delivery_stages_are_shared_by_rest_and_mcp ... FAILED
+
+failures:
+
+failures:
+    tests::product_process_delivery_stages_are_shared_by_rest_and_mcp
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 464 filtered out; finished in 10.12s
+

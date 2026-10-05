@@ -1,0 +1,7 @@
+
+running 1 test
+Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpBIyept/05/43/0543bd0a-e6c0-42b9-89db-36c3c9e82b72.git/
+test mvp_acceptance::tests::human_acceptance_needs_every_fact_and_names_the_one_that_is_missing ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 464 filtered out; finished in 1.51s
+

@@ -399,11 +399,10 @@ pub(crate) async fn backfill_repository(
             }
             let Some(bytes) = git_backend.read_blob_at_path(repo_id, tip.clone(), &path).await? else { continue };
             // The windows of a source file, even one too large for the whole-file index.
-            if !chunks_current && code_chunks_wanted(&path, bytes.len()) {
-                if let Ok(text) = std::str::from_utf8(&bytes) {
+            if !chunks_current && code_chunks_wanted(&path, bytes.len())
+                && let Ok(text) = std::str::from_utf8(&bytes) {
                     total += index_code_chunks(embedder, vector_index, repo_id, tip.as_str(), &path, &blob_oid, text).await?;
                 }
-            }
             if file_current || bytes.len() > MAX_FILE_BYTES {
                 continue;
             }

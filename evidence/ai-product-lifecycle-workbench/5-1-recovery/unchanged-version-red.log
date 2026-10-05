@@ -1,0 +1,28 @@
+   Compiling server v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/apps/server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 34.26s
+     Running unittests src/bin/log_consumer.rs (target/debug/deps/log_consumer-83d14b5cb9821405)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/server-190a75abfe3d40bd)
+
+running 1 test
+Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpTy7ndT/80/57/80571352-176c-4a6b-b1de-1262d0310429.git/
+
+thread 'tests::product_process_delivery_stages_are_shared_by_rest_and_mcp' (363159) panicked at apps/server/src/main.rs:2638:9:
+assertion `left == right` failed: approval of an unchanged Discovery version must not release rework
+  left: 200
+ right: 409
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test tests::product_process_delivery_stages_are_shared_by_rest_and_mcp ... FAILED
+
+failures:
+
+failures:
+    tests::product_process_delivery_stages_are_shared_by_rest_and_mcp
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 464 filtered out; finished in 9.80s
+
+error: test failed, to rerun pass `-p server --bin server`

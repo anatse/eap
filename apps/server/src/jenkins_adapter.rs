@@ -33,6 +33,8 @@ pub struct JenkinsAdapter {
 }
 
 impl JenkinsAdapter {
+    // Existing transaction composition keeps scope, version and actor parameters explicit.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(client: Client, base_url: String, job: String, username: String, secret_store: Arc<dyn SecretStore>, db_pool: sqlx::PgPool, repo_id: RepoId, secret_ref: String) -> Result<Self> {
         if base_url.trim().is_empty() || job.trim().is_empty() || username.trim().is_empty() || secret_ref.trim().is_empty() {
             return Err(Error::InvalidInput("Jenkins adapter configuration must include base URL, job, username, and secret ref".into()));

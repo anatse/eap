@@ -60,8 +60,8 @@ fn is_external(url: &str) -> bool {
         return false;
     }
     let octets: Vec<u32> = host.split('.').filter_map(|p| p.parse().ok()).collect();
-    if octets.len() == 4 {
-        let (a, b) = (octets[0], octets[1]);
+    if let [a, b, _, _] = octets.as_slice() {
+        let (a, b) = (*a, *b);
         return !(a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b)));
     }
     true
@@ -74,6 +74,8 @@ fn is_external(url: &str) -> bool {
 /// share one provider. `assignments` (who may use which profile) belong to
 /// `agent-profiles-and-access`, not this catalog: a document that carries any
 /// is refused rather than silently losing them.
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
     if !catalog.assignments.is_empty() {
         return Err("the catalog carries profile assignments, which this import does not hold; refusing to drop them".into());
@@ -153,6 +155,8 @@ pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
     Ok(planned)
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMap, Path(org_id): Path<Uuid>, body: axum::body::Bytes) -> Result<Json<ImportSummary>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
@@ -197,6 +201,8 @@ pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMa
 /// worker image digest and nothing else. Returns the body to store and whether
 /// the profile also differs from the file in some other field (which is reported,
 /// not applied).
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 fn profile_rollout(existing: &Value, incoming: &Value) -> (Value, bool) {
     let mut rolled = existing.clone();
     if let Some(digest) = incoming.get("image_digest") {
@@ -214,6 +220,8 @@ fn profile_rollout(existing: &Value, incoming: &Value) -> (Value, bool) {
 /// is the administrator's decision to enable them as they are, so an enabled
 /// deployment gets a recorded acceptance instead of being blocked on a check
 /// nobody has run yet. It is still a deployment that should be verified.
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 async fn accept_bootstrap(state: &AppState, entity: &metadata::CatalogEntity, actor: &str) {
     if entity.kind != CatalogKind::Deployment || entity.body["enabled"].as_bool() != Some(true) {
         return;

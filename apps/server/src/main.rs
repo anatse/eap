@@ -2389,6 +2389,12 @@ mod tests {
         .await;
         assert_eq!(mcp_list["result"]["structuredContent"]["executions"].as_array().unwrap().len(), 3);
     }
+    #[test]
+    fn product_process_review_migration_is_registered() {
+        assert!(test_support::registered_changelog_filenames().iter().any(|name| name == "0181-product-process-review-history.sql"),
+            "the production migration path must include review/rework history");
+    }
+
     #[tokio::test]
     async fn product_process_delivery_stages_are_shared_by_rest_and_mcp() {
         let repo_root = tempfile::tempdir().unwrap();
@@ -2487,6 +2493,41 @@ mod tests {
         assert_eq!(dev["dev_verifications"][0]["desired_versions"], versions);
         assert_eq!(dev["dev_verifications"][0]["actual_versions"], versions);
         assert!(dev["visits"].as_array().unwrap().iter().any(|visit| visit["source_kind"] == "dev_verification"));
+        // Another execution of the same change must not inherit this execution's work.
+        let (other_status, other) = post_json_as(&app, Some(&auth), &endpoint, serde_json::json!({
+            "process_slug": "ai-product-lifecycle", "idempotency_key": "delivery-other-execution"
+        })).await;
+        assert_eq!(other_status, StatusCode::CREATED);
+        let other_task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, repository_change_id) VALUES ($1,$2,'Other execution task','alice',$3)")
+            .bind(other_task_id).bind(repo_id.as_uuid()).bind(change_id).execute(&state.db_pool).await.unwrap();
+        // Publish a real second Git revision, with a failing check owned by that other task.
+        std::fs::write(work.path().join("other-execution.txt"), "Other execution artifact\n").unwrap();
+        run_git(&["add", "-A"], &work_path).await;
+        run_git(&["commit", "-m", "publish other execution artifact"], &work_path).await;
+        let other_sha = rev_parse(&work_path, "HEAD").await;
+        sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha) VALUES ($1,'alice','agent','propose_file_change','agent/other-execution',$2,$3,$4)")
+            .bind(repo_id.as_uuid()).bind(change_id).bind(other_task_id).bind(&other_sha).execute(&state.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO mr_status_check (repo_id, sha, context, status, conclusion) VALUES ($1,$2,'ci/other-execution','completed','failure')")
+            .bind(repo_id.as_uuid()).bind(&other_sha).execute(&state.db_pool).await.unwrap();
+        let (_, before_link) = get_json_as(&app, Some(&auth), &endpoint).await;
+        let owned = before_link.as_array().unwrap().iter().find(|e| e["id"] == started["id"]).unwrap();
+        let empty = before_link.as_array().unwrap().iter().find(|e| e["id"] == other["id"]).unwrap();
+        let owned_checks = owned["delivery_stages"].as_array().unwrap().iter().find(|s| s["adapter"] == "checks").unwrap();
+        let empty_plan = empty["delivery_stages"].as_array().unwrap().iter().find(|s| s["adapter"] == "task_plan").unwrap();
+        assert_eq!((owned_checks["state"].as_str(), empty_plan["state"].as_str()),
+            (Some("succeeded"), Some("not_started")), "unlinked same-change work cannot affect execution state: {before_link}");
+        let linking_session = mcp_initialize(&app).await;
+        let linked = mcp_call_tool(&app, &linking_session, Some(&mcp_bearer), "link_task_to_product_process_execution", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "task_id": other_task_id, "execution_id": other["id"]
+        })).await;
+        assert!(linked["error"].is_null() && linked["result"]["isError"] != true, "{linked}");
+        let (_, after_link) = get_json_as(&app, Some(&auth), &endpoint).await;
+        let other_projection = after_link.as_array().unwrap().iter().find(|e| e["id"] == other["id"]).unwrap();
+        let other_checks = other_projection["delivery_stages"].as_array().unwrap().iter().find(|s| s["adapter"] == "checks").unwrap();
+        assert_eq!(other_checks["state"], "failed", "linking existing work must synchronize its durable visits");
+        assert_eq!(other_checks["checks"][0]["sha"], other_sha);
+        let (_, rest) = get_json_as(&app, Some(&auth), &endpoint).await;
         let visit_count: i64 = sqlx::query_scalar("SELECT count(*) FROM product_process_stage_visit WHERE execution_id = $1")
             .bind(started["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()).unwrap())
             .fetch_one(&state.db_pool).await.unwrap();
@@ -2508,6 +2549,22 @@ mod tests {
             .bind(review_mr_id).bind(repo_id.as_uuid()).execute(&state.db_pool).await.unwrap();
         sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1")
             .bind(task_id).bind(review_mr_id).execute(&state.db_pool).await.unwrap();
+        let (_, discovery_session) = post_json_as(&app, Some(&auth), &format!("/repos/{}/conversations", repo_id.as_uuid()),
+            serde_json::json!({"intent_sha": source_sha, "spec_sha": source_sha})).await;
+        let discovery_session_id = discovery_session["id"].as_str().unwrap();
+        let discovery_event_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO conversation_event (id, session_id, sequence, client_event_id, kind, actor_subject, payload) VALUES ($1,$2,1,'baseline-discovery','message','alice','{}')")
+            .bind(discovery_event_id).bind(Uuid::parse_str(discovery_session_id).unwrap()).execute(&state.db_pool).await.unwrap();
+        sqlx::query("UPDATE conversation_session SET next_sequence = 2 WHERE id = $1")
+            .bind(Uuid::parse_str(discovery_session_id).unwrap()).execute(&state.db_pool).await.unwrap();
+        let discovery_endpoint = format!("/repos/{}/changes/{change_id}/product-process-executions/{}/discovery-results", repo_id.as_uuid(), started["id"].as_str().unwrap());
+        let (baseline_status, baseline) = post_json_as(&app, Some(&auth), &discovery_endpoint, serde_json::json!({
+            "stage_id":"hypothesis", "output":"validated_hypothesis", "outcome":"positive", "summary":"Baseline Discovery before human rework.",
+            "intent_sha":source_sha, "spec_sha":source_sha,
+            "sources":[{"kind":"conversation_event", "session_id":discovery_session_id, "event_id":discovery_event_id},
+                       {"kind":"git_document", "sha":source_sha, "path":"openspec/processes/ai-product-lifecycle.yaml"}]
+        })).await;
+        assert_eq!(baseline_status, StatusCode::CREATED, "{baseline}");
         let review_endpoint = format!("/repos/{}/merge-requests/{review_mr_id}/reviews", repo_id.as_uuid());
         let (review_status, review) = post_json_as(&app, Some(&auth), &review_endpoint, serde_json::json!({"state":"changes_requested"})).await;
         assert_eq!(review_status, StatusCode::OK, "the existing MR review route must accept the human decision: {review}");
@@ -2531,6 +2588,17 @@ mod tests {
         assert!(rework_visit["reason"].as_str().unwrap().contains(&review["id"].as_str().unwrap().to_string()));
         assert!(rework_visit["reason"].as_str().unwrap().contains("requested specification rework by alice"));
         assert!(rework_visit["reason"].as_str().unwrap().contains("human_decision: specification_rework"));
+
+        // A later source write must preserve both the review and its specification gate.
+        sqlx::query("UPDATE agent_task SET status = status WHERE id = $1")
+            .bind(task_id).execute(&state.db_pool).await.unwrap();
+        let (_, refreshed) = get_json_as(&app, Some(&auth), &endpoint).await;
+        let refreshed_stages = refreshed[0]["delivery_stages"].as_array().unwrap();
+        assert_eq!(refreshed_stages.iter().find(|s| s["stage_id"] == "review").unwrap()["state"], "waiting");
+        assert_eq!(refreshed_stages.iter().find(|s| s["stage_id"] == "specification").unwrap()["state"], "running");
+        let unrelated_stages = refreshed[1]["delivery_stages"].as_array().unwrap();
+        assert_eq!(unrelated_stages.iter().find(|s| s["stage_id"] == "review").unwrap()["state"], "unknown",
+            "human review belongs only to the execution that owns its MR");
 
         let execution_id = started["id"].as_str().unwrap();
         let command_endpoint = format!("/repos/{}/changes/{change_id}/product-process-executions/{execution_id}/commands", repo_id.as_uuid());
@@ -2559,6 +2627,62 @@ mod tests {
         let latest_specification = history_projection[0]["delivery_stages"].as_array().unwrap().iter()
             .find(|stage| stage["stage_id"] == "specification").unwrap();
         assert_eq!(latest_specification["state"], "running", "approving the delivery MR must not erase the specification rework gate");
+
+        let (unchanged_approval_status, unchanged_approval) = post_json_as(&app, Some(&auth), &format!("/repos/{}/conversations/{discovery_session_id}/actions", repo_id.as_uuid()), serde_json::json!({
+            "client_event_id":"approve-unchanged-discovery", "action":"approval", "intent_sha":source_sha, "spec_sha":source_sha
+        })).await;
+        assert_eq!(unchanged_approval_status, StatusCode::CREATED, "{unchanged_approval}");
+        let (unchanged_resume_status, _) = post_json_as(&app, Some(&auth), &command_endpoint, serde_json::json!({
+            "action":"resume", "idempotency_key":"resume-with-unchanged-version", "expected_revision":2, "reason":"old Discovery version was approved again"
+        })).await;
+        assert_eq!(unchanged_resume_status, StatusCode::CONFLICT, "approval of an unchanged Discovery version must not release rework");
+
+        // Rework stays paused while its new Discovery version is linked and approved.
+        std::fs::write(work.path().join("rework.md"), "Revised Discovery after human review.\n").unwrap();
+        run_git(&["add", "-A"], &work_path).await;
+        run_git(&["commit", "-m", "publish revised Discovery"], &work_path).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "HEAD:refs/heads/rework"], &work_path).await;
+        let revised_sha = rev_parse(&work_path, "HEAD").await;
+        sqlx::query("UPDATE conversation_session SET spec_sha = $2 WHERE id = $1")
+            .bind(Uuid::parse_str(discovery_session_id).unwrap()).bind(&revised_sha).execute(&state.db_pool).await.unwrap();
+        let (revised_status, revised) = post_json_as(&app, Some(&auth), &discovery_endpoint, serde_json::json!({
+            "stage_id":"hypothesis", "output":"validated_hypothesis", "outcome":"positive", "summary":"New Discovery version addresses human rework.",
+            "intent_sha":source_sha, "spec_sha":revised_sha,
+            "sources":[{"kind":"conversation_event", "session_id":discovery_session_id, "event_id":discovery_event_id},
+                       {"kind":"git_document", "sha":revised_sha, "path":"rework.md"}]
+        })).await;
+        assert_eq!(revised_status, StatusCode::CREATED, "paused execution must accept new Discovery without dispatch: {revised}");
+        let (unapproved_status, _) = post_json_as(&app, Some(&auth), &command_endpoint, serde_json::json!({
+            "action":"resume", "idempotency_key":"resume-with-unapproved-discovery", "expected_revision":2, "reason":"approval is still missing"
+        })).await;
+        assert_eq!(unapproved_status, StatusCode::CONFLICT, "a new version alone cannot satisfy the gate");
+        let (approval_status, approval) = post_json_as(&app, Some(&auth), &format!("/repos/{}/conversations/{discovery_session_id}/actions", repo_id.as_uuid()), serde_json::json!({
+            "client_event_id":"approve-revised-discovery", "action":"approval", "intent_sha":source_sha, "spec_sha":revised_sha
+        })).await;
+        assert_eq!(approval_status, StatusCode::CREATED, "{approval}");
+        let (resumed_status, resumed) = post_json_as(&app, Some(&auth), &command_endpoint, serde_json::json!({
+            "action":"resume", "idempotency_key":"resume-with-approved-discovery", "expected_revision":2, "reason":"new Discovery version has exact human approval"
+        })).await;
+        assert_eq!(resumed_status, StatusCode::OK, "exact human approval must release the rework gate: {resumed}");
+        assert_eq!(resumed["status"], "active");
+
+        // Exercise the actual rollback instructions with populated history in a transaction.
+        // The transaction restores the schema before any other test can see the older functions.
+        let mut tx = state.db_pool.begin().await.unwrap();
+        let history_before: serde_json::Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(v) ORDER BY id), '[]'::jsonb) FROM product_process_stage_visit v")
+            .fetch_one(&mut *tx).await.unwrap();
+        let migration = include_str!("../../../db/changelogs/0182-product-process-execution-observation.sql");
+        let rollback = migration.lines().filter_map(|line| line.strip_prefix("--rollback ")).collect::<Vec<_>>().join("\n");
+        assert!(!rollback.is_empty(), "the migration must declare its real rollback");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(rollback)).execute(&mut *tx).await.unwrap();
+        let history_after: serde_json::Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(v) ORDER BY id), '[]'::jsonb) FROM product_process_stage_visit v")
+            .fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(history_before, history_after, "rollback must preserve every durable visit");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(migration)).execute(&mut *tx).await.unwrap();
+        let history_reapplied: serde_json::Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(v) ORDER BY id), '[]'::jsonb) FROM product_process_stage_visit v")
+            .fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(history_before, history_reapplied, "reapplying the migration must retain history without duplicate observations");
+        tx.rollback().await.unwrap();
     }
 
     #[tokio::test]
@@ -4762,7 +4886,7 @@ mod tests {
             serde_json::json!({"name":"Budget Org", "slug":format!("budget_{suffix}")}),
         )
         .await;
-        assert_eq!(org["id"].as_str().is_some(), true, "{org}");
+        assert!(org["id"].as_str().is_some(), "{org}");
         let (_, repo) = post_json_as(
             &app,
             Some(&owner),
@@ -4770,7 +4894,7 @@ mod tests {
             serde_json::json!({"path":format!("budget-{suffix}"), "org_id":org["id"]}),
         )
         .await;
-        assert_eq!(repo["id"].as_str().is_some(), true, "{repo}");
+        assert!(repo["id"].as_str().is_some(), "{repo}");
         let uri = format!("/repos/{}/agent-run-action-budget", repo["id"].as_str().unwrap());
 
         let (status, inherited) = get_json_as(&app, Some(&owner), &uri).await;
@@ -9236,7 +9360,7 @@ rules:
         with_assignment["assignments"] = serde_json::json!([{"profile_id": "openai-compatible-coding-worker", "profile_version": 1, "scope": {"kind": "organization", "organization_id": "o"}, "effect": "allow"}]);
         let (status, body) = post_raw(admin.clone(), import_uri.clone(), with_assignment.to_string()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(feed(admin.clone(), None).await.2.len() > 0, true);
+        assert!(!feed(admin.clone(), None).await.2.is_empty());
         assert!(DispatchCatalog::from_json(&feed(admin.clone(), None).await.2).unwrap().deployments.is_empty(), "a refused import writes nothing");
 
         // The load.
@@ -10925,7 +11049,7 @@ rules:
         let adopted = call(agent.clone(), "adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "decl-change", "repo_id": repo_id.as_uuid()})).await;
         let repository_change_id = adopted["result"]["structuredContent"]["repository_change_id"].as_str().unwrap_or_else(|| panic!("adoption failed: {adopted}")).to_owned();
         let attempt = |number: &'static str| {
-            let (pool, call, agent, repository_change_id) = (pool.clone(), call.clone(), agent.clone(), repository_change_id.clone());
+            let (pool, call, agent, repository_change_id) = (pool.clone(), call, agent.clone(), repository_change_id.clone());
             async move {
                 let task: Uuid = sqlx::query_scalar("SELECT t.id FROM agent_task t JOIN spec_change_task s ON s.id = t.spec_change_task_id WHERE t.repo_id = $1 AND s.number = $2 AND s.spec_change_id = $3").bind(repo_id.as_uuid()).bind(number).bind(spec_change_id).fetch_one(&pool).await.unwrap();
                 let claimed = call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo_id.as_uuid(), "task_id": task})).await;
@@ -11957,7 +12081,7 @@ rules:
         let checkpoint = saved["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("{saved}")).to_string();
         let session = fixture.state.conversations.get_session(fixture.session_id).await.unwrap();
         let (intent, spec) = (session.intent_sha.clone().unwrap(), session.spec_sha.clone().unwrap());
-        let ask = |intent_sha: String, spec_sha: String| { let (grant, call) = (grant.clone(), &call); let (run_id, checkpoint) = (run_id.clone(), checkpoint.clone()); let session_id = fixture.session_id; let repo = repo; async move {
+        let ask = |intent_sha: String, spec_sha: String| { let (grant, call) = (grant.clone(), &call); let (run_id, checkpoint) = (run_id.clone(), checkpoint.clone()); let session_id = fixture.session_id; async move {
             call(grant, "request_clarification", serde_json::json!({ "repo_id": repo.as_uuid(), "agent_run_id": run_id, "session_id": session_id, "checkpoint_id": checkpoint, "intent_sha": intent_sha, "spec_sha": spec_sha, "question": "The intent asks for both a and not-a: which one?", "proposed_diff": "- must show a\n+ must show a, but only when b" })).await
         } };
         let state_of = || { let (pool, task_id, run_uuid) = (pool.clone(), task.id, Uuid::parse_str(&run_id).unwrap()); async move {
@@ -15666,7 +15790,7 @@ rules:
 ".to_vec(),
         }]).await.unwrap();
         let approved_commit = state.git_backend.create_commit(
-            repo_id, tree, &[base_oid.clone()],
+            repo_id, tree, std::slice::from_ref(&base_oid),
             git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
             "approved proposal",
         ).await.unwrap();
@@ -15682,7 +15806,7 @@ rules:
 ".to_vec(),
             }]).await.unwrap();
             let edited_commit = state.git_backend.create_commit(
-                repo_id, edited_tree, &[approved_commit.clone()],
+                repo_id, edited_tree, std::slice::from_ref(&approved_commit),
                 git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
                 "edit after approval",
             ).await.unwrap();

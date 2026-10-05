@@ -1,0 +1,192 @@
+{
+  "observed_at": "2026-10-05",
+  "repository_change_id": "e583272c-eb69-4605-8faf-78b4829ed89a",
+  "executions": [
+    {
+      "id": "42ea632a-2ea2-4301-9044-9156201361d8",
+      "status": "cancelled",
+      "revision": 5,
+      "definition_sha": "5b8063363477cf78d1c5135ad04628b62bf85460",
+      "content_sha": "bbd335c6d05a736d4aa0d209b6e48483faf15ab4c05de05f7676deac43d0056d",
+      "discovery_results": [],
+      "delivery_stages": [
+        {
+          "stage_id": "specification",
+          "state": "not_started",
+          "reason": "no approved specification execution plan exists",
+          "task_ids": [],
+          "attempts": [],
+          "artifacts": [],
+          "checks": [],
+          "dev_verifications": []
+        },
+        {
+          "stage_id": "task_plan",
+          "state": "succeeded",
+          "reason": "10 change tasks are available",
+          "task_ids": [
+            "35262669-ffc0-435f-824f-5cb32a79d073",
+            "cfc601da-7ec8-4ef9-86ea-081de72b380f"
+          ],
+          "attempts": [],
+          "artifacts": [],
+          "checks": [],
+          "dev_verifications": []
+        },
+        {
+          "stage_id": "coding",
+          "state": "succeeded",
+          "reason": "9 linked merge request(s) provide coding output",
+          "task_ids": [
+            "35262669-ffc0-435f-824f-5cb32a79d073",
+            "cfc601da-7ec8-4ef9-86ea-081de72b380f"
+          ],
+          "attempts": [
+            {
+              "id": "efb091ec-7bbf-4343-8ec7-cc6f3a3020b8",
+              "parent_run_id": null,
+              "status": "failed",
+              "outcome": "provider_unavailable"
+            },
+            {
+              "id": "4ac0fdf5-9575-4771-b173-e6861814b29d",
+              "parent_run_id": null,
+              "status": "completed",
+              "outcome": "task_completed"
+            },
+            {
+              "id": "5955657c-6528-45b5-b0fa-63d5f17a38e0",
+              "parent_run_id": null,
+              "status": "failed",
+              "outcome": "needs_clarification"
+            },
+            {
+              "id": "68fb885b-321f-471e-b0b3-30cb03f7a2bf",
+              "parent_run_id": null,
+              "status": "completed",
+              "outcome": "completed"
+            }
+          ],
+          "artifacts": [
+            {
+              "id": "7ca51047-1c82-4610-9f34-8b9705452d31",
+              "task_id": "cfc601da-7ec8-4ef9-86ea-081de72b380f",
+              "commit_sha": "465305a330b25bb545a0f9350359eeb6d1b269c8",
+              "merge_request_id": "4a17e48d-6c92-42e0-8017-c23395ae4125",
+              "action": "propose_file_change"
+            },
+            {
+              "id": "87c1101f-5afb-45f2-9784-e18c7c3078d3",
+              "task_id": "cfc601da-7ec8-4ef9-86ea-081de72b380f",
+              "commit_sha": null,
+              "merge_request_id": "4a17e48d-6c92-42e0-8017-c23395ae4125",
+              "action": "open_merge_request"
+            },
+            {
+              "id": "690bd865-486a-4e5f-b27e-7a8c67fcc9fc",
+              "task_id": "35262669-ffc0-435f-824f-5cb32a79d073",
+              "commit_sha": "99deb6af98dfaca476852b2cf6c64bdbd3563d64",
+              "merge_request_id": "3f4510ef-5e01-430a-b609-8b7cbbfc113a",
+              "action": "propose_file_change"
+            },
+            {
+              "id": "f6a28bb6-43e8-4fe9-8619-868513b6c60d",
+              "task_id": "35262669-ffc0-435f-824f-5cb32a79d073",
+              "commit_sha": null,
+              "merge_request_id": "3f4510ef-5e01-430a-b609-8b7cbbfc113a",
+              "action": "open_merge_request"
+            }
+          ],
+          "checks": [],
+          "dev_verifications": []
+        },
+        {
+          "stage_id": "checks",
+          "state": "failed",
+          "reason": "1 check(s) did not conclude successfully",
+          "task_ids": [],
+          "attempts": [],
+          "artifacts": [
+            {
+              "id": "7ca51047-1c82-4610-9f34-8b9705452d31",
+              "task_id": "cfc601da-7ec8-4ef9-86ea-081de72b380f",
+              "commit_sha": "465305a330b25bb545a0f9350359eeb6d1b269c8",
+              "merge_request_id": "4a17e48d-6c92-42e0-8017-c23395ae4125",
+              "action": "propose_file_change"
+            },
+            {
+              "id": "87c1101f-5afb-45f2-9784-e18c7c3078d3",
+              "task_id": "cfc601da-7ec8-4ef9-86ea-081de72b380f",
+              "commit_sha": null,
+              "merge_request_id": "4a17e48d-6c92-42e0-8017-c23395ae4125",
+              "action": "open_merge_request"
+            },
+            {
+              "id": "690bd865-486a-4e5f-b27e-7a8c67fcc9fc",
+              "task_id": "35262669-ffc0-435f-824f-5cb32a79d073",
+              "commit_sha": "99deb6af98dfaca476852b2cf6c64bdbd3563d64",
+              "merge_request_id": "3f4510ef-5e01-430a-b609-8b7cbbfc113a",
+              "action": "propose_file_change"
+            },
+            {
+              "id": "f6a28bb6-43e8-4fe9-8619-868513b6c60d",
+              "task_id": "35262669-ffc0-435f-824f-5cb32a79d073",
+              "commit_sha": null,
+              "merge_request_id": "3f4510ef-5e01-430a-b609-8b7cbbfc113a",
+              "action": "open_merge_request"
+            }
+          ],
+          "checks": [
+            {
+              "id": "36c476b6-0657-4d49-9d03-7c60b0d758d8",
+              "sha": "99deb6af98dfaca476852b2cf6c64bdbd3563d64",
+              "context": "architecture/conformance",
+              "status": "completed",
+              "conclusion": "success",
+              "target_url": null
+            },
+            {
+              "id": "8c2de1ed-2764-43a2-a3fe-c79cf19035bc",
+              "sha": "465305a330b25bb545a0f9350359eeb6d1b269c8",
+              "context": "architecture/conformance",
+              "status": "completed",
+              "conclusion": "success",
+              "target_url": null
+            }
+          ],
+          "dev_verifications": []
+        },
+        {
+          "stage_id": "dev_verification",
+          "state": "not_started",
+          "reason": "no Dev verification exists for this change",
+          "task_ids": [],
+          "attempts": [],
+          "artifacts": [],
+          "checks": [],
+          "dev_verifications": []
+        },
+        {
+          "stage_id": "review",
+          "state": "unknown",
+          "reason": "adapter review has no state projection in task 2.3",
+          "task_ids": [],
+          "attempts": [],
+          "artifacts": [],
+          "checks": [],
+          "dev_verifications": []
+        },
+        {
+          "stage_id": "acceptance",
+          "state": "unknown",
+          "reason": "adapter human_acceptance_archive has no state projection in task 2.3",
+          "task_ids": [],
+          "attempts": [],
+          "artifacts": [],
+          "checks": [],
+          "dev_verifications": []
+        }
+      ]
+    }
+  ]
+}

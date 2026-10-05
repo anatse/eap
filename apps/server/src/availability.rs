@@ -70,6 +70,8 @@ impl AvailabilityMetrics {
         self.identity_state_stale.store(stale, Ordering::Relaxed);
     }
 
+    // OperationClass exhaustively maps into the fixed count array.
+    #[allow(clippy::indexing_slicing)]
     pub fn observe(&self, class: OperationClass, successful: bool) {
         let mut counts = self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = &mut counts[class.index()];
@@ -80,6 +82,8 @@ impl AvailabilityMetrics {
     }
 
     #[cfg(test)]
+    // OperationClass exhaustively maps into the fixed count array.
+    #[allow(clippy::indexing_slicing)]
     pub fn availability(&self, class: OperationClass) -> f64 {
         let counts = self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = counts[class.index()];
@@ -90,6 +94,8 @@ impl AvailabilityMetrics {
         }
     }
 
+    // OperationClass exhaustively maps into the fixed count array.
+    #[allow(clippy::indexing_slicing)]
     fn render_prometheus(&self) -> String {
         let counts = self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut output = String::from(

@@ -95,6 +95,8 @@ pub struct ExploreRequest {
 /// Idempotently records an explore question and its queue task. The task id is
 /// derived from the session and client event key, so retries recover a task
 /// created immediately before a process crash instead of creating another one.
+// Existing request composition joins repositories and attribution in one transaction.
+#[allow(clippy::too_many_arguments)]
 pub async fn request_explore(
     pool: &PgPool,
     conversations: &dyn ConversationRepository,
@@ -186,6 +188,8 @@ fn proposal_request(row: ProposalRequestRow) -> ProposalRequest {
 /// person approved: the agent writes after that approval, never in place of it. The task id
 /// is derived from the session and the client key, so a retry recovers a task created just
 /// before a crash instead of creating another.
+// Existing request composition joins repositories and attribution in one transaction.
+#[allow(clippy::too_many_arguments)]
 pub async fn request_proposal(
     pool: &PgPool,
     conversations: &dyn ConversationRepository,
@@ -419,6 +423,8 @@ pub trait ConversationRepository: Send + Sync {
     /// session pointer, and preserves the previous version in immutable
     /// history. The returned task ids are only a plan; callers must still
     /// reopen each task with its own CAS before dispatching a new attempt.
+    // The approval atomically binds both exact versions and their immutable attribution.
+    #[allow(clippy::too_many_arguments)]
     async fn approve_version(
         &self,
         session_id: Uuid,
@@ -1111,7 +1117,8 @@ mod question_status_tests {
     #[test]
     fn a_question_status_is_read_from_its_task_and_run_and_age() {
         use QuestionStatus::*;
-        let cases: &[(&str, Option<&str>, bool, i64, QuestionStatus, &str)] = &[
+        type QuestionCase<'a> = (&'a str, Option<&'a str>, bool, i64, QuestionStatus, &'a str);
+        let cases: &[QuestionCase<'_>] = &[
             ("open", None, false, 5, Queued, "asked a moment ago, nobody has taken it"),
             ("open", None, false, QUESTION_STUCK_AFTER_SECS - 1, Queued, "still inside the bound"),
             ("open", None, false, QUESTION_STUCK_AFTER_SECS, Stuck, "not taken within the bound: the dispatcher dropped it (409 at capacity)"),
