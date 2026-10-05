@@ -34,6 +34,8 @@ V1 включает разделы 1–5. V2 редактора планируе
 
 Восстановление 5.1, 2026-10-05: после человеческого reopen открыт Run `509bb60e-855f-46fc-a2dc-ca4917684e17` (Codex/GPT-6 помогает завершить попытку Luna). Исправлены найденные при прогоне ошибки ownership и durable-проекции, регистрация review/rework миграции, запись новой Discovery-версии во время паузы и gate на её точное человеческое согласование. Red/green и проверки: [evidence восстановления](../../../evidence/ai-product-lifecycle-workbench-5-1-recovery.md). Сквозная приёмка runtime/Dev/browser остаётся частью 5.1; checkbox остаётся открытым.
 
+Post-merge прогон 2026-10-05: новый Run `c42c1b6a-a074-4586-b5b8-f404f43be89f` открыл execution `bcf92b96-6655-4fbd-8590-af596df864e7` на definition SHA merged master `004557d5dd648728f79b61db14f390fa30f53195`. Два Discovery результата сохранены с Git и conversation источниками; browser viewer и REST routes ответили успешно; pause/resume подтверждены на execution. Evidence: [отчёт](evidence/task-5.1-merged-runtime-20261005.md), [JSON](evidence/task-5.1-merged-runtime-20261005.json), [снимок viewer](evidence/task-5.1-merged-runtime-browser.png). Build-info не сообщает SHA backend binary или Dev version; specification plan, Dev verification, review и acceptance ещё отсутствуют. Задача остаётся `in_progress`, checkbox открыт.
+
 ## Вторая версия — редактор (не задачи V1)
 
 После приёмки V1 отдельная постановка редактора: редактирование стадий/переходов,
