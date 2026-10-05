@@ -5,7 +5,9 @@
 //! SHA creates a new attempt.  This module never retries the external side
 //! effect; it only records bounded evidence for an agent to inspect.
 
+#[cfg(test)]
 use crate::state::AppState;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use common::{Error, Oid, RepoId};
 use metadata::{AgentTask, AgentTaskPriority, AgentTaskRepository, CheckConclusion, CheckRun, CheckRunRepository};
@@ -48,6 +50,9 @@ pub const DEFAULT_REWORK_LIMIT: i64 = 3;
 /// Ensures one rework task for a failed check.  `None` means the check is not a failure, or that the
 /// repository's limit for the context is reached (the stop is recorded).  The returned task is the existing
 /// task on a duplicate.
+#[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub async fn ensure_for_check(state: &AppState, repo_id: RepoId, sha: &Oid, check: &CheckRun) -> Result<Option<AgentTask>, Error> {
     ensure(&state.db_pool, state.agent_tasks.as_ref(), repo_id, sha, check).await
 }
@@ -136,6 +141,8 @@ impl CheckRunRepository for ReworkOnFailure {
 }
 
 #[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

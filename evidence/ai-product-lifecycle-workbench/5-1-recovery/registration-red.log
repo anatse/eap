@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'tests::product_process_review_migration_is_registered' (23) panicked at apps/server/src/main.rs:2394:9:
+the production migration path must include review/rework history
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test tests::product_process_review_migration_is_registered ... FAILED
+
+failures:
+
+failures:
+    tests::product_process_review_migration_is_registered
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 464 filtered out; finished in 0.00s
+

@@ -1,0 +1,43 @@
+   Compiling metadata v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/metadata)
+   Compiling intelligence v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/intelligence)
+   Compiling spec v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/spec)
+   Compiling auth v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/auth)
+   Compiling agentgw v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/agentgw)
+   Compiling server v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/apps/server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 10s
+     Running unittests src/bin/log_consumer.rs (target/debug/deps/log_consumer-83d14b5cb9821405)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/server-190a75abfe3d40bd)
+
+running 6 tests
+test spec_import::tests::pushing_the_checked_in_product_process_projects_the_real_document ... Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpzStGAN/ad/fb/adfb6469-443c-4164-ba34-f6148cb5bab4.git/
+Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpBwkabL/.git/
+[main (root-commit) 3201ce0] add product process
+ 1 file changed, 125 insertions(+)
+ create mode 100644 openspec/processes/ai-product-lifecycle.yaml
+To /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpzStGAN/ad/fb/adfb6469-443c-4164-ba34-f6148cb5bab4.git
+ * [new branch]      HEAD -> main
+ok
+test tests::product_process_commands_enforce_ownership_revision_and_resume_idempotency ... Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmp19wyXj/e2/d2/e2d2182d-d326-46b5-b47f-0331b5b69959.git/
+Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmp19wyXj/33/d1/33d1d5bd-c063-4da4-9a1a-d98e4ae5e88b.git/
+ok
+test tests::product_process_delivery_stages_are_shared_by_rest_and_mcp ... Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpHS6PxE/e9/4e/e94e925c-3b22-48ce-b347-79d6f232341d.git/
+ok
+test tests::product_process_read_route_returns_a_real_validated_git_definition ... Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpFWGk2x/ea/98/ea98b43c-0491-4628-84c4-8f3e5f5a7961.git/
+ok
+test tests::product_process_review_migration_is_registered ... ok
+test tests::product_process_start_is_idempotent_and_keeps_the_published_version ... Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpXxKc5N/57/06/5706c07d-df06-4ba1-957f-5f5491fd8207.git/
+ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 459 filtered out; finished in 23.61s
+
+     Running tests/gix_spike.rs (target/debug/deps/gix_spike-168c80a0e63054a3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+

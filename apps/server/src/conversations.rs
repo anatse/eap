@@ -78,6 +78,8 @@ impl From<ConversationEvent> for EventResponse {
     }
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, repo_id: RepoId, action: Action) -> Result<auth::Claims, Response> {
     let claims = authn::authenticate(state, headers).await?;
     state.authorizer.enforce(&claims, Resource::Repository(repo_id), action).await.map_err(authn::forbidden)?;
@@ -97,6 +99,8 @@ fn error_response(error: Error) -> Response {
     }
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 async fn owned_session(state: &AppState, repo_id: RepoId, session_id: Uuid) -> Result<ConversationSession, Response> {
     let session = state.conversations.get_session(session_id).await.map_err(error_response)?;
     if session.repo_id != repo_id {
@@ -105,6 +109,8 @@ async fn owned_session(state: &AppState, repo_id: RepoId, session_id: Uuid) -> R
     Ok(session)
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn create_session(State(state): State<AppState>, Path(repo_id): Path<Uuid>, headers: HeaderMap, Json(request): Json<CreateSessionRequest>) -> Result<Json<SessionResponse>, Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
     let mode = request.mode.as_deref().map(metadata::ConversationMode::parse).transpose().map_err(error_response)?.unwrap_or(metadata::ConversationMode::Explore);
@@ -119,6 +125,8 @@ pub struct RenameSessionRequest {
 }
 
 /// `PATCH /repos/{id}/conversations/{session}`: gives the conversation a name. Only its owner may.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn rename_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap, Json(request): Json<RenameSessionRequest>) -> Result<Json<SessionResponse>, Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
     let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
@@ -131,6 +139,8 @@ pub async fn rename_session(State(state): State<AppState>, Path((repo_id, sessio
 
 /// `DELETE /repos/{id}/conversations/{session}`: only its owner may. Refused (409) while an agent works
 /// on it and while a person's approval of a version of it exists; its queued requests are cancelled.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn delete_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap) -> Result<StatusCode, Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
     let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
@@ -144,6 +154,8 @@ pub async fn delete_session(State(state): State<AppState>, Path((repo_id, sessio
 /// The caller's own conversations in this repository, newest first -- a
 /// durable store the UI can navigate back into, not only one a caller
 /// can read given a session id it already had.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn list_sessions(State(state): State<AppState>, Path(repo_id): Path<Uuid>, headers: HeaderMap) -> Result<Json<Vec<SessionResponse>>, Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
     let sessions = state.conversations.list_sessions(RepoId::new(repo_id), &claims.subject, 50).await.map_err(error_response)?;
@@ -154,12 +166,16 @@ pub async fn list_sessions(State(state): State<AppState>, Path(repo_id): Path<Uu
 /// `spec_sha` the typed-action buttons must name -- the list endpoint is
 /// capped, and a session older than its window would otherwise render
 /// with its actions silently missing.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn get_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap) -> Result<Json<SessionResponse>, Response> {
     authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
     let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
     Ok(Json(session.into()))
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn list_events(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, Query(query): Query<EventQuery>, headers: HeaderMap) -> Result<Json<Vec<EventResponse>>, Response> {
     authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
     owned_session(&state, RepoId::new(repo_id), session_id).await?;
@@ -167,6 +183,8 @@ pub async fn list_events(State(state): State<AppState>, Path((repo_id, session_i
     Ok(Json(events.into_iter().map(Into::into).collect()))
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn append_event(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap, Json(request): Json<AppendEventRequest>) -> Result<(StatusCode, Json<EventResponse>), Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
     owned_session(&state, RepoId::new(repo_id), session_id).await?;
@@ -219,6 +237,8 @@ fn sse_event(event: ConversationEvent) -> Event {
         .unwrap_or_else(|_| Event::default().event("conversation_event").data("invalid conversation event"))
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn stream_events(
     State(state): State<AppState>,
     Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
@@ -347,6 +367,8 @@ fn proposal_files(session: &ConversationSession, events: &[ConversationEvent], s
 /// controller pick the read-only explore profile instead of a coding one. It is
 /// announced only once the link exists, and a retry returns early above, so a
 /// question starts at most one worker.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn ask_explorer(
     State(state): State<AppState>,
     Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
@@ -385,6 +407,8 @@ pub async fn ask_explorer(
 /// proposal for this approved conversation (`agent-authored-proposal`). One linked task
 /// (`propose`) is created and announced to the controller, once; the agent's result comes back
 /// through `submit_proposal`, and nothing is merged or approved on anyone's behalf.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn request_proposal(
     State(state): State<AppState>,
     Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
@@ -426,6 +450,8 @@ pub struct QuestionStatusResponse {
 /// `GET /repos/{id}/conversations/{session_id}/questions` -- what is happening to
 /// each question this session asked of an explorer (`question-status`). Owner
 /// only, like asking: it says nothing about a session that is not the caller's.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn list_questions(
     State(state): State<AppState>,
     Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
@@ -459,6 +485,8 @@ pub async fn list_questions(
 /// MR. There is intentionally no queue-task shortcut here: the approval event
 /// and the resulting commit are the durable boundary between discussion and a
 /// proposal that can later be accepted.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn create_proposal(
     State(state): State<AppState>,
     Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
@@ -509,6 +537,8 @@ pub async fn create_proposal(
     Ok((StatusCode::CREATED, Json(CreateProposalResponse { event: event.into(), branch, commit: commit.to_string(), merge_request_id: mr.id, artifact_paths: files.into_iter().map(|(path, _)| path).collect() })))
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn submit_action(
     State(state): State<AppState>,
     Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
@@ -704,6 +734,8 @@ pub async fn submit_action(
 }
 
 #[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::{proposal_files, PROPOSAL_MARKER};
     use common::RepoId;

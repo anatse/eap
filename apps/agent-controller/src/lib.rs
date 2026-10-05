@@ -2175,6 +2175,8 @@ impl PlatformTaskClient {
 
     /// Uses the existing platform Agent Run endpoint. The platform, not the
     /// controller, remains responsible for policy evaluation and grant issue.
+    // Existing transaction composition keeps scope, version and actor parameters explicit.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_agent_run(
         &self,
         repo_id: &str,
@@ -2507,7 +2509,7 @@ async fn recover_lost_managed_job(
     let outcome = match checkpoint_id.as_deref() {
         Some(checkpoint_id) => {
             client
-                .request_checkpoint_recovery(&intent.repo_id, run_id, &checkpoint_id)
+                .request_checkpoint_recovery(&intent.repo_id, run_id, checkpoint_id)
                 .await?;
             // The recovery request is durable before the old run is marked
             // lost.  Once the request has been accepted, retaining `running`
@@ -2676,8 +2678,8 @@ async fn reconcile_managed_intents(
             }
         };
 
-        if intent.state == "job_created" {
-            if let Some(run_id) = intent.run_id.as_deref() {
+        if intent.state == "job_created"
+            && let Some(run_id) = intent.run_id.as_deref() {
                 let run = client.agent_run_status(&intent.repo_id, run_id).await?;
                 if is_terminal_agent_run(&run.status) {
                     if continues_after_run(&run) {
@@ -2726,7 +2728,6 @@ async fn reconcile_managed_intents(
                     continue;
                 }
             }
-        }
 
         match recover_lost_managed_job(client, kubernetes, &intent, metrics).await {
             Ok(true) => continue,
@@ -2884,7 +2885,7 @@ async fn reconcile_managed_intents(
                     role: selection.runtime.role,
                     process: process_for_run(catalog, &selection.profile, selection.runtime.role, intent.process.as_ref())?,
                     advisor: advisor_for_run(catalog, &selection.profile, selection.runtime.role),
-                    platform: &client,
+                    platform: client,
                 },
             )
             .await
@@ -3635,7 +3636,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                         role: dispatch_role(&plan.skill_tags),
                                         process: process_for_run(catalog, &selection.profile, dispatch_role(&plan.skill_tags), intent.process.as_ref())?,
                                         advisor: advisor_for_run(catalog, &selection.profile, dispatch_role(&plan.skill_tags)),
-                                        platform: &client,
+                                        platform: client,
                                     },
                                 )
                                 .await,

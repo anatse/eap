@@ -280,6 +280,8 @@ fn etag(
     format!("\"{tag}\"")
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let all = state.model_catalog.list(None, None).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
@@ -308,6 +310,10 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
 /// The dispatch contract matches exact organization ids. Expand a catalog
 /// subtree assignment to its current members at read time so that org moves
 /// and newly-created descendants take effect without rewriting the assignment.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 async fn expand_subtree_assignments(state: &AppState, entities: Vec<CatalogEntity>) -> Result<Vec<CatalogEntity>, Response> {
     let subtree_roots: Vec<Uuid> = entities
         .iter()
@@ -352,6 +358,8 @@ async fn expand_subtree_assignments(state: &AppState, entities: Vec<CatalogEntit
 }
 
 #[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use serde_json::json;

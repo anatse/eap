@@ -527,6 +527,8 @@ pub const DEFAULT_MAX_STALENESS: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_PAT_CACHE_MAX_STALENESS: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl KeycloakJwtVerifier {
+    // Existing transaction composition keeps scope, version and actor parameters explicit.
+    #[allow(clippy::too_many_arguments)]
     fn from_fetched(jwks_url:&str, expected_iss:String, expected_aud:&str, fetched:FetchedJwks, fetched_at:SystemTime,
         refresh_cooldown:Duration, max_staleness:Duration, persisted_state_path:Option<PathBuf>,
         integrity_key:Arc<Vec<u8>>, started_on_persisted_state:bool) -> Self {
@@ -539,6 +541,8 @@ impl KeycloakJwtVerifier {
         }
     }
 
+    // Existing transaction composition keeps scope, version and actor parameters explicit.
+    #[allow(clippy::too_many_arguments)]
     fn from_loaded(jwks_url:&str, expected_iss:String, expected_aud:&str, loaded:LoadedJwks,
         refresh_cooldown:Duration, max_staleness:Duration, path:PathBuf, key:Arc<Vec<u8>>) -> Self {
         Self::from_fetched(jwks_url,expected_iss,expected_aud,
@@ -629,11 +633,10 @@ impl KeycloakJwtVerifier {
         match fetch_jwks(&self.jwks_url).await {
             Ok(fetched) => {
                 let fetched_at = SystemTime::now();
-                if let Some(path) = &self.persisted_state_path {
-                    if let Err(error) = persist_jwks(path, &self.expected_iss, &self.expected_aud, fetched_at, &fetched.persisted_keys, &self.integrity_key) {
+                if let Some(path) = &self.persisted_state_path
+                    && let Err(error) = persist_jwks(path, &self.expected_iss, &self.expected_aud, fetched_at, &fetched.persisted_keys, &self.integrity_key) {
                         tracing::warn!(error = %error, path = %path.display(), "could not persist refreshed JWKS state");
                     }
-                }
                 let mut cache = self.cache.write().await;
                 cache.keys_by_kid = fetched.keys_by_kid;
                 cache.fetched_at = fetched_at;

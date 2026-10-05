@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+type RoleAdmissionRow = (bool, Value, chrono::DateTime<chrono::Utc>, String, i32, i32, String);
+type ProbeVerificationRow = (bool, Value, chrono::DateTime<chrono::Utc>, String, Option<String>, Option<String>, bool, Option<i64>, Option<i64>);
+type ModelCredentialRunRow = (Uuid, String, Option<String>, Option<Uuid>, Option<i32>, Option<String>, Option<String>, Option<i32>, Option<String>, Option<i32>);
+
 struct DeploymentBudgetUsage {
     used: u128,
     reserved: u128,
@@ -32,6 +36,8 @@ pub(crate) struct ManagedDeploymentBudget {
     pub retry_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+// Each expiry index is guarded by a comparison with the vector length.
+#[allow(clippy::indexing_slicing)]
 fn deployment_budget_retry_at(
     snapshot: &metadata::DeploymentTokenBudgetSnapshot,
     usage: &DeploymentBudgetUsage,
@@ -192,10 +198,7 @@ pub(crate) async fn managed_deployment_budget_available(
     else {
         return Ok(None);
     };
-    let max_output_tokens = match entity.body.get("max_output_tokens").and_then(Value::as_i64) {
-        Some(tokens) => tokens,
-        None => 0,
-    };
+    let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_i64).unwrap_or_default();
     let snapshot = state
         .agent_runs
         .deployment_usage_window(id, window_seconds)
@@ -300,6 +303,8 @@ pub struct ListQuery {
     pub kind: Option<String>,
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 fn validate_profile_identity(kind: CatalogKind, body: &Value) -> Result<(), Response> {
     if kind != CatalogKind::Profile {
         return Ok(());
@@ -349,6 +354,8 @@ pub(crate) async fn record(state: &AppState, org_id: Uuid, entity: Option<&Catal
 /// Requires `Admin` on the organization. A refusal is audited before it is
 /// returned. Callers authenticate first, so that an anonymous request learns
 /// nothing -- not even whether an id exists.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn require_admin(state: &AppState, claims: auth::Claims, org_id: Uuid, entity: Option<&CatalogEntity>) -> Result<auth::Claims, Response> {
     if let Err(error) = state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Admin).await {
         record(state, org_id, entity, "denied", &claims.subject).await;
@@ -357,6 +364,8 @@ pub(crate) async fn require_admin(state: &AppState, claims: auth::Claims, org_id
     Ok(claims)
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn list(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>, Query(query): Query<ListQuery>) -> Result<Json<Vec<EntityResponse>>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     require_admin(&state, claims, org_id, None).await?;
@@ -365,6 +374,8 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Path(org_id
     Ok(Json(entities.into_iter().map(EntityResponse::from).collect()))
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>, Json(request): Json<CreateRequest>) -> Result<(StatusCode, Json<EntityResponse>), Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
@@ -385,6 +396,8 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
     Ok((StatusCode::CREATED, Json(entity.into())))
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn get(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<EntityResponse>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
@@ -393,6 +406,8 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap, Path(id): Pa
 }
 
 /// Current shared token-window state for an organization-owned deployment.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Value>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
@@ -404,10 +419,7 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
 
     let token_limit = entity.body.get("token_limit").and_then(Value::as_i64);
     let window_seconds = entity.body.get("token_window_seconds").and_then(Value::as_i64);
-    let max_output_tokens = match entity.body.get("max_output_tokens").and_then(Value::as_i64) {
-        Some(tokens) => tokens,
-        None => 0,
-    };
+    let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_i64).unwrap_or_default();
     let Some((token_limit, window_seconds)) = token_limit.zip(window_seconds) else {
         let history_started_at = state.agent_runs.deployment_usage_history_started_at(id).await.map_err(error_response)?;
         return Ok(Json(serde_json::json!({
@@ -442,6 +454,8 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
     })))
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Json(request): Json<NewVersionRequest>) -> Result<Json<EntityResponse>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let current = state.model_catalog.get(id).await.map_err(error_response)?;
@@ -470,6 +484,8 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     Ok(Json(entity.into()))
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn history(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Vec<EntityResponse>>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let current = state.model_catalog.get(id).await.map_err(error_response)?;
@@ -478,7 +494,11 @@ pub async fn history(State(state): State<AppState>, headers: HeaderMap, Path(id)
     Ok(Json(versions.into_iter().map(EntityResponse::from).collect()))
 }
 
+
+
 #[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod profile_identity_tests {
     use super::*;
 
@@ -524,7 +544,7 @@ fn valid_secret_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 63
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes.first().is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
         && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
@@ -547,6 +567,8 @@ async fn record_secret(state: &AppState, org_id: Uuid, name: &str, version: Opti
     }
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn list_secrets(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>) -> Result<Json<Vec<SecretRefResponse>>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     require_admin(&state, claims, org_id, None).await?;
@@ -560,6 +582,8 @@ pub async fn list_secrets(State(state): State<AppState>, headers: HeaderMap, Pat
 
 /// Creates the secret, or rotates it: the same name gets a new SecretStore
 /// entry and a higher version, and the old entry is deleted after the switch.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn put_secret(State(state): State<AppState>, headers: HeaderMap, Path((org_id, name)): Path<(Uuid, String)>, Json(request): Json<PutSecretRequest>) -> Result<Json<SecretRefResponse>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
@@ -605,18 +629,18 @@ pub async fn put_secret(State(state): State<AppState>, headers: HeaderMap, Path(
         let _ = state.secret_store.delete_secret(new_id).await;
         return Err(error_response(Error::Other(e.to_string())));
     }
-    if let Some((old,)) = previous {
-        if old != new_id.as_uuid() {
-            if let Err(error) = state.secret_store.delete_secret(SecretId::new(old)).await {
+    if let Some((old,)) = previous
+        && old != new_id.as_uuid()
+            && let Err(error) = state.secret_store.delete_secret(SecretId::new(old)).await {
                 tracing::warn!(%error, "failed to delete a rotated model catalog secret");
             }
-        }
-    }
     record_secret(&state, org_id, &name, Some(row.version), if row.version == 1 { "secret_set" } else { "secret_rotated" }, &claims.subject).await;
     Ok(Json(row))
 }
 
 /// Revokes: the key leaves the SecretStore, so it can no longer be resolved.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn delete_secret(State(state): State<AppState>, headers: HeaderMap, Path((org_id, name)): Path<(Uuid, String)>) -> Result<StatusCode, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
@@ -659,6 +683,8 @@ pub(crate) fn skill_tool_problem(body: &Value, registered: &[String]) -> Option<
 }
 
 /// Applies [`skill_tool_problem`] to a deployment about to be written.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub(crate) fn require_known_skill_tools(kind: CatalogKind, body: &Value) -> Result<(), Response> {
     // A deployment names its tools under `skills.tools`; a skill set names them at the top.
     let subject = match kind {
@@ -708,6 +734,8 @@ pub(crate) fn process_stage_problem(body: &Value, registered_tools: &[String]) -
 }
 
 /// Applies [`process_stage_problem`] to a `process-definition` about to be written.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub(crate) fn require_known_process_stages(kind: CatalogKind, body: &Value) -> Result<(), Response> {
     if kind != CatalogKind::Process {
         return Ok(());
@@ -721,6 +749,8 @@ pub(crate) fn require_known_process_stages(kind: CatalogKind, body: &Value) -> R
 
 /// A provider that points at a platform-held key must point at one that exists
 /// in its own organization: a typo would otherwise surface only when a Job starts.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind: CatalogKind, body: &Value) -> Result<(), Response> {
     if kind != CatalogKind::Provider {
         return Ok(());
@@ -746,6 +776,8 @@ pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind
 
 /// What the probe depends on. Enabling or disabling does not change it; editing
 /// the model, the compatibility profile, or the provider's URL or key does.
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub(crate) fn verification_hash(deployment: &Value, provider: &Value) -> String {
     use sha2::{Digest, Sha256};
     let subject = serde_json::json!({
@@ -758,6 +790,8 @@ pub(crate) fn verification_hash(deployment: &Value, provider: &Value) -> String 
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 async fn provider_body(state: &AppState, org_id: Uuid, deployment: &Value) -> Result<Value, Response> {
     let slug = deployment["provider"].as_str().unwrap_or_default();
     let providers = state.model_catalog.list(Some(org_id), Some(CatalogKind::Provider)).await.map_err(error_response)?;
@@ -777,6 +811,10 @@ pub(crate) enum Gate {
 
 /// A deployment may be enabled only when its current configuration has passed
 /// verification, or an administrator has recorded a decision to accept it.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub(crate) async fn verification_gate(state: &AppState, org_id: Uuid, kind: CatalogKind, previous: Option<&CatalogEntity>, body: &Value, accept: bool) -> Result<Gate, Response> {
     if kind != CatalogKind::Deployment || body["enabled"].as_bool() != Some(true) {
         return Ok(Gate::Open);
@@ -784,14 +822,13 @@ pub(crate) async fn verification_gate(state: &AppState, org_id: Uuid, kind: Cata
     let provider = provider_body(state, org_id, body).await?;
     let hash = verification_hash(body, &provider);
     // Already enabled and the verified configuration did not change.
-    if let Some(prev) = previous {
-        if prev.body["enabled"].as_bool() == Some(true) {
+    if let Some(prev) = previous
+        && prev.body["enabled"].as_bool() == Some(true) {
             let prev_provider = provider_body(state, org_id, &prev.body).await?;
             if verification_hash(&prev.body, &prev_provider) == hash {
                 return Ok(Gate::Open);
             }
         }
-    }
     if let Some(prev) = previous {
         let standing: Option<(bool, Option<String>, bool)> = sqlx::query_as("SELECT ok, accepted_by, usage_confirmed FROM catalog_verification WHERE entity_id = $1 AND config_hash = $2")
             .bind(prev.id)
@@ -854,6 +891,10 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Asks the real endpoint to do what an agent needs (list, stream, call a tool)
 /// and stores the answer against the current configuration.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<VerificationResponse>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
@@ -912,6 +953,8 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
 
 /// The provider's key when the platform holds it, or why the probe ran without
 /// one. A key held elsewhere cannot be read here.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 async fn provider_key(state: &AppState, org_id: Uuid, provider: &Value) -> Result<(Option<String>, Option<String>), Response> {
     let secret = &provider["secret_ref"];
     if secret["store"].as_str() != Some("platform") {
@@ -964,6 +1007,8 @@ const MAX_ADMISSION_ATTEMPTS: u32 = 5;
 
 /// The administrator's notes for a deployment, from its own `skills.notes` or from the skill set it
 /// names -- the same words the worker gives the model in a real run.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 async fn deployment_notes(state: &AppState, deployment: &CatalogEntity) -> Result<Option<String>, Response> {
     let sets = state.model_catalog.list(Some(deployment.org_id), Some(CatalogKind::Skillset)).await.map_err(error_response)?;
     let by_slug: std::collections::BTreeMap<&str, &CatalogEntity> = sets.iter().map(|e| (e.slug.as_str(), e)).collect();
@@ -976,6 +1021,10 @@ async fn deployment_notes(state: &AppState, deployment: &CatalogEntity) -> Resul
 /// `propose` role only when that proposal is valid (REQ-AAP-008). The result is
 /// stored against the current configuration hash, so editing the deployment
 /// withdraws the admission.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, request: Option<Json<VerifyProposeRequest>>) -> Result<Json<AdmissionResponse>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
@@ -1031,6 +1080,8 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
 }
 
 /// The standing admission of a deployment's current configuration, if any.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn propose_admission(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Option<AdmissionResponse>>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
@@ -1040,7 +1091,7 @@ pub async fn propose_admission(State(state): State<AppState>, headers: HeaderMap
     }
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
-    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String, i32, i32, String)> =
+    let row: Option<RoleAdmissionRow> =
         sqlx::query_as("SELECT ok, problems, checked_at, checked_by, required, passed, status FROM catalog_role_admission WHERE entity_id = $1 AND config_hash = $2 AND role = 'propose'")
             .bind(entity.id)
             .bind(&hash)
@@ -1052,6 +1103,8 @@ pub async fn propose_admission(State(state): State<AppState>, headers: HeaderMap
 
 /// Deployments (by entity id) admitted to `propose` for their current
 /// configuration. `deployments` and `providers` are the catalog entities in scope.
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub(crate) async fn admitted_for_propose(state: &AppState, entities: &[CatalogEntity]) -> Result<std::collections::HashSet<Uuid>, sqlx::Error> {
     let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT entity_id, config_hash FROM catalog_role_admission WHERE role = 'propose' AND ok").fetch_all(&state.db_pool).await?;
     let mut admitted = std::collections::HashSet::new();
@@ -1073,6 +1126,10 @@ pub(crate) async fn admitted_for_propose(state: &AppState, entities: &[CatalogEn
 /// (`hold_to_the_coding_fixture`, REQ-ACI-012's unambiguity contract). The run
 /// `1c237fa8` that prompted this requirement made zero edit calls and still
 /// reported completion; this fixture would have refused it before dispatch.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub async fn verify_coding(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, request: Option<Json<VerifyProposeRequest>>) -> Result<Json<AdmissionResponse>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
@@ -1126,6 +1183,8 @@ pub async fn verify_coding(State(state): State<AppState>, headers: HeaderMap, Pa
 }
 
 /// The standing admission of a deployment's current configuration to `coding`, if any.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn coding_admission(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Option<AdmissionResponse>>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
@@ -1135,7 +1194,7 @@ pub async fn coding_admission(State(state): State<AppState>, headers: HeaderMap,
     }
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
-    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String, i32, i32, String)> =
+    let row: Option<RoleAdmissionRow> =
         sqlx::query_as("SELECT ok, problems, checked_at, checked_by, required, passed, status FROM catalog_role_admission WHERE entity_id = $1 AND config_hash = $2 AND role = 'coding'")
             .bind(entity.id)
             .bind(&hash)
@@ -1147,6 +1206,8 @@ pub async fn coding_admission(State(state): State<AppState>, headers: HeaderMap,
 
 /// Deployments (by entity id) admitted to `coding` for their current
 /// configuration -- the same shape as [`admitted_for_propose`].
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub(crate) async fn admitted_for_coding(state: &AppState, entities: &[CatalogEntity]) -> Result<std::collections::HashSet<Uuid>, sqlx::Error> {
     let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT entity_id, config_hash FROM catalog_role_admission WHERE role = 'coding' AND ok").fetch_all(&state.db_pool).await?;
     let mut admitted = std::collections::HashSet::new();
@@ -1164,6 +1225,8 @@ pub(crate) async fn admitted_for_coding(state: &AppState, entities: &[CatalogEnt
 /// Deployments whose current provider/model configuration has passed its
 /// readiness probe, or has an explicit administrator acceptance. A verification
 /// for an older configuration hash never makes the current deployment ready.
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub(crate) async fn ready_deployments(state: &AppState, entities: &[CatalogEntity]) -> Result<std::collections::HashSet<Uuid>, sqlx::Error> {
     let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
         "SELECT entity_id, config_hash, usage_confirmed FROM catalog_verification
@@ -1191,6 +1254,8 @@ pub(crate) async fn ready_deployments(state: &AppState, entities: &[CatalogEntit
 }
 
 /// The standing verification of a deployment's current configuration, if any.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub async fn verification(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Option<VerificationResponse>>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
@@ -1200,7 +1265,7 @@ pub async fn verification(State(state): State<AppState>, headers: HeaderMap, Pat
     }
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
-    let row: Option<(bool, Value, chrono::DateTime<chrono::Utc>, String, Option<String>, Option<String>, bool, Option<i64>, Option<i64>)> = sqlx::query_as(
+    let row: Option<ProbeVerificationRow> = sqlx::query_as(
         "SELECT ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens FROM catalog_verification WHERE entity_id = $1 AND config_hash = $2",
     )
     .bind(entity.id)
@@ -1211,6 +1276,8 @@ pub async fn verification(State(state): State<AppState>, headers: HeaderMap, Pat
     Ok(Json(row.map(|(ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens)| VerificationResponse { ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens, usage_warning: (!usage_confirmed).then(|| "Проверка не подтвердила полный usage модели.".to_owned()), note: None })))
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn provider_body_for_import(state: &AppState, entity: &CatalogEntity) -> Result<Value, Response> {
     provider_body(state, entity.org_id, &entity.body).await
 }
@@ -1240,6 +1307,8 @@ fn assignment_slug(body: &Value) -> String {
 /// An assignment reaches only what its organization owns: itself, or one of its
 /// repositories; and it names the profile's current version, so it cannot
 /// silently point at a version that has been replaced.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 async fn check_assignment(state: &AppState, org_id: Uuid, kind: CatalogKind, body: &Value) -> Result<(), Response> {
     if kind != CatalogKind::Assignment {
         return Ok(());
@@ -1312,6 +1381,10 @@ pub struct ModelCredentialResponse {
 /// organization, the run belongs to the repository and has not ended, and the
 /// deployment's key is one the platform holds. Every resolution is audited with
 /// the run, never with the value.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap, Path((repo_id, run_id)): Path<(Uuid, Uuid)>, Json(request): Json<ModelCredentialRequest>) -> Result<Response, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     match request.role.as_deref() {
@@ -1319,7 +1392,7 @@ pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap,
         Some("advisor") => return advisor_credential(state, claims, repo_id, run_id, request).await,
         Some(_) => return Err(error_response(Error::InvalidInput("role must be advisor when given".into()))),
     }
-    let run: Option<(Uuid, String, Option<String>, Option<Uuid>, Option<i32>, Option<String>, Option<String>, Option<i32>, Option<String>, Option<i32>)> = sqlx::query_as(
+    let run: Option<ModelCredentialRunRow> = sqlx::query_as(
         "SELECT repo_id, status, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, profile_id, profile_version FROM agent_run WHERE id = $1"
     ).bind(run_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
     match run {
@@ -1398,10 +1471,10 @@ pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap,
                 response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
                 Ok(response)
             }
-        Some((run_repo, ..)) if run_repo != repo_id => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
-        Some((_, status, ..)) if !matches!(status.as_str(), "created" | "running") => return Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into()))),
-        Some(_) => return Err(error_response(Error::Forbidden("the run has no complete managed model credential binding".into()))),
-        None => return Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+        Some((run_repo, ..)) if run_repo != repo_id => Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
+        Some((_, status, ..)) if !matches!(status.as_str(), "created" | "running") => Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into()))),
+        Some(_) => Err(error_response(Error::Forbidden("the run has no complete managed model credential binding".into()))),
+        None => Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
     }
 }
 
@@ -1410,6 +1483,10 @@ pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap,
 /// catalog now (not from what the run pinned for its own model), and the key goes into the Job's Secret
 /// beside, never in place of, the run's own key and grant. A deployment the profile does not name as
 /// its advisor is refused, so this route cannot be used to read any other organization key.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 async fn advisor_credential(state: AppState, claims: auth::Claims, repo_id: Uuid, run_id: Uuid, request: ModelCredentialRequest) -> Result<Response, Response> {
     let other = |e: Error| error_response(e);
     let run = state.agent_runs.get(run_id).await.map_err(other)?;
@@ -1471,6 +1548,8 @@ async fn advisor_credential(state: AppState, claims: auth::Claims, repo_id: Uuid
 }
 
 #[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod skill_tool_tests {
     use super::*;
     use serde_json::json;

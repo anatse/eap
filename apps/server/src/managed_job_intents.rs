@@ -216,6 +216,8 @@ async fn list_due_intents(pool: &sqlx::PgPool, lease_owner: Uuid) -> Result<Vec<
     .await
 }
 
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub async fn reserve(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -324,8 +326,8 @@ pub async fn reserve(
         Ok(value) => value,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
-    if !dedup_exists {
-        if let Some(max_concurrency) = request.max_concurrency {
+    if !dedup_exists
+        && let Some(max_concurrency) = request.max_concurrency {
             if max_concurrency == 0 {
                 return error_response(Error::InvalidInput(
                     "max_concurrency must be positive".into(),
@@ -361,7 +363,6 @@ pub async fn reserve(
                 )));
             }
         }
-    }
     // Insert first so concurrent reservations do not both observe an empty
     // table and race into a unique-constraint error. `ON CONFLICT DO NOTHING`
     // waits for the competing transaction, then the loser reads the committed
@@ -462,7 +463,7 @@ pub async fn reserve(
             row
         }
     } else {
-        unreachable!("managed Job intent insert must return the inserted row")
+        return error_response(Error::Other("managed Job intent insert returned no row".into()))
     };
     if let Err(error) = transaction.commit().await {
         return error_response(Error::Other(error.to_string()));
@@ -791,6 +792,11 @@ pub(crate) async fn verified_noop_is_legitimate(state: &AppState, repo_id: RepoI
     }))
 }
 
+#[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+// Existing transaction composition keeps scope, version and actor parameters explicit.
+#[allow(clippy::too_many_arguments)]
 async fn reserve_retry_in_db(
     pool: &sqlx::PgPool, repo_id: RepoId, intent_id: Uuid, expected_run_id: Uuid,
     max_attempts: u32, escalation_depth: u32, escalation_profile: Option<&RetryEscalationProfile>,
@@ -1122,8 +1128,8 @@ pub async fn update_retry(
     if row.state != request.state {
         return Json(ManagedJobRetryResponse::from(row)).into_response();
     }
-    if request.state == "run_created" {
-        if let Err(error) = sqlx::query(
+    if request.state == "run_created"
+        && let Err(error) = sqlx::query(
             "UPDATE managed_job_intent
                 SET run_id = $3, attempt = $4, profile_id = $5, profile_version = $6, updated_at = now()
               WHERE id = $1 AND repo_id = $2 AND state = 'blocked'",
@@ -1138,7 +1144,6 @@ pub async fn update_retry(
         .await {
             return error_response(Error::Other(error.to_string()));
         }
-    }
     if let Err(error) = tx.commit().await {
         return error_response(Error::Other(error.to_string()));
     }
@@ -1216,7 +1221,35 @@ pub async fn record_dispatch_evaluation(
 }
 
 
+pub async fn get_dispatch_evaluation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_uuid, task_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    if let Err(response) = authorize_read(&state, &headers, repo_id).await {
+        return response;
+    }
+    match sqlx::query_as::<_, (String, serde_json::Value, chrono::DateTime<chrono::Utc>)>(
+        "SELECT state, explanation, updated_at FROM managed_dispatch_evaluation
+          WHERE repo_id = $1 AND task_id = $2",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(task_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(Some((state, explanation, updated_at))) => {
+            Json(serde_json::json!({ "state": state, "explanation": explanation, "updated_at": updated_at })).into_response()
+        }
+        Ok(None) => error_response(Error::NotFound("dispatch evaluation not found".into())),
+        Err(error) => error_response(Error::Other(error.to_string())),
+    }
+}
+
 #[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod managed_retry_tests {
     use super::*;
     use metadata::{
@@ -1935,31 +1968,5 @@ mod managed_retry_tests {
         assert_eq!((result.decision.as_str(), result.retry.is_none()), ("needs_decomposition", true));
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 0);
-    }
-}
-
-pub async fn get_dispatch_evaluation(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((repo_uuid, task_id)): Path<(Uuid, Uuid)>,
-) -> Response {
-    let repo_id = RepoId::new(repo_uuid);
-    if let Err(response) = authorize_read(&state, &headers, repo_id).await {
-        return response;
-    }
-    match sqlx::query_as::<_, (String, serde_json::Value, chrono::DateTime<chrono::Utc>)>(
-        "SELECT state, explanation, updated_at FROM managed_dispatch_evaluation
-          WHERE repo_id = $1 AND task_id = $2",
-    )
-    .bind(repo_id.as_uuid())
-    .bind(task_id)
-    .fetch_optional(&state.db_pool)
-    .await
-    {
-        Ok(Some((state, explanation, updated_at))) => {
-            Json(serde_json::json!({ "state": state, "explanation": explanation, "updated_at": updated_at })).into_response()
-        }
-        Ok(None) => error_response(Error::NotFound("dispatch evaluation not found".into())),
-        Err(error) => error_response(Error::Other(error.to_string())),
     }
 }

@@ -3775,20 +3775,18 @@ mod tests {
                     }
                 }
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if let Some(start) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    if let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&request[start + 4..]) {
-                        if let Some(calls) = &platform_calls {
-                            if let Some(fields) = body.as_object_mut() {
+                if let Some(start) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                    && let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&request[start + 4..]) {
+                        if let Some(calls) = &platform_calls
+                            && let Some(fields) = body.as_object_mut() {
                                 fields.insert("_usage_reports_before_request".into(), json!(test_lock(calls).iter().filter(|call| call.get("name").and_then(serde_json::Value::as_str) == Some("record_agent_run_usage")).count()));
                             }
-                        }
                         // The key the request was sent under, so a test can tell whose credential a call used.
                         let head = String::from_utf8_lossy(&request[..start]).to_string();
                         let key = head.lines().find_map(|l| l.to_lowercase().starts_with("authorization:").then(|| l["authorization:".len()..].trim().to_owned()));
                         body["_authorization"] = json!(key);
                         recorded.lock().unwrap().push(body);
                     }
-                }
                 // A reply that is a JSON object with `tool_calls` is streamed as that delta, any other as text.
                 let delta = match serde_json::from_str::<serde_json::Value>(&reply) {
                     Ok(delta) if delta.get("tool_calls").is_some() => delta,

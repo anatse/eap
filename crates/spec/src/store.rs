@@ -38,6 +38,10 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 use uuid::Uuid;
 
+type ProductProcessExecutionRow = (Uuid, Uuid, Uuid, String, String, String, i32, serde_json::Value, String, String, i64, String, DateTime<Utc>);
+type ProductProcessVisitRow = (String, i32, i32, String, Option<String>, String, String, String, Option<String>, DateTime<Utc>);
+type ProductProcessDiscoveryRow = (Uuid, Uuid, String, String, String, String, Option<String>, String, String, serde_json::Value, String, DateTime<Utc>);
+
 /// `^[A-Z][A-Z0-9]*$` — matches [`crate::parser`]'s own `STABLE_ID`
 /// segment shape. No hyphens: an allocation is always for one flat prefix
 /// segment (`REL`), never a pre-composed multi-segment id.
@@ -520,7 +524,6 @@ type CapabilityRow = (Uuid, String, Option<String>, Option<String>, i32);
 type RequirementRow = (Uuid, Uuid, String, bool, String, String, i32);
 type ScenarioRow = (Uuid, String, String, i32);
 type ExecutionPlanRow = (Uuid, Uuid, Uuid, String, String, String, DateTime<Utc>);
-type ProductProcessExecutionRow = (Uuid, Uuid, Uuid, String, String, String, i32, serde_json::Value, String, String, i64, String, DateTime<Utc>);
 
 impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
     fn from(row: ProductProcessExecutionRow) -> Self {
@@ -726,6 +729,8 @@ impl SpecStore {
         Ok(executions)
     }
 
+    // This existing transaction binds execution scope, exact versions and actor attribution atomically.
+    #[allow(clippy::too_many_arguments)]
     pub async fn command_product_process_execution(
         &self, repo_id: RepoId, repository_change_id: Uuid, execution_id: Uuid,
         action: &str, idempotency_key: &str, expected_revision: i64, reason: &str, actor_subject: &str,
@@ -971,7 +976,7 @@ impl SpecStore {
             .into_iter().map(|row| ProductProcessDevEvidence {
                 id: row.0, environment: row.1, status: row.2, desired_versions: row.3, actual_versions: row.4, evidence: row.5,
             }).collect();
-        let visits: Vec<(String, i32, i32, String, Option<String>, String, String, String, Option<String>, DateTime<Utc>)> = sqlx::query_as(
+        let visits: Vec<ProductProcessVisitRow> = sqlx::query_as(
             "SELECT stage_id, visit_number, event_number, event_type, from_state, state, reason, source_kind, source_ref, occurred_at
              FROM product_process_stage_visit WHERE execution_id = $1 ORDER BY stage_id, visit_number, event_number",
         ).bind(execution.id).fetch_all(&self.db_pool).await
@@ -1010,7 +1015,7 @@ impl SpecStore {
     }
 
     async fn list_product_process_discovery_results(&self, execution_id: Uuid) -> Result<Vec<ProductProcessDiscoveryResult>> {
-        let rows: Vec<(Uuid, Uuid, String, String, String, String, Option<String>, String, String, serde_json::Value, String, DateTime<Utc>)> = sqlx::query_as(
+        let rows: Vec<ProductProcessDiscoveryRow> = sqlx::query_as(
             "SELECT id, execution_id, stage_id, output, outcome, summary, reason, intent_sha, spec_sha, sources, recorded_by, created_at
              FROM product_process_discovery_result WHERE execution_id = $1 ORDER BY created_at, id",
         )
@@ -1042,6 +1047,8 @@ impl SpecStore {
 
     /// Appends one typed result for a declared Discovery output. Negative
     /// hypothesis results terminate this execution before its Delivery track.
+    // This existing transaction binds execution scope, exact versions and actor attribution atomically.
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_product_process_discovery_result(
         &self,
         repo_id: RepoId,
@@ -1079,8 +1086,10 @@ impl SpecStore {
         let Some((definition, status)) = execution else {
             return Err(Error::NotFound("product-process execution not found".into()));
         };
-        if status != "active" {
-            return Err(Error::Conflict("product-process execution is terminal".into()));
+        // Pausing dispatch must still permit the new Discovery evidence needed by its rework gate.
+        // Negative results change execution status, so they remain restricted to active executions.
+        if status != "active" && !(status == "paused" && outcome != ProductProcessDiscoveryOutcome::Negative) {
+            return Err(Error::Conflict("product-process execution does not accept Discovery results in its current state".into()));
         }
         let process: crate::ProductProcessDefinition = serde_json::from_value(definition)
             .map_err(|error| Error::Other(format!("stored product-process definition is invalid: {error}")))?;
@@ -1100,7 +1109,7 @@ impl SpecStore {
             ProductProcessDiscoveryOutcome::Negative => "negative",
             ProductProcessDiscoveryOutcome::Unknown => "unknown",
         };
-        let row: (Uuid, Uuid, String, String, String, String, Option<String>, String, String, serde_json::Value, String, DateTime<Utc>) = sqlx::query_as(
+        let row: ProductProcessDiscoveryRow = sqlx::query_as(
             "INSERT INTO product_process_discovery_result
                (id, execution_id, stage_id, output, outcome, summary, reason, intent_sha, spec_sha, sources, recorded_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)

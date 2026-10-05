@@ -95,6 +95,8 @@ fn restore_explore_checkpoint(context: &Value) -> Result<Option<ExploreLoopCheck
     Ok(Some(state))
 }
 
+// Existing transaction composition keeps scope, version and actor parameters explicit.
+#[allow(clippy::too_many_arguments)]
 fn explore_checkpoint_state(
     messages: &[Value],
     completed_round: usize,
@@ -273,21 +275,19 @@ fn extract_explore_sources(tool: &str, arguments: &Value, result: &Value) -> Vec
         "get_file_content" => {
             // Only a file that was really read counts; a call that returned
             // nothing must not become a citation.
-            if result.get("content").is_some_and(|content| !content.is_null()) {
-                if let Some(path) = text(result, "path").or_else(|| text(arguments, "path")) {
+            if result.get("content").is_some_and(|content| !content.is_null())
+                && let Some(path) = text(result, "path").or_else(|| text(arguments, "path")) {
                     let requested = text(arguments, "ref").filter(|value| !value.is_empty());
                     sources.push(source("file", path, requested));
                 }
-            }
         }
         "get_requirement" => {
             // Only a requirement that was really read counts, under the same
             // `capability/REQ-...` reference a search hit for it carries.
-            if let Some(requirement) = result.get("requirement").filter(|value| value.is_object()) {
-                if let (Some(capability), Some(id)) = (text(requirement, "capability_key"), text(requirement, "id")) {
+            if let Some(requirement) = result.get("requirement").filter(|value| value.is_object())
+                && let (Some(capability), Some(id)) = (text(requirement, "capability_key"), text(requirement, "id")) {
                     sources.push(source("specification", format!("{capability}/{id}"), None));
                 }
-            }
         }
         _ => {}
     }
@@ -399,12 +399,11 @@ fn render_requirement(requirement: &Value) -> String {
 /// Search results print a requirement as `capability/REQ-...`; the read takes the
 /// bare key. A small model copies what it was shown, so accept both.
 fn normalize_requirement_key(arguments: &mut Value) {
-    if let Some(key) = arguments.get("requirement_key").and_then(Value::as_str) {
-        if let Some((_, bare)) = key.rsplit_once('/') {
+    if let Some(key) = arguments.get("requirement_key").and_then(Value::as_str)
+        && let Some((_, bare)) = key.rsplit_once('/') {
             let bare = bare.trim().to_owned();
             arguments["requirement_key"] = Value::String(bare);
         }
-    }
 }
 
 impl Worker {
@@ -829,11 +828,10 @@ impl Worker {
                     Ok(value) => render_explore_result(&call.name, &arguments, value),
                     Err(error) => {
                         let mut body = json!({ "error": error.to_string() });
-                        if call.name.ends_with("get_requirement") {
-                            if let Some(hint) = requirement_miss_hint(&error.to_string(), &offered) {
+                        if call.name.ends_with("get_requirement")
+                            && let Some(hint) = requirement_miss_hint(&error.to_string(), &offered) {
                                 body["hint"] = json!(hint);
                             }
-                        }
                         body.to_string()
                     }
                 };
@@ -1064,12 +1062,11 @@ pub(super) mod tests {
         let usage = Arc::new(usage);
         let address = serve(move |_path, mut body| {
             let index = {
-                if let Some(calls) = &platform_calls {
-                    if let Some(fields) = body.as_object_mut() {
+                if let Some(calls) = &platform_calls
+                    && let Some(fields) = body.as_object_mut() {
                         fields.insert("_usage_reports_before_request".into(), json!(test_lock(calls).iter().filter(|(name, _)| name == "record_agent_run_usage").count()));
                         fields.insert("_admissions_before_request".into(), json!(test_lock(calls).iter().filter(|(name, _)| name == "admit_model_request").count()));
                     }
-                }
                 let mut requests = record.lock().unwrap();
                 requests.push(body);
                 requests.len() - 1

@@ -26,6 +26,8 @@ fn error_response(error: Error) -> Response {
     }
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, repo_id: RepoId, action: Action) -> Result<(), Response> {
     let claims = authn::authenticate(state, headers).await?;
     state.authorizer.enforce(&claims, Resource::Repository(repo_id), action).await.map(|_| ()).map_err(authn::forbidden)
@@ -59,7 +61,7 @@ pub async fn upsert(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let result = sqlx::query_as::<_, SecretRefResponse>("INSERT INTO deployment_secret_ref (id, repo_id, name, secret_id, version) VALUES ($1, $2, $3, $4, 1) ON CONFLICT (repo_id, name) DO UPDATE SET secret_id = EXCLUDED.secret_id, version = deployment_secret_ref.version + 1, updated_at = now() RETURNING name, version, created_at, updated_at").bind(Uuid::new_v4()).bind(id).bind(&request.name).bind(new_id.as_uuid()).fetch_one(&mut *transaction).await;
     let response = match result { Ok(row) => row, Err(error) => { let _ = state.secret_store.delete_secret(new_id).await; return error_response(Error::Other(format!("failed to store deployment secret ref: {error}"))); } };
     if let Err(error) = transaction.commit().await { let _ = state.secret_store.delete_secret(new_id).await; return error_response(Error::Other(format!("failed to commit deployment secret ref: {error}"))); }
-    if let Some((old_id,)) = previous { if old_id != new_id.as_uuid() { if let Err(error) = state.secret_store.delete_secret(SecretId::new(old_id)).await { tracing::warn!(%error, "failed to delete rotated deployment secret"); } } }
+    if let Some((old_id,)) = previous && old_id != new_id.as_uuid() && let Err(error) = state.secret_store.delete_secret(SecretId::new(old_id)).await { tracing::warn!(%error, "failed to delete rotated deployment secret"); }
     (StatusCode::OK, Json(response)).into_response()
 }
 #[cfg(test)]

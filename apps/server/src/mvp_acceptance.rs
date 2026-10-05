@@ -459,11 +459,10 @@ pub async fn accept_change(
         return (StatusCode::BAD_REQUEST, "acceptance requires a client_event_id and commit_sha; intent/spec SHAs are required when a conversation is supplied").into_response();
     }
     if let Some(session_id) = request.conversation_session_id {
-        if let Ok(events) = state.conversations.list_events(session_id, 0, 500).await {
-            if let Some(existing) = events.into_iter().find(|event| event.client_event_id == request.client_event_id) {
+        if let Ok(events) = state.conversations.list_events(session_id, 0, 500).await
+            && let Some(existing) = events.into_iter().find(|event| event.client_event_id == request.client_event_id) {
                 return (StatusCode::OK, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(existing.id) })).into_response();
             }
-        }
     } else if let Some(existing_id) = sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM repository_change_acceptance WHERE repo_id = $1 AND client_event_id = $2",
     ).bind(repo_id.as_uuid()).bind(&request.client_event_id).fetch_optional(&state.db_pool).await.ok().flatten() {
@@ -668,6 +667,8 @@ async fn resolve_real_commit(state: &AppState, repo_id: RepoId, sha: Option<&str
 
 
 #[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::events::EventProducer;
@@ -853,7 +854,8 @@ mod tests {
         sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'alice', 'agent', 'open_merge_request', $2, $3, $4, $5)")
             .bind(repo_id.as_uuid()).bind(implementation_mr.to_string()).bind(change_id).bind(task_id).bind(implementation_mr).execute(&pool).await.unwrap();
 
-        let artifacts: Vec<(Uuid, Option<Uuid>, Option<String>, Option<String>, String)> = sqlx::query_as(crate::change_view::CHANGE_VIEW_ARTIFACTS_QUERY)
+        type ChangeViewArtifactRow = (Uuid, Option<Uuid>, Option<String>, Option<String>, String);
+        let artifacts: Vec<ChangeViewArtifactRow> = sqlx::query_as(crate::change_view::CHANGE_VIEW_ARTIFACTS_QUERY)
             .bind(change_id).fetch_all(&pool).await.unwrap();
         assert!(artifacts.iter().any(|(_, linked_task, sha, mr, _)| {
             *linked_task == Some(task_id) && sha.as_deref() == Some(commit_sha) && mr.as_deref() == Some(implementation_mr.to_string().as_str())
@@ -880,7 +882,7 @@ mod tests {
         let state = mvp_test_state(repo_root.path()).await;
         let pool = state.db_pool.clone();
         let repo_id = create_test_repo(&state, &format!("acceptance-gate-{}", Uuid::new_v4().simple())).await;
-        let seed = push_files(&state, repo_id, &[("README.md", "seed\n")]).await;
+        let seed = push_files(&state, repo_id, &[("README.md", "seed\n"), ("openspec/processes/ai-product-lifecycle.yaml", include_str!("../../../openspec/processes/ai-product-lifecycle.yaml"))]).await;
         let sha = seed.to_string();
 
         let tree = state.git_backend.write_tree_with_files(repo_id, seed.clone(), &[FileOp::Write { path: "src/lib.rs".to_string(), mode: FileMode::Regular, content: b"pub fn done() {}\n".to_vec() }]).await.unwrap();
@@ -892,6 +894,18 @@ mod tests {
         let system_id = Uuid::new_v4();
         state.organizations.create_organization(common::OrgId::new(system_id), None, "Acceptance Gate Org", common::OrgSlug::new(format!("accept_gate_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
         sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(repo_id.as_uuid()).bind(system_id).bind(&sha).execute(&pool).await.unwrap();
+        let head = tokio::process::Command::new("git").arg("--git-dir").arg(state.storage.repo_dir(repo_id))
+            .args(["symbolic-ref", "HEAD", "refs/heads/main"]).output().await.unwrap();
+        assert!(head.status.success());
+        sqlx::query("UPDATE spec_source SET source_sha = $2 WHERE repo_id = $1")
+            .bind(repo_id.as_uuid()).bind("0".repeat(40)).execute(&pool).await.unwrap();
+        let importer = crate::spec_import::SpecImportDeps {
+            git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(), store: (*state.spec).clone(),
+        };
+        let import = serde_json::to_vec(&crate::events::RepositoryUpdated {
+            repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: "0".repeat(40), new: sha.clone(),
+        }).unwrap();
+        assert!(matches!(crate::spec_import::import(&importer, &import).await, crate::dlq::HandlerOutcome::Handled));
         let spec_change_id = Uuid::new_v4();
         sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, proposal, created_from_sha) VALUES ($1, $2, $3, 'acceptance-gate', 'A real proposal body', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(&sha).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) VALUES ($1, $2, 'gate', 'REQ-GATE-001', 'ADDED', 'A requirement', 'The system MUST do it.', 0)").bind(Uuid::new_v4()).bind(spec_change_id).execute(&pool).await.unwrap();
@@ -925,6 +939,28 @@ mod tests {
 
         let complete = evaluate_human_acceptance(&state, repo_id, change_id, &target(session.id, &sha, &sha)).await.unwrap();
         assert!(complete.accepted(), "a change with every fact must be accepted: missing = {:?}", complete.missing);
+
+        // Drive the existing human action route, then read the same durable process projection.
+        let (execution, _) = state.spec.start_product_process_execution(repo_id, change_id, "ai-product-lifecycle", "acceptance-projection", "alice").await.unwrap();
+        sqlx::query("UPDATE agent_task SET product_process_execution_id = $2 WHERE id = $1")
+            .bind(task_id).bind(execution.id).execute(&pool).await.unwrap();
+        let human_pat = auth::pat::create(&pool, "alice", "acceptance projection test", None).await.unwrap();
+        use base64::Engine as _;
+        use tower::ServiceExt as _;
+        let authorization = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", human_pat.token)));
+        let action = serde_json::json!({"action":"acceptance", "client_event_id":"acceptance-projection", "intent_sha":sha,"spec_sha":sha,
+            "payload":{"repository_change_id":change_id,"commit_sha":commit_sha}});
+        let response = build_app(state.clone()).oneshot(axum::http::Request::builder()
+            .method("POST").uri(format!("/repos/{}/conversations/{}/actions", repo_id.as_uuid(), session.id))
+            .header("Authorization", authorization).header("Content-Type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&action).unwrap())).unwrap()).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        let projected = state.spec.list_product_process_executions(repo_id, change_id).await.unwrap();
+        let acceptance = projected[0].delivery_stages.iter().find(|stage| stage.adapter == "human_acceptance_archive").unwrap();
+        assert_eq!(acceptance.state, "succeeded", "a real accepted action must synchronize the process stage");
+        assert!(acceptance.visits.iter().any(|visit| visit.source_kind == "human_acceptance"));
 
         // One fact taken away at a time; each case must name exactly that fact.
         assert_eq!(missing(evaluate_human_acceptance(&state, repo_id, change_id, &target(silent_session.id, &sha, &sha)).await.unwrap()), vec![AcceptanceItem::DurableChat], "a conversation with no events is no durable chat");

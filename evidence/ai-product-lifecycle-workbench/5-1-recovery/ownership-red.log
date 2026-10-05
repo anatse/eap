@@ -1,0 +1,735 @@
+   Compiling serde v1.0.229
+   Compiling digest v0.11.3
+   Compiling tempfile v3.27.0
+   Compiling yoke v0.8.3
+   Compiling ring v0.17.14
+   Compiling inout v0.2.2
+   Compiling gix-quote v0.8.0
+   Compiling rustls-pki-types v1.15.1
+   Compiling aws-lc-sys v0.44.0
+   Compiling signal-hook v0.4.4
+   Compiling httparse v1.10.1
+   Compiling hmac v0.13.0
+   Compiling sha2 v0.11.0
+   Compiling zerovec v0.11.8
+   Compiling cipher v0.5.2
+   Compiling zerotrie v0.2.5
+   Compiling gix-command v0.10.0
+   Compiling gix-date v0.16.0
+   Compiling pem-rfc7468 v1.0.0
+   Compiling openssl-probe v0.2.1
+   Compiling atomic-waker v1.1.2
+   Compiling try-lock v0.2.5
+   Compiling memmap2 v0.9.11
+   Compiling want v0.3.1
+   Compiling libm v0.2.16
+   Compiling bitflags v2.13.1
+   Compiling httpdate v1.0.3
+   Compiling smallvec v1.15.2
+   Compiling ahash v0.8.12
+   Compiling either v1.18.0
+   Compiling vcpkg v0.2.15
+   Compiling gix-actor v0.42.0
+   Compiling http-body-util v0.1.5
+   Compiling hashbrown v0.14.5
+   Compiling indexmap v2.14.1
+   Compiling tinystr v0.8.4
+   Compiling parking_lot_core v0.9.12
+   Compiling potential_utf v0.1.6
+   Compiling uuid v1.26.0
+   Compiling icu_collections v2.3.0
+   Compiling ryu v1.0.23
+   Compiling icu_locale_core v2.3.0
+   Compiling parking_lot v0.12.5
+   Compiling ipnet v2.12.1
+   Compiling rustls v0.23.43
+   Compiling tower-layer v0.3.3
+   Compiling sync_wrapper v1.0.2
+   Compiling dashmap v6.2.1
+   Compiling tokio v1.53.1
+   Compiling prodash v31.0.0
+   Compiling stable_deref_trait v1.2.1
+   Compiling hex v0.4.3
+   Compiling crossbeam-epoch v0.9.20
+   Compiling mime v0.3.17
+   Compiling zeroize v1.9.0
+   Compiling serde_urlencoded v0.7.1
+   Compiling async-trait v0.1.92
+   Compiling cpubits v0.1.1
+   Compiling crossbeam-deque v0.8.7
+   Compiling gix-features v0.49.1
+   Compiling heck v0.5.0
+   Compiling gix-hash v0.26.2
+   Compiling gix-fs v0.22.1
+   Compiling icu_provider v2.3.1
+   Compiling futures-executor v0.3.34
+   Compiling gix-tempfile v24.0.0
+   Compiling icu_properties v2.3.0
+   Compiling icu_normalizer v2.3.0
+   Compiling gix-hashtable v0.16.0
+   Compiling encoding_rs v0.8.35
+   Compiling base64 v0.23.1
+   Compiling serde_json v1.0.151
+   Compiling gix-object v0.64.1
+   Compiling openssl-sys v0.9.117
+   Compiling iana-time-zone v0.1.65
+   Compiling gix-chunk v0.8.0
+   Compiling sha2 v0.10.9
+   Compiling rustversion v1.0.23
+   Compiling nonempty v0.12.0
+   Compiling der v0.8.1
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling futures v0.3.34
+   Compiling gix-glob v0.27.1
+   Compiling url v2.5.8
+   Compiling hybrid-array v0.4.14
+   Compiling unicode-bom v2.0.3
+   Compiling gix-commitgraph v0.39.0
+   Compiling gix-lock v24.0.0
+   Compiling hkdf v0.13.0
+   Compiling universal-hash v0.6.1
+   Compiling strsim v0.11.1
+   Compiling ident_case v1.0.1
+   Compiling gix-revwalk v0.35.0
+   Compiling block-buffer v0.12.1
+   Compiling crypto-common v0.2.2
+   Compiling md-5 v0.11.0
+   Compiling ctutils v0.4.2
+   Compiling num-traits v0.2.19
+   Compiling foreign-types-shared v0.1.1
+   Compiling rayon-core v1.13.0
+   Compiling openssl v0.10.81
+   Compiling foreign-types v0.3.2
+   Compiling polyval v0.7.3
+   Compiling gix-attributes v0.35.0
+   Compiling chrono v0.4.45
+   Compiling rustls-native-certs v0.8.4
+   Compiling chacha20 v0.10.2
+   Compiling num-integer v0.1.47
+   Compiling openssl-macros v0.1.1
+   Compiling crc-catalog v2.5.0
+   Compiling parking v2.2.1
+   Compiling leb128fmt v0.1.0
+   Compiling unicode-width v0.2.2
+   Compiling crossbeam-utils v0.8.22
+   Compiling wasmtime-internal-core v48.0.1
+   Compiling event-listener v5.4.2
+   Compiling crc v3.4.0
+   Compiling ghash v0.6.0
+   Compiling aes v0.9.3
+   Compiling ctr v0.10.1
+   Compiling aead v0.6.1
+   Compiling sha1 v0.11.0
+   Compiling regex v1.13.1
+   Compiling mio v1.2.2
+   Compiling socket2 v0.6.5
+   Compiling semver v1.0.28
+   Compiling arrayvec v0.7.8
+   Compiling thiserror v2.0.20
+   Compiling getrandom v0.4.3
+   Compiling futures-sink v0.3.34
+   Compiling aes-gcm v0.11.1
+   Compiling gix-traverse v0.61.0
+   Compiling rustls-webpki v0.103.15
+   Compiling crypto-bigint v0.7.5
+   Compiling itertools v0.14.0
+   Compiling webpki-roots v1.0.9
+   Compiling pbkdf2 v0.13.0
+   Compiling gix-packetline v0.22.2
+   Compiling tokio-util v0.7.19
+   Compiling tokio-stream v0.1.19
+   Compiling gix-config-value v0.19.1
+   Compiling digest v0.10.7
+   Compiling tracing-core v0.1.36
+   Compiling form_urlencoded v1.2.2
+   Compiling hashbrown v0.16.1
+   Compiling unicode-properties v0.1.4
+   Compiling simd-adler32 v0.3.10
+   Compiling subtle v2.6.1
+   Compiling slab v0.4.12
+   Compiling unicode-bidi v0.3.18
+   Compiling tracing v0.1.44
+   Compiling futures-util v0.3.34
+   Compiling h2 v0.4.19
+   Compiling tower v0.5.3
+   Compiling hashlink v0.11.1
+   Compiling stringprep v0.1.5
+   Compiling crossbeam-queue v0.3.13
+   Compiling futures-intrusive v0.5.0
+   Compiling rayon v1.12.0
+   Compiling tower-http v0.6.11
+   Compiling rand v0.10.2
+   Compiling spki v0.8.0
+   Compiling salsa20 v0.11.0
+   Compiling mea v0.6.7
+   Compiling cranelift-srcgen v0.135.1
+   Compiling dotenvy v0.15.7
+   Compiling whoami v2.1.3
+   Compiling base64 v0.22.1
+   Compiling time-core v0.1.9
+   Compiling num-conv v0.2.2
+   Compiling reqsign-core v3.3.1
+   Compiling cranelift-assembler-x64-meta v0.135.1
+   Compiling time-macros v0.2.32
+   Compiling scrypt v0.12.0
+   Compiling cranelift-bitset v0.135.1
+   Compiling futures-channel v0.3.34
+   Compiling atoi v2.0.0
+   Compiling num-bigint v0.4.8
+   Compiling cbc v0.2.1
+   Compiling gix-bitmap v0.4.0
+   Compiling zstd-sys v2.0.16+zstd.1.5.7
+   Compiling gix-sec v0.14.2
+   Compiling deranged v0.5.8
+   Compiling filetime v0.2.29
+   Compiling adler2 v2.0.1
+   Compiling powerfmt v0.2.0
+   Compiling hyper v1.11.1
+   Compiling gix-index v0.55.0
+   Compiling sqlx-core v0.9.0
+   Compiling pkcs5 v0.8.1
+   Compiling gix-filter v0.34.0
+   Compiling time v0.3.55
+   Compiling gix-ignore v0.22.1
+   Compiling common v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/common)
+   Compiling quick-xml v0.41.0
+   Compiling pulley-macros v48.0.1
+   Compiling rustc-hash v2.1.3
+   Compiling hyper-util v0.1.20
+   Compiling target-lexicon v0.13.5
+   Compiling wasmparser v0.254.0
+   Compiling gix-worktree v0.56.0
+   Compiling pkcs8 v0.11.0
+   Compiling cranelift-entity v0.135.1
+   Compiling gix-pathspec v0.20.0
+   Compiling gix-ref v0.67.1
+   Compiling gimli v0.33.0
+   Compiling dlv-list v0.5.2
+   Compiling cobs v0.3.0
+   Compiling equator-macro v0.4.2
+   Compiling wasmtime-internal-versioned-export-macros v48.0.1
+   Compiling ff v0.14.0
+   Compiling bumpalo v3.20.3
+   Compiling cranelift-isle v0.135.1
+   Compiling paste v1.0.15
+   Compiling zstd-safe v7.2.4
+   Compiling sqlx-postgres v0.9.0
+   Compiling equator v0.4.2
+   Compiling postcard v1.1.3
+   Compiling ordered-multimap v0.7.3
+   Compiling cranelift-bforest v0.135.1
+   Compiling pulley-interpreter v48.0.1
+   Compiling miniz_oxide v0.9.1
+   Compiling rand_core v0.9.5
+   Compiling ppv-lite86 v0.2.21
+   Compiling asyncband v0.6.7
+   Compiling cranelift-codegen-shared v0.135.1
+   Compiling object v0.39.1
+   Compiling utf8-zero v0.8.1
+   Compiling native-tls v0.2.18
+   Compiling bytemuck v1.25.2
+   Compiling rand_chacha v0.9.0
+   Compiling flate2 v1.1.10
+   Compiling rust-ini v0.21.3
+   Compiling opendal-core v0.59.1
+   Compiling aligned-vec v0.6.4
+   Compiling group v0.14.0
+   Compiling cranelift-codegen-meta v0.135.1
+   Compiling cranelift-assembler-x64 v0.135.1
+   Compiling darling_core v0.20.11
+   Compiling darling_core v0.24.1
+   Compiling sqlx-macros-core v0.9.0
+   Compiling arc-swap v1.9.2
+   Compiling signature v3.0.0
+   Compiling gix-url v0.38.0
+   Compiling gix-imara-diff v0.2.5
+   Compiling http v1.5.0
+   Compiling sqlx-macros v0.9.0
+   Compiling cpp_demangle v0.5.1
+   Compiling minimal-lexical v0.2.1
+   Compiling thiserror v1.0.69
+   Compiling static_assertions v1.1.0
+   Compiling base16ct v1.0.0
+   Compiling darling_macro v0.24.1
+   Compiling cranelift-codegen v0.135.1
+   Compiling sec1 v0.8.1
+   Compiling nom v7.1.3
+   Compiling gix-diff v0.67.1
+   Compiling ureq-proto v0.6.1
+   Compiling darling_macro v0.20.11
+   Compiling wasm-encoder v0.254.0
+   Compiling v_frame v0.3.9
+   Compiling reqsign-aws-core v3.1.1
+   Compiling rand v0.9.5
+   Compiling num-complex v0.4.6
+   Compiling hyper-timeout v0.5.2
+   Compiling num-rational v0.4.2
+   Compiling webpki-root-certs v1.0.9
+   Compiling socks v0.3.4
+   Compiling as-slice v0.2.1
+   Compiling thiserror-impl v1.0.69
+   Compiling built v0.8.1
+   Compiling arraydeque v0.5.1
+   Compiling arbitrary v1.4.2
+   Compiling zlib-rs v0.6.7
+   Compiling spin v0.10.1
+   Compiling ucd-trie v0.1.7
+   Compiling av-scenechange v0.14.1
+   Compiling termcolor v1.4.1
+   Compiling wasmtime-internal-component-util v48.0.1
+   Compiling ureq v3.4.0
+   Compiling cranelift-control v0.135.1
+   Compiling wasmprinter v0.254.0
+   Compiling pest v2.9.0
+   Compiling crc-fast v1.10.0
+   Compiling rav1e v0.8.1
+   Compiling reqsign-aws-v4 v3.3.0
+   Compiling aligned v0.4.3
+   Compiling darling v0.20.11
+   Compiling elliptic-curve v0.14.1
+   Compiling darling v0.24.1
+   Compiling gix-zlib v0.1.0
+   Compiling regalloc2 v0.15.2
+   Compiling gix-discover v0.55.0
+   Compiling reqsign-file-read-tokio v3.0.6
+   Compiling uluru v3.1.0
+   Compiling clru v0.6.3
+   Compiling xattr v1.6.1
+   Compiling onig_sys v69.9.3
+   Compiling ownedbytes v0.9.0
+   Compiling arg_enum_proc_macro v0.3.4
+   Compiling profiling-procmacros v1.0.18
+   Compiling matrixmultiply v0.3.11
+   Compiling pulp v0.22.3
+   Compiling nom v8.0.0
+   Compiling no_std_io2 v0.9.4
+   Compiling link-section v0.19.3
+   Compiling linktime-proc-macro v0.2.3
+   Compiling y4m v0.8.0
+   Compiling quick-error v2.0.1
+   Compiling id-arena v2.3.0
+   Compiling lzma-rust2 v0.15.8
+   Compiling fixedbitset v0.4.2
+   Compiling hmac-sha256 v1.1.14
+   Compiling winnow v1.0.4
+   Compiling anstyle v1.0.14
+   Compiling pastey v0.1.1
+   Compiling typeid v1.0.3
+   Compiling rustc-demangle v0.1.28
+   Compiling prettyplease v0.3.0
+   Compiling ort-sys v2.0.0-rc.13
+   Compiling wasmtime-environ v48.0.1
+   Compiling zstd v0.13.3
+   Compiling av1-grain v0.2.5
+   Compiling toml_parser v1.1.3+spec-1.1.0
+   Compiling annotate-snippets v0.12.16
+   Compiling ctor v1.0.13
+   Compiling prost-derive v0.14.4
+   Compiling petgraph v0.6.5
+   Compiling bitstream-io v4.10.0
+   Compiling profiling v1.0.18
+   Compiling tantivy-common v0.11.0
+   Compiling opendal-service-fs v0.59.1
+   Compiling gix-pack v0.74.2
+   Compiling opendal-service-s3 v0.59.1
+   Compiling gix-dir v0.29.1
+   Compiling pest_meta v2.9.0
+   Compiling derive_builder_core v0.20.2
+   Compiling tokio-native-tls v0.3.1
+   Compiling gix-transport v0.59.1
+   Compiling wnaf v0.14.0
+   Compiling primefield v0.14.0
+   Compiling gix-config v0.60.0
+   Compiling gix-worktree-stream v0.36.1
+   Compiling miniz_oxide v0.8.9
+   Compiling maybe-rayon v0.1.1
+   Compiling rfc6979 v0.6.0
+   Compiling gix-prompt v0.17.0
+   Compiling rustc_version v0.4.1
+   Compiling gix-revision v0.49.1
+   Compiling gix-shallow v0.13.0
+   Compiling encoding_rs_io v0.1.8
+   Compiling gix-refspec v0.45.1
+   Compiling axum-core v0.5.6
+   Compiling half v2.7.1
+   Compiling bitpacking v0.9.3
+   Compiling smartstring v1.0.1
+   Compiling gix-macros v0.1.6
+   Compiling pin-project-internal v1.1.13
+   Compiling num-derive v0.4.2
+   Compiling raw-cpuid v11.6.0
+   Compiling io-close v0.3.7
+   Compiling simd_helpers v0.1.0
+   Compiling serde_path_to_error v0.1.20
+   Compiling esaxx-rs v0.1.10
+   Compiling toml_datetime v1.1.1+spec-1.1.0
+   Compiling zune-core v0.5.3
+   Compiling rawpointer v0.2.1
+   Compiling weezl v0.1.12
+   Compiling pulp-wasm-simd-flag v0.1.1
+   Compiling pastey v0.2.3
+   Compiling new_debug_unreachable v1.0.6
+   Compiling erased-serde v0.4.10
+   Compiling matchit v0.8.4
+   Compiling utf8-ranges v1.0.5
+   Compiling k8s-openapi v0.28.0
+   Compiling imgref v1.12.3
+   Compiling reborrow v0.5.5
+   Compiling noop_proc_macro v0.3.0
+   Compiling option-ext v0.2.0
+   Compiling nohash-hasher v0.2.0
+   Compiling dirs-sys v0.5.0
+   Compiling loop9 v0.1.5
+   Compiling axum v0.8.9
+   Compiling tantivy-fst v0.5.0
+   Compiling pin-project v1.1.13
+   Compiling zune-jpeg v0.5.15
+   Compiling toml_edit v0.25.13+spec-1.1.0
+   Compiling gix-protocol v0.65.1
+   Compiling gix-worktree-state v0.34.1
+   Compiling tantivy-bitpacker v0.10.0
+   Compiling gix-submodule v0.34.0
+   Compiling gix-merge v0.20.1
+   Compiling curve25519-dalek v5.0.0
+   Compiling gix-credentials v0.40.0
+   Compiling ecdsa v0.17.0
+   Compiling gix-archive v0.36.1
+   Compiling derive_builder_macro v0.20.2
+   Compiling primeorder v0.14.0
+   Compiling pest_generator v2.9.0
+   Compiling gix-odb v0.84.0
+   Compiling hyper-tls v0.6.0
+   Compiling gix-status v0.34.1
+   Compiling prost v0.14.4
+   Compiling wasm-metadata v0.254.0
+   Compiling wit-parser v0.254.0
+   Compiling gix-blame v0.17.1
+   Compiling fdeflate v0.3.7
+   Compiling zune-inflate v0.2.54
+   Compiling avif-serialize v0.8.9
+   Compiling console v0.16.4
+   Compiling wasm-encoder v0.258.0
+   Compiling gix-negotiate v0.35.1
+   Compiling gix-note v0.1.1
+   Compiling castaway v0.2.4
+   Compiling libz-sys v1.1.29
+   Compiling gix-mailmap v0.34.1
+   Compiling rand_core v0.6.4
+   Compiling pem v3.0.6
+   Compiling opentelemetry v0.32.0
+   Compiling ordered-float v2.10.1
+   Compiling ittapi-sys v0.4.0
+   Compiling derive_more-impl v2.1.1
+   Compiling monostate-impl v0.1.18
+   Compiling proc-macro2-diagnostics v0.10.1
+   Compiling murmurhash32 v0.3.1
+   Compiling base64 v0.13.1
+   Compiling color_quant v1.1.0
+   Compiling bit_field v0.10.3
+   Compiling ref-cast v1.0.27
+   Compiling typetag v0.2.23
+   Compiling lebe v0.5.3
+   Compiling protobuf v3.7.2
+   Compiling fax v0.2.7
+   Compiling byteorder-lite v0.1.0
+   Compiling unicode-segmentation v1.13.3
+   Compiling rgb v0.8.53
+   Compiling unit-prefix v0.5.2
+   Compiling pxfm v0.1.30
+   Compiling macro_rules_attribute-proc_macro v0.2.3
+   Compiling wasmtime-internal-unwinder v48.0.1
+   Compiling cfg_aliases v0.2.2
+   Compiling nix v0.31.3
+   Compiling spm_precompiled v0.1.4
+   Compiling macro_rules_attribute v0.2.3
+   Compiling derive_more v2.1.1
+   Compiling tiff v0.11.3
+   Compiling ravif v0.13.0
+   Compiling indicatif v0.18.6
+   Compiling image-webp v0.2.4
+   Compiling exr v1.74.2
+   Compiling gif v0.14.2
+   Compiling wit-component v0.254.0
+   Compiling monostate v0.1.18
+   Compiling tantivy-stacker v0.7.0
+   Compiling wast v258.0.0
+   Compiling moxcms v0.8.1
+   Compiling serde-value v0.7.0
+   Compiling gix v0.87.1
+   Compiling compact_str v0.9.1
+   Compiling tonic v0.14.6
+   Compiling bon-macros v3.10.0
+   Compiling png v0.18.1
+   Compiling onig v6.5.3
+   Compiling pest_derive v2.9.0
+   Compiling reqwest v0.12.28
+   Compiling derive_builder v0.20.2
+   Compiling proc-macro-crate v3.5.0
+   Compiling tantivy-sstable v0.7.0
+   Compiling ndarray v0.17.2
+   Compiling dirs v6.0.0
+   Compiling protobuf-support v3.7.2
+   Compiling granit-parser v0.0.7
+   Compiling qoi v0.4.1
+   Compiling wasmtime-internal-jit-debug v48.0.1
+   Compiling wasmtime-internal-fiber v48.0.1
+   Compiling rayon-cond v0.4.0
+   Compiling ssh-encoding v0.3.0
+   Compiling unicode-normalization-alignments v0.1.12
+   Compiling dary_heap v0.3.9
+   Compiling ordered-float v5.5.0
+   Compiling curve25519-dalek-derive v0.1.1
+   Compiling serde_derive_internals v0.30.0
+   Compiling rhai_codegen v3.2.0
+   Compiling ref-cast-impl v1.0.27
+   Compiling typetag-impl v0.2.23
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling dirs-sys-next v0.1.2
+   Compiling serde_spanned v1.1.1
+   Compiling keccak v0.2.2
+   Compiling daachorse v3.0.3
+   Compiling lazy_static v1.5.0
+   Compiling wasmtime-internal-cache v48.0.1
+   Compiling wasmtime-internal-component-macro v48.0.1
+   Compiling similar v3.2.0
+   Compiling fastdivide v0.4.2
+   Compiling thin-vec v0.2.19
+   Compiling yansi v1.0.1
+   Compiling toml_writer v1.1.2+spec-1.1.0
+   Compiling inventory v0.3.24
+   Compiling wasmtime-internal-cranelift v48.0.1
+   Compiling unicode_categories v0.1.1
+   Compiling downcast-rs v2.0.2
+   Compiling winnow v0.7.15
+   Compiling rhai v1.26.0
+   Compiling tantivy-columnar v0.7.0
+   Compiling tokenizers v0.23.2
+   Compiling schemars_derive v1.2.2
+   Compiling sharded-slab v0.1.7
+   Compiling directories-next v2.0.0
+   Compiling tantivy-query-grammar v0.26.0
+   Compiling ort v2.0.0-rc.13
+   Compiling toml v0.9.12+spec-1.1.0
+   Compiling image v0.25.10
+   Compiling serde-saphyr v0.0.29
+   Compiling bon v3.10.0
+   Compiling num_enum_derive v0.7.6
+   Compiling cranelift-native v0.135.1
+   Compiling cranelift-frontend v0.135.1
+   Compiling wat v1.258.0
+   Compiling jsonpath-rust v1.0.10
+   Compiling wasmtime-internal-wit-bindgen v48.0.1
+   Compiling password-hash v0.5.0
+   Compiling granit-parser v1.2.0
+   Compiling ed25519 v3.0.0
+   Compiling simple_asn1 v0.6.4
+   Compiling wasmtime v48.0.1
+   Compiling pkcs1 v0.8.0-rc.4
+   Compiling crypto-primes v0.7.2
+   Compiling poly1305 v0.9.1
+   Compiling hashlink v0.9.1
+   Compiling debugid v0.8.0
+   Compiling tantivy-tokenizer-api v0.7.0
+   Compiling rust-stemmers v1.2.0
+   Compiling sketches-ddsketch v0.4.1
+   Compiling tracing-serde v0.2.0
+   Compiling safetensors v0.8.0
+   Compiling blowfish v0.10.0
+   Compiling blake2 v0.11.0
+   Compiling lru v0.16.4
+   Compiling fs4 v0.13.1
+   Compiling tracing-log v0.2.0
+   Compiling blake2 v0.10.6
+   Compiling matchers v0.2.0
+   Compiling secrecy v0.10.3
+   Compiling rdkafka-sys v4.10.0+2.12.1
+   Compiling tikv-jemalloc-sys v0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8
+   Compiling measure_time v0.9.0
+   Compiling kube-core v4.2.0
+   Compiling fs-err v3.3.1
+   Compiling uncased v0.9.10
+   Compiling thread_local v1.1.10
+   Compiling lz4_flex v0.13.1
+   Compiling census v0.4.2
+   Compiling oneshot v0.1.13
+   Compiling dyn-clone v1.0.20
+   Compiling rmcp v3.1.4
+   Compiling htmlescape v0.3.1
+   Compiling levenshtein_automata v0.2.1
+   Compiling datasketches v0.2.0
+   Compiling signature v2.2.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling unsafe-libyaml v0.2.11
+   Compiling schemars v1.2.2
+   Compiling tracing-subscriber v0.3.23
+   Compiling serde_yaml v0.9.34+deprecated
+   Compiling tantivy v0.26.1
+   Compiling argon2 v0.5.3
+   Compiling argon2 v0.6.0
+   Compiling bcrypt-pbkdf v0.11.0
+   Compiling rsa v0.10.0-rc.18
+   Compiling casbin v2.20.0
+   Compiling fxprof-processed-profile v0.8.1
+   Compiling ssh-cipher v0.3.0
+   Compiling serde-saphyr v1.2.0
+   Compiling scip v0.10.0
+   Compiling ed25519-dalek v3.0.0
+   Compiling ittapi v0.4.0
+   Compiling wasm-compose v0.254.0
+   Compiling num_enum v0.7.6
+   Compiling pear_codegen v0.2.9
+   Compiling sha3 v0.11.0
+   Compiling tonic-prost v0.14.6
+   Compiling opentelemetry_sdk v0.32.1
+   Compiling prost-types v0.14.4
+   Compiling p384 v0.14.0
+   Compiling p256 v0.14.0
+   Compiling p521 v0.14.0
+   Compiling rmcp-macros v3.1.4
+   Compiling addr2line v0.26.1
+   Compiling wasmtime-internal-jit-icache-coherence v48.0.1
+   Compiling sse-stream v0.2.5
+   Compiling memfd v0.6.5
+   Compiling module-lattice v0.2.3
+   Compiling kem v0.3.0
+   Compiling async-stream-impl v0.3.6
+   Compiling figment v0.10.19
+   Compiling sponge-cursor v0.1.0
+   Compiling inlinable_string v0.1.15
+   Compiling async-stream v0.3.6
+   Compiling pear v0.2.9
+   Compiling search v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/search)
+   Compiling opentelemetry-proto v0.32.0
+   Compiling sha3 v0.12.0
+   Compiling ml-kem v0.3.2
+   Compiling ssh-key v0.7.0-rc.11
+   Compiling tonic-types v0.14.6
+   Compiling russh-cryptovec v0.62.0
+   Compiling yasna v0.6.0
+   Compiling internal-russh-num-bigint v0.5.0
+   Compiling russh-util v0.52.0
+   Compiling agent-controller-core v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/agent-controller)
+   Compiling generic-array v1.4.5
+   Compiling pem v4.0.0
+   Compiling enum_dispatch v0.3.13
+   Compiling delegate v0.13.5
+   Compiling hex-literal v1.1.0
+   Compiling md5 v0.8.1
+   Compiling data-encoding v2.11.1
+   Compiling rcgen v0.14.10
+   Compiling opentelemetry-otlp v0.32.0
+   Compiling opentelemetry-appender-tracing v0.32.0
+   Compiling tracing-opentelemetry v0.33.0
+   Compiling tower-http v0.7.0
+   Compiling rustls-pemfile v2.2.0
+   Compiling openapiv3 v2.2.0
+   Compiling plugin v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/plugin)
+   Compiling aws-lc-rs v1.18.0
+   Compiling jsonwebtoken v11.0.0
+   Compiling russh v0.63.1
+   Compiling tokio-rustls v0.26.4
+   Compiling rustls-platform-verifier v0.7.0
+   Compiling hyper-rustls v0.27.9
+   Compiling axum-server v0.8.0
+   Compiling reqwest v0.13.4
+   Compiling kube-client v4.2.0
+   Compiling rdkafka v0.39.0
+   Compiling hf-hub v0.5.0
+   Compiling fastembed v6.0.3
+   Compiling opendal-http-transport-reqwest v0.59.1
+   Compiling adapter-contracts v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/adapter-contracts)
+   Compiling opendal v0.59.1
+   Compiling storage v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/storage)
+   Compiling git v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/git)
+   Compiling kube v4.2.0
+   Compiling sqlx v0.9.0
+   Compiling metadata v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/metadata)
+   Compiling pgvector v0.4.2
+   Compiling architecture v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/architecture)
+   Compiling secrets v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/secrets)
+   Compiling test-support v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/test-support)
+   Compiling spec v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/spec)
+   Compiling intelligence v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/intelligence)
+   Compiling auth v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/auth)
+   Compiling agentgw v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/crates/agentgw)
+   Compiling tikv-jemallocator v0.7.0
+   Compiling server v0.0.0 (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/apps/server)
+warning: function `probe` is never used
+   --> apps/server/src/model_verify.rs:103:14
+    |
+103 | pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> Probe {
+    |              ^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `probe_proposal_repeated` is never used
+   --> apps/server/src/model_verify.rs:415:14
+    |
+415 | pub async fn probe_proposal_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Opt...
+    |              ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `probe_proposal` is never used
+   --> apps/server/src/model_verify.rs:434:14
+    |
+434 | pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>...
+    |              ^^^^^^^^^^^^^^
+
+warning: function `probe_coding` is never used
+   --> apps/server/src/model_verify.rs:663:14
+    |
+663 | pub async fn probe_coding(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) ->...
+    |              ^^^^^^^^^^^^
+
+warning: function `probe_coding_repeated` is never used
+   --> apps/server/src/model_verify.rs:772:14
+    |
+772 | pub async fn probe_coding_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, required: u3...
+    |              ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `reserve_retry_in_db` is never used
+   --> apps/server/src/managed_job_intents.rs:794:10
+    |
+794 | async fn reserve_retry_in_db(
+    |          ^^^^^^^^^^^^^^^^^^^
+
+warning: function `ensure_for_check` is never used
+  --> apps/server/src/rework.rs:51:14
+   |
+51 | pub async fn ensure_for_check(state: &AppState, repo_id: RepoId, sha: &Oid, check: &CheckRun) -> Result<Option<AgentTask>, Error> {
+   |              ^^^^^^^^^^^^^^^^
+
+warning: function `scope_repository_ids` is never used
+   --> apps/server/src/spec_import.rs:168:15
+    |
+168 | pub(crate) fn scope_repository_ids(slug: &str, content: &str) -> Result<Vec<Uuid>, String> {
+    |               ^^^^^^^^^^^^^^^^^^^^
+
+warning: `server` (bin "server") generated 8 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 34s
+     Running unittests src/bin/log_consumer.rs (target/debug/deps/log_consumer-83d14b5cb9821405)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/server-190a75abfe3d40bd)
+
+running 1 test
+Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpxSIZnp/c4/9f/c49fa14e-dcaf-4dc9-8155-6ac21d34f42a.git/
+
+thread 'tests::product_process_delivery_stages_are_shared_by_rest_and_mcp' (173522) panicked at apps/server/src/main.rs:2512:9:
+assertion `left == right` failed: unlinked same-change work cannot affect execution state: [{"id":"cf8ccf74-c111-4b47-84d1-a3d5da8880c0","repo_id":"c49fa14e-dcaf-4dc9-8155-6ac21d34f42a","repository_change_id":"87509de6-93eb-4cee-b077-901887b57907","process_slug":"ai-product-lifecycle","definition_sha":"50ff636dc8538f7203e3df6a6ac200e4f96dd36f","content_sha":"bbd335c6d05a736d4aa0d209b6e48483faf15ab4c05de05f7676deac43d0056d","schema_version":1,"definition":{"name":"Жизненный цикл AI-продукта","slug":"ai-product-lifecycle","stages":[{"id":"problem","gate":"none","join":"all","role":"reader","track":"discovery","inputs":[],"adapter":"discussion_intent","outputs":["problem_statement"]},{"id":"hypothesis","gate":"none","join":"all","role":"developer","track":"discovery","inputs":["problem_statement"],"adapter":"discussion_intent","outputs":["validated_hypothesis"]},{"id":"specification","gate":"specification_approved","join":"all","role":"maintainer","track":"delivery","inputs":["validated_hypothesis"],"adapter":"approved_specification","outputs":["approved_specification"]},{"id":"task_plan","gate":"none","join":"all","role":"developer","track":"delivery","inputs":["approved_specification"],"adapter":"task_plan","outputs":["task_dag"]},{"id":"coding","gate":"none","join":"all","role":"developer","track":"delivery","inputs":["task_dag"],"adapter":"managed_coding_chain","outputs":["merge_request"]},{"id":"checks","gate":"checks_passed","join":"all","role":"reader","track":"delivery","inputs":["merge_request"],"adapter":"checks","outputs":["check_evidence"]},{"id":"dev_verification","gate":"dev_verified","join":"all","role":"reader","track":"delivery","inputs":["check_evidence"],"adapter":"dev_verification","outputs":["dev_evidence"]},{"id":"review","gate":"review_resolved","join":"all","role":"maintainer","track":"delivery","inputs":["dev_evidence"],"adapter":"review","outputs":["review_decision"]},{"id":"acceptance","gate":"human_acceptance","join":"all","role":"owner","track":"delivery","inputs":["review_decision"],"adapter":"human_acceptance_archive","outputs":["acceptance_record"]}],"description":"Результаты исследования обосновывают разработку, проверку и приёмку человеком.","entry_stage":"problem","transitions":[{"id":"problem_to_hypothesis","to":"hypothesis","from":"problem","kind":"forward","condition":"always","human_decision":null},{"id":"hypothesis_to_specification","to":"specification","from":"hypothesis","kind":"forward","condition":"always","human_decision":null},{"id":"specification_to_task_plan","to":"task_plan","from":"specification","kind":"forward","condition":"specification_approved","human_decision":null},{"id":"task_plan_to_coding","to":"coding","from":"task_plan","kind":"forward","condition":"always","human_decision":null},{"id":"coding_to_checks","to":"checks","from":"coding","kind":"forward","condition":"always","human_decision":null},{"id":"checks_to_dev_verification","to":"dev_verification","from":"checks","kind":"forward","condition":"checks_passed","human_decision":null},{"id":"dev_verification_to_review","to":"review","from":"dev_verification","kind":"forward","condition":"dev_verified","human_decision":null},{"id":"review_to_acceptance","to":"acceptance","from":"review","kind":"forward","condition":"review_resolved","human_decision":null},{"id":"review_back_to_specification","to":"specification","from":"review","kind":"rework","condition":"rework_requested","human_decision":"specification_rework"}],"schema_version":1},"current_stage_id":"problem","status":"active","revision":0,"started_by":"alice","created_at":"2026-10-05T14:35:54.750165Z","discovery_results":[],"delivery_stages":[{"stage_id":"specification","adapter":"approved_specification","state":"succeeded","reason":"an approved specification execution plan exists","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"succeeded","reason":"an approved specification execution plan exists","source_kind":"execution","source_ref":"cf8ccf74-c111-4b47-84d1-a3d5da8880c0","occurred_at":"2026-10-05T14:35:54.750165Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[]},{"stage_id":"task_plan","adapter":"task_plan","state":"succeeded","reason":"1 change tasks are available","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"not_started","reason":"the change has no task plan yet","source_kind":"execution","source_ref":"cf8ccf74-c111-4b47-84d1-a3d5da8880c0","occurred_at":"2026-10-05T14:35:54.750165Z"},{"visit_number":1,"event_number":2,"event_type":"state_changed","from_state":"not_started","state":"succeeded","reason":"1 change tasks are available","source_kind":"task","source_ref":"f295d7f1-703b-4bfa-97f7-28e6c8548dbf","occurred_at":"2026-10-05T14:35:54.789365Z"}],"tasks":[{"id":"f295d7f1-703b-4bfa-97f7-28e6c8548dbf","title":"Lifecycle implementation","status":"done"}],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[]},{"stage_id":"coding","adapter":"managed_coding_chain","state":"unknown","reason":"terminal attempts have no linked merge-request evidence","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"not_started","reason":"the change has no coding tasks yet","source_kind":"execution","source_ref":"cf8ccf74-c111-4b47-84d1-a3d5da8880c0","occurred_at":"2026-10-05T14:35:54.750165Z"},{"visit_number":1,"event_number":2,"event_type":"state_changed","from_state":"not_started","state":"waiting","reason":"1 coding task(s) have no linked attempt yet","source_kind":"task","source_ref":"f295d7f1-703b-4bfa-97f7-28e6c8548dbf","occurred_at":"2026-10-05T14:35:54.789365Z"},{"visit_number":1,"event_number":3,"event_type":"state_changed","from_state":"waiting","state":"unknown","reason":"terminal attempts have no linked merge-request evidence","source_kind":"attempt","source_ref":"b1d755cf-b06b-4164-8342-30dcb9b1db1c","occurred_at":"2026-10-05T14:35:54.792967Z"}],"tasks":[{"id":"f295d7f1-703b-4bfa-97f7-28e6c8548dbf","title":"Lifecycle implementation","status":"done"}],"attempts":[{"id":"b1d755cf-b06b-4164-8342-30dcb9b1db1c","task_id":"f295d7f1-703b-4bfa-97f7-28e6c8548dbf","parent_run_id":null,"status":"failed","outcome":"retryable","summary":"parent attempt","failure_class":null,"created_at":"2026-10-05T14:35:54.792967Z"},{"id":"443f6435-08b3-42bd-a2a9-97f31be3a87f","task_id":"f295d7f1-703b-4bfa-97f7-28e6c8548dbf","parent_run_id":"b1d755cf-b06b-4164-8342-30dcb9b1db1c","status":"completed","outcome":"implemented","summary":"child attempt","failure_class":null,"created_at":"2026-10-05T14:35:54.795014Z"}],"checkpoints":[{"id":"72a81fb9-23bb-4ab9-a066-8df42304c70a","run_id":"443f6435-08b3-42bd-a2a9-97f31be3a87f","task_id":"f295d7f1-703b-4bfa-97f7-28e6c8548dbf","state":"PUBLISHED","manifest_hash":"manifest-sha","created_at":"2026-10-05T14:35:54.798825Z"}],"artifacts":[{"id":"adf046d8-cb4e-444a-918f-f57c40b6af20","task_id":"f295d7f1-703b-4bfa-97f7-28e6c8548dbf","commit_sha":"50ff636dc8538f7203e3df6a6ac200e4f96dd36f","merge_request_id":null,"action":"propose_file_change"}],"checks":[],"dev_verifications":[]},{"stage_id":"checks","adapter":"checks","state":"failed","reason":"1 check(s) did not conclude successfully","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"not_started","reason":"no linked code SHA has a check result","source_kind":"execution","source_ref":"cf8ccf74-c111-4b47-84d1-a3d5da8880c0","occurred_at":"2026-10-05T14:35:54.750165Z"},{"visit_number":1,"event_number":2,"event_type":"state_changed","from_state":"not_started","state":"waiting","reason":"linked code has no check result yet","source_kind":"artifact","source_ref":"50ff636dc8538f7203e3df6a6ac200e4f96dd36f","occurred_at":"2026-10-05T14:35:54.801221Z"},{"visit_number":1,"event_number":3,"event_type":"state_changed","from_state":"waiting","state":"succeeded","reason":"1 check result(s) on linked code concluded successfully","source_kind":"check","source_ref":"f390f1f3-b268-44bc-9297-2448912ad3fd","occurred_at":"2026-10-05T14:35:54.802907Z"},{"visit_number":1,"event_number":4,"event_type":"state_changed","from_state":"succeeded","state":"failed","reason":"1 check(s) did not conclude successfully","source_kind":"check","source_ref":"9a3af959-54f0-4e87-bdba-33aa927928de","occurred_at":"2026-10-05T14:35:55.784200Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[{"id":"adf046d8-cb4e-444a-918f-f57c40b6af20","task_id":"f295d7f1-703b-4bfa-97f7-28e6c8548dbf","commit_sha":"50ff636dc8538f7203e3df6a6ac200e4f96dd36f","merge_request_id":null,"action":"propose_file_change"}],"checks":[{"id":"f390f1f3-b268-44bc-9297-2448912ad3fd","sha":"50ff636dc8538f7203e3df6a6ac200e4f96dd36f","context":"ci/lifecycle","status":"completed","conclusion":"success","target_url":"https://checks.example/lifecycle"}],"dev_verifications":[]},{"stage_id":"dev_verification","adapter":"dev_verification","state":"succeeded","reason":"the Dev stand reported the requested versions","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"not_started","reason":"no Dev verification exists for this change","source_kind":"execution","source_ref":"cf8ccf74-c111-4b47-84d1-a3d5da8880c0","occurred_at":"2026-10-05T14:35:54.750165Z"},{"visit_number":1,"event_number":2,"event_type":"state_changed","from_state":"not_started","state":"succeeded","reason":"the Dev stand reported the requested versions","source_kind":"dev_verification","source_ref":"fe16978b-c05d-460b-8816-25146b9c677e","occurred_at":"2026-10-05T14:35:54.805034Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[{"id":"fe16978b-c05d-460b-8816-25146b9c677e","environment":"dev","status":"succeeded","desired_versions":{"code_sha":"50ff636dc8538f7203e3df6a6ac200e4f96dd36f"},"actual_versions":{"code_sha":"50ff636dc8538f7203e3df6a6ac200e4f96dd36f"},"evidence":{"deployment":"verified"}}]},{"stage_id":"review","adapter":"review","state":"unknown","reason":"adapter review has no state projection in task 2.3","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"unknown","reason":"adapter review has no state projection in task 2.3","source_kind":"execution","source_ref":"cf8ccf74-c111-4b47-84d1-a3d5da8880c0","occurred_at":"2026-10-05T14:35:54.750165Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[]},{"stage_id":"acceptance","adapter":"human_acceptance_archive","state":"unknown","reason":"adapter human_acceptance_archive has no state projection in task 2.3","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"unknown","reason":"adapter human_acceptance_archive has no state projection in task 2.3","source_kind":"execution","source_ref":"cf8ccf74-c111-4b47-84d1-a3d5da8880c0","occurred_at":"2026-10-05T14:35:54.750165Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[]}],"history":[]},{"id":"7b4e5e3b-d829-41be-8bde-c443b9f0d077","repo_id":"c49fa14e-dcaf-4dc9-8155-6ac21d34f42a","repository_change_id":"87509de6-93eb-4cee-b077-901887b57907","process_slug":"ai-product-lifecycle","definition_sha":"50ff636dc8538f7203e3df6a6ac200e4f96dd36f","content_sha":"bbd335c6d05a736d4aa0d209b6e48483faf15ab4c05de05f7676deac43d0056d","schema_version":1,"definition":{"name":"Жизненный цикл AI-продукта","slug":"ai-product-lifecycle","stages":[{"id":"problem","gate":"none","join":"all","role":"reader","track":"discovery","inputs":[],"adapter":"discussion_intent","outputs":["problem_statement"]},{"id":"hypothesis","gate":"none","join":"all","role":"developer","track":"discovery","inputs":["problem_statement"],"adapter":"discussion_intent","outputs":["validated_hypothesis"]},{"id":"specification","gate":"specification_approved","join":"all","role":"maintainer","track":"delivery","inputs":["validated_hypothesis"],"adapter":"approved_specification","outputs":["approved_specification"]},{"id":"task_plan","gate":"none","join":"all","role":"developer","track":"delivery","inputs":["approved_specification"],"adapter":"task_plan","outputs":["task_dag"]},{"id":"coding","gate":"none","join":"all","role":"developer","track":"delivery","inputs":["task_dag"],"adapter":"managed_coding_chain","outputs":["merge_request"]},{"id":"checks","gate":"checks_passed","join":"all","role":"reader","track":"delivery","inputs":["merge_request"],"adapter":"checks","outputs":["check_evidence"]},{"id":"dev_verification","gate":"dev_verified","join":"all","role":"reader","track":"delivery","inputs":["check_evidence"],"adapter":"dev_verification","outputs":["dev_evidence"]},{"id":"review","gate":"review_resolved","join":"all","role":"maintainer","track":"delivery","inputs":["dev_evidence"],"adapter":"review","outputs":["review_decision"]},{"id":"acceptance","gate":"human_acceptance","join":"all","role":"owner","track":"delivery","inputs":["review_decision"],"adapter":"human_acceptance_archive","outputs":["acceptance_record"]}],"description":"Результаты исследования обосновывают разработку, проверку и приёмку человеком.","entry_stage":"problem","transitions":[{"id":"problem_to_hypothesis","to":"hypothesis","from":"problem","kind":"forward","condition":"always","human_decision":null},{"id":"hypothesis_to_specification","to":"specification","from":"hypothesis","kind":"forward","condition":"always","human_decision":null},{"id":"specification_to_task_plan","to":"task_plan","from":"specification","kind":"forward","condition":"specification_approved","human_decision":null},{"id":"task_plan_to_coding","to":"coding","from":"task_plan","kind":"forward","condition":"always","human_decision":null},{"id":"coding_to_checks","to":"checks","from":"coding","kind":"forward","condition":"always","human_decision":null},{"id":"checks_to_dev_verification","to":"dev_verification","from":"checks","kind":"forward","condition":"checks_passed","human_decision":null},{"id":"dev_verification_to_review","to":"review","from":"dev_verification","kind":"forward","condition":"dev_verified","human_decision":null},{"id":"review_to_acceptance","to":"acceptance","from":"review","kind":"forward","condition":"review_resolved","human_decision":null},{"id":"review_back_to_specification","to":"specification","from":"review","kind":"rework","condition":"rework_requested","human_decision":"specification_rework"}],"schema_version":1},"current_stage_id":"problem","status":"active","revision":0,"started_by":"alice","created_at":"2026-10-05T14:35:55.747058Z","discovery_results":[],"delivery_stages":[{"stage_id":"specification","adapter":"approved_specification","state":"succeeded","reason":"an approved specification execution plan exists","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"succeeded","reason":"an approved specification execution plan exists","source_kind":"execution","source_ref":"7b4e5e3b-d829-41be-8bde-c443b9f0d077","occurred_at":"2026-10-05T14:35:55.747058Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[]},{"stage_id":"task_plan","adapter":"task_plan","state":"succeeded","reason":"1 change tasks are available","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"succeeded","reason":"1 change tasks are available","source_kind":"execution","source_ref":"7b4e5e3b-d829-41be-8bde-c443b9f0d077","occurred_at":"2026-10-05T14:35:55.747058Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[]},{"stage_id":"coding","adapter":"managed_coding_chain","state":"unknown","reason":"terminal attempts have no linked merge-request evidence","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"unknown","reason":"terminal attempts have no linked merge-request evidence","source_kind":"execution","source_ref":"7b4e5e3b-d829-41be-8bde-c443b9f0d077","occurred_at":"2026-10-05T14:35:55.747058Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[]},{"stage_id":"checks","adapter":"checks","state":"failed","reason":"1 check(s) did not conclude successfully","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"succeeded","reason":"1 check result(s) on linked code concluded successfully","source_kind":"execution","source_ref":"7b4e5e3b-d829-41be-8bde-c443b9f0d077","occurred_at":"2026-10-05T14:35:55.747058Z"},{"visit_number":1,"event_number":2,"event_type":"state_changed","from_state":"succeeded","state":"failed","reason":"1 check(s) did not conclude successfully","source_kind":"check","source_ref":"9a3af959-54f0-4e87-bdba-33aa927928de","occurred_at":"2026-10-05T14:35:55.784200Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[]},{"stage_id":"dev_verification","adapter":"dev_verification","state":"succeeded","reason":"the Dev stand reported the requested versions","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"succeeded","reason":"the Dev stand reported the requested versions","source_kind":"execution","source_ref":"7b4e5e3b-d829-41be-8bde-c443b9f0d077","occurred_at":"2026-10-05T14:35:55.747058Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[{"id":"fe16978b-c05d-460b-8816-25146b9c677e","environment":"dev","status":"succeeded","desired_versions":{"code_sha":"50ff636dc8538f7203e3df6a6ac200e4f96dd36f"},"actual_versions":{"code_sha":"50ff636dc8538f7203e3df6a6ac200e4f96dd36f"},"evidence":{"deployment":"verified"}}]},{"stage_id":"review","adapter":"review","state":"unknown","reason":"adapter review has no state projection in task 2.3","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"unknown","reason":"adapter review has no state projection in task 2.3","source_kind":"execution","source_ref":"7b4e5e3b-d829-41be-8bde-c443b9f0d077","occurred_at":"2026-10-05T14:35:55.747058Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[]},{"stage_id":"acceptance","adapter":"human_acceptance_archive","state":"unknown","reason":"adapter human_acceptance_archive has no state projection in task 2.3","visits":[{"visit_number":1,"event_number":1,"event_type":"entered","from_state":null,"state":"unknown","reason":"adapter human_acceptance_archive has no state projection in task 2.3","source_kind":"execution","source_ref":"7b4e5e3b-d829-41be-8bde-c443b9f0d077","occurred_at":"2026-10-05T14:35:55.747058Z"}],"tasks":[],"attempts":[],"checkpoints":[],"artifacts":[],"checks":[],"dev_verifications":[]}],"history":[]}]
+  left: (Some("failed"), Some("succeeded"))
+ right: (Some("succeeded"), Some("not_started"))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test tests::product_process_delivery_stages_are_shared_by_rest_and_mcp ... FAILED
+
+failures:
+
+failures:
+    tests::product_process_delivery_stages_are_shared_by_rest_and_mcp
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 463 filtered out; finished in 3.80s
+
+error: test failed, to rerun pass `-p server --bin server`

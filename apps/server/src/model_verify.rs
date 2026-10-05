@@ -100,10 +100,15 @@ fn streamed(decoded: ChatCompletionStream) -> Streamed {
     }
 }
 
+#[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> Probe {
     probe_with_budget(base_url, api_key, model_id, compatibility_profile, 200, timeout, None).await
 }
 
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub async fn probe_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> Probe {
     let mut checks = Vec::new();
     let client = match reqwest::Client::builder().timeout(timeout).build() {
@@ -204,12 +209,11 @@ pub async fn probe_with_budget(base_url: &str, api_key: Option<&str>, model_id: 
         }
     }
     let usage_confirmed = input_tokens.is_some() && output_tokens.is_some();
-    if let (Some(budget), Some(key)) = (budget, request_key.as_deref()) {
-        if let Err(error) = budget.report(key, input_tokens, output_tokens).await {
+    if let (Some(budget), Some(key)) = (budget, request_key.as_deref())
+        && let Err(error) = budget.report(key, input_tokens, output_tokens).await {
             checks.push(check("usage_report", false, format!("usage report failed: {error}")));
             return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None };
         }
-    }
     Probe { ok: checks.iter().all(|c| c.ok), checks, usage_confirmed, input_tokens, output_tokens }
 }
 
@@ -264,6 +268,8 @@ fn fixture_prompt() -> String {
     )
 }
 
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 fn fixture_tools() -> Vec<Value> {
     let mut tools: Vec<Value> = agentgw::AgentGateway::registered_tool_names()
         .into_iter()
@@ -343,14 +349,13 @@ fn streamed_turn(body: &[u8], json_mode: bool) -> Result<(Vec<ProposalToolCall>,
         }
         parsed.push(ProposalToolCall { id: call.id, name: call.name, arguments });
     }
-    if json_mode && parsed.is_empty() {
-        if let Some(value) = content.match_indices('{').find_map(|(start, _)| serde_json::from_str::<Value>(&content[start..]).ok()) {
+    if json_mode && parsed.is_empty()
+        && let Some(value) = content.match_indices('{').find_map(|(start, _)| serde_json::from_str::<Value>(&content[start..]).ok()) {
             let name = value.get("name").or_else(|| value.get("function")).and_then(Value::as_str).unwrap_or("");
             let arguments = value.get("arguments").cloned().unwrap_or(Value::Null);
             let arguments = arguments.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(arguments);
             if !name.is_empty() { parsed.push(ProposalToolCall { id: "json-content-call".into(), name: name.into(), arguments }); }
         }
-    }
     Ok((parsed, diagnostics))
 }
 
@@ -412,10 +417,15 @@ pub struct RepeatedProposalProbe {
 /// One valid proposal proves little about a small model: it may write one every second time. The
 /// model is asked `required` times and is admitted only when every answer was valid. It stops at
 /// the first failure, so a slow model that cannot do it is not asked again for nothing.
+#[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub async fn probe_proposal_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, required: u32, timeout: Duration) -> RepeatedProposalProbe {
     probe_proposal_repeated_with_budget(base_url, api_key, model_id, compatibility_profile, notes, required, 200, timeout, None).await
 }
 
+// Existing transaction composition keeps scope, version and actor parameters explicit.
+#[allow(clippy::too_many_arguments)]
 pub async fn probe_proposal_repeated_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, required: u32, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> RepeatedProposalProbe {
     let required = required.max(1);
     let mut passed = 0;
@@ -431,10 +441,17 @@ pub async fn probe_proposal_repeated_with_budget(base_url: &str, api_key: Option
 
 /// `notes` are the administrator's notes for this deployment (`skills.notes`), given to the model
 /// exactly as the propose worker gives them: how a model is coaxed is a setting, not a build.
+#[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, timeout: Duration) -> ProposalProbe {
     probe_proposal_with_budget(base_url, api_key, model_id, compatibility_profile, notes, 200, timeout, None).await
 }
 
+// Existing transaction composition keeps scope, version and actor parameters explicit.
+#[allow(clippy::too_many_arguments)]
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> ProposalProbe {
     let not_admitted = |code: &str, detail: String| ProposalProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})], diagnostic: None };
     let client = match reqwest::Client::builder().timeout(timeout).build() {
@@ -478,9 +495,8 @@ pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, m
                 }
             };
             if current.status().is_success() { received = Some(current); successful_request_key = request_key; break; }
-            if let (Some(budget), Some(key)) = (budget, request_key.as_deref()) {
-                if let Err(error) = budget.report(key, None, None).await { return not_admitted("usage_report", format!("could not record diagnostic usage: {error}")); }
-            }
+            if let (Some(budget), Some(key)) = (budget, request_key.as_deref())
+                && let Err(error) = budget.report(key, None, None).await { return not_admitted("usage_report", format!("could not record diagnostic usage: {error}")); }
             let status = current.status();
             let generation_id = current.headers().get("x-generation-id").and_then(|value| value.to_str().ok()).map(|value| value.chars().take(160).collect::<String>());
             let retry_after = current.headers().get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
@@ -496,7 +512,7 @@ pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, m
                 let detail = format!("provider temporarily unavailable (HTTP {} after 3 attempts): {error_detail}", status.as_u16());
                 return ProposalProbe { ok:false, temporarily_unavailable:true, problems:vec![json!({"code":"temporarily_unavailable","subject":"","detail":detail})], diagnostic:Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:None, response_text:String::new(), tool_calls:Vec::new(), provider_rounds }) };
             }
-            tokio::time::sleep(Duration::from_secs(retry_after.unwrap_or((attempt as u64 + 1) / 2).min(2))).await;
+            tokio::time::sleep(Duration::from_secs(retry_after.unwrap_or((attempt as u64).div_ceil(2)).min(2))).await;
         }
         let Some(response) = received else { return not_admitted("endpoint_refused", "provider request did not return a response".into()); };
         let generation_id = response.headers().get("x-generation-id").and_then(|value| value.to_str().ok()).map(|value| value.chars().take(160).collect::<String>());
@@ -555,7 +571,11 @@ pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, m
                 propose_loop.append_tool_result(&call.id, &call.name, json!({"error":err}).to_string());
                 continue;
             };
-            let arguments = match agent_controller_core::propose::prepare_tool_arguments(&tool_specs[&name], &call.arguments) {
+            let Some(tool_spec) = tool_specs.get(&name) else {
+                propose_loop.append_tool_result(&call.id, &name, json!({"error":"offered tool has no argument specification"}).to_string());
+                continue;
+            };
+            let arguments = match agent_controller_core::propose::prepare_tool_arguments(tool_spec, &call.arguments) {
                 Ok(arguments) => arguments,
                 Err(error) => {
                     propose_loop.append_tool_result(&call.id, &name, json!({"error":error}).to_string());
@@ -660,10 +680,15 @@ fn hold_to_the_coding_fixture(arguments: &Value) -> Vec<Value> {
 /// a model that can drive the coding loop -- the same trap `probe` (task 5.1)
 /// already names for the general case, here held to the coding tool's own
 /// unambiguity contract rather than a generic tool call.
+#[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub async fn probe_coding(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> CodingProbe {
     probe_coding_with_budget(base_url, api_key, model_id, compatibility_profile, 200, timeout, None).await
 }
 
+// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+#[allow(clippy::indexing_slicing)]
 pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> CodingProbe {
     let not_admitted = |code: &str, detail: String| CodingProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})], diagnostic: None };
     let client = match reqwest::Client::builder().timeout(timeout).build() {
@@ -697,9 +722,8 @@ pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, mod
             }
         };
         if current.status().is_success() { received = Some(current); successful_request_key = request_key; break; }
-        if let (Some(budget), Some(key)) = (budget, request_key.as_deref()) {
-            if let Err(error) = budget.report(key, None, None).await { return not_admitted("usage_report", format!("could not record diagnostic usage: {error}")); }
-        }
+        if let (Some(budget), Some(key)) = (budget, request_key.as_deref())
+            && let Err(error) = budget.report(key, None, None).await { return not_admitted("usage_report", format!("could not record diagnostic usage: {error}")); }
         let status = current.status();
         let error_body = current.bytes().await.unwrap_or_default();
         let error_detail = safe_provider_error(&error_body, api_key);
@@ -713,7 +737,7 @@ pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, mod
             let detail = format!("provider temporarily unavailable (HTTP {} after 3 attempts): {error_detail}", status.as_u16());
             return CodingProbe { ok: false, temporarily_unavailable: true, problems: vec![json!({"code":"temporarily_unavailable","subject":"","detail":detail})], diagnostic: Some(ModelDiagnostic { rounds: 1, finish_reason: None, response_text: String::new(), tool_calls: Vec::new(), provider_rounds }) };
         }
-        tokio::time::sleep(Duration::from_secs((attempt as u64 + 1) / 2).min(Duration::from_secs(2))).await;
+        tokio::time::sleep(Duration::from_secs((attempt as u64).div_ceil(2)).min(Duration::from_secs(2))).await;
     }
     let Some(response) = received else { return not_admitted("endpoint_refused", "provider request did not return a response".into()); };
     let provider_status = response.status().as_u16();
@@ -769,10 +793,15 @@ pub struct RepeatedCodingProbe {
     pub diagnostic: Option<ModelDiagnostic>,
 }
 
+#[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub async fn probe_coding_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, required: u32, timeout: Duration) -> RepeatedCodingProbe {
     probe_coding_repeated_with_budget(base_url, api_key, model_id, compatibility_profile, required, 200, timeout, None).await
 }
 
+// Existing transaction composition keeps scope, version and actor parameters explicit.
+#[allow(clippy::too_many_arguments)]
 pub async fn probe_coding_repeated_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, required: u32, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> RepeatedCodingProbe {
     let required = required.max(1);
     let mut passed = 0;
@@ -787,7 +816,10 @@ pub async fn probe_coding_repeated_with_budget(base_url: &str, api_key: Option<&
 }
 
 #[cfg(test)]
+// Test fixtures deliberately assert by panicking and index their known response shape.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub(crate) mod tests {
+    type DiagnosticUsageReport = (String, Option<i64>, Option<i64>);
     use super::*;
     use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::{get, post}, Router};
     use std::sync::{Arc, Mutex};
@@ -848,7 +880,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct RecordingBudget {
         reserved: Mutex<Vec<i64>>,
-        reports: Mutex<Vec<(String, Option<i64>, Option<i64>)>>,
+        reports: Mutex<Vec<DiagnosticUsageReport>>,
         next_key: std::sync::atomic::AtomicUsize,
     }
 
@@ -1039,6 +1071,8 @@ pub(crate) mod tests {
     }
 
     #[test]
+    // JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+    #[allow(clippy::indexing_slicing)]
     fn the_admission_offers_the_registered_propose_tools_not_a_handwritten_submit_only_schema() {
         let tools = fixture_tools();
         let names: Vec<_> = tools.iter().filter_map(|tool| tool["function"]["name"].as_str()).collect();

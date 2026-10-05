@@ -1,0 +1,7 @@
+
+running 1 test
+Initialized empty Git repository in /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/.worktrees/ai-product-lifecycle-5-1-recovery/.cache/tmp/.tmpbLHEQk/3f/42/3f42506e-5bfb-422d-847f-968237f89217.git/
+test tests::discovery_result_route_links_real_git_and_conversation_sources ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 464 filtered out; finished in 3.16s
+

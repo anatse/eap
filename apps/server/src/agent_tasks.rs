@@ -853,6 +853,8 @@ pub(crate) async fn task_attempt_chains(pool: &sqlx::PgPool, task_id: Uuid) -> s
     Ok(chains_by_parent(attempts))
 }
 
+// Every graph index came from enumerating the same vector before conversion to slots.
+#[allow(clippy::indexing_slicing)]
 fn chains_by_parent(attempts: Vec<AttemptResponse>) -> Vec<Vec<AttemptResponse>> {
     let ids: std::collections::HashSet<Uuid> = attempts.iter().map(|a| a.id).collect();
     let mut children: std::collections::HashMap<Uuid, Vec<usize>> = std::collections::HashMap::new();
@@ -919,6 +921,8 @@ pub async fn list_task_blocked(State(state): State<AppState>, headers: HeaderMap
 }
 
 #[cfg(test)]
+// Tests deliberately index their asserted fixture shape.
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
 mod attempt_chain_tests {
     use super::*;
     use metadata::{AgentRunRepository, AgentRunStatus, AgentRunUsageReport, AgentTaskRepository, NewAgentRun, PostgresAgentRunRepository, PostgresAgentTaskRepository};

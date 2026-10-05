@@ -67,7 +67,7 @@ pub enum HarnessExecutionState { Queued, Running, Succeeded, Failed, Cancelled, 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HarnessExecution { pub id: ExternalId, pub state: HarnessExecutionState, pub output: Option<String> }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HarnessUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -75,11 +75,6 @@ pub struct HarnessUsage {
     pub source: Option<String>,
 }
 
-impl Default for HarnessUsage {
-    fn default() -> Self {
-        Self { input_tokens: None, output_tokens: None, reported_cost_micros: None, source: None }
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HarnessTerminalOutcome {

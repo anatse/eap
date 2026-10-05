@@ -8186,11 +8186,10 @@ impl AgentGateway {
         if words.is_empty() {
             return Err(McpError::invalid_request("query holds no word to search for: give identifiers or words of three letters or more", None));
         }
-        if let Some(prefix) = params.path_prefix.as_deref() {
-            if !edit_scope::repository_relative(prefix.trim_matches('/')) && !prefix.trim_matches('/').is_empty() {
+        if let Some(prefix) = params.path_prefix.as_deref()
+            && !edit_scope::repository_relative(prefix.trim_matches('/')) && !prefix.trim_matches('/').is_empty() {
                 return Err(McpError::invalid_request("path_prefix must be a path inside the repository", None));
             }
-        }
         let limit = usize::try_from(params.limit.unwrap_or(SEARCH_CODE_DEFAULT_LIMIT)).unwrap_or(1).clamp(1, SEARCH_CODE_MAX_LIMIT);
         let oid = self.resolve_ref(repo_id, params.r#ref.as_deref().unwrap_or("")).await?;
         let limits = git::GrepLimits {
@@ -8737,6 +8736,8 @@ impl AgentGateway {
         }
     }
 
+    // Existing transaction composition keeps scope, version and actor parameters explicit.
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_required_acceptance_commands(
         &self,
         repo_id: RepoId,

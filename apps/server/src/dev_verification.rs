@@ -86,6 +86,8 @@ fn desired_versions(parameters: &BTreeMap<String, String>) -> BTreeMap<String, S
     parameters.iter().filter(|(key, _)| key.ends_with("_sha") || key.ends_with("_digest") || key.as_str() == "code_sha").map(|(key, value)| (key.clone(), value.clone())).collect()
 }
 
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, repo_id: RepoId) -> Result<(), axum::response::Response> {
     let claims = authn::authenticate(state, headers).await?;
     state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await.map(|_| ()).map_err(authn::forbidden)
@@ -195,7 +197,7 @@ async fn launch(state: &AppState, repo_id: RepoId, plan_id: Uuid, environment: &
         Ok(operation) => operation,
         Err(error) => return Err(fail(error, "adapter trigger failed").await),
     };
-    if let Err(error) = state.external_operations.set_status(repo_id, &operation_id, ExternalOperationStatus::Submitted, Some(&deployment.reference.external_id), Some(&adapter.name().to_string())).await {
+    if let Err(error) = state.external_operations.set_status(repo_id, &operation_id, ExternalOperationStatus::Submitted, Some(&deployment.reference.external_id), Some(adapter.name())).await {
         return Err(fail(error, "external operation journal update failed").await);
     }
     Ok(())

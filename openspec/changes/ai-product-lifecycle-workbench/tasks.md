@@ -32,6 +32,8 @@ V1 включает разделы 1–5. V2 редактора планируе
 
 - [ ] 5.1 Предъявить сквозной Discovery/Delivery прогон и evidence просмотрщика (Sonnet; REQ-PLW-001, REQ-PLW-002, REQ-PLW-003, REQ-PLW-004, REQ-PLW-005, REQ-PLW-006, REQ-PLW-007, REQ-PLW-008; зависит от 4.1; доказательство: definition SHA, execution/task/run IDs, focused red/green, checks на точном SHA, фактическая Dev version, решения, пауза/возврат/отмена и браузерное наблюдение сохранены вместе; ловушка: JSON fixtures или compile заменяют запуск продукта).
 
+Восстановление 5.1, 2026-10-05: после человеческого reopen открыт Run `509bb60e-855f-46fc-a2dc-ca4917684e17` (Codex/GPT-6 помогает завершить попытку Luna). Исправлены найденные при прогоне ошибки ownership и durable-проекции, регистрация review/rework миграции, запись новой Discovery-версии во время паузы и gate на её точное человеческое согласование. Red/green и проверки: [evidence восстановления](../../../evidence/ai-product-lifecycle-workbench-5-1-recovery.md). Сквозная приёмка runtime/Dev/browser остаётся частью 5.1; checkbox остаётся открытым.
+
 ## Вторая версия — редактор (не задачи V1)
 
 После приёмки V1 отдельная постановка редактора: редактирование стадий/переходов,
