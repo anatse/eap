@@ -67,5 +67,7 @@ pub use proposal_check::{check_proposal, check_sources, requirement_ids_in, Prop
 pub use render::render;
 pub use store::{
     validate_allocation_count, validate_allocation_prefix, ChangeSnapshotInput, OperationsChange, ParsedChangeInput, RepositoryChangeProgress, RepositoryChangeStatus, SpecScope, SpecStore,
-    StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredExecutionPlan, StoredProcessDefinition, StoredProductProcessExecution, StoredRepositoryChange, StoredSpecs, DEFAULT_ALLOCATION_COUNT, MAX_ALLOCATION_COUNT, MAX_ALLOCATION_PREFIX_LEN,
+    ProductProcessArtifactEvidence, ProductProcessAttemptEvidence, ProductProcessCheckEvidence, ProductProcessCheckpointEvidence, ProductProcessDevEvidence, ProductProcessTaskEvidence,
+    StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredExecutionPlan, StoredProcessDefinition, StoredProductProcessDeliveryStage, StoredProductProcessExecution,
+    StoredProductProcessStageVisit, StoredRepositoryChange, StoredSpecs, DEFAULT_ALLOCATION_COUNT, MAX_ALLOCATION_COUNT, MAX_ALLOCATION_PREFIX_LEN,
 };

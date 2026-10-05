@@ -60,6 +60,20 @@ test("starts a product process from a change and shows its pinned execution", as
         revision: 0,
         started_by: "alice",
         created_at: "2026-10-04T16:00:00Z",
+        discovery_results: [],
+        delivery_stages: [{
+          stage_id: "coding",
+          adapter: "managed_coding_chain",
+          state: "unknown",
+          reason: "terminal attempts have no linked merge-request evidence",
+          tasks: [{ id: "task-1", title: "Implement lifecycle", status: "done" }],
+          attempts: [{ id: "run-child", task_id: "task-1", parent_run_id: "run-parent", status: "completed", outcome: "implemented", summary: "done", failure_class: null, created_at: "2026-10-04T16:00:00Z" }],
+          checkpoints: [{ id: "checkpoint-1", run_id: "run-child", task_id: "task-1", state: "PUBLISHED", manifest_hash: "manifest-sha", created_at: "2026-10-04T16:00:00Z" }],
+          artifacts: [{ id: "artifact-1", task_id: "task-1", commit_sha: sourceSha, merge_request_id: null, action: "propose_file_change" }],
+          checks: [],
+          dev_verifications: [],
+          visits: [{ visit_number: 1, event_number: 1, event_type: "entered", from_state: null, state: "unknown", reason: "terminal attempts have no linked merge-request evidence", source_kind: "attempt", source_ref: "run-child", occurred_at: "2026-10-04T16:00:00Z" }],
+        }],
       };
       await route.fulfill({ status: 201, json: execution });
     } else if (url.pathname === `/repos/${repoId}/changes/${changeId}/product-process-executions`) {
@@ -82,5 +96,9 @@ test("starts a product process from a change and shows its pinned execution", as
   await expect(page.getByText("Execution ID:")).toBeVisible();
   await expect(page.getByText("c3b2df18-9811-4e90-9e4d-65c5361973db")).toBeVisible();
   await expect(page.getByText(`Pinned definition: ${sourceSha} · ${contentSha}`)).toBeVisible();
+  await expect(page.getByRole("region", { name: "Delivery coding" })).toContainText("unknown");
+  await expect(page.getByRole("link", { name: /run-child/ })).toHaveAttribute("href", `/repos/${repoId}/agent-activity?run=run-child`);
+  await expect(page.getByText("manifest-sha")).toBeVisible();
+  await expect(page.getByText(/История посещений/)).toBeVisible();
   expect(postedKey).toBeTruthy();
 });
