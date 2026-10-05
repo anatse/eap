@@ -2101,6 +2101,7 @@ mod tests {
         let (retry_status, retry) = post_json_as(&app, Some(&auth), &endpoint, request.clone()).await;
         assert_eq!(retry_status, StatusCode::OK, "repeating a launch key must return its original execution: {retry}");
         assert_eq!(retry["id"], first["id"]);
+        assert_eq!(retry["delivery_stages"].as_array().unwrap().len(), 7, "an idempotent retry returns the same persisted Delivery projection");
         assert_eq!(retry["definition_sha"], source_sha, "publishing a new definition must not retarget an existing execution");
         assert_eq!(retry["content_sha"], first_content_sha);
 
@@ -2145,6 +2146,118 @@ mod tests {
         .await;
         assert_eq!(mcp_list["result"]["structuredContent"]["executions"].as_array().unwrap().len(), 3);
     }
+    #[tokio::test]
+    async fn product_process_delivery_stages_are_shared_by_rest_and_mcp() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let (repo_id, bare_path) = create_test_repo(&state, &format!("product-process-delivery-{}", Uuid::new_v4())).await;
+        let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let work = tempfile::tempdir().unwrap();
+        let work_path = work.path().to_string_lossy().to_string();
+        run_git(&["init", "--initial-branch=main"], &work_path).await;
+        run_git(&["config", "user.email", "product-process@example.test"], &work_path).await;
+        run_git(&["config", "user.name", "Product Process Test"], &work_path).await;
+        let process_path = work.path().join("openspec/processes/ai-product-lifecycle.yaml");
+        std::fs::create_dir_all(process_path.parent().unwrap()).unwrap();
+        std::fs::write(&process_path, process).unwrap();
+        run_git(&["add", "-A"], &work_path).await;
+        run_git(&["commit", "-m", "publish product process"], &work_path).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "HEAD:refs/heads/main"], &work_path).await;
+        let source_sha = rev_parse(&work_path, "HEAD").await;
+        let importer = spec_import::SpecImportDeps {
+            git_backend: state.git_backend.clone(),
+            system_repositories: state.system_repositories.clone(),
+            store: (*state.spec).clone(),
+        };
+        let import = serde_json::to_vec(&events::RepositoryUpdated {
+            repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: "0".repeat(40), new: source_sha.clone(),
+        }).unwrap();
+        assert!(matches!(spec_import::import(&importer, &import).await, dlq::HandlerOutcome::Handled));
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Lifecycle Test", common::OrgSlug::new(format!("lifecycle_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE spec_source SET system_id = $2, scope = 'SYSTEM' WHERE repo_id = $1")
+            .bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&state.db_pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'lifecycle-projection', $4)")
+            .bind(spec_change_id).bind(org_id.as_uuid()).bind(repo_id.as_uuid()).bind(&source_sha).execute(&state.db_pool).await.unwrap();
+        let change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')")
+            .bind(change_id).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&state.db_pool).await.unwrap();
+        let proposal_mr = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1, $2, $2, 'main', 'agent/lifecycle-proposal', 'Lifecycle proposal', 'alice', 'merged')")
+            .bind(proposal_mr).bind(repo_id.as_uuid()).execute(&state.db_pool).await.unwrap();
+        let plan_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_execution_plan (id, spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha) VALUES ($1, $2, $3, 'intent-sha', 'spec-sha', 'proposal-sha')")
+            .bind(plan_id).bind(spec_change_id).bind(proposal_mr).execute(&state.db_pool).await.unwrap();
+        let lease_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO environment_verification_lease (id, repo_id, scope_key, holder_change, fencing_epoch, status, deadline_at) VALUES ($1, $2, 'lifecycle-test-dev', 'lifecycle-projection', 1, 'released', now() + interval '1 hour')")
+            .bind(lease_id).bind(repo_id.as_uuid()).execute(&state.db_pool).await.unwrap();
+        let auth = authenticated_as(&state.db_pool, "alice").await;
+        let mcp_pat = auth::pat::create(&state.db_pool, "alice", "product process delivery MCP test", None).await.unwrap();
+        let mcp_bearer = format!("Bearer {}", mcp_pat.token);
+        let app = build_app(state.clone());
+        let endpoint = format!("/repos/{}/changes/{}/product-process-executions", repo_id.as_uuid(), change_id);
+        let (start_status, started) = post_json_as(&app, Some(&auth), &endpoint, serde_json::json!({
+            "process_slug": "ai-product-lifecycle", "idempotency_key": "delivery-projection"
+        })).await;
+        assert_eq!(start_status, StatusCode::CREATED, "the imported process should start: {started}");
+
+        let task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'Lifecycle implementation', 'alice', 'open', $3)")
+            .bind(task_id).bind(repo_id.as_uuid()).bind(change_id).execute(&state.db_pool).await.unwrap();
+        let parent_run_id = Uuid::new_v4();
+        let child_run_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness, status, outcome, summary) VALUES ($1, $2, $3, $4, 'alice', 'agent', 'test', 'failed', 'retryable', 'parent attempt')")
+            .bind(parent_run_id).bind(repo_id.as_uuid()).bind(task_id).bind(change_id).execute(&state.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, status, outcome, summary) VALUES ($1, $2, $3, $4, $5, 'alice', 'agent', 'test', 'completed', 'implemented', 'child attempt')")
+            .bind(child_run_id).bind(repo_id.as_uuid()).bind(task_id).bind(change_id).bind(parent_run_id).execute(&state.db_pool).await.unwrap();
+        let checkpoint_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_checkpoint (id, run_id, task_id, schema_version, state, manifest, manifest_hash) VALUES ($1, $2, $3, 1, 'PUBLISHED', '{}'::jsonb, 'manifest-sha')")
+            .bind(checkpoint_id).bind(child_run_id).bind(task_id).execute(&state.db_pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET status = 'done', completed_at = now() WHERE id = $1").bind(task_id).execute(&state.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha) VALUES ($1, 'alice', 'agent', 'propose_file_change', 'agent/lifecycle-test', $2, $3, $4)")
+            .bind(repo_id.as_uuid()).bind(change_id).bind(task_id).bind(&source_sha).execute(&state.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO mr_status_check (repo_id, sha, context, status, conclusion, target_url) VALUES ($1, $2, 'ci/lifecycle', 'completed', 'success', 'https://checks.example/lifecycle')")
+            .bind(repo_id.as_uuid()).bind(&source_sha).execute(&state.db_pool).await.unwrap();
+        let versions = serde_json::json!({"code_sha": source_sha.clone()});
+        sqlx::query("INSERT INTO dev_verification_session (execution_plan_id, repo_id, environment, lease_id, operation_id, desired_parameters, desired_versions, actual_versions, status, evidence) VALUES ($1, $2, 'dev', $3, 'lifecycle-projection', '{}'::jsonb, $4, $4, 'succeeded', '{\"deployment\":\"verified\"}'::jsonb)")
+            .bind(plan_id).bind(repo_id.as_uuid()).bind(lease_id).bind(&versions).execute(&state.db_pool).await.unwrap();
+
+        let (rest_status, rest) = get_json_as(&app, Some(&auth), &endpoint).await;
+        assert_eq!(rest_status, StatusCode::OK);
+        let delivery_stages = rest[0]["delivery_stages"].as_array().expect("REST should include persisted Delivery stages");
+        assert_eq!(delivery_stages.len(), 7, "all Delivery adapters in the pinned definition are represented");
+        let coding = delivery_stages.iter().find(|stage| stage["adapter"] == "managed_coding_chain").unwrap();
+        assert_eq!(coding["state"], "unknown", "terminal attempts without linked MR evidence must not appear green");
+        assert_eq!(coding["attempts"].as_array().unwrap().len(), 2);
+        assert_eq!(coding["attempts"][1]["parent_run_id"], parent_run_id.to_string());
+        assert_eq!(coding["checkpoints"][0]["id"], checkpoint_id.to_string());
+        assert_eq!(coding["artifacts"][0]["commit_sha"], source_sha);
+        let checks = delivery_stages.iter().find(|stage| stage["adapter"] == "checks").unwrap();
+        assert_eq!(checks["state"], "succeeded");
+        assert_eq!(checks["checks"][0]["sha"], source_sha);
+        let dev = delivery_stages.iter().find(|stage| stage["adapter"] == "dev_verification").unwrap();
+        assert_eq!(dev["state"], "succeeded");
+        assert_eq!(dev["dev_verifications"][0]["desired_versions"], versions);
+        assert_eq!(dev["dev_verifications"][0]["actual_versions"], versions);
+        assert!(dev["visits"].as_array().unwrap().iter().any(|visit| visit["source_kind"] == "dev_verification"));
+        let visit_count: i64 = sqlx::query_scalar("SELECT count(*) FROM product_process_stage_visit WHERE execution_id = $1")
+            .bind(started["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()).unwrap())
+            .fetch_one(&state.db_pool).await.unwrap();
+
+        let mcp_session = mcp_initialize(&app).await;
+        let mcp = mcp_call_tool(&app, &mcp_session, Some(&mcp_bearer), "list_product_process_executions", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "repository_change_id": change_id
+        })).await;
+        assert_eq!(mcp["result"]["structuredContent"]["executions"][0]["delivery_stages"], rest[0]["delivery_stages"]);
+        let (rest_again_status, _) = get_json_as(&app, Some(&auth), &endpoint).await;
+        assert_eq!(rest_again_status, StatusCode::OK);
+        let visit_count_after_reads: i64 = sqlx::query_scalar("SELECT count(*) FROM product_process_stage_visit WHERE execution_id = $1")
+            .bind(started["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()).unwrap())
+            .fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(visit_count, visit_count_after_reads, "REST and MCP reads must not append stage visits");
+    }
+
     #[tokio::test]
     async fn discovery_result_route_links_real_git_and_conversation_sources() {
         let repo_root = tempfile::tempdir().unwrap();

@@ -362,6 +362,93 @@ pub struct StoredProductProcessExecution {
     pub started_by: String,
     pub created_at: DateTime<Utc>,
     pub discovery_results: Vec<ProductProcessDiscoveryResult>,
+    pub delivery_stages: Vec<StoredProductProcessDeliveryStage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoredProductProcessDeliveryStage {
+    pub stage_id: String,
+    pub adapter: String,
+    pub state: String,
+    pub reason: String,
+    pub visits: Vec<StoredProductProcessStageVisit>,
+    pub tasks: Vec<ProductProcessTaskEvidence>,
+    pub attempts: Vec<ProductProcessAttemptEvidence>,
+    pub checkpoints: Vec<ProductProcessCheckpointEvidence>,
+    pub artifacts: Vec<ProductProcessArtifactEvidence>,
+    pub checks: Vec<ProductProcessCheckEvidence>,
+    pub dev_verifications: Vec<ProductProcessDevEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoredProductProcessStageVisit {
+    pub visit_number: i32,
+    pub event_number: i32,
+    pub event_type: String,
+    pub from_state: Option<String>,
+    pub state: String,
+    pub reason: String,
+    pub source_kind: String,
+    pub source_ref: Option<String>,
+    pub occurred_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProductProcessTaskEvidence {
+    pub id: Uuid,
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProductProcessAttemptEvidence {
+    pub id: Uuid,
+    pub task_id: Uuid,
+    pub parent_run_id: Option<Uuid>,
+    pub status: String,
+    pub outcome: Option<String>,
+    pub summary: Option<String>,
+    pub failure_class: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProductProcessCheckpointEvidence {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub task_id: Uuid,
+    pub state: String,
+    pub manifest_hash: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProductProcessArtifactEvidence {
+    pub id: Uuid,
+    pub task_id: Option<Uuid>,
+    pub commit_sha: Option<String>,
+    pub merge_request_id: Option<Uuid>,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProductProcessCheckEvidence {
+    pub id: Uuid,
+    pub sha: String,
+    pub context: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub target_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProductProcessDevEvidence {
+    pub id: Uuid,
+    pub environment: String,
+    pub status: String,
+    pub desired_versions: serde_json::Value,
+    pub actual_versions: Option<serde_json::Value>,
+    pub evidence: serde_json::Value,
 }
 
 /// The full stored projection for one repo's spec tree, as
@@ -431,6 +518,7 @@ impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
             started_by: row.11,
             created_at: row.12,
             discovery_results: Vec::new(),
+            delivery_stages: Vec::new(),
         }
     }
 }
@@ -522,11 +610,13 @@ impl SpecStore {
         }
 
         let mut tx = self.db_pool.begin().await.map_err(|error| Error::Other(format!("failed to begin product-process execution: {error}")))?;
-        if let Some(existing) = load_product_process_execution(&mut tx, repo_id, repository_change_id, idempotency_key).await? {
+        if let Some(mut existing) = load_product_process_execution(&mut tx, repo_id, repository_change_id, idempotency_key).await? {
             if existing.process_slug != process_slug {
                 return Err(Error::Conflict("idempotency_key was already used for a different product process".into()));
             }
             tx.commit().await.map_err(|error| Error::Other(format!("failed to finish product-process execution retry: {error}")))?;
+            existing.discovery_results = self.list_product_process_discovery_results(existing.id).await?;
+            existing.delivery_stages = self.list_product_process_delivery_stages(&existing).await?;
             return Ok((existing, false));
         }
 
@@ -586,6 +676,9 @@ impl SpecStore {
             }
         };
         tx.commit().await.map_err(|error| Error::Other(format!("failed to commit product-process execution: {error}")))?;
+        let mut execution = execution;
+        execution.discovery_results = self.list_product_process_discovery_results(execution.id).await?;
+        execution.delivery_stages = self.list_product_process_delivery_stages(&execution).await?;
         Ok((execution, created))
     }
 
@@ -603,8 +696,110 @@ impl SpecStore {
         let mut executions: Vec<StoredProductProcessExecution> = rows.into_iter().map(Into::into).collect();
         for execution in &mut executions {
             execution.discovery_results = self.list_product_process_discovery_results(execution.id).await?;
+            execution.delivery_stages = self.list_product_process_delivery_stages(execution).await?;
         }
         Ok(executions)
+    }
+
+    async fn list_product_process_delivery_stages(&self, execution: &StoredProductProcessExecution) -> Result<Vec<StoredProductProcessDeliveryStage>> {
+        let tasks: Vec<ProductProcessTaskEvidence> = sqlx::query_as::<_, (Uuid, String, String)>(
+            "SELECT id, title, status FROM agent_task WHERE repository_change_id = $1 ORDER BY created_at, id",
+        ).bind(execution.repository_change_id).fetch_all(&self.db_pool).await
+            .map_err(|error| Error::Other(format!("failed to read product-process Delivery tasks: {error}")))?
+            .into_iter().map(|row| ProductProcessTaskEvidence { id: row.0, title: row.1, status: row.2 }).collect();
+        let attempts: Vec<ProductProcessAttemptEvidence> = sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<Uuid>, String, Option<String>, Option<String>, Option<String>, DateTime<Utc>)>(
+            "SELECT r.id, r.agent_task_id, r.parent_run_id, r.status, r.outcome, r.summary, f.class, r.created_at
+             FROM agent_run r JOIN agent_task t ON t.id = r.agent_task_id
+             LEFT JOIN agent_run_failure f ON f.run_id = r.id
+             WHERE r.repo_id = $1 AND t.repository_change_id = $2
+             ORDER BY t.id, r.created_at, r.id",
+        ).bind(execution.repo_id).bind(execution.repository_change_id).fetch_all(&self.db_pool).await
+            .map_err(|error| Error::Other(format!("failed to read product-process coding attempts: {error}")))?
+            .into_iter().filter_map(|row| row.1.map(|task_id| ProductProcessAttemptEvidence {
+                id: row.0, task_id, parent_run_id: row.2, status: row.3, outcome: row.4, summary: row.5,
+                failure_class: row.6, created_at: row.7,
+            })).collect();
+        let checkpoints: Vec<ProductProcessCheckpointEvidence> = sqlx::query_as::<_, (Uuid, Uuid, Uuid, String, String, DateTime<Utc>)>(
+            "SELECT c.id, c.run_id, c.task_id, c.state, c.manifest_hash, c.created_at
+             FROM agent_checkpoint c JOIN agent_task t ON t.id = c.task_id
+             WHERE t.repository_change_id = $1 ORDER BY c.created_at, c.id",
+        ).bind(execution.repository_change_id).fetch_all(&self.db_pool).await
+            .map_err(|error| Error::Other(format!("failed to read product-process checkpoints: {error}")))?
+            .into_iter().map(|row| ProductProcessCheckpointEvidence {
+                id: row.0, run_id: row.1, task_id: row.2, state: row.3, manifest_hash: row.4, created_at: row.5,
+            }).collect();
+        let artifacts: Vec<ProductProcessArtifactEvidence> = sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<String>, Option<Uuid>, String)>(
+            "SELECT p.id, p.agent_task_id, p.commit_sha, COALESCE(p.merge_request_id, linked.merge_request_id), p.action
+             FROM agent_provenance p
+             LEFT JOIN LATERAL (
+                 SELECT candidate.merge_request_id FROM agent_provenance candidate
+                 JOIN merge_request mr ON mr.id = candidate.merge_request_id
+                 WHERE p.commit_sha IS NOT NULL AND candidate.repository_change_id = p.repository_change_id
+                   AND candidate.agent_task_id = p.agent_task_id AND candidate.repo_id = p.repo_id
+                   AND mr.target_repo_id = p.repo_id AND mr.source_branch = p.resource_ref
+                 ORDER BY candidate.created_at DESC, candidate.id DESC LIMIT 1
+             ) linked ON TRUE
+             WHERE p.repo_id = $1 AND p.repository_change_id = $2 ORDER BY p.created_at, p.id",
+        ).bind(execution.repo_id).bind(execution.repository_change_id).fetch_all(&self.db_pool).await
+            .map_err(|error| Error::Other(format!("failed to read product-process coding artifacts: {error}")))?
+            .into_iter().map(|row| ProductProcessArtifactEvidence {
+                id: row.0, task_id: row.1, commit_sha: row.2, merge_request_id: row.3, action: row.4,
+            }).collect();
+        let checks: Vec<ProductProcessCheckEvidence> = sqlx::query_as::<_, (Uuid, String, String, String, Option<String>, Option<String>)>(
+            "SELECT DISTINCT c.id, c.sha, c.context, c.status, c.conclusion, c.target_url
+             FROM mr_status_check c JOIN agent_provenance p ON p.repo_id = c.repo_id AND p.commit_sha = c.sha
+             WHERE p.repository_change_id = $1 ORDER BY c.id",
+        ).bind(execution.repository_change_id).fetch_all(&self.db_pool).await
+            .map_err(|error| Error::Other(format!("failed to read product-process check evidence: {error}")))?
+            .into_iter().map(|row| ProductProcessCheckEvidence {
+                id: row.0, sha: row.1, context: row.2, status: row.3, conclusion: row.4, target_url: row.5,
+            }).collect();
+        let dev_verifications: Vec<ProductProcessDevEvidence> = sqlx::query_as::<_, (Uuid, String, String, serde_json::Value, Option<serde_json::Value>, serde_json::Value)>(
+            "SELECT d.id, d.environment, d.status, d.desired_versions, d.actual_versions, d.evidence
+             FROM dev_verification_session d JOIN spec_execution_plan p ON p.id = d.execution_plan_id
+             JOIN repository_change rc ON rc.spec_change_id = p.spec_change_id AND rc.repo_id = d.repo_id
+             WHERE rc.id = $1 ORDER BY d.created_at, d.id",
+        ).bind(execution.repository_change_id).fetch_all(&self.db_pool).await
+            .map_err(|error| Error::Other(format!("failed to read product-process Dev evidence: {error}")))?
+            .into_iter().map(|row| ProductProcessDevEvidence {
+                id: row.0, environment: row.1, status: row.2, desired_versions: row.3, actual_versions: row.4, evidence: row.5,
+            }).collect();
+        let visits: Vec<(String, i32, i32, String, Option<String>, String, String, String, Option<String>, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT stage_id, visit_number, event_number, event_type, from_state, state, reason, source_kind, source_ref, occurred_at
+             FROM product_process_stage_visit WHERE execution_id = $1 ORDER BY stage_id, visit_number, event_number",
+        ).bind(execution.id).fetch_all(&self.db_pool).await
+            .map_err(|error| Error::Other(format!("failed to read product-process Delivery stage history: {error}")))?;
+        let mut stages = Vec::new();
+        for stage in execution.definition.get("stages").and_then(serde_json::Value::as_array).into_iter().flatten()
+            .filter(|stage| stage.get("track").and_then(serde_json::Value::as_str) == Some("delivery")) {
+            let stage_id = stage.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+            let adapter = stage.get("adapter").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+            let stage_visits: Vec<StoredProductProcessStageVisit> = visits.iter().filter(|row| row.0 == stage_id).map(|row| StoredProductProcessStageVisit {
+                visit_number: row.1, event_number: row.2, event_type: row.3.clone(), from_state: row.4.clone(), state: row.5.clone(),
+                reason: row.6.clone(), source_kind: row.7.clone(), source_ref: row.8.clone(), occurred_at: row.9,
+            }).collect();
+            let last = stage_visits.last();
+            let mut projection = StoredProductProcessDeliveryStage {
+                stage_id, adapter, state: last.map(|visit| visit.state.clone()).unwrap_or_else(|| "unknown".into()),
+                reason: last.map(|visit| visit.reason.clone()).unwrap_or_else(|| "no durable visit has been recorded".into()),
+                visits: stage_visits, tasks: Vec::new(), attempts: Vec::new(), checkpoints: Vec::new(),
+                artifacts: Vec::new(), checks: Vec::new(), dev_verifications: Vec::new(),
+            };
+            match projection.adapter.as_str() {
+                "task_plan" => projection.tasks = tasks.clone(),
+                "managed_coding_chain" => {
+                    projection.tasks = tasks.clone();
+                    projection.attempts = attempts.clone();
+                    projection.checkpoints = checkpoints.clone();
+                    projection.artifacts = artifacts.clone();
+                }
+                "checks" => { projection.artifacts = artifacts.clone(); projection.checks = checks.clone(); }
+                "dev_verification" => projection.dev_verifications = dev_verifications.clone(),
+                _ => {}
+            }
+            stages.push(projection);
+        }
+        Ok(stages)
     }
 
     async fn list_product_process_discovery_results(&self, execution_id: Uuid) -> Result<Vec<ProductProcessDiscoveryResult>> {

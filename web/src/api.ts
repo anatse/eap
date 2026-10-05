@@ -2874,6 +2874,49 @@ export interface ProductProcessExecution {
   started_by: string;
   created_at: string;
   discovery_results: ProductProcessDiscoveryResult[];
+  delivery_stages: ProductProcessDeliveryStage[];
+}
+
+export interface ProductProcessStageVisit {
+  visit_number: number;
+  event_number: number;
+  event_type: string;
+  from_state: string | null;
+  state: string;
+  reason: string;
+  source_kind: string;
+  source_ref: string | null;
+  occurred_at: string;
+}
+
+export interface ProductProcessDeliveryStage {
+  stage_id: string;
+  adapter: string;
+  state: string;
+  reason: string;
+  visits: ProductProcessStageVisit[];
+  tasks: { id: string; title: string; status: string }[];
+  attempts: {
+    id: string;
+    task_id: string;
+    parent_run_id: string | null;
+    status: string;
+    outcome: string | null;
+    summary: string | null;
+    failure_class: string | null;
+    created_at: string;
+  }[];
+  checkpoints: { id: string; run_id: string; task_id: string; state: string; manifest_hash: string; created_at: string }[];
+  artifacts: { id: string; task_id: string | null; commit_sha: string | null; merge_request_id: string | null; action: string }[];
+  checks: { id: string; sha: string; context: string; status: string; conclusion: string | null; target_url: string | null }[];
+  dev_verifications: {
+    id: string;
+    environment: string;
+    status: string;
+    desired_versions: unknown;
+    actual_versions: unknown;
+    evidence: unknown;
+  }[];
 }
 
 export type ProductProcessDiscoverySource =
