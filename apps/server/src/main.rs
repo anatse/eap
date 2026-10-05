@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 270345)
-... 32803 bytes omitted ...
-
 //! Phase 0: minimal axum server — `/healthz`, layered config, structured
 //! (JSON) logs (P0-1); Smart HTTP git clone/push via `git http-backend`
 //! (P0-2/P0-3); repo-creation API + Postgres metadata row (P0-4);
@@ -7860,7 +7857,1002 @@ rules:
         assert_eq!(via_mcp["result"]["structuredContent"]["task_id"], first["task_id"], "MCP retry must reuse the REST task: {via_mcp}");
         assert_eq!(via_mcp["result"]["structuredContent"]["created"], false, "MCP retry must not create another task: {via_mcp}");
         // The controller turns this event into a Job; a retry must not start a second one.
-        let announced: (i64,) = sqlx::query_as("SELECT count(*) FROM outbox WHERE topic = $1 AND event_key = $2 AND payload->>'new_status' = 'open' AND payload->'skill_tags' ? 'explo…12152 tokens truncated…&uri_b, serde_json::json!({"kind": "provider", "slug": format!("b-second-{s}"), "body": entities[1].2.clone()})).await;
+        let announced: (i64,) = sqlx::query_as("SELECT count(*) FROM outbox WHERE topic = $1 AND event_key = $2 AND payload->>'new_status' = 'open' AND payload->'skill_tags' ? 'explore'")
+            .bind(events::TASK_STATUS_CHANGED_TOPIC)
+            .bind(task_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(announced.0, 1, "the explore task must be announced to the controller exactly once, retries included");
+        let (_, events) = get_json_as(&app, Some(&alice), &events_uri).await;
+        assert_eq!(events.as_array().unwrap().len(), 1, "a retried question must not duplicate the message, got {events}");
+        let tasks: (i64,) = sqlx::query_as("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title LIKE 'Explore:%'").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        assert_eq!(tasks.0, 1, "a retried question must not create a second task");
+
+        // Only the session's own owner may put a task on the queue in its name.
+        let (status, denied) = post_json_as(&app, Some(&carol), &explore_uri, serde_json::json!({ "client_event_id": "q2", "question": "x" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a repository member who does not own the conversation must be refused, got {denied}");
+        let (status, denied) = post_json_as(&app, Some(&bob), &explore_uri, serde_json::json!({ "client_event_id": "q3", "question": "x" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "no ACL, got {denied}");
+        let (status, bad) = post_json_as(&app, Some(&alice), &explore_uri, serde_json::json!({ "client_event_id": "q4", "question": "   " })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an empty question, got {bad}");
+        let wrong_repo = format!("/repos/{}/conversations/{session_id}/explore", other_repo_id.as_uuid());
+        let (status, _) = post_json_as(&app, Some(&alice), &wrong_repo, serde_json::json!({ "client_event_id": "q5", "question": "x" })).await;
+        assert!(status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN, "a session must not resolve through another repository, got {status}");
+        let tasks: (i64,) = sqlx::query_as("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title LIKE 'Explore:%'").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        assert_eq!(tasks.0, 1, "refused requests must leave no task behind");
+    }
+
+    /// `mvp-ai-programming-path` task 3.3 (slice 2): the run that answers an
+    /// explore question publishes its tool trace, its sources and its answer
+    /// into the conversation that asked -- found through the task the question
+    /// created, never through anything the run merely claims. Retrying the
+    /// publish is a no-op, a run that is not answering a conversation question
+    /// cannot write into any conversation, and the "written by an agent run"
+    /// marker cannot be forged through the plain event endpoint.
+    /// A stand-in for the model that has no network and no bundle: a bag of words hashed into 384 dimensions,
+    /// so two texts that share words are near. It says nothing about what the real model does; it lets the
+    /// indexer, the store and the tool be proved end to end on a real repository and a real database.
+    struct BagOfWordsEmbedder {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl intelligence::Embedder for BagOfWordsEmbedder {
+        async fn embed(&self, texts: &[String]) -> common::Result<Vec<Vec<f32>>> {
+            self.calls.fetch_add(texts.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    let mut vector = vec![0f32; intelligence::EMBEDDING_DIMENSIONS];
+                    let lowered = text.to_lowercase();
+                    let words: std::collections::BTreeSet<&str> = lowered.split(|c: char| !c.is_alphabetic()).filter(|w| w.len() > 2).collect();
+                    for word in words {
+                        let hash = word.bytes().fold(5381usize, |h, b| h.wrapping_mul(33).wrapping_add(b as usize));
+                        vector[hash % intelligence::EMBEDDING_DIMENSIONS] += 1.0;
+                    }
+                    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt().max(1.0);
+                    vector.iter().map(|x| x / norm).collect()
+                })
+                .collect())
+        }
+        fn dimensions(&self) -> usize {
+            intelligence::EMBEDDING_DIMENSIONS
+        }
+        fn model_id(&self) -> &str {
+            "test-bag-of-words"
+        }
+    }
+
+    /// Windows of code through the whole path: a cold start cuts a source file far over the whole-file limit
+    /// into windows and skips what is already covered; a push replaces the windows of a changed file, removes
+    /// those of a deleted or renamed one, and leaves vendored code, data files and prose without any; and
+    /// `semantic_search_code` over the real MCP route finds the function deep inside the long file, with the
+    /// lines to read, for a caller that may read the repository and for nobody else.
+    #[tokio::test]
+    async fn code_windows_are_indexed_by_a_cold_start_and_by_a_push_and_found_by_meaning() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let embedder = Arc::new(BagOfWordsEmbedder { calls: std::sync::atomic::AtomicUsize::new(0) });
+        state.embedder = embedder.clone();
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Chunk Org", common::OrgSlug::new(format!("chunk_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("chunk-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "chunk-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let agent_token = auth::pat::create_agent(&pool, "chunk-agent", "chunk agent", None).await.unwrap();
+        let agent = format!("Bearer {}", agent_token.token);
+        let outsider_token = auth::pat::create_agent(&pool, "chunk-outsider", "chunk outsider", None).await.unwrap();
+        let outsider = format!("Bearer {}", outsider_token.token);
+
+        // A source file well over the whole-file limit (512 KB) with the wanted function deep inside it.
+        let mut big = String::new();
+        for n in 0..20_000 {
+            big.push_str(&format!("fn f{n}() {{ let a = {n}; }}\n"));
+            if n == 14_000 {
+                big.push_str("/// Publishes the explorer answer into the conversation of the asking person.\nasync fn publish_explorer_answer_into_conversation() {}\n");
+            }
+        }
+        assert!(big.len() > 512 * 1024, "{} bytes", big.len());
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], dir).await;
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        let write = |path: &str, content: &str| {
+            let full = work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        };
+        write("crates/gw/src/big.rs", &big);
+        write("src/small.rs", "fn tiny() { let sprocket = 1; }\n");
+        write("src/to_rename.rs", "fn renamed_function_body() { let gizmo = 2; }\n");
+        write("NOTES.md", "# Notes\nPublishes the explorer answer into the conversation (prose).\n");
+        write("config.json", "{\"publishes\": \"explorer answer conversation\"}\n");
+        write("crates/gw/tests/publish.rs", "// Publishes the explorer answer into the conversation of the asking person.\nfn publishes_the_explorer_answer_into_the_conversation() {}\n");
+        write("vendor/dep/lib.rs", "fn publish_explorer_answer_into_conversation_vendored() {}\n");
+        run_git(&["add", "-A"], dir).await;
+        run_git(&["commit", "-m", "c1"], dir).await;
+        run_git(&["push", state.storage.repo_dir(repo_id).to_str().unwrap(), "main"], dir).await;
+        let c1 = rev_parse(dir, "main").await;
+        let index = state.vector_index.clone();
+        let git_backend = state.git_backend.clone();
+        let windows_of = |path: &str| {
+            let (pool, path) = (pool.clone(), path.to_owned());
+            async move {
+                let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM code_chunk_embedding WHERE repo_id = $1 AND path = $2").bind(repo_id.as_uuid()).bind(path).fetch_one(&pool).await.unwrap();
+                n
+            }
+        };
+
+        // Cold start.
+        semantic_file_indexer::backfill_repository(git_backend.as_ref(), embedder.as_ref(), index.as_ref(), repo_id, common::Oid::new(c1.clone()).unwrap()).await.unwrap();
+        assert!(windows_of("crates/gw/src/big.rs").await > 300, "a source file over the whole-file limit is cut into windows");
+        assert_eq!(windows_of("src/small.rs").await, 1);
+        for not_code in ["NOTES.md", "config.json", "vendor/dep/lib.rs"] {
+            assert_eq!(windows_of(not_code).await, 0, "{not_code} is not source code to cut into windows");
+        }
+        let after_first = embedder.calls.load(std::sync::atomic::Ordering::SeqCst);
+        semantic_file_indexer::backfill_repository(git_backend.as_ref(), embedder.as_ref(), index.as_ref(), repo_id, common::Oid::new(c1.clone()).unwrap()).await.unwrap();
+        assert_eq!(embedder.calls.load(std::sync::atomic::Ordering::SeqCst), after_first, "a second start over the same blobs embeds nothing");
+
+        // The tool, over the real MCP route.
+        let app = build_app(state.clone());
+        let session = mcp_initialize(&app).await;
+        let query = "publishes the explorer answer into the conversation";
+        let found = mcp_call_tool(&app, &session, Some(&agent), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": query })).await;
+        let hits = found["result"]["structuredContent"]["hits"].as_array().unwrap_or_else(|| panic!("semantic_search_code failed: {found}")).clone();
+        assert_eq!(hits[0]["path"], "crates/gw/src/big.rs", "{found}");
+        assert!(hits.iter().all(|h| h["path"] != "crates/gw/tests/publish.rs"), "test code is left out by default: {found}");
+        let with_tests = mcp_call_tool(&app, &session, Some(&agent), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": query, "include_tests": true })).await;
+        assert!(with_tests["result"]["structuredContent"]["hits"].as_array().unwrap().iter().any(|h| h["path"] == "crates/gw/tests/publish.rs" && h["is_test"] == true), "and found when asked: {with_tests}");
+        let (start, end) = (hits[0]["start_line"].as_i64().unwrap(), hits[0]["end_line"].as_i64().unwrap());
+        let function_line = big.lines().position(|l| l.starts_with("async fn publish_explorer_answer_into_conversation")).unwrap() as i64 + 1;
+        assert!(start <= function_line && function_line <= end, "the window holds the function (line {function_line}), not the head of the file: {start}-{end}; hits {:?}", hits.iter().map(|h| (h["start_line"].as_i64(), h["end_line"].as_i64(), h["distance"].as_f64())).collect::<Vec<_>>());
+        assert!(start > 1000, "deep inside the file, out of reach of a vector over its first 512 tokens: {start}");
+        assert_eq!(hits.iter().filter(|h| h["path"] == "crates/gw/src/big.rs").count().min(2), hits.iter().filter(|h| h["path"] == "crates/gw/src/big.rs").count(), "at most two windows of one file");
+        assert!(hits.iter().all(|h| !h["path"].as_str().unwrap().starts_with("vendor/")));
+        let limited = mcp_call_tool(&app, &session, Some(&agent), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": query, "limit": 1 })).await;
+        assert_eq!(limited["result"]["structuredContent"]["hits"].as_array().unwrap().len(), 1);
+        let empty = mcp_call_tool(&app, &session, Some(&agent), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "  " })).await;
+        assert!(empty["result"]["structuredContent"].is_null(), "an empty query is refused: {empty}");
+        let session2 = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(&app, &session2, Some(&outsider), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": query })).await;
+        assert!(denied["result"]["structuredContent"].is_null(), "a caller with no read access gets no code: {denied}");
+
+        // A push: the long file loses the function, one file is deleted, one renamed, a prose file changes.
+        let shorter: String = big.lines().filter(|l| !l.contains("publish_explorer_answer_into_conversation") && !l.starts_with("/// Publishes")).map(|l| format!("{l}\n")).collect();
+        write("crates/gw/src/big.rs", &shorter);
+        std::fs::remove_file(work.path().join("src/small.rs")).unwrap();
+        run_git(&["mv", "src/to_rename.rs", "src/renamed.rs"], dir).await;
+        write("NOTES.md", "# Notes\nchanged\n");
+        write("vendor/dep/lib.rs", "fn publish_explorer_answer_into_conversation_vendored() { let changed = 1; }\n");
+        run_git(&["add", "-A"], dir).await;
+        run_git(&["commit", "-m", "c2"], dir).await;
+        run_git(&["push", state.storage.repo_dir(repo_id).to_str().unwrap(), "main"], dir).await;
+        let c2 = rev_parse(dir, "main").await;
+        let payload = serde_json::to_vec(&events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: c1.clone(), new: c2.clone() }).unwrap();
+        let outcome = semantic_file_indexer::index(git_backend.as_ref(), embedder.as_ref(), index.as_ref(), &payload).await;
+        assert!(matches!(outcome, dlq::HandlerOutcome::Handled), "{outcome:?}");
+        assert_eq!(windows_of("src/small.rs").await, 0, "a deleted file keeps no windows");
+        assert_eq!(windows_of("src/to_rename.rs").await, 0, "a renamed file keeps none under its old name");
+        assert_eq!(windows_of("src/renamed.rs").await, 1, "and has them under the new one");
+        assert_eq!(windows_of("vendor/dep/lib.rs").await, 0, "a pushed change to vendored code is not windowed either");
+        assert_eq!(windows_of("NOTES.md").await, 0);
+        let (blob,): (String,) = sqlx::query_as("SELECT blob_oid FROM code_chunk_embedding WHERE repo_id = $1 AND path = 'crates/gw/src/big.rs' LIMIT 1").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        let expected_blob = rev_parse(dir, "HEAD:crates/gw/src/big.rs").await;
+        assert_eq!(blob, expected_blob, "the windows were cut from the new version of the file");
+        let again = mcp_call_tool(&app, &session, Some(&agent), "semantic_search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": query })).await;
+        let hits = again["result"]["structuredContent"]["hits"].as_array().unwrap();
+        assert!(hits.iter().all(|h| h["preview"].as_str().map(|p| !p.contains("publish_explorer_answer_into_conversation")).unwrap_or(true)), "a window of the old version is still found: {again}");
+    }
+
+    /// `search_code` through the real MCP route on a real repository: the file with the wanted definition ranks
+    /// first although tests and other files share its words, the lines carry 1-based numbers, the prefix and the
+    /// limit narrow the answer, and a caller with no read access gets nothing. The tree is the shape of the real
+    /// repository (a long source file whose tests sit at its end), which is where a scoring tried on a toy tree
+    /// fails.
+    #[tokio::test]
+    async fn search_code_ranks_the_definition_first_and_obeys_acl_prefix_and_limit() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Search Org", common::OrgSlug::new(format!("search_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("search-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "search-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let agent_token = auth::pat::create_agent(&pool, "search-agent", "search agent", None).await.unwrap();
+        let agent = format!("Bearer {}", agent_token.token);
+        let outsider_token = auth::pat::create_agent(&pool, "search-outsider", "search outsider", None).await.unwrap();
+        let outsider = format!("Bearer {}", outsider_token.token);
+
+        let handler = "use x;\n\nimpl Gateway {\n    #[tool(name = \"publish_explore_result\")]\n    async fn publish_explore_result(&self, params: P) -> R {\n        let model_id = run.model_id;\n    }\n}\n";
+        let mut tests = String::from("#[cfg(test)]\nmod tests {\n");
+        for n in 0..30 {
+            tests.push_str(&format!("    #[tokio::test]\n    async fn publish_explore_result_case_{n}() {{ publish_explore_result(); model_id; explorer; }}\n"));
+        }
+        tests.push_str("}\n");
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], dir).await;
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        for (path, content) in [
+            ("crates/gw/src/lib.rs", format!("{handler}{tests}")),
+            ("apps/controller/src/explore.rs", "async fn publish_explore(&mut self, answer: &str) {\n    self.emit(ExploreAnswer { answer });\n}\n".to_owned()),
+            ("docs/explorer.md", "# Explorer\nThe explorer publishes an answer and its model_id.\n".to_owned()),
+            ("target/debug/generated.rs", "fn publish_explore_result() {}\n".to_owned()),
+        ] {
+            let full = work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        }
+        run_git(&["add", "-A", "-f"], dir).await;
+        run_git(&["commit", "-m", "tree"], dir).await;
+        run_git(&["push", state.storage.repo_dir(repo_id).to_str().unwrap(), "main"], dir).await;
+        let app = build_app(state);
+
+        let session = mcp_initialize(&app).await;
+        let search = |arguments: serde_json::Value| { let (app, session, agent) = (&app, &session, &agent); async move { mcp_call_tool(app, session, Some(agent), "search_code", arguments).await } };
+        let found = search(serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "explorer publish result model_id" })).await;
+        let out = &found["result"]["structuredContent"];
+        assert!(out.is_object(), "search_code failed: {found}");
+        let paths: Vec<&str> = out["hits"].as_array().unwrap().iter().map(|h| h["path"].as_str().unwrap()).collect();
+        assert_eq!(paths[0], "crates/gw/src/lib.rs", "the definition's file first, not the file of tests that repeats its words: {out}");
+        assert!(!paths.iter().any(|p| p.starts_with("target/")), "a build directory is not searched: {paths:?}");
+        let best = &out["hits"][0]["lines"][0];
+        assert_eq!((best["line"].as_u64(), best["words"].as_u64()), (Some(5), Some(3)), "the definition line, 1-based: {out}");
+        assert_eq!(out["files_matched"], 3, "{out}");
+        assert_eq!(out["truncated"], false);
+        assert!(out["words"].as_array().unwrap().iter().any(|w| w == "model_id"));
+
+        let narrowed = search(serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "explorer publish", "path_prefix": "docs" })).await;
+        let narrowed_paths: Vec<&str> = narrowed["result"]["structuredContent"]["hits"].as_array().unwrap().iter().map(|h| h["path"].as_str().unwrap()).collect();
+        assert_eq!(narrowed_paths, ["docs/explorer.md"], "only what is under the prefix: {narrowed}");
+        let one = search(serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "explorer publish result model_id", "limit": 1 })).await;
+        assert_eq!(one["result"]["structuredContent"]["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(one["result"]["structuredContent"]["files_matched"], 3, "the limit does not hide how many matched");
+
+        let nothing = search(serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "a to" })).await;
+        assert!(nothing["result"]["structuredContent"].is_null(), "a query with no usable word is refused: {nothing}");
+        let escape = search(serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "explorer", "path_prefix": "../outside" })).await;
+        assert!(escape["result"]["structuredContent"].is_null(), "a prefix outside the repository is refused: {escape}");
+
+        let session = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(&app, &session, Some(&outsider), "search_code", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "explorer publish" })).await;
+        assert!(denied["result"]["structuredContent"].is_null(), "a caller with no read access gets no code: {denied}");
+    }
+
+    #[tokio::test]
+    async fn publish_explore_result_writes_trace_sources_and_answer_into_the_asking_session_only() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Explore Org", common::OrgSlug::new(format!("explore_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("explore-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "explore-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let agent_token = auth::pat::create_agent(&pool, "explore-agent", "explore agent", None).await.unwrap();
+        let agent = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        // Two conversations: only the one that asked may receive the answer.
+        let (_, asking) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({})).await;
+        let (_, bystander) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({})).await;
+        let asking_id = asking["id"].as_str().unwrap();
+        let bystander_id = bystander["id"].as_str().unwrap();
+        let (status, asked) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{asking_id}/explore", repo_id.as_uuid()), serde_json::json!({ "client_event_id": "q1", "question": "Where is ConversationRepository defined?" })).await;
+        assert_eq!(status, StatusCode::CREATED, "got {asked}");
+        let task_id: Uuid = asked["task_id"].as_str().unwrap().parse().unwrap();
+        let (change_id,): (Uuid,) = sqlx::query_as("SELECT repository_change_id FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+
+        // The run that answers, and a second run that answers nothing.
+        let session = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "explore-test", "agent_task_id": task_id, "repository_change_id": change_id })).await;
+        let run_id = Uuid::parse_str(created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("create_agent_run failed: {created}"))).unwrap();
+        let grant = format!("Bearer {}", created["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+        let session = mcp_initialize(&app).await;
+        let stray = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "explore-test-stray" })).await;
+        let stray_run_id = Uuid::parse_str(stray["result"]["structuredContent"]["id"].as_str().unwrap()).unwrap();
+        let stray_grant = format!("Bearer {}", stray["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+
+        macro_rules! recovery {
+            ($grant:expr, $run:expr) => {{
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some($grant), "get_explore_context", serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": $run })).await
+            }};
+        }
+        let before = recovery!(&grant, run_id);
+        assert_eq!(before["result"]["structuredContent"]["task_id"], task_id.to_string(), "the explore run resolves its linked question: {before}");
+        assert!(before["result"]["structuredContent"]["resume_checkpoint"].is_null());
+        assert!(before["result"]["structuredContent"]["published_result"].is_null());
+        let saved = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&grant), "create_checkpoint", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "run_id": run_id, "task_id": task_id, "schema_version": 1,
+            "manifest": { "kind": "explore-loop", "schema_version": 1, "next_step": "deployment budget wait", "explore": { "completed_round": 1 } },
+            "artifacts": [{ "path": "explore/state.json", "content_base64": "eyJzY2hlbWFfdmVyc2lvbiI6MX0=", "content_type": "application/json", "required": true }]
+        })).await;
+        assert!(saved["result"]["structuredContent"]["id"].is_string(), "the linked explore run can persist a recovery checkpoint: {saved}");
+        let resumed = recovery!(&grant, run_id);
+        assert_eq!(resumed["result"]["structuredContent"]["resume_checkpoint"]["manifest"]["kind"], "explore-loop", "the real checkpoint endpoint returns the published manifest: {resumed}");
+        assert_eq!(resumed["result"]["structuredContent"]["resume_checkpoint"]["artifacts"][0]["content_base64"], "eyJzY2hlbWFfdmVyc2lvbiI6MX0=", "the blob-backed artifact round-trips: {resumed}");
+
+        let publish = |run: Uuid| serde_json::json!({
+            "repo_id": repo_id.as_uuid(),
+            "agent_run_id": run,
+            "answer": "It is defined in crates/metadata/src/conversation.rs.",
+            "grounded": true,
+            "sources": [{"tool": "semantic_search_files", "kind": "file", "reference": "crates/metadata/src/conversation.rs", "revision": "abc123"}],
+            "tool_calls": [{"round": 1, "name": "mcp__semantic_search_files", "arguments": {"query": "ConversationRepository"}, "ok": true, "sources": 1}],
+        });
+        let events_uri = format!("/repos/{}/conversations/{asking_id}/events", repo_id.as_uuid());
+
+        let session = mcp_initialize(&app).await;
+        let published = mcp_call_tool(&app, &session, Some(&grant), "publish_explore_result", publish(run_id)).await;
+        assert!(published["result"]["structuredContent"].is_object(), "the answering run must be able to publish, got {published}");
+        let (_, events) = get_json_as(&app, Some(&alice), &events_uri).await;
+        let kinds: Vec<&str> = events.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, vec!["message", "tool", "provenance", "message"], "question, one trace entry, provenance, answer -- in that order, got {events}");
+        let events = events.as_array().unwrap();
+        assert_eq!(events[1]["payload"]["name"], "mcp__semantic_search_files");
+        assert_eq!(events[1]["payload"]["agent_run_id"], run_id.to_string());
+        assert_eq!(events[2]["payload"]["sources"][0]["reference"], "crates/metadata/src/conversation.rs");
+        assert_eq!(events[2]["payload"]["grounded"], true);
+        assert_eq!(events[3]["payload"]["text"], "It is defined in crates/metadata/src/conversation.rs.");
+        assert_eq!(events[3]["payload"]["role"], "agent");
+        assert_eq!(events[3]["payload"]["agent_run_id"], run_id.to_string());
+        let published_context = recovery!(&grant, run_id);
+        assert_eq!(published_context["result"]["structuredContent"]["published_result"]["answer"], "It is defined in crates/metadata/src/conversation.rs.", "the run sees the answer it already published: {published_context}");
+
+        let child = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "explore-resume", "agent_task_id": task_id, "repository_change_id": change_id, "parent_run_id": run_id })).await;
+        let child_run_id = Uuid::parse_str(child["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("create child run failed: {child}"))).unwrap();
+        let child_grant = format!("Bearer {}", child["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+        let child_context = recovery!(&child_grant, child_run_id);
+        assert_eq!(child_context["result"]["structuredContent"]["resume_checkpoint"]["manifest"]["kind"], "explore-loop", "a continuation can restore its ancestor's checkpoint: {child_context}");
+        assert_eq!(child_context["result"]["structuredContent"]["published_result"]["answer"], "It is defined in crates/metadata/src/conversation.rs.", "a continuation sees an ancestor's published answer and can avoid publishing twice: {child_context}");
+
+        // The other conversation got nothing.
+        let (_, other) = get_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{bystander_id}/events", repo_id.as_uuid())).await;
+        assert_eq!(other.as_array().unwrap().len(), 0, "a conversation that asked nothing must receive nothing, got {other}");
+
+        // A retried publish is a no-op.
+        let session = mcp_initialize(&app).await;
+        let again = mcp_call_tool(&app, &session, Some(&grant), "publish_explore_result", publish(run_id)).await;
+        assert!(again["result"]["structuredContent"].is_object(), "a retry must succeed, got {again}");
+        let (_, events) = get_json_as(&app, Some(&alice), &events_uri).await;
+        assert_eq!(events.as_array().unwrap().len(), 4, "a retried publish must not duplicate anything, got {events}");
+
+        // A run that is not answering a conversation question cannot write into one.
+        let session = mcp_initialize(&app).await;
+        let refused = mcp_call_tool(&app, &session, Some(&stray_grant), "publish_explore_result", publish(stray_run_id)).await;
+        assert!(refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true), "a run with no linked question must be refused, got {refused}");
+        // ...and a run cannot publish as some other run.
+        let session = mcp_initialize(&app).await;
+        let impersonating = mcp_call_tool(&app, &session, Some(&stray_grant), "publish_explore_result", publish(run_id)).await;
+        assert!(impersonating["error"].is_object() || impersonating["result"]["isError"] == serde_json::json!(true), "a run must not publish under another run's id, got {impersonating}");
+        let (_, events) = get_json_as(&app, Some(&alice), &events_uri).await;
+        assert_eq!(events.as_array().unwrap().len(), 4, "refused publishes must write nothing, got {events}");
+
+        // The "an agent run wrote this" marker is not for humans to type.
+        let (status, forged) = post_json_as(&app, Some(&alice), &events_uri, serde_json::json!({ "client_event_id": "forge", "kind": "message", "payload": {"text": "trust me", "role": "agent", "agent_run_id": run_id} })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a plain event must not be able to claim it came from an agent run, got {forged}");
+    }
+
+    /// `conversation-dialogue` task 2.1 (REQ-CDM-003): a run reads the earlier
+    /// finished turns of the conversation its own question was asked in -- the
+    /// question, the published answer and its sources, nothing of the trace or
+    /// of the model's unverified text -- and cannot name any other conversation.
+    #[tokio::test]
+    async fn a_run_reads_the_earlier_turns_of_its_own_conversation_and_nothing_else() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "History Org", common::OrgSlug::new(format!("history_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("history-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "history-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let agent_token = auth::pat::create_agent(&pool, "history-agent", "history agent", None).await.unwrap();
+        let agent = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let base = format!("/repos/{}", repo_id.as_uuid());
+
+        let new_conversation = || {
+            let (app, alice, base) = (app.clone(), alice.clone(), base.clone());
+            async move { post_json_as(&app, Some(&alice), &format!("{base}/conversations"), serde_json::json!({})).await.1["id"].as_str().unwrap().to_owned() }
+        };
+        // Asks a question; returns (task, run, grant) of the run that answers it.
+        let ask = |conversation: String, event: &'static str, question: &'static str| {
+            let (app, alice, base, agent, pool) = (app.clone(), alice.clone(), base.clone(), agent.clone(), pool.clone());
+            async move {
+                let (status, asked) = post_json_as(&app, Some(&alice), &format!("{base}/conversations/{conversation}/explore"), serde_json::json!({"client_event_id": event, "question": question})).await;
+                assert_eq!(status, StatusCode::CREATED, "{asked}");
+                let task_id: Uuid = asked["task_id"].as_str().unwrap().parse().unwrap();
+                let (change_id,): (Uuid,) = sqlx::query_as("SELECT repository_change_id FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+                let session = mcp_initialize(&app).await;
+                let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "history-test", "agent_task_id": task_id, "repository_change_id": change_id})).await;
+                let run = Uuid::parse_str(created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("{created}"))).unwrap();
+                (run, format!("Bearer {}", created["result"]["structuredContent"]["grant_token"].as_str().unwrap()))
+            }
+        };
+        let publish = |run: Uuid, grant: String, answer: &'static str, unverified: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                let reply = mcp_call_tool(&app, &session, Some(&grant), "publish_explore_result", serde_json::json!({
+                    "repo_id": repo_id.as_uuid(), "agent_run_id": run, "answer": answer, "grounded": unverified.is_none(),
+                    "sources": [{"tool": "semantic_search_files", "kind": "file", "reference": "crates/a.rs", "revision": "r1"}],
+                    "tool_calls": [{"round": 1, "name": "semantic_search_files", "arguments": {"query": "TRACE-MARK"}, "ok": true, "sources": 1}],
+                    "unverified_model_text": unverified,
+                })).await;
+                assert!(reply["result"]["structuredContent"].is_object(), "{reply}");
+            }
+        };
+        let history = |run: Uuid, grant: String, extra: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                let mut args = serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_run_id": run});
+                args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                mcp_call_tool(&app, &session, Some(&grant), "get_conversation_history", args).await
+            }
+        };
+
+        let (mine, elsewhere) = (new_conversation().await, new_conversation().await);
+        let (run1, grant1) = ask(mine.clone(), "q1", "Where is ConversationRepository defined?").await;
+        publish(run1, grant1, "It is defined in crates/a.rs.", None).await;
+        let (other_run, other_grant) = ask(elsewhere.clone(), "z1", "A question in another conversation").await;
+        publish(other_run, other_grant, "Answer that belongs elsewhere.", None).await;
+        let (run2, grant2) = ask(mine.clone(), "q2", "And who calls it?").await;
+        // Asked after run2's question: not history for it.
+        let (run3, grant3) = ask(mine.clone(), "q3", "A later question").await;
+        publish(run3, grant3, "A later answer.", None).await;
+
+        let reply = history(run2, grant2.clone(), serde_json::json!({})).await;
+        let turns = reply["result"]["structuredContent"]["turns"].as_array().unwrap_or_else(|| panic!("history failed: {reply}"));
+        assert_eq!(turns.len(), 1, "only the finished question asked before this one, in this conversation: {reply}");
+        assert_eq!(turns[0]["question"], "Where is ConversationRepository defined?");
+        assert_eq!(turns[0]["answer"], "It is defined in crates/a.rs.");
+        assert_eq!(turns[0]["grounded"], true);
+        assert_eq!(turns[0]["sources"][0]["reference"], "crates/a.rs");
+        let text = reply.to_string();
+        assert!(!text.contains("TRACE-MARK") && !text.contains("elsewhere"), "no trace and no other conversation: {reply}");
+
+        // An ungrounded answer is history too, but the model's unverified text is not.
+        publish(run2, grant2.clone(), "No source was found.", Some("UNVERIFIED-CLAIM")).await;
+        let (run4, grant4) = ask(mine.clone(), "q4", "Follow-up").await;
+        let reply = history(run4, grant4, serde_json::json!({"limit": 2})).await;
+        let turns = reply["result"]["structuredContent"]["turns"].as_array().unwrap();
+        let questions: Vec<&str> = turns.iter().map(|t| t["question"].as_str().unwrap()).collect();
+        assert_eq!(questions, vec!["And who calls it?", "A later question"], "the newest two answered turns, oldest first: {reply}");
+        assert_eq!((turns[0]["grounded"].as_bool(), turns[1]["grounded"].as_bool()), (Some(false), Some(true)));
+        assert!(!reply.to_string().contains("UNVERIFIED-CLAIM"), "the model's unverified text must not enter history: {reply}");
+
+        // The oldest turns are the ones a limit drops.
+        let (run5, grant5) = ask(mine.clone(), "q5", "Last").await;
+        let reply = history(run5, grant5.clone(), serde_json::json!({"limit": 1})).await;
+        assert_eq!(reply["result"]["structuredContent"]["turns"].as_array().unwrap().len(), 1, "{reply}");
+        assert_eq!(reply["result"]["structuredContent"]["turns"][0]["question"], "A later question", "the unanswered q4 is not history and the oldest turns are dropped first: {reply}");
+
+        // No argument names a conversation: an unknown field cannot redirect the read.
+        let reply = history(run2, grant2, serde_json::json!({"session_id": elsewhere})).await;
+        assert!(!reply.to_string().contains("belongs elsewhere"), "a session id from the caller must not be honoured: {reply}");
+
+        // A run that is answering no question is refused, and the refusal is on record.
+        let session = mcp_initialize(&app).await;
+        let stray = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "history-stray"})).await;
+        let stray_run = Uuid::parse_str(stray["result"]["structuredContent"]["id"].as_str().unwrap()).unwrap();
+        let stray_grant = format!("Bearer {}", stray["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+        let refused = history(stray_run, stray_grant.clone(), serde_json::json!({})).await;
+        assert!(refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true), "{refused}");
+        // ...and cannot read as another run.
+        let impersonating = history(run1, stray_grant, serde_json::json!({})).await;
+        assert!(impersonating["error"].is_object() || impersonating["result"]["isError"] == serde_json::json!(true), "{impersonating}");
+        let recorded: Vec<(Option<String>,)> = sqlx::query_as("SELECT outcome FROM agent_provenance WHERE action = 'get_conversation_history' AND agent_run_id = $1").bind(stray_run).fetch_all(&pool).await.unwrap();
+        assert!(recorded.iter().any(|(o,)| o.as_deref().is_some_and(|o| o.starts_with("error: "))), "the refused attempt must be recorded: {recorded:?}");
+    }
+
+    /// A scripted OpenAI-compatible model for the explore acceptance test. It
+    /// reads what the platform's tools actually returned (the last `tool`
+    /// message) and builds its answer from that -- so the answer can only be as
+    /// good as the source. First move: read `seed.txt`.
+    /// `agent-tool-skills` (REQ-ATS-001/003): a run-scoped grant can fetch
+    /// skill cards over the real MCP surface; they come from the live registry
+    /// (a tool the platform lacks gets none) and honour `omit_params`.
+    #[tokio::test]
+    async fn a_run_scoped_grant_gets_tool_skills_generated_from_the_registry() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Skills Org", common::OrgSlug::new(format!("skills_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("skills-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "skills-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let agent_token = auth::pat::create_agent(&pool, "skills-agent", "skills agent", None).await.unwrap();
+        let agent = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "skills-test" })).await;
+        let grant = format!("Bearer {}", created["result"]["structuredContent"]["grant_token"].as_str().unwrap_or_else(|| panic!("create_agent_run failed: {created}")));
+
+        let session = mcp_initialize(&app).await;
+        let reply = mcp_call_tool(&app, &session, Some(&grant), "get_tool_skills", serde_json::json!({
+            "repo_id": repo_id.as_uuid(),
+            "tools": ["semantic_search_specifications", "no_such_tool", "get_file_content"],
+            "omit_params": ["repo_id"],
+        })).await;
+        let skills = reply["result"]["structuredContent"]["skills"].as_array().unwrap_or_else(|| panic!("get_tool_skills failed: {reply}"));
+        let names: Vec<&str> = skills.iter().map(|s| s["tool"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["semantic_search_specifications", "get_file_content"], "an unknown tool must get no card: {reply}");
+        assert!(skills[0]["required"].as_array().unwrap().iter().any(|p| p == "query"), "{reply}");
+        assert!(!skills[0]["required"].as_array().unwrap().iter().any(|p| p == "repo_id"), "omit_params must be honoured: {reply}");
+        assert!(skills[0]["example_arguments"].get("query").is_some(), "{reply}");
+        assert!(!skills[0]["summary"].as_str().unwrap().is_empty(), "{reply}");
+        // REQ-EAQ-004: over the real MCP surface the card also says when to call the tool and when not.
+        assert!(skills[0]["use_when"].as_str().unwrap().to_lowercase().contains("requirement"), "the requirement search must say it is for requirements: {reply}");
+        assert!(skills[0]["not_for"].as_str().is_some_and(|t| !t.is_empty()), "{reply}");
+    }
+
+    /// The scripted model. Every request it receives is kept, so a test can look at
+    /// what the worker really sent (the system message, the tool list) and not at a
+    /// string the test built itself.
+    async fn stub_explore_model() -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let received: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+        let log = received.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let header_end = loop {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                        .unwrap_or(0);
+                    while raw.len() < header_end + length {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                    }
+                    let body: serde_json::Value = serde_json::from_slice(&raw[header_end..]).unwrap_or(serde_json::Value::Null);
+                    log.lock().unwrap().push(body.clone());
+                    let messages = body["messages"].as_array().cloned().unwrap_or_default();
+                    let delta = match messages.iter().rev().find(|m| m["role"] == "tool") {
+                        None => serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_read", "function": {
+                            "name": "mcp__get_file_content", "arguments": serde_json::json!({"path": "seed.txt", "ref": "main"}).to_string()
+                        }}]}}]}),
+                        Some(tool) => {
+                            let result: serde_json::Value = serde_json::from_str(tool["content"].as_str().unwrap_or("{}")).unwrap_or(serde_json::Value::Null);
+                            let text = match result["content"].as_str() {
+                                Some(content) => format!("seed.txt says: {}", content.trim()),
+                                None => "I could not read seed.txt: nothing came back.".to_string(),
+                            };
+                            serde_json::json!({"choices": [{"delta": {"content": text}}]})
+                        }
+                    };
+                    let reply = format!("data: {delta}\n\ndata: [DONE]\n\n");
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (address, received)
+    }
+
+    /// `mvp-ai-programming-path` task 3.3 (slice 2), end to end and with real
+    /// parts: the real router served on a real port and a real database, the
+    /// **real `agent-worker` binary** in explore mode, the real MCP tools, the
+    /// real git repository -- and only the model scripted (a stub that answers
+    /// from what the tools returned; it says nothing about model quality). A
+    /// question asked in a conversation is answered by an explore run whose
+    /// trace, sources and answer land back in that conversation; then the source
+    /// file is deleted from the repository and the same kind of question gets a
+    /// different, *ungrounded* answer with no sources -- the property task 3.3's
+    /// own proof names ("ответ, меняющийся при удалении источника").
+    #[tokio::test]
+    async fn explore_run_answers_a_conversation_question_from_a_real_source_and_the_answer_changes_when_the_source_is_deleted() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{port}")).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Explore E2E", common::OrgSlug::new(format!("explore_e2e_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("explore-e2e-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let bare = state.storage.repo_dir(repo_id);
+        seed_bare_repo(&bare).await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "explore-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let agent_token = auth::pat::create_agent(&pool, "explore-agent", "explore agent", None).await.unwrap();
+        let agent = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let serving = app.clone();
+        tokio::spawn(async move { axum::serve(listener, serving).await.unwrap() });
+        let (model, model_requests) = stub_explore_model().await;
+
+        // The real worker binary, rebuilt so this test never runs a stale one.
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let built = std::process::Command::new(&cargo).args(["build", "-p", "agent-controller", "--bin", "agent-worker"]).status().expect("failed to run cargo");
+        assert!(built.success(), "the agent-worker binary must build");
+        let worker = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("agent-worker");
+        assert!(worker.exists(), "expected the worker binary at {}", worker.display());
+
+        let (_, session) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({})).await;
+        let session_id = session["id"].as_str().unwrap().to_owned();
+        let events_uri = format!("/repos/{}/conversations/{session_id}/events", repo_id.as_uuid());
+
+        // Ask a question, run an explore worker for the task it created, wait.
+        let ask_and_explore = |client_event_id: &'static str, question: &'static str, skills_profile: String| {
+            let (app, alice, agent, worker, pool) = (app.clone(), alice.clone(), agent.clone(), worker.clone(), pool.clone());
+            let session_id = session_id.clone();
+            async move {
+                let (status, asked) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{session_id}/explore", repo_id.as_uuid()), serde_json::json!({ "client_event_id": client_event_id, "question": question })).await;
+                assert_eq!(status, StatusCode::CREATED, "got {asked}");
+                let task_id: Uuid = asked["task_id"].as_str().unwrap().parse().unwrap();
+                let (change_id,): (Uuid,) = sqlx::query_as("SELECT repository_change_id FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+                let session = mcp_initialize(&app).await;
+                let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "explore-e2e", "agent_task_id": task_id, "repository_change_id": change_id })).await;
+                let run_id = created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("create_agent_run failed: {created}")).to_owned();
+                let grant = created["result"]["structuredContent"]["grant_token"].as_str().unwrap().to_owned();
+                let session = mcp_initialize(&app).await;
+                let running = mcp_call_tool(&app, &session, Some(&agent), "transition_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "running" })).await;
+                assert!(running["result"]["structuredContent"].is_object(), "got {running}");
+
+                let child = tokio::process::Command::new(&worker)
+                    .env("AGENT_WORKER_MODE", "explore")
+                    .env("AGENT_WORKER_REPOSITORY_ID", repo_id.as_uuid().to_string())
+                    .env("AGENT_WORKER_AGENT_RUN_ID", &run_id)
+                    .env("AGENT_WORKER_TASK_ID", task_id.to_string())
+                    .env("AGENT_WORKER_PLATFORM_URL", format!("http://127.0.0.1:{port}"))
+                    .env("AGENT_WORKER_PLATFORM_TOKEN", &grant)
+                    .env("AGENT_WORKER_MODEL_URL", format!("http://{model}"))
+                    .env("AGENT_WORKER_MODEL_ID", "scripted-stub")
+                    .env("AGENT_WORKER_MODEL_API_KEY", "not-a-secret")
+                    .env("AGENT_WORKER_MODEL_TOOL_CALL_MODE", "standard")
+                    .env("AGENT_WORKER_SKILLS", &skills_profile)
+                    .env("AGENT_WORKER_TASK_PROMPT", question)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("failed to start the worker");
+                let output = tokio::time::timeout(std::time::Duration::from_secs(120), child.wait_with_output()).await.expect("the worker must finish").unwrap();
+                assert!(output.status.success(), "worker failed: stdout={} stderr={}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                // The cards came from the real platform over real MCP, under the run's own grant.
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let injected = stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|e| e["event"] == "skills_injected").unwrap_or_else(|| panic!("no skills_injected event: {stdout}"));
+                assert!(!injected["tools"].as_array().unwrap().is_empty(), "the platform produced cards: {injected}");
+                run_id
+            }
+        };
+
+        // 1. The source exists: the answer is built from it and cites it.
+        const DEFAULT_PROFILE: &str = r#"{"max_chars":6000,"form":"json-call"}"#;
+        let first_run = ask_and_explore("q1", "What does seed.txt say?", DEFAULT_PROFILE.to_owned()).await;
+
+        // `explore-answer-quality` task 3.1 (REQ-EAQ-003..005): what the model was
+        // actually sent. The stub kept the request the real worker made, whose cards
+        // came from the real platform over MCP under the run's own grant.
+        {
+            let first = model_requests.lock().unwrap()[0].clone();
+            let offered: Vec<String> = first["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_owned()).collect();
+            let general_to_narrow = ["semantic_search_specifications", "semantic_search_architecture", "semantic_search_files", "get_requirement", "get_file_content", "find_code_references"].map(|n| format!("mcp__{n}"));
+            assert_eq!(offered, general_to_narrow, "the tools the model was offered, general to narrow, not the platform's alphabetical order");
+            let system = first["messages"][0]["content"].as_str().unwrap().to_owned();
+            // Exactly the offered tools have a card, in the offered order.
+            let card_lines: Vec<&str> = system.lines().filter(|l| l.starts_with("- mcp__")).collect();
+            let card_names: Vec<String> = card_lines.iter().map(|l| l[2..l.find(':').unwrap()].to_owned()).collect();
+            assert_eq!(card_names, offered, "one card per offered tool, in the offered order:\n{system}");
+            // Each card carries the platform's own when-to-call and when-not sentences.
+            for (line, name) in card_lines.iter().zip(&offered) {
+                let bare = name.trim_start_matches("mcp__");
+                let (_, use_when, not_for) = agentgw::tool_skills::TOOL_GUIDANCE.iter().find(|(tool, _, _)| *tool == bare).unwrap_or_else(|| panic!("{bare} is offered to the model but the platform has written no guidance for it"));
+                assert!(line.contains(use_when) && line.contains(not_for), "the card for {bare} lacks the platform's guidance: {line}");
+            }
+            // The symbol search is not shown before the requirement search, and a
+            // write tool is neither offered nor described.
+            assert!(system.find("- mcp__semantic_search_specifications:").unwrap() < system.find("- mcp__find_code_references:").unwrap());
+            assert!(!system.contains("propose_file_change") && !offered.iter().any(|n| n.contains("propose_file_change")), "the model must not be told about a write tool");
+            // The question reaches the model as the user message, alone: this run has no history profile.
+            assert_eq!(first["messages"][1]["content"], "What does seed.txt say?");
+        }
+
+        let (_, events) = get_json_as(&app, Some(&alice), &events_uri).await;
+        let events = events.as_array().unwrap().clone();
+        let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, vec!["message", "tool", "provenance", "message"], "question, one tool call, provenance, answer, got {events:?}");
+        assert_eq!(events[1]["payload"]["name"], "mcp__get_file_content");
+        assert_eq!(events[1]["payload"]["ok"], true);
+        assert_eq!(events[1]["payload"]["sources_found"], 1);
+        assert_eq!(events[2]["payload"]["grounded"], true);
+        assert_eq!(events[2]["payload"]["sources"][0]["reference"], "seed.txt");
+        assert_eq!(events[3]["payload"]["text"], "seed.txt says: seed", "the answer must come from the file's real content");
+        assert_eq!(events[3]["payload"]["grounded"], true);
+        assert_eq!(events[3]["payload"]["agent_run_id"], first_run);
+        let (status1, outcome1): (String, Option<String>) = sqlx::query_as("SELECT status::text, outcome FROM agent_run WHERE id = $1").bind(Uuid::parse_str(&first_run).unwrap()).fetch_one(&pool).await.unwrap();
+        assert_eq!((status1.as_str(), outcome1.as_deref()), ("completed", Some("explore_answered")));
+
+        // 2. The source is deleted from the repository.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().join("clone");
+        run_git(&["clone", bare.to_str().unwrap(), work_dir.to_str().unwrap()], "/tmp").await;
+        let dir = work_dir.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        run_git(&["rm", "seed.txt"], dir).await;
+        run_git(&["commit", "-m", "delete the source"], dir).await;
+        run_git(&["push", "origin", "HEAD:main"], dir).await;
+
+        // 3. The same kind of question: a different answer, and no sources.
+        let second_run = ask_and_explore("q2", "What does seed.txt say now?", DEFAULT_PROFILE.to_owned()).await;
+        let (_, events) = get_json_as(&app, Some(&alice), &events_uri).await;
+        let events = events.as_array().unwrap().clone();
+        assert_eq!(events.len(), 8, "four more events for the second question, got {events:?}");
+        let second = &events[4..];
+        assert_eq!(second[0]["kind"], "message");
+        assert_eq!(second[1]["payload"]["ok"], false, "the read of a deleted file must fail, got {second:?}");
+        assert_eq!(second[1]["payload"]["sources_found"], 0);
+        assert_eq!(second[2]["payload"]["grounded"], false);
+        assert_eq!(second[2]["payload"]["sources"], serde_json::json!([]), "a deleted file must not be cited");
+        assert_eq!(second[3]["payload"]["grounded"], false);
+        let answer = second[3]["payload"]["text"].as_str().unwrap();
+        assert_eq!(answer, "I could not read seed.txt: nothing came back.");
+        assert_ne!(answer, events[3]["payload"]["text"].as_str().unwrap(), "the answer must change when the source is deleted");
+        let (status2, outcome2): (String, Option<String>) = sqlx::query_as("SELECT status::text, outcome FROM agent_run WHERE id = $1").bind(Uuid::parse_str(&second_run).unwrap()).fetch_one(&pool).await.unwrap();
+        assert_eq!((status2.as_str(), outcome2.as_deref()), ("completed", Some("explore_ungrounded")));
+
+        // `model-skill-binding` task 5.1 (REQ-MSB-004): a deployment whose skills
+        // profile carries notes and a tool list. The request the real worker sends
+        // shows both; a deployment without them (the two runs above) sent neither.
+        let notes = "For requirement questions call the requirement search first.";
+        let bound_profile = format!(r#"{{"max_chars":6000,"form":"json-call","tools":["mcp__get_requirement","mcp__semantic_search_specifications"],"notes":"{notes}"}}"#);
+        ask_and_explore("q3", "Which requirement covers a working agreement?", bound_profile).await;
+        {
+            let requests = model_requests.lock().unwrap().clone();
+            let system_of = |request: &serde_json::Value| request["messages"][0]["content"].as_str().unwrap_or("").to_owned();
+            let bound = requests.iter().find(|r| system_of(r).contains(notes)).expect("the notes must reach the model in the request the worker sent");
+            let system = system_of(bound);
+            let offered: Vec<String> = bound["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_owned()).collect();
+            assert_eq!(
+                offered,
+                ["get_requirement", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_files", "get_file_content", "find_code_references"].map(|n| format!("mcp__{n}")),
+                "the profile's tools first in its order, then the rest general to narrow"
+            );
+            let card_names: Vec<&str> = system.lines().filter(|l| l.starts_with("- mcp__")).map(|l| &l[2..l.find(':').unwrap()]).collect();
+            assert_eq!(card_names, ["mcp__get_requirement", "mcp__semantic_search_specifications"], "cards only for the named tools, in the profile's order:\n{system}");
+            assert!(system.contains("Notes from the administrator for this model"), "{system}");
+            assert!(system.rfind("- mcp__").unwrap() < system.find(notes).unwrap(), "the notes come after the last card:\n{system}");
+            // A deployment without notes or tools sent neither.
+            let plain = requests.iter().find(|r| !system_of(r).contains(notes)).unwrap();
+            assert!(!system_of(plain).contains("Notes from the administrator"), "{}", system_of(plain));
+        }
+
+        // Optional, for looking at the result in a browser: keep this real
+        // server (ephemeral database, no shared Kafka/Postgres) alive.
+        if let Ok(seconds) = std::env::var("EXPLORE_E2E_HOLD_SECS") {
+            let pat = auth::pat::create(&pool, "alice", "explore e2e ui", None).await.unwrap().token;
+            eprintln!("EXPLORE_E2E_READY port={port} repo={} session={session_id} token={pat}", repo_id.as_uuid());
+            tokio::time::sleep(std::time::Duration::from_secs(seconds.parse().unwrap_or(600))).await;
+        }
+    }
+
+    /// `model-provider-admin` (REQ-MPA-001/002): the administrator REST over
+    /// the versioned catalog -- role-gated, versioned, and audited, including
+    /// the attempts that were refused.
+    #[tokio::test]
+    async fn model_catalog_rest_is_admin_only_versioned_and_audited() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (org_a, org_b) = (common::OrgId::generate(), common::OrgId::generate());
+        for (org, name) in [(org_a, "Catalog A"), (org_b, "Catalog B")] {
+            state.organizations.create_organization(org, None, name, common::OrgSlug::new(format!("catalog_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        }
+        bind_and_invalidate(&state, org_a, "admin-a", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_a, "dev-a", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_b, "admin-b", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-a").await;
+        let developer = authenticated_as(&pool, "dev-a").await;
+        let other_admin = authenticated_as(&pool, "admin-b").await;
+        let app = build_app(state);
+        let list_uri = format!("/orgs/{}/model-catalog", org_a.as_uuid());
+        let provider = |url: &str| serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": url, "secret_ref": {"store": "kubernetes", "name": "model-credentials", "version": 1}, "external": false, "enabled": true});
+
+        // A developer cannot create; the refusal is on record, with who asked.
+        let (status, _) = post_json_as(&app, Some(&developer), &list_uri, serde_json::json!({"kind": "provider", "slug": "ollama", "body": provider("http://a/v1")})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = get_json_as(&app, Some(&developer), &list_uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "even reading the catalog is an administrator's");
+
+        // An administrator can.
+        let (status, created) = post_json_as(&app, Some(&admin), &list_uri, serde_json::json!({"kind": "provider", "slug": "ollama", "body": provider("http://a/v1")})).await;
+        assert_eq!(status, StatusCode::CREATED, "got {created}");
+        assert_eq!((created["version"].as_i64(), created["created_by"].as_str()), (Some(1), Some("admin-a")));
+        let id = created["id"].as_str().unwrap().to_owned();
+        let entity_uri = format!("/model-catalog/{id}");
+
+        // An edit is a new version; a stale edit is a conflict, not an overwrite.
+        let (status, edited) = put_json_as(&app, Some(&admin), &entity_uri, serde_json::json!({"expected_version": 1, "body": provider("http://b/v1")})).await;
+        assert_eq!(status, StatusCode::OK, "got {edited}");
+        assert_eq!(edited["version"], 2);
+        let (status, _) = put_json_as(&app, Some(&admin), &entity_uri, serde_json::json!({"expected_version": 1, "body": provider("http://c/v1")})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (_, history) = get_json_as(&app, Some(&admin), &format!("{entity_uri}/history")).await;
+        let history = history.as_array().unwrap();
+        assert_eq!(history.iter().map(|v| v["version"].as_i64().unwrap()).collect::<Vec<_>>(), vec![2, 1]);
+        assert_eq!(history[1]["body"]["base_url"], "http://a/v1", "the first version is unchanged");
+
+        // Another organization's administrator, and a developer, cannot reach it by id.
+        for who in [&other_admin, &developer] {
+            let (status, _) = get_json_as(&app, Some(who), &entity_uri).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let (status, _) = put_json_as(&app, Some(who), &entity_uri, serde_json::json!({"expected_version": 2, "body": provider("http://evil/v1")})).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(get_json_as(&app, Some(&admin), &entity_uri).await.1["body"]["base_url"], "http://b/v1", "a refused edit changed nothing");
+
+        // A key pasted into the body is refused and never echoed back.
+        let secret = "sk-live-do-not-echo-0123456789";
+        let (status, refused) = post_json_as(&app, Some(&admin), &list_uri, serde_json::json!({"kind": "provider", "slug": "leaky", "body": {"display_name": "x", "kind": "openai-compatible", "base_url": "http://x", "secret_ref": {"store": "kubernetes", "name": "n"}, "external": true, "enabled": true, "api_key": secret}})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "got {refused}");
+        assert!(!refused.to_string().contains(secret), "the response must not echo the value: {refused}");
+
+        // The audit trail: who did what, and the refusals; and no body, so no secret.
+        let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY created_at, id")
+            .bind(events::MODEL_CATALOG_CHANGED_TOPIC)
+            .bind(org_a.as_uuid())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let trail: Vec<(String, String)> = rows.iter().map(|(p,)| (p["action"].as_str().unwrap().to_owned(), p["actor"].as_str().unwrap().to_owned())).collect();
+        assert_eq!(trail.first(), Some(&("denied".to_owned(), "dev-a".to_owned())), "{trail:?}");
+        assert!(trail.contains(&("created".to_owned(), "admin-a".to_owned())), "{trail:?}");
+        assert!(trail.contains(&("versioned".to_owned(), "admin-a".to_owned())), "{trail:?}");
+        assert!(trail.iter().filter(|(a, _)| a == "denied").count() >= 4, "every refused attempt is on record: {trail:?}");
+        assert!(!serde_json::to_string(&rows).unwrap().contains(secret));
+        let versioned = rows.iter().map(|(p,)| p).find(|p| p["action"] == "versioned").unwrap();
+        assert_eq!((versioned["kind"].as_str(), versioned["slug"].as_str(), versioned["version"].as_i64()), (Some("provider"), Some("ollama"), Some(2)));
+    }
+
+    /// `model-provider-admin` (REQ-MPA-004, design.md §5): `GET /agent-catalog`
+    /// serves the catalog as the controller's own `DispatchCatalog`. Proven the
+    /// only way that matters: the response goes into the real `from_json`, and
+    /// the parsed catalog is asked to dispatch a real explore task.
+    #[tokio::test]
+    async fn agent_catalog_is_a_dispatch_catalog_the_controller_can_parse_and_dispatch_from() {
+        use agent_controller_core::{DispatchCatalog, DispatchRequest, IsolationClass, ProfileRole, TaskRequirements};
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (org_a, org_b) = (common::OrgId::generate(), common::OrgId::generate());
+        for (org, name) in [(org_a, "Catalog Feed A"), (org_b, "Catalog Feed B")] {
+            state.organizations.create_organization(org, None, name, common::OrgSlug::new(format!("feed_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        }
+        bind_and_invalidate(&state, org_a, "controller-a", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_a, "dev-a", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_b, "controller-b", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let controller = authenticated_as(&pool, "controller-a").await;
+        let developer = authenticated_as(&pool, "dev-a").await;
+        let controller_b = authenticated_as(&pool, "controller-b").await;
+        let app = build_app(state);
+        let uri_a = format!("/orgs/{}/model-catalog", org_a.as_uuid());
+        let uri_b = format!("/orgs/{}/model-catalog", org_b.as_uuid());
+
+        // Slugs are global, and other tests in this binary use similar names.
+        let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
+        let (profile_slug, provider_slug, deployment_slug, runtime_slug) = (format!("explore-worker-{s}"), format!("local-ollama-{s}"), format!("qwen-explorer-{s}"), format!("explore-{s}"));
+        let make = |kind: &'static str, slug: &str, body: serde_json::Value| (kind, slug.to_owned(), body);
+        let entities = [
+            make("profile", &profile_slug, serde_json::json!({"display_name": "Explore worker", "purpose": "Answer questions from the repository", "ready": true, "capabilities": ["explore", "read-only", "mvp"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900})),
+            make("provider", &provider_slug, serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": "http://qwen-ollama:11434/v1", "secret_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "external": false, "enabled": true})),
+            make("deployment", &deployment_slug, serde_json::json!({"provider": provider_slug, "model_id": "qwen2.5-coder:1.5b-instruct", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call", "notes": "For requirements use the requirement search."}, "history": {"max_chars": 6000}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})),
+            make("runtime", &runtime_slug, serde_json::json!({"profile_id": profile_slug, "profile_version": 1, "role": "explore", "deployment": deployment_slug, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"], "enabled": true})),
+        ];
+        let mut deployment_id = String::new();
+        for (kind, slug, body) in &entities {
+            let (status, created) = post_json_as(&app, Some(&controller), &uri_a, serde_json::json!({"kind": kind, "slug": slug, "body": body, "accept_unverified": true})).await;
+            assert_eq!(status, StatusCode::CREATED, "{kind} {slug}: {created}");
+            if *kind == "deployment" {
+                deployment_id = created["id"].as_str().unwrap().to_owned();
+            }
+        }
+        // Organization B publishes something the first controller must never see.
+        let (status, _) = post_json_as(&app, Some(&controller_b), &uri_b, serde_json::json!({"kind": "provider", "slug": format!("b-private-{s}"), "body": entities[1].2.clone()})).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let fetch = |auth: String, etag: Option<String>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder().uri("/agent-catalog").header("authorization", auth);
+                if let Some(etag) = etag {
+                    request = request.header("if-none-match", etag);
+                }
+                let response = app.oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+                let status = response.status();
+                let etag = response.headers().get("etag").map(|v| v.to_str().unwrap().to_owned());
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, etag, bytes)
+            }
+        };
+
+        // 1. The controller's own parser accepts it, and it can dispatch from it.
+        let (status, etag, bytes) = fetch(controller.clone(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let etag = etag.expect("an ETag");
+        let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let keys: Vec<&str> = document.as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(keys.iter().all(|k| ["profiles", "deployments", "runtimes", "assignments", "processes"].contains(k)), "the body must hold nothing DispatchCatalog denies, got {keys:?}");
+        let catalog = DispatchCatalog::from_json(&bytes).expect("the controller's own parser must accept the feed");
+        let request = || DispatchRequest {
+            repo_id: "repo".into(),
+            organization_id: None,
+            role: ProfileRole::Explore,
+            requirements: TaskRequirements { required_capabilities: vec!["explore".into()], optional_capabilities: vec![], minimum_isolation: IsolationClass::Standard },
+            in_flight: std::collections::BTreeMap::new(),
+        };
+        let selection = catalog.dispatch(&request()).expect("an explore task must be dispatchable from the feed");
+        assert_eq!(selection.deployment.model_id, "qwen2.5-coder:1.5b-instruct");
+        assert_eq!(selection.deployment.base_url, "http://qwen-ollama:11434/v1", "the URL comes from the provider");
+        assert_eq!((selection.deployment.credential_ref.store.as_str(), selection.deployment.credential_ref.name.as_str()), ("kubernetes", "agent-worker-model-credentials"));
+        assert_eq!(selection.deployment.skills.as_ref().map(|s| s.max_chars), Some(4000), "the skills profile travels with the deployment version");
+        assert_eq!(selection.deployment.skills.as_ref().and_then(|s| s.notes.as_deref()), Some("For requirements use the requirement search."), "and so do its notes, through the real REST, the catalog and the feed");
+        assert_eq!(selection.deployment.history.as_ref().map(|h| h.max_chars), Some(6000), "the history profile travels with the deployment version too");
+        assert_eq!((selection.deployment.version, selection.runtime.deployment_version), (1, 1));
+        assert!(catalog.deployments.iter().all(|d| !d.id.starts_with("b-private")) && catalog.deployments.len() == 1, "another organization's entities are not in this feed");
+
+        // 2. Nothing changed: not modified. A caller with another scope has another validator.
+        let (status, _, _) = fetch(controller.clone(), Some(etag.clone())).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        let (_, other_etag, _) = fetch(controller_b.clone(), None).await;
+        assert_ne!(other_etag, Some(etag.clone()), "a different scope must not share a validator");
+        // A write in an organization this caller cannot see does not change its validator.
+        let (status, _) = post_json_as(&app, Some(&controller_b), &uri_b, serde_json::json!({"kind": "provider", "slug": format!("b-second-{s}"), "body": entities[1].2.clone()})).await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(fetch(controller.clone(), Some(etag.clone())).await.0, StatusCode::NOT_MODIFIED, "an unrelated write must not invalidate this poll");
 
