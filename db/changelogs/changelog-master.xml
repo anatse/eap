@@ -194,4 +194,5 @@
     <include file="0177-product-process-execution.sql" relativeToChangelogFile="true"/>
     <include file="0178-product-process-discovery-result.sql" relativeToChangelogFile="true"/>
     <include file="0179-product-process-delivery-visits.sql" relativeToChangelogFile="true"/>
+    <include file="0180-product-process-pause.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

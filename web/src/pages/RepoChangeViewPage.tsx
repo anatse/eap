@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
-import { acceptChange, getChangeView, getConversationSession, getProductProcesses, listProductProcessExecutions, startProductProcessExecution, type ChangeViewInfo, type ProductProcessDefinition, type ProductProcessExecution } from "@/api";
+import { acceptChange, attachTaskToProductProcessExecution, commandProductProcessExecution, getChangeView, getConversationSession, getProductProcesses, listProductProcessExecutions, startProductProcessExecution, type ChangeViewInfo, type ProductProcessDefinition, type ProductProcessExecution } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -44,6 +44,7 @@ export function RepoChangeViewPage() {
   const [accepting, setAccepting] = useState(false);
   const [startingSlug, setStartingSlug] = useState<string | null>(null);
   const [processMessage, setProcessMessage] = useState<string | null>(null);
+  const [commandingId, setCommandingId] = useState<string | null>(null);
   const launchKeys = useRef<Record<string, string>>({});
 
   useEffect(() => {
@@ -53,6 +54,12 @@ export function RepoChangeViewPage() {
     void getProductProcesses(repoId).then(setProcesses).catch((reason: unknown) => setProcessMessage(String(reason)));
     void listProductProcessExecutions(repoId, changeId).then(setExecutions).catch((reason: unknown) => setProcessMessage(String(reason)));
   }, [repoId, changeId]);
+
+  useEffect(() => {
+    if (!executions.some((execution) => execution.status === "pausing")) return;
+    const timer = window.setInterval(() => void listProductProcessExecutions(repoId, changeId).then(setExecutions).catch((reason: unknown) => setProcessMessage(String(reason))), 1500);
+    return () => window.clearInterval(timer);
+  }, [repoId, changeId, executions]);
 
   if (error) {
     return <main className="mx-auto max-w-5xl p-6"><Alert variant="destructive"><AlertTitle>Не удалось загрузить change</AlertTitle><AlertDescription>{error}</AlertDescription></Alert></main>;
@@ -99,6 +106,39 @@ export function RepoChangeViewPage() {
     }
   };
 
+  const commandExecution = async (execution: ProductProcessExecution, action: "pause" | "resume") => {
+    setCommandingId(execution.id);
+    setProcessMessage(null);
+    try {
+      const updated = await commandProductProcessExecution(repoId, changeId, execution.id, {
+        action,
+        idempotency_key: crypto.randomUUID(),
+        expected_revision: execution.revision,
+        reason: action === "pause" ? "Пауза запрошена из просмотрщика" : "Продолжение запрошено из просмотрщика",
+      });
+      setExecutions((current) => current.map((item) => item.id === updated.id ? updated : item));
+    } catch (reason) {
+      setProcessMessage(String(reason));
+    } finally {
+      setCommandingId(null);
+    }
+  };
+
+  const attachTask = async (taskId: string, executionId: string) => {
+    setCommandingId(taskId);
+    setProcessMessage(null);
+    try {
+      await attachTaskToProductProcessExecution(repoId, taskId, executionId);
+      const [updatedView, updatedExecutions] = await Promise.all([getChangeView(repoId, changeId), listProductProcessExecutions(repoId, changeId)]);
+      setView(updatedView);
+      setExecutions(updatedExecutions);
+    } catch (reason) {
+      setProcessMessage(String(reason));
+    } finally {
+      setCommandingId(null);
+    }
+  };
+
   return (
     <main className="mx-auto max-w-5xl space-y-4 p-6">
       <div><h1 className="text-2xl font-semibold">Change {view.id}</h1><p className="text-sm text-muted-foreground">{view.kind} · {view.status}</p></div>
@@ -111,7 +151,11 @@ export function RepoChangeViewPage() {
         {processMessage && <p role="status" className="text-sm">{processMessage}</p>}
         {executions.length === 0 && <p className="text-sm text-muted-foreground">{t("product_processes.no_executions")}</p>}
         {executions.map((execution) => <div key={execution.id} className="rounded border p-3 text-sm">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1"><Badge variant="outline">{execution.status}</Badge><span>{execution.process_slug} · {t("product_processes.current_stage")}: {execution.current_stage_id}</span></div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1"><Badge variant="outline">{execution.status}</Badge><span>{execution.process_slug} · {t("product_processes.current_stage")}: {execution.current_stage_id}</span>
+            {execution.status === "active" && <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={commandingId === execution.id} onClick={() => void commandExecution(execution, "pause")}>Пауза</button>}
+            {execution.status === "pausing" && <span role="status" className="text-muted-foreground">Ожидается безопасная граница работающего шага</span>}
+            {execution.status === "paused" && <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={commandingId === execution.id} onClick={() => void commandExecution(execution, "resume")}>Продолжить</button>}
+          </div>
           <p className="mt-2 break-all text-xs text-muted-foreground">{t("product_processes.execution_id")}: {execution.id}</p>
           <p className="break-all text-xs text-muted-foreground">{t("product_processes.pinned_version")}: {execution.definition_sha} · {execution.content_sha}</p>
           {execution.discovery_results.map((result) => <section key={result.id} className="mt-3 rounded border p-3" aria-label={`Discovery ${result.output}`}>
@@ -138,6 +182,7 @@ export function RepoChangeViewPage() {
             {stage.dev_verifications.length > 0 && <div className="mt-2"><p className="font-medium">Dev verification</p><ul className="list-disc pl-5">{stage.dev_verifications.map((dev) => <li key={dev.id}><Link className="underline" to={`/repos/${repoId}/changes/${changeId}#dev-evidence-${dev.id}`}>{dev.environment} · {dev.status} · {dev.id}</Link><pre className="overflow-x-auto text-xs">Ожидалось: {JSON.stringify(dev.desired_versions)} · Получено: {JSON.stringify(dev.actual_versions)}</pre></li>)}</ul></div>}
             {stage.visits.length > 0 && <details className="mt-2"><summary className="cursor-pointer">История посещений ({stage.visits.length})</summary><ol className="list-decimal pl-5">{stage.visits.map((visit) => <li key={`${visit.visit_number}-${visit.event_number}`}>{visit.state} · {visit.reason} · {visit.source_kind}{visit.source_ref && ` ${visit.source_ref}`} · {visit.occurred_at}</li>)}</ol></details>}
           </section>)}
+          {execution.history.length > 0 && <details className="mt-3"><summary className="cursor-pointer">История команд pause/resume ({execution.history.length})</summary><ol className="mt-1 list-decimal pl-5">{execution.history.map((event, index) => <li key={`${event.event_type}-${index}`}>{event.from_status} → {event.to_status} · {event.reason} · {event.actor_subject} · {event.created_at}</li>)}</ol></details>}
         </div>)}
       </CardContent></Card>}
       <Card><CardHeader><CardTitle>Приёмка результата</CardTitle></CardHeader><CardContent className="space-y-2">
@@ -155,7 +200,7 @@ export function RepoChangeViewPage() {
       {view.blockers.length > 0 && <Alert variant="destructive"><AlertTitle>Текущие блокеры</AlertTitle><AlertDescription><ul className="list-disc pl-5">{view.blockers.map((blocker) => <li key={`${blocker.kind}-${blocker.id}`}>{blocker.reason} ({blocker.id}) · ждёт: {waitingLabel(blocker.waiting_on)} · дальше: {blocker.next_action}{blocker.run_id && <> · <Link className="underline" to={`/repos/${repoId}/agent-activity?run=${encodeURIComponent(blocker.run_id)}`}>попытка {blocker.run_id}</Link></>}</li>)}</ul></AlertDescription></Alert>}
       <Card><CardHeader><CardTitle>Usage и стоимость</CardTitle></CardHeader><CardContent className="flex flex-wrap gap-2"><Badge variant="secondary">attempts: {view.usage.attempts}</Badge><Badge variant="secondary">{metric(view.usage.input_tokens, "input")}</Badge><Badge variant="secondary">{metric(view.usage.output_tokens, "output")}</Badge><Badge variant="secondary">{metric(view.usage.reported_cost_micros, "cost micros")}</Badge></CardContent></Card>
       <div className="grid gap-4 md:grid-cols-2">
-        <Card><CardHeader><CardTitle>Задачи и DAG</CardTitle></CardHeader><CardContent><ul className="space-y-2">{view.tasks.map((task) => <li key={task.id} className="text-sm"><Badge variant="outline">{task.status}</Badge> <span>{task.title}</span><div className="text-xs text-muted-foreground">{task.id}</div></li>)}</ul></CardContent></Card>
+        <Card><CardHeader><CardTitle>Задачи и DAG</CardTitle></CardHeader><CardContent><ul className="space-y-2">{view.tasks.map((task) => <li key={task.id} className="text-sm"><Badge variant="outline">{task.status}</Badge> <span>{task.title}</span><div className="text-xs text-muted-foreground">{task.id}{task.product_process_execution_id ? ` · execution ${task.product_process_execution_id}` : " · вне execution"}</div>{!task.product_process_execution_id && executions.map((execution) => <button key={execution.id} type="button" className="mr-2 mt-1 rounded border px-2 py-1 text-xs disabled:opacity-50" disabled={commandingId === task.id || execution.status !== "active"} onClick={() => void attachTask(task.id, execution.id)}>Связать с {execution.process_slug}</button>)}</li>)}</ul></CardContent></Card>
         <Card><CardHeader><CardTitle>Agent Runs</CardTitle></CardHeader><CardContent><ul className="space-y-2">{view.runs.map((run) => <li key={run.id} className="text-sm"><Badge variant="outline">{run.status}</Badge> {run.harness}{run.model_id ? ` · ${run.model_id}` : ""}<div className="text-xs text-muted-foreground">{run.id}</div></li>)}</ul></CardContent></Card>
         <Card><CardHeader><CardTitle>MR / checks / Dev evidence</CardTitle></CardHeader><CardContent><p className="text-sm">MR: {view.merge_requests.length}; артефактов: {view.artifacts.length}; checks: {view.checks.length}; Dev sessions: {view.dev_evidence.length}</p><ul className="mt-2 space-y-2 text-xs">{view.merge_requests.map((mr) => <li key={mr.id}><Badge variant="outline">{mr.status}</Badge> {mr.title}<div className="text-muted-foreground">{mr.source_branch} → {mr.target_branch} · {mr.id}</div></li>)}{view.checks.map((check) => <li key={check.id}>{check.context}: {check.conclusion ?? check.status} · {check.sha}{check.target_url && <> · <a className="underline" href={check.target_url} target="_blank" rel="noreferrer">сборка</a></>}</li>)}{view.dev_evidence.map((session) => <li id={`dev-evidence-${session.id}`} key={session.id}><Badge variant="outline">{session.status}</Badge> Dev {session.environment}: {JSON.stringify(session.actual_versions ?? "версии не сообщены")} (ожидалось {JSON.stringify(session.desired_versions)}){session.evidence?.status_url && <> · <a className="underline" href={session.evidence.status_url} target="_blank" rel="noreferrer">сборка</a></>}{session.evidence?.logs_url && <> · <a className="underline" href={session.evidence.logs_url} target="_blank" rel="noreferrer">лог</a></>}</li>)}</ul></CardContent></Card>
         <Card><CardHeader><CardTitle>Checkpoints</CardTitle></CardHeader><CardContent><ul className="space-y-2">{view.checkpoints.map((checkpoint) => <li key={checkpoint.id} className="text-sm"><Badge variant="outline">{checkpoint.state}</Badge> {checkpoint.manifest_hash}<div className="text-xs text-muted-foreground">run {checkpoint.run_id} · {checkpoint.created_at}</div></li>)}</ul></CardContent></Card>

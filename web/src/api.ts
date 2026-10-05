@@ -2143,7 +2143,7 @@ export interface ChangeViewInfo {
   spec_change_id: string | null;
   kind: string;
   status: string;
-  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string; blocked_reason: string | null }>;
+  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string; blocked_reason: string | null; product_process_execution_id: string | null }>;
   task_dependencies: Array<{ blocked_task_id: string; blocking_task_id: string; blocking_status: string }>;
   runs: Array<{ id: string; agent_task_id: string | null; parent_run_id: string | null; status: string; harness: string; model_id: string | null; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; usage_source: string | null }>;
   artifacts: Array<{ id: string; agent_task_id: string | null; commit_sha: string | null; merge_request_id: string | null; action: string }>;
@@ -2875,6 +2875,7 @@ export interface ProductProcessExecution {
   created_at: string;
   discovery_results: ProductProcessDiscoveryResult[];
   delivery_stages: ProductProcessDeliveryStage[];
+  history: { event_type: string; from_status: string; to_status: string; reason: string; actor_subject: string; created_at: string }[];
 }
 
 export interface ProductProcessStageVisit {
@@ -2956,6 +2957,22 @@ export async function startProductProcessExecution(
   });
   await expectOk(res, "POST product-process execution");
   return (await res.json()) as ProductProcessExecution;
+}
+
+export async function commandProductProcessExecution(
+  repoId: string,
+  changeId: string,
+  executionId: string,
+  request: { action: "pause" | "resume"; idempotency_key: string; expected_revision: number; reason: string },
+): Promise<ProductProcessExecution> {
+  const res = await apiMutate(`/repos/${repoId}/changes/${changeId}/product-process-executions/${executionId}/commands`, "POST", request);
+  if (res.status !== 202) await expectOk(res, "POST product-process command");
+  return (await res.json()) as ProductProcessExecution;
+}
+
+export async function attachTaskToProductProcessExecution(repoId: string, taskId: string, executionId: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/product-process-execution`, "POST", { execution_id: executionId });
+  await expectOk(res, "POST task execution association");
 }
 
 export async function getSpecStatus(repoId: string): Promise<SpecStatusInfo> {

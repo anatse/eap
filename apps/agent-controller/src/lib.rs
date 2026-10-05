@@ -1751,6 +1751,19 @@ impl PlatformTaskClient {
         Ok(response.json().await?)
     }
 
+    async fn reconcile_product_process_pauses(&self, repo_id: &str) -> anyhow::Result<()> {
+        let url = format!("{}/repos/{repo_id}/product-process-executions/pausing", self.base_url);
+        let response = self.http.get(url).basic_auth("git", Some(&self.bearer_token)).send().await?;
+        if !response.status().is_success() { anyhow::bail!("platform pausing-execution list returned HTTP {}", response.status()); }
+        let executions: Vec<String> = response.json().await?;
+        for execution_id in executions {
+            let url = format!("{}/repos/{repo_id}/product-process-executions/{execution_id}/pause-confirmation", self.base_url);
+            let response = self.http.post(url).basic_auth("git", Some(&self.bearer_token)).send().await?;
+            if !response.status().is_success() { anyhow::bail!("platform pause confirmation returned HTTP {}", response.status()); }
+        }
+        Ok(())
+    }
+
     pub async fn record_dispatch_evaluation(
         &self,
         repo_id: &str,
@@ -2572,7 +2585,9 @@ async fn reconcile_managed_intents(
     worker_platform_base_url: &str,
     metrics: &ControllerMetrics,
 ) -> anyhow::Result<()> {
-    for intent in client.list_due_managed_intents().await? {
+    let intents = client.list_due_managed_intents().await?;
+    let repositories: std::collections::HashSet<String> = intents.iter().map(|intent| intent.repo_id.clone()).collect();
+    for intent in intents {
         let selection = match persisted_profile_selection(catalog, &intent) {
             Ok(selection) => selection,
             Err(error) => {
@@ -2885,6 +2900,9 @@ async fn reconcile_managed_intents(
                 );
             }
         }
+    }
+    for repo_id in repositories {
+        client.reconcile_product_process_pauses(&repo_id).await?;
     }
     Ok(())
 }

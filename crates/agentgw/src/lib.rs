@@ -4142,6 +4142,25 @@ pub struct ListProductProcessExecutionsParams {
     pub repository_change_id: Uuid,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProductProcessExecutionCommandParams {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub execution_id: Uuid,
+    /// One of `pause` or `resume`.
+    pub action: String,
+    pub idempotency_key: String,
+    pub expected_revision: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct LinkTaskToProductProcessExecutionParams {
+    pub repo_id: Uuid,
+    pub task_id: Uuid,
+    pub execution_id: Uuid,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SpecChangeSummaryOutput {
     pub slug: String,
@@ -7343,7 +7362,7 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     // Human decisions and identity: never an agent's own call.
     "approve_agent_run_policy", "submit_conversation_action", "ensure_system_for_repository",
     // Spawning more executions, or destroying refs, is not a default run power.
-    "create_agent_run", "delete_branch", "start_product_process_execution",
+    "create_agent_run", "delete_branch", "start_product_process_execution", "command_product_process_execution", "link_task_to_product_process_execution",
     // Writes into the review/conversation/dependency graph: a profile that
     // needs one asks for it explicitly.
     "post_comment", "open_change_set", "add_task_dependency", "remove_task_dependency",
@@ -7360,7 +7379,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     // Read-only: which build and schema this backend runs, so a run can tell a stale server from a bug.
     "get_backend_build_info",
     "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
-    "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "list_product_process_executions",
+    "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "list_product_process_executions", "command_product_process_execution", "link_task_to_product_process_execution",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
@@ -12791,6 +12810,55 @@ impl AgentGateway {
             .await
             .map_err(Self::map_conversation_error)?;
         Ok(Json(serde_json::json!({"execution": execution, "created": created})))
+    }
+
+    #[tool(name = "command_product_process_execution", description = "Durably pause or resume one product-process execution using an idempotency key and expected revision")]
+    async fn command_product_process_execution(
+        &self,
+        Parameters(params): Parameters<ProductProcessExecutionCommandParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<serde_json::Value>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "command_product_process_execution")?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await
+            .map_err(|_| McpError::invalid_request("repository change is not writable", None))?;
+        let execution = self.spec.command_product_process_execution(
+            repo_id, params.repository_change_id, params.execution_id, &params.action,
+            &params.idempotency_key, params.expected_revision, &params.reason, &claims.subject,
+        ).await.map_err(Self::map_conversation_error)?;
+        Ok(Json(serde_json::json!({"execution": execution})))
+    }
+
+    #[tool(name = "link_task_to_product_process_execution", description = "Explicitly associate one repository-change task with a single product-process execution")]
+    async fn link_task_to_product_process_execution(
+        &self,
+        Parameters(params): Parameters<LinkTaskToProductProcessExecutionParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<serde_json::Value>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "link_task_to_product_process_execution")?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await
+            .map_err(|_| McpError::invalid_request("repository task is not writable", None))?;
+        let mut tx = self.db_pool.begin().await.map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let row: Option<(Option<Uuid>, Option<Uuid>, Uuid, String)> = sqlx::query_as(
+            "SELECT t.repository_change_id, t.product_process_execution_id, e.repository_change_id, e.status
+               FROM agent_task t JOIN product_process_execution e ON e.id = $2 AND e.repo_id = $3
+              WHERE t.id = $1 AND t.repo_id = $3 FOR UPDATE OF t FOR SHARE OF e",
+        ).bind(params.task_id).bind(params.execution_id).bind(repo_id.as_uuid()).fetch_optional(&mut *tx).await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let Some((task_change, existing, execution_change, execution_status)) = row else { return Err(McpError::invalid_request("task or execution not found", None)); };
+        if execution_status != "active" { return Err(McpError::invalid_request("tasks cannot be linked while the execution is pausing or paused", None)); }
+        if task_change.is_none() || task_change != Some(execution_change) { return Err(McpError::invalid_request("task and execution must belong to the same repository change", None)); }
+        if existing.is_some_and(|id| id != params.execution_id) { return Err(McpError::invalid_request("task is already linked to another execution", None)); }
+        let active: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM agent_run WHERE agent_task_id = $1 AND status IN ('created','running'))")
+            .bind(params.task_id).fetch_one(&mut *tx).await.map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        if active { return Err(McpError::invalid_request("task with an active Agent Run cannot be linked", None)); }
+        sqlx::query("UPDATE agent_task SET product_process_execution_id = $2, updated_at = now() WHERE id = $1")
+            .bind(params.task_id).bind(params.execution_id).execute(&mut *tx).await.map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        tx.commit().await.map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(Json(serde_json::json!({"task_id": params.task_id, "execution_id": params.execution_id})))
     }
 
     /// Phase 9/9c-1: read a complete System-level change, including its

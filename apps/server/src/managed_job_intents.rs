@@ -284,6 +284,22 @@ pub async fn reserve(
         Ok(transaction) => transaction,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
+    let linked_execution: Option<(Option<Uuid>,)> = match sqlx::query_as(
+        "SELECT product_process_execution_id FROM agent_task WHERE id = $1 AND repo_id = $2 FOR SHARE",
+    ).bind(request.task_id).bind(repo_id.as_uuid()).fetch_optional(&mut *transaction).await {
+        Ok(execution) => execution,
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    let execution_status: Option<String> = if let Some((Some(execution_id),)) = linked_execution {
+        match sqlx::query_scalar("SELECT status FROM product_process_execution WHERE id = $1 FOR SHARE")
+            .bind(execution_id).fetch_optional(&mut *transaction).await {
+                Ok(status) => status,
+                Err(error) => return error_response(Error::Other(error.to_string())),
+            }
+    } else { None };
+    if execution_status.as_deref().is_some_and(|status| status != "active") {
+        return error_response(Error::Conflict("product-process execution is pausing or paused; new managed dispatch is held".into()));
+    }
     // Capacity is a reservation invariant, not an advisory hint in the
     // controller. Serialize reservations for the same profile so two
     // controller replicas cannot both observe the last free slot.
@@ -795,13 +811,21 @@ async fn reserve_retry_paused(
                 COALESCE(run.profile_version, intent.profile_version), run.summary
            FROM managed_job_intent intent JOIN agent_task task ON task.id = intent.task_id
            JOIN agent_run run ON run.id = $3
-          WHERE intent.id = $1 AND intent.repo_id = $2 AND run.repo_id = $2 FOR UPDATE OF intent"
+          WHERE intent.id = $1 AND intent.repo_id = $2 AND run.repo_id = $2 FOR UPDATE OF intent FOR SHARE OF task, run"
     ).bind(intent_id).bind(repo_id.as_uuid()).bind(expected_run_id)
      .fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?
      .ok_or_else(|| Error::NotFound("managed Job intent or terminal run not found".into()))?;
     let (found_repo, task_id, dedup_key, initial_attempt, latest_run_id, task_status, run_status, outcome, current_profile_id, current_profile_version, run_summary) = current;
     if found_repo != repo_id.as_uuid() || latest_run_id != Some(expected_run_id) {
         return Err(Error::Conflict("managed retry parent is no longer the intent's latest run".into()));
+    }
+    let execution_status: Option<String> = sqlx::query_scalar(
+        "SELECT execution.status FROM agent_task task
+         JOIN product_process_execution execution ON execution.id = task.product_process_execution_id
+         WHERE task.id = $1 FOR SHARE OF execution",
+    ).bind(task_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    if execution_status.as_deref().is_some_and(|status| status != "active") {
+        return Err(Error::Conflict("product-process execution is pausing or paused; managed retry is held".into()));
     }
     if let Some(existing) = sqlx::query_as::<_, RetryRow>(
         "SELECT id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
