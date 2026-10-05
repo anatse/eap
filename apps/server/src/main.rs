@@ -2054,6 +2054,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn product_process_commands_enforce_ownership_revision_and_resume_idempotency() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(
+            org_id,
+            None,
+            "Product Process Commands",
+            common::OrgSlug::new(format!("product_process_{}", Uuid::new_v4().simple())).unwrap(),
+        ).await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+
+        let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let source_sha = "6371cb19c4c030de2963cd2098f14262b5e67923";
+        let mut repo_changes = Vec::new();
+        for name in ["owned", "foreign"] {
+            let repo_id = RepoId::generate();
+            state.git_backend.create_repo(repo_id).await.unwrap();
+            let disk_path = state.storage.repo_dir(repo_id);
+            state.metadata.create_repository(
+                repo_id,
+                common::RepoPath::new(format!("{name}-{}", Uuid::new_v4().simple())).unwrap(),
+                Some(org_id.as_uuid()),
+                &disk_path.to_string_lossy(),
+            ).await.unwrap();
+            state.spec.replace_specs(repo_id, None, spec::SpecScope::Repository, source_sha, &[]).await.unwrap();
+            let definition = spec::parse_product_process("ai-product-lifecycle", process).unwrap();
+            state.spec.replace_process_definitions(repo_id, source_sha, &[definition]).await.unwrap();
+            let change = state.spec.ensure_operations_change(repo_id).await.unwrap();
+            repo_changes.push((repo_id, change.id));
+        }
+        let (repo_id, change_id) = repo_changes[0];
+        let (foreign_repo_id, foreign_change_id) = repo_changes[1];
+        let (foreign_execution, created) = state.spec
+            .start_product_process_execution(foreign_repo_id, foreign_change_id, "ai-product-lifecycle", "foreign-execution", "alice")
+            .await.unwrap();
+        assert!(created);
+
+        let alice = authenticated_as(&pool, "alice").await;
+        let bob = authenticated_as(&pool, "bob").await;
+        let app = build_app(state.clone());
+        let endpoint = format!("/repos/{}/changes/{change_id}/product-process-executions", repo_id.as_uuid());
+        let (start_status, execution) = post_json_as(
+            &app,
+            Some(&alice),
+            &endpoint,
+            serde_json::json!({"process_slug":"ai-product-lifecycle","idempotency_key":"owned-execution"}),
+        ).await;
+        assert_eq!(start_status, StatusCode::CREATED, "an authorized owner must start the execution: {execution}");
+        let execution_id = execution["id"].as_str().unwrap();
+        let commands = format!("{endpoint}/{execution_id}/commands");
+
+        let (denied_status, denied) = post_json_as(
+            &app,
+            Some(&bob),
+            &commands,
+            serde_json::json!({"action":"pause","idempotency_key":"foreign-user","expected_revision":0,"reason":"must be denied"}),
+        ).await;
+        assert_eq!(denied_status, StatusCode::FORBIDDEN, "a valid PAT without repository ACL must not command this execution: {denied}");
+
+        let foreign_object_uri = format!("/repos/{}/changes/{change_id}/product-process-executions/{}/commands", repo_id.as_uuid(), foreign_execution.id);
+        let (foreign_status, foreign_body) = post_json_as(
+            &app,
+            Some(&alice),
+            &foreign_object_uri,
+            serde_json::json!({"action":"pause","idempotency_key":"foreign-object","expected_revision":0,"reason":"must stay scoped"}),
+        ).await;
+        assert_eq!(foreign_status, StatusCode::NOT_FOUND, "an execution from another repository/change must not resolve through this path: {foreign_body}");
+
+        let task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, description, author_subject, repository_change_id, status) VALUES ($1,$2,'resume dispatch target','one task belongs to this execution','alice',$3,'open')")
+            .bind(task_id).bind(repo_id.as_uuid()).bind(change_id).execute(&pool).await.unwrap();
+        let attach_uri = format!("/repos/{}/tasks/{task_id}/product-process-execution", repo_id.as_uuid());
+        let (attach_status, attached) = post_json_as(&app, Some(&alice), &attach_uri, serde_json::json!({"execution_id":execution_id})).await;
+        assert_eq!(attach_status, StatusCode::OK, "the task must be explicitly attached before pause: {attached}");
+
+        let pause = serde_json::json!({"action":"pause","idempotency_key":"pause-once","expected_revision":0,"reason":"operator requested pause"});
+        let (pause_status, pausing) = post_json_as(&app, Some(&alice), &commands, pause.clone()).await;
+        assert_eq!(pause_status, StatusCode::ACCEPTED, "pause must be durable before the controller confirms it: {pausing}");
+        assert_eq!(pausing["status"], "pausing");
+        let (stale_status, stale_body) = post_json_as(
+            &app,
+            Some(&alice),
+            &commands,
+            serde_json::json!({"action":"cancel","idempotency_key":"stale-cancel","expected_revision":0,"reason":"stale operator command"}),
+        ).await;
+        assert_eq!(stale_status, StatusCode::CONFLICT, "a command using an old revision must conflict: {stale_body}");
+        let (pause_retry_status, pause_retry) = post_json_as(&app, Some(&alice), &commands, pause).await;
+        assert_eq!(pause_retry_status, StatusCode::ACCEPTED);
+        assert_eq!(pause_retry["history"].as_array().unwrap().len(), 1, "retrying pause must not append a second command event");
+
+        let confirmation = format!("/repos/{}/product-process-executions/{execution_id}/pause-confirmation", repo_id.as_uuid());
+        let (confirmation_status, confirmation_body) = post_json_as(&app, Some(&alice), &confirmation, serde_json::json!({})).await;
+        assert_eq!(confirmation_status, StatusCode::OK, "idle execution can cross the pause boundary: {confirmation_body}");
+        let resume = serde_json::json!({"action":"resume","idempotency_key":"resume-once","expected_revision":2,"reason":"operator resumed work"});
+        let (resume_status, resumed) = post_json_as(&app, Some(&alice), &commands, resume.clone()).await;
+        assert_eq!(resume_status, StatusCode::OK, "resume must durably reopen the owned task: {resumed}");
+        assert_eq!(resumed["status"], "active");
+
+        // Rebuilding the router over the same durable database models a server recovery.
+        // Retrying the same command must return its recorded result without another dispatch.
+        let recovered_app = build_app(state);
+        let (recovered_status, recovered) = post_json_as(&recovered_app, Some(&alice), &commands, resume).await;
+        assert_eq!(recovered_status, StatusCode::OK, "recovered command retry must return the original result: {recovered}");
+        assert_eq!(recovered["id"], resumed["id"]);
+        assert_eq!(recovered["revision"], resumed["revision"]);
+
+        let dispatch_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM outbox WHERE repo_id = $1 AND topic = 'task-status-changed' AND event_key LIKE 'product-process-resume:%' AND payload->>'task_id' = $2",
+        ).bind(repo_id.as_uuid()).bind(task_id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(dispatch_count, 1, "resume and post-recovery retry must leave exactly one durable dispatch event");
+        let command_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_process_execution_command WHERE execution_id = $1 AND idempotency_key IN ('pause-once','resume-once')",
+        ).bind(execution["id"].as_str().unwrap().parse::<Uuid>().unwrap()).fetch_one(&pool).await.unwrap();
+        assert_eq!(command_count, 2, "each accepted idempotency key must have one durable command row");
+        let stale_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM product_process_execution_command WHERE execution_id = $1 AND idempotency_key = 'stale-cancel'",
+        ).bind(execution["id"].as_str().unwrap().parse::<Uuid>().unwrap()).fetch_one(&pool).await.unwrap();
+        assert_eq!(stale_count, 0, "a stale command must not be persisted");
+    }
+
+    #[tokio::test]
     async fn product_process_start_is_idempotent_and_keeps_the_published_version() {
         let repo_root = tempfile::tempdir().unwrap();
         let state = test_state_real_db(repo_root.path()).await;
