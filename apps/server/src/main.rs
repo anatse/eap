@@ -1454,7 +1454,7 @@ fn build_app(state: AppState) -> Router {
         .route("/orgs/{id}/model-catalog/import", post(model_catalog_import::import))
         .route("/orgs/{id}/model-catalog-secrets", get(model_catalog::list_secrets))
         .route("/orgs/{id}/model-catalog-secrets/{name}", put(model_catalog::put_secret).delete(model_catalog::delete_secret))
-        .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version))
+        .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version).delete(model_catalog::delete))
         .route("/model-catalog/{id}/budget", get(model_catalog::budget))
         .route("/model-catalog/{id}/history", get(model_catalog::history))
         .route("/model-catalog/{id}/verify", post(model_catalog::verify))
@@ -3258,6 +3258,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/model-catalog/{id}/budget", body: None },
         RouteSpec { method: "PUT", path: "/model-catalog/{id}", body: Some(r#"{"expected_version":1,"body":{}}"#) },
         RouteSpec { method: "GET", path: "/model-catalog/{id}/history", body: None },
+        RouteSpec { method: "DELETE", path: "/model-catalog/{id}", body: None },
         RouteSpec { method: "POST", path: "/orgs", body: Some(r#"{"name":"x","slug":"x"}"#) },
         RouteSpec { method: "GET", path: "/orgs/{id}", body: None },
         RouteSpec { method: "PATCH", path: "/orgs/{id}", body: Some(r#"{"slug":"x"}"#) },
@@ -9149,6 +9150,104 @@ rules:
             eprintln!("EXPLORE_E2E_READY port={port} repo={} session={session_id} token={pat}", repo_id.as_uuid());
             tokio::time::sleep(std::time::Duration::from_secs(seconds.parse().unwrap_or(600))).await;
         }
+    }
+
+    /// model-catalog-cleanup (REQ-MCC-002/003): an entity is deleted softly (a new version, the history stays, the default list leaves it
+    /// out, `include_deleted` shows it), what still refers to it -- or a run under way on it -- refuses the deletion with 409 naming the
+    /// referrers, a new reference to a deleted entity is refused, an assignment is deleted without conditions, and only a person with
+    /// `Admin` may delete. The graph is provider <- deployment <- runtime -> profile <- assignment.
+    #[tokio::test]
+    async fn a_catalog_entity_is_deleted_softly_and_what_refers_to_it_refuses_the_deletion() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Catalog Delete", common::OrgSlug::new(format!("catalog_del_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-d", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "dev-d", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-d").await;
+        let developer = authenticated_as(&pool, "dev-d").await;
+        let app = build_app(state);
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let s = Uuid::new_v4().simple().to_string();
+        let slug = |what: &str| format!("{what}-{s}");
+        let make = |kind: &'static str, slug: String, body: serde_json::Value| {
+            let (app, admin, uri) = (app.clone(), admin.clone(), uri.clone());
+            async move {
+                let (status, created) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": kind, "slug": slug, "body": body})).await;
+                assert_eq!(status, StatusCode::CREATED, "{kind}: {created}");
+                created["id"].as_str().unwrap().to_owned()
+            }
+        };
+        let delete = |who: &str, id: &str| {
+            let (app, who, id) = (app.clone(), who.to_owned(), id.to_owned());
+            async move { delete_as(&app, Some(&who), &format!("/model-catalog/{id}")).await }
+        };
+        let listed = |kind: &'static str, deleted: bool| {
+            let (app, admin, uri) = (app.clone(), admin.clone(), uri.clone());
+            async move {
+                let (_, list) = get_json_as(&app, Some(&admin), &format!("{uri}?kind={kind}{}", if deleted { "&include_deleted=true" } else { "" })).await;
+                list.as_array().unwrap().iter().map(|e| e["slug"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+            }
+        };
+
+        let provider = make("provider", slug("prov"), serde_json::json!({"display_name": "P", "kind": "openai-compatible", "base_url": "http://p/v1", "secret_ref": {"store": "kubernetes", "name": "model-credentials", "version": 1}, "external": false, "enabled": true})).await;
+        let deployment = make("deployment", slug("dep"), serde_json::json!({"provider": slug("prov"), "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false})).await;
+        let profile = make("profile", slug("prof"), serde_json::json!({"display_name": "w", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        let runtime = make("runtime", slug("run"), serde_json::json!({"profile_id": slug("prof"), "profile_version": 1, "role": "coding", "deployment": slug("dep"), "priority": 1, "max_concurrency": 1, "enabled": false})).await;
+        let assignment = make("assignment", slug("assign"), serde_json::json!({"profile_id": slug("prof"), "profile_version": 1, "scope": {"kind": "organization", "id": org.as_uuid().to_string()}, "effect": "allow", "enabled": false})).await;
+
+        // Everything below the top refuses, and the refusal names who refers to it; nothing changes.
+        for (what, id, referrer) in [("the provider", &provider, "deployment"), ("the deployment", &deployment, "runtime"), ("the profile", &profile, "runtime")] {
+            let (status, body) = delete(&admin, id).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{what} is referred to: {body}");
+            assert!(body.to_string().contains(referrer), "{what}: the refusal names its referrer: {body}");
+        }
+        assert_eq!(get_json_as(&app, Some(&admin), &format!("/model-catalog/{provider}")).await.1["version"], 1, "a refused deletion changes nothing");
+
+        // Only a person with Admin deletes.
+        assert_eq!(delete(&developer, &assignment).await.0, StatusCode::FORBIDDEN);
+
+        // An assignment goes without conditions; the profile still has its runtime. The runtime goes, then the profile.
+        assert_eq!(delete(&admin, &assignment).await.0, StatusCode::OK);
+        assert_eq!(delete(&admin, &profile).await.0, StatusCode::CONFLICT, "the runtime still names the profile");
+        let (status, deleted) = delete(&admin, &runtime).await;
+        assert_eq!((status, deleted["body"]["deleted"].as_bool(), deleted["version"].as_i64()), (StatusCode::OK, Some(true), Some(2)), "{deleted}");
+        assert_eq!(delete(&admin, &profile).await.0, StatusCode::OK);
+        assert_eq!(delete(&admin, &deployment).await.0, StatusCode::OK);
+        assert_eq!(delete(&admin, &provider).await.0, StatusCode::OK);
+
+        // Deleted entities leave the default list, show on request and keep their history.
+        assert!(!listed("runtime", false).await.contains(&slug("run")), "the default list leaves the deleted out");
+        assert!(listed("runtime", true).await.contains(&slug("run")), "include_deleted shows it");
+        let (_, history) = get_json_as(&app, Some(&admin), &format!("/model-catalog/{runtime}/history")).await;
+        assert_eq!(history.as_array().unwrap().len(), 2, "the version before the deletion stays: {history}");
+        assert_eq!(delete(&admin, &runtime).await.0, StatusCode::CONFLICT, "a deleted entity is not deleted again");
+
+        // A run under way on a profile or deployment refuses their deletion, though nothing in the catalog refers to them.
+        let busy_provider = make("provider", slug("prov2"), serde_json::json!({"display_name": "P", "kind": "openai-compatible", "base_url": "http://p/v1", "secret_ref": {"store": "kubernetes", "name": "model-credentials", "version": 1}, "external": false, "enabled": true})).await;
+        let busy_deployment = make("deployment", slug("dep2"), serde_json::json!({"provider": slug("prov2"), "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false})).await;
+        let busy_profile = make("profile", slug("prof2"), serde_json::json!({"display_name": "w", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        let repo_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)").bind(repo_id).bind(format!("catalog-delete-{repo_id}")).bind(format!("/tmp/catalog-delete-{repo_id}")).execute(&pool).await.unwrap();
+        let run_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, status, profile_id, profile_version, deployment_catalog_entity_id) VALUES ($1, $2, 'alice', 'agent', 'test', 'running', $3, 1, $4)")
+            .bind(run_id).bind(repo_id).bind(slug("prof2")).bind(busy_deployment.parse::<Uuid>().unwrap()).execute(&pool).await.unwrap();
+        for (what, id) in [("the profile", &busy_profile), ("the deployment", &busy_deployment)] {
+            let (status, body) = delete(&admin, id).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{what} has a run under way: {body}");
+            assert!(body.to_string().contains("run"), "{what}: the refusal says a run is under way: {body}");
+        }
+        sqlx::query("UPDATE agent_run SET status = 'failed' WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
+        for id in [&busy_profile, &busy_deployment, &busy_provider] {
+            assert_eq!(delete(&admin, id).await.0, StatusCode::OK, "free once the run has ended");
+        }
+
+        // A new reference to a deleted entity is refused.
+        let (status, refused) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "runtime", "slug": slug("run2"), "body": {"profile_id": slug("prof"), "profile_version": 1, "role": "coding", "deployment": slug("dep"), "priority": 1, "max_concurrency": 1, "enabled": false}})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a runtime on a deleted deployment: {refused}");
     }
 
     /// `model-provider-admin` (REQ-MPA-001/002): the administrator REST over
