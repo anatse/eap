@@ -374,8 +374,10 @@ pub async fn reserve(
     // row under the same transaction lock below.
     let inserted = match sqlx::query_as::<_, IntentRow>(
         "INSERT INTO managed_job_intent
-            (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation, process, deployment_catalog_entity_id)
-         VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8)
+            (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation, process, deployment_catalog_entity_id,
+             start_not_before, max_concurrency)
+         VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8,
+                 (SELECT start_not_before FROM agent_task WHERE id = $2), $9)
          ON CONFLICT (repo_id, dedup_key) DO NOTHING
          RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
                    profile_version, attempt, run_id, state, last_error, selection_explanation, process",
@@ -388,6 +390,7 @@ pub async fn reserve(
     .bind(&selection_explanation)
     .bind(&request.process)
     .bind(request.deployment_catalog_entity_id)
+    .bind(request.max_concurrency.and_then(|limit| i32::try_from(limit).ok()))
     .fetch_optional(&mut *transaction)
     .await
     {
@@ -446,7 +449,9 @@ pub async fn reserve(
                 "UPDATE managed_job_intent
                     SET operation_key = $2, profile_id = $3, profile_version = $4,
                         attempt = $5, run_id = NULL, state = 'pending',
-                        last_error = NULL, selection_explanation = $6, process = $7, updated_at = now()
+                        last_error = NULL, selection_explanation = $6, process = $7, updated_at = now(),
+                        start_not_before = (SELECT start_not_before FROM agent_task WHERE id = managed_job_intent.task_id),
+                        max_concurrency = $8
                   WHERE id = $1
               RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
                         profile_version, attempt, run_id, state, last_error, selection_explanation, process",
@@ -458,6 +463,7 @@ pub async fn reserve(
             .bind(attempt)
             .bind(&selection_explanation)
             .bind(&request.process)
+            .bind(request.max_concurrency.and_then(|limit| i32::try_from(limit).ok()))
             .fetch_one(&mut *transaction)
             .await
             {
@@ -2534,5 +2540,69 @@ mod managed_retry_tests {
         let mcp_after = mcp_task(session, bearer).await;
         assert!(rest_after.get("model_limit_wait").is_none(), "a task whose wait is over does not wait: {rest_after}");
         assert!(mcp_after.get("model_limit_wait").is_none(), "{mcp_after}");
+    }
+
+    /// STS 1.1 (REQ-STS-001, REQ-STS-003): reserving an intent copies the task's start time and the profile's concurrency
+    /// limit onto it, so the lease can later be gated by both without asking the task or the catalog again. A task with no
+    /// start time gives an intent with none.
+    #[tokio::test]
+    async fn a_reserved_intent_carries_its_tasks_start_time_and_its_profiles_limit() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("sts-reserve-{repo_id}")).bind(format!("/tmp/sts-reserve-{repo_id}")).execute(&pool).await.unwrap();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Sts Reserve", common::OrgSlug::new(format!("sts_reserve_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let basic = crate::tests::authenticated_as(&pool, "alice").await;
+        let app = crate::build_app(state.clone());
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let scheduled = tasks.create(Uuid::new_v4(), repo_id, "scheduled", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let plain = tasks.create(Uuid::new_v4(), repo_id, "plain", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        sqlx::query("UPDATE agent_task SET start_not_before = now() + interval '6 hours' WHERE id = $1").bind(scheduled.id).execute(&pool).await.unwrap();
+
+        for (task_id, key) in [(scheduled.id, "sts-scheduled"), (plain.id, "sts-plain")] {
+            let request = Request::builder().method("POST").uri(format!("/repos/{repo_id}/managed-job-intents"))
+                .header("authorization", basic.clone()).header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"dedup_key": key, "task_id": task_id, "profile_id": "p", "profile_version": 1, "max_concurrency": 3}).to_string())).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(response.status().is_success(), "{}", response.status());
+        }
+
+        let carried = |task_id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (bool, Option<i32>)>(
+                    "SELECT intent.start_not_before IS NOT DISTINCT FROM task.start_not_before, intent.max_concurrency
+                       FROM managed_job_intent intent JOIN agent_task task ON task.id = intent.task_id WHERE intent.task_id = $1",
+                ).bind(task_id).fetch_one(&pool).await.unwrap()
+            }
+        };
+        assert_eq!(carried(scheduled.id).await, (true, Some(3)), "the intent has the task's start time and the profile's limit");
+        let has_time: bool = sqlx::query_scalar("SELECT start_not_before IS NOT NULL FROM managed_job_intent WHERE task_id = $1").bind(scheduled.id).fetch_one(&pool).await.unwrap();
+        assert!(has_time, "the scheduled task's intent carries a time, not NULL");
+        assert_eq!(carried(plain.id).await, (true, Some(3)), "a task with no time gives an intent with none (NULL is NULL)");
+        let none: bool = sqlx::query_scalar("SELECT start_not_before IS NULL FROM managed_job_intent WHERE task_id = $1").bind(plain.id).fetch_one(&pool).await.unwrap();
+        assert!(none);
+
+        // A task that goes through the queue again (its first intent ended blocked, the task is open) is reserved on the same
+        // intent: the new reservation takes the task's time and the limit as they are now, not as they were.
+        sqlx::query("UPDATE managed_job_intent SET state = 'blocked' WHERE task_id = $1").bind(scheduled.id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET start_not_before = now() + interval '20 hours' WHERE id = $1").bind(scheduled.id).execute(&pool).await.unwrap();
+        let request = Request::builder().method("POST").uri(format!("/repos/{repo_id}/managed-job-intents"))
+            .header("authorization", basic.clone()).header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({"dedup_key": "sts-scheduled", "task_id": scheduled.id, "profile_id": "p", "profile_version": 1, "max_concurrency": 5}).to_string())).unwrap();
+        assert!(app.clone().oneshot(request).await.unwrap().status().is_success());
+        let (hours, limit): (f64, Option<i32>) = sqlx::query_as("SELECT (EXTRACT(EPOCH FROM (start_not_before - now())) / 3600)::float8, max_concurrency FROM managed_job_intent WHERE task_id = $1")
+            .bind(scheduled.id).fetch_one(&pool).await.unwrap();
+        assert!((19.0..=20.1).contains(&hours), "the intent took the task's new time: {hours} h ahead");
+        assert_eq!(limit, Some(5), "and the profile's new limit");
     }
 }

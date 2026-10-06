@@ -200,4 +200,5 @@
     <include file="0182-product-process-execution-observation.sql" relativeToChangelogFile="true"/>
     <include file="0183-managed-retry-cancelled.sql" relativeToChangelogFile="true"/>
     <include file="0184-managed-retry-wait-limit.sql" relativeToChangelogFile="true"/>
+    <include file="0185-scheduled-task-start.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
