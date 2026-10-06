@@ -2130,4 +2130,65 @@ mod managed_retry_tests {
         let lifted_by: Option<String> = sqlx::query_scalar("SELECT lifted_by FROM model_deployment_pause WHERE deployment_catalog_entity_id = $1").bind(deployment).fetch_one(&pool).await.unwrap();
         assert_eq!(lifted_by.as_deref(), Some("alice"), "the pause records the person who lifted it");
     }
+
+    /// REQ-ACI-030 (task 4.4): two controllers reserve the continuation of one parent at the same moment. Exactly one retry
+    /// row and one child run result; each caller that gets a retry gets that same child.
+    #[tokio::test]
+    async fn two_controllers_reserving_one_parent_at_once_make_one_continuation() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'test_failed', '{}'::jsonb)")
+            .bind(parent_run_id).execute(&pool).await.unwrap();
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let controllers: Vec<_> = (0..2).map(|_| {
+            let pool = pool.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, 300, 172_800).await
+            })
+        }).collect();
+        let mut children = Vec::new();
+        for controller in controllers {
+            // A refused controller (a unique violation) returns an error and writes nothing; it is not a child.
+            if let Ok(reservation) = controller.await.unwrap() {
+                children.extend(reservation.retry.map(|retry| retry.child_run_id));
+            }
+        }
+
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1 AND parent_run_id = $2")
+            .bind(intent_id).bind(parent_run_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 1, "one continuation of the parent");
+        let child: Uuid = sqlx::query_scalar("SELECT child_run_id FROM managed_job_retry WHERE intent_id = $1 AND parent_run_id = $2")
+            .bind(intent_id).bind(parent_run_id).fetch_one(&pool).await.unwrap();
+        assert!(!children.is_empty(), "at least one controller got the continuation");
+        assert!(children.iter().all(|c| *c == child), "every controller that got a retry got the same child: {children:?} vs {child}");
+    }
+
+    /// REQ-ACI-030 (task 4.4): a parent that is no longer its intent's latest run reserves nothing.
+    #[tokio::test]
+    async fn a_parent_that_is_not_the_intents_latest_run_reserves_nothing() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, parent_run_id) = fixture(&pool).await;
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'test_failed', '{}'::jsonb)")
+            .bind(parent_run_id).execute(&pool).await.unwrap();
+        let task_id: Uuid = sqlx::query_scalar("SELECT task_id FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        let newer_run_id = Uuid::new_v4();
+        PostgresAgentRunRepository::new(pool.clone()).create(NewAgentRun {
+            id: newer_run_id, repo_id, system_id: None, spec_change_id: None,
+            agent_task_id: Some(task_id), repository_change_id: None, parent_run_id: None,
+            subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
+            provider: None, model_id: None, profile_id: Some("test-profile".into()),
+            profile_version: Some(1), deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap();
+        sqlx::query("UPDATE managed_job_intent SET run_id = $2 WHERE id = $1").bind(intent_id).bind(newer_run_id).execute(&pool).await.unwrap();
+
+        let result = reserve_retry_paused(&pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, 300, 172_800).await;
+
+        assert!(result.is_err(), "a stale parent is refused");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0, "a refused stale parent writes no retry");
+    }
 }
