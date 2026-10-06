@@ -2774,6 +2774,23 @@ async fn end_intent_whose_run_cannot_start(
     Ok(false)
 }
 
+/// The state an intent takes when the profile, Runtime or deployment it was reserved for is not in the catalog now.
+/// An intent that never began (no run) is not lost with it: a profile is edited, a Runtime switched off for a while, and the
+/// tasks that wait for tonight must still be there in the morning, so it stays `pending` with the reason visible and is taken
+/// when the catalog has the profile again. An intent that has a run was begun under that profile and is ended (`blocked`):
+/// what it ran with cannot be re-selected under another. Returns the state it set.
+fn state_without_profile(intent: &ManagedJobIntent) -> &'static str {
+    if intent.run_id.is_none() && intent.state == "pending" { "pending" } else { "blocked" }
+}
+
+async fn settle_intent_without_profile(client: &PlatformTaskClient, intent: &ManagedJobIntent, error: &anyhow::Error) -> &'static str {
+    let state = state_without_profile(intent);
+    let _ = client
+        .update_managed_intent(&intent.repo_id, &intent.id, state, intent.run_id.as_deref(), Some(&error.to_string()))
+        .await;
+    state
+}
+
 async fn reconcile_managed_intents(
     client: &PlatformTaskClient,
     adapter: &impl AgentExecutionAdapter,
@@ -2790,21 +2807,13 @@ async fn reconcile_managed_intents(
             Err(error) => {
                 metrics.set_state(ControllerState::Waiting);
                 metrics.blocked();
-                let error_text = error.to_string();
-                let _ = client
-                    .update_managed_intent(
-                        &intent.repo_id,
-                        &intent.id,
-                        "blocked",
-                        intent.run_id.as_deref(),
-                        Some(&error_text),
-                    )
-                    .await;
+                let state = settle_intent_without_profile(client, &intent, &error).await;
                 tracing::warn!(
                     intent_id = %intent.id,
                     operation_key = %intent.operation_key,
                     %error,
-                    "managed intent reconciliation is blocked by its persisted profile"
+                    state,
+                    "managed intent reconciliation waits for or is blocked by its persisted profile"
                 );
                 continue;
             }
@@ -5635,5 +5644,26 @@ mod tests {
         let client = PlatformTaskClient::new(&base, "token").unwrap();
         let managed = agent_controller_core::ControllerConfig { enabled: true, mode: agent_controller_core::DispatchMode::Managed };
         assert!(dispatch_undispatched_tasks(&client, &ControllerMetrics::default(), &managed).await.is_err());
+    }
+
+    /// A profile or Runtime that is missing from the catalog for a while must not end the waiting intents: the tasks queued for
+    /// tonight keep their place. Only an intent that already ran under the profile is ended.
+    #[tokio::test]
+    async fn an_intent_that_never_began_waits_for_its_profile_and_one_that_ran_is_ended() {
+        let (base, seen) = recording_platform(vec![("POST /repos/r/managed-job-intents/i", "200 OK", "{}")]).await;
+        let client = PlatformTaskClient::new(&base, "token").unwrap();
+        let error = anyhow::anyhow!("durable intent references unavailable runtime p@1");
+        let intent = |run_id: Option<&str>, state: &str| ManagedJobIntent {
+            id: "i".into(), repo_id: "r".into(), task_id: "t".into(), dedup_key: "d".into(), operation_key: "o".into(),
+            profile_id: "p".into(), profile_version: 1, attempt: 1, run_id: run_id.map(str::to_owned), state: state.into(),
+            last_error: None, selection_explanation: None, lease_owner: Some("lease".into()), next_reconcile_at: None, retry_at: None, process: None,
+        };
+        // The platform is written to only under a lease this controller holds.
+        cache_intent_lease(&client, intent(None, "pending"));
+
+        assert_eq!(settle_intent_without_profile(&client, &intent(None, "pending"), &error).await, "pending", "never began: waits");
+        assert_eq!(settle_intent_without_profile(&client, &intent(Some("run-1"), "run_created"), &error).await, "blocked", "has a run: ended");
+        assert_eq!(settle_intent_without_profile(&client, &intent(None, "run_created"), &error).await, "blocked", "past pending without a run: ended");
+        assert_eq!(seen.lock().unwrap().len(), 3, "each answer is written to the platform");
     }
 }
