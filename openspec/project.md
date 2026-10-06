@@ -61,8 +61,10 @@ change самодостаточен. Порядок фиксируется в д
 | `agent-execution-policy` | 1 | архив `monorepo-agent-path-policy` |
 | `agent-coding-iteration` | 6 | архив `model-limit-continuation` (REQ-ACI-025…030; остальное — в change `agent-coding-iteration`) |
 | `scheduled-task-start` | 6 | архив `scheduled-task-start` (REQ-STS-001…006) |
+| `cancelled-task-reopen` | 3 | архив `reopen-cancelled-task` (REQ-RCT-001…003) |
+| `model-catalog-lifecycle` | 4 | архив `model-catalog-cleanup` (REQ-MCC-001…004) |
 
-Всего 82 требования. Проверяется разбором собственным парсером платформы:
+Всего 89 требований. Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
@@ -292,8 +294,7 @@ REQ-AUD-001…012. Приоритет — границы REST/MCP и Dev lease, 
 
 После `scheduled-task-start` по списку остаточных пунктов пользователь выбрал три: возврат отменённой задачи, фильтр опроса по
 репозиториям (отдельным MR, без change'а) и порядок в каталоге моделей. Два change'а:
-[`reopen-cancelled-task`](changes/reopen-cancelled-task/proposal.md) (REQ-RCT-001…003) и
-[`model-catalog-cleanup`](changes/model-catalog-cleanup/proposal.md) (REQ-MCC-001…004). Решения пользователя: выбор в списках —
+[`reopen-cancelled-task`](changes/archive/2026-10-06-reopen-cancelled-task/proposal.md) (REQ-RCT-001…003) и
+[`model-catalog-cleanup`](changes/archive/2026-10-06-model-catalog-cleanup/proposal.md) (REQ-MCC-001…004). Решения пользователя: выбор в списках —
 «скрывать совсем», удаление — «мягкое с проверкой ссылок». Платформенные части и страницы обоих слиты (RCT 1.1, 2.1; MCC 1.1, 2.1,
-2.2); документация: [4.12](../docs/ru/manual/04-repositories.md) (возврат отменённой задачи) и 13.1.2 (каталог моделей). Не
-заархивированы: архив после слияния документации обоих.
+2.2); документация: [4.12](../docs/ru/manual/04-repositories.md) (возврат отменённой задачи) и 13.1.2 (каталог моделей). Оба заархивированы 2026-10-06 (capabilities `cancelled-task-reopen`, `model-catalog-lifecycle`).
