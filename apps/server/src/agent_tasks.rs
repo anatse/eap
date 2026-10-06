@@ -199,6 +199,20 @@ pub struct AgentTaskResponse {
     /// zero value -- for a task that does not wait. Populated by [`attach_model_limit_wait`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_limit_wait: Option<ModelLimitWaitResponse>,
+    /// REQ-STS-001: the task may start no earlier than this. Absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_not_before: Option<DateTime<Utc>>,
+    /// REQ-STS-005: what an `open` task waits for -- `scheduled` (its start time) or `queued` (with the reason). Absent when
+    /// the task waits for nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch_wait: Option<DispatchWaitResponse>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct DispatchWaitResponse {
+    pub kind: &'static str,
+    pub reason: &'static str,
+    pub until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -216,6 +230,21 @@ impl From<metadata::model_limit_wait::ModelLimitWait> for ModelLimitWaitResponse
     fn from(wait: metadata::model_limit_wait::ModelLimitWait) -> Self {
         Self { deployment: wait.deployment, deployment_id: wait.deployment_id, limit_source: wait.limit_source, resumes_at: wait.resumes_at, waited_seconds: wait.waited_seconds, limit_seconds: wait.limit_seconds }
     }
+}
+
+/// Adds `dispatch_wait` to the open tasks that wait for their time or their place in the queue (same rule: a failed read leaves
+/// the tasks as they are).
+async fn attach_dispatch_wait(pool: &sqlx::PgPool, mut responses: Vec<AgentTaskResponse>) -> Vec<AgentTaskResponse> {
+    let ids: Vec<Uuid> = responses.iter().filter(|r| r.status == "open").map(|r| r.id).collect();
+    match metadata::dispatch_wait::for_tasks(pool, &ids).await {
+        Ok(mut waits) => {
+            for r in &mut responses {
+                r.dispatch_wait = waits.remove(&r.id).map(|wait| DispatchWaitResponse { kind: wait.kind, reason: wait.reason, until: wait.until });
+            }
+        }
+        Err(e) => tracing::error!(error = %e, "failed to read dispatch waits for a task list"),
+    }
+    responses
 }
 
 /// Adds `model_limit_wait` to the tasks that wait. A failed read leaves the tasks as they are: the wait is information, not
@@ -262,6 +291,8 @@ impl From<AgentTask> for AgentTaskResponse {
             blocked_reason: t.blocked_reason.map(|reason| reason.as_str()),
             openspec: None,
             model_limit_wait: None,
+            start_not_before: t.start_not_before,
+            dispatch_wait: None,
         }
     }
 }
@@ -359,6 +390,18 @@ pub struct CreateTaskRequest {
     /// the form (`validate_skill_tags`), never the content.
     #[serde(default)]
     pub skill_tags: Vec<String>,
+    /// REQ-STS-001: the task may start no earlier than this (RFC 3339, at most 30 days ahead).
+    #[serde(default)]
+    pub start_not_before: Option<DateTime<Utc>>,
+}
+
+/// For a PATCH field whose absence and `null` mean different things: `Some(None)` is "clear it", `None` is "leave it".
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 fn default_priority() -> String {
@@ -395,10 +438,11 @@ pub async fn create_task(State(state): State<AppState>, headers: HeaderMap, Path
         }
     }
 
-    match state.agent_tasks.create(Uuid::new_v4(), repo_id, &req.title, &req.description, priority, &claims.subject, req.merge_request_id, None, &req.skill_tags).await {
+    match state.agent_tasks.create_with_start(Uuid::new_v4(), repo_id, &req.title, &req.description, priority, &claims.subject, req.merge_request_id, None, &req.skill_tags, req.start_not_before).await {
         Ok(task) => {
             publish_task_status_changed(&state, &task, "created").await;
-            (StatusCode::CREATED, Json(AgentTaskResponse::from(task))).into_response()
+            let mut waiting = attach_dispatch_wait(&state.db_pool, vec![AgentTaskResponse::from(task)]).await;
+            (StatusCode::CREATED, Json(waiting.remove(0))).into_response()
         }
         Err(e) => error_response(e),
     }
@@ -438,13 +482,13 @@ pub async fn list_tasks(State(state): State<AppState>, headers: HeaderMap, Path(
         // stay that way even if that invariant is ever violated.
         let tasks: Vec<_> = tasks.into_iter().filter(|t| t.repo_id == repo_id && status.is_none_or(|s| t.status == s)).collect();
         let responses = attach_openspec_linkage(&state.db_pool, tasks.into_iter().map(AgentTaskResponse::from).collect()).await;
-        let responses = attach_model_limit_wait(&state.db_pool, responses).await;
+        let responses = attach_dispatch_wait(&state.db_pool, attach_model_limit_wait(&state.db_pool, responses).await).await;
         return Json(responses).into_response();
     }
     match state.agent_tasks.list_for_repo(repo_id, status).await {
         Ok(tasks) => {
             let responses = attach_openspec_linkage(&state.db_pool, tasks.into_iter().map(AgentTaskResponse::from).collect()).await;
-            let responses = attach_model_limit_wait(&state.db_pool, responses).await;
+            let responses = attach_dispatch_wait(&state.db_pool, attach_model_limit_wait(&state.db_pool, responses).await).await;
             Json(responses).into_response()
         }
         Err(e) => error_response(e),
@@ -459,7 +503,7 @@ pub async fn get_task(State(state): State<AppState>, headers: HeaderMap, Path((i
     match get_owned(&state, repo_id, task_id).await {
         Ok(task) => {
             let responses = attach_openspec_linkage(&state.db_pool, vec![AgentTaskResponse::from(task)]).await;
-            let mut responses = attach_model_limit_wait(&state.db_pool, responses).await;
+            let mut responses = attach_dispatch_wait(&state.db_pool, attach_model_limit_wait(&state.db_pool, responses).await).await;
             Json(responses.remove(0)).into_response()
         }
         Err(e) => error_response(e),
@@ -478,6 +522,9 @@ pub struct PatchTaskRequest {
     /// explicitly clears them.
     #[serde(default)]
     pub skill_tags: Option<Vec<String>>,
+    /// REQ-STS-002: `"2026-10-07T02:00:00Z"` sets the start time, `null` clears it (the task starts at once), absent leaves it.
+    #[serde(default, deserialize_with = "present_or_null")]
+    pub start_not_before: Option<Option<DateTime<Utc>>>,
 }
 
 /// `PATCH /repos/{id}/tasks/{task_id}` -- `write`, mirroring
@@ -500,8 +547,17 @@ pub async fn patch_task(State(state): State<AppState>, headers: HeaderMap, Path(
     {
         return response;
     }
+    // The start time first: when it is refused (a run is under way, the date is too far) nothing else of the request is applied.
+    if let Some(start) = req.start_not_before
+        && let Err(e) = state.agent_tasks.set_start_not_before(task_id, start).await
+    {
+        return error_response(e);
+    }
     match state.agent_tasks.update_fields(task_id, req.title.as_deref(), req.description.as_deref(), priority, req.skill_tags.as_deref()).await {
-        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Ok(task) => {
+            let mut waiting = attach_dispatch_wait(&state.db_pool, vec![AgentTaskResponse::from(task)]).await;
+            Json(waiting.remove(0)).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
