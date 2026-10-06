@@ -76,6 +76,47 @@ export function isValidCatalogSlug(value: string): boolean {
 const text = (body: Record<string, unknown>, key: string): string => (typeof body[key] === "string" ? (body[key] as string) : "");
 const num = (body: Record<string, unknown>, key: string, fallback: number): number => (typeof body[key] === "number" ? (body[key] as number) : fallback);
 const flag = (body: Record<string, unknown>, key: string): boolean => body[key] === true;
+
+/// REQ-MCC-001: what a choice may offer. An entity that is switched off (`enabled`, or `ready` for a profile) or deleted is not
+/// something a new reference should point at. Skill sets and processes have no switch: they are available unless deleted.
+function isAvailable(entity: CatalogEntity): boolean {
+  if (flag(entity.body, "deleted")) return false;
+  if (entity.kind === "profile") return flag(entity.body, "ready");
+  if (entity.kind === "provider" || entity.kind === "deployment" || entity.kind === "runtime" || entity.kind === "assignment") return flag(entity.body, "enabled");
+  return true;
+}
+
+/// A selection list of catalog entities (REQ-MCC-001): only the available ones are offered. The value an existing entity already
+/// holds stays visible as a read-only line when it has stopped being available, so a form never shows a blank where a reference is,
+/// and when nothing is available a hint says what to do instead of an empty field.
+function EntitySelect({ all, value, onChange, label, emptyHint, leading, disabled }: {
+  all: CatalogEntity[];
+  value: string;
+  onChange: (next: string) => void;
+  label: (entity: CatalogEntity) => string;
+  emptyHint: string;
+  leading?: { value: string; label: string };
+  disabled?: boolean;
+}) {
+  const { t } = useTranslation();
+  const available = all.filter(isAvailable);
+  const current = value ? all.find((entity) => entity.slug === value) : undefined;
+  const staleCurrent = value !== "" && !available.some((entity) => entity.slug === value);
+  return (
+    <>
+      <select className={SELECT_CLASS} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
+        {leading && <option value={leading.value}>{leading.label}</option>}
+        {staleCurrent && (
+          <option value={value} disabled>
+            {value} ({current && !flag(current.body, "deleted") ? t("org_models.now_unavailable") : t("org_models.now_deleted")})
+          </option>
+        )}
+        {available.map((entity) => <option key={entity.id} value={entity.slug}>{label(entity)}</option>)}
+      </select>
+      {available.length === 0 && <p className="mt-1 text-xs text-muted-foreground" data-testid="entity-select-empty">{emptyHint}</p>}
+    </>
+  );
+}
 const list = (body: Record<string, unknown>, key: string): string[] => (Array.isArray(body[key]) ? (body[key] as unknown[]).filter((x): x is string => typeof x === "string") : []);
 
 type DialogState = { kind: CatalogKind; entity?: CatalogEntity } | null;
@@ -624,7 +665,7 @@ function EnableAnywayDialog({ entity, verifying, onClose, onVerify, onAccept }: 
 /// dialog says so before it is saved.
 function AssignmentDialog({ orgId, org, orgDescendants, profiles, repos, hasAssignments, onClose, onSaved }: { orgId: string; org: OrgSummary | null; orgDescendants: OrgSummary[]; profiles: CatalogEntity[]; repos: RepoSummary[]; hasAssignments: boolean; onClose: () => void; onSaved: () => void }) {
   const { t } = useTranslation();
-  const [profileSlug, setProfileSlug] = useState(profiles[0]?.slug ?? "");
+  const [profileSlug, setProfileSlug] = useState(profiles.find(isAvailable)?.slug ?? "");
   const [scope, setScope] = useState<string>("organization");
   const [effect, setEffect] = useState("allow");
   const [busy, setBusy] = useState(false);
@@ -657,9 +698,7 @@ function AssignmentDialog({ orgId, org, orgDescendants, profiles, repos, hasAssi
         </DialogHeader>
         <div className="flex flex-col gap-3">
           <Field label={t("org_models.worker_profile")}>
-            <select className={SELECT_CLASS} value={profileSlug} onChange={(e) => setProfileSlug(e.target.value)}>
-              {profiles.map((p) => <option key={p.id} value={p.slug}>{p.slug} (v{p.version})</option>)}
-            </select>
+            <EntitySelect all={profiles} value={profileSlug} onChange={setProfileSlug} label={(p) => `${p.slug} (v${p.version})`} emptyHint={t("org_models.no_ready_profile")} />
           </Field>
           <Field label={t("org_models.scope")}>
             <select className={SELECT_CLASS} value={scope} onChange={(e) => setScope(e.target.value)}>
@@ -738,7 +777,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [refName, setRefName] = useState(existingRef && existingRef.store !== "platform" ? existingRef.name ?? "" : "");
   const [confirmExternal, setConfirmExternal] = useState(false);
   // deployment
-  const [providerSlug, setProviderSlug] = useState(text(body, "provider") || providers[0]?.slug || "");
+  const [providerSlug, setProviderSlug] = useState(text(body, "provider") || providers.find(isAvailable)?.slug || "");
   const [modelId, setModelId] = useState(text(body, "model_id"));
   const [compat, setCompat] = useState(text(body, "compatibility_profile") || COMPATIBILITY[0]);
   const [tokenBudgetEnabled, setTokenBudgetEnabled] = useState(typeof body.token_limit === "number" && typeof body.token_window_seconds === "number");
@@ -759,9 +798,9 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [capabilities, setCapabilities] = useState(list(body, "capabilities").join(",") || "tool_calling,streaming");
   const [concurrency, setConcurrency] = useState(String(num(body, "max_concurrency", 1)));
   // runtime
-  const [profileId, setProfileId] = useState(text(body, "profile_id") || profiles[0]?.slug || "");
+  const [profileId, setProfileId] = useState(text(body, "profile_id") || profiles.find(isAvailable)?.slug || "");
   const [role, setRole] = useState(text(body, "role") || "explore");
-  const [deploymentSlug, setDeploymentSlug] = useState(text(body, "deployment") || deployments[0]?.slug || "");
+  const [deploymentSlug, setDeploymentSlug] = useState(text(body, "deployment") || deployments.find(isAvailable)?.slug || "");
   const [priority, setPriority] = useState(String(num(body, "priority", 100)));
   const [networks, setNetworks] = useState(list(body, "allowed_networks").join(",") || "platform-api,model-endpoint");
 
@@ -909,10 +948,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <Field label={t("org_models.profile_provider_retry_delay")}><Input type="number" min={0} max={3600} step={1} value={providerRetryDelay} onChange={(e) => setProviderRetryDelay(e.target.value)} /></Field>
               </div>
               <Field label={t("org_models.profile_advisor_deployment")}>
-                <select className={SELECT_CLASS} value={advisorDeployment} onChange={(e) => setAdvisorDeployment(e.target.value)}>
-                  <option value="">{t("org_models.profile_no_advisor")}</option>
-                  {deployments.map((d) => <option key={d.id} value={d.slug}>{d.slug} — {text(d.body, "model_id")}</option>)}
-                </select>
+                <EntitySelect all={deployments} value={advisorDeployment} onChange={setAdvisorDeployment} label={(d) => `${d.slug} — ${text(d.body, "model_id")}`} emptyHint={t("org_models.no_enabled_deployment")} leading={{ value: "", label: t("org_models.profile_no_advisor") }} />
               </Field>
               <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={profileReady} onChange={(e) => setProfileReady(e.target.checked)} />{t("org_models.profile_ready")}</label>
               <p className="text-xs text-muted-foreground">{t("org_models.profile_version_note")}</p>
@@ -922,9 +958,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           {kind === "deployment" && (
             <>
               <Field label={t("org_models.provider")}>
-                <select className={SELECT_CLASS} value={providerSlug} onChange={(e) => setProviderSlug(e.target.value)}>
-                  {providers.map((p) => <option key={p.id} value={p.slug}>{p.slug}</option>)}
-                </select>
+                <EntitySelect all={providers} value={providerSlug} onChange={setProviderSlug} label={(p) => p.slug} emptyHint={t("org_models.no_enabled_provider")} />
               </Field>
               <Field label={t("org_models.model_id")}><Input value={modelId} onChange={(e) => setModelId(e.target.value)} placeholder="qwen2.5-coder:7b-instruct" /></Field>
               <label className="flex items-center gap-2 text-sm">
@@ -967,10 +1001,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <Field label={t("org_models.skills_chars")}><Input type="number" value={skillChars} disabled={skillForm === "none"} onChange={(e) => setSkillChars(e.target.value)} /></Field>
               </div>
               <Field label={t("org_models.skills_set")} hint={t("org_models.skills_set_hint")}>
-                <select className={SELECT_CLASS} value={skillSet} disabled={skillForm === "none"} onChange={(e) => setSkillSet(e.target.value)}>
-                  <option value="">{t("org_models.skills_set_none")}</option>
-                  {skillSets.map((s) => <option key={s.id} value={s.slug}>{s.slug} · {text(s.body, "display_name")}</option>)}
-                </select>
+                <EntitySelect all={skillSets} value={skillSet} onChange={setSkillSet} label={(s) => `${s.slug} · ${text(s.body, "display_name")}`} emptyHint="" leading={{ value: "", label: t("org_models.skills_set_none") }} disabled={skillForm === "none"} />
               </Field>
               <Field label={t("org_models.skills_notes")}>
                 <Textarea rows={3} value={skillNotes} disabled={skillForm === "none" || skillSet !== ""} maxLength={1500} placeholder={t("org_models.skills_notes_hint")} onChange={(e) => setSkillNotes(e.target.value)} />
@@ -996,14 +1027,10 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 </select>
               </Field>
               <Field label={t("org_models.worker_profile")}>
-                <select className={SELECT_CLASS} value={profileId} onChange={(e) => setProfileId(e.target.value)}>
-                  {profiles.map((p) => <option key={p.id} value={p.slug}>{p.slug} (v{p.version})</option>)}
-                </select>
+                <EntitySelect all={profiles} value={profileId} onChange={setProfileId} label={(p) => `${p.slug} (v${p.version})`} emptyHint={t("org_models.no_ready_profile")} />
               </Field>
               <Field label={t("org_models.deployment")}>
-                <select className={SELECT_CLASS} value={deploymentSlug} onChange={(e) => setDeploymentSlug(e.target.value)}>
-                  {deployments.map((d) => <option key={d.id} value={d.slug}>{d.slug} — {text(d.body, "model_id")}</option>)}
-                </select>
+                <EntitySelect all={deployments} value={deploymentSlug} onChange={setDeploymentSlug} label={(d) => `${d.slug} — ${text(d.body, "model_id")}`} emptyHint={t("org_models.no_enabled_deployment")} />
               </Field>
               <div className="grid grid-cols-2 gap-2">
                 <Field label={t("org_models.priority")}><Input type="number" value={priority} onChange={(e) => setPriority(e.target.value)} /></Field>
