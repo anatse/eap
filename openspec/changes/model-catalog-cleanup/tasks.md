@@ -44,5 +44,6 @@
 
 ## 3. Документация
 
-- [ ] 3.1 `docs/ru/manual` (страница Models: выбор и удаление), `openspec/project.md` (Sonnet; зависит от 2.1, 2.2; доказательство:
+- [x] 3.1 `docs/ru/manual` (страница Models: выбор и удаление), `openspec/project.md` (Sonnet; зависит от 2.1, 2.2; доказательство:
   названия маршрута и полей совпадают с кодом).
+  Сделано: `docs/ru/manual/13-devops-and-deployment.md` (13.1.2, списки выбора и удаление), `openspec/project.md`; маршрут, параметр `include_deleted`, коды ответов и правила ссылок сверены с кодом (`model_catalog::delete`, `ModelCatalogRepository::delete`).
