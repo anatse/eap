@@ -5,6 +5,7 @@ import { Link, useParams } from "react-router";
 import {
   type AgentTaskInfo,
   type AgentRunInfo,
+  type DispatchWait,
   type DependencyTaskInfo,
   type ModelLimitWait,
   type TaskAttempt,
@@ -33,9 +34,11 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { StartTimeFields } from "@/components/StartTimeFields";
 import { Textarea } from "@/components/ui/textarea";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { TASK_KINDS, type TaskKind, taskKind } from "@/lib/taskKind";
+import { localStamp, toApiTime, utcClock } from "@/lib/startTime";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 /// How often a page that shows a waiting task reads the task list again.
@@ -152,7 +155,7 @@ export function RepoTasksPage() {
 
   // A wait ends by itself, with no action on the page, so while any task waits the list is read again: the line must not stay
   // after the attempt has started, nor the button offer a "continue now" that the server would refuse.
-  const anyTaskWaits = tasks?.some((task) => task.model_limit_wait) ?? false;
+  const anyTaskWaits = tasks?.some((task) => task.model_limit_wait || task.dispatch_wait) ?? false;
   useEffect(() => {
     if (!anyTaskWaits) return;
     const timer = window.setInterval(() => void load(), WAIT_REFRESH_MS);
@@ -190,6 +193,31 @@ export function RepoTasksPage() {
     setSelected(new Set());
     setCancellingMany(false);
     if (failed.length > 0) setError(failed.join("\n"));
+    await load();
+  }
+
+  // The same time for every selected task. One that the platform refuses (a run is under way, the task is done) does not stop the
+  // others: the rest are set, and the page names the ones that were not.
+  const [batchTime, setBatchTime] = useState("");
+  const [batchTimeOpen, setBatchTimeOpen] = useState(false);
+
+  async function setTimeOfSelected(startNotBefore: string | null) {
+    const ids = [...selected];
+    if (ids.length === 0) return;
+    setError(null);
+    setCancellingMany(true);
+    const failed: string[] = [];
+    for (const id of ids) {
+      try {
+        await updateTask(repoId, id, { startNotBefore });
+      } catch (e) {
+        failed.push(`${id.slice(0, 8)}: ${String(e)}`);
+      }
+    }
+    setCancellingMany(false);
+    setBatchTimeOpen(false);
+    setSelected(new Set(failed.length > 0 ? ids.filter((id) => failed.some((line) => line.startsWith(id.slice(0, 8)))) : []));
+    if (failed.length > 0) setError(t("repo_tasks_page.start_time.batch_failed", { list: failed.join("\n") }));
     await load();
   }
 
@@ -356,7 +384,23 @@ export function RepoTasksPage() {
                 onChange={(e) => setSelected(e.target.checked ? new Set(filteredTasks.filter((task) => task.status === "open" || task.status === "in_progress").map((task) => task.id)) : new Set())}
               />
               <span className="text-muted-foreground">{t("repo_tasks_page.select_all_shown")}</span>
-              <Button variant="outline" size="sm" className="ml-auto" disabled={selected.size === 0 || cancellingMany} onClick={() => void cancelSelected()}>
+              <Popover open={batchTimeOpen} onOpenChange={setBatchTimeOpen}>
+                <PopoverTrigger asChild>
+                  <Button variant="outline" size="sm" className="ml-auto" disabled={selected.size === 0 || cancellingMany}>
+                    {t("repo_tasks_page.start_time.set_selected", { count: selected.size })}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent className="w-auto">
+                  <StartTimeFields value={batchTime} onChange={setBatchTime} />
+                  <Button size="sm" className="mt-3" disabled={!toApiTime(batchTime) || cancellingMany} onClick={() => void setTimeOfSelected(toApiTime(batchTime))}>
+                    {t("repo_tasks_page.start_time.apply")}
+                  </Button>
+                </PopoverContent>
+              </Popover>
+              <Button variant="outline" size="sm" disabled={selected.size === 0 || cancellingMany} onClick={() => void setTimeOfSelected(null)}>
+                {t("repo_tasks_page.start_time.run_now_selected", { count: selected.size })}
+              </Button>
+              <Button variant="outline" size="sm" disabled={selected.size === 0 || cancellingMany} onClick={() => void cancelSelected()}>
                 {t("repo_tasks_page.cancel_selected", { count: selected.size })}
               </Button>
             </div>
@@ -402,6 +446,14 @@ export function RepoTasksPage() {
                     {latestRunByTask.has(task.id) && <AttemptsBadge repoId={repoId} taskId={task.id} />}
                   </div>
                   {task.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p>}
+                  {task.dispatch_wait && (
+                    <DispatchWaitLine
+                      wait={task.dispatch_wait}
+                      startNotBefore={task.start_not_before}
+                      pending={pending === task.id}
+                      onRunNow={() => void run(task.id, (repo, id) => updateTask(repo, id, { startNotBefore: null }))}
+                    />
+                  )}
                   {task.model_limit_wait && (
                     <ModelLimitWaitLine
                       wait={task.model_limit_wait}
@@ -499,6 +551,33 @@ function ModelLimitWaitLine({ wait, pending, onContinue }: { wait: ModelLimitWai
       <Button variant="outline" size="sm" disabled={pending} onClick={onContinue}>
         {t("repo_tasks_page.wait_continue_now")}
       </Button>
+    </div>
+  );
+}
+
+/// REQ-STS-005: what an open task waits for. A task with a time ahead says when it starts -- on the viewer's clock and in UTC --
+/// and offers to start it now; a task whose time has come says what holds it in the queue.
+function DispatchWaitLine({ wait, startNotBefore, pending, onRunNow }: { wait: DispatchWait; startNotBefore?: string; pending: boolean; onRunNow: () => void }) {
+  const { t } = useTranslation();
+  const at = wait.until ?? startNotBefore;
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-2 text-sm" role="status" data-testid="dispatch-wait">
+      {wait.kind === "scheduled" && at ? (
+        <>
+          <Badge variant="outline" className="gap-1 border-sky-500 text-sky-700">
+            <CircleDashed className="size-3" />
+            {t("repo_tasks_page.start_time.scheduled_line", { local: localStamp(at), utc: utcClock(at) })}
+          </Badge>
+          <Button variant="outline" size="sm" disabled={pending} onClick={onRunNow}>
+            {t("repo_tasks_page.start_time.run_now")}
+          </Button>
+        </>
+      ) : (
+        <Badge variant="outline" className="gap-1 text-muted-foreground">
+          <CircleDashed className="size-3" />
+          {t("repo_tasks_page.start_time.queued_line", { reason: t(`repo_tasks_page.start_time.reasons.${wait.reason}`, wait.reason) })}
+        </Badge>
+      )}
     </div>
   );
 }
@@ -784,6 +863,7 @@ function CreateTaskDialog({ repoId, open, onOpenChange, onCreated }: { repoId: s
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [priority, setPriority] = useState<AgentTaskInfo["priority"]>("normal");
+  const [startTime, setStartTime] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -792,6 +872,7 @@ function CreateTaskDialog({ repoId, open, onOpenChange, onCreated }: { repoId: s
       setTitle("");
       setDescription("");
       setPriority("normal");
+      setStartTime("");
       setError(null);
     }
   }, [open]);
@@ -800,7 +881,7 @@ function CreateTaskDialog({ repoId, open, onOpenChange, onCreated }: { repoId: s
     setSubmitting(true);
     setError(null);
     try {
-      await createTask(repoId, title.trim(), description, priority);
+      await createTask(repoId, title.trim(), description, priority, undefined, undefined, toApiTime(startTime) ?? undefined);
       onOpenChange(false);
       await onCreated();
     } catch (e) {
@@ -827,6 +908,7 @@ function CreateTaskDialog({ repoId, open, onOpenChange, onCreated }: { repoId: s
               <PriorityOptions />
             </SelectContent>
           </Select>
+          <StartTimeFields value={startTime} onChange={setStartTime} />
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>

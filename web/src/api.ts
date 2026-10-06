@@ -1236,6 +1236,17 @@ export interface AgentTaskInfo {
   /// REQ-ACI-029: present only while the task's chain waits for its model provider's limit. Absent -- not zero --
   /// for a task that does not wait.
   model_limit_wait?: ModelLimitWait;
+  /// scheduled-task-start REQ-STS-001: the task is not started before this instant.
+  start_not_before?: string;
+  /// REQ-STS-005: why an open task is not running yet -- `scheduled` (its start time is ahead) or `queued` (its time has come
+  /// and the profile's queue, a limit or a pause holds it). Absent when it waits for nothing.
+  dispatch_wait?: DispatchWait;
+}
+
+export interface DispatchWait {
+  kind: "scheduled" | "queued";
+  reason: "start_time" | "profile_slot" | "deployment_paused" | "execution_paused" | "token_budget";
+  until?: string;
 }
 
 /// What a waiting task shows: where it waits, why the time is what it is, and how much of the allowed wait is spent.
@@ -1289,8 +1300,10 @@ export async function createTask(
   // about the tag reaching a webhook receiver, not a creation form),
   // but the API accepts them for a caller that has them in hand.
   skillTags?: string[],
+  // scheduled-task-start: an instant (ISO 8601); omitted means no start time.
+  startNotBefore?: string,
 ): Promise<AgentTaskInfo> {
-  const res = await apiMutate(`/repos/${repoId}/tasks`, "POST", { title, description, priority, merge_request_id: mergeRequestId, skill_tags: skillTags });
+  const res = await apiMutate(`/repos/${repoId}/tasks`, "POST", { title, description, priority, merge_request_id: mergeRequestId, skill_tags: skillTags, start_not_before: startNotBefore });
   await expectOk(res, "POST task");
   return (await res.json()) as AgentTaskInfo;
 }
@@ -1298,9 +1311,16 @@ export async function createTask(
 export async function updateTask(
   repoId: string,
   taskId: string,
-  fields: { title?: string; description?: string; priority?: AgentTaskInfo["priority"]; skillTags?: string[] },
+  // `startNotBefore`: an instant sets the time, `null` clears it ("start now"), absent leaves it alone.
+  fields: { title?: string; description?: string; priority?: AgentTaskInfo["priority"]; skillTags?: string[]; startNotBefore?: string | null },
 ): Promise<AgentTaskInfo> {
-  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}`, "PATCH", { title: fields.title, description: fields.description, priority: fields.priority, skill_tags: fields.skillTags });
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}`, "PATCH", {
+    title: fields.title,
+    description: fields.description,
+    priority: fields.priority,
+    skill_tags: fields.skillTags,
+    ...(fields.startNotBefore !== undefined ? { start_not_before: fields.startNotBefore } : {}),
+  });
   await expectOk(res, "PATCH task");
   return (await res.json()) as AgentTaskInfo;
 }

@@ -371,6 +371,28 @@
     "wait_line": "Waiting for the model limit on {{deployment}} until {{at}} UTC, {{waited}} of {{limit}} waited",
     "wait_hours": "{{n}} h",
     "wait_minutes": "{{n}} min",
+    "start_time": {
+      "label": "Start no earlier than",
+      "placeholder": "As soon as an agent is free",
+      "tonight": "Tonight 02:00",
+      "tomorrow": "Tomorrow 02:00",
+      "clear": "Now",
+      "hint": "{{local}} your time = {{utc}} UTC",
+      "scheduled_line": "Starts {{local}} ({{utc}} UTC)",
+      "run_now": "Run now",
+      "queued_line": "Queued: {{reason}}",
+      "reasons": {
+        "profile_slot": "the profile has no free slot",
+        "deployment_paused": "the model's limit is reached, waiting for the reset",
+        "execution_paused": "the process is paused",
+        "token_budget": "the model's token budget",
+        "start_time": "the start time has not come"
+      },
+      "set_selected": "Set time ({{count}})",
+      "run_now_selected": "Run now ({{count}})",
+      "apply": "Set",
+      "batch_failed": "Failed for: {{list}}"
+    },
     "wait_continue_now": "Continue now",
     "wait_source": {
       "provider_header": "The reset time came from the provider's response header",
