@@ -1046,6 +1046,35 @@ pub(crate) mod tests {
         assert!(!serde_json::to_string(&result).unwrap().contains("sk-verify-secret"));
     }
 
+    // ---- the scripted limit provider (demo/mock-limit-provider.py, model-limit-continuation 6.1) ----
+
+    /// The stand's stand-in model must get through the catalog's own admission probes, or no deployment can be pointed at
+    /// it. This starts the real script (the artifact, not a copy of its answers) and runs the real probes against it.
+    /// Needs `python3`; a host without it fails here, loudly, rather than passing on nothing.
+    #[tokio::test]
+    // Test fixtures deliberately assert by panicking and index their known response shape.
+    #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+    async fn the_scripted_limit_provider_passes_the_catalogs_probes() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../demo/mock-limit-provider.py");
+        let mut child = std::process::Command::new("python3")
+            .args([script, "--host", "127.0.0.1", "--port", &port.to_string(), "--plan-file", "a.rs", "--plan-symbol", "a"])
+            .stdout(std::process::Stdio::null()).spawn().expect("python3 starts the scripted provider");
+        let url = format!("http://127.0.0.1:{port}");
+        for _ in 0..50 {
+            if reqwest::get(format!("{url}/models")).await.is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let general = probe(&url, None, "mock-model", "openai-chat-completions-v1", Duration::from_secs(10)).await;
+        let proposal = probe_proposal_repeated(&url, None, "mock-model", "openai-chat-completions-v1", None, 2, Duration::from_secs(10)).await;
+        let coding = probe_coding_repeated(&url, None, "mock-model", "openai-chat-completions-v1", 2, Duration::from_secs(10)).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(general.ok, "{:?}", general.checks);
+        assert!(proposal.ok, "propose admission: {:?}", proposal.problems);
+        assert!(coding.ok, "coding admission: {:?}", coding.problems);
+    }
+
     // ---- proposal probe ----------------------------------------------------
 
     pub(crate) fn valid_arguments() -> Value {

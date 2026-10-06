@@ -9,6 +9,8 @@ here is a script:
   * the `plan` stage gets the plan given on the command line;
   * `GET /models` lists `--model-id` and the catalog's tool probe (one `echo` tool) is answered
     with an `echo` call, so the deployment's "check the model" passes;
+  * the catalog's admission probes for the `propose` and `coding` roles are answered with a call
+    that passes them (files in demo/mock-limit-calls/), so the deployment can be admitted;
   * the first `edit` request after the plan starts the limit: from then on EVERY request answers 429 until
     `--reset-seconds` have passed, whoever sends it (a second task on the same deployment
     included);
@@ -31,6 +33,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # The first words of the stage instructions the worker appends (apps/agent-controller/src/worker.rs).
+# The catalog's admission probes (apps/server/src/model_verify.rs): the proposal fixture and the coding fixture.
+PROPOSE_MARK = "Write the OpenSpec change for this request by calling submit_proposal once"
+CODING_MARK = "fixture/greeting.rs"
+HERE = __import__("os").path.dirname(__import__("os").path.abspath(__file__))
+
 PLAN_MARK = "Before any edit, write the plan of this task"
 WRITE_TEST_MARK = "Before any change to product code, write the automated test"
 
@@ -41,6 +48,12 @@ def classify(body):
     names = [(tool.get("function") or {}).get("name") for tool in body.get("tools") or []]
     if names == ["echo"]:
         return "probe"
+    first_user = next((m.get("content") for m in body.get("messages") or [] if m.get("role") == "user"), "")
+    first_user = first_user if isinstance(first_user, str) else json.dumps(first_user)
+    if PROPOSE_MARK in first_user:
+        return "probe_propose"
+    if names == ["workspace__edit_file"] and CODING_MARK in first_user:
+        return "probe_coding"
     messages = body.get("messages") or []
     for message in reversed(messages):
         if message.get("role") != "user":
@@ -53,6 +66,18 @@ def classify(body):
             return "write_test"
         break
     return "edit"
+
+
+def next_call(args, stage, body):
+    """(number, call) of the next scripted tool call of this stage, or None when its list is used up.
+    The calls of a stage are told apart by the ids this script gave them (`call_scripted_<stage>_<n>`)."""
+    path = {"write_test": args.write_test_call, "edit": args.edit_call}.get(stage)
+    if not path:
+        return None
+    calls = json.load(open(path))  # [{"name": "...", "arguments": {...}}, ...]
+    prefix = f"call_scripted_{stage}_"
+    done = sum(1 for m in body.get("messages") or [] if m.get("role") == "tool" and str(m.get("tool_call_id", "")).startswith(prefix))
+    return (done + 1, calls[done]) if done < len(calls) else None
 
 
 class Script:
@@ -158,19 +183,30 @@ def make_handler(script):
                 self._send(status, headers, json.dumps(payload), "application/json")
                 return
             usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
-            if stage == "probe":
+            called = any(m.get("role") == "tool" for m in body.get("messages") or [])
+            if stage == "probe_propose" and not called:
+                arguments = json.load(open(args.propose_file))
+                delta = {"tool_calls": [{"index": 0, "id": "call_probe_propose", "type": "function", "function": {
+                    "name": "mcp__submit_proposal", "arguments": json.dumps(arguments)}}]}
+            elif stage == "probe_coding" and not called:
+                arguments = json.load(open(args.coding_fixture_file))
+                delta = {"tool_calls": [{"index": 0, "id": "call_probe_coding", "type": "function", "function": {
+                    "name": "workspace__edit_file", "arguments": json.dumps(arguments)}}]}
+            elif stage.startswith("probe_"):
+                delta = {"content": "done"}
+            elif stage == "probe":
                 delta = {"tool_calls": [{"index": 0, "id": "call_probe_1", "type": "function", "function": {
                     "name": "echo", "arguments": json.dumps({"text": "probe"})}}]}
             elif stage == "plan":
                 plan = [{"file": args.plan_file, "symbol": args.plan_symbol, "change": args.plan_change}]
                 delta = {"content": json.dumps(plan)}
+            elif next_call(args, stage, body):
+                number, call = next_call(args, stage, body)
+                delta = {"tool_calls": [{"index": 0, "id": f"call_scripted_{stage}_{number}", "type": "function", "function": {
+                    "name": call["name"], "arguments": json.dumps(call["arguments"])}}]}
             elif stage == "write_test":
                 delta = {"content": json.dumps({"test": {"package": args.test_package, "name": args.test_name}})
                          if args.test_name else json.dumps({"test": None, "reason": "scripted provider names no test"})}
-            elif args.edit_call and not any(m.get("role") == "tool" for m in body.get("messages") or []):
-                call = json.load(open(args.edit_call))  # {"name": "...", "arguments": {...}}
-                delta = {"tool_calls": [{"index": 0, "id": "call_scripted_1", "type": "function", "function": {
-                    "name": call["name"], "arguments": json.dumps(call["arguments"])}}]}
             else:
                 delta = {"content": "Edit stage finished (scripted)."}
             self._send(200, {}, sse(delta, usage), "text/event-stream")
@@ -183,6 +219,10 @@ def main():
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=18080)
     parser.add_argument("--model-id", default="mock-model", help="the id GET /models lists; the deployment's model must be this")
+    parser.add_argument("--propose-file", default=HERE + "/mock-limit-calls/propose-fixture.json",
+                        help="the submit_proposal arguments that pass the catalog's propose admission")
+    parser.add_argument("--coding-fixture-file", default=HERE + "/mock-limit-calls/coding-fixture.json",
+                        help="the workspace__edit_file arguments that pass the catalog's coding admission")
     parser.add_argument("--reset-seconds", type=int, default=90, help="how long the limit lasts after the first edit request")
     parser.add_argument("--variant", choices=["header", "body", "both", "retry-after"], default="header",
                         help="where the 429 names the reset: X-RateLimit-Reset header, OpenRouter-style body, both, or Retry-After")
@@ -191,7 +231,8 @@ def main():
     parser.add_argument("--plan-change", default="make the change the task asks for")
     parser.add_argument("--test-package", default="")
     parser.add_argument("--test-name", default="", help="name a test in write_test; leave empty when the task declares its own check")
-    parser.add_argument("--edit-call", help="JSON file {name, arguments}: the one tool call the edit stage makes after the reset")
+    parser.add_argument("--write-test-call", help="JSON file [{name, arguments}, ...]: the tool calls the write_test stage makes before it names --test-name")
+    parser.add_argument("--edit-call", help="JSON file [{name, arguments}, ...]: the tool calls the edit stage makes after the reset")
     args = parser.parse_args()
     script = Script(args)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(script))
