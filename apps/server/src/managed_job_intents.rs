@@ -1150,6 +1150,61 @@ pub async fn update_retry(
     Json(ManagedJobRetryResponse::from(row)).into_response()
 }
 
+/// `POST /repos/{id}/tasks/{task_id}/resume-wait` -- `write`, human credentials only (REQ-ACI-029). "Continue now" for a
+/// task whose chain waits for a model limit: its waiting retries become due at once, and the pause of the deployments
+/// they wait on is lifted by the person. No attempt is spent. An agent token is refused -- a chain must not be able to
+/// lift the limit its own failure set.
+pub async fn resume_wait(State(state): State<AppState>, headers: HeaderMap, Path((repo_uuid, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authorize(&state, &headers, repo_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
+        return (StatusCode::FORBIDDEN, "only a person may continue a task that waits for a model limit").into_response();
+    }
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    let retries_resumed: i64 = match sqlx::query_scalar(
+        "WITH resumed AS (
+             UPDATE managed_job_retry SET not_before = now(), updated_at = now()
+              WHERE repo_id = $1 AND task_id = $2 AND state IN ('reserved', 'run_created')
+          RETURNING 1)
+         SELECT count(*) FROM resumed",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(task_id)
+    .fetch_one(&mut *tx)
+    .await {
+        Ok(count) => count,
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    if retries_resumed == 0 {
+        return error_response(Error::Conflict("the task does not wait for a model limit".into()));
+    }
+    let pauses_lifted = match sqlx::query(
+        "UPDATE model_deployment_pause SET lifted_by = $3, lifted_at = now(), updated_at = now()
+          WHERE paused_until > now() AND lifted_at IS NULL
+            AND deployment_catalog_entity_id IN (
+                SELECT intent.deployment_catalog_entity_id FROM managed_job_intent intent
+                 WHERE intent.repo_id = $1 AND intent.task_id = $2 AND intent.deployment_catalog_entity_id IS NOT NULL)",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(task_id)
+    .bind(&claims.subject)
+    .execute(&mut *tx)
+    .await {
+        Ok(result) => result.rows_affected(),
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    if let Err(error) = tx.commit().await {
+        return error_response(Error::Other(error.to_string()));
+    }
+    Json(serde_json::json!({ "retries_resumed": retries_resumed, "pauses_lifted": pauses_lifted })).into_response()
+}
+
 /// The retries the controller reconciles, each with the process its chain is pinned to (REQ-ACI-020).
 const LIST_DUE_RETRIES_SQL: &str = "SELECT retry.id, retry.intent_id, retry.repo_id, retry.task_id, retry.attempt,
                 retry.parent_run_id, retry.child_run_id, retry.operation_key,
@@ -1968,5 +2023,111 @@ mod managed_retry_tests {
         assert_eq!((result.decision.as_str(), result.retry.is_none()), ("needs_decomposition", true));
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// The retry a provider limit left waiting, with its deployment paused until the same time.
+    async fn waiting_retry_fixture(pool: &PgPool) -> (RepoId, Uuid, Uuid, Uuid) {
+        let (repo_id, intent_id, parent_run_id) = fixture(pool).await;
+        let deployment = Uuid::new_v4();
+        sqlx::query("UPDATE managed_job_intent SET deployment_catalog_entity_id = $2 WHERE id = $1").bind(intent_id).bind(deployment).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)")
+            .bind(parent_run_id)
+            .bind(serde_json::json!({"status": 429, "retry_after_seconds": 600, "limit_source": "provider_header"}))
+            .execute(pool).await.unwrap();
+        let retry = reserve_retry_paused(pool, repo_id, intent_id, parent_run_id, 3, 0, None, false, 300, 172_800).await.unwrap().retry.expect("a retry is reserved");
+        let task_id: Uuid = sqlx::query_scalar("SELECT task_id FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(pool).await.unwrap();
+        (repo_id, task_id, retry.id, deployment)
+    }
+
+    async fn retry_due(pool: &PgPool, retry_id: Uuid) -> bool {
+        sqlx::query_as::<_, RetryRow>(LIST_DUE_RETRIES_SQL).fetch_all(pool).await.unwrap().into_iter().any(|row| row.id == retry_id)
+    }
+
+    /// REQ-ACI-029 (task 4.2): cancelling the task moves its waiting retry to `cancelled` in the same transaction, so the
+    /// due list does not return it even once the wait is over.
+    #[tokio::test]
+    async fn cancelling_the_task_cancels_its_waiting_retry_and_the_due_list_does_not_return_it() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (_repo_id, task_id, retry_id, deployment) = waiting_retry_fixture(&pool).await;
+        sqlx::query("UPDATE managed_job_retry SET not_before = now() - interval '1 second' WHERE id = $1").bind(retry_id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE model_deployment_pause SET paused_until = now() - interval '1 second' WHERE deployment_catalog_entity_id = $1").bind(deployment).execute(&pool).await.unwrap();
+        assert!(retry_due(&pool, retry_id).await, "precondition: once the wait is over the retry is due");
+
+        PostgresAgentTaskRepository::new(pool.clone()).cancel(task_id).await.unwrap();
+
+        let state: String = sqlx::query_scalar("SELECT state FROM managed_job_retry WHERE id = $1").bind(retry_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(state, "cancelled", "the cancel must move the waiting retry to cancelled");
+        assert!(!retry_due(&pool, retry_id).await, "a cancelled task's retry is not due");
+    }
+
+    /// REQ-ACI-029 (task 4.2): a run the controller created for a retry, not yet a Job, is cancelled with the task, and its
+    /// grant is revoked in the same transaction.
+    #[tokio::test]
+    async fn cancelling_the_task_cancels_the_run_created_under_its_retry_and_revokes_its_grant() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, task_id, retry_id, _deployment) = waiting_retry_fixture(&pool).await;
+        let child_run_id: Uuid = sqlx::query_scalar("SELECT child_run_id FROM managed_job_retry WHERE id = $1").bind(retry_id).fetch_one(&pool).await.unwrap();
+        PostgresAgentRunRepository::new(pool.clone()).create(NewAgentRun {
+            id: child_run_id, repo_id, system_id: None, spec_change_id: None,
+            agent_task_id: Some(task_id), repository_change_id: None, parent_run_id: None,
+            subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
+            provider: None, model_id: None, profile_id: Some("test-profile".into()),
+            profile_version: Some(1), deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap();
+        sqlx::query("UPDATE managed_job_retry SET state = 'run_created' WHERE id = $1").bind(retry_id).execute(&pool).await.unwrap();
+        let grant = auth::pat::create_agent(&pool, "controller", "retry grant", None).await.unwrap();
+        sqlx::query("UPDATE agent_run SET grant_id = $2 WHERE id = $1").bind(child_run_id).bind(grant.id).execute(&pool).await.unwrap();
+
+        PostgresAgentTaskRepository::new(pool.clone()).cancel(task_id).await.unwrap();
+
+        let status: String = sqlx::query_scalar("SELECT status FROM agent_run WHERE id = $1").bind(child_run_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(status, "cancelled", "the run created under the cancelled retry must be cancelled");
+        let revoked: bool = sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM personal_access_token WHERE id = $1").bind(grant.id).fetch_one(&pool).await.unwrap();
+        assert!(revoked, "the grant of the cancelled run must be revoked");
+    }
+
+    /// REQ-ACI-029 (task 4.2): "continue now" makes the task's waiting retry due and lifts its deployment's pause, for a
+    /// person only. An agent token gets 403 and changes neither.
+    #[tokio::test]
+    async fn resume_wait_is_for_a_person_only_and_makes_the_waiting_retry_due() {
+        use base64::Engine as _;
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, task_id, retry_id, deployment) = waiting_retry_fixture(&pool).await;
+        // The authorizer decides only for a repository inside an org tree.
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Resume Wait", common::OrgSlug::new(format!("resume_wait_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        crate::tests::bind_and_invalidate(&state, org_id, "resume-agent", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let human = crate::tests::authenticated_as(&pool, "alice").await;
+        let agent_token = auth::pat::create_agent(&pool, "resume-agent", "resume agent", None).await.unwrap().token;
+        let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{agent_token}")));
+        let app = crate::build_app(state.clone());
+        let uri = format!("/repos/{repo_id}/tasks/{task_id}/resume-wait");
+        let post = |authorization: String| {
+            let app = app.clone();
+            let uri = uri.clone();
+            async move {
+                let request = axum::http::Request::builder().method("POST").uri(uri).header("authorization", authorization).body(axum::body::Body::empty()).unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+        assert!(!retry_due(&pool, retry_id).await, "precondition: the retry waits for the provider's limit");
+
+        assert_eq!(post(agent).await, StatusCode::FORBIDDEN, "an agent token must not continue a task waiting for a limit");
+        let waiting: bool = sqlx::query_scalar("SELECT not_before > now() FROM managed_job_retry WHERE id = $1").bind(retry_id).fetch_one(&pool).await.unwrap();
+        assert!(waiting, "a refused agent leaves the retry's wait as it was");
+        let open: bool = sqlx::query_scalar("SELECT lifted_at IS NULL FROM model_deployment_pause WHERE deployment_catalog_entity_id = $1").bind(deployment).fetch_one(&pool).await.unwrap();
+        assert!(open, "a refused agent leaves the deployment's pause as it was");
+
+        assert_eq!(post(human).await, StatusCode::OK);
+        assert!(retry_due(&pool, retry_id).await, "a person continued the task: the retry is due");
+        let lifted_by: Option<String> = sqlx::query_scalar("SELECT lifted_by FROM model_deployment_pause WHERE deployment_catalog_entity_id = $1").bind(deployment).fetch_one(&pool).await.unwrap();
+        assert_eq!(lifted_by.as_deref(), Some("alice"), "the pause records the person who lifted it");
     }
 }

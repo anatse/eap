@@ -1484,6 +1484,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/managed-job-retries/{retry_id}", post(managed_job_intents::update_retry))
         .route("/managed-job-intents/due", get(managed_job_intents::list_due))
         .route("/managed-job-retries/due", get(managed_job_intents::list_due_retries))
+        .route("/repos/{id}/tasks/{task_id}/resume-wait", post(managed_job_intents::resume_wait))
         // `repo-scoped-agent-path-policy` task 1.4 (REQ-AEP-003): the
         // repo-wide approvals inbox, registered before `{run_id}` below so
         // the literal `policy-evaluations` segment is never captured as one.
@@ -2856,7 +2857,7 @@ mod tests {
     /// which keeps the org/authorization tests independent of a live
     /// Keycloak while still exercising the real credential path end to end,
     /// rather than a bypass that only tests suites use.
-    async fn test_state_real_db(repo_root: &std::path::Path) -> AppState {
+    pub(crate) async fn test_state_real_db(repo_root: &std::path::Path) -> AppState {
         let pool = test_support::ephemeral_db_pool().await;
         relax_agent_write_trace_for_tests(&pool).await;
         build_state(
@@ -2935,7 +2936,7 @@ mod tests {
     /// authentication is faked is testing a configuration that never runs
     /// in production. It also keeps these tests independent of a live
     /// Keycloak, since P1-5 requires *every* REST route to authenticate.
-    async fn authenticated_as(pool: &sqlx::PgPool, subject: &str) -> String {
+    pub(crate) async fn authenticated_as(pool: &sqlx::PgPool, subject: &str) -> String {
         let issued = auth::pat::create(pool, subject, "test", None).await.expect("failed to mint a test PAT");
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("git:{}", issued.token));
         format!("Basic {basic}")
@@ -3609,7 +3610,7 @@ mod tests {
     /// of what that handler now does after the same write. Since `enforce`
     /// no longer reloads on every call, skipping this would make the
     /// binding invisible for the rest of the test.
-    async fn bind_and_invalidate(
+    pub(crate) async fn bind_and_invalidate(
         state: &AppState,
         org_id: common::OrgId,
         subject: &str,
