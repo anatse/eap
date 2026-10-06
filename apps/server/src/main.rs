@@ -2903,6 +2903,11 @@ mod tests {
     /// which keeps the org/authorization tests independent of a live
     /// Keycloak while still exercising the real credential path end to end,
     /// rather than a bypass that only tests suites use.
+    /// The tests of the server share one database per process, and a sweep of the managed-job intents (`GET /managed-job-intents/due`,
+    /// `list_due_intents`) takes every due intent in it, whoever made it. A test that sweeps the whole database, and a test that
+    /// needs its fresh intent not to be taken between its reservation and its lease, hold this lock for their whole run.
+    pub(crate) static GLOBAL_INTENT_SWEEP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     pub(crate) async fn test_state_real_db(repo_root: &std::path::Path) -> AppState {
         let pool = test_support::ephemeral_db_pool().await;
         relax_agent_write_trace_for_tests(&pool).await;
@@ -11322,6 +11327,7 @@ rules:
 
     #[tokio::test]
     async fn a_pending_managed_intent_returns_its_reason_and_next_reconcile_time() -> Result<(), Box<dyn std::error::Error>> {
+        let _sweep = GLOBAL_INTENT_SWEEP.lock().await;
         let repo_root = tempfile::tempdir()?;
         let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
         let pool = state.db_pool.clone();
@@ -11368,6 +11374,7 @@ rules:
 
     #[tokio::test]
     async fn a_budget_wait_is_durable_and_becomes_due_only_at_its_retry_time() -> Result<(), Box<dyn std::error::Error>> {
+        let _sweep = GLOBAL_INTENT_SWEEP.lock().await;
         let repo_root = tempfile::tempdir()?;
         let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
         let pool = state.db_pool.clone();
@@ -12462,6 +12469,7 @@ rules:
     /// intent on another deployment is not held, and the held one is leased once the pause is over.
     #[tokio::test]
     async fn a_paused_deployment_holds_its_intents_back_before_the_claim() -> Result<(), Box<dyn std::error::Error>> {
+        let _sweep = GLOBAL_INTENT_SWEEP.lock().await;
         let repo_root = tempfile::tempdir()?;
         let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
         let pool = state.db_pool.clone();

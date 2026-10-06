@@ -216,6 +216,12 @@ fn lease_sql(job_created_rule: &str, pick: &str) -> String {
                     OR {job_created_rule})
                -- REQ-STS-001: not before the task's start time.
                AND (intent.state <> 'pending' OR intent.start_not_before IS NULL OR intent.start_not_before <= now())
+               -- REQ-STS-004: what holds a task back holds its intent back after its time has come and its slot is free: a task
+               -- that is done or cancelled, and an execution that is pausing, paused or cancelling (workbench D7).
+               AND (intent.state NOT IN ('pending', 'waiting_budget') OR (
+                        task.status NOT IN ('cancelled', 'done')
+                        AND NOT EXISTS (SELECT 1 FROM product_process_execution execution
+                                         WHERE execution.id = task.product_process_execution_id AND execution.status <> 'active')))
          ),
          ranked AS (
             SELECT candidate.*, row_number() OVER (
@@ -1436,6 +1442,7 @@ mod managed_retry_tests {
 
     #[tokio::test]
     async fn concurrent_due_readers_reserve_one_intent_for_exactly_one_executor() {
+        let _sweep = crate::tests::GLOBAL_INTENT_SWEEP.lock().await;
         let pool = test_support::ephemeral_db_pool().await;
         let (repo_id, task_id, intent_id) = pending_intent_fixture(&pool).await;
         let repo_uuid = repo_id.as_uuid();
@@ -2640,6 +2647,7 @@ mod managed_retry_tests {
         repo_id: RepoId,
         profile: String,
         ids: Vec<Uuid>,
+        tasks: Vec<Uuid>,
     }
 
     /// Puts `specs` -- (priority, seconds until the task may start) -- into one queue of a profile with `limit` slots. All
@@ -2656,7 +2664,7 @@ mod managed_retry_tests {
         }
         let mut transaction = pool.begin().await.unwrap();
         let mut ids = Vec::new();
-        for ((_, start_in), task_id) in specs.iter().zip(made) {
+        for ((_, start_in), task_id) in specs.iter().zip(made.iter().copied()) {
             let id = Uuid::new_v4();
             sqlx::query(
                 "INSERT INTO managed_job_intent
@@ -2669,7 +2677,7 @@ mod managed_retry_tests {
             ids.push(id);
         }
         transaction.commit().await.unwrap();
-        Queue { pool: pool.clone(), repo_id, profile, ids }
+        Queue { pool: pool.clone(), repo_id, profile, ids, tasks: made }
     }
 
     impl Queue {
@@ -2854,5 +2862,98 @@ mod managed_retry_tests {
         let (swept, directly) = (sweep.await.unwrap(), direct.await.unwrap());
 
         assert_eq!(swept + usize::from(directly), 1, "once the lock is free the one slot goes to exactly one of them");
+    }
+
+    // ---- scheduled-task-start 1.3: the pauses and the cancel hold the queue as well --------------------------------------------
+
+    /// REQ-STS-004 / workbench D7: an intent whose execution is not `active` is not leased after its time has come or its slot is
+    /// free, and is when the execution is active again. The execution was active when the intent was reserved (`reserve` checks
+    /// that); it paused later, while the intent waited.
+    #[tokio::test]
+    async fn an_intent_of_a_paused_execution_is_not_leased_when_its_turn_comes() {
+        let pool = test_support::ephemeral_db_pool().await;
+        for status in ["pausing", "paused"] {
+            let queue = queue(&pool, 5, &[(AgentTaskPriority::Normal, None)]).await;
+            let execution = execution_for_task_without_race(&queue, 0, status).await;
+
+            let leased = queue.sweep_and_leased().await;
+
+            assert!(leased.is_empty(), "an execution that is {status} holds its intent back");
+            sqlx::query("UPDATE product_process_execution SET status = 'active' WHERE id = $1").bind(execution).execute(&pool).await.unwrap();
+            assert_eq!(queue.sweep_and_leased().await, vec![queue.ids[0]], "after resume the same intent is leased");
+        }
+    }
+
+    /// The task is linked to its execution while the intent cannot be leased yet (its start time is ahead), so that no other
+    /// test's sweep sees the intent before the execution does.
+    async fn execution_for_task_without_race(queue: &Queue, index: usize, status: &str) -> Uuid {
+        sqlx::query("UPDATE managed_job_intent SET start_not_before = now() + interval '1 hour' WHERE id = $1").bind(queue.ids[index]).execute(&queue.pool).await.unwrap();
+        let execution = execution_for(&queue.pool, queue.repo_id, queue.tasks[index], status).await;
+        sqlx::query("UPDATE managed_job_intent SET start_not_before = NULL WHERE id = $1").bind(queue.ids[index]).execute(&queue.pool).await.unwrap();
+        execution
+    }
+
+    /// REQ-STS-005: cancelling a task ends the intent that waits for its time or its slot -- `pending` or `waiting_budget`. The
+    /// next intent of the queue takes the slot, and the cancelled one is not leased when its time comes.
+    #[tokio::test]
+    async fn cancelling_a_task_ends_its_waiting_intent_and_frees_the_queue_for_the_next() {
+        let pool = test_support::ephemeral_db_pool().await;
+        for waiting_state in ["pending", "waiting_budget"] {
+            let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, Some(3600)), (AgentTaskPriority::Normal, None)]).await;
+            if waiting_state == "waiting_budget" {
+                sqlx::query("UPDATE managed_job_intent SET state = 'waiting_budget', budget_retry_at = now() + interval '1 hour' WHERE id = $1").bind(queue.ids[0]).execute(&pool).await.unwrap();
+            }
+
+            PostgresAgentTaskRepository::new(pool.clone()).cancel(queue.tasks[0]).await.unwrap();
+
+            let (state, error): (String, Option<String>) = sqlx::query_as("SELECT state, last_error FROM managed_job_intent WHERE id = $1").bind(queue.ids[0]).fetch_one(&pool).await.unwrap();
+            assert_eq!(state, "blocked", "the {waiting_state} intent of a cancelled task ends: {error:?}");
+            // Its time and its retry time come: still nothing for the cancelled task.
+            sqlx::query("UPDATE managed_job_intent SET start_not_before = now() - interval '1 second', budget_retry_at = now() - interval '1 second' WHERE id = $1").bind(queue.ids[0]).execute(&pool).await.unwrap();
+            let leased = queue.sweep_and_leased().await;
+            assert!(!leased.contains(&queue.ids[0]), "a cancelled task's intent is not leased");
+            assert_eq!(leased, vec![queue.ids[1]], "the one slot goes to the next intent of the queue");
+        }
+    }
+
+    /// The same cancel through the product-process cancellation: its tasks go to `cancelled` by another route than
+    /// `AgentTaskRepository::cancel`, and their waiting intents end as well.
+    #[tokio::test]
+    async fn confirming_a_cancellation_ends_the_waiting_intents_of_its_tasks() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, Some(3600))]).await;
+        let execution = execution_for_task_without_race(&queue, 0, "cancelling").await;
+        sqlx::query("UPDATE managed_job_intent SET start_not_before = now() + interval '1 hour' WHERE id = $1").bind(queue.ids[0]).execute(&pool).await.unwrap();
+
+        let confirmed = spec::SpecStore::new(pool.clone()).acknowledge_product_process_cancellation(queue.repo_id, execution, "controller").await.unwrap();
+
+        assert!(confirmed, "an intent that only waits does not hold the cancellation");
+        let state: String = sqlx::query_scalar("SELECT state FROM managed_job_intent WHERE id = $1").bind(queue.ids[0]).fetch_one(&pool).await.unwrap();
+        assert_eq!(state, "blocked", "the waiting intent of a cancelled execution's task ends");
+    }
+
+    /// Belt and braces: even when a task is cancelled by a route that does not end its intent, the lease is not given for it.
+    #[tokio::test]
+    async fn an_intent_of_a_cancelled_or_done_task_is_never_leased() {
+        let pool = test_support::ephemeral_db_pool().await;
+        for status in ["cancelled", "done"] {
+            let queue = queue(&pool, 5, &[(AgentTaskPriority::Normal, Some(3600))]).await;
+            sqlx::query("UPDATE agent_task SET status = $2 WHERE id = $1").bind(queue.tasks[0]).bind(status).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE managed_job_intent SET start_not_before = NULL WHERE id = $1").bind(queue.ids[0]).execute(&pool).await.unwrap();
+
+            assert!(queue.sweep_and_leased().await.is_empty(), "a task that is {status} gets no lease");
+        }
+    }
+
+    /// The gates above hold new work only. A Job that already ran -- even for a task that was cancelled meanwhile -- is still
+    /// reconciled to its terminal state: the controller must be able to finish what it started.
+    #[tokio::test]
+    async fn the_gates_do_not_stop_the_reconciliation_of_work_that_already_ran() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (_repo_id, intent_id, _run_id) = fixture(&pool).await;
+        sqlx::query("UPDATE agent_task SET status = 'cancelled' WHERE id = (SELECT task_id FROM managed_job_intent WHERE id = $1)").bind(intent_id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE managed_job_intent SET lease_owner = NULL, lease_expires_at = NULL WHERE id = $1").bind(intent_id).execute(&pool).await.unwrap();
+
+        assert!(handed_out_within(&pool, intent_id, 10).await, "a finished job_created intent is reconciled whatever its task became");
     }
 }
