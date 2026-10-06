@@ -214,7 +214,10 @@ cmd_up() {
   fi
 
   echo "== building the real server binary (release) =="
-  (cd "$ROOT_DIR" && cargo build --release -p server)
+  (cd "$ROOT_DIR" && \
+    APP_BUILD_GIT_SHA="${APP_BUILD_GIT_SHA:-$(git rev-parse HEAD)}" \
+    APP_BUILD_TIMESTAMP="${APP_BUILD_TIMESTAMP:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" \
+    cargo build --release -p server)
 
   mkdir -p "$RUNTIME_REPO_ROOT" "$RUNTIME_DIR"
 
