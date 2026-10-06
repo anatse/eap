@@ -661,12 +661,13 @@ const UNDISPATCHED_GRACE_SECONDS: i64 = 30;
 /// can take the task at that moment. An open task without any intent is such a task, once its start time (if any) has come:
 /// before that the controller would select a profile for it again and again to no end. A task with an intent in any state
 /// (also `blocked`) is not offered: a blocked dispatch is ended on purpose and must not come back every tick.
-async fn undispatched_tasks(pool: &sqlx::PgPool, grace_seconds: i64) -> Result<Vec<UndispatchedTask>, sqlx::Error> {
+async fn undispatched_tasks(pool: &sqlx::PgPool, grace_seconds: i64, repo_ids: &[Uuid]) -> Result<Vec<UndispatchedTask>, sqlx::Error> {
     sqlx::query_as::<_, UndispatchedTask>(
         "SELECT task.id AS task_id, task.repo_id, task.skill_tags,
                 (task.spec_change_task_id IS NOT NULL OR task.merge_request_id IS NOT NULL) AS coding_ready
            FROM agent_task task
           WHERE task.status = 'open'
+            AND task.repo_id = ANY($2)
             AND task.updated_at < now() - make_interval(secs => $1)
             AND (task.start_not_before IS NULL OR task.start_not_before <= now())
             AND NOT EXISTS (SELECT 1 FROM managed_job_intent intent WHERE intent.task_id = task.id)
@@ -674,15 +675,45 @@ async fn undispatched_tasks(pool: &sqlx::PgPool, grace_seconds: i64) -> Result<V
           LIMIT 100",
     )
     .bind(grace_seconds as f64)
+    .bind(repo_ids)
     .fetch_all(pool)
     .await
 }
 
-pub async fn list_undispatched(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = authn::authenticate(&state, &headers).await {
-        return response;
+/// The repositories that have an open task nobody is dispatching, before any limit: the caller's access is decided per
+/// repository, and a task of a repository it cannot write must not crowd the offer out.
+async fn undispatched_repos(pool: &sqlx::PgPool, grace_seconds: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT task.repo_id FROM agent_task task
+          WHERE task.status = 'open'
+            AND task.updated_at < now() - make_interval(secs => $1)
+            AND (task.start_not_before IS NULL OR task.start_not_before <= now())
+            AND NOT EXISTS (SELECT 1 FROM managed_job_intent intent WHERE intent.task_id = task.id)",
+    )
+    .bind(grace_seconds as f64)
+    .fetch_all(pool)
+    .await
+}
+
+/// REQ-STS-003: the open tasks the caller may dispatch. The controller writes the dispatch evaluation and reserves the intent
+/// of each task it is offered, which needs `write` on the task's repository; a task of a repository it cannot write was offered
+/// on every tick and refused with 403 every time (seen live, a few tasks of other repositories, every five seconds).
+async fn offered_tasks(state: &AppState, claims: &auth::Claims, grace_seconds: i64) -> Result<Vec<UndispatchedTask>, sqlx::Error> {
+    let mut writable = Vec::new();
+    for repo_id in undispatched_repos(&state.db_pool, grace_seconds).await? {
+        if state.authorizer.enforce(claims, Resource::Repository(RepoId::new(repo_id)), Action::Write).await.is_ok() {
+            writable.push(repo_id);
+        }
     }
-    match undispatched_tasks(&state.db_pool, UNDISPATCHED_GRACE_SECONDS).await {
+    undispatched_tasks(&state.db_pool, grace_seconds, &writable).await
+}
+
+pub async fn list_undispatched(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    match offered_tasks(&state, &claims, UNDISPATCHED_GRACE_SECONDS).await {
         Ok(rows) => Json(rows).into_response(),
         Err(error) => error_response(Error::Other(error.to_string())),
     }
@@ -2790,7 +2821,7 @@ mod managed_retry_tests {
         sqlx::query("UPDATE agent_task SET status = 'in_progress' WHERE id = $1").bind(taken).execute(&pool).await.unwrap();
         let mine = |offered: Vec<UndispatchedTask>| offered.into_iter().filter(|task| task.repo_id == repo_id.as_uuid()).collect::<Vec<_>>();
 
-        let offered = mine(undispatched_tasks(&pool, 0).await.unwrap());
+        let offered = mine(undispatched_tasks(&pool, 0, &[repo_id.as_uuid()]).await.unwrap());
         let mut offered_ids: Vec<Uuid> = offered.iter().map(|task| task.task_id).collect();
         offered_ids.sort();
         let mut expected = vec![tagged, due_now];
@@ -2798,7 +2829,7 @@ mod managed_retry_tests {
         assert_eq!(offered_ids, expected, "only open tasks without an intent whose time has come (or has none), not the scheduled one: {offered:?}");
         assert!(offered.iter().all(|task| task.skill_tags == vec!["coding".to_owned()] && !task.coding_ready), "hand-made tagged tasks: {offered:?}");
 
-        assert!(mine(undispatched_tasks(&pool, 3600).await.unwrap()).is_empty(), "a task that opened just now is left to its own event");
+        assert!(mine(undispatched_tasks(&pool, 3600, &[repo_id.as_uuid()]).await.unwrap()).is_empty(), "a task that opened just now is left to its own event");
     }
 
     /// REQ-STS-003: a profile never has more leased intents than its limit, the rest wait, and the slots go to the waiting ones
@@ -3233,6 +3264,47 @@ mod managed_retry_tests {
             let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_intent WHERE task_id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
             assert_eq!(rows, 1, "one intent for the task");
         }
+    }
+
+    /// The sweep offers only the tasks of repositories the caller may write: the controller writes the evaluation and the intent
+    /// of each, and a task it can never write was offered (and refused with 403) on every tick.
+    #[tokio::test]
+    async fn the_sweep_offers_only_tasks_of_repositories_the_caller_may_write() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let mut repos = Vec::new();
+        for label in ["mine", "foreign", "readonly"] {
+            let repo_id = RepoId::generate();
+            sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)").bind(repo_id.as_uuid()).bind(format!("sts-acl-{label}-{repo_id}")).bind(format!("/tmp/sts-acl-{label}-{repo_id}")).execute(&pool).await.unwrap();
+            repos.push(repo_id);
+        }
+        let (mine, foreign, readonly) = (repos[0], repos[1], repos[2]);
+        // Alice owns the organization of the first repository only.
+        let (_app, basic, _bearer) = alice_app(&pool, &state, mine).await;
+        // The second repository belongs to an organization alice has no role in.
+        let other_org = common::OrgId::generate();
+        state.organizations.create_organization(other_org, None, "Sts Foreign", common::OrgSlug::new(format!("sts_foreign_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(foreign.as_uuid()).bind(other_org.as_uuid()).execute(&pool).await.unwrap();
+        // The third one belongs to an organization where alice may only read.
+        let reader_org = common::OrgId::generate();
+        state.organizations.create_organization(reader_org, None, "Sts Reader", common::OrgSlug::new(format!("sts_reader_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(readonly.as_uuid()).bind(reader_org.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, reader_org, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let tags = vec!["coding".to_owned()];
+        let readonly_task = tasks.create(Uuid::new_v4(), readonly, "readonly", "", AgentTaskPriority::Normal, "alice", None, None, &tags).await.unwrap().id;
+        let mine_task = tasks.create(Uuid::new_v4(), mine, "mine", "", AgentTaskPriority::Normal, "alice", None, None, &tags).await.unwrap().id;
+        let foreign_task = tasks.create(Uuid::new_v4(), foreign, "foreign", "", AgentTaskPriority::Normal, "alice", None, None, &tags).await.unwrap().id;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("authorization", basic.parse().unwrap());
+        let claims = crate::authn::authenticate(&state, &headers).await.map_err(|_| ()).expect("alice authenticates");
+
+        let offered: Vec<Uuid> = offered_tasks(&state, &claims, 0).await.unwrap().into_iter().map(|task| task.task_id).collect();
+
+        assert!(offered.contains(&mine_task), "a task of a repository the caller may write is offered: {offered:?}");
+        assert!(!offered.contains(&foreign_task), "a task of a repository it may not write is not: {offered:?}");
+        assert!(!offered.contains(&readonly_task), "reading is not enough, the controller writes: {offered:?}");
     }
 
     /// REQ-STS-002: clearing a task's start time ("run now") makes its waiting intent due at the very next sweep, and a direct lease
