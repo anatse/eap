@@ -627,6 +627,49 @@ pub async fn acquire_lease(
     Json(ManagedJobIntentResponse::from(row)).into_response()
 }
 
+/// An open task nobody is dispatching: no intent was ever reserved for it. `coding_ready` is the same flag the
+/// `task-status-changed` event carries, so the controller applies the same `plan_for` rule to it.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct UndispatchedTask {
+    pub task_id: Uuid,
+    pub repo_id: Uuid,
+    pub skill_tags: Vec<String>,
+    pub coding_ready: bool,
+}
+
+/// How long an open task is left to its own event before the sweep offers it: the event is then still on its way, and
+/// the sweep must not race it.
+const UNDISPATCHED_GRACE_SECONDS: i64 = 30;
+
+/// REQ-STS-003: the event that opens a task is the only trigger the controller has, and it is lost when no profile
+/// can take the task at that moment. An open task without any intent is such a task. A task with an intent in any state
+/// (also `blocked`) is not offered: a blocked dispatch is ended on purpose and must not come back every tick.
+async fn undispatched_tasks(pool: &sqlx::PgPool, grace_seconds: i64) -> Result<Vec<UndispatchedTask>, sqlx::Error> {
+    sqlx::query_as::<_, UndispatchedTask>(
+        "SELECT task.id AS task_id, task.repo_id, task.skill_tags,
+                (task.spec_change_task_id IS NOT NULL OR task.merge_request_id IS NOT NULL) AS coding_ready
+           FROM agent_task task
+          WHERE task.status = 'open'
+            AND task.updated_at < now() - make_interval(secs => $1)
+            AND NOT EXISTS (SELECT 1 FROM managed_job_intent intent WHERE intent.task_id = task.id)
+          ORDER BY task.created_at, task.id
+          LIMIT 100",
+    )
+    .bind(grace_seconds as f64)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_undispatched(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authn::authenticate(&state, &headers).await {
+        return response;
+    }
+    match undispatched_tasks(&state.db_pool, UNDISPATCHED_GRACE_SECONDS).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(error) => error_response(Error::Other(error.to_string())),
+    }
+}
+
 pub async fn list_due(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(response) = authn::authenticate(&state, &headers).await {
         return response;
@@ -2697,6 +2740,40 @@ mod managed_retry_tests {
             sqlx::query("UPDATE managed_job_intent SET state = 'blocked', lease_owner = NULL, lease_expires_at = NULL WHERE id = $1")
                 .bind(id).execute(&self.pool).await.unwrap();
         }
+    }
+
+    /// REQ-STS-003: an open task that has no intent is offered to the controller, one that has any intent (even a blocked one) or
+    /// is not open is not, and a task that opened a moment ago is left to its own event.
+    #[tokio::test]
+    async fn an_open_task_without_an_intent_is_offered_and_every_other_task_is_not() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("sts-undispatched-{repo_id}")).bind(format!("/tmp/sts-undispatched-{repo_id}")).execute(&pool).await.unwrap();
+        let make = |tags: &'static [&'static str]| {
+            let tasks = PostgresAgentTaskRepository::new(pool.clone());
+            let tags: Vec<String> = tags.iter().map(|tag| (*tag).to_owned()).collect();
+            async move { tasks.create(Uuid::new_v4(), repo_id, "t", "", AgentTaskPriority::Normal, "alice", None, None, &tags).await.unwrap().id }
+        };
+        let tagged = make(&["coding"]).await;
+        let with_intent = make(&["coding"]).await;
+        let with_blocked_intent = make(&["coding"]).await;
+        let taken = make(&["coding"]).await;
+        for (task_id, state) in [(with_intent, "pending"), (with_blocked_intent, "blocked")] {
+            sqlx::query(
+                "INSERT INTO managed_job_intent (id, repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, attempt, state, selection_explanation, max_concurrency)
+                 VALUES ($1, $2, $3, $4, $4, 'p', 1, 1, $5, '{}', 1)",
+            ).bind(Uuid::new_v4()).bind(repo_id.as_uuid()).bind(task_id).bind(format!("undispatched-{task_id}")).bind(state).execute(&pool).await.unwrap();
+        }
+        sqlx::query("UPDATE agent_task SET status = 'in_progress' WHERE id = $1").bind(taken).execute(&pool).await.unwrap();
+        let mine = |offered: Vec<UndispatchedTask>| offered.into_iter().filter(|task| task.repo_id == repo_id.as_uuid()).collect::<Vec<_>>();
+
+        let offered = mine(undispatched_tasks(&pool, 0).await.unwrap());
+        assert_eq!(offered.iter().map(|task| task.task_id).collect::<Vec<_>>(), vec![tagged], "only the open task without an intent: {offered:?}");
+        assert_eq!(offered[0].skill_tags, vec!["coding".to_owned()]);
+        assert!(!offered[0].coding_ready, "a hand-made task is not coding ready");
+
+        assert!(mine(undispatched_tasks(&pool, 3600).await.unwrap()).is_empty(), "a task that opened just now is left to its own event");
     }
 
     /// REQ-STS-003: a profile never has more leased intents than its limit, the rest wait, and the slots go to the waiting ones

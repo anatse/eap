@@ -1485,6 +1485,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/managed-job-intents/{intent_id}/retry", post(managed_job_intents::reserve_retry))
         .route("/repos/{id}/managed-job-retries/{retry_id}", post(managed_job_intents::update_retry))
         .route("/managed-job-intents/due", get(managed_job_intents::list_due))
+        .route("/managed-job-intents/undispatched-tasks", get(managed_job_intents::list_undispatched))
         .route("/managed-job-retries/due", get(managed_job_intents::list_due_retries))
         .route("/repos/{id}/tasks/{task_id}/resume-wait", post(managed_job_intents::resume_wait))
         // `repo-scoped-agent-path-policy` task 1.4 (REQ-AEP-003): the
