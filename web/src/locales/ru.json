@@ -371,6 +371,28 @@
     "wait_line": "Ждёт лимит модели {{deployment}} до {{at}} UTC, ожидание {{waited}} из {{limit}}",
     "wait_hours": "{{n}} ч",
     "wait_minutes": "{{n}} мин",
+    "start_time": {
+      "label": "Начать не раньше",
+      "placeholder": "Сразу, как освободится агент",
+      "tonight": "Сегодня ночью 02:00",
+      "tomorrow": "Завтра 02:00",
+      "clear": "Сразу",
+      "hint": "{{local}} по вашему времени = {{utc}} UTC",
+      "scheduled_line": "Стартует {{local}} ({{utc}} UTC)",
+      "run_now": "Запустить сейчас",
+      "queued_line": "В очереди: {{reason}}",
+      "reasons": {
+        "profile_slot": "у профиля нет свободного слота",
+        "deployment_paused": "лимит модели исчерпан, ждём сброса",
+        "execution_paused": "процесс на паузе",
+        "token_budget": "бюджет токенов модели",
+        "start_time": "время старта не наступило"
+      },
+      "set_selected": "Назначить время ({{count}})",
+      "run_now_selected": "Запустить сейчас ({{count}})",
+      "apply": "Назначить",
+      "batch_failed": "Не удалось для: {{list}}"
+    },
     "wait_continue_now": "Продолжить сейчас",
     "wait_source": {
       "provider_header": "Время сброса назвал заголовок ответа провайдера",
