@@ -2811,7 +2811,7 @@ impl AgentGateway {
     }
 
     fn context_manifest_hash(manifest: &serde_json::Value) -> Result<String, McpError> {
-        let bytes = serde_json::to_vec(manifest).map_err(|e| McpError::internal_error(format!("failed to serialize context manifest: {e}"), None))?;
+        let bytes = metadata::canonical_json_bytes(manifest);
         let mut hasher = Sha256::new();
         hasher.update(bytes);
         Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>())
@@ -10217,7 +10217,7 @@ impl AgentGateway {
         .map_err(|error| McpError::internal_error(format!("failed to find this proposal run's recovery checkpoint: {error}"), None))?;
         let resume_checkpoint = if let Some(checkpoint_id) = checkpoint_id {
             let checkpoint = self.checkpoints.get(checkpoint_id).await.map_err(Self::map_agent_run_error)?;
-            if checkpoint_digest(serde_json::to_vec(&checkpoint.manifest).map_err(|error| McpError::internal_error(format!("failed to hash proposal checkpoint manifest: {error}"), None))?) != checkpoint.manifest_hash {
+            if checkpoint_digest(metadata::canonical_json_bytes(&checkpoint.manifest)) != checkpoint.manifest_hash {
                 return Err(McpError::internal_error("proposal checkpoint manifest hash mismatch", None));
             }
             Some(self.checkpoint_output(checkpoint).await?)
@@ -10274,7 +10274,7 @@ impl AgentGateway {
         .map_err(|error| McpError::internal_error(format!("failed to find this explore run's recovery checkpoint: {error}"), None))?;
         let resume_checkpoint = if let Some(checkpoint_id) = checkpoint_id {
             let checkpoint = self.checkpoints.get(checkpoint_id).await.map_err(Self::map_agent_run_error)?;
-            if checkpoint_digest(serde_json::to_vec(&checkpoint.manifest).map_err(|error| McpError::internal_error(format!("failed to hash explore checkpoint manifest: {error}"), None))?) != checkpoint.manifest_hash {
+            if checkpoint_digest(metadata::canonical_json_bytes(&checkpoint.manifest)) != checkpoint.manifest_hash {
                 return Err(McpError::internal_error("explore checkpoint manifest hash mismatch", None));
             }
             Some(self.checkpoint_output(checkpoint).await?)
@@ -11361,7 +11361,7 @@ impl AgentGateway {
             artifacts.push(CheckpointArtifact { path: item.path, blob_key, sha256: digest, size_bytes: artifact_size as i64, file_mode: item.file_mode, is_deleted: item.is_deleted, required: item.required, content_type: item.content_type });
         }
         for artifact in &mut artifacts { if !artifact.is_deleted { artifact.size_bytes = self.blob_store.stat(&artifact.blob_key).await.map_err(|error| McpError::internal_error(format!("failed to read checkpoint size: {error}"), None))?.size as i64; } }
-        let manifest_hash = checkpoint_digest(serde_json::to_vec(&params.manifest).map_err(|error| McpError::invalid_request(format!("manifest is not serializable: {error}"), None))?);
+        let manifest_hash = checkpoint_digest(metadata::canonical_json_bytes(&params.manifest));
         let checkpoint = match self.checkpoints.create(metadata::NewCheckpoint { id: checkpoint_id, run_id: params.run_id, task_id: params.task_id, workspace_id: params.workspace_id, context_pack_id: params.context_pack_id, schema_version: params.schema_version, state: CheckpointState::Published, manifest: params.manifest, manifest_hash, expires_at: chrono::Utc::now() + chrono::Duration::days(30), artifacts }).await { Ok(checkpoint) => checkpoint, Err(error) => { for key in uploaded { let _ = self.blob_store.delete(&key).await; } return Err(Self::map_agent_run_error(error)); } };
         Ok(Json(serde_json::json!({ "id": checkpoint.id, "run_id": checkpoint.run_id, "task_id": checkpoint.task_id, "state": "PUBLISHED", "manifest": checkpoint.manifest, "manifest_hash": checkpoint.manifest_hash, "artifacts": checkpoint.artifacts.iter().map(|artifact| serde_json::json!({"path": artifact.path, "sha256": artifact.sha256, "size_bytes": artifact.size_bytes, "is_deleted": artifact.is_deleted})).collect::<Vec<_>>() })))
     }
@@ -11378,7 +11378,7 @@ impl AgentGateway {
         if checkpoint.expires_at <= chrono::Utc::now() {
             return Err(McpError::invalid_request("checkpoint retention period has expired", None));
         }
-        if checkpoint_digest(serde_json::to_vec(&checkpoint.manifest).map_err(|error| McpError::internal_error(format!("failed to hash checkpoint manifest: {error}"), None))?) != checkpoint.manifest_hash {
+        if checkpoint_digest(metadata::canonical_json_bytes(&checkpoint.manifest)) != checkpoint.manifest_hash {
             return Err(McpError::internal_error("checkpoint manifest hash mismatch", None));
         }
         self.checkpoint_output(checkpoint).await.map(Json)
@@ -11387,7 +11387,7 @@ impl AgentGateway {
     /// The published form of a checkpoint with every artifact read back and verified against its digest.
     /// The checkpoint's output, once its manifest is checked against the hash the platform stored (REQ-ACI-014).
     async fn verified_checkpoint_output(&self, checkpoint: metadata::Checkpoint) -> Result<serde_json::Value, McpError> {
-        if checkpoint_digest(serde_json::to_vec(&checkpoint.manifest).map_err(|error| McpError::internal_error(format!("failed to hash checkpoint manifest: {error}"), None))?) != checkpoint.manifest_hash {
+        if checkpoint_digest(metadata::canonical_json_bytes(&checkpoint.manifest)) != checkpoint.manifest_hash {
             return Err(McpError::internal_error("checkpoint manifest hash mismatch", None));
         }
         self.checkpoint_output(checkpoint).await
@@ -13584,6 +13584,15 @@ mod context_manifest_tests {
         ]}});
         assert!(AgentGateway::validate_authoritative_entries(&value, anchor, sha).is_ok());
     }
+    #[test]
+    fn the_context_manifest_hash_does_not_depend_on_key_order() {
+        // JSONB hands object keys back in its own order; with `preserve_order` on, a hash over the `Value` as written
+        // would differ from the one taken over the stored copy and the pack would read as tampered with.
+        let written: serde_json::Value = serde_json::from_str(r#"{"scope":{"zeta":1,"alpha":2},"schema_version":2,"a":[{"y":1,"x":2}]}"#).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(r#"{"a":[{"x":2,"y":1}],"schema_version":2,"scope":{"alpha":2,"zeta":1}}"#).unwrap();
+        assert_eq!(AgentGateway::context_manifest_hash(&written).unwrap(), AgentGateway::context_manifest_hash(&stored).unwrap());
+    }
+
     #[test]
     fn v2_hash_is_stable_and_hidden_retrieval_is_omitted() {
         let visible = Uuid::new_v4(); let hidden = Uuid::new_v4();

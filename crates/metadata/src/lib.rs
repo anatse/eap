@@ -84,7 +84,7 @@ pub use working_agreement::{
 };
 pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation, PostgresCheckRunRepository};
 pub use context_pack::{ContextPack, ContextPackRepository, NewContextPack, PostgresContextPackRepository};
-pub use checkpoint::{Checkpoint, CheckpointArtifact, CheckpointRepository, CheckpointState, NewCheckpoint, PostgresCheckpointRepository};
+pub use checkpoint::{canonical_json_bytes, Checkpoint, CheckpointArtifact, CheckpointRepository, CheckpointState, NewCheckpoint, PostgresCheckpointRepository};
 pub use commit_comment::{
     CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository, ReplyTo, ReviewTaskHistory, ReviewTaskState, is_unresolved_blocking_review_task, validate_review_task_transition,
 };

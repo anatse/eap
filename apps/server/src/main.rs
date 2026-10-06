@@ -12324,7 +12324,7 @@ rules:
         // latest; a run of another chain went to rung 3 and must not be seen.
         let checkpoint = |run: Uuid, rank: u64, marker: &str| {
             let manifest = serde_json::json!({"repository": {"source_sha": "a".repeat(40)}, "verification": {"rank": rank, "tiers": 3}, "marker": marker});
-            let hash: String = sha2::Sha256::digest(serde_json::to_vec(&manifest).unwrap()).iter().map(|byte| format!("{byte:02x}")).collect();
+            let hash: String = sha2::Sha256::digest(metadata::canonical_json_bytes(&manifest)).iter().map(|byte| format!("{byte:02x}")).collect();
             let state = state.clone();
             async move {
                 state.checkpoints.create(metadata::NewCheckpoint {
@@ -12408,7 +12408,7 @@ rules:
         }
         let checkpoint = |run: Uuid, rank: u64, marker: &str| {
             let manifest = serde_json::json!({"repository": {"source_sha": "b".repeat(40)}, "verification": {"rank": rank, "tiers": 3}, "marker": marker});
-            let hash: String = sha2::Sha256::digest(serde_json::to_vec(&manifest).unwrap()).iter().map(|byte| format!("{byte:02x}")).collect();
+            let hash: String = sha2::Sha256::digest(metadata::canonical_json_bytes(&manifest)).iter().map(|byte| format!("{byte:02x}")).collect();
             let state = state.clone();
             async move {
                 state.checkpoints.create(metadata::NewCheckpoint {

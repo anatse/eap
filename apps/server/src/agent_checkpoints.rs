@@ -221,7 +221,7 @@ async fn response(state: &AppState, checkpoint: Checkpoint) -> Result<Checkpoint
 }
 
 fn continuation_pack_hash(manifest: &serde_json::Value) -> Result<String, Error> {
-    let bytes = serde_json::to_vec(manifest).map_err(|error| Error::Other(format!("failed to serialize continuation pack: {error}")))?;
+    let bytes = metadata::canonical_json_bytes(manifest);
     if bytes.len() > MAX_CONTINUATION_PACK_BYTES {
         return Err(Error::Conflict("continuation context pack exceeds its bounded size".to_string()));
     }
@@ -362,14 +362,7 @@ pub async fn create_checkpoint(
             };
         }
     }
-    let manifest_bytes = match serde_json::to_vec(&request.manifest) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return error_response(Error::InvalidInput(format!(
-                "manifest is not serializable: {error}"
-            )));
-        }
-    };
+    let manifest_bytes = metadata::canonical_json_bytes(&request.manifest);
     let manifest_hash = digest_hex(Sha256::digest(manifest_bytes));
     let checkpoint = match state
         .checkpoints
@@ -743,4 +736,19 @@ pub async fn request_recovery(
 
 fn valid_path_for_resume(path: &str) -> bool {
     !path.is_empty() && !path.starts_with('/') && !path.contains('\\') && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::continuation_pack_hash;
+
+    /// The continuation pack is stored as JSONB and verified by a hash taken before storing: key order must not matter.
+    #[test]
+    // Test fixtures deliberately assert by panicking.
+    #[allow(clippy::unwrap_used)]
+    fn the_continuation_pack_hash_does_not_depend_on_key_order() {
+        let written: serde_json::Value = serde_json::from_str(r#"{"scope":{"zeta":1,"alpha":2},"schema_version":2,"a":[{"y":1,"x":2}]}"#).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(r#"{"a":[{"x":2,"y":1}],"schema_version":2,"scope":{"alpha":2,"zeta":1}}"#).unwrap();
+        assert_eq!(continuation_pack_hash(&written).unwrap(), continuation_pack_hash(&stored).unwrap());
+    }
 }
