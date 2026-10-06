@@ -6889,11 +6889,18 @@ fn names_every_tool(list: &[String]) -> bool {
 /// Context Pack of the attempt, the checkpoints of the chain, the declared checks of the task (`prove_task_evidence`)
 /// and the report of the attempt's outcome. `transition_agent_run` is also offered to the model, which is why a
 /// profile may still narrow what the model sees of it; the worker's own report must reach the platform either way.
-const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "create_checkpoint", "get_best_checkpoint", "prove_task_evidence", "transition_agent_run"];
+/// `record_agent_run_usage` is reported after every model answer (the worker will not send the next request before the
+/// report is stored), so a profile without it stops every attempt at its first answer.
+///
+/// What the worker does with a *write* tool is not here: it publishes its work with `propose_file_change` and
+/// `open_merge_request`, and a profile that does not name them is read-only on purpose; the profile must name what a
+/// worker is to write with. A test lists these two as the deliberate exception.
+pub const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "create_checkpoint", "get_best_checkpoint", "prove_task_evidence", "transition_agent_run", "record_agent_run_usage"];
 
-/// Bookkeeping only the proposal worker performs on its own so a profile cannot disable cold recovery.
-const PROPOSE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint"];
-const EXPLORE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "get_explore_context"];
+/// Bookkeeping the proposal and explore workers perform on their own so a profile cannot disable cold recovery, the
+/// report of the attempt's end or the report of its usage.
+pub const PROPOSE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "record_agent_run_usage", "transition_agent_run"];
+pub const EXPLORE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "get_explore_context", "record_agent_run_usage", "transition_agent_run"];
 
 /// The tools a process document names across all its `model` stages, as platform tool names (stages write
 /// them `mcp__<name>`): the union REQ-ACI-023 grants for the whole chain. `None` when no stage names any --
@@ -13786,6 +13793,51 @@ mod merge_tool_surface_tests {
         }
     }
 
+    /// The tools a worker calls for its own bookkeeping, not at the model's request, stay in its grant whatever tools the profile
+    /// names: a profile that lacks one breaks every attempt at its first model answer (live run 6.1, task 8.7 finding 3:
+    /// "this token's tool allowlist does not include this tool" for `record_agent_run_usage`).
+    #[test]
+    fn the_tools_a_worker_calls_for_its_own_bookkeeping_are_granted_in_every_role_whatever_the_profile_names() {
+        let repo = RepoId::generate();
+        let narrow = ["get_file_content".to_string()];
+        for (role, tags) in [("coding", vec![]), ("propose", vec!["propose".to_string()]), ("explore", vec!["explore".to_string()])] {
+            for profile in [Some(&narrow[..]), Some(&[][..])] {
+                let grant = run_scope_for_chain(repo, &AgentScope::default(), &tags, profile, None).tool_allowlist.unwrap();
+                for tool in ["record_agent_run_usage", "transition_agent_run", "create_checkpoint"] {
+                    assert!(grant.iter().any(|held| held == tool), "{role}: the worker's own `{tool}` is missing from the grant {grant:?}");
+                }
+                // Only bookkeeping comes back: the model-facing tools stay narrowed by the profile.
+                assert!(!grant.iter().any(|held| held == "propose_file_change" || held == "open_merge_request" || held == "post_check_run"), "{role}: a write tool came back: {grant:?}");
+            }
+        }
+    }
+
+    /// The artifact, not a copy of it: every platform tool the coding worker calls itself (`mcp.call("mcp__X", ...)` in
+    /// `apps/agent-controller/src/worker.rs`) must be one the platform returns to the grant. A tool added to the worker's own
+    /// calls without being added to [`CODING_WORKER_OWN_TOOLS`] is what broke the live run.
+    #[test]
+    fn every_platform_tool_the_coding_worker_calls_itself_is_in_its_own_tools_list() {
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/agent-controller/src/worker.rs"));
+        // Everything before the test module: `#[cfg(test)]` also marks single statements of production code.
+        let production = source.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        let mut called = std::collections::BTreeSet::new();
+        for part in production.split(".call(").skip(1) {
+            let part = part.trim_start();
+            if let Some(name) = part.strip_prefix("\"mcp__").and_then(|rest| rest.split('"').next()) {
+                called.insert(name.to_owned());
+            }
+        }
+        assert!(called.len() >= 5, "the scan found too few of the worker's own calls ({called:?}): its call shape changed, update this test");
+        // The worker publishes its work with these two; they are write tools and the profile must name them (see the doc of
+        // `CODING_WORKER_OWN_TOOLS`), so the platform does not hand them back on its own.
+        const PUBLISHING: &[&str] = &["propose_file_change", "open_merge_request"];
+        let missing: Vec<&String> = called.iter().filter(|name| !super::CODING_WORKER_OWN_TOOLS.contains(&name.as_str()) && !PUBLISHING.contains(&name.as_str())).collect();
+        assert!(missing.is_empty(), "the coding worker calls these itself, and a profile can remove them from its grant: {missing:?}");
+        for tool in PUBLISHING {
+            assert!(called.contains(*tool), "{tool} is no longer called by the worker: drop it from PUBLISHING");
+        }
+    }
+
     #[test]
     fn explore_worker_recovery_tools_survive_profile_and_process_narrowing() {
         let repo = RepoId::generate();
@@ -13813,7 +13865,11 @@ mod merge_tool_surface_tests {
         let scope = run_scope_for_chain(repo, &AgentScope::default(), &["explore".to_string()], Some(&profile), Some(&union));
         let mut granted = scope.tool_allowlist.unwrap();
         granted.sort();
-        assert_eq!(granted, ["find_code_references", "get_file_content"], "both stages' tools, narrowed by the profile and the platform's own scope, and no tool a stage names that the platform lacks");
+        // The explore worker's own bookkeeping tools come back whatever the profile names; the rest is what the profile and the
+        // stages share, and no tool a stage names that the platform lacks.
+        let mut expected: Vec<String> = ["find_code_references", "get_file_content"].into_iter().chain(super::EXPLORE_WORKER_OWN_TOOLS.iter().copied()).map(str::to_owned).collect();
+        expected.sort();
+        assert_eq!(granted, expected, "both stages' tools, narrowed by the profile and the platform's own scope, plus the explore worker's own tools");
 
         let without = serde_json::json!({"stages": [{"name": "edit", "kind": "model", "skills": ["edit"]}]});
         assert_eq!(process_tool_union(&without), None, "a process naming no tool narrows nothing");
@@ -13874,7 +13930,12 @@ mod merge_tool_surface_tests {
             &["explore".to_string()],
             Some(&["not_a_platform_tool".to_string()]),
         );
-        assert_eq!(scope.tool_allowlist, Some(Vec::new()));
+        // Nothing the profile names is a platform tool, so nothing but the explore worker's own bookkeeping is granted.
+        let mut granted = scope.tool_allowlist.unwrap();
+        granted.sort();
+        let mut own: Vec<String> = super::EXPLORE_WORKER_OWN_TOOLS.iter().map(|tool| (*tool).to_owned()).collect();
+        own.sort();
+        assert_eq!(granted, own);
     }
 
     #[test]
@@ -13891,7 +13952,11 @@ mod merge_tool_surface_tests {
             Some(&["get_file_content".to_string()]),
         );
         assert_eq!(scope.repo_ids, Some(Vec::new()));
-        assert_eq!(scope.tool_allowlist, Some(vec!["get_file_content".to_string()]));
+        let mut granted = scope.tool_allowlist.unwrap();
+        granted.sort();
+        let mut expected: Vec<String> = ["get_file_content"].into_iter().chain(super::EXPLORE_WORKER_OWN_TOOLS.iter().copied()).map(str::to_owned).collect();
+        expected.sort();
+        assert_eq!(granted, expected, "the profile's tool plus the explore worker's own tools");
     }
 
     #[test]

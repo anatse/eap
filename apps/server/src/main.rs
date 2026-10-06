@@ -12283,7 +12283,11 @@ rules:
         };
 
         let first = granted(create(chained.id).await).await;
-        assert_eq!(first, ["find_code_references", "get_file_content"], "both model stages' tools, and none the platform lacks");
+        // The tools of both model stages, none the platform lacks, and the coding worker's own bookkeeping tools, which no
+        // narrowing takes away.
+        let mut expected: Vec<String> = ["find_code_references", "get_file_content"].into_iter().chain(agentgw::CODING_WORKER_OWN_TOOLS.iter().copied()).map(str::to_owned).collect();
+        expected.sort();
+        assert_eq!(first, expected, "both model stages' tools, and none the platform lacks, plus the worker's own");
         // The next attempt of the chain gets the same scope, whichever stage the worker is in and whatever
         // the catalog holds by now: it is read from the chain's pinned document.
         assert_eq!(granted(create(chained.id).await).await, first);
