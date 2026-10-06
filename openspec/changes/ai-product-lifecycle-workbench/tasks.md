@@ -28,9 +28,27 @@ V1 включает разделы 1–5. V2 редактора планируе
 
 - [ ] 4.1 Доказать авторизацию, revision conflicts и восстановление команд во всём срезе (Sonnet; REQ-PLW-002, REQ-PLW-006, REQ-PLW-007; зависит от 3.3; доказательство: реальная БД/маршруты отвергают чужой repo/object и stale command, повтор/reconciliation не дублирует dispatch; ловушка: RBAC проверен только скрытием кнопки).
 
+
+### Дополнение исполнения — выполнить до сквозной приёмки 5.1
+
+Основание: уточнение пользователя 2026-10-06 и design D8–D12. Эти задачи
+дополняют текущий change; 5.1 остаётся открытой. Новые IDs требований получены
+allocate_requirement_ids. Детали D8–D12 предъявляются для design-ревью до
+реализации. Рекомендация моделей: архитектурная развилка Opus → Sonnet,
+реализация Sonnet; Luna допустима при явном выборе пользователя.
+
+- [ ] 4.2 Расширить версионируемый контракт стадии и импорт hooks/profile/execution binding с явной совместимостью v1 (Opus → Sonnet; REQ-PLW-009, REQ-PLW-010, REQ-PLW-011; зависит от 4.1 и design-ревью D8–D12; доказательство: настоящий Git YAML и importer отклоняют неизвестные skills/profile/backend, фиксируют версии, показывают поля REST/MCP/UI, старый execution не начинает dispatch; ловушка: role доступа используется как профиль агента или v1 автоматически запускает исторические задачи).
+- [ ] 4.3 Провести текущий Kubernetes dispatch через AgentExecutionAdapter и durable invocation (Sonnet; REQ-PLW-011, REQ-PLW-012; зависит от 4.2; доказательство: controller запускает настоящий Job с traced Run, повтор outbox/restart восстанавливает одну операцию; ловушка: trait существует, а реальный dispatch продолжает прямой вызов Kubernetes).
+- [ ] 4.4 Запустить готовую Discovery стадию существующим controller и принять её типизированный результат (Sonnet; REQ-PLW-009, REQ-PLW-013; зависит от 4.3; доказательство: Start → outbox → controller → агент → результат → следующий узел наблюдается через БД/REST/MCP/UI, gate блокирует Delivery; ловушка: ручная запись Discovery выдаётся за agent execution).
+- [ ] 4.5 Исполнить before/main/after с pinned скилами и восстановлением фаз (Sonnet; REQ-PLW-010, REQ-PLW-012, REQ-PLW-013; зависит от 4.4; доказательство: реальные failing before/after блокируют шаг/переход, restart не повторяет completed hook, human-stage after ждёт durable решения; ловушка: неизвестный скил даёт StageSkipped или after считается необязательным).
+- [ ] 4.6 Провести готовые Delivery стадии и gates через scheduler с evidence текущего посещения (Sonnet; REQ-PLW-009, REQ-PLW-012, REQ-PLW-013; зависит от 4.5; доказательство: approved spec → task DAG → coding → exact-SHA checks → реальная Dev verification → review/acceptance, rework создаёт новое посещение, pause/cancel подтверждает executor; ловушка: старые связанные MR/checks делают новое посещение зелёным).
+- [ ] 4.7 Запустить агента через Jenkins adapter и восстановить потерянный submit response (Opus → Sonnet; REQ-PLW-011, REQ-PLW-012, REQ-PLW-013; зависит от 4.3 и design-ревью Jenkins dedup; доказательство: настоящий Jenkins job запускает harness, operation/run/output разрешимы, lost response/restart не создаёт второй build, cancel ждёт остановки; ловушка: Jenkins SUCCESS или idempotency parameter без уникальности считается достаточным).
+- [ ] 4.8 Отправить invocation во внешнюю многоагентскую систему через согласованный адаптер (Opus → Sonnet; REQ-PLW-011, REQ-PLW-012, REQ-PLW-013; зависит от 4.3 и design-ревью протокола/доступной системы; доказательство: реальный внешний агент принимает сообщение, исполняет шаг и возвращает проверенный результат, duplicate/foreign/stale callback и unknown delivery безопасны; ловушка: HTTP ACK или echo receiver выдаётся за выполненный агентом шаг).
+- [ ] 4.9 Предъявить единую проекцию всех фаз и адаптеров в workbench (Sonnet; REQ-PLW-004, REQ-PLW-010, REQ-PLW-013; зависит от 4.6, 4.7, 4.8; доказательство: браузер/REST/MCP показывают before/main/after, pinned skill/profile, Run, operation, evidence, blockers и legacy observation; ловушка: статическая карточка скрывает реально пропущенный hook).
+
 ## 5. Приёмка первой версии
 
-- [ ] 5.1 Предъявить сквозной Discovery/Delivery прогон и evidence просмотрщика (Sonnet; REQ-PLW-001, REQ-PLW-002, REQ-PLW-003, REQ-PLW-004, REQ-PLW-005, REQ-PLW-006, REQ-PLW-007, REQ-PLW-008; зависит от 4.1; доказательство: definition SHA, execution/task/run IDs, focused red/green, checks на точном SHA, фактическая Dev version, решения, пауза/возврат/отмена и браузерное наблюдение сохранены вместе; ловушка: JSON fixtures или compile заменяют запуск продукта).
+- [ ] 5.1 Предъявить сквозной Discovery/Delivery прогон и evidence просмотрщика (Sonnet; REQ-PLW-001, REQ-PLW-002, REQ-PLW-003, REQ-PLW-004, REQ-PLW-005, REQ-PLW-006, REQ-PLW-007, REQ-PLW-008, REQ-PLW-009, REQ-PLW-010, REQ-PLW-011, REQ-PLW-012, REQ-PLW-013; зависит от 4.9; доказательство: реальный controller-driven пример с before/main/after и запуском агентов через Kubernetes, Jenkins и внешнюю систему, definition SHA, execution/task/run IDs, focused red/green, checks на точном SHA, фактическая Dev version, решения, пауза/возврат/отмена и браузерное наблюдение сохранены вместе; ловушка: JSON fixtures или compile заменяют запуск продукта).
 
 Восстановление 5.1, 2026-10-05: после человеческого reopen открыт Run `509bb60e-855f-46fc-a2dc-ca4917684e17` (Codex/GPT-6 помогает завершить попытку Luna). Исправлены найденные при прогоне ошибки ownership и durable-проекции, регистрация review/rework миграции, запись новой Discovery-версии во время паузы и gate на её точное человеческое согласование. Red/green и проверки: [evidence восстановления](../../../evidence/ai-product-lifecycle-workbench-5-1-recovery.md). Сквозная приёмка runtime/Dev/browser остаётся частью 5.1; checkbox остаётся открытым.
 
