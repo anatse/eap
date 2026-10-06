@@ -2813,6 +2813,17 @@ export async function getSpec(repoId: string): Promise<SpecInfo | NotFound> {
 
 export type ProductProcessTrack = "discovery" | "delivery";
 export type ProductProcessAdapter = "discussion_intent" | "approved_specification" | "task_plan" | "managed_coding_chain" | "checks" | "dev_verification" | "review" | "human_acceptance_archive";
+export type ProductProcessExecutionMode = "observation" | "controller_driven";
+export type ProductProcessExecutionBackend = "kubernetes_job" | "jenkins" | "external";
+export interface ProductProcessSkillsetBinding {
+  skillset: string;
+  version: number;
+}
+export interface ProductProcessAgentBinding {
+  profile_id: string;
+  profile_version: number;
+  backend: ProductProcessExecutionBackend;
+}
 export type ProductProcessJoin = "all" | "any";
 export type ProductProcessGate = "none" | "specification_approved" | "checks_passed" | "dev_verified" | "review_resolved" | "human_acceptance" | "archived";
 export type ProductProcessCondition = "always" | "specification_approved" | "checks_passed" | "dev_verified" | "review_resolved" | "human_acceptance" | "archived" | "rework_requested";
@@ -2822,6 +2833,9 @@ export interface ProductProcessStage {
   track: ProductProcessTrack;
   adapter: ProductProcessAdapter;
   role: string;
+  before_skills?: ProductProcessSkillsetBinding[];
+  after_skills?: ProductProcessSkillsetBinding[];
+  agent?: ProductProcessAgentBinding;
   inputs: string[];
   outputs: string[];
   join: ProductProcessJoin;
@@ -2844,6 +2858,7 @@ export interface ProductProcessDefinition {
   content_sha: string;
   document: {
     schema_version: number;
+    execution_mode?: ProductProcessExecutionMode;
     slug: string;
     name: string;
     description?: string;
@@ -2867,6 +2882,7 @@ export interface ProductProcessExecution {
   definition_sha: string;
   content_sha: string;
   schema_version: number;
+  execution_mode: ProductProcessExecutionMode;
   definition: ProductProcessDefinition["document"];
   current_stage_id: string;
   status: string;

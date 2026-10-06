@@ -15,6 +15,8 @@ pub const MAX_PRODUCT_PROCESS_BYTES: usize = 64 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct ProductProcessDefinition {
     pub schema_version: u16,
+    #[serde(default)]
+    pub execution_mode: ProductProcessExecutionMode,
     pub slug: String,
     pub name: String,
     #[serde(default)]
@@ -31,12 +33,53 @@ pub struct ProductProcessStage {
     pub track: ProductProcessTrack,
     pub adapter: ProductProcessAdapter,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_skills: Vec<ProductProcessSkillsetBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_skills: Vec<ProductProcessSkillsetBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<ProductProcessAgentBinding>,
     #[serde(default)]
     pub inputs: Vec<String>,
     #[serde(default)]
     pub outputs: Vec<String>,
     pub join: ProductProcessJoin,
     pub gate: ProductProcessGate,
+}
+
+/// V1 definitions and their pinned executions remain observational. V2 opts
+/// into controller ownership explicitly at publication time.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductProcessExecutionMode {
+    #[default]
+    Observation,
+    ControllerDriven,
+}
+
+/// A pinned reference to an existing, versioned skill-set catalog entity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProductProcessSkillsetBinding {
+    pub skillset: String,
+    pub version: u32,
+}
+
+/// A stage's assigned agent profile and one of the supported execution adapters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProductProcessAgentBinding {
+    pub profile_id: String,
+    pub profile_version: u32,
+    pub backend: ProductProcessExecutionBackend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductProcessExecutionBackend {
+    KubernetesJob,
+    Jenkins,
+    External,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,11 +234,34 @@ pub fn validate_product_process(
     expected_slug: &str,
     definition: &ProductProcessDefinition,
 ) -> Result<(), ProductProcessError> {
-    if definition.schema_version != 1 {
+    if !matches!(definition.schema_version, 1 | 2) {
         return Err(ProductProcessError(format!(
             "unsupported schema_version {}",
             definition.schema_version
         )));
+    }
+    match (definition.schema_version, definition.execution_mode) {
+        (1, ProductProcessExecutionMode::Observation) => {
+            if definition.stages.iter().any(|stage| {
+                stage.agent.is_some() || !stage.before_skills.is_empty() || !stage.after_skills.is_empty()
+            }) {
+                return Err(ProductProcessError(
+                    "schema_version 1 is observation-only and cannot declare agent or skill bindings".to_owned(),
+                ));
+            }
+        }
+        (2, ProductProcessExecutionMode::ControllerDriven) => {}
+        (1, ProductProcessExecutionMode::ControllerDriven) => {
+            return Err(ProductProcessError(
+                "schema_version 1 is observation-only".to_owned(),
+            ));
+        }
+        (2, ProductProcessExecutionMode::Observation) => {
+            return Err(ProductProcessError(
+                "schema_version 2 requires execution_mode controller_driven".to_owned(),
+            ));
+        }
+        _ => unreachable!("schema version was restricted above"),
     }
     if definition.slug != expected_slug || !crate::is_valid_slug(&definition.slug) {
         return Err(ProductProcessError(format!(
@@ -225,6 +291,40 @@ pub fn validate_product_process(
                 stage.id, stage.role
             ))
         })?;
+        if let Some(agent) = &stage.agent {
+            if !crate::is_valid_slug(&agent.profile_id) {
+                return Err(ProductProcessError(format!(
+                    "stage {:?} has invalid agent profile id {:?}",
+                    stage.id, agent.profile_id
+                )));
+            }
+            if agent.profile_version == 0 {
+                return Err(ProductProcessError(format!(
+                    "stage {:?} agent profile_version must be greater than zero",
+                    stage.id
+                )));
+            }
+        }
+        for (field, bindings) in [
+            ("before_skills", &stage.before_skills),
+            ("after_skills", &stage.after_skills),
+        ] {
+            let mut seen = HashSet::with_capacity(bindings.len());
+            for binding in bindings {
+                if !crate::is_valid_slug(&binding.skillset) || binding.version == 0 {
+                    return Err(ProductProcessError(format!(
+                        "stage {:?} has invalid {field} skill-set reference {:?} version {}",
+                        stage.id, binding.skillset, binding.version
+                    )));
+                }
+                if !seen.insert((binding.skillset.as_str(), binding.version)) {
+                    return Err(ProductProcessError(format!(
+                        "stage {:?} repeats {field} skill-set {:?} version {}",
+                        stage.id, binding.skillset, binding.version
+                    )));
+                }
+            }
+        }
         stages.insert(stage.id.as_str(), stage);
         for (field, artifacts) in [("inputs", &stage.inputs), ("outputs", &stage.outputs)] {
             let mut seen = HashSet::with_capacity(artifacts.len());
@@ -374,6 +474,74 @@ mod tests {
         assert_eq!(parsed.definition.stages.len(), 9);
         assert_eq!(parsed.definition.slug, "ai-product-lifecycle");
         assert_eq!(parsed.content_sha.len(), 64);
+    }
+
+    #[test]
+    fn imports_controller_bindings_and_ordered_hooks_from_the_real_document() {
+        let controller_document = REAL_DOCUMENT
+            .replacen(
+                "schema_version: 1",
+                "schema_version: 2\nexecution_mode: controller_driven",
+                1,
+            )
+            .replacen(
+                "    role: reader\n    inputs: []",
+                "    role: reader\n    agent:\n      profile_id: discovery-worker\n      profile_version: 3\n      backend: kubernetes_job\n    before_skills:\n      - skillset: discovery-brief\n        version: 2\n    after_skills:\n      - skillset: verify-discovery\n        version: 1\n    inputs: []",
+                1,
+            );
+
+        let parsed = parse_product_process("ai-product-lifecycle", &controller_document)
+            .expect("schema v2 agent and hook bindings on the Git document must import");
+        let definition = serde_json::to_value(parsed.definition).unwrap();
+        assert_eq!(definition["schema_version"], 2);
+        assert_eq!(definition["execution_mode"], "controller_driven");
+        let stage = &definition["stages"][0];
+        assert_eq!(stage["role"], "reader", "the access role remains independent of the agent profile");
+        assert_eq!(stage["agent"]["profile_id"], "discovery-worker");
+        assert_eq!(stage["agent"]["profile_version"], 3);
+        assert_eq!(stage["agent"]["backend"], "kubernetes_job");
+        assert_eq!(stage["before_skills"][0]["skillset"], "discovery-brief");
+        assert_eq!(stage["before_skills"][0]["version"], 2);
+        assert_eq!(stage["after_skills"][0]["skillset"], "verify-discovery");
+        assert_eq!(stage["after_skills"][0]["version"], 1);
+    }
+
+    #[test]
+    fn schema_v1_remains_observation_only_and_rejects_execution_bindings() {
+        let parsed = parse_product_process("ai-product-lifecycle", REAL_DOCUMENT)
+            .expect("the existing v1 Git document must remain valid");
+        assert_eq!(serde_json::to_value(parsed.definition).unwrap()["execution_mode"], "observation");
+
+        let upgraded_binding_without_schema_bump = REAL_DOCUMENT.replacen(
+            "    role: reader\n    inputs: []",
+            "    role: reader\n    agent:\n      profile_id: discovery-worker\n      profile_version: 1\n      backend: kubernetes_job\n    inputs: []",
+            1,
+        );
+        assert!(parse_product_process("ai-product-lifecycle", &upgraded_binding_without_schema_bump)
+            .unwrap_err()
+            .to_string()
+            .contains("schema_version 1"));
+    }
+
+    #[test]
+    fn schema_v2_requires_controller_mode_and_rejects_unknown_execution_backends() {
+        let missing_mode = REAL_DOCUMENT.replacen("schema_version: 1", "schema_version: 2", 1);
+        assert!(parse_product_process("ai-product-lifecycle", &missing_mode)
+            .unwrap_err()
+            .to_string()
+            .contains("requires execution_mode controller_driven"));
+
+        let controller_document = REAL_DOCUMENT
+            .replacen("schema_version: 1", "schema_version: 2\nexecution_mode: controller_driven", 1)
+            .replacen(
+                "    role: reader\n    inputs: []",
+                "    role: reader\n    agent:\n      profile_id: discovery-worker\n      profile_version: 1\n      backend: unsupported_executor\n    inputs: []",
+                1,
+            );
+        assert!(parse_product_process("ai-product-lifecycle", &controller_document)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown variant"));
     }
 
     #[test]

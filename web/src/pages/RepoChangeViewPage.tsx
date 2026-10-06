@@ -160,6 +160,7 @@ export function RepoChangeViewPage() {
           </div>
           <p className="mt-2 break-all text-xs text-muted-foreground">{t("product_processes.execution_id")}: {execution.id}</p>
           <p className="break-all text-xs text-muted-foreground">{t("product_processes.pinned_version")}: {execution.definition_sha} · {execution.content_sha}</p>
+          <p className="text-xs text-muted-foreground">{t("product_processes.execution_mode")}: {t(`product_processes.execution_modes.${execution.execution_mode}`)}</p>
           {execution.discovery_results.map((result) => <section key={result.id} className="mt-3 rounded border p-3" aria-label={`Discovery ${result.output}`}>
             <div className="flex flex-wrap items-center gap-2"><Badge variant={result.outcome === "negative" ? "destructive" : "secondary"}>Discovery · {result.outcome}</Badge><span>{result.stage_id} · {result.output}</span></div>
             <p className="mt-2">{result.summary}</p>

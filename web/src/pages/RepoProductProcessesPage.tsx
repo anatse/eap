@@ -72,6 +72,7 @@ export function RepoProductProcessesPage() {
 function DefinitionViewer({ definition, repoId }: { definition: ProductProcessDefinition; repoId: string }) {
   const { t } = useTranslation();
   const doc = definition.document;
+  const executionMode = doc.execution_mode ?? (definition.schema_version >= 2 ? "controller_driven" : "observation");
   const stagesByTrack = (track: ProductProcessStage["track"]) => doc.stages.filter((stage) => stage.track === track);
 
   return (
@@ -87,6 +88,7 @@ function DefinitionViewer({ definition, repoId }: { definition: ProductProcessDe
         <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
           <VersionField label={t("product_processes.slug" )} value={definition.slug} />
           <VersionField label={t("product_processes.schema_version")} value={String(definition.schema_version)} />
+          <VersionField label={t("product_processes.execution_mode")} value={t(`product_processes.execution_modes.${executionMode}`)} />
           <VersionField label={t("product_processes.source_sha")} value={definition.source_sha} mono />
           <VersionField label={t("product_processes.content_sha")} value={definition.content_sha} mono />
           <VersionField label={t("product_processes.entry_stage")} value={doc.entry_stage} />
@@ -109,10 +111,13 @@ function DefinitionViewer({ definition, repoId }: { definition: ProductProcessDe
                   </div>
                   <dl className="mt-3 grid grid-cols-2 gap-2 text-sm">
                     <VersionField label={t("product_processes.role")} value={stage.role} />
+                    <VersionField label={t("product_processes.agent")} value={stage.agent ? `${stage.agent.profile_id}@${stage.agent.profile_version} · ${t(`product_processes.backends.${stage.agent.backend}`)}` : "—"} />
                     <VersionField label={t("product_processes.gate")} value={t(`product_processes.gates.${stage.gate}`)} />
                     <VersionField label={t("product_processes.join")} value={stage.join} />
                     <VersionField label={t("product_processes.inputs")} value={stage.inputs.join(", ") || "—"} />
                     <VersionField label={t("product_processes.outputs")} value={stage.outputs.join(", ") || "—"} />
+                    <VersionField label={t("product_processes.before_skills")} value={stage.before_skills?.map((skill) => `${skill.skillset}@${skill.version}`).join(" → ") || "—"} />
+                    <VersionField label={t("product_processes.after_skills")} value={stage.after_skills?.map((skill) => `${skill.skillset}@${skill.version}`).join(" → ") || "—"} />
                   </dl>
                   <Link className="mt-3 inline-flex text-sm text-primary underline-offset-4 hover:underline" to={`/repos/${repoId}/${adapterDestinations[stage.adapter]}`}>
                     {t("product_processes.open_related")}

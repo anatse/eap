@@ -28,7 +28,7 @@
 //! commit sha against [`SpecStore::current_source_sha`] and acts on any
 //! divergence; this module does not try to reconstruct history itself.
 
-use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, ParsedProductProcess, ProductProcessDiscoveryOutcome, ProductProcessDiscoveryResult, ProductProcessDiscoverySource, Requirement, RequirementId, Scenario};
+use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, ParsedProductProcess, ProductProcessDiscoveryOutcome, ProductProcessDiscoveryResult, ProductProcessDiscoverySource, ProductProcessExecutionMode, Requirement, RequirementId, Scenario};
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
 use regex::Regex;
@@ -359,6 +359,8 @@ pub struct StoredProductProcessExecution {
     pub definition_sha: String,
     pub content_sha: String,
     pub schema_version: i32,
+    /// Derived from the pinned schema version so legacy rows remain explicitly observational.
+    pub execution_mode: ProductProcessExecutionMode,
     pub definition: serde_json::Value,
     pub current_stage_id: String,
     pub status: String,
@@ -535,6 +537,11 @@ impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
             definition_sha: row.4,
             content_sha: row.5,
             schema_version: row.6,
+            execution_mode: if row.6 == 2 {
+                ProductProcessExecutionMode::ControllerDriven
+            } else {
+                ProductProcessExecutionMode::Observation
+            },
             definition: row.7,
             current_stage_id: row.8,
             status: row.9,

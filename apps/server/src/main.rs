@@ -921,6 +921,8 @@ async fn async_main(cfg: AppConfig) {
         spec_import::SpecImportDeps {
             git_backend: state.git_backend.clone(),
             system_repositories: state.system_repositories.clone(),
+            metadata: state.metadata.clone(),
+            model_catalog: state.model_catalog.clone(),
             store: (*state.spec).clone(),
         },
     );
@@ -2042,7 +2044,15 @@ mod tests {
         let (repo_id, _) = create_test_repo(&state, &format!("product-process-{}", Uuid::new_v4())).await;
         let source_sha = "6371cb19c4c030de2963cd2098f14262b5e67923";
         let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
-        let parsed = spec::parse_product_process("ai-product-lifecycle", process).expect("the checked-in Git document must validate");
+        let process_v2 = process
+            .replacen("schema_version: 1", "schema_version: 2\nexecution_mode: controller_driven", 1)
+            .replacen(
+                "    role: reader\n",
+                "    role: reader\n    before_skills:\n      - skillset: research\n        version: 3\n    after_skills:\n      - skillset: format\n        version: 1\n    agent:\n      profile_id: discovery\n      profile_version: 4\n      backend: jenkins\n",
+                1,
+            );
+        let parsed = spec::parse_product_process("ai-product-lifecycle", &process_v2)
+            .expect("the v2 Git document must validate");
         let content_sha = parsed.content_sha.clone();
         state
             .spec
@@ -2062,6 +2072,13 @@ mod tests {
         assert_eq!(body[0]["document"]["stages"].as_array().unwrap().len(), 9);
         assert_eq!(body[0]["document"]["stages"][0]["track"], "discovery");
         assert_eq!(body[0]["document"]["stages"][4]["track"], "delivery");
+        assert_eq!(body[0]["document"]["execution_mode"], "controller_driven");
+        assert_eq!(body[0]["document"]["stages"][0]["role"], "reader", "RBAC role remains distinct from the agent profile");
+        assert_eq!(body[0]["document"]["stages"][0]["agent"]["profile_id"], "discovery");
+        assert_eq!(body[0]["document"]["stages"][0]["agent"]["backend"], "jenkins");
+        assert_eq!(body[0]["document"]["stages"][0]["before_skills"][0]["skillset"], "research");
+        assert_eq!(body[0]["document"]["stages"][0]["before_skills"][0]["version"], 3);
+        assert_eq!(body[0]["document"]["stages"][0]["after_skills"][0]["skillset"], "format");
         assert_eq!(body[0]["document"]["transitions"][0]["condition"], "always");
     }
 
@@ -2209,6 +2226,8 @@ mod tests {
         let importer = spec_import::SpecImportDeps {
             git_backend: state.git_backend.clone(),
             system_repositories: state.system_repositories.clone(),
+            metadata: state.metadata.clone(),
+            model_catalog: state.model_catalog.clone(),
             store: (*state.spec).clone(),
         };
         let first_import = serde_json::to_vec(&events::RepositoryUpdated {
@@ -2387,6 +2406,7 @@ mod tests {
         let mcp_execution = &mcp_first["result"]["structuredContent"]["execution"];
         assert!(!mcp_execution.is_null(), "MCP should expose the durable execution: {mcp_first}");
         assert_eq!(mcp_execution["definition_sha"], newer_source_sha);
+        assert_eq!(mcp_execution["execution_mode"], "observation", "v1 snapshots remain explicitly observational over MCP");
         assert_eq!(mcp_first["result"]["structuredContent"]["created"], true);
         let mcp_retry = mcp_call_tool(&app, &mcp_session, Some(&mcp_bearer), "start_product_process_execution", mcp_args).await;
         assert_eq!(mcp_retry["result"]["structuredContent"]["execution"]["id"], mcp_execution["id"]);
@@ -2399,6 +2419,9 @@ mod tests {
             serde_json::json!({"repo_id": repo_id.as_uuid(), "repository_change_id": change.id}),
         )
         .await;
+        assert!(mcp_list["result"]["structuredContent"]["executions"]
+            .as_array().unwrap().iter().all(|execution| execution["execution_mode"] == "observation"),
+            "every pinned v1 execution must remain observational after a later publication: {mcp_list}");
         assert_eq!(mcp_list["result"]["structuredContent"]["executions"].as_array().unwrap().len(), 3);
     }
     #[test]
@@ -2428,6 +2451,8 @@ mod tests {
         let importer = spec_import::SpecImportDeps {
             git_backend: state.git_backend.clone(),
             system_repositories: state.system_repositories.clone(),
+            metadata: state.metadata.clone(),
+            model_catalog: state.model_catalog.clone(),
             store: (*state.spec).clone(),
         };
         let import = serde_json::to_vec(&events::RepositoryUpdated {
@@ -2462,6 +2487,16 @@ mod tests {
             "process_slug": "ai-product-lifecycle", "idempotency_key": "delivery-projection"
         })).await;
         assert_eq!(start_status, StatusCode::CREATED, "the imported process should start: {started}");
+
+        let process_v2 = process
+            .replacen("schema_version: 1", "schema_version: 2\nexecution_mode: controller_driven", 1)
+            .replacen(
+                "    role: reader\n",
+                "    role: reader\n    before_skills:\n      - skillset: research\n        version: 3\n    agent:\n      profile_id: discovery\n      profile_version: 4\n      backend: external\n",
+                1,
+            );
+        let parsed_v2 = spec::parse_product_process("ai-product-lifecycle", &process_v2).unwrap();
+        state.spec.replace_process_definitions(repo_id, &source_sha, &[parsed_v2]).await.unwrap();
 
         let task_id = Uuid::new_v4();
         sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'Lifecycle implementation', 'alice', 'open', $3)")
@@ -2549,6 +2584,15 @@ mod tests {
             "repo_id": repo_id.as_uuid(), "repository_change_id": change_id
         })).await;
         assert_eq!(mcp["result"]["structuredContent"]["executions"][0]["delivery_stages"], rest[0]["delivery_stages"]);
+        let mcp_executions = mcp["result"]["structuredContent"]["executions"].as_array().unwrap();
+        let legacy = mcp_executions.iter().find(|execution| execution["id"] == started["id"]).unwrap();
+        let current = mcp_executions.iter().find(|execution| execution["id"] == other["id"]).unwrap();
+        assert_eq!(legacy["execution_mode"], "observation", "a pinned v1 execution keeps its original mode after v2 is published");
+        assert_eq!(current["execution_mode"], "controller_driven");
+        assert_eq!(current["definition"]["stages"][0]["role"], "reader");
+        assert_eq!(current["definition"]["stages"][0]["agent"]["profile_id"], "discovery");
+        assert_eq!(current["definition"]["stages"][0]["agent"]["backend"], "external");
+        assert_eq!(current["definition"]["stages"][0]["before_skills"][0]["skillset"], "research");
         let (rest_again_status, _) = get_json_as(&app, Some(&auth), &endpoint).await;
         assert_eq!(rest_again_status, StatusCode::OK);
         let visit_count_after_reads: i64 = sqlx::query_scalar("SELECT count(*) FROM product_process_stage_visit WHERE execution_id = $1")
@@ -2721,6 +2765,8 @@ mod tests {
         let importer = spec_import::SpecImportDeps {
             git_backend: state.git_backend.clone(),
             system_repositories: state.system_repositories.clone(),
+            metadata: state.metadata.clone(),
+            model_catalog: state.model_catalog.clone(),
             store: (*state.spec).clone(),
         };
         let import = serde_json::to_vec(&events::RepositoryUpdated {
