@@ -8,6 +8,7 @@ import {
   type CatalogSecretRef,
   type DeploymentTokenBudget,
   createCatalogEntity,
+  deleteCatalogEntity,
   getDeploymentTokenBudget,
   getDeploymentVerification,
   getOrg,
@@ -224,6 +225,18 @@ export function OrgModelsPage() {
     }
   }
 
+  /// REQ-MCC-004: a deletion is confirmed, and a refusal says what still refers to the entity (the server's 409 names them).
+  async function removeEntity(entity: CatalogEntity) {
+    if (!window.confirm(t("org_models.delete_confirm", { kind: t(`org_models.kinds.${entity.kind}`, entity.kind), slug: entity.slug }))) return;
+    setError(null);
+    try {
+      await deleteCatalogEntity(entity.id);
+      await load();
+    } catch (e) {
+      setError(t("org_models.delete_refused", { slug: entity.slug, reason: String(e).replace(/^.*HTTP \d+:\s*/, "") }));
+    }
+  }
+
   async function runVerify(entity: CatalogEntity): Promise<Verification | null> {
     setError(null);
     setVerifying(entity.id);
@@ -299,14 +312,14 @@ export function OrgModelsPage() {
         <div className="mt-4 flex flex-col gap-6">
           <Section title={t("org_models.providers")} onAdd={() => setDialog({ kind: "provider" })}>
             {of("provider").map((e) => (
-              <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "provider", entity: e })} onToggle={() => void toggle(e)}
+              <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "provider", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "base_url")}</span>{isExternalUrl(text(e.body, "base_url")) && <Badge variant="destructive" className="ml-2">{t("org_models.external")}</Badge>}</>}
                 extra={secretLabel(e.body, secrets, t)} />
             ))}
           </Section>
           <Section title={t("org_models.deployments")} onAdd={() => setDialog({ kind: "deployment" })} disabled={of("provider").length === 0} hint={of("provider").length === 0 ? t("org_models.need_provider") : undefined}>
             {of("deployment").map((e) => (
-              <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
+              <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
                 extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
                 budget={<DeploymentBudgetStatus state={deploymentBudgets[e.id]} />}
@@ -321,7 +334,7 @@ export function OrgModelsPage() {
               const tools = (e.body.tools as string[] | null | undefined) ?? [];
               const users = of("deployment").filter((d) => (d.body.skills as { set?: string } | null)?.set === e.slug).length;
               return (
-                <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "skillset", entity: e })}
+                <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "skillset", entity: e })}
                   detail={<><span>{text(e.body, "display_name")}</span><span className="ml-2 text-muted-foreground">{t("org_models.set_summary", { tools: tools.length, users })}</span></>}
                   extra={text(e.body, "notes") ? t("org_models.notes_on") : undefined} />
               );
@@ -329,7 +342,7 @@ export function OrgModelsPage() {
           </Section>
           <Section title={t("org_models.runtimes")} onAdd={() => setDialog({ kind: "runtime" })} disabled={of("deployment").length === 0 || of("profile").length === 0} hint={of("profile").length === 0 ? t("org_models.need_profile") : of("deployment").length === 0 ? t("org_models.need_deployment") : undefined}>
             {of("runtime").map((e) => (
-              <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "runtime", entity: e })} onToggle={() => void toggle(e)}
+              <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "runtime", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><Badge variant="outline">{text(e.body, "role")}</Badge><span className="ml-2 text-muted-foreground">{text(e.body, "profile_id")} → {text(e.body, "deployment")}</span></>} />
             ))}
           </Section>
@@ -351,7 +364,10 @@ export function OrgModelsPage() {
                     </div>
                     <div className="text-xs text-muted-foreground">{t("org_models.changed_by", { who: e.changed_by })}</div>
                   </div>
-                  <Button size="sm" variant="ghost" onClick={() => void toggle(e)}>{flag(e.body, "enabled") ? t("org_models.disable") : t("org_models.enable")}</Button>
+                  <div className="flex items-center gap-2">
+                    <Button size="sm" variant="ghost" onClick={() => void toggle(e)}>{flag(e.body, "enabled") ? t("org_models.disable") : t("org_models.enable")}</Button>
+                    <Button size="sm" variant="ghost" onClick={() => void removeEntity(e)}>{t("org_models.delete")}</Button>
+                  </div>
                 </li>
               );
             })}
@@ -361,7 +377,7 @@ export function OrgModelsPage() {
           )}
           <Section title={t("org_models.profiles")} onAdd={() => setDialog({ kind: "profile" })}>
               {of("profile").map((e) => (
-                <Row key={e.id} entity={e} onEdit={() => setDialog({ kind: "profile", entity: e })}
+                <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "profile", entity: e })}
                   detail={<><span>{text(e.body, "display_name") || e.slug}</span><span className="ml-2 text-muted-foreground">{text(e.body, "purpose")}</span></>}
                   extra={`${e.slug} · v${e.version} · ${flag(e.body, "ready") ? t("org_models.profile_ready_short") : t("org_models.profile_not_ready")} · ${text(e.body, "image_digest")}`} />
               ))}
@@ -446,7 +462,7 @@ function Section({ title, onAdd, disabled, hint, children }: { title: string; on
   );
 }
 
-function Row({ entity, detail, extra, budget, onEdit, onToggle, verification, onVerify, verifying, onAdmit, admitting, admitted, onAdmitCoding, admittingCoding, admittedCoding }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; budget?: React.ReactNode; onEdit: () => void; onToggle?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean; onAdmit?: () => void; admitting?: boolean; admitted?: boolean; onAdmitCoding?: () => void; admittingCoding?: boolean; admittedCoding?: boolean }) {
+function Row({ entity, detail, extra, budget, onEdit, onToggle, onDelete, verification, onVerify, verifying, onAdmit, admitting, admitted, onAdmitCoding, admittingCoding, admittedCoding }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; budget?: React.ReactNode; onEdit: () => void; onToggle?: () => void; onDelete?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean; onAdmit?: () => void; admitting?: boolean; admitted?: boolean; onAdmitCoding?: () => void; admittingCoding?: boolean; admittedCoding?: boolean }) {
   const { t } = useTranslation();
   const enabled = entity.kind === "profile" ? flag(entity.body, "ready") : flag(entity.body, "enabled");
   return (
@@ -481,6 +497,7 @@ function Row({ entity, detail, extra, budget, onEdit, onToggle, verification, on
           </Button>
         )}
         {onToggle && <Button size="sm" variant="ghost" onClick={onToggle}>{enabled ? t("org_models.disable") : t("org_models.enable")}</Button>}
+        {onDelete && <Button size="sm" variant="ghost" onClick={onDelete}>{t("org_models.delete")}</Button>}
         <Button size="sm" variant="outline" onClick={onEdit}><Pencil className="size-3.5" />{t("org_models.edit")}</Button>
       </div>
     </li>

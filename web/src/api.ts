@@ -3516,6 +3516,13 @@ export async function updateCatalogEntity(id: string, expectedVersion: number, b
   return (await res.json()) as CatalogEntity;
 }
 
+/// `DELETE /model-catalog/{id}` -- model-catalog-cleanup REQ-MCC-002/003: the entity is marked deleted by a new version (the history
+/// stays). HTTP 409 names what still refers to it, in the message.
+export async function deleteCatalogEntity(id: string): Promise<CatalogEntity> {
+  const res = await expectOk(await apiMutate(`/model-catalog/${id}`, "DELETE"), "DELETE model catalog");
+  return (await res.json()) as CatalogEntity;
+}
+
 export async function listCatalogHistory(id: string): Promise<CatalogEntity[]> {
   const res = await expectOk(await apiFetch(`/model-catalog/${id}/history`), "GET model catalog history");
   return (await res.json()) as CatalogEntity[];
