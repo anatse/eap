@@ -347,6 +347,48 @@ struct ManagedCreateRequest<'a> {
     platform: &'a PlatformTaskClient,
 }
 
+/// Stable controller-side reference returned by an execution adapter lookup.
+/// For Kubernetes, `operation_ref` is the deterministic Job name and the
+/// idempotency key is the operation-key label used to recover it after a
+/// lost submit response or controller restart.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AgentExecutionReference {
+    operation_ref: String,
+    idempotency_key: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AgentExecutionCancellation {
+    Pending,
+    Confirmed,
+}
+
+/// Shared execution boundary for controller-owned agent operations. Stage
+/// scheduling and Agent Run ownership stay in the controller; only the
+/// infrastructure side effect and its lookup/observation/cancellation are
+/// delegated to this adapter.
+trait AgentExecutionAdapter: Send + Sync {
+    async fn submit(&self, request: ManagedCreateRequest<'_>) -> anyhow::Result<()>;
+    async fn submit_recovery(
+        &self,
+        spec: &agent_controller_core::ManagedJobSpec,
+        recovery: &ResumedAgentRun,
+        worker_platform_base_url: &str,
+    ) -> anyhow::Result<()>;
+    async fn lookup(
+        &self,
+        idempotency_key: &str,
+    ) -> anyhow::Result<Option<AgentExecutionReference>>;
+    async fn observe(
+        &self,
+        operation: &AgentExecutionReference,
+    ) -> anyhow::Result<Option<agent_controller_core::ObservedJob>>;
+    async fn cancel(
+        &self,
+        operation: &AgentExecutionReference,
+    ) -> anyhow::Result<AgentExecutionCancellation>;
+}
+
 /// Key of the model API key inside the per-run Secret (the grant is under `token`).
 const MODEL_KEY_IN_RUN_SECRET: &str = "model_api_key";
 /// Key of the advisor's API key inside the per-run Secret, beside the executor's.
@@ -972,7 +1014,7 @@ impl KubernetesJobClient {
         );
         if let Err(error) = self.jobs.create(&PostParams::default(), &body).await {
             let already_exists = matches!(&error, kube::Error::Api(response) if response.code == 409);
-            if created_secret && !already_exists {
+            if created_secret && job_create_error_is_definite_rejection(&error) {
                 let _ = self.secrets.delete(&secret_name, &DeleteParams::default()).await;
             }
             if already_exists {
@@ -1111,10 +1153,12 @@ impl KubernetesJobClient {
         worker_config.base_ref = recovery.workspace.branch.clone();
         let body = job_manifest_with_recovery(spec, &secret_name, recovery, &worker_config);
         if let Err(error) = self.jobs.create(&PostParams::default(), &body).await {
-            let _ = self
-                .secrets
-                .delete(&secret_name, &DeleteParams::default())
-                .await;
+            if job_create_error_is_definite_rejection(&error) {
+                let _ = self
+                    .secrets
+                    .delete(&secret_name, &DeleteParams::default())
+                    .await;
+            }
             return Err(error.into());
         }
         tracing::info!(namespace = %self.namespace, job = %spec.name, run_id = %recovery.run_id, checkpoint_id = %recovery.checkpoint_id, fencing_epoch = recovery.fencing_epoch, "managed recovery Job created with namespaced Secret delivery");
@@ -1204,6 +1248,75 @@ impl KubernetesJobClient {
     }
 }
 
+impl AgentExecutionAdapter for KubernetesJobClient {
+    async fn submit(&self, request: ManagedCreateRequest<'_>) -> anyhow::Result<()> {
+        self.create_managed(request).await
+    }
+
+    async fn submit_recovery(
+        &self,
+        spec: &agent_controller_core::ManagedJobSpec,
+        recovery: &ResumedAgentRun,
+        worker_platform_base_url: &str,
+    ) -> anyhow::Result<()> {
+        if let Some(operation) = self.lookup(&spec.operation_key).await?
+            && self.observe(&operation).await?.is_some()
+        {
+            return Ok(());
+        }
+        self.create_recovery(spec, recovery, worker_platform_base_url)
+            .await
+    }
+
+    async fn lookup(
+        &self,
+        idempotency_key: &str,
+    ) -> anyhow::Result<Option<AgentExecutionReference>> {
+        let observed = self.list_by_operation_key(idempotency_key).await?;
+        if observed.len() > 1 {
+            anyhow::bail!("refusing to resolve multiple agent operations for idempotency key {idempotency_key}");
+        }
+        Ok(observed
+            .into_iter()
+            .next()
+            .map(|job| AgentExecutionReference {
+                operation_ref: job.name,
+                idempotency_key: idempotency_key.to_owned(),
+            }))
+    }
+
+    async fn observe(
+        &self,
+        operation: &AgentExecutionReference,
+    ) -> anyhow::Result<Option<agent_controller_core::ObservedJob>> {
+        match self.jobs.get(&operation.operation_ref).await {
+            Ok(job) => {
+                let observed = observed_job(job)?;
+                if observed.operation_key != operation.idempotency_key {
+                    anyhow::bail!(
+                        "agent execution reference {} resolved to a different idempotency key",
+                        operation.operation_ref
+                    );
+                }
+                Ok(Some(observed))
+            }
+            Err(error) if is_not_found(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn cancel(
+        &self,
+        operation: &AgentExecutionReference,
+    ) -> anyhow::Result<AgentExecutionCancellation> {
+        if self.cancel_for_operation_key(&operation.idempotency_key).await? {
+            Ok(AgentExecutionCancellation::Confirmed)
+        } else {
+            Ok(AgentExecutionCancellation::Pending)
+        }
+    }
+}
+
 fn is_not_found(error: &kube::Error) -> bool {
     matches!(error, kube::Error::Api(response) if response.code == 404)
 }
@@ -1212,6 +1325,16 @@ fn is_already_exists(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<kube::Error>()
         .is_some_and(|error| matches!(error, kube::Error::Api(response) if response.code == 409))
+}
+
+/// Delete a newly created run Secret only when the API proves it rejected the
+/// Job. A timeout, 5xx, throttling response, or AlreadyExists race can hide an
+/// accepted create; retaining the Secret lets the durable operation-key lookup
+/// recover that Job without stranding its grant.
+fn job_create_error_is_definite_rejection(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(response)
+        if (400..500).contains(&response.code)
+            && !matches!(response.code, 408 | 409 | 429))
 }
 
 fn label_value(operation_key: &str) -> String {
@@ -2485,7 +2608,7 @@ fn persisted_profile_selection(
 /// from the latest published checkpoint instead.
 async fn recover_lost_managed_job(
     client: &PlatformTaskClient,
-    kubernetes: &KubernetesJobClient,
+    adapter: &impl AgentExecutionAdapter,
     intent: &ManagedJobIntent,
     metrics: &ControllerMetrics,
 ) -> anyhow::Result<bool> {
@@ -2495,7 +2618,9 @@ async fn recover_lost_managed_job(
     let Some(run_id) = intent.run_id.as_deref() else {
         anyhow::bail!("managed Job intent marked job_created without an Agent Run");
     };
-    if !kubernetes.list_by_operation_key(&intent.operation_key).await?.is_empty() {
+    if let Some(operation) = adapter.lookup(&intent.operation_key).await?
+        && adapter.observe(&operation).await?.is_some()
+    {
         return Ok(false);
     }
     let run_status = client.agent_run_status(&intent.repo_id, run_id).await?.status;
@@ -2576,6 +2701,27 @@ impl std::fmt::Display for GrantLostAfterRestart {
 
 impl std::error::Error for GrantLostAfterRestart {}
 
+/// Submit only after the durable operation key has been reconciled with the
+/// execution backend. If lookup/observation is unavailable, the caller keeps
+/// the platform intent due and never blindly repeats an uncertain submit.
+async fn submit_managed_once<A, F, Fut>(
+    adapter: &A,
+    idempotency_key: &str,
+    submit: F,
+) -> anyhow::Result<()>
+where
+    A: AgentExecutionAdapter,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    if let Some(operation) = adapter.lookup(idempotency_key).await?
+        && adapter.observe(&operation).await?.is_some()
+    {
+        return Ok(());
+    }
+    submit().await
+}
+
 /// An intent whose run exists but whose Job does not stays due only while that run can still start.
 /// A run that already ended, or whose grant was lost with a controller restart, ends the intent
 /// visibly instead of holding the profile's capacity on every sweep (live stand 2026-09-30).
@@ -2618,6 +2764,7 @@ async fn end_intent_whose_run_cannot_start(
 
 async fn reconcile_managed_intents(
     client: &PlatformTaskClient,
+    adapter: &impl AgentExecutionAdapter,
     kubernetes: &KubernetesJobClient,
     catalog: &agent_controller_core::DispatchCatalog,
     worker_platform_base_url: &str,
@@ -2729,7 +2876,7 @@ async fn reconcile_managed_intents(
                 }
             }
 
-        match recover_lost_managed_job(client, kubernetes, &intent, metrics).await {
+        match recover_lost_managed_job(client, adapter, &intent, metrics).await {
             Ok(true) => continue,
             Ok(false) => {}
             Err(error) => {
@@ -2870,8 +3017,15 @@ async fn reconcile_managed_intents(
             continue;
         };
 
-        match kubernetes
-            .create_managed(
+        let process = process_for_run(
+            catalog,
+            &selection.profile,
+            selection.runtime.role,
+            intent.process.as_ref(),
+        )?;
+        let advisor = advisor_for_run(catalog, &selection.profile, selection.runtime.role);
+        match submit_managed_once(adapter, &spec.operation_key, || {
+            adapter.submit(
                 ManagedCreateRequest {
                     spec: &spec,
                     deployment: &selection.deployment,
@@ -2883,12 +3037,13 @@ async fn reconcile_managed_intents(
                     task_prompt: task_prompt.as_deref(),
                     worker_platform_base_url,
                     role: selection.runtime.role,
-                    process: process_for_run(catalog, &selection.profile, selection.runtime.role, intent.process.as_ref())?,
-                    advisor: advisor_for_run(catalog, &selection.profile, selection.runtime.role),
+                    process,
+                    advisor,
                     platform: client,
                 },
             )
-            .await
+        })
+        .await
         {
             Ok(()) => {
                 client
@@ -2938,7 +3093,7 @@ async fn reconcile_managed_intents(
             }
         }
     }
-    reconcile_product_process_cancellations(client, kubernetes).await?;
+    reconcile_product_process_cancellations(client, adapter, kubernetes).await?;
     for repo_id in repositories {
         client.reconcile_product_process_pauses(&repo_id).await?;
     }
@@ -2947,10 +3102,15 @@ async fn reconcile_managed_intents(
 
 async fn reconcile_product_process_cancellations(
     client: &PlatformTaskClient,
+    adapter: &impl AgentExecutionAdapter,
     kubernetes: &KubernetesJobClient,
 ) -> anyhow::Result<()> {
     for work in client.list_product_process_cancellation_work().await? {
-        if !kubernetes.cancel_for_operation_key(&work.operation_key).await? {
+        let cancellation = match adapter.lookup(&work.operation_key).await? {
+            Some(operation) => adapter.cancel(&operation).await?,
+            None => AgentExecutionCancellation::Confirmed,
+        };
+        if cancellation != AgentExecutionCancellation::Confirmed {
             continue;
         }
         if let Some(run_id) = work.run_id.as_deref() {
@@ -3011,7 +3171,7 @@ async fn escalation_candidate(
 
 async fn reconcile_managed_retries(
     client: &PlatformTaskClient,
-    kubernetes: &KubernetesJobClient,
+    adapter: &impl AgentExecutionAdapter,
     catalog: &agent_controller_core::DispatchCatalog,
     worker_platform_base_url: &str,
     metrics: &ControllerMetrics,
@@ -3078,8 +3238,10 @@ async fn reconcile_managed_retries(
             }
         }
 
-        let jobs = kubernetes.list_by_operation_key(&retry.operation_key).await?;
-        if !jobs.is_empty() {
+        let operation = adapter.lookup(&retry.operation_key).await?;
+        if let Some(operation) = operation
+            && adapter.observe(&operation).await?.is_some()
+        {
             if retry.state != "job_created" {
                 client.update_managed_retry(&retry.repo_id, &retry.id, "job_created", None).await?;
             }
@@ -3105,16 +3267,32 @@ async fn reconcile_managed_retries(
             metrics.blocked();
             continue;
         };
-        match kubernetes.create_managed(ManagedCreateRequest {
-            spec: &spec, deployment: &selection.deployment,
-            repo_id: &retry.repo_id, run_id: &run.id, task_id: &retry.task_id,
-            repository_change_id, grant_token: run.grant_token.as_deref(),
-            task_prompt: Some(&task.description), worker_platform_base_url,
-            role: selection.runtime.role,
-            process: process_for_run(catalog, &selection.profile, selection.runtime.role, retry.process.as_ref())?,
-            advisor: advisor_for_run(catalog, &selection.profile, selection.runtime.role),
-            platform: client,
-        }).await {
+        let process = process_for_run(
+            catalog,
+            &selection.profile,
+            selection.runtime.role,
+            retry.process.as_ref(),
+        )?;
+        let advisor = advisor_for_run(catalog, &selection.profile, selection.runtime.role);
+        match submit_managed_once(adapter, &retry.operation_key, || {
+            adapter.submit(ManagedCreateRequest {
+                spec: &spec,
+                deployment: &selection.deployment,
+                repo_id: &retry.repo_id,
+                run_id: &run.id,
+                task_id: &retry.task_id,
+                repository_change_id,
+                grant_token: run.grant_token.as_deref(),
+                task_prompt: Some(&task.description),
+                worker_platform_base_url,
+                role: selection.runtime.role,
+                process,
+                advisor,
+                platform: client,
+            })
+        })
+        .await
+        {
             Ok(()) => {
                 client.update_managed_retry(&retry.repo_id, &retry.id, "job_created", None).await?;
                 metrics.claim();
@@ -3207,6 +3385,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                     Ok(worker_platform_base_url) => {
                                         if let Err(error) = reconcile_managed_intents(
                                             client,
+                                            &kubernetes,
                                             &kubernetes,
                                             catalog,
                                             &worker_platform_base_url,
@@ -3329,8 +3508,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                 KubernetesJobClient::in_cluster(namespace).await,
                                 worker_platform_base_url,
                             ) {
-                                (Ok(kubernetes), Ok(worker_platform_base_url)) => kubernetes
-                                    .create_recovery(
+                                (Ok(adapter), Ok(worker_platform_base_url)) => adapter
+                                    .submit_recovery(
                                         &spec,
                                         &resumed,
                                         &worker_platform_base_url,
@@ -3621,9 +3800,18 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             worker_platform_base_url,
                             KubernetesJobClient::in_cluster(namespace).await,
                         ) {
-                            (Ok(spec), Ok(worker_url), Ok(kubernetes)) => kubernetes
-                                .create_managed(
-                                    ManagedCreateRequest {
+                            (Ok(spec), Ok(worker_url), Ok(kubernetes)) => {
+                                let role = dispatch_role(&plan.skill_tags);
+                                let process = process_for_run(
+                                    catalog,
+                                    &selection.profile,
+                                    role,
+                                    intent.process.as_ref(),
+                                )?;
+                                let advisor =
+                                    advisor_for_run(catalog, &selection.profile, role);
+                                submit_managed_once(&kubernetes, &spec.operation_key, || {
+                                    kubernetes.submit(ManagedCreateRequest {
                                         spec: &spec,
                                         deployment: &selection.deployment,
                                         repo_id: &plan.repo_id,
@@ -3633,13 +3821,14 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                         grant_token: grant_token.as_deref(),
                                         task_prompt: task_prompt.as_deref(),
                                         worker_platform_base_url: &worker_url,
-                                        role: dispatch_role(&plan.skill_tags),
-                                        process: process_for_run(catalog, &selection.profile, dispatch_role(&plan.skill_tags), intent.process.as_ref())?,
-                                        advisor: advisor_for_run(catalog, &selection.profile, dispatch_role(&plan.skill_tags)),
+                                        role,
+                                        process,
+                                        advisor,
                                         platform: client,
-                                    },
-                                )
-                                .await,
+                                    })
+                                })
+                                .await
+                            }
                             (Err(error), _, _) => Err(anyhow::anyhow!(format!("{error:?}"))),
                             (_, Err(_), _) => Err(anyhow::anyhow!(
                                 "worker-visible platform base URL is not configured"
@@ -4923,6 +5112,22 @@ mod tests {
     }
 
     #[test]
+    fn an_uncertain_job_submit_keeps_the_run_secret_for_operation_lookup() {
+        let api_error = |code| kube::Error::Api(kube::error::ErrorResponse {
+            status: "Failure".into(),
+            message: "Job submission outcome is uncertain".into(),
+            reason: "Failure".into(),
+            code,
+        });
+
+        assert!(!job_create_error_is_definite_rejection(&api_error(500)));
+        assert!(!job_create_error_is_definite_rejection(&api_error(408)));
+        assert!(!job_create_error_is_definite_rejection(&api_error(409)));
+        assert!(!job_create_error_is_definite_rejection(&api_error(429)));
+        assert!(job_create_error_is_definite_rejection(&api_error(403)));
+    }
+
+    #[test]
     fn recovery_job_carries_reconciliation_identity_but_not_the_token() {
         let spec = agent_controller_core::ManagedJobSpec {
             name: "recovery-job".into(),
@@ -5229,5 +5434,79 @@ mod tests {
             br#"{"repo_id":"repo","run_id":"run","checkpoint_id":"checkpoint","grant_token":"secret"}"#,
         )
         .is_err());
+    }
+
+    #[derive(Default)]
+    struct RecordingExecutionAdapter {
+        existing: std::sync::Mutex<std::collections::HashSet<String>>,
+    }
+
+    impl AgentExecutionAdapter for RecordingExecutionAdapter {
+        async fn submit(&self, _request: ManagedCreateRequest<'_>) -> anyhow::Result<()> {
+            anyhow::bail!("the test submits through the response-loss closure")
+        }
+
+        async fn submit_recovery(
+            &self,
+            _spec: &agent_controller_core::ManagedJobSpec,
+            _recovery: &ResumedAgentRun,
+            _worker_platform_base_url: &str,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("the test does not submit checkpoint recovery")
+        }
+
+        async fn lookup(
+            &self,
+            idempotency_key: &str,
+        ) -> anyhow::Result<Option<AgentExecutionReference>> {
+            let existing = self.existing.lock().unwrap();
+            Ok(existing.contains(idempotency_key).then(|| AgentExecutionReference {
+                operation_ref: format!("job-{idempotency_key}"),
+                idempotency_key: idempotency_key.to_owned(),
+            }))
+        }
+
+        async fn observe(
+            &self,
+            _operation: &AgentExecutionReference,
+        ) -> anyhow::Result<Option<agent_controller_core::ObservedJob>> {
+            Ok(Some(agent_controller_core::ObservedJob {
+                name: "job-retry:parent:2".into(),
+                operation_key: "retry:parent:2".into(),
+                phase: agent_controller_core::JobPhase::Pending,
+            }))
+        }
+
+        async fn cancel(
+            &self,
+            _operation: &AgentExecutionReference,
+        ) -> anyhow::Result<AgentExecutionCancellation> {
+            Ok(AgentExecutionCancellation::Confirmed)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_submit_response_is_recovered_by_the_same_operation_key() {
+        let adapter = RecordingExecutionAdapter::default();
+        let submits = std::sync::atomic::AtomicUsize::new(0);
+        let first = submit_managed_once(&adapter, "retry:parent:2", || async {
+            adapter
+                .existing
+                .lock()
+                .unwrap()
+                .insert("retry:parent:2".into());
+            submits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!("submit response was lost after the Job was accepted")
+        })
+        .await;
+        assert!(first.is_err());
+
+        submit_managed_once(&adapter, "retry:parent:2", || async {
+            submits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
