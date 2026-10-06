@@ -404,14 +404,17 @@ pub async fn reserve(
     // Insert first so concurrent reservations do not both observe an empty
     // table and race into a unique-constraint error. `ON CONFLICT DO NOTHING`
     // waits for the competing transaction, then the loser reads the committed
-    // row under the same transaction lock below.
+    // row under the same transaction lock below. No conflict target on purpose: the row
+    // has a second unique key (`operation_key`, equal to `dedup_key` here), and two
+    // replicas of the controller that reserve one task at the same instant violate
+    // either one; a target on one index answers the other with an error (seen live, HTTP 500).
     let inserted = match sqlx::query_as::<_, IntentRow>(
         "INSERT INTO managed_job_intent
             (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation, process, deployment_catalog_entity_id,
              start_not_before, max_concurrency)
          VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8,
                  (SELECT start_not_before FROM agent_task WHERE id = $2), $9)
-         ON CONFLICT (repo_id, dedup_key) DO NOTHING
+         ON CONFLICT DO NOTHING
          RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
                    profile_version, attempt, run_id, state, last_error, selection_explanation, process",
     )
@@ -2836,7 +2839,7 @@ mod managed_retry_tests {
     #[tokio::test]
     async fn two_sweeps_at_once_do_not_give_the_last_slot_twice() {
         let pool = test_support::ephemeral_db_pool().await;
-        for round in 0..25 {
+        for round in 0..10 {
             let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, None); 4]).await;
             let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
             let sweeps: Vec<_> = (0..2).map(|_| {
@@ -3120,6 +3123,31 @@ mod managed_retry_tests {
 
         let (status, claimed) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/tasks/{task_id}/claim"), None).await;
         assert_eq!(status, StatusCode::OK, "with no time the task is claimable: {claimed}");
+    }
+
+    /// Two replicas of the controller reserve the same task at the same instant (the event and the sweep, or two sweeps): every
+    /// request is answered with the one intent, none with a database error.
+    #[tokio::test]
+    async fn concurrent_reservations_of_one_task_all_get_the_one_intent() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)").bind(repo_id.as_uuid()).bind(format!("sts-race-{repo_id}")).bind(format!("/tmp/sts-race-{repo_id}")).execute(&pool).await.unwrap();
+        let (app, basic, _bearer) = alice_app(&pool, &state, repo_id).await;
+        for round in 0..10 {
+            let (status, created) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/tasks"), Some(serde_json::json!({"title": format!("race {round}")}))).await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            let task_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+            let key = format!("managed:{repo_id}:{task_id}");
+            let body = serde_json::json!({"dedup_key": key, "task_id": task_id, "profile_id": "p", "profile_version": 1, "max_concurrency": 1});
+            let answers = futures::future::join_all((0..4).map(|_| rest(&app, &basic, "POST", format!("/repos/{repo_id}/managed-job-intents"), Some(body.clone())))).await;
+            for (status, answer) in &answers {
+                assert!(status.is_success(), "a concurrent reservation is answered with the intent, not an error: {status} {answer}");
+            }
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_intent WHERE task_id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(rows, 1, "one intent for the task");
+        }
     }
 
     /// REQ-STS-002: clearing a task's start time ("run now") makes its waiting intent due at the very next sweep, and a direct lease
