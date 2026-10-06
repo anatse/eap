@@ -785,20 +785,52 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
     }
 
     async fn cancel(&self, id: Uuid) -> Result<AgentTask> {
+        // REQ-ACI-029 (task 4.2): the retries the chain still holds for this task (waiting, or reserved but without a
+        // Job) are cancelled in the same transaction, so the controller's due list never returns them. The run reserved
+        // under such a retry is cancelled and its grant revoked with it. A run past `created` has a Job or a worker
+        // behind it and is left alone here.
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
         let query = format!("UPDATE agent_task SET status = 'cancelled', blocked_reason = NULL, updated_at = now() \
              WHERE id = $1 AND status IN ('open', 'in_progress', 'blocked') \
              RETURNING {TASK_COLUMNS}");
-        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
-        match row {
-            Some(row) => row_to_task(row),
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let Some(row) = row else {
             // A missing actor is safe here: the CAS above already
             // accepts every state `claim_conflict_reason`'s own
             // claimant-mismatch branch could otherwise fire for
             // (`open`, `in_progress`, `blocked`), so reaching this arm means the
             // real row is `done`/`cancelled` -- always the plain
             // state-conflict message, actor unused.
-            None => Err(claim_conflict_reason(&self.pool, id, "", "be cancelled").await),
+            return Err(claim_conflict_reason(&self.pool, id, "", "be cancelled").await);
+        };
+        let child_runs: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE managed_job_retry SET state = 'cancelled', updated_at = now()
+              WHERE task_id = $1 AND state IN ('reserved', 'run_created')
+          RETURNING child_run_id",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+        if !child_runs.is_empty() {
+            let grants: Vec<Option<Uuid>> = sqlx::query_scalar(
+                "UPDATE agent_run SET status = 'cancelled', outcome = 'cancelled', finished_at = now(), updated_at = now()
+                  WHERE id = ANY($1) AND status = 'created'
+              RETURNING grant_id",
+            )
+            .bind(&child_runs)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+            let grants: Vec<Uuid> = grants.into_iter().flatten().collect();
+            sqlx::query("UPDATE personal_access_token SET revoked_at = now() WHERE id = ANY($1) AND revoked_at IS NULL")
+                .bind(&grants)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?;
         }
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        row_to_task(row)
     }
 
     async fn delete(&self, id: Uuid) -> Result<()> {
