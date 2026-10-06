@@ -494,6 +494,11 @@ export function RepoTasksPage() {
                       <RotateCcw className="size-3.5" />
                     </Button>
                   )}
+                  {task.status === "cancelled" && (
+                    <Button variant="ghost" size="sm" title={t("repo_tasks_page.reopen_cancelled")} disabled={pending === task.id} onClick={() => void run(task.id, reopenTask)}>
+                      <RotateCcw className="size-3.5" />
+                    </Button>
+                  )}
                   {(task.status === "open" || task.status === "in_progress" || task.status === "blocked") && (
                     <Button variant="ghost" size="sm" title={t("repo_tasks_page.cancel")} disabled={pending === task.id} onClick={() => void run(task.id, cancelTask)}>
                       <CircleX className="size-3.5" />
