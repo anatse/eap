@@ -350,6 +350,7 @@
     "blocked_badge": "Blocked",
     "needs_decomposition": "Needs decomposition",
     "needs_decomposition_title": "The attempt chain stopped: the task is too large for one attempt. Split it, or rewrite its text and return it to the queue.",
+    "reopen_cancelled": "Return to the queue",
     "reopen": "Return to the queue after editing",
     "blocked_by_title": "What this task is waiting for",
     "blocking_badge": "Blocks",
