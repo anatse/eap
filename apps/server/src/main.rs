@@ -7535,6 +7535,91 @@ rules:
         assert_eq!((body["status"].as_str(), body.get("blocked_reason")), (Some("open"), None), "{body}");
     }
 
+    /// reopen-cancelled-task (REQ-RCT-001/002): a person brings a cancelled task back, an agent token cannot; the task is `open`
+    /// again with no owner, the keys of the intent the cancel ended are free (a new reservation for the task makes a new intent
+    /// and the old row stays as history), the start time is kept, a run under way refuses the return, and a task whose blocker is
+    /// not closed comes back `blocked`, not `open`.
+    #[tokio::test]
+    async fn a_person_returns_a_cancelled_task_to_the_queue_and_an_agent_cannot() {
+        let fixture = proposal_fixture(false).await;
+        let repo = fixture.repo_id.as_uuid();
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let agent = fixture.agent_bearer.clone();
+        let operations = call(agent.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await;
+        let change_id = output(&operations)["repository_change_id"].as_str().unwrap().to_owned();
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let human = basic(&auth::pat::create(&fixture.pool, &fixture.subject, "a person", None).await.unwrap().token);
+        let agent_rest = basic(agent.strip_prefix("Bearer ").unwrap());
+        let start = (chrono::Utc::now() + chrono::Duration::hours(5)).to_rfc3339();
+        let new_task = |title: &'static str| {
+            let (agent, change_id, start) = (agent.clone(), change_id.clone(), start.clone());
+            async move {
+                let created = call(agent, "create_task", serde_json::json!({"repo_id": repo, "title": title, "repository_change_id": change_id, "start_not_before": start})).await;
+                output(&created)["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+            }
+        };
+        let cancel = |task_id: Uuid| {
+            let (app, human) = (fixture.app.clone(), human.clone());
+            async move { post_json_as(&app, Some(&human), &format!("/repos/{repo}/tasks/{task_id}/cancel"), serde_json::json!({})).await }
+        };
+        let reopen = |bearer: String, task_id: Uuid| {
+            let app = fixture.app.clone();
+            async move { post_json_as(&app, Some(&bearer), &format!("/repos/{repo}/tasks/{task_id}/reopen"), serde_json::json!({})).await }
+        };
+
+        // A task cancelled with its waiting intent.
+        let task_id = new_task("to be cancelled by mistake").await;
+        let key = format!("managed:{repo}:{task_id}");
+        sqlx::query("INSERT INTO managed_job_intent (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation, max_concurrency) VALUES ($1, $2, $3, $3, 'p', 1, '{}', 1)")
+            .bind(repo).bind(task_id).bind(&key).execute(&fixture.pool).await.unwrap();
+        let (status, cancelled) = cancel(task_id).await;
+        assert_eq!(status, StatusCode::OK, "{cancelled}");
+        let (intent_state,): (String,) = sqlx::query_as("SELECT state FROM managed_job_intent WHERE task_id = $1").bind(task_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(intent_state, "blocked", "the cancel ended the waiting intent");
+
+        let (status, refused) = reopen(agent_rest.clone(), task_id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent token must not return a cancelled task: {refused}");
+        let (status, back) = reopen(human.clone(), task_id).await;
+        assert_eq!(status, StatusCode::OK, "{back}");
+        assert_eq!(back["status"], "open", "{back}");
+        assert!(back["claimed_by"].is_null() && back["claimed_at"].is_null() && back["completed_at"].is_null(), "no owner, no completion time: {back}");
+        assert!(back["start_not_before"].is_string(), "the start time is kept: {back}");
+        // The key is free: the same reservation makes a new intent, the closed one stays as history.
+        let inserted = sqlx::query("INSERT INTO managed_job_intent (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation, max_concurrency) VALUES ($1, $2, $3, $3, 'p', 1, '{}', 1)")
+            .bind(repo).bind(task_id).bind(&key).execute(&fixture.pool).await;
+        assert!(inserted.is_ok(), "the closed intent's key is free for a new intent: {inserted:?}");
+        let (intents, old): (i64, i64) = sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE state = 'blocked' AND dedup_key LIKE '%:returned:%') FROM managed_job_intent WHERE task_id = $1")
+            .bind(task_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!((intents, old), (2, 1), "the old row stays as history under a freed key");
+        let (status, again) = reopen(human.clone(), task_id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "an open task is not returned again: {again}");
+
+        // A run under way refuses the return.
+        let busy = new_task("cancelled with a run under way").await;
+        sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness, status) VALUES (gen_random_uuid(), $1, $2, $3, 'alice', 'agent', 'test', 'running')")
+            .bind(repo).bind(busy).bind(change_id.parse::<Uuid>().unwrap()).execute(&fixture.pool).await.unwrap();
+        assert_eq!(cancel(busy).await.0, StatusCode::OK);
+        let (status, refused) = reopen(human.clone(), busy).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a task with a run under way cannot return: {refused}");
+        let (state,): (String,) = sqlx::query_as("SELECT status FROM agent_task WHERE id = $1").bind(busy).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(state, "cancelled", "a refused return changes nothing");
+
+        // A blocker that is not closed keeps the returned task blocked.
+        let blocker = new_task("the blocker").await;
+        let dependent = new_task("the dependent").await;
+        sqlx::query("INSERT INTO agent_task_dependency (blocked_task_id, blocking_task_id, created_by) VALUES ($1, $2, 'test')").bind(dependent).bind(blocker).execute(&fixture.pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET status = 'cancelled' WHERE id = $1").bind(dependent).execute(&fixture.pool).await.unwrap();
+        let (status, back) = reopen(human.clone(), dependent).await;
+        assert_eq!(status, StatusCode::OK, "{back}");
+        assert_eq!((back["status"].as_str(), back["blocked_reason"].as_str()), (Some("blocked"), Some("dependencies")), "a return does not skip a dependency: {back}");
+    }
+
     /// Task 5.1: the milestones of an attempt are recorded by the run itself on a fixed list, in order and up to a
     /// cap, never for a run that is over, and the chain view shows them under the attempt that recorded them.
     #[tokio::test]

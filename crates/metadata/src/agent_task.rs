@@ -300,6 +300,13 @@ pub trait AgentTaskRepository: Send + Sync {
     /// such a task returns to dispatch; callers admit human credentials only.
     async fn reopen_after_decomposition(&self, id: Uuid) -> Result<AgentTask>;
 
+    /// `cancelled -> open` (reopen-cancelled-task, REQ-RCT-001/002): a person brings a cancelled task back. The task is `open`, or
+    /// `blocked` by its dependencies when a blocker is not closed, so a reopened task never skips them. The owner and the claim time
+    /// are cleared; the start time is kept. The keys of the intents the cancel ended are freed (the rows and their history stay), so
+    /// the next reservation for the task makes a new intent. `Conflict` while a run of the task is under way, or when the task is
+    /// not `cancelled`. Callers admit human credentials only.
+    async fn reopen_cancelled(&self, id: Uuid) -> Result<AgentTask>;
+
     /// `in_progress -> open`, clearing `claimed_by`/`claimed_at`.
     /// `Conflict` if not `in_progress`, or if `claimed_by` isn't
     /// `claimant` (only the current claimant may release their own
@@ -542,6 +549,19 @@ async fn try_open_if_unblocked(pool: &PgPool, blocked: Uuid) -> Result<Option<Ag
     row.map(row_to_task).transpose()
 }
 
+/// True while a run of the task is under way: a run in `created`/`running`, or an intent that has a run created, a Job with a
+/// live run, or a live lease. The start time and a return to the queue both wait for it (REQ-STS-002, REQ-RCT-001).
+async fn task_has_live_run(tx: &mut sqlx::PgConnection, id: Uuid) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM agent_run run WHERE run.agent_task_id = $1 AND run.status IN ('created', 'running'))
+             OR EXISTS (SELECT 1 FROM managed_job_intent intent LEFT JOIN agent_run run ON run.id = intent.run_id
+                         WHERE intent.task_id = $1
+                           AND (intent.state = 'run_created'
+                                OR (intent.state = 'job_created' AND run.status IN ('created', 'running'))
+                                OR (intent.state = 'pending' AND intent.lease_expires_at > now())))",
+    ).bind(id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))
+}
+
 /// Disambiguates a failed state-changing CAS: does the row not exist at
 /// all, is it in the wrong state, or (for `release`/`complete`) is it
 /// claimed by someone other than `actor`? Mirrors
@@ -659,15 +679,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         if matches!(status.as_str(), "done" | "cancelled") {
             return Err(Error::Conflict(format!("agent task {id} is {status}; its start time can no longer change")));
         }
-        let live: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM agent_run run WHERE run.agent_task_id = $1 AND run.status IN ('created', 'running'))
-                 OR EXISTS (SELECT 1 FROM managed_job_intent intent LEFT JOIN agent_run run ON run.id = intent.run_id
-                             WHERE intent.task_id = $1
-                               AND (intent.state = 'run_created'
-                                    OR (intent.state = 'job_created' AND run.status IN ('created', 'running'))
-                                    OR (intent.state = 'pending' AND intent.lease_expires_at > now())))",
-        ).bind(id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-        if live {
+        if task_has_live_run(&mut tx, id).await? {
             return Err(Error::Conflict(format!("agent task {id} has a run under way; its start time cannot change now")));
         }
         let query = format!("UPDATE agent_task SET start_not_before = $2, updated_at = now() WHERE id = $1 RETURNING {TASK_COLUMNS}");
@@ -858,6 +870,38 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             Some(row) => row_to_task(row),
             None => Err(claim_conflict_reason(&self.pool, id, claimant, "be blocked").await),
         }
+    }
+
+    async fn reopen_cancelled(&self, id: Uuid) -> Result<AgentTask> {
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        // The row is locked for the whole move: a claim or a dispatch cannot start a run between the check and the write.
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1 FOR UPDATE")
+            .bind(id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let Some(status) = status else { return Err(Error::NotFound(format!("agent task {id}"))); };
+        if status != "cancelled" {
+            return Err(Error::Conflict(format!("agent task {id} is {status}, not cancelled")));
+        }
+        if task_has_live_run(&mut tx, id).await? {
+            return Err(Error::Conflict(format!("agent task {id} has a run under way; it cannot return to the queue now")));
+        }
+        // Free the keys of the intents that ended: the key is unique, so a closed intent would answer every new reservation of
+        // this task as "already reconciled". The row, its retries and runs stay as history.
+        sqlx::query(
+            "UPDATE managed_job_intent
+                SET dedup_key = dedup_key || ':returned:' || id, operation_key = operation_key || ':returned:' || id, updated_at = now()
+              WHERE task_id = $1 AND state = 'blocked' AND dedup_key NOT LIKE '%:returned:%'",
+        ).bind(id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let unblocked = unblocked_predicate();
+        let query = format!(
+            "UPDATE agent_task
+                SET status = CASE WHEN {unblocked} THEN 'open' ELSE 'blocked' END,
+                    blocked_reason = CASE WHEN {unblocked} THEN NULL ELSE 'dependencies' END,
+                    claimed_by = NULL, claimed_at = NULL, completed_at = NULL, updated_at = now()
+              WHERE id = $1 RETURNING {TASK_COLUMNS}"
+        );
+        let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        row_to_task(row)
     }
 
     async fn reopen_for_new_attempt(&self, id: Uuid) -> Result<AgentTask> {

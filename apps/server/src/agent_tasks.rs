@@ -680,7 +680,7 @@ pub async fn reopen_task(State(state): State<AppState>, headers: HeaderMap, Path
         return response;
     }
     if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
-        return (StatusCode::FORBIDDEN, "only a person may return a task stopped for decomposition or clarification to the queue").into_response();
+        return (StatusCode::FORBIDDEN, "only a person may return a cancelled task, or one stopped for decomposition or clarification, to the queue").into_response();
     }
     let existing = match get_owned(&state, repo_id, task_id).await {
         Ok(task) => task,
@@ -689,7 +689,10 @@ pub async fn reopen_task(State(state): State<AppState>, headers: HeaderMap, Path
     // Both reasons a chain stops a task for a person (REQ-ACI-017, ACI28) return the same way: a person
     // decides it can be attempted again. A clarification has no conversation behind an adopted task, so
     // this is its only way back.
-    let reopened = if existing.blocked_reason == Some(metadata::AgentTaskBlockedReason::Clarification) {
+    let reopened = if existing.status == metadata::AgentTaskStatus::Cancelled {
+        // reopen-cancelled-task (REQ-RCT-001): a cancelled task comes back by the same person's decision.
+        state.agent_tasks.reopen_cancelled(task_id).await
+    } else if existing.blocked_reason == Some(metadata::AgentTaskBlockedReason::Clarification) {
         state.agent_tasks.reopen_for_new_attempt(task_id).await
     } else {
         state.agent_tasks.reopen_after_decomposition(task_id).await
