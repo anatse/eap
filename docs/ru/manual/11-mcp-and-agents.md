@@ -384,11 +384,11 @@ Git-примитив и не последовательность частичн
 
 | Инструмент | Параметры | Возвращает | Право |
 |---|---|---|---|
-| `create_task` | `repo_id`, `title`, `description?`, `priority?` (`low`/`normal`/`high`/`urgent`, по умолчанию `normal`), `merge_request_id?`, `repository_change_id?` (только `operations`-change этого репо) | Созданная задача (`status: "open"`). | Read |
+| `create_task` | `repo_id`, `title`, `description?`, `priority?` (`low`/`normal`/`high`/`urgent`, по умолчанию `normal`), `merge_request_id?`, `repository_change_id?` (только `operations`-change этого репо), `start_not_before?` (момент ISO 8601, не раньше которого задачу не начнут; не более 30 суток вперёд) | Созданная задача (`status: "open"`) с `start_not_before` и, пока она ждёт, `dispatch_wait`. | Read |
 | `ensure_operations_change` | `repo_id` | `{repository_change_id}` постоянной `operations`-сущности этого репозитория. Идемпотентен (одна на репозиторий). | **Write** |
 | `adopt_spec_change` | `system_id`, `slug`, `repo_id` | Задачи, созданные из `tasks.md` этого change для этого репозитория, каждая со `spec_change_task_id` — то, чего `create_task` дать не может. Идемпотентен (повторный вызов не дублирует строки). | Write на System, Read на репозиторий |
-| `list_open_tasks` | `repo_id` | Открытые (незанятые) задачи репозитория, новые первыми. | Read |
-| `claim_task` | `repo_id`, `task_id` | Задача со `status: "in_progress"` и `claimed_by` вызывающего. Ошибка, если задача уже занята или не открыта — атомарный CAS. | Read |
+| `list_open_tasks` | `repo_id` | Открытые (незанятые) задачи репозитория, новые первыми; у задачи со временем старта или ожиданием — `start_not_before` и `dispatch_wait` (`kind`: `scheduled` — срок впереди, `queued` — срок наступил, но держит очередь; `reason`: `start_time`, `profile_slot`, `deployment_paused`, `execution_paused`, `token_budget`). | Read |
+| `claim_task` | `repo_id`, `task_id` | Задача со `status: "in_progress"` и `claimed_by` вызывающего. Ошибка, если задача уже занята или не открыта — атомарный CAS, а также если её время старта (`start_not_before`) ещё не наступило (конфликт называет время, UTC). | Read |
 | `release_task` | `repo_id`, `task_id` | Задача возвращена в `open`. Только текущий владелец claim может её отпустить. | Read |
 | `complete_task` | `repo_id`, `task_id` | Задача со `status: "done"`. Тот же принцип владения, что и у `release_task`. | Read |
 
