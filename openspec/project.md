@@ -250,6 +250,15 @@ capability `agent-coding-iteration`: ожидание лимита модели 
 Решения MLC1–MLC5 приняты пользователем. На него опираются задачи 3.1, 3.4, 3.5
 `model-deployment-token-budget`.
 
+### Отложенный старт задач и очередь запусков (2026-10-06)
+
+Новый change [`scheduled-task-start`](changes/scheduled-task-start/proposal.md) — REQ-STS-001…006:
+время старта у задачи (`start_not_before`), очередь запусков без потерь для всех ролей (сегодня
+coding-событие при занятом профиле отбрасывается, и задача остаётся `open` навсегда), старт в срок и
+после простоя, видимость ожидания. Объём выбран пользователем 2026-10-06; не входят ночное окно
+репозитория и cron. Открытые развилки F1–F3 (порядок очереди, кто задаёт время, предел отсрочки) —
+в [design.md](changes/scheduled-task-start/design.md) §3. Постановка для ревью, не заявление о готовности.
+
 ### Продуктовый AI-процесс — постановка 04.10.2026
 
 Новый change [ai-product-lifecycle-workbench](changes/ai-product-lifecycle-workbench/proposal.md)
