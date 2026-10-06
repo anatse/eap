@@ -3122,6 +3122,38 @@ mod managed_retry_tests {
         assert_eq!(status, StatusCode::OK, "with no time the task is claimable: {claimed}");
     }
 
+    /// REQ-STS-002: clearing a task's start time ("run now") makes its waiting intent due at the very next sweep, and a direct lease
+    /// stops being refused for the time. The sweep reads the field again every time; it keeps no memory of the old time.
+    #[tokio::test]
+    async fn clearing_the_start_time_makes_the_waiting_intent_due_at_the_next_sweep() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)").bind(repo_id.as_uuid()).bind(format!("sts-now-{repo_id}")).bind(format!("/tmp/sts-now-{repo_id}")).execute(&pool).await.unwrap();
+        let (app, basic, _bearer) = alice_app(&pool, &state, repo_id).await;
+        let profile = format!("sts-now-{}", Uuid::new_v4().simple());
+        let tomorrow = (chrono::Utc::now() + chrono::Duration::hours(20)).to_rfc3339();
+
+        let (status, created) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/tasks"), Some(serde_json::json!({"title": "tonight", "start_not_before": tomorrow}))).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+        let (status, intent) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/managed-job-intents"), Some(serde_json::json!({"dedup_key": format!("now-{task_id}"), "task_id": task_id, "profile_id": profile, "profile_version": 1, "max_concurrency": 2}))).await;
+        assert!(status.is_success(), "{intent}");
+        let intent_id: Uuid = intent["id"].as_str().unwrap().parse().unwrap();
+        let leased = || async { sqlx::query_scalar::<_, bool>("SELECT lease_expires_at > now() FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(&pool).await.unwrap_or(false) };
+
+        list_due_among(&pool, Uuid::new_v4(), &[intent_id]).await.unwrap();
+        assert!(!leased().await, "a sweep before its time leases nothing");
+        let (status, refused) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/managed-job-intents/{intent_id}/lease"), Some(serde_json::json!({"lease_owner": Uuid::new_v4()}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+
+        let (status, cleared) = rest(&app, &basic, "PATCH", format!("/repos/{repo_id}/tasks/{task_id}"), Some(serde_json::json!({"start_not_before": null}))).await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        list_due_among(&pool, Uuid::new_v4(), &[intent_id]).await.unwrap();
+        assert!(leased().await, "the next sweep after clearing the time leases the intent");
+    }
+
     /// REQ-STS-005: an open task whose time has come says why it still waits -- its profile has no slot, its deployment's limit is
     /// shut, its execution is paused -- and a task that waits for nothing says nothing.
     #[tokio::test]
