@@ -30,5 +30,6 @@
 
 ## 3. Документация
 
-- [ ] 3.1 `docs/ru/manual/04-repositories.md` (4.12): возврат отменённой задачи; `openspec/project.md` (Sonnet; зависит от 2.1;
+- [x] 3.1 `docs/ru/manual/04-repositories.md` (4.12): возврат отменённой задачи; `openspec/project.md` (Sonnet; зависит от 2.1;
   доказательство: названия маршрута и статусов совпадают с кодом).
+  Сделано: `docs/ru/manual/04-repositories.md` (4.12, «Возврат отменённой задачи»), `openspec/project.md`; маршрут, статусы и ответ 409 сверены с кодом (`reopen_task`, `reopen_cancelled`).
