@@ -642,7 +642,8 @@ pub struct UndispatchedTask {
 const UNDISPATCHED_GRACE_SECONDS: i64 = 30;
 
 /// REQ-STS-003: the event that opens a task is the only trigger the controller has, and it is lost when no profile
-/// can take the task at that moment. An open task without any intent is such a task. A task with an intent in any state
+/// can take the task at that moment. An open task without any intent is such a task, once its start time (if any) has come:
+/// before that the controller would select a profile for it again and again to no end. A task with an intent in any state
 /// (also `blocked`) is not offered: a blocked dispatch is ended on purpose and must not come back every tick.
 async fn undispatched_tasks(pool: &sqlx::PgPool, grace_seconds: i64) -> Result<Vec<UndispatchedTask>, sqlx::Error> {
     sqlx::query_as::<_, UndispatchedTask>(
@@ -651,6 +652,7 @@ async fn undispatched_tasks(pool: &sqlx::PgPool, grace_seconds: i64) -> Result<V
            FROM agent_task task
           WHERE task.status = 'open'
             AND task.updated_at < now() - make_interval(secs => $1)
+            AND (task.start_not_before IS NULL OR task.start_not_before <= now())
             AND NOT EXISTS (SELECT 1 FROM managed_job_intent intent WHERE intent.task_id = task.id)
           ORDER BY task.created_at, task.id
           LIMIT 100",
@@ -2759,6 +2761,10 @@ mod managed_retry_tests {
         let with_intent = make(&["coding"]).await;
         let with_blocked_intent = make(&["coding"]).await;
         let taken = make(&["coding"]).await;
+        let scheduled = make(&["coding"]).await;
+        sqlx::query("UPDATE agent_task SET start_not_before = now() + interval '1 day' WHERE id = $1").bind(scheduled).execute(&pool).await.unwrap();
+        let due_now = make(&["coding"]).await;
+        sqlx::query("UPDATE agent_task SET start_not_before = now() - interval '1 minute' WHERE id = $1").bind(due_now).execute(&pool).await.unwrap();
         for (task_id, state) in [(with_intent, "pending"), (with_blocked_intent, "blocked")] {
             sqlx::query(
                 "INSERT INTO managed_job_intent (id, repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, attempt, state, selection_explanation, max_concurrency)
@@ -2769,9 +2775,12 @@ mod managed_retry_tests {
         let mine = |offered: Vec<UndispatchedTask>| offered.into_iter().filter(|task| task.repo_id == repo_id.as_uuid()).collect::<Vec<_>>();
 
         let offered = mine(undispatched_tasks(&pool, 0).await.unwrap());
-        assert_eq!(offered.iter().map(|task| task.task_id).collect::<Vec<_>>(), vec![tagged], "only the open task without an intent: {offered:?}");
-        assert_eq!(offered[0].skill_tags, vec!["coding".to_owned()]);
-        assert!(!offered[0].coding_ready, "a hand-made task is not coding ready");
+        let mut offered_ids: Vec<Uuid> = offered.iter().map(|task| task.task_id).collect();
+        offered_ids.sort();
+        let mut expected = vec![tagged, due_now];
+        expected.sort();
+        assert_eq!(offered_ids, expected, "only open tasks without an intent whose time has come (or has none), not the scheduled one: {offered:?}");
+        assert!(offered.iter().all(|task| task.skill_tags == vec!["coding".to_owned()] && !task.coding_ready), "hand-made tagged tasks: {offered:?}");
 
         assert!(mine(undispatched_tasks(&pool, 3600).await.unwrap()).is_empty(), "a task that opened just now is left to its own event");
     }
