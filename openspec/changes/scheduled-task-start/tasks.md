@@ -121,6 +121,9 @@
   ловушка: Runtime подставной модели диспетчеризует чужие открытые задачи — выключить после прогона;
   скрипт `demo/mock-limit-provider.py` отвечает 200 без лимита, если не задать `--reset-seconds`
   по сценарию).
-- [ ] 4.2 Документация: `docs/ru/manual` (страница задач, MCP `create_task`), `openspec/project.md`
+- [x] 4.2 Документация: `docs/ru/manual` (страница задач, MCP `create_task`), `openspec/project.md`
   (Sonnet; зависит от 3.1; доказательство: ссылки в документах ведут на существующие страницы и поля;
   ловушка: в документе поле названо иначе, чем в API).
+  Сделано: `docs/ru/manual/04-repositories.md` (4.12, раздел «Отложенный старт»), `11-mcp-and-agents.md` (11.3:
+  `create_task`, `list_open_tasks`, `claim_task`), `openspec/project.md`. Имена полей сверены с API:
+  `start_not_before`, `dispatch_wait` (`kind`, `reason`, `until`).
