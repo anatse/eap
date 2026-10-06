@@ -59,8 +59,9 @@ change самодостаточен. Порядок фиксируется в д
 | `pilot-execution` | 6 | архив `pilot-ready-agent-control-plane` |
 | `code-review` | 6 | архив `mr-mergeability-status` |
 | `agent-execution-policy` | 1 | архив `monorepo-agent-path-policy` |
+| `agent-coding-iteration` | 6 | архив `model-limit-continuation` (REQ-ACI-025…030; остальное — в change `agent-coding-iteration`) |
 
-Всего 70 требований. Проверяется разбором собственным парсером платформы:
+Всего 76 требований. Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
@@ -243,12 +244,13 @@ transport входит в MVP.
 
 ### Продолжаемая coding-сессия при лимите модели (2026-10-02)
 
-[`model-limit-continuation`](changes/model-limit-continuation/proposal.md) — REQ-ACI-025…030 в
+[`model-limit-continuation`](changes/archive/2026-10-06-model-limit-continuation/proposal.md) — REQ-ACI-025…030 в
 capability `agent-coding-iteration`: ожидание лимита модели не тратит попытки и ограничено
 суммарным временем из профиля, время сброса читается из ответа, продолжение начинается с границы
 стадии, пауза общая для deployment, человек видит ожидание и может отменить или продолжить сейчас.
-Решения MLC1–MLC5 приняты пользователем. На него опираются задачи 3.1, 3.4, 3.5
-`model-deployment-token-budget`.
+Решения MLC1–MLC5 приняты пользователем. Change реализован и заархивирован 2026-10-06 (дельта слита
+в `specs/agent-coding-iteration`; живой прогон 6.1 на стенде нашёл и закрыл два дефекта: хеш checkpoint
+и пауза для новых intent'ов). На него опираются задачи 3.1, 3.4, 3.5 `model-deployment-token-budget`.
 
 ### Продуктовый AI-процесс — постановка 04.10.2026
 
