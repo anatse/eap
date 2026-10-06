@@ -189,7 +189,8 @@ impl From<IntentRow> for ManagedJobIntentResponse {
 ///
 /// * its start time has come (`start_not_before`, REQ-STS-001);
 /// * the deployment of its model is not paused (REQ-ACI-028);
-/// * its profile has a free slot: the slots held (leased `pending`, `run_created`, `job_created` with a live run) plus its place
+/// * its profile has a free slot: the slots held (leased `pending`, `run_created`, `job_created` with a live run, a retry attempt
+///   that is due or whose run is live) plus its place
 ///   in the profile's queue stay within `max_concurrency` (REQ-STS-003). The queue order is the priority of the task, then the
 ///   start time (the time of queueing when there is none), then the creation; an intent that is not first is not leased, so a
 ///   direct lease cannot jump the queue.
@@ -230,12 +231,22 @@ fn lease_sql(job_created_rule: &str, pick: &str) -> String {
               FROM candidates candidate WHERE candidate.state = 'pending'
          ),
          held AS (
-            SELECT slot.profile_id, slot.profile_version, count(*) AS holding
-              FROM managed_job_intent slot LEFT JOIN agent_run run ON run.id = slot.run_id
-             WHERE (slot.state = 'pending' AND slot.lease_expires_at > now())
-                OR slot.state = 'run_created'
-                OR (slot.state = 'job_created' AND run.status IN ('created', 'running'))
-             GROUP BY slot.profile_id, slot.profile_version
+            SELECT holder.profile_id, holder.profile_version, count(*) AS holding FROM (
+                SELECT slot.profile_id, slot.profile_version
+                  FROM managed_job_intent slot LEFT JOIN agent_run run ON run.id = slot.run_id
+                 WHERE (slot.state = 'pending' AND slot.lease_expires_at > now())
+                    OR slot.state = 'run_created'
+                    OR (slot.state = 'job_created' AND run.status IN ('created', 'running'))
+                UNION ALL
+                -- A retry attempt runs under its own run: the intent still names the first run, which has ended. Until the
+                -- retry's run ends the chain keeps the slot (seen live in 4.1: three attempts ran at once on a one-slot profile).
+                -- A retry that waits for a provider limit (`not_before` ahead) holds nothing: its deployment is paused anyway.
+                SELECT retry.profile_id, retry.profile_version
+                  FROM managed_job_retry retry LEFT JOIN agent_run retry_run ON retry_run.id = retry.child_run_id
+                 WHERE (retry.state IN ('reserved', 'run_created') AND (retry.not_before IS NULL OR retry.not_before <= now()))
+                    OR (retry.state = 'job_created' AND retry_run.status IN ('created', 'running'))
+            ) holder
+             GROUP BY holder.profile_id, holder.profile_version
          ),
          due AS (
             SELECT due_rows.id FROM (
@@ -2877,6 +2888,40 @@ mod managed_retry_tests {
         let relet: bool = due.contains(&queue.ids[0]) || sqlx::query_scalar("SELECT lease_expires_at > now() FROM managed_job_intent WHERE id = $1").bind(queue.ids[0]).fetch_one(&pool).await.unwrap();
 
         assert!(relet, "the intent that owns the profile's only slot must still be reconciled");
+    }
+
+    /// REQ-STS-003 (live run 4.1): the attempts of a chain after the first run under the retry's own run, and the intent still
+    /// names the first run, which has ended. The chain keeps the profile's only slot until the retry's run ends: three attempts ran
+    /// at once on a one-slot profile before.
+    #[tokio::test]
+    async fn a_retry_attempt_keeps_the_slot_of_its_chain_until_its_run_ends() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, None), (AgentTaskPriority::Normal, None)]).await;
+        let runs = PostgresAgentRunRepository::new(pool.clone());
+        let new_run = |id: Uuid, parent: Option<Uuid>, task: Uuid| NewAgentRun {
+            id, repo_id: queue.repo_id, system_id: None, spec_change_id: None, agent_task_id: Some(task), repository_change_id: None,
+            parent_run_id: parent, subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(), provider: None,
+            model_id: None, profile_id: Some(queue.profile.clone()), profile_version: Some(1), deployment_id: None,
+            deployment_catalog_entity_id: None, deployment_version: None, model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        };
+        let (first_run, retry_run) = (Uuid::new_v4(), Uuid::new_v4());
+        runs.create(new_run(first_run, None, queue.tasks[0])).await.unwrap();
+        runs.transition(first_run, "controller", AgentRunStatus::Failed, Some("first attempt failed"), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
+        runs.create(new_run(retry_run, Some(first_run), queue.tasks[0])).await.unwrap();
+        sqlx::query("UPDATE managed_job_intent SET state = 'job_created', run_id = $2 WHERE id = $1").bind(queue.ids[0]).bind(first_run).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO managed_job_retry (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key, profile_id, profile_version,
+                                           state, root_profile_id, root_profile_version)
+             VALUES ($1, $2, $3, 2, $4, $5, $6, $7, 1, 'job_created', $7, 1)",
+        ).bind(queue.ids[0]).bind(queue.repo_id.as_uuid()).bind(queue.tasks[0]).bind(first_run).bind(retry_run).bind(format!("retry-{retry_run}")).bind(&queue.profile)
+            .execute(&pool).await.unwrap();
+
+        let waiting = queue.sweep_and_leased().await;
+        assert!(!waiting.contains(&queue.ids[1]), "the next task must wait while the retry of the first runs: {waiting:?}");
+
+        runs.transition(retry_run, "controller", AgentRunStatus::Failed, Some("retry failed"), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
+        let after = queue.sweep_and_leased().await;
+        assert!(after.contains(&queue.ids[1]), "the slot is free once the retry's run has ended: {after:?}");
     }
 
     /// REQ-STS-003 over the direct lease: a controller asking for the lease of an intent that is not first in its queue is
