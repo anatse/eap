@@ -301,6 +301,9 @@ pub struct NewVersionRequest {
 pub struct ListQuery {
     #[serde(default)]
     pub kind: Option<String>,
+    /// REQ-MCC-002: deleted entities are left out unless asked for.
+    #[serde(default)]
+    pub include_deleted: bool,
 }
 
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
@@ -370,7 +373,11 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Path(org_id
     let claims = authn::authenticate(&state, &headers).await?;
     require_admin(&state, claims, org_id, None).await?;
     let kind = query.kind.as_deref().map(CatalogKind::parse).transpose().map_err(error_response)?;
-    let entities = state.model_catalog.list(Some(org_id), kind).await.map_err(error_response)?;
+    let entities = if query.include_deleted {
+        state.model_catalog.list_with_deleted(Some(org_id), kind).await
+    } else {
+        state.model_catalog.list(Some(org_id), kind).await
+    }.map_err(error_response)?;
     Ok(Json(entities.into_iter().map(EntityResponse::from).collect()))
 }
 
@@ -402,6 +409,22 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap, Path(id): Pa
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
     require_admin(&state, claims, entity.org_id, Some(&entity)).await?;
+    Ok(Json(entity.into()))
+}
+
+/// `DELETE /model-catalog/{id}` -- `Admin` on the organization, human credentials (model-catalog-cleanup, REQ-MCC-002/003): the
+/// entity is marked deleted by a new version and the history stays. 409 names what still refers to it.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn delete(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<EntityResponse>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let current = state.model_catalog.get(id).await.map_err(error_response)?;
+    let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
+    if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
+        return Err((StatusCode::FORBIDDEN, "only a person may delete a model catalog entity").into_response());
+    }
+    let entity = state.model_catalog.delete(id, current.version, &claims.subject).await.map_err(error_response)?;
+    record(&state, entity.org_id, Some(&entity), "deleted", &claims.subject).await;
     Ok(Json(entity.into()))
 }
 

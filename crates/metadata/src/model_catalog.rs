@@ -85,7 +85,15 @@ pub trait ModelCatalogRepository: Send + Sync {
     /// Every version, newest first.
     async fn history(&self, id: Uuid) -> Result<Vec<CatalogEntity>>;
     /// The current version of each entity, optionally narrowed.
+    ///
+    /// Deleted entities are not listed (model-catalog-cleanup, REQ-MCC-002): every reader of the catalog -- the controller's export,
+    /// the credential resolution, the run checks -- sees a deleted entity as absent. [`Self::get`] and the history still return it.
     async fn list(&self, org_id: Option<Uuid>, kind: Option<CatalogKind>) -> Result<Vec<CatalogEntity>>;
+    /// [`Self::list`] with the deleted entities too (for the page that shows them on request).
+    async fn list_with_deleted(&self, org_id: Option<Uuid>, kind: Option<CatalogKind>) -> Result<Vec<CatalogEntity>>;
+    /// Soft delete (REQ-MCC-002/003): a new version of the entity with `deleted: true`, the history stays. `Conflict` while another
+    /// current, not deleted entity refers to it, or a run on it is under way; the message names what refers to it (kind and slug).
+    async fn delete(&self, id: Uuid, expected_version: i32, actor: &str) -> Result<CatalogEntity>;
     /// The catalog-wide revision (the controller's ETag).
     async fn revision(&self) -> Result<i64>;
 }
@@ -330,6 +338,18 @@ fn valid_slug(slug: &str) -> bool {
 /// A shape check that needs no other rows. What the body refers to is checked
 /// against the database by the repository.
 fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, String)>> {
+    // `deleted` is the catalog's own mark on a version (REQ-MCC-002), not a field of the entity's shape.
+    let stripped;
+    let body = if body.get("deleted").is_some() {
+        let mut copy = body.clone();
+        if let Some(object) = copy.as_object_mut() {
+            object.remove("deleted");
+        }
+        stripped = copy;
+        &stripped
+    } else {
+        body
+    };
     match kind {
         CatalogKind::Skillset => {
             let body: SkillsetBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid skill set: {e}")))?;
@@ -531,6 +551,21 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
     }
 }
 
+/// True when the version's body carries the catalog's deletion mark.
+fn is_deleted(body: &Value) -> bool {
+    body.get("deleted").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// What an entity refers to: what its shape validation names, and a runtime's profile too (a runtime follows its profile by slug and
+/// is not checked against the catalog when written, but it does refer to it, and the profile cannot go under it).
+fn references_of(kind: CatalogKind, body: &Value) -> Vec<(CatalogKind, String)> {
+    let mut references = validate_body(kind, body).unwrap_or_default();
+    if kind == CatalogKind::Runtime && let Some(profile) = body.get("profile_id").and_then(Value::as_str) {
+        references.push((CatalogKind::Profile, profile.to_owned()));
+    }
+    references
+}
+
 pub struct PostgresModelCatalogRepository {
     pool: PgPool,
 }
@@ -589,15 +624,21 @@ fn db_error(error: sqlx::Error) -> Error {
 impl PostgresModelCatalogRepository {
     async fn require_references(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, org_id: Uuid, references: Vec<(CatalogKind, String)>) -> Result<()> {
         for (kind, slug) in references {
-            let found: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM catalog_entity WHERE org_id = $1 AND kind = $2 AND slug = $3")
+            let found: Option<(Value,)> = sqlx::query_as(
+                "SELECT v.body FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version
+                  WHERE e.org_id = $1 AND e.kind = $2 AND e.slug = $3",
+            )
                 .bind(org_id)
                 .bind(kind.as_str())
                 .bind(&slug)
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(db_error)?;
-            if found.is_none() {
-                return Err(invalid(format!("{} {slug} does not exist in this organization", kind.as_str())));
+            match found {
+                None => return Err(invalid(format!("{} {slug} does not exist in this organization", kind.as_str()))),
+                // REQ-MCC-002: a deleted entity is not something a new reference may point at.
+                Some((body,)) if is_deleted(&body) => return Err(Error::Conflict(format!("{} {slug} is deleted", kind.as_str()))),
+                Some(_) => {}
             }
         }
         Ok(())
@@ -701,6 +742,19 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
 
     async fn list(&self, org_id: Option<Uuid>, kind: Option<CatalogKind>) -> Result<Vec<CatalogEntity>> {
         let rows: Vec<Row> = sqlx::query_as(select_version!(
+            "WHERE v.version = e.current_version AND COALESCE((v.body->>'deleted')::boolean, false) = false \
+             AND ($1::uuid IS NULL OR e.org_id = $1) AND ($2::text IS NULL OR e.kind = $2) ORDER BY e.kind, e.slug"
+        ))
+        .bind(org_id)
+        .bind(kind.map(CatalogKind::as_str))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+        rows.into_iter().map(Row::into_entity).collect()
+    }
+
+    async fn list_with_deleted(&self, org_id: Option<Uuid>, kind: Option<CatalogKind>) -> Result<Vec<CatalogEntity>> {
+        let rows: Vec<Row> = sqlx::query_as(select_version!(
             "WHERE v.version = e.current_version AND ($1::uuid IS NULL OR e.org_id = $1) AND ($2::text IS NULL OR e.kind = $2) ORDER BY e.kind, e.slug"
         ))
         .bind(org_id)
@@ -709,6 +763,86 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         .await
         .map_err(db_error)?;
         rows.into_iter().map(Row::into_entity).collect()
+    }
+
+    async fn delete(&self, id: Uuid, expected_version: i32, actor: &str) -> Result<CatalogEntity> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let head: Option<(Uuid, String, String, i32)> = sqlx::query_as("SELECT org_id, kind, slug, current_version FROM catalog_entity WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let (org_id, kind, slug, current) = head.ok_or_else(|| Error::NotFound(format!("catalog entity {id}")))?;
+        let kind = CatalogKind::parse(&kind)?;
+        if current != expected_version {
+            return Err(Error::Conflict(format!("the entity is at version {current}, not {expected_version}: reload and retry")));
+        }
+        let (body,): (Value,) = sqlx::query_as("SELECT body FROM catalog_entity_version WHERE entity_id = $1 AND version = $2")
+            .bind(id)
+            .bind(current)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        if is_deleted(&body) {
+            return Err(Error::Conflict(format!("{} {slug} is already deleted", kind.as_str())));
+        }
+        // REQ-MCC-003: what still refers to it. The same reading of "refers" as when an entity is written, over the current
+        // entities that are not deleted; an assignment is referred to by nothing.
+        let others: Vec<(Uuid, String, String, Value)> = sqlx::query_as(
+            "SELECT e.id, e.kind, e.slug, v.body FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version
+              WHERE e.org_id = $1 AND e.id <> $2",
+        )
+            .bind(org_id)
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let mut referrers: Vec<String> = Vec::new();
+        for (_, other_kind, other_slug, other_body) in &others {
+            let Ok(other_kind) = CatalogKind::parse(other_kind) else { continue };
+            if is_deleted(other_body) {
+                continue;
+            }
+            if references_of(other_kind, other_body).iter().any(|(ref_kind, ref_slug)| *ref_kind == kind && *ref_slug == slug) {
+                referrers.push(format!("{} {other_slug}", other_kind.as_str()));
+            }
+        }
+        // A run under way on a profile or deployment is a reference too: deleting what it runs on would pull the model from under it.
+        let live_runs: i64 = match kind {
+            CatalogKind::Profile => sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE profile_id = $1 AND status IN ('created', 'running', 'waiting_human')").bind(&slug).fetch_one(&mut *tx).await,
+            CatalogKind::Deployment => sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE deployment_catalog_entity_id = $1 AND status IN ('created', 'running', 'waiting_human')").bind(id).fetch_one(&mut *tx).await,
+            CatalogKind::Runtime => {
+                let (profile, deployment) = (body.get("profile_id").and_then(Value::as_str).unwrap_or_default().to_owned(), body.get("deployment").and_then(Value::as_str).unwrap_or_default().to_owned());
+                sqlx::query_scalar(
+                    "SELECT count(*) FROM agent_run run JOIN catalog_entity dep ON dep.id = run.deployment_catalog_entity_id
+                      WHERE run.profile_id = $1 AND dep.org_id = $2 AND dep.slug = $3 AND run.status IN ('created', 'running', 'waiting_human')",
+                ).bind(profile).bind(org_id).bind(deployment).fetch_one(&mut *tx).await
+            }
+            _ => Ok(0),
+        }.map_err(db_error)?;
+        if live_runs > 0 {
+            referrers.push(format!("{live_runs} run(s) under way"));
+        }
+        if !referrers.is_empty() {
+            return Err(Error::Conflict(format!("{} {slug} is referred to by: {}", kind.as_str(), referrers.join(", "))));
+        }
+        let mut deleted_body = body;
+        if let Some(object) = deleted_body.as_object_mut() {
+            object.insert("deleted".to_owned(), Value::Bool(true));
+        }
+        let next = current + 1;
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, $4)")
+            .bind(id)
+            .bind(next)
+            .bind(&deleted_body)
+            .bind(actor)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        sqlx::query("UPDATE catalog_entity SET current_version = $2 WHERE id = $1").bind(id).bind(next).execute(&mut *tx).await.map_err(db_error)?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await.map_err(db_error)?;
+        self.get(id).await
     }
 
     async fn revision(&self) -> Result<i64> {
