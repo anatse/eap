@@ -184,41 +184,123 @@ impl From<IntentRow> for ManagedJobIntentResponse {
     }
 }
 
-async fn list_due_intents(pool: &sqlx::PgPool, lease_owner: Uuid) -> Result<Vec<IntentRow>, sqlx::Error> {
-    sqlx::query_as::<_, IntentRow>(
-        "WITH due AS (
-            SELECT intent.id
+/// The one question "may this intent be given a lease now?", for the sweep and for a direct lease alike (scheduled-task-start
+/// 1.2, REQ-STS-001/003/004). New work (`pending`) is leased only when
+///
+/// * its start time has come (`start_not_before`, REQ-STS-001);
+/// * the deployment of its model is not paused (REQ-ACI-028);
+/// * its profile has a free slot: the slots held (leased `pending`, `run_created`, `job_created` with a live run) plus its place
+///   in the profile's queue stay within `max_concurrency` (REQ-STS-003). The queue order is the priority of the task, then the
+///   start time (the time of queueing when there is none), then the creation; an intent that is not first is not leased, so a
+///   direct lease cannot jump the queue.
+///
+/// Work already under way (`run_created`, a `job_created` whose run ended, `waiting_budget` that is due) keeps being leased
+/// whatever the slot count: it owns its slot, and the slot gate is for work not yet started. Callers take the lease lock first
+/// ([`LEASE_LOCK`]), so two of them never count the same free slot.
+fn lease_sql(job_created_rule: &str, pick: &str) -> String {
+    format!(
+        "WITH candidates AS (
+            SELECT intent.id, intent.state, intent.profile_id, intent.profile_version, intent.max_concurrency, intent.updated_at,
+                   CASE task.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END AS urgency,
+                   COALESCE(intent.start_not_before, intent.created_at) AS queued_since, intent.created_at
               FROM managed_job_intent intent
+              JOIN agent_task task ON task.id = intent.task_id
              WHERE (intent.lease_expires_at IS NULL OR intent.lease_expires_at <= now())
                AND ((intent.state IN ('pending', 'run_created')
                     -- REQ-ACI-028: new work on a deployment whose provider limit is still shut is held, not leased, so the
-                    -- task stays open and no run, claim or Job appears; `acquire_lease` holds the same line for a direct lease.
+                    -- task stays open and no run, claim or Job appears.
                     AND NOT EXISTS (SELECT 1 FROM model_deployment_pause pause
                                      WHERE pause.deployment_catalog_entity_id = intent.deployment_catalog_entity_id
                                        AND pause.paused_until > now() AND pause.lifted_at IS NULL))
                     OR (intent.state = 'waiting_budget' AND intent.budget_retry_at <= now())
-                    OR (intent.state = 'job_created' AND EXISTS (
-                        SELECT 1 FROM agent_run
-                         WHERE agent_run.id = intent.run_id
-                           AND agent_run.status IN ('created', 'running', 'completed', 'failed', 'cancelled', 'timed_out')
-                    )))
-             ORDER BY intent.updated_at, intent.id
-             LIMIT 100
-             FOR UPDATE OF intent SKIP LOCKED
+                    OR {job_created_rule})
+               -- REQ-STS-001: not before the task's start time.
+               AND (intent.state <> 'pending' OR intent.start_not_before IS NULL OR intent.start_not_before <= now())
+         ),
+         ranked AS (
+            SELECT candidate.*, row_number() OVER (
+                       PARTITION BY candidate.profile_id, candidate.profile_version
+                       ORDER BY candidate.urgency, candidate.queued_since, candidate.created_at, candidate.id) AS place
+              FROM candidates candidate WHERE candidate.state = 'pending'
+         ),
+         held AS (
+            SELECT slot.profile_id, slot.profile_version, count(*) AS holding
+              FROM managed_job_intent slot LEFT JOIN agent_run run ON run.id = slot.run_id
+             WHERE (slot.state = 'pending' AND slot.lease_expires_at > now())
+                OR slot.state = 'run_created'
+                OR (slot.state = 'job_created' AND run.status IN ('created', 'running'))
+             GROUP BY slot.profile_id, slot.profile_version
+         ),
+         due AS (
+            SELECT due_rows.id FROM (
+                SELECT candidate.id, candidate.profile_id, candidate.updated_at AS since FROM candidates candidate WHERE candidate.state <> 'pending'
+                UNION ALL
+                SELECT ranked.id, ranked.profile_id, ranked.updated_at AS since
+                  FROM ranked
+                  LEFT JOIN held ON held.profile_id = ranked.profile_id AND held.profile_version = ranked.profile_version
+                 WHERE ranked.max_concurrency IS NULL OR COALESCE(held.holding, 0) + ranked.place <= ranked.max_concurrency
+            ) due_rows
+            {pick}
          )
          UPDATE managed_job_intent intent
             SET lease_owner = $1, lease_expires_at = now() + interval '2 minutes'
            FROM due
-          WHERE intent.id = due.id
+          WHERE intent.id = due.id AND (intent.lease_expires_at IS NULL OR intent.lease_expires_at <= now())
          RETURNING intent.id, intent.repo_id, intent.task_id, intent.dedup_key,
                    intent.operation_key, intent.profile_id, intent.profile_version,
                    intent.attempt, intent.run_id, intent.state, intent.last_error,
                    intent.selection_explanation, intent.lease_owner, intent.lease_expires_at,
-                   intent.budget_retry_at, intent.process",
+                   intent.budget_retry_at, intent.process"
     )
-    .bind(lease_owner)
-    .fetch_all(pool)
-    .await
+}
+
+/// Every lease is given under this transaction lock, so that two sweeps or a sweep and a direct lease count the free slots of a
+/// profile one after the other, never at the same time.
+const LEASE_LOCK: &str = "SELECT pg_advisory_xact_lock(hashtext('managed-job-intent-lease'))";
+
+async fn list_due_intents(pool: &sqlx::PgPool, lease_owner: Uuid) -> Result<Vec<IntentRow>, sqlx::Error> {
+    let sql = lease_sql(
+        "(intent.state = 'job_created' AND EXISTS (
+                        SELECT 1 FROM agent_run
+                         WHERE agent_run.id = intent.run_id
+                           AND agent_run.status IN ('created', 'running', 'completed', 'failed', 'cancelled', 'timed_out')))",
+        "ORDER BY due_rows.since, due_rows.id LIMIT 100",
+    );
+    let mut transaction = pool.begin().await?;
+    sqlx::query(LEASE_LOCK).execute(&mut *transaction).await?;
+    let rows = sqlx::query_as::<_, IntentRow>(sqlx::AssertSqlSafe(sql)).bind(lease_owner).fetch_all(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(rows)
+}
+
+/// The sweep restricted to the given intents. Only the *pick* is restricted: the candidates, the queue places and the slots are
+/// computed as for the whole sweep, so the answer for those intents is the one the real sweep gives. For tests, which share one
+/// database: a test of the queue must not lease the intents of the others.
+#[cfg(test)]
+async fn list_due_among(pool: &sqlx::PgPool, lease_owner: Uuid, intent_ids: &[Uuid]) -> Result<Vec<IntentRow>, sqlx::Error> {
+    let sql = lease_sql(
+        "(intent.state = 'job_created' AND EXISTS (
+                        SELECT 1 FROM agent_run
+                         WHERE agent_run.id = intent.run_id
+                           AND agent_run.status IN ('created', 'running', 'completed', 'failed', 'cancelled', 'timed_out')))",
+        "WHERE due_rows.id = ANY($2) ORDER BY due_rows.since, due_rows.id LIMIT 100",
+    );
+    let mut transaction = pool.begin().await?;
+    sqlx::query(LEASE_LOCK).execute(&mut *transaction).await?;
+    let rows = sqlx::query_as::<_, IntentRow>(sqlx::AssertSqlSafe(sql)).bind(lease_owner).bind(intent_ids).fetch_all(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(rows)
+}
+
+/// A direct lease of one intent, by the same rule as the sweep. `None` when the rule does not give it now.
+async fn lease_one_intent(pool: &sqlx::PgPool, intent_id: Uuid, repo_id: RepoId, lease_owner: Uuid) -> Result<Option<IntentRow>, sqlx::Error> {
+    // A direct lease also takes a `job_created` intent whatever its run: the controller that created the Job asks for it.
+    let sql = lease_sql("intent.state = 'job_created'", "WHERE due_rows.id = $2 AND EXISTS (SELECT 1 FROM managed_job_intent owner WHERE owner.id = $2 AND owner.repo_id = $3)");
+    let mut transaction = pool.begin().await?;
+    sqlx::query(LEASE_LOCK).execute(&mut *transaction).await?;
+    let row = sqlx::query_as::<_, IntentRow>(sqlx::AssertSqlSafe(sql)).bind(lease_owner).bind(intent_id).bind(repo_id.as_uuid()).fetch_optional(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(row)
 }
 
 // JSON Value reads return Null for absent keys; writes use constructed or validated objects.
@@ -307,67 +389,12 @@ pub async fn reserve(
     if execution_status.as_deref().is_some_and(|status| status != "active") {
         return error_response(Error::Conflict("product-process execution is pausing or paused; new managed dispatch is held".into()));
     }
-    // Capacity is a reservation invariant, not an advisory hint in the
-    // controller. Serialize reservations for the same profile so two
-    // controller replicas cannot both observe the last free slot.
-    if let Err(error) = sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(format!("{}@{}", request.profile_id.trim(), request.profile_version))
-        .execute(&mut *transaction)
-        .await
-    {
-        return error_response(Error::Other(error.to_string()));
+    // A profile at its limit no longer refuses the reservation (scheduled-task-start 1.2, REQ-STS-003): the intent is
+    // recorded with the limit and waits in the profile's queue; the lease is what a free slot gives. A limit of zero is still
+    // a mistake of the caller.
+    if request.max_concurrency == Some(0) {
+        return error_response(Error::InvalidInput("max_concurrency must be positive".into()));
     }
-    let dedup_exists: bool = match sqlx::query_scalar(
-        "SELECT EXISTS(
-             SELECT 1 FROM managed_job_intent
-              WHERE repo_id = $1 AND dedup_key = $2
-         )",
-    )
-    .bind(repo_id.as_uuid())
-    .bind(request.dedup_key.trim())
-    .fetch_one(&mut *transaction)
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => return error_response(Error::Other(error.to_string())),
-    };
-    if !dedup_exists
-        && let Some(max_concurrency) = request.max_concurrency {
-            if max_concurrency == 0 {
-                return error_response(Error::InvalidInput(
-                    "max_concurrency must be positive".into(),
-                ));
-            }
-            let active: i64 = match sqlx::query_scalar(
-                "SELECT COUNT(*)
-                   FROM managed_job_intent intent
-              LEFT JOIN agent_run run ON run.id = intent.run_id
-                  WHERE intent.profile_id = $1
-                    AND intent.profile_version = $2
-                    AND (
-                         intent.state IN ('pending', 'run_created')
-                         OR (
-                             intent.state = 'job_created'
-                             AND run.status IN ('created', 'running')
-                         )
-                    )",
-            )
-            .bind(request.profile_id.trim())
-            .bind(request.profile_version as i32)
-            .fetch_one(&mut *transaction)
-            .await
-            {
-                Ok(value) => value,
-                Err(error) => return error_response(Error::Other(error.to_string())),
-            };
-            if active >= i64::from(max_concurrency) {
-                return error_response(Error::Conflict(format!(
-                    "profile {}@{} is at capacity ({active}/{max_concurrency})",
-                    request.profile_id.trim(),
-                    request.profile_version
-                )));
-            }
-        }
     // Insert first so concurrent reservations do not both observe an empty
     // table and race into a unique-constraint error. `ON CONFLICT DO NOTHING`
     // waits for the competing transaction, then the loser reads the committed
@@ -563,38 +590,30 @@ pub async fn acquire_lease(
     if let Err(response) = authorize(&state, &headers, repo_id).await {
         return response;
     }
-    let row = match sqlx::query_as::<_, IntentRow>(
-        "UPDATE managed_job_intent
-            SET lease_owner = $3, lease_expires_at = now() + interval '2 minutes'
-          WHERE id = $1 AND repo_id = $2 AND state IN ('pending', 'run_created', 'job_created')
-            AND (lease_expires_at IS NULL OR lease_expires_at <= now())
-            AND NOT EXISTS (SELECT 1 FROM model_deployment_pause pause
-                             WHERE pause.deployment_catalog_entity_id = managed_job_intent.deployment_catalog_entity_id
-                               AND pause.paused_until > now() AND pause.lifted_at IS NULL)
-      RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
-                profile_version, attempt, run_id, state, last_error, selection_explanation, lease_owner, lease_expires_at",
-    )
-    .bind(intent_id)
-    .bind(repo_id.as_uuid())
-    .bind(request.lease_owner)
-    .fetch_optional(&state.db_pool)
-    .await
-    {
+    let row = match lease_one_intent(&state.db_pool, intent_id, repo_id, request.lease_owner).await {
         Ok(Some(row)) => row,
         Ok(None) => {
-            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_job_intent WHERE id = $1 AND repo_id = $2)")
-                .bind(intent_id).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap_or(false);
-            let paused: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM managed_job_intent intent JOIN model_deployment_pause pause
-                                  ON pause.deployment_catalog_entity_id = intent.deployment_catalog_entity_id
-                                WHERE intent.id = $1 AND pause.paused_until > now() AND pause.lifted_at IS NULL)",
-            ).bind(intent_id).fetch_one(&state.db_pool).await.unwrap_or(false);
-            return if paused {
+            type RefusedIntent = (String, Option<chrono::DateTime<chrono::Utc>>, bool, Option<chrono::DateTime<chrono::Utc>>);
+            let known: Option<RefusedIntent> = sqlx::query_as(
+                "SELECT intent.state, intent.start_not_before,
+                        EXISTS (SELECT 1 FROM model_deployment_pause pause
+                                 WHERE pause.deployment_catalog_entity_id = intent.deployment_catalog_entity_id
+                                   AND pause.paused_until > now() AND pause.lifted_at IS NULL),
+                        intent.lease_expires_at
+                   FROM managed_job_intent intent WHERE intent.id = $1 AND intent.repo_id = $2",
+            ).bind(intent_id).bind(repo_id.as_uuid()).fetch_optional(&state.db_pool).await.unwrap_or(None);
+            let Some((state_name, start, paused, lease_expires_at)) = known else {
+                return error_response(Error::NotFound("managed Job intent not found".into()));
+            };
+            let leased = lease_expires_at.is_some_and(|at| at > chrono::Utc::now());
+            return if state_name == "pending" && !leased && start.is_some_and(|at| at > chrono::Utc::now()) {
+                error_response(Error::Conflict(format!("the task of this intent may not start before {} UTC", start.map_or_else(String::new, |at| at.format("%Y-%m-%d %H:%M").to_string()))))
+            } else if paused {
                 error_response(Error::Conflict("the model deployment of this intent is paused until its provider's limit resets".into()))
-            } else if exists {
-                error_response(Error::Conflict("managed Job intent is already leased or no longer claimable".into()))
+            } else if state_name == "pending" && !leased {
+                error_response(Error::Conflict("this intent waits in its profile's queue: no free slot, or an earlier intent comes first".into()))
             } else {
-                error_response(Error::NotFound("managed Job intent not found".into()))
+                error_response(Error::Conflict("managed Job intent is already leased or no longer claimable".into()))
             };
         }
         Err(error) => return error_response(Error::Other(error.to_string())),
@@ -2419,12 +2438,18 @@ mod managed_retry_tests {
         deployment
     }
 
+    /// A sweep that picks only this intent: the tests of this module share one database, and a test that sweeps the whole of it
+    /// takes the fixtures of the others (see [`list_due_among`]).
+    async fn sweep_of_intents_profile(pool: &PgPool, intent_id: Uuid) -> Vec<Uuid> {
+        list_due_among(pool, Uuid::new_v4(), &[intent_id]).await.unwrap().into_iter().map(|intent| intent.id).collect()
+    }
+
     /// Sweeps until the intent has been handed out (by this call or another test's) or `rounds` sweeps gave up. One sweep
     /// returns at most 100 due intents and every test of this module leaves some behind in the shared database, so a single
     /// sweep may not reach the intent under test.
     async fn handed_out_within(pool: &PgPool, intent_id: Uuid, rounds: u32) -> bool {
         for _ in 0..rounds {
-            let due: Vec<Uuid> = list_due_intents(pool, Uuid::new_v4()).await.unwrap().into_iter().map(|intent| intent.id).collect();
+            let due: Vec<Uuid> = sweep_of_intents_profile(pool, intent_id).await;
             if due.contains(&intent_id) || was_leased(pool, intent_id).await {
                 return true;
             }
@@ -2455,7 +2480,7 @@ mod managed_retry_tests {
              VALUES ($1, $2, $3, $4, $4, 'test-profile', 1, 1, 'pending', '{}', $5)",
         ).bind(intent_id).bind(repo_id.as_uuid()).bind(task.id).bind(format!("held-{intent_id}")).bind(deployment).execute(&pool).await.unwrap();
 
-        let due: Vec<Uuid> = list_due_intents(&pool, Uuid::new_v4()).await.unwrap().into_iter().map(|intent| intent.id).collect();
+        let due: Vec<Uuid> = sweep_of_intents_profile(&pool, intent_id).await;
 
         assert!(!due.contains(&intent_id), "the sweep must not hand out a new intent whose deployment is paused");
         assert!(!was_leased(&pool, intent_id).await, "a held intent takes no lease, from this sweep or any other");
@@ -2604,5 +2629,230 @@ mod managed_retry_tests {
             .bind(scheduled.id).fetch_one(&pool).await.unwrap();
         assert!((19.0..=20.1).contains(&hours), "the intent took the task's new time: {hours} h ahead");
         assert_eq!(limit, Some(5), "and the profile's new limit");
+    }
+
+    // ---- scheduled-task-start 1.2: a lease is given by time and by free slot, in queue order ----------------------------------
+
+    /// One queue under test: its own profile name, so that the slot count of other tests of this module (they share a database)
+    /// never counts here, and its own repository.
+    struct Queue {
+        pool: PgPool,
+        repo_id: RepoId,
+        profile: String,
+        ids: Vec<Uuid>,
+    }
+
+    /// Puts `specs` -- (priority, seconds until the task may start) -- into one queue of a profile with `limit` slots. All
+    /// intents appear in one transaction, so that no other test's sweep can see only a part of them, and in the order given.
+    async fn queue(pool: &PgPool, limit: i32, specs: &[(AgentTaskPriority, Option<i64>)]) -> Queue {
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("sts-queue-{repo_id}")).bind(format!("/tmp/sts-queue-{repo_id}")).execute(pool).await.unwrap();
+        let profile = format!("sts-queue-{}", Uuid::new_v4().simple());
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let mut made = Vec::new();
+        for (priority, _) in specs {
+            made.push(tasks.create(Uuid::new_v4(), repo_id, "queued", "", *priority, "alice", None, None, &[]).await.unwrap().id);
+        }
+        let mut transaction = pool.begin().await.unwrap();
+        let mut ids = Vec::new();
+        for ((_, start_in), task_id) in specs.iter().zip(made) {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO managed_job_intent
+                    (id, repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, attempt, state, selection_explanation,
+                     max_concurrency, start_not_before, created_at)
+                 VALUES ($1, $2, $3, $4, $4, $5, 1, 1, 'pending', '{}', $6,
+                         CASE WHEN $7::bigint IS NULL THEN NULL ELSE now() + ($7::bigint * interval '1 second') END, clock_timestamp())",
+            ).bind(id).bind(repo_id.as_uuid()).bind(task_id).bind(format!("queue-{id}")).bind(&profile).bind(limit).bind(*start_in)
+                .execute(&mut *transaction).await.unwrap();
+            ids.push(id);
+        }
+        transaction.commit().await.unwrap();
+        Queue { pool: pool.clone(), repo_id, profile, ids }
+    }
+
+    impl Queue {
+        /// Sweeps once and returns which intents of this queue hold a lease now (from this sweep or another test's).
+        async fn sweep_and_leased(&self) -> Vec<Uuid> {
+            list_due_among(&self.pool, Uuid::new_v4(), &self.ids).await.unwrap();
+            self.leased().await
+        }
+
+        async fn leased(&self) -> Vec<Uuid> {
+            sqlx::query_scalar("SELECT id FROM managed_job_intent WHERE profile_id = $1 AND lease_expires_at > now() AND state = 'pending' ORDER BY created_at")
+                .bind(&self.profile).fetch_all(&self.pool).await.unwrap()
+        }
+
+        /// The leased intent ends (the Job is done): it leaves the queue and frees its slot.
+        async fn finish(&self, id: Uuid) {
+            sqlx::query("UPDATE managed_job_intent SET state = 'blocked', lease_owner = NULL, lease_expires_at = NULL WHERE id = $1")
+                .bind(id).execute(&self.pool).await.unwrap();
+        }
+    }
+
+    /// REQ-STS-003: a profile never has more leased intents than its limit, the rest wait, and the slots go to the waiting ones
+    /// in queue order as the leased ones end. Nothing is dropped.
+    #[tokio::test]
+    async fn a_profile_runs_no_more_intents_than_its_limit_and_the_queue_drains_in_order() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let queue = queue(&pool, 2, &[(AgentTaskPriority::Normal, None); 5]).await;
+        let mut started: Vec<Uuid> = Vec::new();
+
+        for _ in 0..20 {
+            let leased = queue.sweep_and_leased().await;
+            assert!(leased.len() <= 2, "a profile of 2 slots has {} leased intents", leased.len());
+            for id in &leased {
+                if !started.contains(id) {
+                    started.push(*id);
+                }
+            }
+            match leased.first() {
+                Some(id) => queue.finish(*id).await,
+                None => break,
+            }
+        }
+
+        assert_eq!(started, queue.ids, "every intent of the queue was leased once, in the order it was queued");
+    }
+
+    /// REQ-STS-001: an intent whose time has not come is not leased, and is when it has.
+    #[tokio::test]
+    async fn an_intent_is_not_leased_before_its_start_time() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let queue = queue(&pool, 5, &[(AgentTaskPriority::Normal, Some(3600)), (AgentTaskPriority::Normal, None)]).await;
+
+        let leased = queue.sweep_and_leased().await;
+
+        assert_eq!(leased, vec![queue.ids[1]], "only the intent with no start time is leased; slots are free");
+        sqlx::query("UPDATE managed_job_intent SET start_not_before = now() - interval '1 second' WHERE id = $1").bind(queue.ids[0]).execute(&pool).await.unwrap();
+        assert!(queue.sweep_and_leased().await.contains(&queue.ids[0]), "when its time has come the same intent is leased");
+    }
+
+    /// F1: the slots go by task priority first, then start time, then the time of queueing.
+    #[tokio::test]
+    async fn the_queue_gives_a_slot_to_the_more_urgent_task_first() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let queue = queue(&pool, 1, &[(AgentTaskPriority::Low, None), (AgentTaskPriority::Urgent, None), (AgentTaskPriority::Normal, None)]).await;
+        let mut order = Vec::new();
+
+        for _ in 0..10 {
+            let leased = queue.sweep_and_leased().await;
+            let Some(id) = leased.first().copied() else { break };
+            order.push(id);
+            queue.finish(id).await;
+        }
+
+        assert_eq!(order, vec![queue.ids[1], queue.ids[2], queue.ids[0]], "urgent, then normal, then low");
+    }
+
+    /// REQ-STS-003: two sweeps at the same moment, one free slot: exactly one intent is leased. Repeated, because a race shows
+    /// itself only some of the time.
+    #[tokio::test]
+    async fn two_sweeps_at_once_do_not_give_the_last_slot_twice() {
+        let pool = test_support::ephemeral_db_pool().await;
+        for round in 0..25 {
+            let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, None); 4]).await;
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let sweeps: Vec<_> = (0..2).map(|_| {
+                let (pool, barrier, ids) = (pool.clone(), barrier.clone(), queue.ids.clone());
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    list_due_among(&pool, Uuid::new_v4(), &ids).await.unwrap().len()
+                })
+            }).collect();
+            for sweep in sweeps {
+                sweep.await.unwrap();
+            }
+            assert_eq!(queue.leased().await.len(), 1, "round {round}: one slot, one lease");
+        }
+    }
+
+    /// An intent that already holds its slot (its run is created, its lease ran out) is leased again whatever the slot count:
+    /// the slot gate is for work not yet started, never for the work that owns the slot.
+    #[tokio::test]
+    async fn an_intent_that_already_owns_its_slot_is_leased_again_when_its_lease_ran_out() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, None)]).await;
+        sqlx::query("UPDATE managed_job_intent SET state = 'run_created', lease_expires_at = now() - interval '1 second' WHERE id = $1").bind(queue.ids[0]).execute(&pool).await.unwrap();
+
+        let due: Vec<Uuid> = list_due_among(&pool, Uuid::new_v4(), &queue.ids).await.unwrap().into_iter().map(|intent| intent.id).collect();
+        let relet: bool = due.contains(&queue.ids[0]) || sqlx::query_scalar("SELECT lease_expires_at > now() FROM managed_job_intent WHERE id = $1").bind(queue.ids[0]).fetch_one(&pool).await.unwrap();
+
+        assert!(relet, "the intent that owns the profile's only slot must still be reconciled");
+    }
+
+    /// REQ-STS-003 over the direct lease: a controller asking for the lease of an intent that is not first in its queue is
+    /// refused and told why; the first one gets it. A lease before the start time is refused and told so.
+    #[tokio::test]
+    async fn the_direct_lease_does_not_jump_the_queue_or_the_start_time() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, None), (AgentTaskPriority::Normal, None), (AgentTaskPriority::Normal, Some(3600))]).await;
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Sts Lease", common::OrgSlug::new(format!("sts_lease_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(queue.repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let basic = crate::tests::authenticated_as(&pool, "alice").await;
+        let app = crate::build_app(state.clone());
+        let lease = |id: Uuid| {
+            let (app, basic, repo_id) = (app.clone(), basic.clone(), queue.repo_id);
+            async move {
+                let request = Request::builder().method("POST").uri(format!("/repos/{repo_id}/managed-job-intents/{id}/lease"))
+                    .header("authorization", basic).header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({"lease_owner": Uuid::new_v4()}).to_string())).unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                (status, String::from_utf8_lossy(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).to_string())
+            }
+        };
+
+        let (second_status, second_body) = lease(queue.ids[1]).await;
+        let (early_status, early_body) = lease(queue.ids[2]).await;
+
+        // Another test's sweep may have given the first intent its slot already; either way the second one must not hold it.
+        assert_eq!(second_status, StatusCode::CONFLICT, "the second in the queue must wait: {second_body}");
+        assert!(second_body.contains("queue") || second_body.contains("slot"), "the refusal says why: {second_body}");
+        assert_eq!(early_status, StatusCode::CONFLICT, "an intent before its start time is refused: {early_body}");
+        assert!(early_body.contains("start"), "the refusal names the start time: {early_body}");
+        let (first_status, first_body) = lease(queue.ids[0]).await;
+        assert!(first_status.is_success() || first_body.contains("already leased"), "the first in the queue gets the slot: {first_status} {first_body}");
+    }
+
+    /// REQ-STS-003: every lease -- the sweep and the direct lease alike -- is given under the lease lock, so that a lease counts the
+    /// free slots only after the previous one has committed. Row locks alone do not do it: two sweeps whose snapshots differ (a more
+    /// urgent task appeared between them) pick different intents for the same single slot. The test holds the lock the way a
+    /// running lease does and requires the real functions to wait for it, then to go on once it is released.
+    #[tokio::test]
+    async fn a_lease_waits_for_the_lease_lock_before_it_counts_the_slots() {
+        use std::time::Duration;
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, None)]).await;
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query(LEASE_LOCK).execute(&mut *holder).await.unwrap();
+
+        let sweep = {
+            let (pool, ids) = (pool.clone(), queue.ids.clone());
+            tokio::spawn(async move { list_due_among(&pool, Uuid::new_v4(), &ids).await.unwrap().len() })
+        };
+        let direct = {
+            let (pool, id, repo_id) = (pool.clone(), queue.ids[0], queue.repo_id);
+            tokio::spawn(async move { lease_one_intent(&pool, id, repo_id, Uuid::new_v4()).await.unwrap().is_some() })
+        };
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!sweep.is_finished(), "the sweep must wait for the lease lock");
+        assert!(!direct.is_finished(), "the direct lease must wait for the lease lock");
+        assert!(queue.leased().await.is_empty(), "nothing is leased while the lock is held");
+
+        holder.commit().await.unwrap();
+        let (swept, directly) = (sweep.await.unwrap(), direct.await.unwrap());
+
+        assert_eq!(swept + usize::from(directly), 1, "once the lock is free the one slot goes to exactly one of them");
     }
 }
