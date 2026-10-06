@@ -195,6 +195,42 @@ pub struct AgentTaskResponse {
     /// can't do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub openspec: Option<TaskOpenSpecLinkage>,
+    /// REQ-ACI-029: present only while the task's chain waits for its model provider's limit; absent -- not an empty or
+    /// zero value -- for a task that does not wait. Populated by [`attach_model_limit_wait`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_limit_wait: Option<ModelLimitWaitResponse>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ModelLimitWaitResponse {
+    /// Catalog slug of the deployment the chain waits on, when the catalog still has it.
+    pub deployment: Option<String>,
+    pub deployment_id: Option<Uuid>,
+    pub limit_source: String,
+    pub resumes_at: DateTime<Utc>,
+    pub waited_seconds: i64,
+    pub limit_seconds: i64,
+}
+
+impl From<metadata::model_limit_wait::ModelLimitWait> for ModelLimitWaitResponse {
+    fn from(wait: metadata::model_limit_wait::ModelLimitWait) -> Self {
+        Self { deployment: wait.deployment, deployment_id: wait.deployment_id, limit_source: wait.limit_source, resumes_at: wait.resumes_at, waited_seconds: wait.waited_seconds, limit_seconds: wait.limit_seconds }
+    }
+}
+
+/// Adds `model_limit_wait` to the tasks that wait. A failed read leaves the tasks as they are: the wait is information, not
+/// something the listing may fail for.
+async fn attach_model_limit_wait(pool: &sqlx::PgPool, mut responses: Vec<AgentTaskResponse>) -> Vec<AgentTaskResponse> {
+    let ids: Vec<Uuid> = responses.iter().filter(|r| r.status == "in_progress").map(|r| r.id).collect();
+    match metadata::model_limit_wait::for_tasks(pool, &ids).await {
+        Ok(mut waits) => {
+            for r in &mut responses {
+                r.model_limit_wait = waits.remove(&r.id).map(Into::into);
+            }
+        }
+        Err(e) => tracing::error!(error = %e, "failed to read model limit waits for a task list"),
+    }
+    responses
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -225,6 +261,7 @@ impl From<AgentTask> for AgentTaskResponse {
             skill_tags: t.skill_tags,
             blocked_reason: t.blocked_reason.map(|reason| reason.as_str()),
             openspec: None,
+            model_limit_wait: None,
         }
     }
 }
@@ -401,11 +438,13 @@ pub async fn list_tasks(State(state): State<AppState>, headers: HeaderMap, Path(
         // stay that way even if that invariant is ever violated.
         let tasks: Vec<_> = tasks.into_iter().filter(|t| t.repo_id == repo_id && status.is_none_or(|s| t.status == s)).collect();
         let responses = attach_openspec_linkage(&state.db_pool, tasks.into_iter().map(AgentTaskResponse::from).collect()).await;
+        let responses = attach_model_limit_wait(&state.db_pool, responses).await;
         return Json(responses).into_response();
     }
     match state.agent_tasks.list_for_repo(repo_id, status).await {
         Ok(tasks) => {
             let responses = attach_openspec_linkage(&state.db_pool, tasks.into_iter().map(AgentTaskResponse::from).collect()).await;
+            let responses = attach_model_limit_wait(&state.db_pool, responses).await;
             Json(responses).into_response()
         }
         Err(e) => error_response(e),
@@ -419,7 +458,8 @@ pub async fn get_task(State(state): State<AppState>, headers: HeaderMap, Path((i
     }
     match get_owned(&state, repo_id, task_id).await {
         Ok(task) => {
-            let mut responses = attach_openspec_linkage(&state.db_pool, vec![AgentTaskResponse::from(task)]).await;
+            let responses = attach_openspec_linkage(&state.db_pool, vec![AgentTaskResponse::from(task)]).await;
+            let mut responses = attach_model_limit_wait(&state.db_pool, responses).await;
             Json(responses.remove(0)).into_response()
         }
         Err(e) => error_response(e),
@@ -769,6 +809,9 @@ pub struct AttemptResponse {
     /// What the next attempt is told about this one: the worker's own wording of
     /// the class and its evidence (`agent_controller_core::lesson`), not a copy.
     pub lesson: Option<String>,
+    /// REQ-ACI-029: this attempt continues one whose model provider could not answer (`provider_unavailable`), after the wait --
+    /// not a retry after a failure of its own work. `false` for the first attempt and for every other parent's class.
+    pub after_model_limit_wait: bool,
     /// The milestones the worker recorded for this attempt, in the order it recorded them (task 5.1).
     pub events: Vec<AttemptEventResponse>,
 }
@@ -829,6 +872,7 @@ pub(crate) async fn task_attempt_chains(pool: &sqlx::PgPool, task_id: Uuid) -> s
     for (run_id, seq, event, data, recorded_at) in event_rows {
         events.entry(run_id).or_default().push(AttemptEventResponse { seq, event, data, recorded_at });
     }
+    let failure_class_of: std::collections::HashMap<Uuid, String> = rows.iter().filter_map(|row| row.failure_class.clone().map(|class| (row.id, class))).collect();
     let attempts: Vec<AttemptResponse> = rows
         .into_iter()
         .map(|row| {
@@ -847,6 +891,7 @@ pub(crate) async fn task_attempt_chains(pool: &sqlx::PgPool, task_id: Uuid) -> s
             finished_at: row.finished_at,
             failure,
             lesson,
+            after_model_limit_wait: row.parent_run_id.and_then(|parent| failure_class_of.get(&parent)).is_some_and(|class| class == "provider_unavailable"),
             events: events.remove(&row.id).unwrap_or_default(),
         }})
         .collect();
@@ -975,5 +1020,27 @@ mod attempt_chain_tests {
         let lesson = chains[0][0].lesson.as_deref().unwrap_or_default();
         assert!(lesson.starts_with("The previous attempt of this task failed (class plan_invalid)."), "{lesson}");
         assert!(chains[0][2].lesson.is_none(), "an attempt without a failure teaches nothing");
+    }
+
+    /// REQ-ACI-029 (task 4.3): the attempt that continues one stopped by its provider's limit is marked as a continuation after
+    /// the wait, and an attempt after any other failure -- or the first one -- is not: a continuation must not read as a retry
+    /// after the attempt's own failure, nor the other way round.
+    #[tokio::test]
+    async fn an_attempt_after_a_provider_limit_is_marked_as_a_continuation_and_no_other_is() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("after-wait-{repo_id}")).bind(format!("/tmp/after-wait-{repo_id}"))
+            .execute(&pool).await.unwrap();
+        let task = PostgresAgentTaskRepository::new(pool.clone()).create(Uuid::new_v4(), repo_id, "after wait", "", metadata::AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let runs = PostgresAgentRunRepository::new(pool.clone());
+        let first = run(&runs, repo_id, task.id, None, Some("provider_unavailable")).await;
+        let continuation = run(&runs, repo_id, task.id, Some(first), Some("test_failed")).await;
+        let retry = run(&runs, repo_id, task.id, Some(continuation), None).await;
+
+        let chains = task_attempt_chains(&pool, task.id).await.unwrap();
+
+        let flags: Vec<(Uuid, bool)> = chains[0].iter().map(|attempt| (attempt.id, attempt.after_model_limit_wait)).collect();
+        assert_eq!(flags, vec![(first, false), (continuation, true), (retry, false)], "only the child of a provider_unavailable attempt is a continuation after the wait");
     }
 }

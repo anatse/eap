@@ -990,9 +990,9 @@ async fn reserve_retry_paused(
         "INSERT INTO managed_job_retry
             (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key,
              profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version,
-             not_before, last_error)
+             not_before, last_error, wait_limit_seconds)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
-                 CASE WHEN $14::bigint IS NULL THEN NULL ELSE now() + ($14::bigint * interval '1 second') END, $15)
+                 CASE WHEN $14::bigint IS NULL THEN NULL ELSE now() + ($14::bigint * interval '1 second') END, $15, $16::integer)
          ON CONFLICT (intent_id, attempt) DO UPDATE SET updated_at = managed_job_retry.updated_at
          RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
                    operation_key, profile_id, profile_version, profile_attempt, escalation_level,
@@ -1000,7 +1000,7 @@ async fn reserve_retry_paused(
     ).bind(intent_id).bind(repo_id.as_uuid()).bind(task_id)
         .bind(attempt).bind(expected_run_id).bind(child_run_id).bind(operation_key).bind(next_profile_id)
         .bind(next_profile_version).bind(next_profile_attempt).bind(next_escalation).bind(root_profile_id)
-        .bind(root_profile_version).bind(pause_seconds).bind(waiting).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        .bind(root_profile_version).bind(pause_seconds).bind(waiting).bind(pause_seconds.map(|_| limit)).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     // REQ-ACI-028 (design §6): a failure that named its reset time pauses the intent's deployment until then. A later
     // pause extends the current one; an earlier one never shortens it. A failure without a reset time pauses nothing.
     let named_reset = provider_failure.as_ref().and_then(|data| data["retry_after_seconds"].as_i64()).is_some_and(|seconds| seconds > 0);
@@ -2413,6 +2413,19 @@ mod managed_retry_tests {
         deployment
     }
 
+    /// Sweeps until the intent has been handed out (by this call or another test's) or `rounds` sweeps gave up. One sweep
+    /// returns at most 100 due intents and every test of this module leaves some behind in the shared database, so a single
+    /// sweep may not reach the intent under test.
+    async fn handed_out_within(pool: &PgPool, intent_id: Uuid, rounds: u32) -> bool {
+        for _ in 0..rounds {
+            let due: Vec<Uuid> = list_due_intents(pool, Uuid::new_v4()).await.unwrap().into_iter().map(|intent| intent.id).collect();
+            if due.contains(&intent_id) || was_leased(pool, intent_id).await {
+                return true;
+            }
+        }
+        false
+    }
+
     async fn was_leased(pool: &PgPool, intent_id: Uuid) -> bool {
         sqlx::query_scalar("SELECT lease_owner IS NOT NULL FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(pool).await.unwrap()
     }
@@ -2444,9 +2457,8 @@ mod managed_retry_tests {
         assert_eq!(task_status, "open", "a held intent leaves its task open");
 
         sqlx::query("UPDATE model_deployment_pause SET lifted_by = 'alice', lifted_at = now() WHERE deployment_catalog_entity_id = $1").bind(deployment).execute(&pool).await.unwrap();
-        let due: Vec<Uuid> = list_due_intents(&pool, Uuid::new_v4()).await.unwrap().into_iter().map(|intent| intent.id).collect();
         // Another test's sweep may have taken it first: a lease on the lifted intent is the same fact as "it was due".
-        assert!(due.contains(&intent_id) || was_leased(&pool, intent_id).await, "once the pause is lifted the same intent is due");
+        assert!(handed_out_within(&pool, intent_id, 10).await, "once the pause is lifted the same intent is due");
     }
 
     /// The pause holds new work only: an intent whose Job already ran is reconciled to its terminal state during a pause.
@@ -2457,9 +2469,70 @@ mod managed_retry_tests {
         let deployment = paused_deployment(&pool).await;
         sqlx::query("UPDATE managed_job_intent SET deployment_catalog_entity_id = $2, lease_owner = NULL, lease_expires_at = NULL WHERE id = $1").bind(intent_id).bind(deployment).execute(&pool).await.unwrap();
 
-        let due: Vec<Uuid> = list_due_intents(&pool, Uuid::new_v4()).await.unwrap().into_iter().map(|intent| intent.id).collect();
-
         // Another test's sweep may have taken it first: a lease is the same fact as "it was due".
-        assert!(due.contains(&intent_id) || was_leased(&pool, intent_id).await, "a job_created intent is not held by the pause");
+        assert!(handed_out_within(&pool, intent_id, 10).await, "a job_created intent is not held by the pause");
+    }
+
+    /// REQ-ACI-029 (task 4.3): a task whose chain waits for the provider's limit says so in its REST and MCP answers --
+    /// the deployment, where the reset came from, when it continues, how much of the allowed wait is spent -- and a task
+    /// that does not wait carries no such field at all (not an empty one, not "0 seconds").
+    #[tokio::test]
+    async fn a_task_that_waits_for_a_limit_says_so_in_its_api_and_one_that_does_not_says_nothing() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, task_id, retry_id, deployment) = waiting_retry_fixture(&pool).await;
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Wait Api", common::OrgSlug::new(format!("wait_api_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let basic = crate::tests::authenticated_as(&pool, "alice").await;
+        let bearer = format!("Bearer {}", auth::pat::create(&pool, "alice", "wait api", None).await.unwrap().token);
+        let app = crate::build_app(state.clone());
+        let get = |uri: String| {
+            let app = app.clone();
+            let basic = basic.clone();
+            async move {
+                let response = app.oneshot(Request::builder().uri(uri).header("authorization", basic).body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+            }
+        };
+        let session = crate::tests::mcp_initialize(&app).await;
+        let mcp_task = |session: String, bearer: String| {
+            let app = app.clone();
+            async move {
+                let answer = crate::tests::mcp_call_tool(&app, &session, Some(&bearer), "list_tasks", serde_json::json!({"repo_id": repo_id.as_uuid(), "status": "in_progress"})).await;
+                answer["result"]["structuredContent"]["tasks"].as_array().unwrap_or_else(|| panic!("{answer}")).iter().find(|task| task["id"] == task_id.to_string()).cloned().expect("the task is listed")
+            }
+        };
+
+        let rest_one = get(format!("/repos/{repo_id}/tasks/{task_id}")).await;
+        let rest_list = get(format!("/repos/{repo_id}/tasks")).await;
+        let rest_listed = rest_list.as_array().unwrap().iter().find(|task| task["id"] == task_id.to_string()).unwrap().clone();
+        let mcp_one = mcp_task(session.clone(), bearer.clone()).await;
+        for (surface, task) in [("REST get", &rest_one), ("REST list", &rest_listed), ("MCP list_tasks", &mcp_one)] {
+            let wait = &task["model_limit_wait"];
+            assert_eq!(wait["limit_source"], "provider_header", "{surface}: {task}");
+            assert_eq!(wait["deployment_id"], deployment.to_string(), "{surface}");
+            assert_eq!(wait["limit_seconds"], 172_800, "{surface}");
+            let waited = wait["waited_seconds"].as_i64().unwrap();
+            assert!((595..=605).contains(&waited), "{surface}: waited {waited} s, the provider asked for 600");
+            let resumes_at = chrono::DateTime::parse_from_rfc3339(wait["resumes_at"].as_str().unwrap()).unwrap();
+            assert!(resumes_at > chrono::Utc::now(), "{surface}: the wait ends in the future");
+        }
+
+        let stored: Option<i32> = sqlx::query_scalar("SELECT wait_limit_seconds FROM managed_job_retry WHERE id = $1").bind(retry_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(stored, Some(172_800), "the reservation stores the limit the chain waits under");
+
+        end_the_wait(&pool, retry_id, deployment).await;
+        let rest_after = get(format!("/repos/{repo_id}/tasks/{task_id}")).await;
+        let mcp_after = mcp_task(session, bearer).await;
+        assert!(rest_after.get("model_limit_wait").is_none(), "a task whose wait is over does not wait: {rest_after}");
+        assert!(mcp_after.get("model_limit_wait").is_none(), "{mcp_after}");
     }
 }

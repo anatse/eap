@@ -21,6 +21,7 @@
 //! (ratified 2026-07-28, see the method's own doc).
 
 pub mod agent_task;
+pub mod model_limit_wait;
 pub mod agent_run;
 pub mod agent_run_path_policy;
 pub mod agent_run_action_budget;

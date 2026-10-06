@@ -7218,6 +7218,24 @@ pub struct AgentTaskOutput {
     /// blocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
+    /// REQ-ACI-029: present only while the task's chain waits for its model provider's limit (`list_tasks`); absent, not
+    /// zero or empty, for a task that does not wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_limit_wait: Option<ModelLimitWaitOutput>,
+}
+
+/// The same fact the REST task response carries as `model_limit_wait`.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ModelLimitWaitOutput {
+    /// Catalog slug of the deployment the chain waits on, when the catalog still has it.
+    pub deployment: Option<String>,
+    pub deployment_id: Option<Uuid>,
+    /// `provider_header`, `provider_body`, `deployment_budget` or `unknown`.
+    pub limit_source: String,
+    /// When the next attempt starts.
+    pub resumes_at: chrono::DateTime<chrono::Utc>,
+    pub waited_seconds: i64,
+    pub limit_seconds: i64,
 }
 
 fn default_task_priority() -> String {
@@ -7666,6 +7684,7 @@ impl From<AgentTask> for AgentTaskOutput {
             merge_request_id: t.merge_request_id,
             skill_tags: t.skill_tags,
             blocked_reason: t.blocked_reason.map(|reason| reason.as_str().to_owned()),
+            model_limit_wait: None,
         }
     }
 }
@@ -12420,7 +12439,18 @@ impl AgentGateway {
             self.agent_tasks.list_for_repo(repo_id, status).await.map_err(Self::map_task_error)?
         };
 
-        Ok(Json(ListTasksOutput { tasks: tasks.into_iter().map(Into::into).collect() }))
+        let waiting: Vec<Uuid> = tasks.iter().filter(|task| task.status == AgentTaskStatus::InProgress).map(|task| task.id).collect();
+        let mut waits = metadata::model_limit_wait::for_tasks(&self.db_pool, &waiting).await.map_err(|e| McpError::internal_error(format!("failed to read model limit waits: {e}"), None))?;
+        let tasks = tasks.into_iter().map(|task| {
+            let id = task.id;
+            let mut output = AgentTaskOutput::from(task);
+            output.model_limit_wait = waits.remove(&id).map(|wait| ModelLimitWaitOutput {
+                deployment: wait.deployment, deployment_id: wait.deployment_id, limit_source: wait.limit_source,
+                resumes_at: wait.resumes_at, waited_seconds: wait.waited_seconds, limit_seconds: wait.limit_seconds,
+            });
+            output
+        }).collect();
+        Ok(Json(ListTasksOutput { tasks }))
     }
 
     /// Atomically moves a task `open -> in_progress`, recording the

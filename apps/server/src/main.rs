@@ -3090,7 +3090,7 @@ mod tests {
     /// `Mcp-Session-Id` the server assigns — every subsequent call in a
     /// session must carry it back, the same handshake a real MCP client
     /// (not just this test) has to do first.
-    async fn mcp_initialize(app: &Router) -> String {
+    pub(crate) async fn mcp_initialize(app: &Router) -> String {
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }
@@ -3120,7 +3120,7 @@ mod tests {
     /// server before writing this test, not assumed) — this pulls the
     /// last `data: {...}` line out and parses *that* as the actual
     /// JSON-RPC message, the same thing a real SSE-aware MCP client does.
-    async fn mcp_call_tool(app: &Router, session_id: &str, auth: Option<&str>, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+    pub(crate) async fn mcp_call_tool(app: &Router, session_id: &str, auth: Option<&str>, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
         let body = serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
         let mut builder = Request::builder()
             .method("POST")
