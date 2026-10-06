@@ -382,6 +382,7 @@
     "attempt_after_wait_title": "Предыдущая попытка остановилась на лимите модели; эта начата после ожидания, а не после неудачи своей работы",
     "refresh": "Обновить",
     "kind_filter": "Тип задачи",
+    "kind_without_explore": "Все, кроме Explore ({{count}})",
     "kind_all": "Все типы ({{count}})",
     "kinds": {
       "explore": "Explore ({{count}})",
