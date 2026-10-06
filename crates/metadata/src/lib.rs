@@ -21,6 +21,7 @@
 //! (ratified 2026-07-28, see the method's own doc).
 
 pub mod agent_task;
+pub mod dispatch_wait;
 pub mod model_limit_wait;
 pub mod agent_run;
 pub mod agent_run_path_policy;
@@ -63,7 +64,7 @@ use sqlx::PgPool;
 use std::fmt;
 use uuid::Uuid;
 
-pub use agent_task::{cancel_pending_retries, AgentTask, AgentTaskBlockedReason, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, PostgresAgentTaskRepository};
+pub use agent_task::{cancel_pending_retries, validate_start_not_before, MAX_START_DELAY_DAYS, AgentTask, AgentTaskBlockedReason, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, PostgresAgentTaskRepository};
 pub use agent_run::{AgentRun, AgentRunFailure, AgentRunRepository, AgentRunStatus, AgentRunUsageReport, NewAgentRun, PostgresAgentRunRepository};
 pub use agent_run::{DeploymentTokenBudgetSnapshot, DeploymentTokenUsageEvent, NewDeploymentTokenUsageAdmission, NewDeploymentTokenUsageEvent};
 pub use agent_run::{DeploymentDiagnosticUsageEvent, NewDeploymentDiagnosticUsageReservation};

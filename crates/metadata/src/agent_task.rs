@@ -158,7 +158,13 @@ pub struct AgentTask {
     /// Present exactly when `status` is `blocked` (a database CHECK holds
     /// the two together).
     pub blocked_reason: Option<AgentTaskBlockedReason>,
+    /// scheduled-task-start (REQ-STS-001): the task may start no earlier than this. While it is ahead the task is not
+    /// dispatched and `claim` refuses it. `None` -- start at once.
+    pub start_not_before: Option<DateTime<Utc>>,
 }
+
+/// How far ahead a start time may be set (REQ-STS-001): a typo in the year must not hide a task for good.
+pub const MAX_START_DELAY_DAYS: i64 = 30;
 
 #[async_trait]
 pub trait AgentTaskRepository: Send + Sync {
@@ -183,6 +189,29 @@ pub trait AgentTaskRepository: Send + Sync {
         // content is never validated at any layer (decided in interview).
         skill_tags: &[String],
     ) -> Result<AgentTask>;
+
+    /// [`Self::create`] with a start time (REQ-STS-001), in the one INSERT, so that no claim can slip in between the task and its
+    /// time. `start_not_before` is checked by [`validate_start_not_before`] first.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_with_start(
+        &self,
+        id: Uuid,
+        repo_id: RepoId,
+        title: &str,
+        description: &str,
+        priority: AgentTaskPriority,
+        author_subject: &str,
+        merge_request_id: Option<Uuid>,
+        repository_change_id: Option<Uuid>,
+        skill_tags: &[String],
+        start_not_before: Option<DateTime<Utc>>,
+    ) -> Result<AgentTask>;
+
+    /// Sets (`Some`) or clears (`None`) the start time of a task that has no run under way (REQ-STS-002). A task that is done
+    /// or cancelled, or one with a live run -- a run `created` or `running`, or an intent being leased or already holding a
+    /// run -- answers `Conflict` and is not changed. The waiting intent of the task takes the new time in the same
+    /// transaction, so clearing it makes the task due at the next sweep, not at the next event.
+    async fn set_start_not_before(&self, id: Uuid, start_not_before: Option<DateTime<Utc>>) -> Result<AgentTask>;
 
     /// Create the single active task that represents all currently-open
     /// review feedback for one merge request. The partial unique index is
@@ -410,6 +439,7 @@ struct Row {
     merge_request_id: Option<Uuid>,
     skill_tags: Vec<String>,
     blocked_reason: Option<String>,
+    start_not_before: Option<DateTime<Utc>>,
 }
 
 fn row_to_task(row: Row) -> Result<AgentTask> {
@@ -431,11 +461,12 @@ fn row_to_task(row: Row) -> Result<AgentTask> {
         merge_request_id: row.merge_request_id,
         skill_tags: row.skill_tags,
         blocked_reason: row.blocked_reason.as_deref().map(AgentTaskBlockedReason::parse).transpose()?,
+        start_not_before: row.start_not_before,
     })
 }
 
 const TASK_COLUMNS: &str =
-    "id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id, skill_tags, blocked_reason";
+    "id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id, skill_tags, blocked_reason, start_not_before";
 
 /// Qualifies every column with a table alias, so `TASK_COLUMNS` can be
 /// reused in the joined reads without `id`/`status`/`created_at` turning
@@ -516,6 +547,20 @@ async fn try_open_if_unblocked(pool: &PgPool, blocked: Uuid) -> Result<Option<Ag
 /// claimed by someone other than `actor`? Mirrors
 /// `merge_request::not_found_or_conflict`'s own reasoning, extended with
 /// the claimant check the other two state-changing calls here also need.
+/// The task's start time when it is still ahead, else `None`. Diagnostic for a refused claim, never a gate.
+async fn task_start_in_the_future(pool: &PgPool, id: Uuid) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar::<_, Option<DateTime<Utc>>>("SELECT start_not_before FROM agent_task WHERE id = $1 AND start_not_before > now()")
+        .bind(id).fetch_optional(pool).await.ok().flatten().flatten()
+}
+
+/// REQ-STS-001: a start time may be at most [`MAX_START_DELAY_DAYS`] ahead. A time in the past is allowed and means "now".
+pub fn validate_start_not_before(at: DateTime<Utc>, now: DateTime<Utc>) -> Result<()> {
+    if at > now + chrono::Duration::days(MAX_START_DELAY_DAYS) {
+        return Err(Error::InvalidInput(format!("start_not_before must be within {MAX_START_DELAY_DAYS} days from now")));
+    }
+    Ok(())
+}
+
 async fn claim_conflict_reason(pool: &PgPool, id: Uuid, actor: &str, action: &str) -> Error {
     let row: sqlx::Result<Option<(String, Option<String>)>> =
         sqlx::query_as("SELECT status, claimed_by FROM agent_task WHERE id = $1").bind(id).fetch_optional(pool).await;
@@ -530,6 +575,11 @@ async fn claim_conflict_reason(pool: &PgPool, id: Uuid, actor: &str, action: &st
         // `blocked` -- and to the caller they are the same situation, so
         // they get the same answer rather than one useful message and
         // one "wrong state" that names no state worth acting on.
+        // scheduled-task-start (REQ-STS-001): a task whose start time is ahead says when it may start.
+        Ok(Some((status, _))) if status == "open" && task_start_in_the_future(pool, id).await.is_some() => {
+            let at = task_start_in_the_future(pool, id).await.map_or_else(String::new, |at| at.format("%Y-%m-%d %H:%M").to_string());
+            Error::Conflict(format!("agent task {id} may not start before {at} UTC"))
+        }
         Ok(Some((status, _))) if status == "open" || status == "blocked" => {
             let blockers = unfinished_blocker_count(pool, id).await;
             if blockers > 0 {
@@ -558,8 +608,27 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         repository_change_id: Option<Uuid>,
         skill_tags: &[String],
     ) -> Result<AgentTask> {
-        let query = format!("INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject, merge_request_id, repository_change_id, skill_tags) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+        self.create_with_start(id, repo_id, title, description, priority, author_subject, merge_request_id, repository_change_id, skill_tags, None).await
+    }
+
+    async fn create_with_start(
+        &self,
+        id: Uuid,
+        repo_id: RepoId,
+        title: &str,
+        description: &str,
+        priority: AgentTaskPriority,
+        author_subject: &str,
+        merge_request_id: Option<Uuid>,
+        repository_change_id: Option<Uuid>,
+        skill_tags: &[String],
+        start_not_before: Option<DateTime<Utc>>,
+    ) -> Result<AgentTask> {
+        if let Some(at) = start_not_before {
+            validate_start_not_before(at, Utc::now())?;
+        }
+        let query = format!("INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject, merge_request_id, repository_change_id, skill_tags, start_not_before) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              RETURNING {TASK_COLUMNS}");
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(id)
@@ -571,9 +640,42 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             .bind(merge_request_id)
             .bind(repository_change_id)
             .bind(skill_tags)
+            .bind(start_not_before)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
+        row_to_task(row)
+    }
+
+    async fn set_start_not_before(&self, id: Uuid, start_not_before: Option<DateTime<Utc>>) -> Result<AgentTask> {
+        if let Some(at) = start_not_before {
+            validate_start_not_before(at, Utc::now())?;
+        }
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        // The row is locked for the check and the write: a claim or a dispatch cannot start a run between them.
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1 FOR UPDATE")
+            .bind(id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let Some(status) = status else { return Err(Error::NotFound(format!("agent task {id}"))); };
+        if matches!(status.as_str(), "done" | "cancelled") {
+            return Err(Error::Conflict(format!("agent task {id} is {status}; its start time can no longer change")));
+        }
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM agent_run run WHERE run.agent_task_id = $1 AND run.status IN ('created', 'running'))
+                 OR EXISTS (SELECT 1 FROM managed_job_intent intent LEFT JOIN agent_run run ON run.id = intent.run_id
+                             WHERE intent.task_id = $1
+                               AND (intent.state = 'run_created'
+                                    OR (intent.state = 'job_created' AND run.status IN ('created', 'running'))
+                                    OR (intent.state = 'pending' AND intent.lease_expires_at > now())))",
+        ).bind(id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        if live {
+            return Err(Error::Conflict(format!("agent task {id} has a run under way; its start time cannot change now")));
+        }
+        let query = format!("UPDATE agent_task SET start_not_before = $2, updated_at = now() WHERE id = $1 RETURNING {TASK_COLUMNS}");
+        let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).bind(start_not_before)
+            .fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        sqlx::query("UPDATE managed_job_intent SET start_not_before = $2, updated_at = now() WHERE task_id = $1 AND state IN ('pending', 'waiting_budget')")
+            .bind(id).bind(start_not_before).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         row_to_task(row)
     }
 
@@ -736,6 +838,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         let query = format!("UPDATE agent_task SET status = 'in_progress', claimed_by = $2, claimed_at = now(), updated_at = now() \
              WHERE id = $1 AND status = 'open' AND {unblocked} \
                AND (task_kind <> 'review_follow_up' OR author_subject = $2) \
+               AND (start_not_before IS NULL OR start_not_before <= now()) \
              RETURNING {TASK_COLUMNS}");
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {

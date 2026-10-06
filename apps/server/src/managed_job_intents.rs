@@ -2956,4 +2956,125 @@ mod managed_retry_tests {
 
         assert!(handed_out_within(&pool, intent_id, 10).await, "a finished job_created intent is reconciled whatever its task became");
     }
+
+    // ---- scheduled-task-start 2.1: the start time and what a task waits for, in REST and MCP ------------------------------------
+
+    /// A repository inside an organization where "alice" is an owner, and the app, so that a test can call the REST routes and the
+    /// MCP tools as a person. Returns the authorization header for REST and the bearer token for MCP.
+    async fn alice_app(pool: &PgPool, state: &crate::state::AppState, repo_id: RepoId) -> (axum::Router, String, String) {
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Sts Api", common::OrgSlug::new(format!("sts_api_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(pool).await.unwrap();
+        crate::tests::bind_and_invalidate(state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let basic = crate::tests::authenticated_as(pool, "alice").await;
+        let bearer = format!("Bearer {}", auth::pat::create(pool, "alice", "sts api", None).await.unwrap().token);
+        (crate::build_app(state.clone()), basic, bearer)
+    }
+
+    async fn rest(app: &axum::Router, basic: &str, method: &str, uri: String, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let mut builder = Request::builder().method(method).uri(uri).header("authorization", basic);
+        let payload = match body {
+            Some(value) => { builder = builder.header("content-type", "application/json"); Body::from(value.to_string()) }
+            None => Body::empty(),
+        };
+        let response = app.clone().oneshot(builder.body(payload).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).to_string())))
+    }
+
+    /// REQ-STS-001, REQ-STS-002: a task created with a start time carries it, cannot be claimed before it (the answer names the
+    /// time), takes a new time or none while no run is under way and not while one is, and refuses a time beyond 30 days.
+    /// The waiting intent follows the task's time at once, so clearing it makes the task due at the next sweep.
+    #[tokio::test]
+    async fn a_task_with_a_start_time_is_held_back_and_released_by_clearing_it() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)").bind(repo_id.as_uuid()).bind(format!("sts-api-{repo_id}")).bind(format!("/tmp/sts-api-{repo_id}")).execute(&pool).await.unwrap();
+        let (app, basic, bearer) = alice_app(&pool, &state, repo_id).await;
+        let session = crate::tests::mcp_initialize(&app).await;
+        let in_hours = |hours: i64| (chrono::Utc::now() + chrono::Duration::hours(hours)).to_rfc3339();
+
+        let (status, created) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/tasks"), Some(serde_json::json!({"title": "at night", "start_not_before": in_hours(6)}))).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+        assert!(created["start_not_before"].is_string(), "the response carries the time: {created}");
+        assert_eq!((created["dispatch_wait"]["kind"].as_str(), created["dispatch_wait"]["reason"].as_str()), (Some("scheduled"), Some("start_time")), "{created}");
+
+        let (status, refused) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/tasks/{task_id}/claim"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert!(refused.as_str().is_some_and(|text| text.contains("may not start before")), "the refusal names the time: {refused}");
+
+        let listed = crate::tests::mcp_call_tool(&app, &session, Some(&bearer), "list_open_tasks", serde_json::json!({"repo_id": repo_id.as_uuid()})).await;
+        let mcp = listed["result"]["structuredContent"]["tasks"].as_array().unwrap().iter().find(|task| task["id"] == task_id.to_string()).cloned().expect("listed over MCP");
+        assert!(mcp["start_not_before"].is_string() && mcp["dispatch_wait"]["kind"] == "scheduled", "MCP carries the time and the wait: {mcp}");
+        let by_mcp = crate::tests::mcp_call_tool(&app, &session, Some(&bearer), "create_task", serde_json::json!({"repo_id": repo_id.as_uuid(), "title": "by an agent", "start_not_before": in_hours(3)})).await;
+        assert!(by_mcp["result"]["structuredContent"]["start_not_before"].is_string(), "an agent can queue a task for later: {by_mcp}");
+
+        let (status, _) = rest(&app, &basic, "PATCH", format!("/repos/{repo_id}/tasks/{task_id}"), Some(serde_json::json!({"start_not_before": in_hours(24 * 40)}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "more than 30 days ahead is refused");
+        let (status, moved) = rest(&app, &basic, "PATCH", format!("/repos/{repo_id}/tasks/{task_id}"), Some(serde_json::json!({"start_not_before": in_hours(2)}))).await;
+        assert_eq!(status, StatusCode::OK, "{moved}");
+
+        // The intent reserved for it takes the time, and follows the task when it changes.
+        let (status, _) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/managed-job-intents"), Some(serde_json::json!({"dedup_key": "sts-api", "task_id": task_id, "profile_id": "p", "profile_version": 1, "max_concurrency": 3}))).await;
+        assert!(status.is_success());
+        let (status, cleared) = rest(&app, &basic, "PATCH", format!("/repos/{repo_id}/tasks/{task_id}"), Some(serde_json::json!({"start_not_before": null}))).await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        // With its time gone the task no longer waits for it; its reserved intent still waits for the next sweep, which the answer
+        // calls "queued", never "scheduled".
+        assert!(cleared.get("start_not_before").is_none(), "no time: {cleared}");
+        assert_ne!(cleared["dispatch_wait"]["kind"].as_str(), Some("scheduled"), "{cleared}");
+        let intent_time: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar("SELECT start_not_before FROM managed_job_intent WHERE task_id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+        assert!(intent_time.is_none(), "clearing the task's time clears its intent's: it is due at the next sweep");
+
+        // With a run under way the time cannot change, and nothing is changed.
+        sqlx::query("UPDATE managed_job_intent SET state = 'run_created' WHERE task_id = $1").bind(task_id).execute(&pool).await.unwrap();
+        let (status, busy) = rest(&app, &basic, "PATCH", format!("/repos/{repo_id}/tasks/{task_id}"), Some(serde_json::json!({"start_not_before": in_hours(5), "title": "must not apply"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{busy}");
+        let (title, time): (String, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as("SELECT title, start_not_before FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!((title.as_str(), time), ("at night", None), "a refused request changes nothing, the title included");
+        sqlx::query("UPDATE managed_job_intent SET state = 'blocked' WHERE task_id = $1").bind(task_id).execute(&pool).await.unwrap();
+
+        let (status, claimed) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/tasks/{task_id}/claim"), None).await;
+        assert_eq!(status, StatusCode::OK, "with no time the task is claimable: {claimed}");
+    }
+
+    /// REQ-STS-005: an open task whose time has come says why it still waits -- its profile has no slot, its deployment's limit is
+    /// shut, its execution is paused -- and a task that waits for nothing says nothing.
+    #[tokio::test]
+    async fn an_open_task_says_what_it_waits_for_and_a_task_that_waits_for_nothing_says_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, None), (AgentTaskPriority::Normal, None)]).await;
+        let (app, basic, _bearer) = alice_app(&pool, &state, queue.repo_id).await;
+        let wait_of = |task_id: Uuid| {
+            let (app, basic, repo_id) = (app.clone(), basic.clone(), queue.repo_id);
+            async move { rest(&app, &basic, "GET", format!("/repos/{repo_id}/tasks/{task_id}"), None).await.1 }
+        };
+
+        let leased = queue.sweep_and_leased().await;
+        assert_eq!(leased, vec![queue.ids[0]], "the first of the queue holds the only slot");
+        let first = wait_of(queue.tasks[0]).await;
+        let second = wait_of(queue.tasks[1]).await;
+        assert!(first.get("dispatch_wait").is_none(), "the task being dispatched waits for nothing: {first}");
+        assert_eq!((second["dispatch_wait"]["kind"].as_str(), second["dispatch_wait"]["reason"].as_str()), (Some("queued"), Some("profile_slot")), "{second}");
+
+        let deployment = Uuid::new_v4();
+        sqlx::query("INSERT INTO model_deployment_pause (deployment_catalog_entity_id, paused_until, limit_source) VALUES ($1, now() + interval '1 hour', 'provider_header')").bind(deployment).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE managed_job_intent SET deployment_catalog_entity_id = $2 WHERE id = $1").bind(queue.ids[1]).bind(deployment).execute(&pool).await.unwrap();
+        let paused = wait_of(queue.tasks[1]).await;
+        assert_eq!((paused["dispatch_wait"]["reason"].as_str(), paused["dispatch_wait"]["until"].is_string()), (Some("deployment_paused"), true), "{paused}");
+
+        sqlx::query("UPDATE managed_job_intent SET deployment_catalog_entity_id = NULL WHERE id = $1").bind(queue.ids[1]).execute(&pool).await.unwrap();
+        execution_for(&pool, queue.repo_id, queue.tasks[1], "paused").await;
+        let held = wait_of(queue.tasks[1]).await;
+        assert_eq!(held["dispatch_wait"]["reason"].as_str(), Some("execution_paused"), "{held}");
+    }
 }

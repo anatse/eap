@@ -7229,6 +7229,23 @@ pub struct AgentTaskOutput {
     /// zero or empty, for a task that does not wait.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_limit_wait: Option<ModelLimitWaitOutput>,
+    /// REQ-STS-001: the task may start no earlier than this. Absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_not_before: Option<chrono::DateTime<chrono::Utc>>,
+    /// REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it
+    /// waits for nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch_wait: Option<DispatchWaitOutput>,
+}
+
+/// What an open task waits for before an agent starts it (the same fact REST carries as `dispatch_wait`).
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DispatchWaitOutput {
+    /// `scheduled` or `queued`.
+    pub kind: String,
+    /// `start_time`, `profile_slot`, `deployment_paused`, `execution_paused` or `token_budget`.
+    pub reason: String,
+    pub until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// The same fact the REST task response carries as `model_limit_wait`.
@@ -7279,6 +7296,10 @@ pub struct CreateTaskParams {
     /// `validate_skill_tags`, never the content.
     #[serde(default)]
     pub skill_tags: Vec<String>,
+    /// REQ-STS-001: the task may start no earlier than this (RFC 3339, at most 30 days ahead); an agent can queue a task for the
+    /// night. Until then it is not dispatched and `claim_task` answers with the time. Omit to start at once.
+    #[serde(default)]
+    pub start_not_before: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
@@ -7692,6 +7713,8 @@ impl From<AgentTask> for AgentTaskOutput {
             skill_tags: t.skill_tags,
             blocked_reason: t.blocked_reason.map(|reason| reason.as_str().to_owned()),
             model_limit_wait: None,
+            start_not_before: t.start_not_before,
+            dispatch_wait: None,
         }
     }
 }
@@ -12403,7 +12426,7 @@ impl AgentGateway {
 
         let task = self
             .agent_tasks
-            .create(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject, params.merge_request_id, params.repository_change_id, &params.skill_tags)
+            .create_with_start(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject, params.merge_request_id, params.repository_change_id, &params.skill_tags, params.start_not_before)
             .await
             .map_err(Self::map_task_error)?;
         self.publish_task_status_changed(&task, "created").await;
@@ -12419,7 +12442,7 @@ impl AgentGateway {
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_open_tasks", path: None, resource_ref: "" }).await?;
 
         let tasks = self.agent_tasks.list_for_repo(repo_id, Some(AgentTaskStatus::Open)).await.map_err(Self::map_task_error)?;
-        Ok(Json(ListTasksOutput { tasks: tasks.into_iter().map(Into::into).collect() }))
+        Ok(Json(ListTasksOutput { tasks: self.with_dispatch_waits(tasks).await? }))
     }
 
     /// List tasks using the same repository, merge-request, and status selectors as REST.
@@ -12448,9 +12471,12 @@ impl AgentGateway {
 
         let waiting: Vec<Uuid> = tasks.iter().filter(|task| task.status == AgentTaskStatus::InProgress).map(|task| task.id).collect();
         let mut waits = metadata::model_limit_wait::for_tasks(&self.db_pool, &waiting).await.map_err(|e| McpError::internal_error(format!("failed to read model limit waits: {e}"), None))?;
+        let open: Vec<Uuid> = tasks.iter().filter(|task| task.status == AgentTaskStatus::Open).map(|task| task.id).collect();
+        let mut dispatch_waits = metadata::dispatch_wait::for_tasks(&self.db_pool, &open).await.map_err(|e| McpError::internal_error(format!("failed to read dispatch waits: {e}"), None))?;
         let tasks = tasks.into_iter().map(|task| {
             let id = task.id;
             let mut output = AgentTaskOutput::from(task);
+            output.dispatch_wait = dispatch_waits.remove(&id).map(|wait| DispatchWaitOutput { kind: wait.kind.to_owned(), reason: wait.reason.to_owned(), until: wait.until });
             output.model_limit_wait = waits.remove(&id).map(|wait| ModelLimitWaitOutput {
                 deployment: wait.deployment, deployment_id: wait.deployment_id, limit_source: wait.limit_source,
                 resumes_at: wait.resumes_at, waited_seconds: wait.waited_seconds, limit_seconds: wait.limit_seconds,
@@ -12458,6 +12484,18 @@ impl AgentGateway {
             output
         }).collect();
         Ok(Json(ListTasksOutput { tasks }))
+    }
+
+    /// The tasks as output, `open` ones with what they wait for (REQ-STS-005).
+    async fn with_dispatch_waits(&self, tasks: Vec<AgentTask>) -> Result<Vec<AgentTaskOutput>, McpError> {
+        let open: Vec<Uuid> = tasks.iter().filter(|task| task.status == AgentTaskStatus::Open).map(|task| task.id).collect();
+        let mut waits = metadata::dispatch_wait::for_tasks(&self.db_pool, &open).await.map_err(|e| McpError::internal_error(format!("failed to read dispatch waits: {e}"), None))?;
+        Ok(tasks.into_iter().map(|task| {
+            let id = task.id;
+            let mut output = AgentTaskOutput::from(task);
+            output.dispatch_wait = waits.remove(&id).map(|wait| DispatchWaitOutput { kind: wait.kind.to_owned(), reason: wait.reason.to_owned(), until: wait.until });
+            output
+        }).collect())
     }
 
     /// Atomically moves a task `open -> in_progress`, recording the
