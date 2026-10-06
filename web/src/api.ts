@@ -1360,8 +1360,12 @@ export const reopenTask = (repoId: string, taskId: string) => taskAction(repoId,
 
 /// REQ-ACI-029: "continue now" for a task whose chain waits for a model limit -- its waiting retries become due at once and
 /// the pause of their deployment is lifted. A person only: an agent token gets 403. No attempt is spent.
+///
+/// `409` is not a failure here: it says the task does not wait (any more) -- the wait ended by itself between the page's last
+/// read and the click -- so the result is "nothing resumed" and the caller refreshes.
 export async function resumeWait(repoId: string, taskId: string): Promise<{ retries_resumed: number; pauses_lifted: number }> {
   const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/resume-wait`, "POST", {});
+  if (res.status === 409) return { retries_resumed: 0, pauses_lifted: 0 };
   await expectOk(res, "POST task resume-wait");
   return (await res.json()) as { retries_resumed: number; pauses_lifted: number };
 }
