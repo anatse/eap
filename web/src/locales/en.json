@@ -368,6 +368,18 @@
     "agent_run": "Agent run",
     "agent_run_pending": "Waiting for dispatch",
     "open_agent_run": "Open agent run",
+    "wait_line": "Waiting for the model limit on {{deployment}} until {{at}} UTC, {{waited}} of {{limit}} waited",
+    "wait_hours": "{{n}} h",
+    "wait_minutes": "{{n}} min",
+    "wait_continue_now": "Continue now",
+    "wait_source": {
+      "provider_header": "The reset time came from the provider's response header",
+      "provider_body": "The reset time came from the provider's response body",
+      "deployment_budget": "Deployment token budget: the platform named the reset time",
+      "unknown": "The provider named no reset time; the task waits on the retry schedule"
+    },
+    "attempt_after_wait": "continuation after the wait",
+    "attempt_after_wait_title": "The previous attempt stopped at the model limit; this one started after the wait, not after a failure of its own work",
     "attempts_badge": "Attempts",
     "attempts_title": "Attempts of this task, in order",
     "attempts_load_error": "Could not load the attempts",

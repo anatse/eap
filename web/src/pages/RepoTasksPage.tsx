@@ -6,6 +6,7 @@ import {
   type AgentTaskInfo,
   type AgentRunInfo,
   type DependencyTaskInfo,
+  type ModelLimitWait,
   type TaskAttempt,
   cancelTask,
   claimTask,
@@ -19,6 +20,7 @@ import {
   listTasks,
   releaseTask,
   reopenTask,
+  resumeWait,
   updateTask,
 } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -325,6 +327,24 @@ export function RepoTasksPage() {
                     {latestRunByTask.has(task.id) && <AttemptsBadge repoId={repoId} taskId={task.id} />}
                   </div>
                   {task.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p>}
+                  {task.model_limit_wait && (
+                    <ModelLimitWaitLine
+                      wait={task.model_limit_wait}
+                      pending={pending === task.id}
+                      onContinue={async () => {
+                        setError(null);
+                        setPending(task.id);
+                        try {
+                          await resumeWait(repoId, task.id);
+                          await load();
+                        } catch (e) {
+                          setError(String(e));
+                        } finally {
+                          setPending(null);
+                        }
+                      }}
+                    />
+                  )}
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
                   {task.status === "open" && (
@@ -376,6 +396,34 @@ export function RepoTasksPage() {
 
       <CreateTaskDialog repoId={repoId} open={createOpen} onOpenChange={setCreateOpen} onCreated={load} />
       {editing && <EditTaskDialog repoId={repoId} task={editing} onOpenChange={(open) => !open && setEditing(null)} onUpdated={load} />}
+    </div>
+  );
+}
+
+/// "Ждёт лимит модели": the one line a waiting task shows, with the way to stop waiting. Hours when the figure is an hour or
+/// more, minutes below it, so a wait of a few minutes does not read as "0 ч".
+function formatWaitSpan(t: (key: string, options?: Record<string, unknown>) => string, seconds: number): string {
+  if (seconds >= 3600) return t("repo_tasks_page.wait_hours", { n: Math.round((seconds / 3600) * 10) / 10 });
+  return t("repo_tasks_page.wait_minutes", { n: Math.max(1, Math.round(seconds / 60)) });
+}
+
+function ModelLimitWaitLine({ wait, pending, onContinue }: { wait: ModelLimitWait; pending: boolean; onContinue: () => void }) {
+  const { t } = useTranslation();
+  const at = new Date(wait.resumes_at).toISOString().slice(11, 16);
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-2 text-sm" role="status">
+      <Badge variant="outline" className="gap-1 border-amber-500 text-amber-700" title={t(`repo_tasks_page.wait_source.${wait.limit_source}`, t("repo_tasks_page.wait_source.unknown"))}>
+        <Loader2 className="size-3" />
+        {t("repo_tasks_page.wait_line", {
+          deployment: wait.deployment ?? wait.deployment_id ?? "?",
+          at,
+          waited: formatWaitSpan(t, wait.waited_seconds),
+          limit: formatWaitSpan(t, wait.limit_seconds),
+        })}
+      </Badge>
+      <Button variant="outline" size="sm" disabled={pending} onClick={onContinue}>
+        {t("repo_tasks_page.wait_continue_now")}
+      </Button>
     </div>
   );
 }
@@ -483,6 +531,7 @@ function AttemptsBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
                       <Badge variant={attempt.status === "failed" || attempt.status === "timed_out" ? "destructive" : "secondary"}>{t(`agent_activity_page.statuses.${attempt.status}`, attempt.status)}</Badge>
                       {attempt.outcome && <span className="font-mono">{attempt.outcome}</span>}
                       {attempt.failure && <Badge variant="outline" className="font-mono" title={JSON.stringify(attempt.failure.data)}>{attempt.failure.class}</Badge>}
+                      {attempt.after_model_limit_wait && <Badge variant="outline" title={t("repo_tasks_page.attempt_after_wait_title")}>{t("repo_tasks_page.attempt_after_wait")}</Badge>}
                       <Link className="ml-auto underline" to={`/repos/${repoId}/agent-activity?run=${encodeURIComponent(attempt.id)}`}>{t("repo_tasks_page.open_agent_run")}</Link>
                     </div>
                     <div className="text-muted-foreground">

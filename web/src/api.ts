@@ -1233,6 +1233,22 @@ export interface AgentTaskInfo {
   /// chain stopped because the task is too large for one attempt; only a
   /// person returns it to the queue (`reopenTask`) or cancels it.
   blocked_reason?: "dependencies" | "clarification" | "decomposition";
+  /// REQ-ACI-029: present only while the task's chain waits for its model provider's limit. Absent -- not zero --
+  /// for a task that does not wait.
+  model_limit_wait?: ModelLimitWait;
+}
+
+/// What a waiting task shows: where it waits, why the time is what it is, and how much of the allowed wait is spent.
+export interface ModelLimitWait {
+  /// Catalog slug of the deployment; absent when the catalog no longer has it.
+  deployment: string | null;
+  deployment_id: string | null;
+  /// `provider_header`, `provider_body`, `deployment_budget` or `unknown` (the failure named no reset time).
+  limit_source: string;
+  /// When the next attempt starts.
+  resumes_at: string;
+  waited_seconds: number;
+  limit_seconds: number;
 }
 
 export interface AgentTaskOpenSpecLinkage {
@@ -1313,6 +1329,8 @@ export interface TaskAttempt {
   created_at: string;
   finished_at: string | null;
   failure: { class: string; data: unknown } | null;
+  /// REQ-ACI-029: this attempt continues one stopped by its provider's limit, not a retry after its own failure.
+  after_model_limit_wait: boolean;
   /// What the next attempt was told about this one, in the worker's own wording.
   lesson: string | null;
   /// The milestones the worker recorded for this attempt, in order (task 5.1): stages, plan, skill variant, advisor.
@@ -1339,6 +1357,14 @@ export const completeTask = (repoId: string, taskId: string) => taskAction(repoI
 export const cancelTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "cancel");
 /// REQ-ACI-017: a person returns a task stopped for decomposition or clarification to the queue; agent tokens are refused.
 export const reopenTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "reopen");
+
+/// REQ-ACI-029: "continue now" for a task whose chain waits for a model limit -- its waiting retries become due at once and
+/// the pause of their deployment is lifted. A person only: an agent token gets 403. No attempt is spent.
+export async function resumeWait(repoId: string, taskId: string): Promise<{ retries_resumed: number; pauses_lifted: number }> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/resume-wait`, "POST", {});
+  await expectOk(res, "POST task resume-wait");
+  return (await res.json()) as { retries_resumed: number; pauses_lifted: number };
+}
 
 /// agent-task-orchestration task 1.3 (REQ-AEP-004): a blocker or
 /// dependent task -- deliberately narrower than `AgentTaskInfo`, just
