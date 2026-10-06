@@ -49,6 +49,8 @@ git_import_resolves_versioned_agent_bindings_in_the_repository_catalog
 - Фильтр product_process_ на настоящей отдельной БД: 6/6, включая REST/MCP.
 - Focused Git importer test после восстановления и дополнения proof v1: 1/1.
 - `cargo check -p server --tests`: успешно.
+- `cargo clippy -p spec -p server --tests --no-deps -- -D warnings`: успешно;
+  новый Default приведён к derive с явным observation как default variant.
 - `npm run build --prefix web`: успешно, включая tsc и Vite.
 - `git diff --check`: успешно.
 

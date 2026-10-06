@@ -49,17 +49,12 @@ pub struct ProductProcessStage {
 
 /// V1 definitions and their pinned executions remain observational. V2 opts
 /// into controller ownership explicitly at publication time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProductProcessExecutionMode {
+    #[default]
     Observation,
     ControllerDriven,
-}
-
-impl Default for ProductProcessExecutionMode {
-    fn default() -> Self {
-        Self::Observation
-    }
 }
 
 /// A pinned reference to an existing, versioned skill-set catalog entity.
