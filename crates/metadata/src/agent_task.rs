@@ -333,6 +333,42 @@ pub trait AgentTaskRepository: Send + Sync {
     async fn unblock_dependents(&self, blocking: Uuid) -> Result<Vec<AgentTask>>;
 }
 
+/// REQ-ACI-029: cancels the retries the given tasks' chains still hold -- waiting, or reserved without a Job -- and the
+/// runs created under them, revoking those runs' grants. Runs inside the caller's transaction, so the controller's due
+/// list never sees a half-cancelled chain. Shared by [`AgentTaskRepository::cancel`] and the product-process
+/// cancellation acknowledgement in the `spec` crate, which cancels its tasks without going through `cancel`.
+/// A run past `created` has a Job or a worker behind it and is left alone.
+pub async fn cancel_pending_retries(conn: &mut sqlx::PgConnection, task_ids: &[Uuid]) -> Result<()> {
+    let child_runs: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE managed_job_retry SET state = 'cancelled', updated_at = now()
+          WHERE task_id = ANY($1) AND state IN ('reserved', 'run_created')
+      RETURNING child_run_id",
+    )
+    .bind(task_ids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| Error::Other(e.to_string()))?;
+    if child_runs.is_empty() {
+        return Ok(());
+    }
+    let grants: Vec<Option<Uuid>> = sqlx::query_scalar(
+        "UPDATE agent_run SET status = 'cancelled', outcome = 'cancelled', finished_at = now(), updated_at = now()
+          WHERE id = ANY($1) AND status = 'created'
+      RETURNING grant_id",
+    )
+    .bind(&child_runs)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| Error::Other(e.to_string()))?;
+    let grants: Vec<Uuid> = grants.into_iter().flatten().collect();
+    sqlx::query("UPDATE personal_access_token SET revoked_at = now() WHERE id = ANY($1) AND revoked_at IS NULL")
+        .bind(&grants)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+    Ok(())
+}
+
 pub struct PostgresAgentTaskRepository {
     pool: PgPool,
 }
@@ -803,32 +839,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             // state-conflict message, actor unused.
             return Err(claim_conflict_reason(&self.pool, id, "", "be cancelled").await);
         };
-        let child_runs: Vec<Uuid> = sqlx::query_scalar(
-            "UPDATE managed_job_retry SET state = 'cancelled', updated_at = now()
-              WHERE task_id = $1 AND state IN ('reserved', 'run_created')
-          RETURNING child_run_id",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| Error::Other(e.to_string()))?;
-        if !child_runs.is_empty() {
-            let grants: Vec<Option<Uuid>> = sqlx::query_scalar(
-                "UPDATE agent_run SET status = 'cancelled', outcome = 'cancelled', finished_at = now(), updated_at = now()
-                  WHERE id = ANY($1) AND status = 'created'
-              RETURNING grant_id",
-            )
-            .bind(&child_runs)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| Error::Other(e.to_string()))?;
-            let grants: Vec<Uuid> = grants.into_iter().flatten().collect();
-            sqlx::query("UPDATE personal_access_token SET revoked_at = now() WHERE id = ANY($1) AND revoked_at IS NULL")
-                .bind(&grants)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| Error::Other(e.to_string()))?;
-        }
+        cancel_pending_retries(&mut tx, &[id]).await?;
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         row_to_task(row)
     }

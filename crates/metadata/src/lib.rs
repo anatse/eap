@@ -62,7 +62,7 @@ use sqlx::PgPool;
 use std::fmt;
 use uuid::Uuid;
 
-pub use agent_task::{AgentTask, AgentTaskBlockedReason, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, PostgresAgentTaskRepository};
+pub use agent_task::{cancel_pending_retries, AgentTask, AgentTaskBlockedReason, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, PostgresAgentTaskRepository};
 pub use agent_run::{AgentRun, AgentRunFailure, AgentRunRepository, AgentRunStatus, AgentRunUsageReport, NewAgentRun, PostgresAgentRunRepository};
 pub use agent_run::{DeploymentTokenBudgetSnapshot, DeploymentTokenUsageEvent, NewDeploymentTokenUsageAdmission, NewDeploymentTokenUsageEvent};
 pub use agent_run::{DeploymentDiagnosticUsageEvent, NewDeploymentDiagnosticUsageReservation};
