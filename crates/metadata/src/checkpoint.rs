@@ -7,6 +7,29 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// The manifest as bytes with every object's keys in sorted order, whatever order the `Value` holds them in.
+///
+/// A manifest is stored as JSONB, which returns object keys in its own order, not the one they were written in. When a
+/// build turns on `serde_json/preserve_order` (any crate in the dependency graph can: the feature is unified across the
+/// build), `serde_json::to_vec` follows the `Value`'s order, so a hash taken before the round trip no longer matches the
+/// one taken after it and every checkpoint reads back as corrupt. The hash is therefore taken over this form on both sides.
+/// With the feature off `Value` already sorts its keys, so rows hashed before the feature came on verify unchanged.
+pub fn canonical_json_bytes(value: &Value) -> Vec<u8> {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                Value::Object(keys.into_iter().map(|key| (key.clone(), sorted(&map[key]))).collect())
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    // A `Value` always serializes; the fallback only keeps the signature total.
+    serde_json::to_vec(&sorted(value)).unwrap_or_default()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckpointState {
     Pending,
@@ -339,5 +362,38 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(error.to_string().contains("agent_checkpoint is immutable"));
+    }
+
+    /// A manifest hashed by its writer verifies after the JSONB round trip, however its keys were ordered when written. The
+    /// order here (`schema` after `process`, nested `stage_outputs` before `completed_stages`) is not the order JSONB gives
+    /// back: this is the shape the worker's `process_state` has, and with `serde_json/preserve_order` on (the `spec` crate
+    /// turns it on for the whole build) hashing the `Value` as written failed on the first read.
+    ///
+    /// Known gap: this crate's own build does not turn `preserve_order` on, so this test is green with or without the
+    /// canonical form here. It pins the round trip; the tests that go red without it are the server's (`the_best_checkpoint_of_a_chain_is_the_highest_rung_and_not_the_latest`,
+    /// `after_a_provider_limit_the_attempt_continues_from_the_parents_last_checkpoint`), whose build has the feature on.
+    #[tokio::test]
+    async fn a_manifest_hash_survives_the_jsonb_round_trip_whatever_the_key_order() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, task_id, run_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)").bind(repo_id).bind(format!("hash-{repo_id}")).bind(format!("/tmp/hash-{repo_id}")).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject) VALUES ($1, $2, 'hash', 'test')").bind(task_id).bind(repo_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness) VALUES ($1, $2, $3, 'test', 'agent', 'test')").bind(run_id).bind(repo_id).bind(task_id).execute(&pool).await.unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(
+            r#"{"repository":{"source_sha":"abc"},"process_state":{"process":{"id":"p","version":1},"schema":1,"stage_outputs":{"plan":{"accepted_plan":[{"symbol":"s","file":"f"}]}},"completed_stages":["plan"]},"a_much_longer_key":true,"z":1}"#,
+        ).unwrap();
+        // The hash is a digest of these bytes, so equal bytes before and after storing are an equal hash.
+        let written_bytes = super::canonical_json_bytes(&manifest);
+        let repository = PostgresCheckpointRepository::new(pool.clone());
+        let checkpoint_id = Uuid::new_v4();
+        repository.create(NewCheckpoint {
+            id: checkpoint_id, run_id, task_id, workspace_id: None, context_pack_id: None, schema_version: 1, state: CheckpointState::Published,
+            manifest: manifest.clone(), manifest_hash: "a".repeat(64), expires_at: chrono::Utc::now() + chrono::Duration::days(30), artifacts: vec![],
+        }).await.unwrap();
+
+        let read = repository.get(checkpoint_id).await.unwrap();
+
+        assert_eq!(super::canonical_json_bytes(&read.manifest), written_bytes, "the bytes hashed over the stored manifest must be those hashed before storing it");
+        assert_eq!(read.manifest, manifest, "the manifest itself is unchanged");
     }
 }
