@@ -7,7 +7,9 @@ from a stage boundary) independently of how well a real model solves the task. S
 here is a script:
 
   * the `plan` stage gets the plan given on the command line;
-  * the first `edit` request starts the limit: from then on EVERY request answers 429 until
+  * `GET /models` lists `--model-id` and the catalog's tool probe (one `echo` tool) is answered
+    with an `echo` call, so the deployment's "check the model" passes;
+  * the first `edit` request after the plan starts the limit: from then on EVERY request answers 429 until
     `--reset-seconds` have passed, whoever sends it (a second task on the same deployment
     included);
   * after the reset, `edit` gets an answer (a tool call from `--edit-call`, or plain text).
@@ -34,7 +36,11 @@ WRITE_TEST_MARK = "Before any change to product code, write the automated test"
 
 
 def classify(body):
-    """`plan`, `write_test` or `edit` (everything else, the advisor included, counts as edit)."""
+    """`probe`, `plan`, `write_test` or `edit` (everything else, the advisor included, counts as edit)."""
+    # The catalog's "check the model" probe offers one toy tool, `echo`; it must not start the limit.
+    names = [(tool.get("function") or {}).get("name") for tool in body.get("tools") or []]
+    if names == ["echo"]:
+        return "probe"
     messages = body.get("messages") or []
     for message in reversed(messages):
         if message.get("role") != "user":
@@ -53,7 +59,8 @@ class Script:
     def __init__(self, args):
         self.args = args
         self.lock = threading.Lock()
-        self.reset_at = None  # epoch seconds, set by the first edit request
+        self.reset_at = None  # epoch seconds, set by the first edit request after the plan
+        self.plan_served = False
         self.served_after_reset = 0
         self.log = []
 
@@ -61,7 +68,10 @@ class Script:
         """('limit', reset_at) or ('ok', None); first edit request starts the limit."""
         with self.lock:
             now = time.time()
-            if self.reset_at is None and stage == "edit":
+            if stage == "plan" and self.reset_at is None:
+                self.plan_served = True
+            # Only an edit request after the plan starts the limit: probes and early calls leave it alone.
+            if self.reset_at is None and stage == "edit" and self.plan_served:
                 self.reset_at = now + self.args.reset_seconds
             if self.reset_at is not None and now < self.reset_at:
                 return "limit", self.reset_at
@@ -119,7 +129,10 @@ def make_handler(script):
             self.wfile.write(data)
 
         def do_GET(self):
-            if self.path.startswith("/state"):
+            if self.path.split("?")[0].rstrip("/").endswith("/models"):
+                listing = {"object": "list", "data": [{"id": args.model_id, "object": "model", "owned_by": "mock"}]}
+                self._send(200, {}, json.dumps(listing), "application/json")
+            elif self.path.startswith("/state"):
                 with script.lock:
                     state = {"reset_at": script.reset_at, "served_after_reset": script.served_after_reset,
                              "requests": len(script.log), "log": script.log[-50:]}
@@ -145,7 +158,10 @@ def make_handler(script):
                 self._send(status, headers, json.dumps(payload), "application/json")
                 return
             usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
-            if stage == "plan":
+            if stage == "probe":
+                delta = {"tool_calls": [{"index": 0, "id": "call_probe_1", "type": "function", "function": {
+                    "name": "echo", "arguments": json.dumps({"text": "probe"})}}]}
+            elif stage == "plan":
                 plan = [{"file": args.plan_file, "symbol": args.plan_symbol, "change": args.plan_change}]
                 delta = {"content": json.dumps(plan)}
             elif stage == "write_test":
@@ -166,6 +182,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=18080)
+    parser.add_argument("--model-id", default="mock-model", help="the id GET /models lists; the deployment's model must be this")
     parser.add_argument("--reset-seconds", type=int, default=90, help="how long the limit lasts after the first edit request")
     parser.add_argument("--variant", choices=["header", "body", "both", "retry-after"], default="header",
                         help="where the 429 names the reset: X-RateLimit-Reset header, OpenRouter-style body, both, or Retry-After")
