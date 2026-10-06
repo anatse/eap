@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Activity, AlertCircle, Bot, CircleCheck, CircleDashed, CircleX, FileText, Loader2, Lock, Pencil, Play, Plus, RotateCcw, Search, Trash2, Undo2 } from "lucide-react";
+import { Activity, AlertCircle, Bot, CircleCheck, CircleDashed, CircleX, FileText, Loader2, Lock, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import {
@@ -35,6 +35,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
+import { TASK_KINDS, type TaskKind, taskKind } from "@/lib/taskKind";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 /// How often a page that shows a waiting task reads the task list again.
@@ -42,6 +43,19 @@ const WAIT_REFRESH_MS = 15_000;
 
 const STATUS_FILTERS = ["all", "open", "in_progress", "blocked", "done", "cancelled"] as const;
 type StatusFilter = (typeof STATUS_FILTERS)[number];
+type KindFilter = "all" | TaskKind;
+
+const KIND_FILTER_KEY = "repo_tasks_kind_filter";
+
+/// The chosen kind is a per-viewer convenience: kept in the browser, and the page works the same when the browser refuses it.
+function readKindFilter(): KindFilter {
+  try {
+    const stored = window.localStorage.getItem(KIND_FILTER_KEY);
+    return stored && (TASK_KINDS as readonly string[]).includes(stored) ? (stored as TaskKind) : "all";
+  } catch {
+    return "all";
+  }
+}
 
 const PRIORITY_VARIANT: Record<AgentTaskInfo["priority"], "outline" | "secondary" | "default" | "destructive"> = {
   low: "outline",
@@ -68,6 +82,8 @@ export function RepoTasksPage() {
   const [agentRuns, setAgentRuns] = useState<AgentRunInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<StatusFilter>("all");
+  const [kindFilter, setKindFilterState] = useState<KindFilter>(readKindFilter);
+  const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [editing, setEditing] = useState<AgentTaskInfo | null>(null);
@@ -104,6 +120,25 @@ export function RepoTasksPage() {
       setAgentRuns(nextRuns);
     } catch (e) {
       setError(String(e));
+    }
+  }
+
+  function setKindFilter(next: KindFilter) {
+    setKindFilterState(next);
+    try {
+      window.localStorage.setItem(KIND_FILTER_KEY, next);
+    } catch {
+      // The choice then lasts until the page closes.
+    }
+  }
+
+  async function refresh() {
+    setRefreshing(true);
+    setError(null);
+    try {
+      await load();
+    } finally {
+      setRefreshing(false);
     }
   }
 
@@ -188,14 +223,21 @@ export function RepoTasksPage() {
   // server-side, so switching status and typing a query compose rather
   // than fight each other.
   const normalizedQuery = searchQuery.trim().toLowerCase();
+  // How many of the tasks the status filter returned are of each kind, so the choice shows what it hides.
+  const kindCounts = useMemo(() => {
+    const counts: Record<TaskKind, number> = { explore: 0, propose: 0, review: 0, spec: 0, other: 0 };
+    for (const task of tasks ?? []) counts[taskKind(task)] += 1;
+    return counts;
+  }, [tasks]);
   const filteredTasks = useMemo(
     () =>
       (tasks ?? []).filter((task) => {
+        if (kindFilter !== "all" && taskKind(task) !== kindFilter) return false;
         if (!normalizedQuery) return true;
         const haystack = [task.title, task.description, task.claimed_by].filter(Boolean).join(" ").toLowerCase();
         return haystack.includes(normalizedQuery);
       }),
-    [tasks, normalizedQuery],
+    [tasks, normalizedQuery, kindFilter],
   );
 
   const latestRunByTask = useMemo(() => {
@@ -242,6 +284,19 @@ export function RepoTasksPage() {
               aria-label={t("repo_tasks_page.search_placeholder")}
             />
           </div>
+          <Select value={kindFilter} onValueChange={(v) => setKindFilter(v as KindFilter)}>
+            <SelectTrigger className="h-8 w-44" aria-label={t("repo_tasks_page.kind_filter")}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{t("repo_tasks_page.kind_all", { count: tasks?.length ?? 0 })}</SelectItem>
+              {TASK_KINDS.map((kind) => (
+                <SelectItem key={kind} value={kind}>
+                  {t(`repo_tasks_page.kinds.${kind}`, { count: kindCounts[kind] })}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
           <Select value={filter} onValueChange={(v) => setFilter(v as StatusFilter)}>
             <SelectTrigger className="h-8 w-36">
               <SelectValue />
@@ -254,6 +309,9 @@ export function RepoTasksPage() {
               ))}
             </SelectContent>
           </Select>
+          <Button variant="outline" size="sm" title={t("repo_tasks_page.refresh")} aria-label={t("repo_tasks_page.refresh")} disabled={refreshing} onClick={() => void refresh()}>
+            <RefreshCw className={refreshing ? "size-3.5 animate-spin" : "size-3.5"} />
+          </Button>
           <Button variant="outline" size="sm" asChild>
             <Link to={`/repos/${repoId}/intents/new`}>
               <FileText className="size-3.5" />

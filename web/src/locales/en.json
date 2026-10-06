@@ -380,6 +380,16 @@
     },
     "attempt_after_wait": "continuation after the wait",
     "attempt_after_wait_title": "The previous attempt stopped at the model limit; this one started after the wait, not after a failure of its own work",
+    "refresh": "Refresh",
+    "kind_filter": "Task type",
+    "kind_all": "All types ({{count}})",
+    "kinds": {
+      "explore": "Explore ({{count}})",
+      "propose": "Proposal ({{count}})",
+      "review": "MR review ({{count}})",
+      "spec": "From a spec ({{count}})",
+      "other": "Other ({{count}})"
+    },
     "attempts_badge": "Attempts",
     "attempts_title": "Attempts of this task, in order",
     "attempts_load_error": "Could not load the attempts",

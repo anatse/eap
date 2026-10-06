@@ -380,6 +380,16 @@
     },
     "attempt_after_wait": "продолжение после ожидания",
     "attempt_after_wait_title": "Предыдущая попытка остановилась на лимите модели; эта начата после ожидания, а не после неудачи своей работы",
+    "refresh": "Обновить",
+    "kind_filter": "Тип задачи",
+    "kind_all": "Все типы ({{count}})",
+    "kinds": {
+      "explore": "Explore ({{count}})",
+      "propose": "Постановка ({{count}})",
+      "review": "Ревью MR ({{count}})",
+      "spec": "Из спецификации ({{count}})",
+      "other": "Прочие ({{count}})"
+    },
     "attempts_badge": "Попытки",
     "attempts_title": "Попытки этой задачи по порядку",
     "attempts_load_error": "Не удалось загрузить попытки",
