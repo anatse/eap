@@ -900,7 +900,8 @@ mod tests {
         sqlx::query("UPDATE spec_source SET source_sha = $2 WHERE repo_id = $1")
             .bind(repo_id.as_uuid()).bind("0".repeat(40)).execute(&pool).await.unwrap();
         let importer = crate::spec_import::SpecImportDeps {
-            git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(), store: (*state.spec).clone(),
+            git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(),
+            metadata: state.metadata.clone(), model_catalog: state.model_catalog.clone(), store: (*state.spec).clone(),
         };
         let import = serde_json::to_vec(&crate::events::RepositoryUpdated {
             repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: "0".repeat(40), new: sha.clone(),

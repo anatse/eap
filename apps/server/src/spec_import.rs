@@ -115,9 +115,9 @@ use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryUpdated};
 use crate::indexer::is_default_branch;
 use chrono::{DateTime, Utc};
-use common::{Oid, RepoId};
+use common::{Error as CommonError, Oid, RepoId};
 use git::GitBackend;
-use metadata::{SystemRepositoryRepository, SystemRepositoryRole};
+use metadata::{CatalogEntity, CatalogKind, MetadataRepository, ModelCatalogRepository, SystemRepositoryRepository, SystemRepositoryRole};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use serde::Deserialize;
 use spec::{Capability, ParsedChangeInput, SpecScope, SpecStore};
@@ -174,6 +174,8 @@ pub(crate) fn scope_repository_ids(slug: &str, content: &str) -> Result<Vec<Uuid
 pub struct SpecImportDeps {
     pub git_backend: Arc<dyn GitBackend>,
     pub system_repositories: Arc<dyn SystemRepositoryRepository>,
+    pub metadata: Arc<dyn MetadataRepository>,
+    pub model_catalog: Arc<dyn ModelCatalogRepository>,
     pub store: SpecStore,
 }
 
@@ -411,7 +413,101 @@ async fn parse_processes_tree(
             .map_err(|e| ChangesReadError::ParseFailed(format!("product-process {slug:?}, {path:?}: {e}")))?;
         processes.push(parsed);
     }
+    validate_process_catalog_bindings(deps, repo_id, &processes).await?;
     Ok(processes)
+}
+
+/// Resolves versioned agent and skill-set references against the repository's
+/// existing organization-scoped catalog before replacing any projection.
+async fn validate_process_catalog_bindings(
+    deps: &SpecImportDeps,
+    repo_id: RepoId,
+    processes: &[spec::ParsedProductProcess],
+) -> Result<(), ChangesReadError> {
+    let has_bindings = processes.iter().any(|process| {
+        process.definition.stages.iter().any(|stage| {
+            stage.agent.is_some() || !stage.before_skills.is_empty() || !stage.after_skills.is_empty()
+        })
+    });
+    if !has_bindings {
+        return Ok(());
+    }
+
+    let repository = deps.metadata.get_repository(repo_id).await.map_err(|error| {
+        ChangesReadError::Retry(format!("failed to resolve repository catalog scope for {repo_id}: {error}"))
+    })?;
+    let Some(org_id) = repository.org_id else {
+        return Err(ChangesReadError::ParseFailed(format!(
+            "product-process bindings in repository {repo_id} require an organization-scoped agent catalog"
+        )));
+    };
+    let profiles = deps.model_catalog.list(Some(org_id), Some(CatalogKind::Profile)).await.map_err(|error| {
+        ChangesReadError::Retry(format!("failed to read agent profiles for repository {repo_id}: {error}"))
+    })?;
+    let skillsets = deps.model_catalog.list(Some(org_id), Some(CatalogKind::Skillset)).await.map_err(|error| {
+        ChangesReadError::Retry(format!("failed to read skill sets for repository {repo_id}: {error}"))
+    })?;
+
+    for process in processes {
+        for stage in &process.definition.stages {
+            if let Some(agent) = &stage.agent {
+                let profile = profiles.iter().find(|entity| entity.slug == agent.profile_id).ok_or_else(|| {
+                    ChangesReadError::ParseFailed(format!(
+                        "product-process {:?} stage {:?} references unknown profile {:?}",
+                        process.definition.slug, stage.id, agent.profile_id
+                    ))
+                })?;
+                require_catalog_version(
+                    deps,
+                    profile,
+                    agent.profile_version as i32,
+                    "profile",
+                    &process.definition.slug,
+                    &stage.id,
+                )
+                .await?;
+            }
+            for binding in stage.before_skills.iter().chain(&stage.after_skills) {
+                let skillset = skillsets.iter().find(|entity| entity.slug == binding.skillset).ok_or_else(|| {
+                    ChangesReadError::ParseFailed(format!(
+                        "product-process {:?} stage {:?} references unknown skill set {:?}",
+                        process.definition.slug, stage.id, binding.skillset
+                    ))
+                })?;
+                require_catalog_version(
+                    deps,
+                    skillset,
+                    binding.version as i32,
+                    "skill set",
+                    &process.definition.slug,
+                    &stage.id,
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn require_catalog_version(
+    deps: &SpecImportDeps,
+    entity: &CatalogEntity,
+    version: i32,
+    kind: &str,
+    process_slug: &str,
+    stage_id: &str,
+) -> Result<(), ChangesReadError> {
+    match deps.model_catalog.get_version(entity.id, version).await {
+        Ok(_) => Ok(()),
+        Err(CommonError::NotFound(_)) => Err(ChangesReadError::ParseFailed(format!(
+            "product-process {process_slug:?} stage {stage_id:?} references unknown {kind} {:?} version {version}",
+            entity.slug
+        ))),
+        Err(error) => Err(ChangesReadError::Retry(format!(
+            "failed to resolve {kind} {:?} version {version} for product-process {process_slug:?} stage {stage_id:?}: {error}",
+            entity.slug
+        ))),
+    }
 }
 
 /// [`parse_changes_tree`]'s own failure shape — separates a transient
@@ -608,7 +704,7 @@ async fn record_error(deps: &SpecImportDeps, repo_id: RepoId, system_id: Option<
 mod tests {
     use super::*;
     use common::OrgId;
-    use metadata::PostgresSystemRepositoryRepository;
+    use metadata::{ModelCatalogRepository, OrganizationRepository, PostgresOrganizationRepository, PostgresSystemRepositoryRepository};
     use storage::{LocalFilesystemRepositoryStorage, RepositoryStorage};
 
     #[test]
@@ -675,7 +771,7 @@ mod tests {
 
     /// A real bare repo (`GitBinaryBackend`) and a real Postgres pool --
     /// `architecture_import::tests::setup`'s own shape.
-    async fn setup() -> (SpecImportDeps, RepoId, std::path::PathBuf, std::path::PathBuf) {
+    async fn setup() -> (SpecImportDeps, RepoId, std::path::PathBuf, std::path::PathBuf, sqlx::PgPool) {
         let repo_root = tempfile::tempdir().unwrap();
         let root_path = repo_root.path().to_path_buf();
         std::mem::forget(repo_root);
@@ -694,7 +790,9 @@ mod tests {
             .await
             .unwrap();
         let system_repositories: Arc<dyn SystemRepositoryRepository> = Arc::new(PostgresSystemRepositoryRepository::new(pool.clone()));
-        let store = SpecStore::new(pool);
+        let metadata: Arc<dyn MetadataRepository> = Arc::new(metadata::PostgresMetadataRepository::new(pool.clone()));
+        let model_catalog: Arc<dyn ModelCatalogRepository> = Arc::new(metadata::PostgresModelCatalogRepository::new(pool.clone()));
+        let store = SpecStore::new(pool.clone());
 
         let work = tempfile::tempdir().unwrap();
         let w = work.path().to_path_buf();
@@ -703,8 +801,8 @@ mod tests {
         run_git(&["config", "user.email", "test@example.com"], &w).await;
         run_git(&["config", "user.name", "Test"], &w).await;
 
-        let deps = SpecImportDeps { git_backend, system_repositories, store };
-        (deps, repo_id, bare_path, w)
+        let deps = SpecImportDeps { git_backend, system_repositories, metadata, model_catalog, store };
+        (deps, repo_id, bare_path, w, pool)
     }
 
     /// Writes each `(path, content)` file (or removes it entirely when
@@ -746,7 +844,7 @@ mod tests {
 
     #[tokio::test]
     async fn pushing_a_real_openspec_tree_builds_a_projection_with_the_pushed_source_sha() {
-        let (deps, repo_id, bare_path, work) = setup().await;
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
         let sha = commit_and_push_files(&work, &bare_path, "main", &[("openspec/specs/release/spec.md", Some(RELEASE_SPEC))], "add release spec").await;
 
         let outcome = import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &sha)).await;
@@ -766,7 +864,7 @@ mod tests {
     #[tokio::test]
     async fn pushing_the_checked_in_product_process_projects_the_real_document() {
         const PROCESS: &str = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
-        let (deps, repo_id, bare_path, work) = setup().await;
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
         let sha = commit_and_push_files(
             &work,
             &bare_path,
@@ -788,9 +886,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_import_resolves_versioned_agent_bindings_in_the_repository_catalog() {
+        const PROCESS: &str = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let (deps, repo_id, bare_path, work, pool) = setup().await;
+        let org_id = OrgId::generate();
+        PostgresOrganizationRepository::new(pool.clone())
+            .create_organization(
+                org_id,
+                None,
+                "Product Process Test",
+                common::OrgSlug::new(format!("product_process_{}", Uuid::new_v4().simple())).unwrap(),
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1")
+            .bind(repo_id.as_uuid())
+            .bind(org_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let profile_body = serde_json::json!({
+            "ready": true,
+            "capabilities": [],
+            "allowed_tools": [],
+            "isolation": "standard",
+            "image_digest": "agent@sha256:abc",
+            "service_account": "agent",
+            "cpu_limit": "1",
+            "memory_limit": "1Gi",
+            "deadline_seconds": 3600
+        });
+        let profile = deps.model_catalog.create(org_id.as_uuid(), CatalogKind::Profile, "discovery-worker", &profile_body, "test").await.unwrap();
+        deps.model_catalog.new_version(profile.id, 1, &profile_body, "test").await.unwrap();
+        let skillset_body = serde_json::json!({"display_name": "Discovery brief", "notes": "Summarize evidence."});
+        let brief = deps.model_catalog.create(org_id.as_uuid(), CatalogKind::Skillset, "discovery-brief", &skillset_body, "test").await.unwrap();
+        deps.model_catalog.new_version(brief.id, 1, &skillset_body, "test").await.unwrap();
+        deps.model_catalog.create(org_id.as_uuid(), CatalogKind::Skillset, "verify-discovery", &skillset_body, "test").await.unwrap();
+
+        let legacy_sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(PROCESS))],
+            "publish legacy observation process",
+        ).await;
+        assert!(matches!(
+            import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &legacy_sha)).await,
+            HandlerOutcome::Handled
+        ));
+        let change = deps.store.ensure_operations_change(repo_id).await.unwrap();
+        let (legacy, created) = deps.store.start_product_process_execution(
+            repo_id, change.id, "ai-product-lifecycle", "legacy-before-v2", "test",
+        ).await.unwrap();
+        assert!(created);
+        let dispatch_counts_sql = "SELECT (SELECT count(*) FROM agent_run WHERE repo_id = $1), (SELECT count(*) FROM managed_job_intent WHERE repo_id = $1), (SELECT count(*) FROM outbox WHERE repo_id = $1 AND topic = 'task-status-changed')";
+        let dispatch_before: (i64, i64, i64) = sqlx::query_as(dispatch_counts_sql)
+            .bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+
+        let controller_document = PROCESS
+            .replacen("schema_version: 1", "schema_version: 2\nexecution_mode: controller_driven", 1)
+            .replacen(
+                "    role: reader\n    inputs: []",
+                "    role: reader\n    agent:\n      profile_id: discovery-worker\n      profile_version: 1\n      backend: kubernetes_job\n    before_skills:\n      - skillset: discovery-brief\n        version: 1\n    after_skills:\n      - skillset: verify-discovery\n        version: 1\n    inputs: []",
+                1,
+            );
+        let valid_sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(&controller_document))],
+            "publish controller-driven process",
+        )
+        .await;
+        assert!(matches!(
+            import(&deps, &event(repo_id, "refs/heads/main", &legacy_sha, &valid_sha)).await,
+            HandlerOutcome::Handled
+        ));
+        let projected = deps.store.get_process_definitions(repo_id).await.unwrap();
+        let document = &projected[0];
+        assert_eq!(document.schema_version, 2);
+        assert_eq!(document.source_sha, valid_sha);
+        assert_eq!(document.document["execution_mode"], "controller_driven");
+        assert_eq!(document.document["stages"][0]["role"], "reader");
+        assert_eq!(document.document["stages"][0]["agent"]["profile_version"], 1);
+        assert_eq!(document.document["stages"][0]["before_skills"][0]["skillset"], "discovery-brief");
+        assert_eq!(document.document["stages"][0]["after_skills"][0]["skillset"], "verify-discovery");
+        let pinned = deps.store.list_product_process_executions(repo_id, change.id).await.unwrap();
+        assert_eq!(pinned[0].id, legacy.id);
+        assert_eq!(pinned[0].definition_sha, legacy_sha);
+        assert_eq!(pinned[0].execution_mode, spec::ProductProcessExecutionMode::Observation);
+        let dispatch_after: (i64, i64, i64) = sqlx::query_as(dispatch_counts_sql)
+            .bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        assert_eq!(dispatch_after, dispatch_before, "publishing schema v2 must not dispatch historical v1 executions");
+
+        let unknown_profile = controller_document.replace("profile_id: discovery-worker", "profile_id: missing-worker");
+        let unknown_profile_sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(&unknown_profile))],
+            "reject an unknown process profile",
+        )
+        .await;
+        assert!(matches!(
+            import(&deps, &event(repo_id, "refs/heads/main", &valid_sha, &unknown_profile_sha)).await,
+            HandlerOutcome::Handled
+        ));
+        let retained = deps.store.get_process_definitions(repo_id).await.unwrap();
+        assert_eq!(retained[0].source_sha, valid_sha, "an invalid profile must preserve the last good projection");
+        let source = deps.store.get_specs(repo_id).await.unwrap().unwrap();
+        assert!(source.parse_error.unwrap().contains("unknown profile"));
+
+        let unknown_skill = controller_document.replace("skillset: discovery-brief", "skillset: missing-skillset");
+        let unknown_skill_sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(&unknown_skill))],
+            "reject an unknown process skill set",
+        )
+        .await;
+        assert!(matches!(
+            import(&deps, &event(repo_id, "refs/heads/main", &unknown_profile_sha, &unknown_skill_sha)).await,
+            HandlerOutcome::Handled
+        ));
+        let retained = deps.store.get_process_definitions(repo_id).await.unwrap();
+        assert_eq!(retained[0].source_sha, valid_sha, "an invalid skill set must preserve the last good projection");
+        let source = deps.store.get_specs(repo_id).await.unwrap().unwrap();
+        assert!(source.parse_error.unwrap().contains("unknown skill set"));
+
+        let unknown_version = controller_document.replace("profile_version: 1", "profile_version: 99");
+        let unknown_version_sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(&unknown_version))],
+            "reject an unpublished profile version",
+        ).await;
+        assert!(matches!(
+            import(&deps, &event(repo_id, "refs/heads/main", &unknown_skill_sha, &unknown_version_sha)).await,
+            HandlerOutcome::Handled
+        ));
+        let retained = deps.store.get_process_definitions(repo_id).await.unwrap();
+        assert_eq!(retained[0].source_sha, valid_sha, "an unpublished catalog version must preserve the last good projection");
+        let source = deps.store.get_specs(repo_id).await.unwrap().unwrap();
+        assert!(source.parse_error.unwrap().contains("version 99"));
+    }
+
+    #[tokio::test]
     async fn invalid_real_process_variants_record_errors_and_keep_last_good_projection() {
         const PROCESS: &str = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
-        let (deps, repo_id, bare_path, work) = setup().await;
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
         let good_sha = commit_and_push_files(
             &work,
             &bare_path,
@@ -839,7 +1086,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_repository_with_no_openspec_specs_directory_produces_no_projection_and_no_error() {
-        let (deps, repo_id, bare_path, work) = setup().await;
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
         let sha = commit_and_push_files(&work, &bare_path, "main", &[("README.md", Some("no specs here"))], "no openspec tree").await;
 
         let outcome = import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &sha)).await;
@@ -850,7 +1097,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_push_carrying_a_duplicate_requirement_id_across_two_capabilities_records_the_error_and_keeps_the_last_good_projection() {
-        let (deps, repo_id, bare_path, work) = setup().await;
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
         let good_sha = commit_and_push_files(
             &work,
             &bare_path,
@@ -876,7 +1123,7 @@ mod tests {
     #[tokio::test]
     async fn a_spec_repository_bound_as_the_spec_role_of_a_system_is_projected_with_system_scope() {
         let pool = test_support::ephemeral_db_pool().await;
-        let (deps, repo_id, bare_path, work) = setup().await;
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
         let system_id = OrgId::generate();
         sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
             .bind(system_id.as_uuid())
@@ -897,7 +1144,7 @@ mod tests {
 
     #[tokio::test]
     async fn re_pushing_the_same_commit_is_an_idempotent_no_op() {
-        let (deps, repo_id, bare_path, work) = setup().await;
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
         let sha = commit_and_push_files(&work, &bare_path, "main", &[("openspec/specs/release/spec.md", Some(RELEASE_SPEC))], "add release spec").await;
         let payload = event(repo_id, "refs/heads/main", &"0".repeat(40), &sha);
 
@@ -911,7 +1158,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_push_to_a_non_default_branch_does_not_replace_the_default_branch_projection() {
-        let (deps, repo_id, bare_path, work) = setup().await;
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
         let main_sha = commit_and_push_files(&work, &bare_path, "main", &[("openspec/specs/release/spec.md", Some(RELEASE_SPEC))], "c1").await;
         assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &main_sha)).await, HandlerOutcome::Handled));
 
@@ -939,7 +1186,7 @@ mod tests {
     #[tokio::test]
     async fn an_unrelated_push_to_the_spec_repos_default_branch_does_not_drop_an_untouched_changes_tasks() {
         let pool = test_support::ephemeral_db_pool().await;
-        let (deps, repo_id, bare_path, work) = setup().await;
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
         let system_id = OrgId::generate();
         sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
             .bind(system_id.as_uuid())
@@ -979,7 +1226,7 @@ mod tests {
 
     #[tokio::test]
     async fn deleting_a_branch_is_a_no_op() {
-        let (deps, repo_id, bare_path, work) = setup().await;
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
         let sha = commit_and_push_files(&work, &bare_path, "main", &[("openspec/specs/release/spec.md", Some(RELEASE_SPEC))], "c1").await;
         assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &sha)).await, HandlerOutcome::Handled));
 
