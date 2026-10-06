@@ -190,7 +190,12 @@ async fn list_due_intents(pool: &sqlx::PgPool, lease_owner: Uuid) -> Result<Vec<
             SELECT intent.id
               FROM managed_job_intent intent
              WHERE (intent.lease_expires_at IS NULL OR intent.lease_expires_at <= now())
-               AND (intent.state IN ('pending', 'run_created')
+               AND ((intent.state IN ('pending', 'run_created')
+                    -- REQ-ACI-028: new work on a deployment whose provider limit is still shut is held, not leased, so the
+                    -- task stays open and no run, claim or Job appears; `acquire_lease` holds the same line for a direct lease.
+                    AND NOT EXISTS (SELECT 1 FROM model_deployment_pause pause
+                                     WHERE pause.deployment_catalog_entity_id = intent.deployment_catalog_entity_id
+                                       AND pause.paused_until > now() AND pause.lifted_at IS NULL))
                     OR (intent.state = 'waiting_budget' AND intent.budget_retry_at <= now())
                     OR (intent.state = 'job_created' AND EXISTS (
                         SELECT 1 FROM agent_run
@@ -2396,5 +2401,65 @@ mod managed_retry_tests {
         let revoked: bool = sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM personal_access_token WHERE id = $1").bind(grant.id).fetch_one(&pool).await.unwrap();
         assert!(revoked, "the grant of the cancelled run is revoked");
         assert!(!retry_due(&pool, retry_id).await, "a cancelled retry is not due");
+    }
+
+    /// A deployment whose provider limit is shut for an hour. The pause row exists before any intent names the deployment:
+    /// every test of this module shares one database and any test's sweep may lease any due intent, so an intent must
+    /// never be visible before its pause is.
+    async fn paused_deployment(pool: &PgPool) -> Uuid {
+        let deployment = Uuid::new_v4();
+        sqlx::query("INSERT INTO model_deployment_pause (deployment_catalog_entity_id, paused_until, limit_source) VALUES ($1, now() + interval '1 hour', 'provider_header')")
+            .bind(deployment).execute(pool).await.unwrap();
+        deployment
+    }
+
+    async fn was_leased(pool: &PgPool, intent_id: Uuid) -> bool {
+        sqlx::query_scalar("SELECT lease_owner IS NOT NULL FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(pool).await.unwrap()
+    }
+
+    /// REQ-ACI-028 (live run 6.1): a NEW intent on a paused deployment gets no run, claim or Job. The controller's sweep
+    /// is the path that found it in the live run (the direct lease is refused, the sweep five seconds later was not), so the
+    /// sweep itself must not return it -- no lease taken, the task stays open -- until the pause ends or a person lifts it.
+    #[tokio::test]
+    async fn a_new_intent_on_a_paused_deployment_is_not_due_until_the_pause_ends() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let deployment = paused_deployment(&pool).await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("held-intent-{repo_id}")).bind(format!("/tmp/held-intent-{repo_id}")).execute(&pool).await.unwrap();
+        let task = PostgresAgentTaskRepository::new(pool.clone())
+            .create(Uuid::new_v4(), repo_id, "held intent", "paused deployment", AgentTaskPriority::Normal, "author", None, None, &[]).await.unwrap();
+        let intent_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO managed_job_intent
+                (id, repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, attempt, state, selection_explanation, deployment_catalog_entity_id)
+             VALUES ($1, $2, $3, $4, $4, 'test-profile', 1, 1, 'pending', '{}', $5)",
+        ).bind(intent_id).bind(repo_id.as_uuid()).bind(task.id).bind(format!("held-{intent_id}")).bind(deployment).execute(&pool).await.unwrap();
+
+        let due: Vec<Uuid> = list_due_intents(&pool, Uuid::new_v4()).await.unwrap().into_iter().map(|intent| intent.id).collect();
+
+        assert!(!due.contains(&intent_id), "the sweep must not hand out a new intent whose deployment is paused");
+        assert!(!was_leased(&pool, intent_id).await, "a held intent takes no lease, from this sweep or any other");
+        let task_status: String = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1").bind(task.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(task_status, "open", "a held intent leaves its task open");
+
+        sqlx::query("UPDATE model_deployment_pause SET lifted_by = 'alice', lifted_at = now() WHERE deployment_catalog_entity_id = $1").bind(deployment).execute(&pool).await.unwrap();
+        let due: Vec<Uuid> = list_due_intents(&pool, Uuid::new_v4()).await.unwrap().into_iter().map(|intent| intent.id).collect();
+        // Another test's sweep may have taken it first: a lease on the lifted intent is the same fact as "it was due".
+        assert!(due.contains(&intent_id) || was_leased(&pool, intent_id).await, "once the pause is lifted the same intent is due");
+    }
+
+    /// The pause holds new work only: an intent whose Job already ran is reconciled to its terminal state during a pause.
+    #[tokio::test]
+    async fn an_intent_with_a_finished_job_is_still_due_while_its_deployment_is_paused() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (_repo_id, intent_id, _run_id) = fixture(&pool).await;
+        let deployment = paused_deployment(&pool).await;
+        sqlx::query("UPDATE managed_job_intent SET deployment_catalog_entity_id = $2, lease_owner = NULL, lease_expires_at = NULL WHERE id = $1").bind(intent_id).bind(deployment).execute(&pool).await.unwrap();
+
+        let due: Vec<Uuid> = list_due_intents(&pool, Uuid::new_v4()).await.unwrap().into_iter().map(|intent| intent.id).collect();
+
+        // Another test's sweep may have taken it first: a lease is the same fact as "it was due".
+        assert!(due.contains(&intent_id) || was_leased(&pool, intent_id).await, "a job_created intent is not held by the pause");
     }
 }
