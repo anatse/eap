@@ -43,7 +43,8 @@ const WAIT_REFRESH_MS = 15_000;
 
 const STATUS_FILTERS = ["all", "open", "in_progress", "blocked", "done", "cancelled"] as const;
 type StatusFilter = (typeof STATUS_FILTERS)[number];
-type KindFilter = "all" | TaskKind;
+/// `without_explore` is the default: explore tasks are many and bury the rest, so they are shown only when asked for.
+type KindFilter = "all" | "without_explore" | TaskKind;
 
 const KIND_FILTER_KEY = "repo_tasks_kind_filter";
 
@@ -51,9 +52,10 @@ const KIND_FILTER_KEY = "repo_tasks_kind_filter";
 function readKindFilter(): KindFilter {
   try {
     const stored = window.localStorage.getItem(KIND_FILTER_KEY);
-    return stored && (TASK_KINDS as readonly string[]).includes(stored) ? (stored as TaskKind) : "all";
+    if (stored === "all" || stored === "without_explore") return stored;
+    return stored && (TASK_KINDS as readonly string[]).includes(stored) ? (stored as TaskKind) : "without_explore";
   } catch {
-    return "all";
+    return "without_explore";
   }
 }
 
@@ -232,7 +234,8 @@ export function RepoTasksPage() {
   const filteredTasks = useMemo(
     () =>
       (tasks ?? []).filter((task) => {
-        if (kindFilter !== "all" && taskKind(task) !== kindFilter) return false;
+        const kind = taskKind(task);
+        if (kindFilter === "without_explore" ? kind === "explore" : kindFilter !== "all" && kind !== kindFilter) return false;
         if (!normalizedQuery) return true;
         const haystack = [task.title, task.description, task.claimed_by].filter(Boolean).join(" ").toLowerCase();
         return haystack.includes(normalizedQuery);
@@ -289,6 +292,7 @@ export function RepoTasksPage() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
+              <SelectItem value="without_explore">{t("repo_tasks_page.kind_without_explore", { count: (tasks?.length ?? 0) - kindCounts.explore })}</SelectItem>
               <SelectItem value="all">{t("repo_tasks_page.kind_all", { count: tasks?.length ?? 0 })}</SelectItem>
               {TASK_KINDS.map((kind) => (
                 <SelectItem key={kind} value={kind}>

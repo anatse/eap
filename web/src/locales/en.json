@@ -382,6 +382,7 @@
     "attempt_after_wait_title": "The previous attempt stopped at the model limit; this one started after the wait, not after a failure of its own work",
     "refresh": "Refresh",
     "kind_filter": "Task type",
+    "kind_without_explore": "All except Explore ({{count}})",
     "kind_all": "All types ({{count}})",
     "kinds": {
       "explore": "Explore ({{count}})",
