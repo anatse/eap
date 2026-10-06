@@ -2091,6 +2091,18 @@ impl PlatformTaskClient {
         Ok(response.json().await?)
     }
 
+    /// Open tasks no intent was ever reserved for (REQ-STS-003): the task-status event that opened them found no profile, or was
+    /// never handled, and the controller has nothing else to start from.
+    pub async fn list_undispatched_tasks(&self) -> anyhow::Result<Vec<UndispatchedTask>> {
+        let url = format!("{}/managed-job-intents/undispatched-tasks", self.base_url);
+        let response = self.http.get(url).basic_auth("git", Some(&self.bearer_token)).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("platform undispatched-tasks list returned HTTP {status}");
+        }
+        Ok(response.json().await?)
+    }
+
     pub async fn list_due_managed_intents(&self) -> anyhow::Result<Vec<ManagedJobIntent>> {
         let url = format!("{}/managed-job-intents/due", self.base_url);
         let response = self
@@ -3309,6 +3321,374 @@ async fn reconcile_managed_retries(
     Ok(())
 }
 
+/// One open task the platform offers for dispatch because no intent exists for it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct UndispatchedTask {
+    pub task_id: String,
+    pub repo_id: String,
+    #[serde(default)]
+    pub skill_tags: Vec<String>,
+    #[serde(default)]
+    pub coding_ready: bool,
+}
+
+/// REQ-STS-003: dispatches the open tasks the platform offers, by the same rule as the event that opened them (`plan_for`) and the
+/// same path (`dispatch_managed_plan`). A task no profile takes stays without an intent, with its reason recorded by the
+/// path, and the next sweep tries it again. One task that fails does not stop the others.
+async fn dispatch_undispatched_tasks(
+    client: &PlatformTaskClient,
+    metrics: &ControllerMetrics,
+    controller: &agent_controller_core::ControllerConfig,
+) -> anyhow::Result<usize> {
+    let mut dispatched = 0;
+    for task in client.list_undispatched_tasks().await? {
+        let event = agent_controller_core::TaskStatusEvent {
+            task_id: task.task_id.clone(),
+            repo_id: task.repo_id,
+            old_status: "undispatched".into(),
+            new_status: "open".into(),
+            skill_tags: task.skill_tags,
+            coding_ready: task.coding_ready,
+        };
+        let Some(plan) = controller.plan_for(event) else { continue };
+        if plan.decision != agent_controller_core::DispatchDecision::ManagedWorker {
+            continue;
+        }
+        metrics.plan();
+        match dispatch_managed_plan(client, metrics, &plan).await {
+            Ok(()) => dispatched += 1,
+            Err(error) => tracing::warn!(task_id = %task.task_id, %error, "dispatch of an open task without an intent failed; the next sweep tries it again"),
+        }
+    }
+    Ok(dispatched)
+}
+
+/// Runs one managed dispatch plan to a durable intent and, when the profile has a slot, to a Job: profile selection, `reserve`,
+/// lease, run and claim, Job. Both the task-status event and the sweep of open tasks without an intent go through it, so
+/// a task that waits is selected and reserved in the one way. Every early return leaves the task as the platform has it:
+/// the durable intent, or none when no profile took the task (the sweep offers it again).
+async fn dispatch_managed_plan(
+    client: &PlatformTaskClient,
+    metrics: &ControllerMetrics,
+    plan: &agent_controller_core::DispatchPlan,
+) -> anyhow::Result<()> {
+        let catalog_now = metrics.catalog.current();
+        let Some(catalog) = &catalog_now else {
+            tracing::warn!(task_id = %plan.task_id, "managed dispatch blocked: profile catalog is not configured");
+            return Ok(());
+        };
+        let requirements = task_requirements_from_tags(&plan.skill_tags);
+        let role = dispatch_role(&plan.skill_tags);
+        // An organization-scoped assignment can only match when the
+        // repository's organization is known.
+        let organization_id = match client.repository_org_id(&plan.repo_id).await {
+            Ok(org) => org,
+            Err(error) => {
+                tracing::warn!(task_id = %plan.task_id, repo_id = %plan.repo_id, %error, "could not resolve the repository's organization; organization-scoped profile rules cannot apply to this dispatch");
+                None
+            }
+        };
+        let selection = match catalog.dispatch(&agent_controller_core::DispatchRequest {
+            repo_id: plan.repo_id.clone(),
+            organization_id,
+            role,
+            requirements: requirements.clone(),
+            in_flight: std::collections::BTreeMap::new(),
+        }) {
+            Ok(selection) => selection,
+            Err(error) => {
+                let explanation = match &error {
+                    agent_controller_core::DispatchError::NoEligibleProfile { excluded } => serde_json::json!({
+                        "role": role,
+                        "required_capabilities": requirements.required_capabilities,
+                        "optional_hints": requirements.optional_capabilities,
+                        "minimum_isolation": requirements.minimum_isolation,
+                        "excluded_candidates": excluded,
+                    }),
+                };
+                if let Err(persist_error) = client.record_dispatch_evaluation(
+                    &plan.repo_id,
+                    &plan.task_id,
+                    &plan.operation_key,
+                    "waiting",
+                    &explanation,
+                ).await {
+                    tracing::error!(task_id = %plan.task_id, %persist_error, "failed to persist the managed profile selection failure");
+                }
+                metrics.set_state(ControllerState::Waiting);
+                metrics.blocked();
+                tracing::warn!(task_id = %plan.task_id, ?error, "managed dispatch blocked: no eligible profile");
+                return Ok(());
+            }
+        };
+        let max_concurrency = selection
+            .runtime
+            .max_concurrency
+            .min(selection.deployment.max_concurrency);
+        let capacity_wait = capacity_wait_for(role, &|name| std::env::var(name).ok());
+        let explanation = dispatch_explanation(&selection, role);
+        if let Err(error) = client.record_dispatch_evaluation(
+            &plan.repo_id,
+            &plan.task_id,
+            &plan.operation_key,
+            "selected",
+            &explanation,
+        ).await {
+            metrics.set_state(ControllerState::Waiting);
+            metrics.blocked();
+            tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: selection explanation could not be persisted");
+            return Ok(());
+        }
+        if capacity_wait > Duration::ZERO {
+            tracing::debug!(task_id = %plan.task_id, wait_secs = capacity_wait.as_secs(), "an explore dispatch waits up to this long for a free slot");
+        }
+        let process_to_pin = match process_for_run(catalog, &selection.profile, role, None) {
+            Ok(process) => process,
+            Err(error) => {
+                metrics.blocked();
+                tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: the profile's process could not be resolved");
+                return Ok(());
+            }
+        };
+        let intent = match wait_for_capacity(
+            || client.reserve_managed_intent(
+                plan,
+                &selection.profile,
+                max_concurrency,
+                &explanation,
+                process_to_pin.as_deref(),
+                Some(selection.deployment.id.as_str()),
+            ),
+            Duration::from_secs(5),
+            capacity_wait,
+        )
+        .await
+        {
+            Ok(intent) => intent,
+            Err(error) => {
+                metrics.set_state(ControllerState::Waiting);
+                metrics.blocked();
+                tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: durable intent could not be reserved");
+                return Ok(());
+            }
+        };
+        if intent.state == "blocked" || intent.state == "job_created" {
+            metrics.redelivery();
+            tracing::debug!(task_id = %plan.task_id, operation_key = %intent.operation_key, state = %intent.state, "managed intent already reconciled");
+            return Ok(());
+        }
+        if intent.profile_id != selection.profile.id || intent.profile_version != selection.profile.version {
+            metrics.set_state(ControllerState::Waiting);
+            metrics.blocked();
+            tracing::warn!(
+                task_id = %plan.task_id,
+                operation_key = %intent.operation_key,
+                expected_profile = %selection.profile.id,
+                expected_version = selection.profile.version,
+                actual_profile = %intent.profile_id,
+                actual_version = intent.profile_version,
+                "managed dispatch blocked: durable intent profile changed"
+            );
+            return Ok(());
+        }
+        let intent = match client.acquire_managed_intent_lease(intent).await {
+            Ok(intent) => intent,
+            Err(error) => {
+                metrics.redelivery();
+                tracing::debug!(task_id = %plan.task_id, %error, "managed intent is already being reconciled by another controller");
+                return Ok(());
+            }
+        };
+        let (
+            run_id,
+            grant_token,
+            task_status,
+            claimed_by,
+            task_id,
+            repository_change_id,
+            task_prompt,
+        ) = if let Some(run_id) = intent.run_id.clone() {
+            let task = match client.task_details(&plan.repo_id, &plan.task_id).await {
+                Ok(task) => task,
+                Err(error) => {
+                    metrics.set_state(ControllerState::Waiting);
+                    metrics.blocked();
+                    tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: task description could not be read");
+                    return Ok(());
+                }
+            };
+            (
+                run_id,
+                None,
+                task.status,
+                task.claimed_by,
+                task.id,
+                task.repository_change_id,
+                Some(task.description),
+            )
+        } else {
+            let (run, task) = match client
+                .prepare_managed_run(
+                    &plan.repo_id,
+                    &plan.task_id,
+                    &selection.profile.id,
+                    selection.profile.version,
+                    &selection.deployment,
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    if block_intent_on_claim_conflict(client, &plan.repo_id, &intent.id, &error).await {
+                        tracing::info!(task_id = %plan.task_id, "the task was claimed by another executor; its dispatch intent is ended");
+                        return Ok(());
+                    }
+                    leave_intent_pending_after_dispatch_error(client, &plan.repo_id, &intent.id, &error).await;
+                    tracing::warn!(task_id = %plan.task_id, %error, "managed controller could not create and claim task");
+                    return Ok(());
+                }
+            };
+            if let Err(error) = client
+                .update_managed_intent(
+                    &plan.repo_id,
+                    &intent.id,
+                    "run_created",
+                    Some(&run.id),
+                    None,
+                )
+                .await
+            {
+                metrics.set_state(ControllerState::Waiting);
+                metrics.blocked();
+                tracing::warn!(task_id = %plan.task_id, run_id = %run.id, %error, "managed dispatch blocked: Agent Run identity was not durably recorded");
+                return Ok(());
+            }
+            (
+                run.id,
+                run.grant_token,
+                task.status,
+                task.claimed_by,
+                task.id,
+                task.repository_change_id,
+                Some(task.description),
+            )
+        };
+        let Some(repository_change_id) = repository_change_id else {
+            metrics.set_state(ControllerState::Waiting);
+            metrics.blocked();
+            let error = "managed task has no repository change trace";
+            let _ = client
+                .update_managed_intent(
+                    &plan.repo_id,
+                    &intent.id,
+                    "blocked",
+                    Some(&run_id),
+                    Some(error),
+                )
+                .await;
+            tracing::warn!(
+                task_id = %task_id,
+                run_id = %run_id,
+                %error,
+                "managed dispatch blocked without repository change trace"
+            );
+            return Ok(());
+        };
+        let namespace = std::env::var("APP_AGENT_CONTROLLER_NAMESPACE")
+            .unwrap_or_else(|_| "default".into());
+        let worker_platform_base_url = std::env::var(
+            "APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL",
+        )
+        .or_else(|_| std::env::var("APP_PLATFORM_BASE_URL"));
+        let job_result = match (
+            agent_controller_core::build_job_spec(
+                &intent.operation_key,
+                &selection.profile_selection(),
+            ),
+            worker_platform_base_url,
+            KubernetesJobClient::in_cluster(namespace).await,
+        ) {
+            (Ok(spec), Ok(worker_url), Ok(kubernetes)) => {
+                let role = dispatch_role(&plan.skill_tags);
+                let process = process_for_run(
+                    catalog,
+                    &selection.profile,
+                    role,
+                    intent.process.as_ref(),
+                )?;
+                let advisor =
+                    advisor_for_run(catalog, &selection.profile, role);
+                submit_managed_once(&kubernetes, &spec.operation_key, || {
+                    kubernetes.submit(ManagedCreateRequest {
+                        spec: &spec,
+                        deployment: &selection.deployment,
+                        repo_id: &plan.repo_id,
+                        run_id: &run_id,
+                        task_id: &task_id,
+                        repository_change_id: &repository_change_id,
+                        grant_token: grant_token.as_deref(),
+                        task_prompt: task_prompt.as_deref(),
+                        worker_platform_base_url: &worker_url,
+                        role,
+                        process,
+                        advisor,
+                        platform: client,
+                    })
+                })
+                .await
+            }
+            (Err(error), _, _) => Err(anyhow::anyhow!(format!("{error:?}"))),
+            (_, Err(_), _) => Err(anyhow::anyhow!(
+                "worker-visible platform base URL is not configured"
+            )),
+            (_, _, Err(error)) => Err(error),
+        };
+        match job_result {
+            Ok(()) => {
+                client
+                    .update_managed_intent(
+                        &plan.repo_id,
+                        &intent.id,
+                        "job_created",
+                        Some(&run_id),
+                        None,
+                    )
+                    .await?;
+                metrics.claim();
+                tracing::info!(
+                    task_id = %plan.task_id,
+                    run_id = %run_id,
+                    operation_key = %intent.operation_key,
+                    task_status = %task_status,
+                    claimed_by = ?claimed_by,
+                    "managed controller reconciled durable intent and Kubernetes Job"
+                );
+            }
+            Err(error) => {
+                metrics.set_state(ControllerState::Waiting);
+                metrics.blocked();
+                let error_text = error.to_string();
+                let _ = client
+                    .update_managed_intent(
+                        &plan.repo_id,
+                        &intent.id,
+                        "run_created",
+                        Some(&run_id),
+                        Some(&error_text),
+                    )
+                    .await;
+                tracing::warn!(
+                    task_id = %plan.task_id,
+                    run_id = %run_id,
+                    operation_key = %intent.operation_key,
+                    %error,
+                    "managed task remains durable and will be reconciled again"
+                );
+            }
+        }
+    Ok(())
+}
+
 /// Consumes the platform task-status topic. This process only plans work;
 /// claiming and managed execution are separate adapters with their own
 /// idempotency boundaries.
@@ -3425,6 +3805,13 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             tracing::warn!(%error, "recovery Job reconciliation cannot connect to Kubernetes");
                         }
                     }
+                }
+                if let Some(client) = &task_client
+                    && let Err(error) = dispatch_undispatched_tasks(client, &metrics, &config.controller).await
+                {
+                    metrics.set_state(ControllerState::Waiting);
+                    metrics.blocked();
+                    tracing::warn!(%error, "sweep of open tasks without a dispatch intent failed");
                 }
                 if let (Some(client), Some(adapter)) = (&task_client, &external_adapter)
                     && let Err(error) = reconcile_external_operations(client, adapter).await
@@ -3564,320 +3951,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                     if plan.decision == agent_controller_core::DispatchDecision::ManagedWorker
                         && let Some(client) = &task_client
                     {
-                        let catalog_now = metrics.catalog.current();
-                        let Some(catalog) = &catalog_now else {
-                            tracing::warn!(task_id = %plan.task_id, "managed dispatch blocked: profile catalog is not configured");
-                            continue;
-                        };
-                        let requirements = task_requirements_from_tags(&plan.skill_tags);
-                        let role = dispatch_role(&plan.skill_tags);
-                        // An organization-scoped assignment can only match when the
-                        // repository's organization is known.
-                        let organization_id = match client.repository_org_id(&plan.repo_id).await {
-                            Ok(org) => org,
-                            Err(error) => {
-                                tracing::warn!(task_id = %plan.task_id, repo_id = %plan.repo_id, %error, "could not resolve the repository's organization; organization-scoped profile rules cannot apply to this dispatch");
-                                None
-                            }
-                        };
-                        let selection = match catalog.dispatch(&agent_controller_core::DispatchRequest {
-                            repo_id: plan.repo_id.clone(),
-                            organization_id,
-                            role,
-                            requirements: requirements.clone(),
-                            in_flight: std::collections::BTreeMap::new(),
-                        }) {
-                            Ok(selection) => selection,
-                            Err(error) => {
-                                let explanation = match &error {
-                                    agent_controller_core::DispatchError::NoEligibleProfile { excluded } => serde_json::json!({
-                                        "role": role,
-                                        "required_capabilities": requirements.required_capabilities,
-                                        "optional_hints": requirements.optional_capabilities,
-                                        "minimum_isolation": requirements.minimum_isolation,
-                                        "excluded_candidates": excluded,
-                                    }),
-                                };
-                                if let Err(persist_error) = client.record_dispatch_evaluation(
-                                    &plan.repo_id,
-                                    &plan.task_id,
-                                    &plan.operation_key,
-                                    "waiting",
-                                    &explanation,
-                                ).await {
-                                    tracing::error!(task_id = %plan.task_id, %persist_error, "failed to persist the managed profile selection failure");
-                                }
-                                metrics.set_state(ControllerState::Waiting);
-                                metrics.blocked();
-                                tracing::warn!(task_id = %plan.task_id, ?error, "managed dispatch blocked: no eligible profile");
-                                continue;
-                            }
-                        };
-                        let max_concurrency = selection
-                            .runtime
-                            .max_concurrency
-                            .min(selection.deployment.max_concurrency);
-                        let capacity_wait = capacity_wait_for(role, &|name| std::env::var(name).ok());
-                        let explanation = dispatch_explanation(&selection, role);
-                        if let Err(error) = client.record_dispatch_evaluation(
-                            &plan.repo_id,
-                            &plan.task_id,
-                            &plan.operation_key,
-                            "selected",
-                            &explanation,
-                        ).await {
-                            metrics.set_state(ControllerState::Waiting);
-                            metrics.blocked();
-                            tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: selection explanation could not be persisted");
-                            continue;
-                        }
-                        if capacity_wait > Duration::ZERO {
-                            tracing::debug!(task_id = %plan.task_id, wait_secs = capacity_wait.as_secs(), "an explore dispatch waits up to this long for a free slot");
-                        }
-                        let process_to_pin = match process_for_run(catalog, &selection.profile, role, None) {
-                            Ok(process) => process,
-                            Err(error) => {
-                                metrics.blocked();
-                                tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: the profile's process could not be resolved");
-                                continue;
-                            }
-                        };
-                        let intent = match wait_for_capacity(
-                            || client.reserve_managed_intent(
-                                &plan,
-                                &selection.profile,
-                                max_concurrency,
-                                &explanation,
-                                process_to_pin.as_deref(),
-                                Some(selection.deployment.id.as_str()),
-                            ),
-                            Duration::from_secs(5),
-                            capacity_wait,
-                        )
-                        .await
-                        {
-                            Ok(intent) => intent,
-                            Err(error) => {
-                                metrics.set_state(ControllerState::Waiting);
-                                metrics.blocked();
-                                tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: durable intent could not be reserved");
-                                continue;
-                            }
-                        };
-                        if intent.state == "blocked" || intent.state == "job_created" {
-                            metrics.redelivery();
-                            tracing::debug!(task_id = %plan.task_id, operation_key = %intent.operation_key, state = %intent.state, "managed intent already reconciled");
-                            continue;
-                        }
-                        if intent.profile_id != selection.profile.id || intent.profile_version != selection.profile.version {
-                            metrics.set_state(ControllerState::Waiting);
-                            metrics.blocked();
-                            tracing::warn!(
-                                task_id = %plan.task_id,
-                                operation_key = %intent.operation_key,
-                                expected_profile = %selection.profile.id,
-                                expected_version = selection.profile.version,
-                                actual_profile = %intent.profile_id,
-                                actual_version = intent.profile_version,
-                                "managed dispatch blocked: durable intent profile changed"
-                            );
-                            continue;
-                        }
-                        let intent = match client.acquire_managed_intent_lease(intent).await {
-                            Ok(intent) => intent,
-                            Err(error) => {
-                                metrics.redelivery();
-                                tracing::debug!(task_id = %plan.task_id, %error, "managed intent is already being reconciled by another controller");
-                                continue;
-                            }
-                        };
-                        let (
-                            run_id,
-                            grant_token,
-                            task_status,
-                            claimed_by,
-                            task_id,
-                            repository_change_id,
-                            task_prompt,
-                        ) = if let Some(run_id) = intent.run_id.clone() {
-                            let task = match client.task_details(&plan.repo_id, &plan.task_id).await {
-                                Ok(task) => task,
-                                Err(error) => {
-                                    metrics.set_state(ControllerState::Waiting);
-                                    metrics.blocked();
-                                    tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: task description could not be read");
-                                    continue;
-                                }
-                            };
-                            (
-                                run_id,
-                                None,
-                                task.status,
-                                task.claimed_by,
-                                task.id,
-                                task.repository_change_id,
-                                Some(task.description),
-                            )
-                        } else {
-                            let (run, task) = match client
-                                .prepare_managed_run(
-                                    &plan.repo_id,
-                                    &plan.task_id,
-                                    &selection.profile.id,
-                                    selection.profile.version,
-                                    &selection.deployment,
-                                )
-                                .await
-                            {
-                                Ok(result) => result,
-                                Err(error) => {
-                                    if block_intent_on_claim_conflict(client, &plan.repo_id, &intent.id, &error).await {
-                                        tracing::info!(task_id = %plan.task_id, "the task was claimed by another executor; its dispatch intent is ended");
-                                        continue;
-                                    }
-                                    leave_intent_pending_after_dispatch_error(client, &plan.repo_id, &intent.id, &error).await;
-                                    tracing::warn!(task_id = %plan.task_id, %error, "managed controller could not create and claim task");
-                                    continue;
-                                }
-                            };
-                            if let Err(error) = client
-                                .update_managed_intent(
-                                    &plan.repo_id,
-                                    &intent.id,
-                                    "run_created",
-                                    Some(&run.id),
-                                    None,
-                                )
-                                .await
-                            {
-                                metrics.set_state(ControllerState::Waiting);
-                                metrics.blocked();
-                                tracing::warn!(task_id = %plan.task_id, run_id = %run.id, %error, "managed dispatch blocked: Agent Run identity was not durably recorded");
-                                continue;
-                            }
-                            (
-                                run.id,
-                                run.grant_token,
-                                task.status,
-                                task.claimed_by,
-                                task.id,
-                                task.repository_change_id,
-                                Some(task.description),
-                            )
-                        };
-                        let Some(repository_change_id) = repository_change_id else {
-                            metrics.set_state(ControllerState::Waiting);
-                            metrics.blocked();
-                            let error = "managed task has no repository change trace";
-                            let _ = client
-                                .update_managed_intent(
-                                    &plan.repo_id,
-                                    &intent.id,
-                                    "blocked",
-                                    Some(&run_id),
-                                    Some(error),
-                                )
-                                .await;
-                            tracing::warn!(
-                                task_id = %task_id,
-                                run_id = %run_id,
-                                %error,
-                                "managed dispatch blocked without repository change trace"
-                            );
-                            continue;
-                        };
-                        let namespace = std::env::var("APP_AGENT_CONTROLLER_NAMESPACE")
-                            .unwrap_or_else(|_| "default".into());
-                        let worker_platform_base_url = std::env::var(
-                            "APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL",
-                        )
-                        .or_else(|_| std::env::var("APP_PLATFORM_BASE_URL"));
-                        let job_result = match (
-                            agent_controller_core::build_job_spec(
-                                &intent.operation_key,
-                                &selection.profile_selection(),
-                            ),
-                            worker_platform_base_url,
-                            KubernetesJobClient::in_cluster(namespace).await,
-                        ) {
-                            (Ok(spec), Ok(worker_url), Ok(kubernetes)) => {
-                                let role = dispatch_role(&plan.skill_tags);
-                                let process = process_for_run(
-                                    catalog,
-                                    &selection.profile,
-                                    role,
-                                    intent.process.as_ref(),
-                                )?;
-                                let advisor =
-                                    advisor_for_run(catalog, &selection.profile, role);
-                                submit_managed_once(&kubernetes, &spec.operation_key, || {
-                                    kubernetes.submit(ManagedCreateRequest {
-                                        spec: &spec,
-                                        deployment: &selection.deployment,
-                                        repo_id: &plan.repo_id,
-                                        run_id: &run_id,
-                                        task_id: &task_id,
-                                        repository_change_id: &repository_change_id,
-                                        grant_token: grant_token.as_deref(),
-                                        task_prompt: task_prompt.as_deref(),
-                                        worker_platform_base_url: &worker_url,
-                                        role,
-                                        process,
-                                        advisor,
-                                        platform: client,
-                                    })
-                                })
-                                .await
-                            }
-                            (Err(error), _, _) => Err(anyhow::anyhow!(format!("{error:?}"))),
-                            (_, Err(_), _) => Err(anyhow::anyhow!(
-                                "worker-visible platform base URL is not configured"
-                            )),
-                            (_, _, Err(error)) => Err(error),
-                        };
-                        match job_result {
-                            Ok(()) => {
-                                client
-                                    .update_managed_intent(
-                                        &plan.repo_id,
-                                        &intent.id,
-                                        "job_created",
-                                        Some(&run_id),
-                                        None,
-                                    )
-                                    .await?;
-                                metrics.claim();
-                                tracing::info!(
-                                    task_id = %plan.task_id,
-                                    run_id = %run_id,
-                                    operation_key = %intent.operation_key,
-                                    task_status = %task_status,
-                                    claimed_by = ?claimed_by,
-                                    "managed controller reconciled durable intent and Kubernetes Job"
-                                );
-                            }
-                            Err(error) => {
-                                metrics.set_state(ControllerState::Waiting);
-                                metrics.blocked();
-                                let error_text = error.to_string();
-                                let _ = client
-                                    .update_managed_intent(
-                                        &plan.repo_id,
-                                        &intent.id,
-                                        "run_created",
-                                        Some(&run_id),
-                                        Some(&error_text),
-                                    )
-                                    .await;
-                                tracing::warn!(
-                                    task_id = %plan.task_id,
-                                    run_id = %run_id,
-                                    operation_key = %intent.operation_key,
-                                    %error,
-                                    "managed task remains durable and will be reconciled again"
-                                );
-                            }
-                        }
+                        dispatch_managed_plan(client, &metrics, &plan).await?;
                     }
             }
         }
@@ -5508,5 +5582,58 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// REQ-STS-003: an open task without an intent goes through the same selection as the event that opened it. With no profile
+    /// to take it the reason is recorded, nothing is reserved, and the task stays offered. A task `plan_for` would not plan (no tag,
+    /// no plan behind it) is not touched.
+    #[tokio::test]
+    async fn an_open_task_without_an_intent_is_dispatched_like_its_event_and_waits_with_a_reason() {
+        let (base, seen) = recording_platform(vec![(
+            "GET /managed-job-intents/undispatched-tasks",
+            "200 OK",
+            r#"[{"task_id":"t1","repo_id":"r","skill_tags":["coding"],"coding_ready":false},
+                {"task_id":"t2","repo_id":"r","skill_tags":[],"coding_ready":false},
+                {"task_id":"t3","repo_id":"r","skill_tags":[],"coding_ready":true}]"#,
+        ), ("POST /repos/r/tasks/t1/dispatch-evaluation", "200 OK", "{}"), ("POST /repos/r/tasks/t3/dispatch-evaluation", "200 OK", "{}")]).await;
+        let client = PlatformTaskClient::new(&base, "token").unwrap();
+        let metrics = ControllerMetrics::default();
+        metrics.catalog.seed_env(Some(agent_controller_core::DispatchCatalog::default()));
+        let managed = agent_controller_core::ControllerConfig { enabled: true, mode: agent_controller_core::DispatchMode::Managed };
+
+        let dispatched = dispatch_undispatched_tasks(&client, &metrics, &managed).await.unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.contains(&"POST /repos/r/tasks/t1/dispatch-evaluation".to_owned()), "the tagged task is selected: {seen:?}");
+        assert!(seen.contains(&"POST /repos/r/tasks/t3/dispatch-evaluation".to_owned()), "the planned task is selected: {seen:?}");
+        assert!(!seen.iter().any(|request| request.contains("/t2")), "a task with neither tag nor plan is not touched: {seen:?}");
+        assert!(!seen.iter().any(|request| request.contains("managed-job-intents") && request.starts_with("POST")), "no profile took it, so nothing is reserved: {seen:?}");
+        assert_eq!(dispatched, 2, "both reached the selection path and returned");
+    }
+
+    /// Only managed mode dispatches: with the controller in external mode the platform's offer is ignored.
+    #[tokio::test]
+    async fn open_tasks_are_not_dispatched_unless_the_controller_manages_workers() {
+        let (base, seen) = recording_platform(vec![(
+            "GET /managed-job-intents/undispatched-tasks",
+            "200 OK",
+            r#"[{"task_id":"t1","repo_id":"r","skill_tags":["coding"],"coding_ready":false}]"#,
+        )]).await;
+        let client = PlatformTaskClient::new(&base, "token").unwrap();
+        let metrics = ControllerMetrics::default();
+        metrics.catalog.seed_env(Some(agent_controller_core::DispatchCatalog::default()));
+        let external = agent_controller_core::ControllerConfig { enabled: true, mode: agent_controller_core::DispatchMode::External };
+
+        assert_eq!(dispatch_undispatched_tasks(&client, &metrics, &external).await.unwrap(), 0);
+        assert_eq!(seen.lock().unwrap().clone(), vec!["GET /managed-job-intents/undispatched-tasks".to_owned()]);
+    }
+
+    /// A platform that answers the offer with an error is reported, not taken for an empty offer.
+    #[tokio::test]
+    async fn a_failed_offer_is_an_error_and_not_an_empty_one() {
+        let (base, _) = recording_platform(vec![("GET /managed-job-intents/undispatched-tasks", "500 Internal Server Error", "{}")]).await;
+        let client = PlatformTaskClient::new(&base, "token").unwrap();
+        let managed = agent_controller_core::ControllerConfig { enabled: true, mode: agent_controller_core::DispatchMode::Managed };
+        assert!(dispatch_undispatched_tasks(&client, &ControllerMetrics::default(), &managed).await.is_err());
     }
 }
