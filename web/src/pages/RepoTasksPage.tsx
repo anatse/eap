@@ -37,6 +37,9 @@ import { Textarea } from "@/components/ui/textarea";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
+/// How often a page that shows a waiting task reads the task list again.
+const WAIT_REFRESH_MS = 15_000;
+
 const STATUS_FILTERS = ["all", "open", "in_progress", "blocked", "done", "cancelled"] as const;
 type StatusFilter = (typeof STATUS_FILTERS)[number];
 
@@ -109,6 +112,16 @@ export function RepoTasksPage() {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repoId, filter]);
+
+  // A wait ends by itself, with no action on the page, so while any task waits the list is read again: the line must not stay
+  // after the attempt has started, nor the button offer a "continue now" that the server would refuse.
+  const anyTaskWaits = tasks?.some((task) => task.model_limit_wait) ?? false;
+  useEffect(() => {
+    if (!anyTaskWaits) return;
+    const timer = window.setInterval(() => void load(), WAIT_REFRESH_MS);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [anyTaskWaits, repoId, filter]);
 
   // Several tasks taken out of the queue at once: a queue grows stale (old ratifications, leftovers of earlier
   // runs), and every task with no tag is picked up by a coding agent when the controller restarts.

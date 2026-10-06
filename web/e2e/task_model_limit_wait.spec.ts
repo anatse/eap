@@ -79,3 +79,66 @@ test("a waiting task shows the wait and continues now; a task that does not wait
   await expect(waitingRow.getByRole("status")).toHaveCount(0);
   expect(resumeRequests).toHaveLength(1);
 });
+
+// Live check of 4.3 (2026-10-06): the wait had ended by itself when "Continue now" was pressed, the server answered 409 "the task
+// does not wait", and the page showed it as an error and kept the stale line. A wait that ended is not an error.
+function mockTasks(page: import("@playwright/test").Page, state: { waiting: boolean; resumeStatus?: number; reads: number }) {
+  const waiting = {
+    model_limit_wait: { deployment: "mock-model", deployment_id: "c0764dda-2304-4af2-b798-987f1c43d428", limit_source: "provider_header", resumes_at: "2026-10-06T09:44:32Z", waited_seconds: 90, limit_seconds: 172800 },
+  };
+  const fulfillApi = async (route: Route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    url.pathname = url.pathname.replace(/^\/api(?=\/)/, "");
+    if (url.pathname === `/repos/${repoId}/tasks` && request.method() === "GET") {
+      state.reads += 1;
+      await route.fulfill({ json: [task(waitingId, "Waits for the model", state.waiting ? waiting : {})] });
+    } else if (url.pathname === `/repos/${repoId}/tasks/${waitingId}/resume-wait` && request.method() === "POST") {
+      state.waiting = false;
+      await route.fulfill({ status: state.resumeStatus ?? 200, json: state.resumeStatus === 409 ? { error: "the task does not wait for a model limit" } : { retries_resumed: 1, pauses_lifted: 1 } });
+    } else if (url.pathname === "/users") {
+      await route.fulfill({ json: { items: [], has_more: false } });
+    } else {
+      await route.fulfill({ json: [] });
+    }
+  };
+  return Promise.all([page.route("**/api/**", fulfillApi), page.route("https://127.0.0.1:8080/**", fulfillApi)]);
+}
+
+async function signedIn(page: import("@playwright/test").Page) {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("access_token", "ui-test-token");
+    sessionStorage.setItem("access_token_expires_at", String(Date.now() + 600_000));
+  });
+}
+
+test("\"Continue now\" after the wait has already ended is not an error and removes the stale line", async ({ page }) => {
+  await signedIn(page);
+  const state = { waiting: true, resumeStatus: 409, reads: 0 };
+  await mockTasks(page, state);
+  await page.goto(`/repos/${repoId}/tasks`);
+  const row = page.getByRole("listitem").filter({ hasText: "Waits for the model" });
+  await expect(row.getByRole("status")).toBeVisible();
+
+  await row.getByRole("button", { name: "Continue now" }).click();
+
+  await expect(row.getByRole("status")).toHaveCount(0);
+  await expect(page.getByText("HTTP 409")).toHaveCount(0);
+  await expect(page.getByText("does not wait")).toHaveCount(0);
+});
+
+test("a wait that ends by itself disappears from the page without any click", async ({ page }) => {
+  await signedIn(page);
+  await page.clock.install();
+  const state = { waiting: true, reads: 0 };
+  await mockTasks(page, state);
+  await page.goto(`/repos/${repoId}/tasks`);
+  const row = page.getByRole("listitem").filter({ hasText: "Waits for the model" });
+  await expect(row.getByRole("status")).toBeVisible();
+
+  state.waiting = false;
+  await page.clock.runFor(16_000);
+
+  await expect(row.getByRole("status")).toHaveCount(0);
+  expect(state.reads).toBeGreaterThan(1);
+});
