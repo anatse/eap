@@ -236,15 +236,17 @@ fn lease_sql(job_created_rule: &str, pick: &str) -> String {
                   FROM managed_job_intent slot LEFT JOIN agent_run run ON run.id = slot.run_id
                  WHERE (slot.state = 'pending' AND slot.lease_expires_at > now())
                     OR slot.state = 'run_created'
-                    OR (slot.state = 'job_created' AND run.status IN ('created', 'running'))
+                    OR (slot.state = 'job_created' AND (run.status IN ('created', 'running') OR run.finished_at > now() - interval '30 seconds'))
                 UNION ALL
                 -- A retry attempt runs under its own run: the intent still names the first run, which has ended. Until the
                 -- retry's run ends the chain keeps the slot (seen live in 4.1: three attempts ran at once on a one-slot profile).
                 -- A retry that waits for a provider limit (`not_before` ahead) holds nothing: its deployment is paused anyway.
+                -- A run that has just ended still holds its slot for 30 seconds: its chain may reserve the next attempt in that time, and
+                -- the slot must not go to another task in the gap (seen live: the next task took it two seconds after the run ended).
                 SELECT retry.profile_id, retry.profile_version
                   FROM managed_job_retry retry LEFT JOIN agent_run retry_run ON retry_run.id = retry.child_run_id
                  WHERE (retry.state IN ('reserved', 'run_created') AND (retry.not_before IS NULL OR retry.not_before <= now()))
-                    OR (retry.state = 'job_created' AND retry_run.status IN ('created', 'running'))
+                    OR (retry.state = 'job_created' AND (retry_run.status IN ('created', 'running') OR retry_run.finished_at > now() - interval '30 seconds'))
             ) holder
              GROUP BY holder.profile_id, holder.profile_version
          ),
@@ -2907,6 +2909,8 @@ mod managed_retry_tests {
         let (first_run, retry_run) = (Uuid::new_v4(), Uuid::new_v4());
         runs.create(new_run(first_run, None, queue.tasks[0])).await.unwrap();
         runs.transition(first_run, "controller", AgentRunStatus::Failed, Some("first attempt failed"), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
+        // Long ended: only the retry's run is what could hold the slot here.
+        sqlx::query("UPDATE agent_run SET finished_at = now() - interval '1 minute' WHERE id = $1").bind(first_run).execute(&pool).await.unwrap();
         runs.create(new_run(retry_run, Some(first_run), queue.tasks[0])).await.unwrap();
         sqlx::query("UPDATE managed_job_intent SET state = 'job_created', run_id = $2 WHERE id = $1").bind(queue.ids[0]).bind(first_run).execute(&pool).await.unwrap();
         sqlx::query(
@@ -2920,8 +2924,35 @@ mod managed_retry_tests {
         assert!(!waiting.contains(&queue.ids[1]), "the next task must wait while the retry of the first runs: {waiting:?}");
 
         runs.transition(retry_run, "controller", AgentRunStatus::Failed, Some("retry failed"), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
+        sqlx::query("UPDATE agent_run SET finished_at = now() - interval '1 minute' WHERE id = $1").bind(retry_run).execute(&pool).await.unwrap();
         let after = queue.sweep_and_leased().await;
         assert!(after.contains(&queue.ids[1]), "the slot is free once the retry's run has ended: {after:?}");
+    }
+
+    /// REQ-STS-003 (live run 4.1, third run): a run that has just ended may be followed by a retry of its chain, which the controller
+    /// reserves a moment later. In that moment the slot must not go to the next task: two seconds after the first run ended, the next
+    /// task took it and both ran at once. The slot is held for 30 seconds after the end, for the intent's run and for a retry's alike.
+    #[tokio::test]
+    async fn a_slot_is_held_for_a_moment_after_the_run_that_owned_it_ended() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, None), (AgentTaskPriority::Normal, None)]).await;
+        let runs = PostgresAgentRunRepository::new(pool.clone());
+        let run_id = Uuid::new_v4();
+        runs.create(NewAgentRun {
+            id: run_id, repo_id: queue.repo_id, system_id: None, spec_change_id: None, agent_task_id: Some(queue.tasks[0]), repository_change_id: None,
+            parent_run_id: None, subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(), provider: None,
+            model_id: None, profile_id: Some(queue.profile.clone()), profile_version: Some(1), deployment_id: None,
+            deployment_catalog_entity_id: None, deployment_version: None, model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap();
+        runs.transition(run_id, "controller", AgentRunStatus::Failed, Some("failed"), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
+        sqlx::query("UPDATE managed_job_intent SET state = 'job_created', run_id = $2 WHERE id = $1").bind(queue.ids[0]).bind(run_id).execute(&pool).await.unwrap();
+
+        let just_ended = queue.sweep_and_leased().await;
+        assert!(!just_ended.contains(&queue.ids[1]), "the slot is still the first chain's a moment after its run ended: {just_ended:?}");
+
+        sqlx::query("UPDATE agent_run SET finished_at = now() - interval '1 minute' WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
+        let later = queue.sweep_and_leased().await;
+        assert!(later.contains(&queue.ids[1]), "the slot is free once the moment has passed: {later:?}");
     }
 
     /// REQ-STS-003 over the direct lease: a controller asking for the lease of an intent that is not first in its queue is
