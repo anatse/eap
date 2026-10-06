@@ -854,10 +854,14 @@ impl SpecStore {
         let active: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM agent_run r JOIN agent_task t ON t.id = r.agent_task_id
-                 WHERE t.product_process_execution_id = $1 AND r.status IN ('created','running')
+                 WHERE t.product_process_execution_id = $1
+                   AND (r.status = 'running'
+                        OR (r.status = 'created' AND NOT EXISTS (
+                            SELECT 1 FROM managed_job_retry waiting
+                             WHERE waiting.child_run_id = r.id AND waiting.state IN ('reserved','run_created'))))
              ) OR EXISTS (
                 SELECT 1 FROM managed_job_retry mr JOIN agent_task t ON t.id = mr.task_id
-                 WHERE t.product_process_execution_id = $1 AND mr.state IN ('reserved','run_created','job_created')
+                 WHERE t.product_process_execution_id = $1 AND mr.state = 'job_created'
              ) OR EXISTS (
                 SELECT 1 FROM managed_job_intent intent JOIN agent_task t ON t.id = intent.task_id
                  WHERE t.product_process_execution_id = $1
@@ -886,10 +890,18 @@ impl SpecStore {
                 SELECT 1 FROM agent_run run JOIN agent_task task ON task.id = run.agent_task_id
                  WHERE task.product_process_execution_id = $1
                    AND run.status NOT IN ('completed', 'failed', 'cancelled', 'timed_out')
+                   AND NOT (run.status = 'created' AND EXISTS (
+                       SELECT 1 FROM managed_job_retry waiting
+                        WHERE waiting.child_run_id = run.id AND waiting.state IN ('reserved','run_created')))
              )",
         )
         .bind(execution_id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         if active { tx.commit().await.map_err(|e| Error::Other(e.to_string()))?; return Ok(false); }
+        // Same effect as `AgentTaskRepository::cancel` has on a task's waiting retries (REQ-ACI-029); the shared helper
+        // lives in `metadata`, which this crate already depends on.
+        let task_ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM agent_task WHERE product_process_execution_id = $1")
+            .bind(execution_id).fetch_all(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        metadata::cancel_pending_retries(&mut tx, &task_ids).await?;
         sqlx::query("UPDATE agent_task SET status = 'cancelled', updated_at = now() WHERE product_process_execution_id = $1 AND status IN ('open', 'in_progress')")
             .bind(execution_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         sqlx::query("UPDATE product_process_execution SET status = 'cancelled', revision = revision + 1 WHERE id = $1")
