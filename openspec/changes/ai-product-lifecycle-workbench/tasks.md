@@ -1,6 +1,14 @@
 # План реализации
 
 Постановка принята; каждый MR содержит ближайший завершённый вертикальный срез.
+Поправка D15 от 2026-10-07 следует решению пользователя: Git-стадия без
+profile_version выбирает последнюю доступную версию при новом Start и
+закрепляет её в execution. Документальная поправка требует merge/adoption
+до реализации; она не завершает 4.4. В срез 4.4 входит importer → Start →
+resolved binding → существующий controller → traced Explore Run и показ
+выбранной версии. Проверки: обновление каталога влияет только на новый Start;
+повтор ключа/replay/restart сохраняют pin; недоступный профиль не оставляет
+execution/task/outbox. Старые explicit pins и observation сохраняются.
 V1 включает разделы 1–5. V2 редактора планируется отдельно после V1;
 она не является зависимостью приёмки V1. Исполнитель каждого среза — модель
 реализации уровня Sonnet; изменение решений D1–D6 — отдельное архитектурное ревью.
@@ -39,7 +47,7 @@ allocate_requirement_ids. Детали D8–D12 предъявляются дл�
 
 - [ ] 4.2 Расширить версионируемый контракт стадии и импорт hooks/profile/execution binding с явной совместимостью v1 (Opus → Sonnet; REQ-PLW-009, REQ-PLW-010, REQ-PLW-011; зависит от 4.1 и design-ревью D8–D12; доказательство: настоящий Git YAML и importer отклоняют неизвестные skills/profile/backend, фиксируют версии, показывают поля REST/MCP/UI, старый execution не начинает dispatch; ловушка: role доступа используется как профиль агента или v1 автоматически запускает исторические задачи).
 - [ ] 4.3 Провести текущий Kubernetes dispatch через AgentExecutionAdapter и durable invocation (Sonnet; REQ-PLW-011, REQ-PLW-012; зависит от 4.2; доказательство: controller запускает настоящий Job с traced Run, повтор outbox/restart восстанавливает одну операцию; ловушка: trait существует, а реальный dispatch продолжает прямой вызов Kubernetes).
-- [ ] 4.4 Запустить Discovery из импортированной Git-спецификации через существующий controller (Luna; REQ-PLW-009, REQ-PLW-013, REQ-PLW-014; зависит от 4.3; следует D13.1: Git — самостоятельный вход, отсутствие intent закрепляется явно; доказательство: настоящий importer → Start из браузера без служебных UUID/SHA → pinned execution/visit и durable outbox → controller создаёт одну связанную рабочую Explore-сессию и один traced Explore Run с Git-источником; повтор Start/outbox и controller restart не создают вторую сессию, задачу или Run; ловушка: ручная постановка task, ручной Explore result, неявно выбранная реплика или intent SHA-заглушка).
+- [ ] 4.4 Запустить Discovery из импортированной Git-спецификации через существующий controller (Luna; REQ-PLW-009, REQ-PLW-013, REQ-PLW-014; зависит от 4.3 и принятия D15; следует D15 (последняя доступная версия при новом Start, затем immutable pin) и D13.1: Git — самостоятельный вход, отсутствие intent закрепляется явно; доказательство: настоящий importer → Start из браузера без служебных UUID/SHA → pinned execution/visit и durable outbox → controller создаёт одну связанную рабочую Explore-сессию и один traced Explore Run с Git-источником; повтор Start/outbox и controller restart не создают вторую сессию, задачу или Run; ловушка: ручная постановка task, ручной Explore result, неявно выбранная реплика или intent SHA-заглушка).
 - [ ] 4.42 Принять результат Git-Discovery от исходного Explore Run и проверить переход (Luna; REQ-PLW-009, REQ-PLW-013, REQ-PLW-014; зависит от 4.4; следует D13.1–D13.2: отсутствие intent остаётся явным, результат принадлежит конкретному visit; доказательство: controller callback от реального Explore Run проходит проверку output/source и сохраняется как typed result, допустимый следующий узел виден в БД/REST/MCP/UI, human gate не запускает Delivery, duplicate/late/foreign callback отклоняются; ловушка: ручная публикация результата или поздний ответ старого visit продвигает новый).
 - [ ] 4.41 Запустить Discovery из исходного диалога отдельной рабочей Explore-сессией (Luna; REQ-PLW-009, REQ-PLW-013, REQ-PLW-014; зависит от 4.42; следует D13.2: режим исходной беседы сохраняется, последняя реплика не становится поручением без явного выбора пользователя; доказательство: браузерный Start связывает исходный диалог, отдельную идемпотентную Explore-сессию и проверенное dispatch/result поведение; ловушка: запуск в исходной сессии или ручной ввод session_id).
 - [ ] 4.5 Исполнить before/main/after с pinned скилами и восстановлением фаз (Sonnet; REQ-PLW-010, REQ-PLW-012, REQ-PLW-013; зависит от 4.41; доказательство: реальные failing before/after блокируют шаг/переход, restart не повторяет completed hook, human-stage after ждёт durable решения; ловушка: неизвестный скил даёт StageSkipped или after считается необязательным).
