@@ -64,7 +64,7 @@ pub use task_graph::{
     RepositoryTaskGraph, ScenarioTaskBinding, ScenarioTaskExecution, TaskBindingError,
     TaskBindingStatus,
 };
-pub use task_result::{canonical_context, persist_task_result, RepositoryTaskArtifact, RepositoryTaskResult, RepositoryTaskResultError, MAX_LOGS_BYTES};
+pub use task_result::{canonical_context, persist_task_result, persist_task_result_for_contexts, RepositoryTaskArtifact, RepositoryTaskResult, RepositoryTaskResultError, MAX_LOGS_BYTES};
 pub use proposal_check::{check_proposal, check_sources, requirement_ids_in, ProposalFiles, ProposalProblem, SourceLedger};
 pub use render::render;
 pub use store::{
