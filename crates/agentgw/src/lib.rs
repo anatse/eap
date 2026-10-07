@@ -6905,7 +6905,7 @@ pub const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "create_ch
 /// Bookkeeping the proposal and explore workers perform on their own so a profile cannot disable cold recovery, the
 /// report of the attempt's end or the report of its usage.
 pub const PROPOSE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "record_agent_run_usage", "transition_agent_run"];
-pub const EXPLORE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "get_explore_context", "record_agent_run_usage", "transition_agent_run"];
+pub const EXPLORE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "get_explore_context", "get_tool_skills", "publish_explore_result", "record_agent_run_usage", "transition_agent_run"];
 
 /// The tools a process document names across all its `model` stages, as platform tool names (stages write
 /// them `mcp__<name>`): the union REQ-ACI-023 grants for the whole chain. `None` when no stage names any --
