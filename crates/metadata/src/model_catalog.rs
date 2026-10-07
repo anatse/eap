@@ -808,15 +808,16 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
             }
         }
         // A run under way on a profile or deployment is a reference too: deleting what it runs on would pull the model from under it.
+        let under_way = crate::agent_run::run_under_way_sql("run", true);
         let live_runs: i64 = match kind {
-            CatalogKind::Profile => sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE profile_id = $1 AND status IN ('created', 'running', 'waiting_human')").bind(&slug).fetch_one(&mut *tx).await,
-            CatalogKind::Deployment => sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE deployment_catalog_entity_id = $1 AND status IN ('created', 'running', 'waiting_human')").bind(id).fetch_one(&mut *tx).await,
+            CatalogKind::Profile => sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM agent_run run WHERE run.profile_id = $1 AND {under_way}"))).bind(&slug).fetch_one(&mut *tx).await,
+            CatalogKind::Deployment => sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM agent_run run WHERE run.deployment_catalog_entity_id = $1 AND {under_way}"))).bind(id).fetch_one(&mut *tx).await,
             CatalogKind::Runtime => {
                 let (profile, deployment) = (body.get("profile_id").and_then(Value::as_str).unwrap_or_default().to_owned(), body.get("deployment").and_then(Value::as_str).unwrap_or_default().to_owned());
-                sqlx::query_scalar(
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                     "SELECT count(*) FROM agent_run run JOIN catalog_entity dep ON dep.id = run.deployment_catalog_entity_id
-                      WHERE run.profile_id = $1 AND dep.org_id = $2 AND dep.slug = $3 AND run.status IN ('created', 'running', 'waiting_human')",
-                ).bind(profile).bind(org_id).bind(deployment).fetch_one(&mut *tx).await
+                      WHERE run.profile_id = $1 AND dep.org_id = $2 AND dep.slug = $3 AND {under_way}"
+                ))).bind(profile).bind(org_id).bind(deployment).fetch_one(&mut *tx).await
             }
             _ => Ok(0),
         }.map_err(db_error)?;

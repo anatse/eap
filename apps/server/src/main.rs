@@ -7621,6 +7621,94 @@ rules:
         assert_eq!((back["status"].as_str(), back["blocked_reason"].as_str()), (Some("blocked"), Some("dependencies")), "a return does not skip a dependency: {back}");
     }
 
+    /// stale-created-runs (REQ-SCR-001/002): a run made and never started for more than a day is not under way. It does not refuse
+    /// a change of the start time or the return of a cancelled task; a younger `created` run and a `running` run of any age still do.
+    #[tokio::test]
+    async fn an_abandoned_created_run_does_not_hold_back_a_task_but_a_fresh_or_a_running_one_does() {
+        let fixture = proposal_fixture(false).await;
+        let repo = fixture.repo_id.as_uuid();
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let agent = fixture.agent_bearer.clone();
+        let operations = call(agent.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await;
+        let change_id: Uuid = output(&operations)["repository_change_id"].as_str().unwrap().parse().unwrap();
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let human = basic(&auth::pat::create(&fixture.pool, &fixture.subject, "a person", None).await.unwrap().token);
+        let new_task = |title: &'static str| {
+            let (call, agent) = (call, agent.clone());
+            async move {
+                let created = call(agent, "create_task", serde_json::json!({"repo_id": repo, "title": title, "repository_change_id": change_id})).await;
+                output(&created)["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+            }
+        };
+        let add_run = |task_id: Uuid, status: &'static str, hours_ago: i64| {
+            let pool = fixture.pool.clone();
+            async move {
+                let run_id = Uuid::new_v4();
+                sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness, status, created_at) VALUES ($6, $1, $2, $3, 'alice', 'agent', 'test', $4, now() - ($5::bigint * interval '1 hour'))")
+                    .bind(repo).bind(task_id).bind(change_id).bind(status).bind(hours_ago).bind(run_id).execute(&pool).await.unwrap();
+                run_id
+            }
+        };
+        // The controller's own record of a run it made: an intent in `run_created` that names the run.
+        let add_intent = |task_id: Uuid, run_id: Uuid| {
+            let pool = fixture.pool.clone();
+            async move {
+                sqlx::query("INSERT INTO managed_job_intent (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation, max_concurrency, state, run_id) VALUES ($1, $2, $3, $3, 'p', 1, '{}', 1, 'run_created', $4)")
+                    .bind(repo).bind(task_id).bind(format!("scr:{task_id}")).bind(run_id).execute(&pool).await.unwrap();
+            }
+        };
+        let patch_start = |task_id: Uuid| {
+            let (app, human) = (fixture.app.clone(), human.clone());
+            let start = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+            async move { patch_json_as(&app, Some(&human), &format!("/repos/{repo}/tasks/{task_id}"), serde_json::json!({"start_not_before": start})).await }
+        };
+        let cancel_and_reopen = |task_id: Uuid| {
+            let (app, human) = (fixture.app.clone(), human.clone());
+            async move {
+                let (status, _) = post_json_as(&app, Some(&human), &format!("/repos/{repo}/tasks/{task_id}/cancel"), serde_json::json!({})).await;
+                assert_eq!(status, StatusCode::OK);
+                post_json_as(&app, Some(&human), &format!("/repos/{repo}/tasks/{task_id}/reopen"), serde_json::json!({})).await
+            }
+        };
+
+        // A run created 25 hours ago and never started does not hold the start time back.
+        let forgotten = new_task("forgotten run").await;
+        add_run(forgotten, "created", 25).await;
+        let (status, moved) = patch_start(forgotten).await;
+        assert_eq!(status, StatusCode::OK, "an abandoned run does not refuse a new start time: {moved}");
+        // The same task, cancelled, returns to the queue.
+        let (status, back) = cancel_and_reopen(forgotten).await;
+        assert_eq!((status, back["status"].as_str()), (StatusCode::OK, Some("open")), "an abandoned run does not refuse the return: {back}");
+
+        // A run created an hour ago refuses both.
+        let fresh = new_task("fresh run").await;
+        add_run(fresh, "created", 1).await;
+        assert_eq!(patch_start(fresh).await.0, StatusCode::CONFLICT, "a fresh created run is under way");
+        assert_eq!(cancel_and_reopen(fresh).await.0, StatusCode::CONFLICT, "a fresh created run refuses the return");
+
+        // The controller's intent in `run_created` follows its run: abandoned with it, under way while the run is.
+        let stuck = new_task("intent of a forgotten run").await;
+        let stuck_run = add_run(stuck, "created", 26).await;
+        add_intent(stuck, stuck_run).await;
+        assert_eq!(patch_start(stuck).await.0, StatusCode::OK, "an intent whose run was never started for a day does not refuse either");
+        let live_intent = new_task("intent of a fresh run").await;
+        let live_run = add_run(live_intent, "created", 1).await;
+        add_intent(live_intent, live_run).await;
+        assert_eq!(patch_start(live_intent).await.0, StatusCode::CONFLICT, "an intent of a fresh run is under way");
+
+        // A running run counts however long it has been running.
+        let long = new_task("long run").await;
+        add_run(long, "running", 30).await;
+        assert_eq!(patch_start(long).await.0, StatusCode::CONFLICT, "a running run is under way, however old");
+        assert_eq!(cancel_and_reopen(long).await.0, StatusCode::CONFLICT);
+    }
+
     /// Task 5.1: the milestones of an attempt are recorded by the run itself on a fixed list, in order and up to a
     /// cap, never for a run that is over, and the chain view shows them under the attempt that recorded them.
     #[tokio::test]
@@ -9240,9 +9328,14 @@ rules:
             assert_eq!(status, StatusCode::CONFLICT, "{what} has a run under way: {body}");
             assert!(body.to_string().contains("run"), "{what}: the refusal says a run is under way: {body}");
         }
-        sqlx::query("UPDATE agent_run SET status = 'failed' WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
+        // A run made an hour ago and not started yet is still under way; one made a day ago and never started is abandoned and is not.
+        sqlx::query("UPDATE agent_run SET status = 'created', created_at = now() - interval '1 hour' WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
+        for id in [&busy_profile, &busy_deployment] {
+            assert_eq!(delete(&admin, id).await.0, StatusCode::CONFLICT, "a fresh created run is under way");
+        }
+        sqlx::query("UPDATE agent_run SET created_at = now() - interval '25 hours' WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
         for id in [&busy_profile, &busy_deployment, &busy_provider] {
-            assert_eq!(delete(&admin, id).await.0, StatusCode::OK, "free once the run has ended");
+            assert_eq!(delete(&admin, id).await.0, StatusCode::OK, "free once the run is abandoned");
         }
 
         // A new reference to a deleted entity is refused.
