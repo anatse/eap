@@ -10749,10 +10749,11 @@ impl AgentGateway {
         let run = params.agent_run_id.to_string();
         let action_of = |event: &metadata::ConversationEvent| event.payload.get("action").and_then(serde_json::Value::as_str).map(str::to_owned);
         if let Some(existing) = events.iter().find(|event| event.client_event_id == params.client_event_id) {
-            if action_of(existing).as_deref() == Some("proposal_created") {
+            let action = action_of(existing);
+            if matches!(action.as_deref(), Some("proposal_created") | Some("proposal_updated")) {
                 let text = |key: &str| existing.payload.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
                 return Ok(Json(SubmitProposalOutput {
-                    outcome: "created".into(),
+                    outcome: if action.as_deref() == Some("proposal_updated") { "updated".into() } else { "created".into() },
                     attempt: 0,
                     problems: Vec::new(),
                     branch: text("branch"),
@@ -10847,7 +10848,8 @@ impl AgentGateway {
             return Ok(Json(out("proposal_invalid")));
         }
 
-        // Valid: the platform, not the agent, writes the branch and opens the draft MR.
+        // Valid: the platform, not the agent, writes the branch and opens (or, REQ-AAP-017,
+        // revises) the draft MR.
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let trace = format!("\n\n## Трассировка\nsession: {}\nintent_version: {intent_sha}\nspec_version: {spec_sha}\nauthored: agent-authored\nagent_run: {run}\n", params.session_id);
         files.push((format!("openspec/changes/{slug}/intent.md"), format!("{}{trace}", params.intent.trim_end()).into_bytes()));
@@ -10859,44 +10861,107 @@ impl AgentGateway {
         }
         files.push((format!("openspec/changes/{slug}/scope.yaml"), change_scope_file(repo_id).into_bytes()));
         let operations: Vec<git::FileOp> = files.iter().map(|(path, content)| git::FileOp::Write { path: path.clone(), mode: git::FileMode::Regular, content: content.clone() }).collect();
-        let base = self.resolve_ref(repo_id, "").await?;
-        let tree = self.git_backend.write_tree_with_files(repo_id, base.clone(), &operations).await.map_err(|e| McpError::invalid_request(format!("failed to build the proposal tree: {e}"), None))?;
-        let signature = git::Signature { name: claims.subject.clone(), email: format!("{}@platform.invalid", claims.subject) };
-        let commit = self.git_backend.create_commit(repo_id, tree, &[base], signature, &format!("proposal: {}", params.title.trim())).await.map_err(|e| McpError::internal_error(format!("failed to create the proposal commit: {e}"), None))?;
         let branch = format!("agent/proposal/{}/{slug}", params.session_id);
-        let zero = common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex");
-        self.git_backend.update_ref(repo_id, &format!("refs/heads/{branch}"), zero, commit.clone()).await.map_err(|e| McpError::invalid_request(format!("failed to create branch {branch:?} (a proposal with this slug may already exist): {e}"), None))?;
-        let description = format!("Written by agent run {run} from conversation session {}.\n\nIntent SHA: {intent_sha}\nSpec SHA: {spec_sha}", params.session_id);
-        let meta = ProvenanceMeta {
-            session_id: Self::session_id_header(&parts),
-            repository_change_id: params.repository_change_id,
-            agent_task_id: params.agent_task_id,
-            agent_run_id: Some(params.agent_run_id),
-            commit_sha: Some(commit.to_string()),
-            ..Default::default()
+        let branch_ref = format!("refs/heads/{branch}");
+
+        // REQ-AAP-017: the branch name is deterministic in (session_id, slug), so its current
+        // tip (if any) is this exact proposal's own prior revision, never another one's.
+        let existing_tip = self
+            .git_backend
+            .list_refs(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?
+            .into_iter()
+            .find(|r| r.name == branch_ref)
+            .map(|r| r.target);
+
+        let (parent, existing_merge_request_id) = match &existing_tip {
+            None => (self.resolve_ref(repo_id, "").await?, None),
+            Some(tip) => {
+                // The deterministic branch ties every revision to the one merge request its
+                // first successful submission opened -- found in this same conversation's own
+                // history, never guessed from the branch name alone.
+                let prior_mr_id = events
+                    .iter()
+                    .rev()
+                    .find_map(|event| {
+                        if !matches!(action_of(event).as_deref(), Some("proposal_created") | Some("proposal_updated")) {
+                            return None;
+                        }
+                        if event.payload.get("branch").and_then(serde_json::Value::as_str) != Some(branch.as_str()) {
+                            return None;
+                        }
+                        event.payload.get("merge_request_id").and_then(serde_json::Value::as_str).and_then(|v| v.parse::<Uuid>().ok())
+                    })
+                    .ok_or_else(|| McpError::internal_error("the proposal branch already exists, but its merge request could not be found in this conversation's own history", None))?;
+                let mr = self
+                    .merge_requests
+                    .get(prior_mr_id)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to read the existing proposal's merge request: {e}"), None))?;
+                if mr.status != MergeRequestStatus::Open {
+                    return Err(McpError::invalid_request(
+                        format!("the existing proposal's merge request is {:?}, not open; a revision cannot land on it", mr.status),
+                        None,
+                    ));
+                }
+                (tip.clone(), Some(prior_mr_id))
+            }
         };
-        let mr = self
-            .open_one_merge_request(
-                &claims,
-                kind,
-                "submit_proposal",
-                OpenMergeRequestSpec { repo_id, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: params.title.trim(), description: &description, is_draft: true },
-                meta,
+        let tree = self.git_backend.write_tree_with_files(repo_id, parent.clone(), &operations).await.map_err(|e| McpError::invalid_request(format!("failed to build the proposal tree: {e}"), None))?;
+        let signature = git::Signature { name: claims.subject.clone(), email: format!("{}@platform.invalid", claims.subject) };
+        let message = if existing_merge_request_id.is_some() { format!("proposal revision: {}", params.title.trim()) } else { format!("proposal: {}", params.title.trim()) };
+        let commit = self.git_backend.create_commit(repo_id, tree, std::slice::from_ref(&parent), signature, &message).await.map_err(|e| McpError::internal_error(format!("failed to create the proposal commit: {e}"), None))?;
+        let ref_old = existing_tip.clone().unwrap_or_else(|| common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex"));
+        self.git_backend.update_ref(repo_id, &branch_ref, ref_old, commit.clone()).await.map_err(|e| {
+            McpError::invalid_request(
+                format!("failed to {} branch {branch:?}: {e}", if existing_merge_request_id.is_some() { "update" } else { "create" }),
+                None,
             )
-            .await?;
-        // The session now names the version this proposal put forward, unapproved.
+        })?;
+
+        let mr_id = match existing_merge_request_id {
+            Some(mr_id) => mr_id,
+            None => {
+                let description = format!("Written by agent run {run} from conversation session {}.\n\nIntent SHA: {intent_sha}\nSpec SHA: {spec_sha}", params.session_id);
+                let meta = ProvenanceMeta {
+                    session_id: Self::session_id_header(&parts),
+                    repository_change_id: params.repository_change_id,
+                    agent_task_id: params.agent_task_id,
+                    agent_run_id: Some(params.agent_run_id),
+                    commit_sha: Some(commit.to_string()),
+                    ..Default::default()
+                };
+                let mr = self
+                    .open_one_merge_request(
+                        &claims,
+                        kind,
+                        "submit_proposal",
+                        OpenMergeRequestSpec { repo_id, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: params.title.trim(), description: &description, is_draft: true },
+                        meta,
+                    )
+                    .await?;
+                mr.id
+            }
+        };
+        // The session now names the version this proposal put forward, unapproved -- a
+        // revision's different content hashes to a different (intent_sha, spec_sha) pair, so
+        // REQ-AAP-006's approval invalidation falls out of this alone: the prior approval row
+        // stays keyed to the old pair and simply does not cover the new one.
         conversations.propose_version(params.session_id, &intent_sha, &spec_sha).await.map_err(Self::map_conversation_error)?;
+        let action = if existing_merge_request_id.is_some() { "proposal_updated" } else { "proposal_created" };
         record(
             params.client_event_id.clone(),
             serde_json::json!({
-                "action": "proposal_created", "authored": "agent-authored", "agent_run_id": run, "session_id": params.session_id,
-                "branch": branch, "commit": commit.to_string(), "merge_request_id": mr.id, "intent_sha": intent_sha, "spec_sha": spec_sha,
+                "action": action, "authored": "agent-authored", "agent_run_id": run, "session_id": params.session_id,
+                "branch": branch, "commit": commit.to_string(), "merge_request_id": mr_id, "intent_sha": intent_sha, "spec_sha": spec_sha,
                 "artifact_paths": files.iter().map(|(path, _)| path).collect::<Vec<_>>(),
                 "sources": ledger.seen.iter().collect::<Vec<_>>(),
             }),
         )
         .await?;
-        Ok(Json(SubmitProposalOutput { outcome: "created".into(), attempt, problems: Vec::new(), branch: Some(branch), commit: Some(commit.to_string()), merge_request_id: Some(mr.id) }))
+        let outcome = if existing_merge_request_id.is_some() { "updated" } else { "created" };
+        Ok(Json(SubmitProposalOutput { outcome: outcome.into(), attempt, problems: Vec::new(), branch: Some(branch), commit: Some(commit.to_string()), merge_request_id: Some(mr_id) }))
     }
 
 

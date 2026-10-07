@@ -7169,6 +7169,63 @@ rules:
         assert_eq!(proposal_merge_requests(&fixture).await, 1, "and creates no second one");
     }
 
+    /// REQ-AAP-017: a genuine revision (new content, same session+slug, a different
+    /// `client_event_id` -- not a retry of the same one) amends the same branch and merge
+    /// request instead of failing on "branch already exists" or opening a disconnected second one.
+    #[tokio::test]
+    async fn a_revised_proposal_amends_the_same_branch_and_merge_request() {
+        let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
+        let first = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(first["outcome"], "created", "{first}");
+        let first_commit = first["commit"].as_str().unwrap().to_owned();
+
+        let mut revised = a_real_proposal(&fixture.ids);
+        revised["design"] = serde_json::json!("# Дизайн\nПравка после замечания ревью: событие ответа несёт модель запуска и его провайдера.\n");
+        let second = output(&submit(&fixture, "proposal-2", revised).await);
+        assert_eq!(second["outcome"], "updated", "{second}");
+        assert_eq!(second["merge_request_id"], first["merge_request_id"], "the same merge request, not a second one");
+        assert_ne!(second["commit"], first["commit"], "a real new commit");
+        assert_eq!(proposal_merge_requests(&fixture).await, 1, "still exactly one merge request for this session");
+
+        let branch = first["branch"].as_str().unwrap();
+        let tip = fixture.git_backend.list_refs(fixture.repo_id).await.unwrap().into_iter().find(|r| r.name == format!("refs/heads/{branch}")).unwrap().target;
+        assert_eq!(tip.to_string(), second["commit"].as_str().unwrap(), "the branch itself moved to the revision");
+        let design = fixture.git_backend.read_blob_at_path(fixture.repo_id, tip, "openspec/changes/show-model/design.md").await.unwrap().unwrap();
+        assert!(String::from_utf8(design).unwrap().contains("провайдера"), "the revised content is what landed, not the original");
+
+        // The old approval covered the first pair; the revision's different content hashes to a
+        // different pair, so the prior approval simply does not cover it (REQ-AAP-006, for free).
+        let has_old_approval: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = 'intent-v1' AND spec_sha = 'spec-v1')")
+            .bind(fixture.session_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        assert!(has_old_approval, "the original approval row itself is untouched");
+        let (session_intent, session_spec): (Option<String>, Option<String>) = sqlx::query_as("SELECT intent_sha, spec_sha FROM conversation_session WHERE id = $1").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_ne!((session_intent.as_deref(), session_spec.as_deref()), (Some("intent-v1"), Some("spec-v1")), "the session now proposes the revised pair, not the originally approved one");
+
+        let _ = first_commit;
+    }
+
+    /// REQ-AAP-017: once the proposal's own merge request has left `open` (merged or closed),
+    /// there is no branch left to amend in place -- a revision attempt must say so plainly, not
+    /// create a second, disconnected branch/MR or silently diverge from a merged/closed MR.
+    #[tokio::test]
+    async fn a_revision_is_refused_once_the_merge_request_is_no_longer_open() {
+        let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
+        let first = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
+        let mr_id = Uuid::parse_str(first["merge_request_id"].as_str().unwrap()).unwrap();
+        sqlx::query("UPDATE merge_request SET status = 'closed', closed_at = now() WHERE id = $1").bind(mr_id).execute(&fixture.pool).await.unwrap();
+
+        let revised = a_real_proposal(&fixture.ids);
+        let second = submit(&fixture, "proposal-2", revised).await;
+        let message = second["error"]["message"].as_str().or_else(|| second["result"]["content"][0]["text"].as_str()).unwrap_or_default();
+        assert!(message.contains("not open"), "the refusal must name the real reason (the merge request is no longer open), not a generic branch-exists error: {second}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 1, "no second merge request was created either");
+    }
+
     #[tokio::test]
     async fn an_invalid_proposal_is_returned_once_for_repair_and_the_repaired_one_becomes_the_merge_request() {
         let fixture = proposal_fixture(true).await;
