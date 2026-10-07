@@ -8,7 +8,6 @@ stages:
   - id: problem
     track: discovery
     adapter: discussion_intent
-    adapter: discussion_intent
     role: reader
     agent:
       profile_id: openai-compatible-explore-worker
