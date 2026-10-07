@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 
 const repoId = "b55623ed-10b1-414b-8985-3f8da06df039";
 const sourceSha = "6371cb19c4c030de2963cd2098f14262b5e67923";
+const attemptedSha = "9c4611a5e918eb964572fd13d4a388ae0683c578";
 
 test("published product process shows versioned tracks, stage contracts, and transitions", async ({ page }) => {
   await page.addInitScript(() => {
@@ -33,6 +34,21 @@ test("published product process shows versioned tracks, stage contracts, and tra
           },
         }],
       });
+    } else if (url.pathname === `/repos/${repoId}/spec/status`) {
+      await route.fulfill({
+        json: {
+          status: "error",
+          current_sha: attemptedSha,
+          source_sha: attemptedSha,
+          last_good_sha: sourceSha,
+          parse_error: 'product-process "ai-product-lifecycle" stage "problem" references unknown profile "openai-compatible-explore-worker-explore-qwen-explorer"',
+          scope: "SYSTEM",
+          system_id: "0411f04d-b91e-424a-96b5-e390ba24dcee",
+          system_registration_out_of_date: false,
+          capabilities: [],
+          findings: [],
+        },
+      });
     } else if (url.pathname === "/users") {
       await route.fulfill({ json: { items: [], has_more: false } });
     } else {
@@ -43,7 +59,10 @@ test("published product process shows versioned tracks, stage contracts, and tra
   await page.goto(`/repos/${repoId}/product-processes`);
   await expect(page.getByRole("heading", { name: "Product lifecycles" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "AI product lifecycle" })).toBeVisible();
-  await expect(page.getByText(sourceSha)).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "Import problem" })).toBeVisible();
+  await expect(page.getByText(attemptedSha)).toBeVisible();
+  await expect(page.getByText(sourceSha).first()).toBeVisible();
+  await expect(page.getByText(/unknown profile/)).toBeVisible();
   await expect(page.getByText("8f".repeat(32))).toBeVisible();
   await expect(page.getByRole("heading", { name: "Discovery" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Delivery" })).toBeVisible();
