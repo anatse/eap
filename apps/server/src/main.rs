@@ -14609,6 +14609,72 @@ rules:
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
+    /// Live stand 2026-10-07: a merge-base-free two-way diff of live tips showed an MR as having
+    /// removed/added lines from a commit the target branch received independently after the source
+    /// branch forked, even though the source branch never touched that file. `get_mr_commits` never
+    /// had this bug (ancestry exclusion, not a tree diff); `get_mr_diff` and CODEOWNERS routing did.
+    #[tokio::test]
+    async fn an_mr_diff_excludes_a_commit_the_target_received_independently_after_the_fork() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("mrdiffmergebasetest-{}", Uuid::new_v4().simple())).await;
+        let bare = bare_repo_path.to_str().unwrap();
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(work.path().join("shared.txt"), "one
+").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "root"], w).await;
+        run_git(&["push", bare, "main"], w).await;
+
+        // The feature branch forks here and only ever touches its own file.
+        run_git(&["checkout", "-b", "feature"], w).await;
+        std::fs::write(work.path().join("feature.txt"), "feature content
+").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "add feature.txt"], w).await;
+        run_git(&["push", bare, "feature"], w).await;
+
+        // main moves on independently, unrelated to the feature branch, before the MR is even read.
+        run_git(&["checkout", "main"], w).await;
+        std::fs::write(work.path().join("shared.txt"), "one
+TWO (unrelated to feature)
+").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "unrelated change on main after the fork"], w).await;
+        run_git(&["push", bare, "main"], w).await;
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+        let (status, mr) = post_json_as(
+            &app, Some(&alice), &format!("/repos/{repo_id}/merge-requests"),
+            serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "add feature.txt" }),
+        ).await;
+        assert_eq!(status, StatusCode::CREATED, "{mr}");
+        let mr_id = mr["id"].as_str().unwrap();
+
+        let (status, diff) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff")).await;
+        assert_eq!(status, StatusCode::OK, "{diff}");
+        let paths: Vec<&str> = diff["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert!(paths.contains(&"feature.txt"), "the MR's own change must be in its diff: {paths:?}");
+        assert!(
+            !paths.contains(&"shared.txt"),
+            "a file only the target changed independently after the fork must not appear as part of this MR's diff: {paths:?}"
+        );
+
+        let (status, codeowners) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/codeowners")).await;
+        assert_eq!(status, StatusCode::OK, "{codeowners}");
+        let routed_paths: Vec<&str> = codeowners["routed"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(!routed_paths.contains(&"shared.txt"), "CODEOWNERS routing must not see a path this MR never touched: {routed_paths:?}");
+    }
+
     /// REQ-OPS-010, bounded-diff-budget task 2.3: the real request shape
     /// the change's own `design.md` investigation traced a 13.3 GB dogfood
     /// RSS growth to -- an MR whose diff adds a large file used to

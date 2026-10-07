@@ -10083,13 +10083,22 @@ impl AgentGateway {
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_diff", path: None, resource_ref: "" }).await?;
         let mr = self.owned_mr(repo_id, params.mr_id).await?;
         let (target_tip, source_tip) = self.mr_diff_tips(repo_id, &mr, params.mr_id).await?;
+        // Live stand 2026-10-07: `target_tip` can be ahead of the fork point by commits this
+        // branch never saw. Diffing straight against it showed an unrelated commit target received
+        // independently as part of this MR's own diff; mirrors the same fix in REST's `get_mr_diff`
+        // (`apps/server::merge_requests`), same reason `mr_diff_tips` mirrors that function at all.
+        let diff_base = self
+            .git_backend
+            .merge_base(repo_id, target_tip.clone(), source_tip.clone(), None)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to compute the diff's common ancestor: {e}"), None))?;
         // REQ-OPS-010: same bound as REST's `GET .../diff` -- this task's
         // own named trap is exactly an MCP tool left calling `unlimited()`
         // after REST started truncating, so the two silently disagree
         // about the same diff.
         let diff = self
             .git_backend
-            .diff_tree(repo_id, target_tip.clone(), source_tip.clone(), git::DiffBudget::default())
+            .diff_tree(repo_id, diff_base, source_tip.clone(), git::DiffBudget::default())
             .await
             .map_err(|e| McpError::internal_error(format!("failed to compute diff: {e}"), None))?;
         Ok(Json(GetDiffOutput {
