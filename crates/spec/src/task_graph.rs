@@ -13,6 +13,16 @@ pub struct RepositoryTask {
     pub command: Vec<String>,
     pub runner: Option<String>,
     pub contexts: Vec<String>,
+    /// `repository-native-build-tasks` REQ-RBT-003/REQ-RBT-004: opaque
+    /// executor-facing properties. This crate does not interpret them --
+    /// no Cargo/npm knowledge belongs here (design.md's own constraint) --
+    /// it only carries them from the repository's exact YAML through to
+    /// whichever executor (2.1/2.2) a future caller hands this task to.
+    pub toolchain: Option<String>,
+    pub image: Option<String>,
+    pub network: Option<String>,
+    pub cache: Option<String>,
+    pub artifacts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +100,16 @@ struct TaskRecord {
     runner: Option<String>,
     #[serde(default)]
     contexts: Vec<String>,
+    #[serde(default)]
+    toolchain: Option<String>,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    network: Option<String>,
+    #[serde(default)]
+    cache: Option<String>,
+    #[serde(default)]
+    artifacts: Vec<String>,
 }
 
 /// Parse the repository-owned task graph, checking its references and returning
@@ -119,15 +139,14 @@ pub fn parse_repository_task_graph(bytes: &[u8]) -> Result<RepositoryTaskGraph, 
                 task.id, task.task_type
             ));
         }
-        if task
-            .runner
-            .as_deref()
-            .is_some_and(|runner| runner != "local")
-        {
-            return Err(format!(
-                "task {} uses unsupported runner {:?}",
-                task.id, task.runner
-            ));
+        // REQ-RBT-003/REQ-RBT-004: a repository names its own runner, image,
+        // toolchain, network, cache and artifacts; this parser no longer
+        // restricts `runner` to the platform's own built-in "local" value --
+        // which concrete runners/images are actually dispatchable is the
+        // executor's contract (2.1/2.2, deliberately deferred by design.md's
+        // own "Отложенное решение"), not a rule this schema invents.
+        if task.runner.as_deref().is_some_and(str::is_empty) {
+            return Err(format!("task {} declares an empty runner", task.id));
         }
         if task.command.is_empty() || task.command.first().is_none_or(String::is_empty) {
             return Err(format!("task {} command must not be empty", task.id));
@@ -187,6 +206,11 @@ pub fn parse_repository_task_graph(bytes: &[u8]) -> Result<RepositoryTaskGraph, 
             command: task.command,
             runner: task.runner,
             contexts: task.contexts,
+            toolchain: task.toolchain,
+            image: task.image,
+            network: task.network,
+            cache: task.cache,
+            artifacts: task.artifacts,
         })
         .collect();
     Ok(RepositoryTaskGraph { tasks })
@@ -435,4 +459,56 @@ fn valid_context(value: &str) -> bool {
             character.is_ascii_alphanumeric()
                 || (index > 0 && matches!(character, '-' | '_' | '.' | '/'))
         })
+}
+
+#[cfg(test)]
+mod repository_native_build_tasks_tests {
+    use super::*;
+
+    #[test]
+    fn a_legacy_local_only_document_still_parses_unchanged() {
+        let yaml = b"tasks:\n  - id: build\n    type: build\n    command: [\"cargo\", \"build\"]\n  - id: test\n    type: test\n    depends_on: [build]\n    command: [\"cargo\", \"test\"]\n    contexts: [ci/test]\n";
+        let graph = parse_repository_task_graph(yaml).expect("the pre-existing shape must keep parsing");
+        assert_eq!(graph.tasks.len(), 2);
+        assert_eq!(graph.tasks[0].runner, None);
+        assert_eq!(graph.tasks[0].image, None);
+    }
+
+    #[test]
+    fn an_external_runner_with_an_image_is_accepted_and_carried_through() {
+        let yaml = b"tasks:\n  - id: build\n    type: build\n    toolchain: java\n    runner: jenkins\n    image: registry.internal/maven:3.9\n    network: restricted\n    cache: maven-local\n    artifacts: [target/app.jar]\n    command: [\"mvn\", \"-B\", \"package\"]\n";
+        let graph = parse_repository_task_graph(yaml).expect("an external runner with an image is valid");
+        let task = &graph.tasks[0];
+        assert_eq!(task.runner.as_deref(), Some("jenkins"));
+        assert_eq!(task.toolchain.as_deref(), Some("java"));
+        assert_eq!(task.image.as_deref(), Some("registry.internal/maven:3.9"));
+        assert_eq!(task.network.as_deref(), Some("restricted"));
+        assert_eq!(task.cache.as_deref(), Some("maven-local"));
+        assert_eq!(task.artifacts, vec!["target/app.jar".to_string()]);
+    }
+
+    #[test]
+    fn an_external_runner_without_an_image_is_accepted_image_is_optional_metadata() {
+        // design.md: which properties a given runner actually needs is the
+        // executor's contract (2.1/2.2), deliberately deferred here -- this
+        // parser only carries what the repository declared.
+        let yaml = b"tasks:\n  - id: build\n    type: build\n    runner: jenkins\n    command: [\"mvn\", \"package\"]\n";
+        let graph = parse_repository_task_graph(yaml).expect("an external runner without an image is still a valid declaration");
+        assert_eq!(graph.tasks[0].runner.as_deref(), Some("jenkins"));
+        assert_eq!(graph.tasks[0].image, None);
+    }
+
+    #[test]
+    fn an_empty_runner_is_rejected() {
+        let yaml = b"tasks:\n  - id: build\n    type: build\n    runner: \"\"\n    command: [\"cargo\", \"build\"]\n";
+        let error = parse_repository_task_graph(yaml).unwrap_err();
+        assert!(error.contains("empty runner"), "{error}");
+    }
+
+    #[test]
+    fn the_design_md_example_document_parses() {
+        let yaml = include_bytes!("../../../openspec/changes/repository-native-build-tasks/examples/tasks.yaml");
+        let graph = parse_repository_task_graph(yaml).expect("the design.md example document must itself be valid");
+        assert_eq!(graph.tasks.len(), 2);
+    }
 }
