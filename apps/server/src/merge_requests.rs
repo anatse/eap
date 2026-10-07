@@ -1679,11 +1679,18 @@ pub async fn get_codeowners_for_mr(State(state): State<AppState>, headers: Heade
         Ok(tips) => tips,
         Err(e) => return error_response(e),
     };
+    // Live stand 2026-10-07: routing must see only what this MR actually touches. `target_tip` can be
+    // ahead of the fork by commits this branch never saw; diffing straight against it made an
+    // unrelated path target received afterward look like something this MR's own diff routes.
+    let diff_base = match state.git_backend.merge_base(target_repo_id, target_tip.clone(), source_tip.clone(), None).await {
+        Ok(base) => base,
+        Err(e) => return error_response(e),
+    };
 
     // REQ-OPS-011: routing only ever needs the changed paths, never their
     // content -- `diff_tree_paths` reads no blob at all, unlike `diff_tree`
     // (whose hunks were built here and immediately discarded below).
-    let changed_paths: Vec<String> = match state.git_backend.diff_tree_paths(target_repo_id, target_tip.clone(), source_tip).await {
+    let changed_paths: Vec<String> = match state.git_backend.diff_tree_paths(target_repo_id, diff_base, source_tip).await {
         Ok(paths) => paths.into_iter().map(|p| p.path).collect(),
         Err(e) => return error_response(e),
     };
@@ -1828,6 +1835,14 @@ pub async fn get_mr_diff(State(state): State<AppState>, headers: HeaderMap, Path
         Ok(tips) => tips,
         Err(e) => return error_response(e),
     };
+    // Live stand 2026-10-07: `target_tip` can be ahead of the fork point by commits this branch
+    // never saw (another MR merged into target meanwhile). Diffing straight against it showed those
+    // unrelated commits as part of this MR's own diff; the diff must be against the fork, like
+    // `get_mr_commits`'s `target..source` walk already is.
+    let diff_base = match state.git_backend.merge_base(target_repo_id, target_tip.clone(), source_tip.clone(), None).await {
+        Ok(base) => base,
+        Err(e) => return error_response(e),
+    };
 
     // REQ-OPS-010: the real, live-measured OOM source this whole change
     // exists to close (`design.md`'s own smaps_rollup trace) -- a diff
@@ -1836,7 +1851,7 @@ pub async fn get_mr_diff(State(state): State<AppState>, headers: HeaderMap, Path
     // `unlimited()`: the file list stays complete regardless (`diff_tree`'s
     // own contract), only content beyond the budget is left out and
     // surfaced via `truncated`.
-    match state.git_backend.diff_tree(target_repo_id, target_tip.clone(), source_tip.clone(), git::DiffBudget::default()).await {
+    match state.git_backend.diff_tree(target_repo_id, diff_base, source_tip.clone(), git::DiffBudget::default()).await {
         Ok(diff) => {
             let truncated = diff.truncated;
             let files: Vec<FileChangeResponse> = diff.files.into_iter().map(FileChangeResponse::from).collect();
