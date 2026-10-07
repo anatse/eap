@@ -2288,6 +2288,8 @@ mod tests {
         state.git_backend.create_repo(repo_id).await.unwrap();
         let disk_path = state.storage.repo_dir(repo_id);
         state.metadata.create_repository(
+            repo_id,
+            common::RepoPath::new(format!("git-discovery-{}", Uuid::new_v4().simple())).unwrap(),
             Some(org_id.as_uuid()), &disk_path.to_string_lossy(),
         ).await.unwrap();
         state.system_repositories.add(org_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();

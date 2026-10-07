@@ -53,6 +53,7 @@ struct ProductProcessExecutionRow {
     revision: i64,
     started_by: String,
     created_at: DateTime<Utc>,
+    conversation_session_id: Option<Uuid>,
     git_source_sha: Option<String>,
     git_change_slug: Option<String>,
     explore_task_id: Option<Uuid>,
