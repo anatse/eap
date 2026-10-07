@@ -1,0 +1,10 @@
+tasks:
+  - id: build
+    type: build
+    toolchain: rust
+    runner: cargo
+    command: ["make", "build-ci"]
+  - id: test
+    type: test
+    depends_on: [build]
+    command: ["make", "test-ci"]
