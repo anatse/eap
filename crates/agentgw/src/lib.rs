@@ -167,6 +167,7 @@
 //! `tasks/phase-7-context.md`, not claimed done here.
 
 pub mod edit_scope;
+mod jenkins_runner;
 pub mod tool_skills;
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
@@ -3256,7 +3257,7 @@ impl AgentGateway {
     /// combined stdout/stderr this tool ever returns — an agent gets
     /// enough to see *why* a build/test failed, not an unbounded log
     /// dump back through MCP.
-    const LOG_BYTE_LIMIT: usize = 64 * 1024;
+    const LOG_BYTE_LIMIT: usize = VALIDATION_LOG_BYTE_LIMIT;
 
     fn runtime_class_for_sandbox_profile(profile: &str, kata_runtime_class: Option<&str>) -> Result<Option<String>, String> {
         match profile {
@@ -3538,6 +3539,11 @@ fn shell_join(command: &[String]) -> String {
     command.iter().map(|arg| shell_quote(arg)).collect::<Vec<_>>().join(" ")
 }
 
+/// Shared with `jenkins_runner`'s own bounded result -- one real ceiling
+/// for "how much combined validation output ever comes back through MCP",
+/// whichever runner produced it.
+pub(crate) const VALIDATION_LOG_BYTE_LIMIT: usize = 64 * 1024;
+
 /// Keep both the beginning and the end of a validation result. The beginning
 /// identifies the command and checkout, while the end contains compiler
 /// diagnostics and the pod termination status. Keeping only the beginning
@@ -3583,6 +3589,14 @@ pub struct ValidationCommand {
     /// synthetic `legacy-verify` task (`.platform/verify.yaml` has no
     /// task identity of its own to persist per-task results against).
     pub contexts: Vec<String>,
+    /// `repository-native-build-tasks` 2.2: the declared external runner
+    /// (`RepositoryTask::runner`), carried through so the caller can
+    /// decide where the resolved command set actually executes. `None`
+    /// and `Some("local")` both mean the existing Kubernetes sandbox Job;
+    /// any other value names an external runner (closed set enforced at
+    /// [`resolved_runner`], not by this parser -- same split 1.1 already
+    /// made between declaring a runner and the executor supporting it).
+    pub runner: Option<String>,
 }
 
 /// Runs a validation Job's commands on one exact commit (sha, image, commands) and returns its
@@ -3616,6 +3630,7 @@ fn parse_validation_task_graph(bytes: &[u8]) -> Result<Vec<ValidationCommand>, S
                 task_type: task.task_type,
                 command: task.command,
                 contexts: task.contexts,
+                runner: task.runner,
             })
             .collect()
     })
@@ -3806,7 +3821,7 @@ fn validation_shell_command(command: &[String]) -> String {
 
 #[cfg(test)]
 fn validation_command_script(command: &[String]) -> String {
-    validation_commands_script(&[ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: command.to_vec(), contexts: Vec::new() }])
+    validation_commands_script(&[ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: command.to_vec(), contexts: Vec::new(), runner: None }])
 }
 
 #[cfg(test)]
@@ -3854,6 +3869,7 @@ mod required_acceptance_runner_tests {
                 task_type: task.task_type,
                 command: task.command,
                 contexts: task.contexts,
+                runner: task.runner,
             })
             .collect();
 
@@ -4071,9 +4087,9 @@ tasks:
         let check_runs: Arc<dyn CheckRunRepository> = Arc::new(metadata::PostgresCheckRunRepository::new(pool));
         let sha = common::Oid::new("a".repeat(40)).unwrap();
         let commands = vec![
-            ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: vec!["ci/scenario/build".into()] },
-            ValidationCommand { id: "test".into(), task_type: "test".into(), command: vec!["false".into()], contexts: Vec::new() },
-            ValidationCommand { id: "package".into(), task_type: "package".into(), command: vec!["true".into()], contexts: Vec::new() },
+            ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: vec!["ci/scenario/build".into()], runner: None },
+            ValidationCommand { id: "test".into(), task_type: "test".into(), command: vec!["false".into()], contexts: Vec::new(), runner: None },
+            ValidationCommand { id: "package".into(), task_type: "package".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None },
         ];
         // The script (`validation_commands_script`) exits after the first failing task, so
         // `package` is declared but never actually runs -- no marker for it at all.
@@ -4113,7 +4129,7 @@ tasks:
             .unwrap();
         let check_runs: Arc<dyn CheckRunRepository> = Arc::new(metadata::PostgresCheckRunRepository::new(pool));
         let sha = common::Oid::new("a".repeat(40)).unwrap();
-        let commands = vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: vec!["true".into()], contexts: Vec::new() }];
+        let commands = vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None }];
         let now = chrono::Utc::now();
 
         persist_validation_task_results(check_runs.as_ref(), repo_id, &sha, "acme/widgets", &commands, "irrelevant", now, now).await;
@@ -8884,7 +8900,7 @@ impl AgentGateway {
             let commands: Vec<ValidationCommand> = execution
                 .tasks
                 .into_iter()
-                .map(|task| ValidationCommand { id: task.id, task_type: task.task_type, command: task.command, contexts: task.contexts })
+                .map(|task| ValidationCommand { id: task.id, task_type: task.task_type, command: task.command, contexts: task.contexts, runner: task.runner })
                 .collect();
             let evidence = AcceptanceEvidence {
                 requirement_id: binding.requirement_id.clone(),
@@ -9060,7 +9076,7 @@ impl AgentGateway {
             Some(bytes) => parse_validation_task_graph(&bytes)
                 .map_err(|e| McpError::invalid_request(format!("invalid {tasks_path}: {e}"), None)),
             None if legacy_command.is_empty() => Err(McpError::invalid_request("command must not be empty", None)),
-            None => Ok(vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: legacy_command.to_vec(), contexts: Vec::new() }]),
+            None => Ok(vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: legacy_command.to_vec(), contexts: Vec::new(), runner: None }]),
         }
     }
 
@@ -9138,6 +9154,7 @@ impl AgentGateway {
                 task_type: task.task_type,
                 command: task.command,
                 contexts: task.contexts,
+                runner: task.runner,
             })
             .collect();
         Ok((
@@ -9259,17 +9276,28 @@ impl AgentGateway {
         let job_started_at = chrono::Utc::now();
         let mut result = match &self.validation_job_runner {
             Some(runner) => runner(sha.to_string(), image.to_owned(), commands.clone()).await,
-            None => {
-                self.run_validation_job(
-                    &clone_url,
-                    &job_pat.token,
-                    sha.as_str(),
-                    image,
-                    &commands,
-                    &sandbox_profile,
-                )
-                .await
-            }
+            None => match jenkins_runner::resolved_runner(&commands)? {
+                jenkins_runner::Runner::Local => {
+                    self.run_validation_job(
+                        &clone_url,
+                        &job_pat.token,
+                        sha.as_str(),
+                        image,
+                        &commands,
+                        &sandbox_profile,
+                    )
+                    .await
+                }
+                jenkins_runner::Runner::Jenkins => {
+                    let Some(config) = jenkins_runner::jenkins_runner_config_from_env() else {
+                        return Err(McpError::invalid_request(
+                            "task declares runner: jenkins, but APP_BUILD_TASK_JENKINS_BASE_URL/APP_BUILD_TASK_JENKINS_JOB are not configured",
+                            None,
+                        ));
+                    };
+                    jenkins_runner::run_validation_job_jenkins(&config, &reqwest::Client::new(), &clone_url, &job_pat.token, sha.as_str(), image, &commands).await
+                }
+            },
         };
         let job_finished_at = chrono::Utc::now();
         let target_url = validation_target_url(repo_id, &sha);

@@ -123,6 +123,7 @@ dependencies = [
  "k8s-openapi 0.28.0",
  "kube 4.2.0",
  "metadata",
+ "reqwest 0.13.4",
  "rmcp",
  "schemars 1.2.2",
  "search",
