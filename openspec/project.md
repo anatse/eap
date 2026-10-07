@@ -64,6 +64,7 @@ change самодостаточен. Порядок фиксируется в д
 | `cancelled-task-reopen` | 3 | архив `reopen-cancelled-task` (REQ-RCT-001…003) |
 | `model-catalog-lifecycle` | 4 | архив `model-catalog-cleanup` (REQ-MCC-001…004) |
 | `agent-run-liveness` | 2 | архив `stale-created-runs` (REQ-SCR-001…002) |
+| `repository-build-tasks` | 6 | архив `repository-native-build-tasks` (REQ-RBT-001…006) |
 
 Всего 91 требование. Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
@@ -307,3 +308,24 @@ REQ-AUD-001…012. Приоритет — границы REST/MCP и Dev lease, 
 (REQ-SCR-001…002): такой run старше 24 часов в этих проверках не считается идущим, сам не закрывается; платформенная часть и документация слиты и заархивированы 2026-10-07 (capability `agent-run-liveness`);
 документация в [4.12](../docs/ru/manual/04-repositories.md) и 13.1.2. Там же записано, что run в `waiting_human` слота профиля не держит по
 замыслу (Job удаляется recovery-проходом; STS-D13 этим закрыт).
+
+### Репозиторные задачи сборки: `.platform/tasks.yaml` (2026-10-07)
+
+Change [`repository-native-build-tasks`](changes/archive/2026-10-07-repository-native-build-tasks/proposal.md)
+(capability `repository-build-tasks`, REQ-RBT-001…006) реализован и заархивирован 2026-10-07, 6/6 задач.
+Находка перед реализацией 1.1: `.platform/tasks.yaml` уже существовал в проде
+(`crates/spec::task_graph`, ACI28/`declared_task_checks_at`) — расширен, а не продублирован. 1.2 переиспользовала
+существующий `CheckRunRepository` вместо новой таблицы. 2.1 нашла, что внутренний executor по сути уже был
+частью `validate_proposed_change`/NF-24 — не хватало только per-task persistence. 2.2 добавила закрытый набор
+`runner` (`local`/`jenkins`), новый маленький Jenkins-адаптер (не переиспользует `JenkinsAgentExecutionAdapter`
+из `ai-product-lifecycle-workbench` 4.7 — разный контракт, тот же приём D15 для секрета). 3.1 убрала один
+изъян: `legacy-verify` (`.platform/verify.yaml`) получает тот же нормализованный результат, что и объявленная
+задача. 3.2 — живой dogfood на стенде (реальный Rust-проект, реальный k8s Job, настоящее падение теста,
+Jenkins-путь явно отказал без конфигурации — честно, не молча). Документация — раздел
+[11.6.1–11.6.2](../docs/ru/manual/11-mcp-and-agents.md) и 13 (`APP_BUILD_TASK_JENKINS_BASE_URL`/`_JOB`).
+
+Открыто, не закрыто этим change'ом: объявленные `artifacts` задачи нигде не резолвятся в ссылку или причину
+отсутствия (тот же пробел уже называл более ранний dogfood `mvp-ai-programming-path` 4.2); `image`/`network`/`cache`
+per-task не потребляются исполнителем — один общий `image` вызова `validate_proposed_change` управляет всем
+resolved-набором; нет Basic/token-аутентификации к самому Jenkins; смешанный `runner`-граф в одном вызове не
+поддержан — решение пользователя, когда это понадобится.
