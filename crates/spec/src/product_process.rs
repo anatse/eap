@@ -70,7 +70,8 @@ pub struct ProductProcessSkillsetBinding {
 #[serde(deny_unknown_fields)]
 pub struct ProductProcessAgentBinding {
     pub profile_id: String,
-    pub profile_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_version: Option<u32>,
     pub backend: ProductProcessExecutionBackend,
 }
 
@@ -298,7 +299,7 @@ pub fn validate_product_process(
                     stage.id, agent.profile_id
                 )));
             }
-            if agent.profile_version == 0 {
+            if agent.profile_version == Some(0) {
                 return Err(ProductProcessError(format!(
                     "stage {:?} agent profile_version must be greater than zero",
                     stage.id
@@ -504,6 +505,15 @@ mod tests {
         assert_eq!(stage["before_skills"][0]["version"], 2);
         assert_eq!(stage["after_skills"][0]["skillset"], "verify-discovery");
         assert_eq!(stage["after_skills"][0]["version"], 1);
+    }
+
+    #[test]
+    fn profile_binding_without_version_remains_an_unpinned_reference() {
+        let controller_document = REAL_DOCUMENT.replace("      profile_version: 45\n", "");
+        let parsed = parse_product_process("ai-product-lifecycle", &controller_document).unwrap();
+        assert_eq!(parsed.definition.stages[0].agent.as_ref().unwrap().profile_version, None);
+        let serialized = serde_json::to_value(parsed.definition).unwrap();
+        assert!(serialized["stages"][0]["agent"].get("profile_version").is_none());
     }
 
     #[test]
