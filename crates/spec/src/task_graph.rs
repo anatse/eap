@@ -507,7 +507,7 @@ mod repository_native_build_tasks_tests {
 
     #[test]
     fn the_design_md_example_document_parses() {
-        let yaml = include_bytes!("../../../openspec/changes/repository-native-build-tasks/examples/tasks.yaml");
+        let yaml = include_bytes!("../../../openspec/changes/archive/2026-10-07-repository-native-build-tasks/examples/tasks.yaml");
         let graph = parse_repository_task_graph(yaml).expect("the design.md example document must itself be valid");
         assert_eq!(graph.tasks.len(), 2);
     }
