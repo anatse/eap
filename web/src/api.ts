@@ -2939,6 +2939,10 @@ export interface ProductProcessExecution {
   revision: number;
   started_by: string;
   created_at: string;
+  conversation_session_id: string | null;
+  git_source_sha: string | null;
+  git_change_slug: string | null;
+  explore_task_id: string | null;
   discovery_results: ProductProcessDiscoveryResult[];
   delivery_stages: ProductProcessDeliveryStage[];
   history: { event_type: string; from_status: string; to_status: string; reason: string; actor_subject: string; created_at: string }[];
@@ -3016,10 +3020,12 @@ export async function startProductProcessExecution(
   changeId: string,
   processSlug: string,
   idempotencyKey: string,
+  gitDiscovery?: { session_id: string; source_sha: string; instruction: string },
 ): Promise<ProductProcessExecution> {
   const res = await apiMutate(`/repos/${repoId}/changes/${changeId}/product-process-executions`, "POST", {
     process_slug: processSlug,
     idempotency_key: idempotencyKey,
+    ...gitDiscovery,
   });
   await expectOk(res, "POST product-process execution");
   return (await res.json()) as ProductProcessExecution;
@@ -3241,8 +3247,8 @@ export async function listConversationSessions(repoId: string): Promise<Conversa
   return (await res.json()) as ConversationSessionInfo[];
 }
 
-export async function createConversationSession(repoId: string, options: { title?: string; mode?: "explore" | "intent" } = {}): Promise<ConversationSessionInfo> {
-  const res = await apiMutate(`/repos/${repoId}/conversations`, "POST", { title: options.title?.trim() || undefined, mode: options.mode });
+export async function createConversationSession(repoId: string, options: { title?: string; mode?: "explore" | "intent"; client_key?: string; spec_sha?: string } = {}): Promise<ConversationSessionInfo> {
+  const res = await apiMutate(`/repos/${repoId}/conversations`, "POST", { title: options.title?.trim() || undefined, mode: options.mode, client_key: options.client_key, spec_sha: options.spec_sha });
   await expectOk(res, "POST conversation session");
   return (await res.json()) as ConversationSessionInfo;
 }

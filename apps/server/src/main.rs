@@ -2207,6 +2207,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_discovery_start_queues_one_explore_task_for_its_pinned_session() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(
+            org_id, None, "Git Discovery Start",
+            common::OrgSlug::new(format!("git_discovery_{}", Uuid::new_v4().simple())).unwrap(),
+        ).await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        let disk_path = state.storage.repo_dir(repo_id);
+        state.metadata.create_repository(
+            repo_id, common::RepoPath::new(format!("git-discovery-{}", Uuid::new_v4().simple())).unwrap(),
+            Some(org_id.as_uuid()), &disk_path.to_string_lossy(),
+        ).await.unwrap();
+        state.system_repositories.add(org_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
+        state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Profile, "discovery-worker", &serde_json::json!({
+            "ready": true, "capabilities": ["explore"], "isolation": "standard",
+            "image_digest": "agent@sha256:abc", "service_account": "agent",
+            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
+        }), "alice").await.unwrap();
+        let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml")
+            .replacen("schema_version: 1", "schema_version: 2\nexecution_mode: controller_driven", 1)
+            .replacen("    role: reader\n", "    role: reader\n    agent:\n      profile_id: discovery-worker\n      profile_version: 1\n      backend: kubernetes_job\n", 1);
+        let work = tempfile::tempdir().unwrap();
+        let work_path = work.path().to_string_lossy().to_string();
+        run_git(&["init", "--initial-branch=main"], &work_path).await;
+        run_git(&["config", "user.email", "git-discovery@example.test"], &work_path).await;
+        run_git(&["config", "user.name", "Git Discovery Test"], &work_path).await;
+        let files = [
+            ("openspec/processes/ai-product-lifecycle.yaml", process),
+            ("openspec/changes/git-discovery/proposal.md", "# Git Discovery\n".to_string()),
+            ("openspec/changes/git-discovery/tasks.md", "- [ ] 1. Explore the imported specification\n".to_string()),
+            ("openspec/changes/git-discovery/scope.yaml", format!("repositories:\n  - repo_id: {repo_id}\n")),
+            ("openspec/changes/git-discovery/specs/demo/spec.md", "## ADDED Requirements\n\n### Requirement: Discovery source\n<!-- id: REQ-GD-001 -->\nDiscovery MUST use the Git source.\n\n#### Scenario: Git source is pinned\n- **WHEN** Discovery starts\n- **THEN** the source commit is pinned\n".to_string()),
+        ];
+        for (path, content) in files {
+            let target = work.path().join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, content).unwrap();
+        }
+        run_git(&["add", "-A"], &work_path).await;
+        run_git(&["commit", "-m", "publish Git Discovery specification"], &work_path).await;
+        run_git(&["push", disk_path.to_str().unwrap(), "HEAD:refs/heads/main"], &work_path).await;
+        let source_sha = rev_parse(&work_path, "HEAD").await;
+        let importer = spec_import::SpecImportDeps {
+            git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(),
+            metadata: state.metadata.clone(), model_catalog: state.model_catalog.clone(), store: (*state.spec).clone(),
+        };
+        let event = serde_json::to_vec(&events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: "0".repeat(40), new: source_sha.clone() }).unwrap();
+        assert!(matches!(spec_import::import(&importer, &event).await, dlq::HandlerOutcome::Handled));
+        let change_id: Uuid = sqlx::query_scalar("SELECT rc.id FROM repository_change rc JOIN spec_change c ON c.id = rc.spec_change_id WHERE c.repo_id = $1 AND c.slug = 'git-discovery'")
+            .bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+
+        let auth = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state.clone());
+        let sessions = format!("/repos/{}/conversations", repo_id.as_uuid());
+        let session_request = serde_json::json!({"mode":"explore", "client_key":format!("{change_id}:ai-product-lifecycle:git-discovery-once"), "spec_sha":source_sha});
+        let (session_status, session) = post_json_as(&app, Some(&auth), &sessions, session_request.clone()).await;
+        assert_eq!(session_status, StatusCode::OK, "preparing Git Discovery should return one Explore session: {session}");
+        let (_, prepared_again) = post_json_as(&app, Some(&auth), &sessions, session_request).await;
+        assert_eq!(prepared_again["id"], session["id"], "repeating preparation must reuse the working session");
+
+        let endpoint = format!("/repos/{}/changes/{change_id}/product-process-executions", repo_id.as_uuid());
+        let request = serde_json::json!({
+            "process_slug":"ai-product-lifecycle", "idempotency_key":"git-discovery-once",
+            "session_id":session["id"], "source_sha":source_sha,
+            "instruction":"Investigate the pinned Git specification for this change.",
+        });
+        let (start_status, started) = post_json_as(&app, Some(&auth), &endpoint, request.clone()).await;
+        assert_eq!(start_status, StatusCode::CREATED, "Git Start must create its execution: {started}");
+        let (retry_status, retried) = post_json_as(&app, Some(&auth), &endpoint, request).await;
+        assert_eq!(retry_status, StatusCode::OK);
+        assert_eq!(retried["id"], started["id"]);
+        let task_count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE product_process_execution_id = $1 AND 'explore' = ANY(skill_tags)")
+            .bind(Uuid::parse_str(started["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(task_count, 1, "Start retries must dispatch one linked Explore task");
+        let outbox_count: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND payload->>'task_id' IN (SELECT id::text FROM agent_task WHERE product_process_execution_id = $1)")
+            .bind(Uuid::parse_str(started["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(outbox_count, 1, "the same task must have one durable controller event");
+    }
+
+    #[tokio::test]
     async fn product_process_start_is_idempotent_and_keeps_the_published_version() {
         let repo_root = tempfile::tempdir().unwrap();
         let state = test_state_real_db(repo_root.path()).await;
@@ -2524,7 +2608,7 @@ mod tests {
             .bind(plan_id).bind(repo_id.as_uuid()).bind(lease_id).bind(&versions).execute(&state.db_pool).await.unwrap();
 
         let (rest_status, rest) = get_json_as(&app, Some(&auth), &endpoint).await;
-        assert_eq!(rest_status, StatusCode::OK);
+        assert_eq!(rest_status, StatusCode::OK, "unexpected REST response: {rest}");
         let delivery_stages = rest[0]["delivery_stages"].as_array().expect("REST should include persisted Delivery stages");
         assert_eq!(delivery_stages.len(), 7, "all Delivery adapters in the pinned definition are represented");
         let coding = delivery_stages.iter().find(|stage| stage["adapter"] == "managed_coding_chain").unwrap();
@@ -2542,10 +2626,22 @@ mod tests {
         assert_eq!(dev["dev_verifications"][0]["actual_versions"], versions);
         assert!(dev["visits"].as_array().unwrap().iter().any(|visit| visit["source_kind"] == "dev_verification"));
         // Another execution of the same change must not inherit this execution's work.
-        let (other_status, other) = post_json_as(&app, Some(&auth), &endpoint, serde_json::json!({
+        let (other_status, _) = post_json_as(&app, Some(&auth), &endpoint, serde_json::json!({
             "process_slug": "ai-product-lifecycle", "idempotency_key": "delivery-other-execution"
         })).await;
-        assert_eq!(other_status, StatusCode::CREATED);
+        assert_eq!(other_status, StatusCode::CONFLICT, "controller-driven Start cannot silently create an unbound execution");
+        // This test inspects the read projection of historical v2 data. Seed its
+        // pinned row directly; dispatch behavior is exercised by Git Discovery Start.
+        let other_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO product_process_execution
+                (id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version,
+                 definition, current_stage_id, idempotency_key, started_by)
+             SELECT $1,$2,$3,slug,source_sha,content_sha,schema_version,document,'problem',$4,'alice'
+               FROM spec_process_definition WHERE repo_id = $2 AND slug = 'ai-product-lifecycle' RETURNING id",
+        ).bind(Uuid::new_v4()).bind(repo_id.as_uuid()).bind(change_id).bind("delivery-other-execution")
+            .fetch_one(&state.db_pool).await.unwrap();
+        let (_, listed_after_seed) = get_json_as(&app, Some(&auth), &endpoint).await;
+        let other = listed_after_seed.as_array().unwrap().iter().find(|execution| execution["id"] == other_id.to_string()).unwrap().clone();
         let other_task_id = Uuid::new_v4();
         sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, repository_change_id) VALUES ($1,$2,'Other execution task','alice',$3)")
             .bind(other_task_id).bind(repo_id.as_uuid()).bind(change_id).execute(&state.db_pool).await.unwrap();

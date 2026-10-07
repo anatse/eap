@@ -1057,6 +1057,8 @@ pub struct AgentGateway {
 pub struct CreateConversationSessionParams {
     pub repo_id: Uuid,
     #[serde(default)]
+    pub client_key: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
     /// "explore" (default) or "intent"; chosen here and never changed.
     #[serde(default)]
@@ -4170,6 +4172,9 @@ pub struct StartProductProcessExecutionParams {
     pub repository_change_id: Uuid,
     pub process_slug: String,
     pub idempotency_key: String,
+    pub session_id: Option<Uuid>,
+    pub source_sha: Option<String>,
+    pub instruction: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -10120,10 +10125,11 @@ impl AgentGateway {
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "create_conversation_session", path: None, resource_ref: "" }).await?;
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
-        let session = conversations
-            .create_session(metadata::NewConversationSession { repo_id, subject: claims.subject, title: params.title, mode: params.mode.as_deref().map(metadata::ConversationMode::parse).transpose().map_err(Self::map_conversation_error)?.unwrap_or(metadata::ConversationMode::Explore), intent_sha: params.intent_sha, spec_sha: params.spec_sha })
-            .await
-            .map_err(Self::map_conversation_error)?;
+        let input = metadata::NewConversationSession { repo_id, subject: claims.subject, title: params.title, mode: params.mode.as_deref().map(metadata::ConversationMode::parse).transpose().map_err(Self::map_conversation_error)?.unwrap_or(metadata::ConversationMode::Explore), intent_sha: params.intent_sha, spec_sha: params.spec_sha };
+        let session = match params.client_key {
+            Some(key) => conversations.create_session_idempotent(input, &key).await,
+            None => conversations.create_session(input).await,
+        }.map_err(Self::map_conversation_error)?;
         Ok(Json(session.into()))
     }
 
@@ -12916,11 +12922,17 @@ impl AgentGateway {
             .enforce(&claims, Resource::Repository(repo_id), Action::Write)
             .await
             .map_err(|_| McpError::invalid_request("repository change is not writable", None))?;
-        let (execution, created) = self
-            .spec
-            .start_product_process_execution(repo_id, params.repository_change_id, &params.process_slug, &params.idempotency_key, &claims.subject)
-            .await
-            .map_err(Self::map_conversation_error)?;
+        let started = match (params.session_id, params.source_sha.as_deref(), params.instruction.as_deref()) {
+            (Some(session_id), Some(source_sha), Some(instruction)) => self.spec.start_git_discovery_execution(
+                repo_id, params.repository_change_id, &params.process_slug, &params.idempotency_key,
+                session_id, source_sha, instruction, &claims.subject,
+            ).await,
+            (None, None, None) => self.spec.start_product_process_execution(
+                repo_id, params.repository_change_id, &params.process_slug, &params.idempotency_key, &claims.subject,
+            ).await,
+            _ => Err(common::Error::InvalidInput("Git Discovery Start needs session_id, source_sha and instruction together".into())),
+        };
+        let (execution, created) = started.map_err(Self::map_conversation_error)?;
         Ok(Json(serde_json::json!({"execution": execution, "created": created})))
     }
 

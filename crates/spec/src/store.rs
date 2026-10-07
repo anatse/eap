@@ -28,7 +28,7 @@
 //! commit sha against [`SpecStore::current_source_sha`] and acts on any
 //! divergence; this module does not try to reconstruct history itself.
 
-use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, ParsedProductProcess, ProductProcessDiscoveryOutcome, ProductProcessDiscoveryResult, ProductProcessDiscoverySource, ProductProcessExecutionMode, Requirement, RequirementId, Scenario};
+use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, ParsedProductProcess, ProductProcessAdapter, ProductProcessDefinition, ProductProcessDiscoveryOutcome, ProductProcessDiscoveryResult, ProductProcessDiscoverySource, ProductProcessExecutionBackend, ProductProcessExecutionMode, ProductProcessTrack, Requirement, RequirementId, Scenario};
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
 use regex::Regex;
@@ -38,7 +38,26 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 use uuid::Uuid;
 
-type ProductProcessExecutionRow = (Uuid, Uuid, Uuid, String, String, String, i32, serde_json::Value, String, String, i64, String, DateTime<Utc>);
+#[derive(sqlx::FromRow)]
+struct ProductProcessExecutionRow {
+    id: Uuid,
+    repo_id: Uuid,
+    repository_change_id: Uuid,
+    process_slug: String,
+    definition_sha: String,
+    content_sha: String,
+    schema_version: i32,
+    definition: serde_json::Value,
+    current_stage_id: String,
+    status: String,
+    revision: i64,
+    started_by: String,
+    created_at: DateTime<Utc>,
+    conversation_session_id: Option<Uuid>,
+    git_source_sha: Option<String>,
+    git_change_slug: Option<String>,
+    explore_task_id: Option<Uuid>,
+}
 type ProductProcessVisitRow = (String, i32, i32, String, Option<String>, String, String, String, Option<String>, DateTime<Utc>);
 type ProductProcessDiscoveryRow = (Uuid, Uuid, String, String, String, String, Option<String>, String, String, serde_json::Value, String, DateTime<Utc>);
 
@@ -367,6 +386,11 @@ pub struct StoredProductProcessExecution {
     pub revision: i64,
     pub started_by: String,
     pub created_at: DateTime<Utc>,
+    /// Present for a controller-driven Git Discovery launch.
+    pub conversation_session_id: Option<Uuid>,
+    pub git_source_sha: Option<String>,
+    pub git_change_slug: Option<String>,
+    pub explore_task_id: Option<Uuid>,
     pub discovery_results: Vec<ProductProcessDiscoveryResult>,
     pub delivery_stages: Vec<StoredProductProcessDeliveryStage>,
     pub history: Vec<ProductProcessExecutionHistoryEvent>,
@@ -530,24 +554,28 @@ type ExecutionPlanRow = (Uuid, Uuid, Uuid, String, String, String, DateTime<Utc>
 impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
     fn from(row: ProductProcessExecutionRow) -> Self {
         Self {
-            id: row.0,
-            repo_id: row.1,
-            repository_change_id: row.2,
-            process_slug: row.3,
-            definition_sha: row.4,
-            content_sha: row.5,
-            schema_version: row.6,
-            execution_mode: if row.6 == 2 {
+            id: row.id,
+            repo_id: row.repo_id,
+            repository_change_id: row.repository_change_id,
+            process_slug: row.process_slug,
+            definition_sha: row.definition_sha,
+            content_sha: row.content_sha,
+            schema_version: row.schema_version,
+            execution_mode: if row.schema_version == 2 {
                 ProductProcessExecutionMode::ControllerDriven
             } else {
                 ProductProcessExecutionMode::Observation
             },
-            definition: row.7,
-            current_stage_id: row.8,
-            status: row.9,
-            revision: row.10,
-            started_by: row.11,
-            created_at: row.12,
+            definition: row.definition,
+            current_stage_id: row.current_stage_id,
+            status: row.status,
+            revision: row.revision,
+            started_by: row.started_by,
+            created_at: row.created_at,
+            conversation_session_id: row.conversation_session_id,
+            git_source_sha: row.git_source_sha,
+            git_change_slug: row.git_change_slug,
+            explore_task_id: row.explore_task_id,
             discovery_results: Vec::new(),
             delivery_stages: Vec::new(),
             history: Vec::new(),
@@ -555,8 +583,8 @@ impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
     }
 }
 
-const PRODUCT_PROCESS_EXECUTION_BY_KEY_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 AND idempotency_key = $3";
-const PRODUCT_PROCESS_EXECUTION_BY_ID_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at FROM product_process_execution WHERE id = $1";
+const PRODUCT_PROCESS_EXECUTION_BY_KEY_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, git_source_sha, git_change_slug, explore_task_id FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 AND idempotency_key = $3";
+const PRODUCT_PROCESS_EXECUTION_BY_ID_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, git_source_sha, git_change_slug, explore_task_id FROM product_process_execution WHERE id = $1";
 
 async fn load_product_process_execution(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -669,6 +697,9 @@ impl SpecStore {
         let Some((definition_sha, content_sha, schema_version, document)) = definition else {
             return Err(Error::NotFound("repository change or published product process not found".into()));
         };
+        if schema_version != 1 {
+            return Err(Error::Conflict("controller-driven process requires a prepared working session and Git source".into()));
+        }
         let current_stage_id = document
             .get("entry_stage")
             .and_then(serde_json::Value::as_str)
@@ -716,10 +747,153 @@ impl SpecStore {
         Ok((execution, created))
     }
 
+    /// Starts the entry Discovery stage from an imported Git change. The
+    /// session, task, Explore request and outbox event share one transaction:
+    /// recovery cannot observe a launch without its dispatch instruction.
+    // The source, actor and idempotency tuple must be checked together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_git_discovery_execution(
+        &self,
+        repo_id: RepoId,
+        repository_change_id: Uuid,
+        process_slug: &str,
+        idempotency_key: &str,
+        session_id: Uuid,
+        source_sha: &str,
+        instruction: &str,
+        started_by: &str,
+    ) -> Result<(StoredProductProcessExecution, bool)> {
+        let instruction = instruction.trim();
+        if instruction.is_empty() || instruction.len() > 4000 ||
+            idempotency_key.trim().is_empty() || idempotency_key.len() > 200 ||
+            source_sha.len() != 40 || !source_sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Error::InvalidInput("Git Discovery needs an instruction, launch key and commit SHA".into()));
+        }
+        let mut tx = self.db_pool.begin().await.map_err(|error| Error::Other(format!("failed to begin Git Discovery launch: {error}")))?;
+        let lock_key = format!("git-discovery:{repo_id}:{repository_change_id}:{idempotency_key}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&lock_key).execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to lock Git Discovery launch: {error}")))?;
+        let existing: Option<(Uuid, String, Option<Uuid>, Option<String>, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT id, process_slug, conversation_session_id, git_source_sha, git_change_slug, launch_instruction, started_by
+               FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 AND idempotency_key = $3 FOR UPDATE",
+        ).bind(repo_id.as_uuid()).bind(repository_change_id).bind(idempotency_key).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to read Git Discovery retry: {error}")))?;
+        if let Some((id, old_slug, old_session, old_sha, _, old_instruction, old_actor)) = existing {
+            if old_slug != process_slug || old_session != Some(session_id) || old_sha.as_deref() != Some(source_sha) ||
+                old_instruction.as_deref() != Some(instruction) || old_actor != started_by {
+                return Err(Error::Conflict("launch key is already bound to a different Git Discovery context".into()));
+            }
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to finish Git Discovery retry: {error}")))?;
+            return Ok((self.load_execution(repo_id, repository_change_id, id).await?, false));
+        }
+        let session: Option<(Uuid, String, String, Option<String>, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT repo_id, subject, mode, intent_sha, spec_sha, client_key, status FROM conversation_session WHERE id = $1 FOR SHARE",
+        ).bind(session_id).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to read working Explore session: {error}")))?;
+        let Some((session_repo, session_owner, mode, intent_sha, spec_sha, client_key, session_status)) = session else {
+            return Err(Error::NotFound("working Explore session not found".into()));
+        };
+        if session_repo != repo_id.as_uuid() || session_owner != started_by {
+            return Err(Error::NotFound("working Explore session not found".into()));
+        }
+        let expected_session_key = format!("{repository_change_id}:{process_slug}:{idempotency_key}");
+        if mode != "explore" || intent_sha.is_some() || spec_sha.as_deref() != Some(source_sha) ||
+            client_key.as_deref() != Some(expected_session_key.as_str()) || session_status != "open" {
+            return Err(Error::Conflict("working session does not match the pinned Git Discovery launch".into()));
+        }
+        let source: Option<(String, String)> = sqlx::query_as(
+            "SELECT change.slug, source.source_sha FROM repository_change rc
+               JOIN spec_change change ON change.id = rc.spec_change_id AND change.repo_id = rc.repo_id
+               JOIN spec_source source ON source.repo_id = rc.repo_id
+              WHERE rc.id = $1 AND rc.repo_id = $2",
+        ).bind(repository_change_id).bind(repo_id.as_uuid()).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to resolve imported Git change: {error}")))?;
+        let Some((change_slug, imported_sha)) = source else {
+            return Err(Error::NotFound("imported Git specification change not found".into()));
+        };
+        if imported_sha != source_sha {
+            return Err(Error::Conflict("Git specification changed after the working session was prepared".into()));
+        }
+        let definition: Option<(String, String, i32, serde_json::Value)> = sqlx::query_as(
+            "SELECT source_sha, content_sha, schema_version, document FROM spec_process_definition WHERE repo_id = $1 AND slug = $2 FOR SHARE",
+        ).bind(repo_id.as_uuid()).bind(process_slug).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to read the imported process: {error}")))?;
+        let Some((definition_sha, content_sha, schema_version, document)) = definition else {
+            return Err(Error::NotFound("published product process not found".into()));
+        };
+        let parsed: ProductProcessDefinition = serde_json::from_value(document.clone())
+            .map_err(|error| Error::Other(format!("published process is invalid: {error}")))?;
+        let stage = parsed.stages.iter().find(|stage| stage.id == parsed.entry_stage)
+            .ok_or_else(|| Error::Other("published process has no entry stage".into()))?;
+        let agent = stage.agent.as_ref().ok_or_else(|| Error::Conflict("Discovery stage has no agent binding".into()))?;
+        if schema_version != 2 || parsed.execution_mode != ProductProcessExecutionMode::ControllerDriven ||
+            stage.track != ProductProcessTrack::Discovery || stage.adapter != ProductProcessAdapter::DiscussionIntent ||
+            agent.backend != ProductProcessExecutionBackend::KubernetesJob ||
+            !stage.before_skills.is_empty() || !stage.after_skills.is_empty() {
+            return Err(Error::Conflict("entry stage is not a runnable Kubernetes Discovery stage".into()));
+        }
+        let execution_id = Uuid::new_v4();
+        let task_id = Uuid::new_v4();
+        let question = format!(
+            "Explore the imported Git specification at commit {source_sha} under openspec/changes/{change_slug}/ for stage {}. Instruction: {instruction}",
+            stage.id,
+        );
+        sqlx::query(
+            "INSERT INTO product_process_execution
+                (id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition,
+                 current_stage_id, idempotency_key, started_by, conversation_session_id, git_source_sha, git_change_slug,
+                 explore_task_id, launch_instruction)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+        ).bind(execution_id).bind(repo_id.as_uuid()).bind(repository_change_id).bind(process_slug)
+            .bind(&definition_sha).bind(&content_sha).bind(schema_version).bind(&document)
+            .bind(&stage.id).bind(idempotency_key).bind(started_by).bind(session_id)
+            .bind(source_sha).bind(&change_slug).bind(task_id).bind(instruction)
+            .execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to persist Git Discovery execution: {error}")))?;
+        let tags = vec!["explore".to_string(), format!("product-process-profile:{}@{}", agent.profile_id, agent.profile_version)];
+        sqlx::query(
+            "INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject, repository_change_id,
+                 product_process_execution_id, skill_tags)
+             VALUES ($1,$2,$3,$4,'normal',$5,$6,$7,$8)",
+        ).bind(task_id).bind(repo_id.as_uuid()).bind(format!("Explore Git Discovery: {}", stage.id))
+            .bind(&question).bind(started_by).bind(repository_change_id).bind(execution_id).bind(&tags)
+            .execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to create linked Explore task: {error}")))?;
+        let sequence: i64 = sqlx::query_scalar(
+            "UPDATE conversation_session SET next_sequence = next_sequence + 1, updated_at = now()
+              WHERE id = $1 RETURNING next_sequence - 1",
+        ).bind(session_id).fetch_one(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to reserve Explore question sequence: {error}")))?;
+        sqlx::query(
+            "INSERT INTO conversation_event (session_id, sequence, client_event_id, kind, actor_subject, payload)
+             VALUES ($1,$2,$3,'message',$4,$5)",
+        ).bind(session_id).bind(sequence).bind(format!("product-process:{idempotency_key}"))
+            .bind(started_by).bind(serde_json::json!({"text": question, "git_source_sha": source_sha, "change_slug": change_slug}))
+            .execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to record Explore question: {error}")))?;
+        sqlx::query(
+            "INSERT INTO conversation_explore_request (session_id, agent_task_id, client_event_id, requested_by, question)
+             VALUES ($1,$2,$3,$4,$5)",
+        ).bind(session_id).bind(task_id).bind(format!("product-process:{idempotency_key}"))
+            .bind(started_by).bind(&question).execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to bind Explore task to working session: {error}")))?;
+        sqlx::query(
+            "INSERT INTO outbox (repo_id, topic, event_key, payload)
+             SELECT repo_id, 'task-status-changed', id::text,
+                    jsonb_build_object('task_id', id::text, 'repo_id', repo_id::text, 'title', title,
+                      'old_status', 'created', 'new_status', status, 'claimed_by', claimed_by,
+                      'skill_tags', to_jsonb(skill_tags), 'occurred_at', updated_at::text, 'openspec', NULL)
+               FROM agent_task WHERE id = $1",
+        ).bind(task_id).execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to enqueue Explore dispatch: {error}")))?;
+        sqlx::query("SELECT record_product_process_stage_visit($1,$2,'running','Explore task queued','git_specification',$3)")
+            .bind(execution_id).bind(&stage.id).bind(source_sha).execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to record Discovery visit: {error}")))?;
+        tx.commit().await.map_err(|error| Error::Other(format!("failed to commit Git Discovery launch: {error}")))?;
+        Ok((self.load_execution(repo_id, repository_change_id, execution_id).await?, true))
+    }
+
     /// Lists launches for exactly one repository change.
     pub async fn list_product_process_executions(&self, repo_id: RepoId, repository_change_id: Uuid) -> Result<Vec<StoredProductProcessExecution>> {
         let rows = sqlx::query_as::<_, ProductProcessExecutionRow>(
-            "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at
+            "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, git_source_sha, git_change_slug, explore_task_id
              FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 ORDER BY created_at, id",
         )
         .bind(repo_id.as_uuid())
@@ -915,7 +1089,7 @@ impl SpecStore {
     async fn load_execution(&self, repo_id: RepoId, repository_change_id: Uuid, execution_id: Uuid) -> Result<StoredProductProcessExecution> {
         let row = sqlx::query_as::<_, ProductProcessExecutionRow>(PRODUCT_PROCESS_EXECUTION_BY_ID_QUERY).bind(execution_id)
             .fetch_optional(&self.db_pool).await.map_err(|e| Error::Other(e.to_string()))?
-            .filter(|row| row.1 == repo_id.as_uuid() && row.2 == repository_change_id)
+            .filter(|row| row.repo_id == repo_id.as_uuid() && row.repository_change_id == repository_change_id)
             .ok_or_else(|| Error::NotFound("product-process execution not found".into()))?;
         let mut execution = StoredProductProcessExecution::from(row);
         execution.discovery_results = self.list_product_process_discovery_results(execution.id).await?;

@@ -403,6 +403,7 @@ pub fn refuse_reserved_shapes_on_plain_append(kind: &str, payload: &Value) -> Re
 #[async_trait]
 pub trait ConversationRepository: Send + Sync {
     async fn create_session(&self, input: NewConversationSession) -> Result<ConversationSession>;
+    async fn create_session_idempotent(&self, input: NewConversationSession, client_key: &str) -> Result<ConversationSession>;
     async fn get_session(&self, session_id: Uuid) -> Result<ConversationSession>;
     /// Gives a conversation its name (a person could not, and every conversation stayed untitled).
     /// A blank name clears it. The caller decides who may rename.
@@ -605,6 +606,35 @@ impl ConversationRepository for PostgresConversationRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to create conversation session: {e}")))?;
         Ok(session(row))
+    }
+
+    async fn create_session_idempotent(&self, input: NewConversationSession, client_key: &str) -> Result<ConversationSession> {
+        let client_key = client_key.trim();
+        if client_key.is_empty() || client_key.len() > 200 {
+            return Err(Error::InvalidInput("client_key must contain 1 to 200 bytes".to_string()));
+        }
+        let inserted: Option<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO conversation_session (repo_id, subject, title, mode, intent_sha, spec_sha, client_key) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING RETURNING {SESSION_COLUMNS}"
+        )))
+        .bind(input.repo_id.as_uuid()).bind(&input.subject).bind(&input.title)
+        .bind(input.mode.as_str()).bind(&input.intent_sha).bind(&input.spec_sha).bind(client_key)
+        .fetch_optional(&self.pool).await
+        .map_err(|error| Error::Other(format!("failed to prepare conversation session: {error}")))?;
+        if let Some(row) = inserted { return Ok(session(row)); }
+        let row: SessionRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {SESSION_COLUMNS} FROM conversation_session WHERE repo_id = $1 AND subject = $2 AND client_key = $3"
+        )))
+        .bind(input.repo_id.as_uuid()).bind(&input.subject).bind(client_key)
+        .fetch_optional(&self.pool).await
+        .map_err(|error| Error::Other(format!("failed to recover prepared conversation session: {error}")))?
+        .ok_or_else(|| Error::Conflict("client_key collided with another session constraint".to_string()))?;
+        let existing = session(row);
+        if existing.mode != input.mode || existing.title != input.title ||
+            existing.intent_sha != input.intent_sha || existing.spec_sha != input.spec_sha {
+            return Err(Error::Conflict("client_key was already used for a different conversation context".to_string()));
+        }
+        Ok(existing)
     }
 
     async fn get_session(&self, session_id: Uuid) -> Result<ConversationSession> {
