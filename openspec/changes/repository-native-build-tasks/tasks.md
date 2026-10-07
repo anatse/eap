@@ -14,6 +14,6 @@
   командой обойти allowlist и sandbox policy.
 - [x] 3.1 Добавить adapter `.platform/verify.yaml` в новую модель — **Sonnet**, сложность
   средняя. Зависит от 1.1–2.2; ловушка — получить две расходящиеся реализации executor-а.
-- [ ] 3.2 Dogfood: Rust-проект с `make build-ci` и vendor/внутренним registry, плюс
+- [x] 3.2 Dogfood: Rust-проект с `make build-ci` и vendor/внутренним registry, плюс
   внешний task, артефакт и failure evidence — **Sonnet**, сложность высокая. Зависит
   от 3.1; ловушка — проверить только локальный Makefile, а не реальный isolated runner.
