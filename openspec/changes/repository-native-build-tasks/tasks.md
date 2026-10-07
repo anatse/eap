@@ -9,7 +9,7 @@
 - [x] 2.1 Реализовать executor внутренних типов `build`, `test`, `lint`, `package` без
   знания Cargo/npm в gateway — **Sonnet**, сложность высокая. Зависит от 1.1–1.2;
   ловушка — спрятать экосистемную логику в сервере вместо runner adapter.
-- [ ] 2.2 Реализовать внешний runner/adapter с image, command, сетью, лимитами, cache и
+- [x] 2.2 Реализовать внешний runner/adapter с image, command, сетью, лимитами, cache и
   артефактами — **Sonnet**, сложность высокая. Зависит от 1.2; ловушка — позволить
   командой обойти allowlist и sandbox policy.
 - [ ] 3.1 Добавить adapter `.platform/verify.yaml` в новую модель — **Sonnet**, сложность

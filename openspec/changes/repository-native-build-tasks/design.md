@@ -93,3 +93,36 @@ check run на весь прогон.
 пропуска", REQ-RBT-005) — строит `spec::RepositoryTaskResult` и пишет его через
 `spec::persist_task_result_for_contexts` (1.2) — не вместо агрегированного check run,
 а дополнительно к нему.
+
+## Дополнение 2026-10-07: внешний runner — новый одноразовый адаптер (задача 2.2)
+
+Развилка вынесена пользователю: переиспользовать `JenkinsAgentExecutionAdapter`
+(ai-product-lifecycle-workbench 4.7) или завести новый, более простой адаптер для
+одной внешней команды. Выбрано — новый: 4.7 запускает полный agent harness (worker,
+grant, model-ключи), здесь нужен только запуск image+command и получение exit
+code/логов. Тот же приём D15 (per-run Jenkins Credential вместо открытого параметра)
+переиспользован, сам адаптер — нет.
+
+`crates/agentgw::jenkins_runner` (новый модуль, новая зависимость `reqwest` в этом
+крейте — его раньше не было, крейт говорил с k8s только через `kube`). `.platform/
+tasks.yaml`'s `runner` (расширен 1.1) теперь реально читается при исполнении:
+`resolved_runner` требует, чтобы все задачи одного resolved graph'а называли один и
+тот же runner (`local`/отсутствует или `jenkins`); смешанный граф или неизвестный
+runner — настоящая ошибка валидации, не тихий fallback на `local`. Ловушка задачи
+("не дать команде обойти allowlist/sandbox policy") закрыта на уровень выше:
+`image_is_allowed` в `run_validation_with_commands` проверяется до выбора runner'а,
+одинаково для обоих путей.
+
+Jenkins-путь переиспользует ровно тот же сгенерированный скрипт
+(`validation_commands_script`), что и Kubernetes Job — просто запускает его в
+Jenkins вместо pod'а. Реальный чекаут и `docker run $PLATFORM_IMAGE` — в
+Jenkinsfile, который устанавливает оператор (`demo/jenkins/
+Jenkinsfile.build-task.example`), не генерируется этим кодом.
+
+Явный, названный остаточный пробел: нет Basic/token аутентификации к самому
+Jenkins (подходит для анонимного demo-Jenkins, который и используется для живого
+доказательства; продакшн-Jenkins с аутентификацией потребует это добавить).
+Per-task `image`/`network`/`cache` из tasks.yaml пока не используются
+исполнителем — как и в 2.1, один общий `image`-параметр вызова `validate_proposed_change`
+по-прежнему управляет всем resolved-набором; разводка per-task образов — не
+сделана здесь, названо, не скрыто.
