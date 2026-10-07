@@ -774,6 +774,9 @@ pub async fn get_product_processes(State(state): State<AppState>, headers: Heade
 pub struct StartProductProcessExecutionRequest {
     pub process_slug: String,
     pub idempotency_key: String,
+    pub session_id: Option<Uuid>,
+    pub source_sha: Option<String>,
+    pub instruction: Option<String>,
 }
 
 /// Starts one immutable, idempotent process execution for an existing repository change.
@@ -791,11 +794,17 @@ pub async fn start_product_process_execution(
     if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await {
         return authn::forbidden(error);
     }
-    match state
-        .spec
-        .start_product_process_execution(repo_id, change_id, &request.process_slug, &request.idempotency_key, &claims.subject)
-        .await
-    {
+    let started = match (request.session_id, request.source_sha.as_deref(), request.instruction.as_deref()) {
+        (Some(session_id), Some(source_sha), Some(instruction)) => state.spec.start_git_discovery_execution(
+            repo_id, change_id, &request.process_slug, &request.idempotency_key,
+            session_id, source_sha, instruction, &claims.subject,
+        ).await,
+        (None, None, None) => state.spec.start_product_process_execution(
+            repo_id, change_id, &request.process_slug, &request.idempotency_key, &claims.subject,
+        ).await,
+        _ => Err(common::Error::InvalidInput("Git Discovery Start needs session_id, source_sha and instruction together".into())),
+    };
+    match started {
         Ok((execution, created)) => {
             let status = if created { StatusCode::CREATED } else { StatusCode::OK };
             (status, Json(execution)).into_response()

@@ -1364,9 +1364,61 @@ fn task_requirements_from_tags(skill_tags: &[String]) -> agent_controller_core::
         optional_capabilities: skill_tags
             .iter()
             .map(|tag| tag.trim().to_owned())
-            .filter(|tag| !tag.is_empty())
+            .filter(|tag| !tag.is_empty() && !tag.starts_with("product-process-profile:"))
             .collect(),
         minimum_isolation: agent_controller_core::IsolationClass::Standard,
+    }
+}
+
+fn pinned_product_process_profile(skill_tags: &[String]) -> anyhow::Result<Option<(&str, u32)>> {
+    let mut selected = None;
+    for tag in skill_tags {
+        if let Some(binding) = tag.strip_prefix("product-process-profile:") {
+            let (profile_id, version) = binding.rsplit_once('@').ok_or_else(|| anyhow::anyhow!("invalid product-process profile binding"))?;
+            let version: u32 = version.parse().map_err(|_| anyhow::anyhow!("invalid product-process profile version"))?;
+            if profile_id.is_empty() || version == 0 || selected.is_some() {
+                anyhow::bail!("invalid or duplicate product-process profile binding");
+            }
+            selected = Some((profile_id, version));
+        }
+    }
+    Ok(selected)
+}
+
+fn catalog_for_task(catalog: &agent_controller_core::DispatchCatalog, skill_tags: &[String]) -> anyhow::Result<agent_controller_core::DispatchCatalog> {
+    let mut eligible = catalog.clone();
+    if let Some((profile_id, version)) = pinned_product_process_profile(skill_tags)? {
+        eligible.profiles.retain(|profile| profile.id == profile_id && profile.version == version);
+        eligible.runtimes.retain(|runtime| runtime.profile_id == profile_id && runtime.profile_version == version);
+    }
+    Ok(eligible)
+}
+
+#[cfg(test)]
+mod product_process_profile_tests {
+    use super::catalog_for_task;
+
+    #[test]
+    fn controller_dispatch_catalog_is_restricted_to_the_pinned_explore_profile() {
+        let profile = |id: &str| agent_controller_core::AgentProfile {
+            id: id.into(), version: 1, ready: true, capabilities: vec!["explore".into()], allowed_tools: Vec::new(),
+            isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
+            deadline_seconds: 60, max_attempts: 1, escalation_depth: 0, advisor_consultations_per_attempt: 0,
+            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 30, max_model_limit_wait_seconds: 3600,
+        };
+        let runtime = |id: &str| agent_controller_core::ProfileRuntime {
+            profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Explore,
+            deployment_id: "explore-model".into(), deployment_version: 1, priority: 1, max_concurrency: 1, allowed_networks: Vec::new(),
+        };
+        let catalog = agent_controller_core::DispatchCatalog {
+            profiles: vec![profile("default"), profile("discovery-worker")],
+            runtimes: vec![runtime("default"), runtime("discovery-worker")],
+            ..Default::default()
+        };
+        let selected = catalog_for_task(&catalog, &["explore".into(), "product-process-profile:discovery-worker@1".into()]).unwrap();
+        assert_eq!(selected.profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["discovery-worker"]);
+        assert_eq!(selected.runtimes.iter().map(|r| r.profile_id.as_str()).collect::<Vec<_>>(), vec!["discovery-worker"]);
     }
 }
 
@@ -3388,6 +3440,14 @@ async fn dispatch_managed_plan(
         };
         let requirements = task_requirements_from_tags(&plan.skill_tags);
         let role = dispatch_role(&plan.skill_tags);
+        let eligible_catalog = match catalog_for_task(catalog, &plan.skill_tags) {
+            Ok(eligible) => eligible,
+            Err(error) => {
+                metrics.blocked();
+                tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: invalid process profile binding");
+                return Ok(());
+            }
+        };
         // An organization-scoped assignment can only match when the
         // repository's organization is known.
         let organization_id = match client.repository_org_id(&plan.repo_id).await {
@@ -3397,7 +3457,7 @@ async fn dispatch_managed_plan(
                 None
             }
         };
-        let selection = match catalog.dispatch(&agent_controller_core::DispatchRequest {
+        let selection = match eligible_catalog.dispatch(&agent_controller_core::DispatchRequest {
             repo_id: plan.repo_id.clone(),
             organization_id,
             role,

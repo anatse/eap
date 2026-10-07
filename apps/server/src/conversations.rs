@@ -19,6 +19,7 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize)]
 pub struct CreateSessionRequest {
     pub title: Option<String>,
+    pub client_key: Option<String>,
     /// "explore" (default) or "intent". Chosen here; a conversation does not change its kind.
     #[serde(default)]
     pub mode: Option<String>,
@@ -114,7 +115,11 @@ async fn owned_session(state: &AppState, repo_id: RepoId, session_id: Uuid) -> R
 pub async fn create_session(State(state): State<AppState>, Path(repo_id): Path<Uuid>, headers: HeaderMap, Json(request): Json<CreateSessionRequest>) -> Result<Json<SessionResponse>, Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
     let mode = request.mode.as_deref().map(metadata::ConversationMode::parse).transpose().map_err(error_response)?.unwrap_or(metadata::ConversationMode::Explore);
-    let session = state.conversations.create_session(NewConversationSession { repo_id: RepoId::new(repo_id), subject: claims.subject, title: request.title, mode, intent_sha: request.intent_sha, spec_sha: request.spec_sha }).await.map_err(error_response)?;
+    let input = NewConversationSession { repo_id: RepoId::new(repo_id), subject: claims.subject, title: request.title, mode, intent_sha: request.intent_sha, spec_sha: request.spec_sha };
+    let session = match request.client_key {
+        Some(key) => state.conversations.create_session_idempotent(input, &key).await,
+        None => state.conversations.create_session(input).await,
+    }.map_err(error_response)?;
     Ok(Json(session.into()))
 }
 

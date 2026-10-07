@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
-import { acceptChange, attachTaskToProductProcessExecution, commandProductProcessExecution, getChangeView, getConversationSession, getProductProcesses, listProductProcessExecutions, startProductProcessExecution, type ChangeViewInfo, type ProductProcessDefinition, type ProductProcessExecution } from "@/api";
+import { acceptChange, attachTaskToProductProcessExecution, commandProductProcessExecution, createConversationSession, getChangeView, getConversationSession, getProductProcesses, listProductProcessExecutions, startProductProcessExecution, type ChangeViewInfo, type ProductProcessDefinition, type ProductProcessExecution } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -43,6 +43,7 @@ export function RepoChangeViewPage() {
   const [acceptanceMessage, setAcceptanceMessage] = useState<string | null>(null);
   const [accepting, setAccepting] = useState(false);
   const [startingSlug, setStartingSlug] = useState<string | null>(null);
+  const [launchInstructions, setLaunchInstructions] = useState<Record<string, string>>({});
   const [processMessage, setProcessMessage] = useState<string | null>(null);
   const [commandingId, setCommandingId] = useState<string | null>(null);
   const launchKeys = useRef<Record<string, string>>({});
@@ -90,12 +91,28 @@ export function RepoChangeViewPage() {
   };
 
   const startProcess = async (processSlug: string) => {
+    const process = processes.find((item) => item.slug === processSlug);
+    if (!process) return;
     const idempotencyKey = launchKeys.current[processSlug] ?? crypto.randomUUID();
     launchKeys.current[processSlug] = idempotencyKey;
     setStartingSlug(processSlug);
     setProcessMessage(null);
     try {
-      await startProductProcessExecution(repoId, changeId, processSlug, idempotencyKey);
+      if (process.document.execution_mode === "controller_driven") {
+        const instruction = launchInstructions[processSlug]?.trim() ?? "";
+        if (!view.spec_change_id || !instruction) {
+          throw new Error("Для Git Discovery выберите импортированный change и явно задайте поручение агенту.");
+        }
+        const session = await createConversationSession(repoId, {
+          mode: "explore", client_key: `${changeId}:${processSlug}:${idempotencyKey}`, spec_sha: process.source_sha,
+          title: `Git Discovery · ${process.document.entry_stage}`,
+        });
+        await startProductProcessExecution(repoId, changeId, processSlug, idempotencyKey, {
+          session_id: session.id, source_sha: process.source_sha, instruction,
+        });
+      } else {
+        await startProductProcessExecution(repoId, changeId, processSlug, idempotencyKey);
+      }
       delete launchKeys.current[processSlug];
       setExecutions(await listProductProcessExecutions(repoId, changeId));
       setProcessMessage(t("product_processes.started"));
@@ -144,9 +161,10 @@ export function RepoChangeViewPage() {
       <div><h1 className="text-2xl font-semibold">Change {view.id}</h1><p className="text-sm text-muted-foreground">{view.kind} · {view.status}</p></div>
       {(processes.length > 0 || executions.length > 0) && <Card><CardHeader><CardTitle>{t("product_processes.execution_title")}</CardTitle></CardHeader><CardContent className="space-y-3">
         <p className="text-sm text-muted-foreground">{t("product_processes.execution_description")}</p>
-        {processes.map((process) => <div key={process.slug} className="flex flex-wrap items-center justify-between gap-3 rounded border p-3">
-          <div><p className="font-medium">{process.document.name}</p><p className="text-xs text-muted-foreground">{process.slug} · {t("product_processes.source_sha")}: {process.source_sha}</p></div>
-          <div className="flex items-center gap-3"><Link className="text-sm text-primary underline" to={`/repos/${repoId}/product-processes`}>{t("product_processes.open_definition")}</Link><button type="button" className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50" disabled={startingSlug !== null} onClick={() => void startProcess(process.slug)}>{startingSlug === process.slug ? t("product_processes.starting") : t("product_processes.start")}</button></div>
+        {processes.map((process) => <div key={process.slug} className="space-y-2 rounded border p-3">
+          <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="font-medium">{process.document.name}</p><p className="text-xs text-muted-foreground">{process.slug} · {t("product_processes.source_sha")}: {process.source_sha}</p></div>
+          <div className="flex items-center gap-3"><Link className="text-sm text-primary underline" to={`/repos/${repoId}/product-processes`}>{t("product_processes.open_definition")}</Link><button type="button" className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50" disabled={startingSlug !== null || (process.document.execution_mode === "controller_driven" && (!view.spec_change_id || !launchInstructions[process.slug]?.trim()))} onClick={() => void startProcess(process.slug)}>{startingSlug === process.slug ? t("product_processes.starting") : t("product_processes.start")}</button></div></div>
+          {process.document.execution_mode === "controller_driven" && <label className="block text-sm">Поручение для Discovery · {process.document.entry_stage}<textarea className="mt-1 w-full rounded border bg-background p-2" value={launchInstructions[process.slug] ?? ""} onChange={(event) => setLaunchInstructions((current) => ({ ...current, [process.slug]: event.target.value }))} placeholder="Что исследовать в выбранной Git-спецификации?" /></label>}
         </div>)}
         {processMessage && <p role="status" className="text-sm">{processMessage}</p>}
         {executions.length === 0 && <p className="text-sm text-muted-foreground">{t("product_processes.no_executions")}</p>}
@@ -159,6 +177,7 @@ export function RepoChangeViewPage() {
             {execution.status === "cancelling" && <span role="status" className="text-muted-foreground">Ожидается остановка принадлежащей работы</span>}
           </div>
           <p className="mt-2 break-all text-xs text-muted-foreground">{t("product_processes.execution_id")}: {execution.id}</p>
+          {execution.git_source_sha && <p className="break-all text-xs text-muted-foreground">Git Discovery: <code>openspec/changes/{execution.git_change_slug}</code> · <code>{execution.git_source_sha}</code> · {execution.conversation_session_id && <Link className="underline" to={`/repos/${repoId}/conversations/${execution.conversation_session_id}`}>Explore session</Link>} · task <code>{execution.explore_task_id}</code></p>}
           <p className="break-all text-xs text-muted-foreground">{t("product_processes.pinned_version")}: {execution.definition_sha} · {execution.content_sha}</p>
           <p className="text-xs text-muted-foreground">{t("product_processes.execution_mode")}: {t(`product_processes.execution_modes.${execution.execution_mode}`)}</p>
           {execution.discovery_results.map((result) => <section key={result.id} className="mt-3 rounded border p-3" aria-label={`Discovery ${result.output}`}>
