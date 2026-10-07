@@ -518,11 +518,21 @@ mod tests {
 
     #[test]
     fn schema_v1_remains_observation_only_and_rejects_execution_bindings() {
-        let parsed = parse_product_process("ai-product-lifecycle", REAL_DOCUMENT)
+        let legacy_document = REAL_DOCUMENT
+            .replacen(
+                "schema_version: 2\nexecution_mode: controller_driven\n",
+                "schema_version: 1\n",
+                1,
+            )
+            .replace(
+                "    agent:\n      profile_id: openai-compatible-explore-worker\n      backend: kubernetes_job\n",
+                "",
+            );
+        let parsed = parse_product_process("ai-product-lifecycle", &legacy_document)
             .expect("the existing v1 Git document must remain valid");
         assert_eq!(serde_json::to_value(parsed.definition).unwrap()["execution_mode"], "observation");
 
-        let upgraded_binding_without_schema_bump = REAL_DOCUMENT.replacen(
+        let upgraded_binding_without_schema_bump = legacy_document.replacen(
             "    role: reader\n    inputs: []",
             "    role: reader\n    agent:\n      profile_id: discovery-worker\n      profile_version: 1\n      backend: kubernetes_job\n    inputs: []",
             1,

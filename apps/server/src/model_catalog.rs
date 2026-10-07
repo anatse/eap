@@ -811,15 +811,7 @@ pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind
 // JSON Value reads return Null for absent keys; writes use constructed or validated objects.
 #[allow(clippy::indexing_slicing)]
 pub(crate) fn verification_hash(deployment: &Value, provider: &Value) -> String {
-    use sha2::{Digest, Sha256};
-    let subject = serde_json::json!({
-        "model_id": deployment["model_id"],
-        "compatibility_profile": deployment["compatibility_profile"],
-        "base_url": provider["base_url"],
-        "secret_ref": provider["secret_ref"],
-    });
-    let digest = Sha256::digest(subject.to_string().as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    metadata::model_catalog::verification_hash(deployment, provider)
 }
 
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
@@ -1260,29 +1252,9 @@ pub(crate) async fn admitted_for_coding(state: &AppState, entities: &[CatalogEnt
 // JSON Value reads return Null for absent keys; writes use constructed or validated objects.
 #[allow(clippy::indexing_slicing)]
 pub(crate) async fn ready_deployments(state: &AppState, entities: &[CatalogEntity]) -> Result<std::collections::HashSet<Uuid>, sqlx::Error> {
-    let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
-        "SELECT entity_id, config_hash, usage_confirmed FROM catalog_verification
-          WHERE ok OR accepted_by IS NOT NULL",
-    )
-    .fetch_all(&state.db_pool)
-    .await?;
-    let mut ready = std::collections::HashSet::new();
-    for deployment in entities.iter().filter(|e| e.kind == CatalogKind::Deployment) {
-        let slug = deployment.body["provider"].as_str().unwrap_or_default();
-        let Some(provider) = entities.iter().find(|p| {
-            p.kind == CatalogKind::Provider
-                && p.org_id == deployment.org_id
-                && p.slug == slug
-        }) else {
-            continue;
-        };
-        let hash = verification_hash(&deployment.body, &provider.body);
-        let requires_usage = deployment.body.get("token_limit").and_then(Value::as_i64).is_some();
-        if rows.iter().any(|(id, stored_hash, usage_confirmed)| *id == deployment.id && *stored_hash == hash && (!requires_usage || *usage_confirmed)) {
-            ready.insert(deployment.id);
-        }
-    }
-    Ok(ready)
+    metadata::agent_catalog::ready_deployments(&state.db_pool, entities)
+        .await
+        .map_err(|error| sqlx::Error::Protocol(error.to_string()))
 }
 
 /// The standing verification of a deployment's current configuration, if any.

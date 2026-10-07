@@ -53,13 +53,16 @@ struct ProductProcessExecutionRow {
     revision: i64,
     started_by: String,
     created_at: DateTime<Utc>,
-    conversation_session_id: Option<Uuid>,
     git_source_sha: Option<String>,
     git_change_slug: Option<String>,
     explore_task_id: Option<Uuid>,
+    resolved_profile_id: Option<String>,
+    resolved_profile_version: Option<i32>,
 }
 type ProductProcessVisitRow = (String, i32, i32, String, Option<String>, String, String, String, Option<String>, DateTime<Utc>);
 type ProductProcessDiscoveryRow = (Uuid, Uuid, String, String, String, String, Option<String>, String, String, serde_json::Value, String, DateTime<Utc>);
+type GitDiscoveryExecutionKeyRow = (Uuid, String, Option<Uuid>, Option<String>, Option<String>, Option<String>, String);
+type GitDiscoverySessionRow = (Uuid, String, String, Option<String>, Option<String>, Option<String>, String);
 
 /// `^[A-Z][A-Z0-9]*$` — matches [`crate::parser`]'s own `STABLE_ID`
 /// segment shape. No hyphens: an allocation is always for one flat prefix
@@ -391,6 +394,9 @@ pub struct StoredProductProcessExecution {
     pub git_source_sha: Option<String>,
     pub git_change_slug: Option<String>,
     pub explore_task_id: Option<Uuid>,
+    /// Immutable controller binding selected for this execution, separate from the Git definition hashes.
+    pub resolved_profile_id: Option<String>,
+    pub resolved_profile_version: Option<i32>,
     pub discovery_results: Vec<ProductProcessDiscoveryResult>,
     pub delivery_stages: Vec<StoredProductProcessDeliveryStage>,
     pub history: Vec<ProductProcessExecutionHistoryEvent>,
@@ -576,6 +582,8 @@ impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
             git_source_sha: row.git_source_sha,
             git_change_slug: row.git_change_slug,
             explore_task_id: row.explore_task_id,
+            resolved_profile_id: row.resolved_profile_id,
+            resolved_profile_version: row.resolved_profile_version,
             discovery_results: Vec::new(),
             delivery_stages: Vec::new(),
             history: Vec::new(),
@@ -583,8 +591,8 @@ impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
     }
 }
 
-const PRODUCT_PROCESS_EXECUTION_BY_KEY_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, git_source_sha, git_change_slug, explore_task_id FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 AND idempotency_key = $3";
-const PRODUCT_PROCESS_EXECUTION_BY_ID_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, git_source_sha, git_change_slug, explore_task_id FROM product_process_execution WHERE id = $1";
+const PRODUCT_PROCESS_EXECUTION_BY_KEY_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, git_source_sha, git_change_slug, explore_task_id, resolved_profile_id, resolved_profile_version FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 AND idempotency_key = $3";
+const PRODUCT_PROCESS_EXECUTION_BY_ID_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, git_source_sha, git_change_slug, explore_task_id, resolved_profile_id, resolved_profile_version FROM product_process_execution WHERE id = $1";
 
 async fn load_product_process_execution(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -773,7 +781,7 @@ impl SpecStore {
         let lock_key = format!("git-discovery:{repo_id}:{repository_change_id}:{idempotency_key}");
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(&lock_key).execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to lock Git Discovery launch: {error}")))?;
-        let existing: Option<(Uuid, String, Option<Uuid>, Option<String>, Option<String>, Option<String>, String)> = sqlx::query_as(
+        let existing: Option<GitDiscoveryExecutionKeyRow> = sqlx::query_as(
             "SELECT id, process_slug, conversation_session_id, git_source_sha, git_change_slug, launch_instruction, started_by
                FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 AND idempotency_key = $3 FOR UPDATE",
         ).bind(repo_id.as_uuid()).bind(repository_change_id).bind(idempotency_key).fetch_optional(&mut *tx).await
@@ -786,7 +794,7 @@ impl SpecStore {
             tx.commit().await.map_err(|error| Error::Other(format!("failed to finish Git Discovery retry: {error}")))?;
             return Ok((self.load_execution(repo_id, repository_change_id, id).await?, false));
         }
-        let session: Option<(Uuid, String, String, Option<String>, Option<String>, Option<String>, String)> = sqlx::query_as(
+        let session: Option<GitDiscoverySessionRow> = sqlx::query_as(
             "SELECT repo_id, subject, mode, intent_sha, spec_sha, client_key, status FROM conversation_session WHERE id = $1 FOR SHARE",
         ).bind(session_id).fetch_optional(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to read working Explore session: {error}")))?;
@@ -832,9 +840,12 @@ impl SpecStore {
             !stage.before_skills.is_empty() || !stage.after_skills.is_empty() {
             return Err(Error::Conflict("entry stage is not a runnable Kubernetes Discovery stage".into()));
         }
-        let Some(profile_version) = agent.profile_version else {
-            return Err(Error::Conflict("Discovery profile version must be resolved before Start".into()));
-        };
+        let (organization_id, catalog) = metadata::agent_catalog::current_dispatch_catalog(&self.db_pool, repo_id).await?;
+        let selection = metadata::agent_catalog::resolve_current_profile(
+            &catalog, &agent.profile_id, agent.profile_version, repo_id, organization_id,
+        ).map_err(|error| Error::Conflict(format!("Discovery profile {} is unavailable in the current agent catalog: {error:?}", agent.profile_id)))?;
+        let resolved_profile_id = selection.profile.id.clone();
+        let resolved_profile_version = selection.profile.version as i32;
         let execution_id = Uuid::new_v4();
         let task_id = Uuid::new_v4();
         let question = format!(
@@ -845,14 +856,14 @@ impl SpecStore {
             "INSERT INTO product_process_execution
                 (id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition,
                  current_stage_id, idempotency_key, started_by, conversation_session_id, git_source_sha, git_change_slug,
-                 explore_task_id, launch_instruction)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+                 explore_task_id, launch_instruction, resolved_profile_id, resolved_profile_version)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
         ).bind(execution_id).bind(repo_id.as_uuid()).bind(repository_change_id).bind(process_slug)
             .bind(&definition_sha).bind(&content_sha).bind(schema_version).bind(&document)
             .bind(&stage.id).bind(idempotency_key).bind(started_by).bind(session_id)
-            .bind(source_sha).bind(&change_slug).bind(task_id).bind(instruction)
+            .bind(source_sha).bind(&change_slug).bind(task_id).bind(instruction).bind(&resolved_profile_id).bind(resolved_profile_version)
             .execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to persist Git Discovery execution: {error}")))?;
-        let tags = vec!["explore".to_string(), format!("product-process-profile:{}@{}", agent.profile_id, profile_version)];
+        let tags = vec!["explore".to_string(), format!("product-process-profile:{}@{}", resolved_profile_id, resolved_profile_version)];
         sqlx::query(
             "INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject, repository_change_id,
                  product_process_execution_id, skill_tags)
@@ -896,7 +907,7 @@ impl SpecStore {
     /// Lists launches for exactly one repository change.
     pub async fn list_product_process_executions(&self, repo_id: RepoId, repository_change_id: Uuid) -> Result<Vec<StoredProductProcessExecution>> {
         let rows = sqlx::query_as::<_, ProductProcessExecutionRow>(
-            "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, git_source_sha, git_change_slug, explore_task_id
+            "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, git_source_sha, git_change_slug, explore_task_id, resolved_profile_id, resolved_profile_version
              FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 ORDER BY created_at, id",
         )
         .bind(repo_id.as_uuid())

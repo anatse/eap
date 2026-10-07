@@ -25,10 +25,10 @@ serde = { version = "1", features = ["derive"] }
 # this is the real, minimal-new-edges home for a trait they both need,
 # not a new shared crate. Version pinned to match `apps/server`'s own
 # existing `reqwest` exactly (this *is* that same client, just relocated).
-reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls"] }
 # P2-8: `details_json` on a check run is a real, structured JSONB blob (build/deploy metadata,
 # not just pass/fail) -- `sqlx`'s `json` feature is what lets `serde_json::Value` bind directly.
 serde_json = "1"
+sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "chrono", "macros"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
