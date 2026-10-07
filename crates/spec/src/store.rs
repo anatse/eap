@@ -412,7 +412,7 @@ pub struct ProductProcessExecutionHistoryEvent {
 pub struct ProductProcessCancellationWork {
     pub repo_id: Uuid,
     pub execution_id: Uuid,
-    pub operation_key: String,
+    pub operation_key: Option<String>,
     pub run_id: Option<Uuid>,
 }
 
@@ -1012,6 +1012,20 @@ impl SpecStore {
                JOIN agent_task task ON task.product_process_execution_id = execution.id
                JOIN managed_job_retry retry ON retry.task_id = task.id
               WHERE execution.status = 'cancelling'
+             UNION ALL
+             SELECT execution.repo_id, execution.id AS execution_id, NULL::text AS operation_key, NULL::uuid AS run_id
+               FROM product_process_execution execution
+              WHERE execution.status = 'cancelling'
+                AND NOT EXISTS (
+                    SELECT 1 FROM agent_task task
+                    JOIN managed_job_intent intent ON intent.task_id = task.id
+                    WHERE task.product_process_execution_id = execution.id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM agent_task task
+                    JOIN managed_job_retry retry ON retry.task_id = task.id
+                    WHERE task.product_process_execution_id = execution.id
+                )
               ORDER BY 1, 2, 3",
         )
         .fetch_all(&self.db_pool)
