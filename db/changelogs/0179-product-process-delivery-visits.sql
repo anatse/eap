@@ -3,7 +3,7 @@
 -- ai-product-lifecycle-workbench task 2.3: append-only Delivery stage state
 -- transitions, synchronized inside the transaction that writes their source.
 -- The fixed adapter projection deliberately does not dispatch work.
---changeset ai-author:0179-product-process-delivery-visits
+--changeset ai-author:0179-product-process-delivery-visits splitStatements:false
 CREATE TABLE product_process_stage_visit (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     execution_id UUID NOT NULL REFERENCES product_process_execution(id) ON DELETE CASCADE,
