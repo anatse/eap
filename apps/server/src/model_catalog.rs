@@ -43,8 +43,16 @@ fn deployment_budget_retry_at(
     usage: &DeploymentBudgetUsage,
     token_limit: i64,
     window_seconds: i64,
+    needed_tokens: u128,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    if usage.unknown == 0 && usage.used.saturating_add(usage.reserved) < token_limit as u128 {
+    // A request larger than the whole limit can never fit, so no window expiry helps: refuse without a retry time.
+    if needed_tokens > token_limit as u128 {
+        return None;
+    }
+    let fits = |known_used: u128, unknown_left: usize| {
+        unknown_left == 0 && known_used.saturating_add(usage.reserved).saturating_add(needed_tokens) <= token_limit as u128
+    };
+    if fits(usage.used, usage.unknown) {
         return Some(snapshot.now);
     }
     let is_unknown = |event: &metadata::DeploymentTokenUsageEvent| {
@@ -76,7 +84,7 @@ fn deployment_budget_retry_at(
             }
             index += 1;
         }
-        if unknown_left == 0 && known_used.saturating_add(usage.reserved) < token_limit as u128 { return Some(at); }
+        if fits(known_used, unknown_left) { return Some(at); }
     }
     None
 }
@@ -172,10 +180,11 @@ pub(crate) async fn admission_retry_at(
     token_limit: i64,
     window_seconds: i64,
     max_output_tokens: i64,
+    needed_tokens: u128,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, Error> {
     let snapshot = state.agent_runs.deployment_usage_window(deployment_id, window_seconds).await?;
     let usage = deployment_budget_usage(&snapshot, max_output_tokens);
-    Ok(deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds))
+    Ok(deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds, needed_tokens))
 }
 
 pub(crate) async fn managed_deployment_budget_available(
@@ -204,7 +213,7 @@ pub(crate) async fn managed_deployment_budget_available(
         .deployment_usage_window(id, window_seconds)
         .await?;
     let usage = deployment_budget_usage(&snapshot, max_output_tokens);
-    let retry_at = deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds);
+    let retry_at = deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds, 1);
     Ok(Some(ManagedDeploymentBudget {
         available: usage.unknown == 0 && usage.used.saturating_add(usage.reserved) < token_limit as u128,
         retry_at,
@@ -465,7 +474,7 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let diagnostic_expiries = snapshot.diagnostic_events.iter().filter(|e| e.request_state != "reserved")
         .filter_map(|e| e.server_recorded_at.and_then(|at| chrono::Duration::try_seconds(window_seconds).and_then(|window| at.checked_add_signed(window))));
     let next_expiry = snapshot.events.iter().filter(|event| event.request_state != "reserved").filter_map(expiry).chain(diagnostic_expiries).min();
-    let retry_at = deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds);
+    let retry_at = deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds, 1);
     Ok(Json(serde_json::json!({
         "status":status, "deployment_catalog_entity_id":id, "token_limit":token_limit,
         "token_window_seconds":window_seconds, "used_tokens":used.min(i64::MAX as u128) as i64,
@@ -1629,5 +1638,70 @@ mod skill_tool_tests {
 
         assert!(process_stage_problem(&json!({"model_id": "m"}), &registered()).is_none(), "not a process body at all");
         assert!(process_stage_problem(&json!({"stages": [{"name": "plan", "kind": "model", "skills": ["plan-v1"]}]}), &registered()).is_none(), "a model stage without tools is fine");
+    }
+}
+
+#[cfg(test)]
+// Test fixtures deliberately assert by panicking.
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod deployment_budget_retry_tests {
+    use super::*;
+    use chrono::{DateTime, TimeZone};
+    use common::RepoId;
+
+    fn known_event(recorded_at: DateTime<chrono::Utc>, input: i64, output: i64) -> metadata::DeploymentTokenUsageEvent {
+        metadata::DeploymentTokenUsageEvent {
+            id: Uuid::new_v4(),
+            deployment_catalog_entity_id: Uuid::new_v4(),
+            repo_id: RepoId::new(Uuid::new_v4()),
+            agent_run_id: Uuid::new_v4(),
+            request_key: Uuid::new_v4().to_string(),
+            origin: "explore".into(),
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            is_unknown: false,
+            request_state: "known".into(),
+            reserved_tokens: 0,
+            estimated_input_tokens: input,
+            server_recorded_at: recorded_at,
+        }
+    }
+
+    // Window 3600 s, limit 1000. One known response of 500 tokens recorded 600 s ago.
+    fn one_response_snapshot(now: DateTime<chrono::Utc>) -> metadata::DeploymentTokenBudgetSnapshot {
+        metadata::DeploymentTokenBudgetSnapshot {
+            now,
+            history_started_at: None,
+            events: vec![known_event(now - chrono::Duration::seconds(600), 300, 200)],
+            diagnostic_events: vec![],
+        }
+    }
+
+    #[test]
+    fn a_refused_request_waits_until_its_own_reservation_fits() {
+        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 7, 12, 0, 0).unwrap();
+        let snapshot = one_response_snapshot(now);
+        let usage = deployment_budget_usage(&snapshot, 500);
+        // 500 used, room for 500; the refused request needs 800 (300 input + 500 output cap).
+        let retry_at = deployment_budget_retry_at(&snapshot, &usage, 1000, 3600, 800);
+        // Retry only once the 600 s-old response leaves the window: now - 600 s + 3600 s.
+        assert_eq!(retry_at, Some(now + chrono::Duration::seconds(3000)));
+    }
+
+    #[test]
+    fn a_request_larger_than_the_limit_never_waits() {
+        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 7, 12, 0, 0).unwrap();
+        let snapshot = one_response_snapshot(now);
+        let usage = deployment_budget_usage(&snapshot, 500);
+        // 1200 needed > 1000 limit: no window expiry can ever admit it.
+        assert_eq!(deployment_budget_retry_at(&snapshot, &usage, 1000, 3600, 1200), None);
+    }
+
+    #[test]
+    fn a_request_that_fits_now_is_retried_now() {
+        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 7, 12, 0, 0).unwrap();
+        let snapshot = one_response_snapshot(now);
+        let usage = deployment_budget_usage(&snapshot, 500);
+        assert_eq!(deployment_budget_retry_at(&snapshot, &usage, 1000, 3600, 500), Some(now));
     }
 }
