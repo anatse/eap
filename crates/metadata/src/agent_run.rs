@@ -882,6 +882,25 @@ impl AgentRunRepository for PostgresAgentRunRepository {
     }
 }
 
+/// stale-created-runs (REQ-SCR-001): how long a run may stay `created`, never started, before it counts as abandoned.
+pub const ABANDONED_CREATED_RUN_HOURS: i64 = 24;
+
+/// The SQL condition "the run `alias` is under way" for the checks that refuse a change while work is running (a change of the start
+/// time, a return of a cancelled task, a deletion of a catalog entity). `running` always counts; `created` counts only while it is
+/// younger than [`ABANDONED_CREATED_RUN_HOURS`], so a run an agent made and never started does not hold back anything forever.
+/// `with_waiting_human` adds a run that waits for a person, which the catalog checks count and the task checks do not.
+pub fn run_under_way_sql(alias: &str, with_waiting_human: bool) -> String {
+    let waiting = if with_waiting_human { format!("{alias}.status = 'waiting_human' OR ") } else { String::new() };
+    format!(
+        "({waiting}{alias}.status = 'running' OR ({alias}.status = 'created' AND {alias}.created_at > now() - interval '{ABANDONED_CREATED_RUN_HOURS} hours'))"
+    )
+}
+
+/// The SQL condition "the run `alias` was made, never started, and is older than the limit" -- false when there is no such run.
+pub fn run_abandoned_sql(alias: &str) -> String {
+    format!("COALESCE({alias}.status = 'created' AND {alias}.created_at <= now() - interval '{ABANDONED_CREATED_RUN_HOURS} hours', false)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AgentRunRepository, AgentRunStatus, AgentRunUsageReport, NewAgentRun, NewDeploymentTokenUsageEvent, PostgresAgentRunRepository};

@@ -552,14 +552,18 @@ async fn try_open_if_unblocked(pool: &PgPool, blocked: Uuid) -> Result<Option<Ag
 /// True while a run of the task is under way: a run in `created`/`running`, or an intent that has a run created, a Job with a
 /// live run, or a live lease. The start time and a return to the queue both wait for it (REQ-STS-002, REQ-RCT-001).
 async fn task_has_live_run(tx: &mut sqlx::PgConnection, id: Uuid) -> Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM agent_run run WHERE run.agent_task_id = $1 AND run.status IN ('created', 'running'))
+    // A run made and never started for a day is abandoned (stale-created-runs): it is not under way, whatever else names it.
+    let under_way = crate::agent_run::run_under_way_sql("run", false);
+    let abandoned = crate::agent_run::run_abandoned_sql("run");
+    let query = format!(
+        "SELECT EXISTS (SELECT 1 FROM agent_run run WHERE run.agent_task_id = $1 AND {under_way})
              OR EXISTS (SELECT 1 FROM managed_job_intent intent LEFT JOIN agent_run run ON run.id = intent.run_id
                          WHERE intent.task_id = $1
-                           AND (intent.state = 'run_created'
-                                OR (intent.state = 'job_created' AND run.status IN ('created', 'running'))
-                                OR (intent.state = 'pending' AND intent.lease_expires_at > now())))",
-    ).bind(id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))
+                           AND ((intent.state = 'run_created' AND NOT {abandoned})
+                                OR (intent.state = 'job_created' AND {under_way})
+                                OR (intent.state = 'pending' AND intent.lease_expires_at > now())))"
+    );
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query)).bind(id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))
 }
 
 /// Disambiguates a failed state-changing CAS: does the row not exist at
