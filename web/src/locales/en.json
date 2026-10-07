@@ -118,6 +118,7 @@
     "entry": "Entry",
     "role": "Role",
     "agent": "Agent profile",
+    "current_profile": "current version at start",
     "before_skills": "Before skills",
     "after_skills": "After skills",
     "gate": "Stage gate",

@@ -2305,7 +2305,8 @@ mod tests {
         for expected_version in 1..44 {
             state.model_catalog.new_version(profile_id.id, expected_version, &profile_body, "alice").await.unwrap();
         }
-        let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml").to_string();
+        let pinned_process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml").replace("profile_version: 45", "profile_version: 44");
+        let process = pinned_process.replace("      profile_version: 44\n", "");
         let work = tempfile::tempdir().unwrap();
         let work_path = work.path().to_string_lossy().to_string();
         run_git(&["init", "--initial-branch=main"], &work_path).await;
@@ -2327,6 +2328,7 @@ mod tests {
         run_git(&["commit", "-m", "publish Git Discovery specification"], &work_path).await;
         run_git(&["push", disk_path.to_str().unwrap(), "HEAD:refs/heads/main"], &work_path).await;
         let source_sha = rev_parse(&work_path, "HEAD").await;
+        let unpinned_source_sha = source_sha.clone();
         let importer = spec_import::SpecImportDeps {
             git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(),
             metadata: state.metadata.clone(), model_catalog: state.model_catalog.clone(), store: (*state.spec).clone(),
@@ -2339,13 +2341,64 @@ mod tests {
         assert_eq!(definition.document["execution_mode"], "controller_driven");
         assert_eq!(definition.document["stages"][0]["role"], "reader");
         assert_eq!(definition.document["stages"][0]["agent"]["profile_id"], "openai-compatible-explore-worker");
-        assert_eq!(definition.document["stages"][0]["agent"]["profile_version"], 44);
+        assert!(definition.document["stages"][0]["agent"].get("profile_version").is_none(),
+            "Git's unversioned profile reference must remain absent in the imported REST projection");
         assert_eq!(definition.document["stages"][0]["agent"]["backend"], "kubernetes_job");
         let change_id: Uuid = sqlx::query_scalar("SELECT rc.id FROM repository_change rc JOIN spec_change c ON c.id = rc.spec_change_id WHERE c.repo_id = $1 AND c.slug = 'git-discovery'")
             .bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
 
         let auth = authenticated_as(&state.db_pool, "alice").await;
         let app = build_app(state.clone());
+        let (rest_status, rest_definitions) = get_json_as(&app, Some(&auth), &format!("/repos/{}/product-processes", repo_id.as_uuid())).await;
+        assert_eq!(rest_status, StatusCode::OK);
+        assert!(rest_definitions[0]["document"]["stages"][0]["agent"].get("profile_version").is_none());
+        let mcp_pat = auth::pat::create(&state.db_pool, "alice", "product process definition read", None).await.unwrap();
+        let mcp_bearer = format!("Bearer {}", mcp_pat.token);
+        let mcp_session = mcp_initialize(&app).await;
+        let mcp_definitions = mcp_call_tool(&app, &mcp_session, Some(&mcp_bearer), "list_product_process_definitions",
+            serde_json::json!({"repo_id":repo_id.as_uuid()})).await;
+        assert!(mcp_definitions["result"]["structuredContent"]["definitions"][0]["document"]["stages"][0]["agent"].get("profile_version").is_none(),
+            "MCP must preserve a current-profile link as unpinned");
+
+        let unresolved_session_key = format!("{change_id}:ai-product-lifecycle:git-discovery-unresolved");
+        let sessions = format!("/repos/{}/conversations", repo_id.as_uuid());
+        let (unresolved_session_status, unresolved_session) = post_json_as(&app, Some(&auth), &sessions, serde_json::json!({
+            "mode":"explore", "client_key":unresolved_session_key, "spec_sha":source_sha,
+        })).await;
+        assert_eq!(unresolved_session_status, StatusCode::OK);
+        let endpoint = format!("/repos/{}/changes/{change_id}/product-process-executions", repo_id.as_uuid());
+        let unresolved_request = serde_json::json!({
+            "process_slug":"ai-product-lifecycle", "idempotency_key":"git-discovery-unresolved",
+            "session_id":unresolved_session["id"], "source_sha":source_sha,
+            "instruction":"Investigate the pinned Git specification for this change.",
+        });
+        let (before_execution, before_task, before_outbox): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM product_process_execution WHERE repo_id = $1 AND idempotency_key = 'git-discovery-unresolved'), \
+                    (SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'), \
+                    (SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND payload->>'task_id' IN \
+                       (SELECT id::text FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'))",
+        ).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+        let (unresolved_status, unresolved_body) = post_json_as(&app, Some(&auth), &endpoint, unresolved_request).await;
+        assert_eq!(unresolved_status, StatusCode::CONFLICT, "Start must reject the unresolved current profile until atomic resolution exists: {unresolved_body}");
+        let (after_execution, after_task, after_outbox): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM product_process_execution WHERE repo_id = $1 AND idempotency_key = 'git-discovery-unresolved'), \
+                    (SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'), \
+                    (SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND payload->>'task_id' IN \
+                       (SELECT id::text FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'))",
+        ).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!((after_execution, after_task, after_outbox), (before_execution, before_task, before_outbox),
+            "a rejected unresolved Start must leave no execution, task, or outbox work");
+
+        std::fs::write(work.path().join("openspec/processes/ai-product-lifecycle.yaml"), &pinned_process).unwrap();
+        run_git(&["add", "-A"], &work_path).await;
+        run_git(&["commit", "-m", "pin current profile for legacy Start"], &work_path).await;
+        run_git(&["push", disk_path.to_str().unwrap(), "HEAD:refs/heads/main"], &work_path).await;
+        let source_sha = rev_parse(&work_path, "HEAD").await;
+        let pin_event = serde_json::to_vec(&events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: unpinned_source_sha, new: source_sha.clone() }).unwrap();
+        assert!(matches!(spec_import::import(&importer, &pin_event).await, dlq::HandlerOutcome::Handled));
+        let repinned = state.spec.get_process_definitions(repo_id).await.unwrap();
+        assert_eq!(repinned[0].document["stages"][0]["agent"]["profile_version"], 44);
+
         let sessions = format!("/repos/{}/conversations", repo_id.as_uuid());
         let session_request = serde_json::json!({"mode":"explore", "client_key":format!("{change_id}:ai-product-lifecycle:git-discovery-once"), "spec_sha":source_sha});
         let (session_status, session) = post_json_as(&app, Some(&auth), &sessions, session_request.clone()).await;

@@ -457,15 +457,17 @@ async fn validate_process_catalog_bindings(
                         process.definition.slug, stage.id, agent.profile_id
                     ))
                 })?;
-                require_catalog_version(
-                    deps,
-                    profile,
-                    agent.profile_version as i32,
-                    "profile",
-                    &process.definition.slug,
-                    &stage.id,
-                )
-                .await?;
+                if let Some(version) = agent.profile_version {
+                    require_catalog_version(
+                        deps,
+                        profile,
+                        version as i32,
+                        "profile",
+                        &process.definition.slug,
+                        &stage.id,
+                    )
+                    .await?;
+                }
             }
             for binding in stage.before_skills.iter().chain(&stage.after_skills) {
                 let skillset = skillsets.iter().find(|entity| entity.slug == binding.skillset).ok_or_else(|| {
@@ -924,11 +926,20 @@ mod tests {
         deps.model_catalog.new_version(brief.id, 1, &skillset_body, "test").await.unwrap();
         deps.model_catalog.create(org_id.as_uuid(), CatalogKind::Skillset, "verify-discovery", &skillset_body, "test").await.unwrap();
 
+        let mut legacy_definition: spec::ProductProcessDefinition = serde_yaml::from_str(PROCESS).unwrap();
+        legacy_definition.schema_version = 1;
+        legacy_definition.execution_mode = spec::ProductProcessExecutionMode::Observation;
+        for stage in &mut legacy_definition.stages {
+            stage.agent = None;
+            stage.before_skills.clear();
+            stage.after_skills.clear();
+        }
+        let legacy_document = serde_yaml::to_string(&legacy_definition).unwrap();
         let legacy_sha = commit_and_push_files(
             &work,
             &bare_path,
             "main",
-            &[("openspec/processes/ai-product-lifecycle.yaml", Some(PROCESS))],
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(&legacy_document))],
             "publish legacy observation process",
         ).await;
         assert!(matches!(
@@ -944,13 +955,40 @@ mod tests {
         let dispatch_before: (i64, i64, i64) = sqlx::query_as(dispatch_counts_sql)
             .bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
 
-        let controller_document = PROCESS
-            .replacen("schema_version: 1", "schema_version: 2\nexecution_mode: controller_driven", 1)
-            .replacen(
-                "    role: reader\n    inputs: []",
-                "    role: reader\n    agent:\n      profile_id: discovery-worker\n      profile_version: 1\n      backend: kubernetes_job\n    before_skills:\n      - skillset: discovery-brief\n        version: 1\n    after_skills:\n      - skillset: verify-discovery\n        version: 1\n    inputs: []",
-                1,
-            );
+        let mut controller_definition = legacy_definition.clone();
+        controller_definition.schema_version = 2;
+        controller_definition.execution_mode = spec::ProductProcessExecutionMode::ControllerDriven;
+        let entry_stage_id = controller_definition.entry_stage.clone();
+        let entry = controller_definition.stages.iter_mut().find(|stage| stage.id == entry_stage_id).unwrap();
+        entry.agent = Some(spec::ProductProcessAgentBinding {
+            profile_id: "discovery-worker".into(),
+            profile_version: Some(1),
+            backend: spec::ProductProcessExecutionBackend::KubernetesJob,
+        });
+        entry.before_skills = vec![spec::ProductProcessSkillsetBinding { skillset: "discovery-brief".into(), version: 1 }];
+        entry.after_skills = vec![spec::ProductProcessSkillsetBinding { skillset: "verify-discovery".into(), version: 1 }];
+        let controller_document = serde_yaml::to_string(&controller_definition).unwrap();
+        let mut current_profile_definition = controller_definition.clone();
+        let entry_stage_id = current_profile_definition.entry_stage.clone();
+        current_profile_definition.stages.iter_mut().find(|stage| stage.id == entry_stage_id).unwrap()
+            .agent.as_mut().unwrap().profile_version = None;
+        let current_profile_document = serde_yaml::to_string(&current_profile_definition).unwrap();
+        let current_profile_sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(&current_profile_document))],
+            "publish process with a current profile reference",
+        ).await;
+        assert!(matches!(
+            import(&deps, &event(repo_id, "refs/heads/main", &legacy_sha, &current_profile_sha)).await,
+            HandlerOutcome::Handled
+        ));
+        let current_projection = deps.store.get_process_definitions(repo_id).await.unwrap();
+        assert_eq!(current_projection[0].document["stages"][0]["agent"]["profile_id"], "discovery-worker", "parse_error={:?}", deps.store.get_specs(repo_id).await.unwrap().unwrap().parse_error);
+        assert!(current_projection[0].document["stages"][0]["agent"].get("profile_version").is_none(),
+            "Git without profile_version must stay an unpinned current-profile reference");
+
         let valid_sha = commit_and_push_files(
             &work,
             &bare_path,
@@ -980,7 +1018,7 @@ mod tests {
             .bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
         assert_eq!(dispatch_after, dispatch_before, "publishing schema v2 must not dispatch historical v1 executions");
 
-        let unknown_profile = controller_document.replace("profile_id: discovery-worker", "profile_id: missing-worker");
+        let unknown_profile = current_profile_document.replace("profile_id: discovery-worker", "profile_id: missing-worker");
         let unknown_profile_sha = commit_and_push_files(
             &work,
             &bare_path,

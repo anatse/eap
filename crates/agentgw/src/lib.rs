@@ -4451,6 +4451,11 @@ pub struct ListProductProcessExecutionsParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListProductProcessDefinitionsParams {
+    pub repo_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ProductProcessExecutionCommandParams {
     pub repo_id: Uuid,
     pub repository_change_id: Uuid,
@@ -7725,6 +7730,7 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     // profile actually needs one.
     "get_blame", "list_replies", "list_tasks", "list_task_blocked", "list_task_blockers",
     "list_conversation_events",
+    "list_product_process_definitions",
 ];
 
 const AGENT_RUN_TOOLS: &[&str] = &[
@@ -13203,6 +13209,28 @@ impl AgentGateway {
             .await
             .map_err(|error| McpError::internal_error(format!("failed to list product-process executions: {error}"), None))?;
         Ok(Json(serde_json::json!({"executions": executions})))
+    }
+
+    /// Lists validated Git product-process definitions, preserving whether a profile reference is pinned.
+    #[tool(name = "list_product_process_definitions", description = "List validated product-process definitions imported from Git")]
+    async fn list_product_process_definitions(
+        &self,
+        Parameters(params): Parameters<ListProductProcessDefinitionsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<serde_json::Value>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "list_product_process_definitions")?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorizer
+            .enforce(&claims, Resource::Repository(repo_id), Action::Read)
+            .await
+            .map_err(|_| McpError::invalid_request("repository is not readable", None))?;
+        let definitions = self
+            .spec
+            .get_process_definitions(repo_id)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to list product-process definitions: {error}"), None))?;
+        Ok(Json(serde_json::json!({"definitions": definitions})))
     }
 
     /// Starts one product-process execution for a repository change. Agent Run grants do not

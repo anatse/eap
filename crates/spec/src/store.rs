@@ -832,6 +832,9 @@ impl SpecStore {
             !stage.before_skills.is_empty() || !stage.after_skills.is_empty() {
             return Err(Error::Conflict("entry stage is not a runnable Kubernetes Discovery stage".into()));
         }
+        let Some(profile_version) = agent.profile_version else {
+            return Err(Error::Conflict("Discovery profile version must be resolved before Start".into()));
+        };
         let execution_id = Uuid::new_v4();
         let task_id = Uuid::new_v4();
         let question = format!(
@@ -849,7 +852,7 @@ impl SpecStore {
             .bind(&stage.id).bind(idempotency_key).bind(started_by).bind(session_id)
             .bind(source_sha).bind(&change_slug).bind(task_id).bind(instruction)
             .execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to persist Git Discovery execution: {error}")))?;
-        let tags = vec!["explore".to_string(), format!("product-process-profile:{}@{}", agent.profile_id, agent.profile_version)];
+        let tags = vec!["explore".to_string(), format!("product-process-profile:{}@{}", agent.profile_id, profile_version)];
         sqlx::query(
             "INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject, repository_change_id,
                  product_process_execution_id, skill_tags)

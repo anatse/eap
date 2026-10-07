@@ -2871,7 +2871,7 @@ export interface ProductProcessSkillsetBinding {
 }
 export interface ProductProcessAgentBinding {
   profile_id: string;
-  profile_version: number;
+  profile_version?: number;
   backend: ProductProcessExecutionBackend;
 }
 export type ProductProcessJoin = "all" | "any";
