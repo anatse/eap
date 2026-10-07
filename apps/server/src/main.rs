@@ -2224,7 +2224,7 @@ mod tests {
             Some(org_id.as_uuid()), &disk_path.to_string_lossy(),
         ).await.unwrap();
         state.system_repositories.add(org_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
-        let profile_id = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Profile, "openai-compatible-explore-worker-explore-qwen-explorer", &serde_json::json!({
+        let profile_id = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Profile, "openai-compatible-explore-worker", &serde_json::json!({
             "ready": true, "capabilities": ["explore"], "isolation": "standard",
             "image_digest": "agent@sha256:abc", "service_account": "agent",
             "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
@@ -2234,7 +2234,7 @@ mod tests {
             "image_digest": "agent@sha256:abc", "service_account": "agent",
             "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
         });
-        for expected_version in 1..11 {
+        for expected_version in 1..44 {
             state.model_catalog.new_version(profile_id.id, expected_version, &profile_body, "alice").await.unwrap();
         }
         let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml").to_string();
@@ -2270,8 +2270,8 @@ mod tests {
         assert_eq!(definition.schema_version, 2, "Git importer must publish the controller-driven schema from the checked-in document");
         assert_eq!(definition.document["execution_mode"], "controller_driven");
         assert_eq!(definition.document["stages"][0]["role"], "reader");
-        assert_eq!(definition.document["stages"][0]["agent"]["profile_id"], "openai-compatible-explore-worker-explore-qwen-explorer");
-        assert_eq!(definition.document["stages"][0]["agent"]["profile_version"], 11);
+        assert_eq!(definition.document["stages"][0]["agent"]["profile_id"], "openai-compatible-explore-worker");
+        assert_eq!(definition.document["stages"][0]["agent"]["profile_version"], 44);
         assert_eq!(definition.document["stages"][0]["agent"]["backend"], "kubernetes_job");
         let change_id: Uuid = sqlx::query_scalar("SELECT rc.id FROM repository_change rc JOIN spec_change c ON c.id = rc.spec_change_id WHERE c.repo_id = $1 AND c.slug = 'git-discovery'")
             .bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
