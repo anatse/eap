@@ -525,3 +525,53 @@ intent по принятому D13.1, выбор не-entry этапа с обя
 повтор с прежними/новыми входами, история и актуальность зависимых результатов,
 устаревшая revision, duplicate command, поздний callback и human gate.
 Документирование решения не завершает 4.4, новые задачи или 5.1.
+
+## 9. Дополнение 2026-10-07: секрет Jenkins agent execution (задача 4.7)
+
+Основание: D10 запрещает передавать per-run секрет (grant token, model/advisor
+API keys) как открытый параметр Jenkins build, но не называет конкретный
+механизм доставки — у Jenkins нет аналога immutable per-run Kubernetes Secret.
+Вопрос вынесен пользователю перед реализацией 4.7; варианты и цена изложены
+в MR этой задачи.
+
+**D15. Controller создаёт per-run Jenkins Credential.** Перед
+триггером build controller создаёт в Jenkins Credential (Secret Text,
+`org.jenkinsci.plugins.plaincredentials.impl.StringCredentialsImpl`) с id,
+выведенным из operation key, содержащий JSON `{platform_token, model_api_key?,
+advisor_api_key?}`. В build передаётся только id credential
+(`PLATFORM_CREDENTIAL_ID`) как обычный параметр; сам секрет Jenkinsfile читает
+через `withCredentials`, которая маскирует его в консольном логе. Credential
+удаляется controller'ом best-effort при терминальном исходе build (succeeded/
+failed) или при подтверждённой отмене — тот же create→observe→delete
+жизненный цикл, что у K8s-пути, только хранилище секрета другое. Выбранный
+пользователем вариант: создание Jenkins Credential через существующий
+Jenkins Credentials REST API (`scripts/setup-jenkins-demo.sh` уже использует
+его для `platform-pat`/`platform-webhook-secret`), а не отдельный redeem-by-
+HTTP endpoint платформы (второй вариант, отвергнут — требовал бы нового
+REST-маршрута и собственного design-ревью).
+
+Реализовано: `apps/agent-controller/src/jenkins_adapter.rs`
+(`JenkinsAgentExecutionAdapter: AgentExecutionAdapter`). Dedup/recovery:
+`lookup` сканирует и Jenkins build queue, и историю build'ов job'а по
+параметру `PLATFORM_IDEMPOTENCY_KEY` — у Jenkins нет label selector, как у
+Kubernetes, поэтому `submit`/`submit_recovery` проверяют `lookup` до создания
+чего-либо (то же "list before create", что и
+`KubernetesJobClient::create_managed`). Доказано на реальном Jenkins
+(`demo/docker-compose.yml`'s `jenkins`, `TEST_JENKINS_BASE_URL`):
+`a_lost_submit_response_and_a_controller_restart_do_not_create_a_second_build`
+(после потери ответа и повторной реконсиляции в очереди/истории ровно одна
+запись с данным operation key, build реально выполняется и видит секрет) и
+`cancel_waits_for_the_real_build_to_stop_before_confirming` (cancel не
+подтверждает остановку, пока Jenkins ещё building). Оба красные до правки
+(`job_build_url` percent-кодировал `/` внутри суффикса пути — первая находка;
+отсутствие части параметров в декларации pipeline — вторая), зелёные после.
+
+Известный остаточный пробел, не закрытый этой задачей (называется вслух, не
+скрыт): lookup-before-create закрывает окно потерянного ответа и рестарта
+одного controller, но не даёт Jenkins-эквивалента K8s-овского атомарного
+409-AlreadyExists на create — то есть не защищает от двух по-настоящему
+одновременных `submit` на один и тот же operation key из разных вызовов.
+Это закрыто на уровень выше эксклюзивностью claim задачи в controller, не
+самим адаптером. Полная разводка выбора backend'а по `stage.agent.backend`
+внутри scheduler'а стадий Delivery (4.5/4.6) этой задачей не делалась — они
+ещё не реализованы; 4.7 доказывает только сам `AgentExecutionAdapter`.

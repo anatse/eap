@@ -6,6 +6,8 @@ mod catalog_sync;
 pub use catalog_sync::{CatalogHandle, CatalogSource, CatalogStatus};
 mod external_http;
 pub use external_http::{ExternalHttpAdapter, ExternalHttpFault, ExternalHttpResponse, ExternalHttpSubmission};
+mod jenkins_adapter;
+pub use jenkins_adapter::JenkinsAgentExecutionAdapter;
 
 use agent_controller_core::ControllerConfig;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Router};
