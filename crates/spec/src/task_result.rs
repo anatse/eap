@@ -185,10 +185,25 @@ pub async fn persist_task_result(
     task: &RepositoryTask,
     result: &RepositoryTaskResult,
 ) -> common::Result<Vec<CheckRun>> {
+    persist_task_result_for_contexts(check_runs, repo_id, sha, &task.id, &task.contexts, result).await
+}
+
+/// The same persistence `persist_task_result` does, for a caller that
+/// only has a task's id and its declared scenario contexts on hand (not
+/// a full `RepositoryTask`) -- `crates/agentgw`'s own `ValidationCommand`
+/// is exactly that shape.
+pub async fn persist_task_result_for_contexts(
+    check_runs: &dyn CheckRunRepository,
+    repo_id: RepoId,
+    sha: &Oid,
+    task_id: &str,
+    task_contexts: &[String],
+    result: &RepositoryTaskResult,
+) -> common::Result<Vec<CheckRun>> {
     let details = result.details();
     let target_url = result.target_url();
-    let mut contexts = vec![canonical_context(&task.id)];
-    contexts.extend(task.contexts.iter().cloned());
+    let mut contexts = vec![canonical_context(task_id)];
+    contexts.extend(task_contexts.iter().cloned());
     contexts.sort();
     contexts.dedup();
     let mut written = Vec::with_capacity(contexts.len());

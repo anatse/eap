@@ -3577,6 +3577,12 @@ pub struct ValidationCommand {
     pub id: String,
     pub task_type: String,
     pub command: Vec<String>,
+    /// `repository-native-build-tasks` 1.2: the declared OpenSpec scenario
+    /// verification contexts this task also persists its result under,
+    /// carried straight from `RepositoryTask::contexts`. Empty for the
+    /// synthetic `legacy-verify` task (`.platform/verify.yaml` has no
+    /// task identity of its own to persist per-task results against).
+    pub contexts: Vec<String>,
 }
 
 /// Runs a validation Job's commands on one exact commit (sha, image, commands) and returns its
@@ -3609,6 +3615,7 @@ fn parse_validation_task_graph(bytes: &[u8]) -> Result<Vec<ValidationCommand>, S
                 id: task.id,
                 task_type: task.task_type,
                 command: task.command,
+                contexts: task.contexts,
             })
             .collect()
     })
@@ -3634,9 +3641,154 @@ fn validation_commands_script(commands: &[ValidationCommand]) -> String {
         let task_id = shell_quote(&task.id);
         let task_type = shell_quote(&task.task_type);
         let rendered = validation_shell_command(&task.command);
-        script.push_str(&format!("printf 'TASK_RESULT id=%s type=%s status=started\\n' {task_id} {task_type}; if {rendered}; then printf 'TASK_RESULT id=%s type=%s status=success\\n' {task_id} {task_type}; else status=$?; printf 'TASK_RESULT id=%s type=%s status=failure exit_code=%s\\n' {task_id} {task_type} $status; exit $status; fi; "));
+        script.push_str(&format!("printf 'TASK_RESULT id=%s type=%s status=started ts=%s\\n' {task_id} {task_type} \"$(date +%s)\"; if {rendered}; then printf 'TASK_RESULT id=%s type=%s status=success ts=%s\\n' {task_id} {task_type} \"$(date +%s)\"; else status=$?; printf 'TASK_RESULT id=%s type=%s status=failure exit_code=%s ts=%s\\n' {task_id} {task_type} $status \"$(date +%s)\"; exit $status; fi; "));
     }
     script
+}
+
+/// One `TASK_RESULT` line this module's own shell script
+/// (`validation_commands_script`) prints for a task's `started` boundary
+/// or its terminal outcome -- the only channel the sandboxed script has
+/// back to the caller, by design (no second, out-of-band reporting path
+/// for an isolated Job to abuse).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskResultMarker {
+    id: String,
+    status: TaskMarkerStatus,
+    exit_code: Option<i32>,
+    timestamp: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskMarkerStatus {
+    Started,
+    Success,
+    Failure,
+}
+
+fn parse_task_result_line(line: &str) -> Option<TaskResultMarker> {
+    let rest = line.strip_prefix("TASK_RESULT ")?;
+    let mut id = None;
+    let mut status = None;
+    let mut exit_code = None;
+    let mut timestamp = None;
+    for token in rest.split_whitespace() {
+        let (key, value) = token.split_once('=')?;
+        match key {
+            "id" => id = Some(value.to_owned()),
+            "status" => {
+                status = match value {
+                    "started" => Some(TaskMarkerStatus::Started),
+                    "success" => Some(TaskMarkerStatus::Success),
+                    "failure" => Some(TaskMarkerStatus::Failure),
+                    _ => None,
+                }
+            }
+            "exit_code" => exit_code = value.parse().ok(),
+            "ts" => timestamp = value.parse().ok(),
+            _ => {}
+        }
+    }
+    Some(TaskResultMarker { id: id?, status: status?, exit_code, timestamp })
+}
+
+fn parse_task_result_markers(logs: &str) -> Vec<TaskResultMarker> {
+    logs.lines().filter_map(parse_task_result_line).collect()
+}
+
+/// The portion of the combined job log between a task's own `started`
+/// marker and its own terminal one (exclusive of both marker lines) --
+/// REQ-RBT-005's "ограниченные логи" scoped to the one task a stored
+/// result describes, not the whole job's output.
+fn task_logs_slice(logs: &str, task_id: &str) -> String {
+    let mut capturing = false;
+    let mut out = Vec::new();
+    for line in logs.lines() {
+        match parse_task_result_line(line) {
+            Some(marker) if marker.id == task_id && marker.status == TaskMarkerStatus::Started => {
+                capturing = true;
+            }
+            Some(marker) if marker.id == task_id => {
+                capturing = false;
+            }
+            Some(_) => {}
+            None if capturing => out.push(line),
+            None => {}
+        }
+    }
+    out.join("\n")
+}
+
+/// Builds and persists one normalized `spec::RepositoryTaskResult` per
+/// declared task from the validation Job's own combined log text
+/// (REQ-RBT-002/REQ-RBT-005) -- additive to, never replacing, the single
+/// aggregate `agent/validate` Check Run `run_validation_with_commands`
+/// already writes. Skipped for the synthetic `legacy-verify` task
+/// (`.platform/verify.yaml` has no per-task identity to persist
+/// against) and for an empty command list.
+#[allow(clippy::too_many_arguments)]
+async fn persist_validation_task_results(
+    check_runs: &dyn metadata::CheckRunRepository,
+    repo_id: RepoId,
+    sha: &common::Oid,
+    repository: &str,
+    commands: &[ValidationCommand],
+    logs: &str,
+    job_started_at: chrono::DateTime<chrono::Utc>,
+    job_finished_at: chrono::DateTime<chrono::Utc>,
+) {
+    if commands.iter().any(|command| command.task_type == "legacy") {
+        return;
+    }
+    let markers = parse_task_result_markers(logs);
+    let at_timestamp = |ts: Option<i64>, fallback: chrono::DateTime<chrono::Utc>| {
+        ts.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0)).unwrap_or(fallback)
+    };
+    for command in commands {
+        let started = markers.iter().find(|marker| marker.id == command.id && marker.status == TaskMarkerStatus::Started);
+        let terminal = markers.iter().find(|marker| marker.id == command.id && matches!(marker.status, TaskMarkerStatus::Success | TaskMarkerStatus::Failure));
+        // A task with no terminal marker at all was never reached: the script
+        // (`validation_commands_script`) exits on the first failing task, so
+        // every later declared task simply never ran -- REQ-RBT-005's own
+        // "причина пропуска", not a build/test/lint/package failure of its
+        // own.
+        let (started_at, finished_at, conclusion, note) = match terminal {
+            Some(marker) => (
+                at_timestamp(started.and_then(|marker| marker.timestamp), job_started_at),
+                at_timestamp(marker.timestamp, job_finished_at),
+                if marker.status == TaskMarkerStatus::Success { metadata::CheckConclusion::Success } else { metadata::CheckConclusion::Failure },
+                marker.exit_code.map(|code| format!("exit code {code}\n")).unwrap_or_default(),
+            ),
+            None => (
+                job_finished_at,
+                job_finished_at,
+                metadata::CheckConclusion::Cancelled,
+                "skipped: an earlier declared task in this run failed, or the Job never reached it\n".to_owned(),
+            ),
+        };
+        let logs = format!("{note}{}", task_logs_slice(logs, &command.id));
+        let result = match spec::RepositoryTaskResult::new(
+            repository.to_owned(),
+            sha.to_string(),
+            command.id.clone(),
+            Some(command.task_type.clone()),
+            started_at,
+            finished_at,
+            metadata::CheckStatus::Completed,
+            Some(conclusion),
+            logs,
+            Vec::new(),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(task_id = %command.id, %error, "could not build a normalized task result; skipping its persistence");
+                continue;
+            }
+        };
+        if let Err(error) = spec::persist_task_result_for_contexts(check_runs, repo_id, sha, &command.id, &command.contexts, &result).await {
+            tracing::error!(task_id = %command.id, %error, "failed to persist a repository task result");
+        }
+    }
 }
 
 fn validation_shell_command(command: &[String]) -> String {
@@ -3654,7 +3806,7 @@ fn validation_shell_command(command: &[String]) -> String {
 
 #[cfg(test)]
 fn validation_command_script(command: &[String]) -> String {
-    validation_commands_script(&[ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: command.to_vec() }])
+    validation_commands_script(&[ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: command.to_vec(), contexts: Vec::new() }])
 }
 
 #[cfg(test)]
@@ -3701,6 +3853,7 @@ mod required_acceptance_runner_tests {
                 id: task.id,
                 task_type: task.task_type,
                 command: task.command,
+                contexts: task.contexts,
             })
             .collect();
 
@@ -3881,6 +4034,91 @@ tasks:
     command: ["make"]
 "#;
         assert!(parse_validation_task_graph(cyclic).unwrap_err().contains("cycle"));
+    }
+
+    #[test]
+    fn task_result_markers_parse_the_fields_the_script_actually_emits() {
+        let logs = "noise before\nTASK_RESULT id=build type=build status=started ts=1000\nbuild output\nTASK_RESULT id=build type=build status=success ts=1001\nTASK_RESULT id=test type=test status=failure exit_code=7 ts=1002\nnot a marker line\n";
+        let markers = parse_task_result_markers(logs);
+        assert_eq!(
+            markers,
+            vec![
+                TaskResultMarker { id: "build".into(), status: TaskMarkerStatus::Started, exit_code: None, timestamp: Some(1000) },
+                TaskResultMarker { id: "build".into(), status: TaskMarkerStatus::Success, exit_code: None, timestamp: Some(1001) },
+                TaskResultMarker { id: "test".into(), status: TaskMarkerStatus::Failure, exit_code: Some(7), timestamp: Some(1002) },
+            ]
+        );
+    }
+
+    #[test]
+    fn task_logs_slice_keeps_only_the_one_tasks_own_output() {
+        let logs = "TASK_RESULT id=build type=build status=started ts=1000\nbuild line one\nbuild line two\nTASK_RESULT id=build type=build status=success ts=1001\nTASK_RESULT id=test type=test status=started ts=1002\ntest line\nTASK_RESULT id=test type=test status=failure exit_code=1 ts=1003\n";
+        assert_eq!(task_logs_slice(logs, "build"), "build line one\nbuild line two");
+        assert_eq!(task_logs_slice(logs, "test"), "test line");
+    }
+
+    #[tokio::test]
+    async fn persist_validation_task_results_writes_canonical_and_declared_contexts_and_marks_unreached_tasks_skipped() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("repo-{repo_id}"))
+            .bind(format!("/tmp/repo-{repo_id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let check_runs: Arc<dyn CheckRunRepository> = Arc::new(metadata::PostgresCheckRunRepository::new(pool));
+        let sha = common::Oid::new("a".repeat(40)).unwrap();
+        let commands = vec![
+            ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: vec!["ci/scenario/build".into()] },
+            ValidationCommand { id: "test".into(), task_type: "test".into(), command: vec!["false".into()], contexts: Vec::new() },
+            ValidationCommand { id: "package".into(), task_type: "package".into(), command: vec!["true".into()], contexts: Vec::new() },
+        ];
+        // The script (`validation_commands_script`) exits after the first failing task, so
+        // `package` is declared but never actually runs -- no marker for it at all.
+        let logs = "TASK_RESULT id=build type=build status=started ts=1000\nbuild output\nTASK_RESULT id=build type=build status=success ts=1001\nTASK_RESULT id=test type=test status=started ts=1002\ntest failing output\nTASK_RESULT id=test type=test status=failure exit_code=1 ts=1003\n";
+        let job_started_at = chrono::DateTime::from_timestamp(1000, 0).unwrap();
+        let job_finished_at = chrono::DateTime::from_timestamp(1003, 0).unwrap();
+
+        persist_validation_task_results(check_runs.as_ref(), repo_id, &sha, "acme/widgets", &commands, logs, job_started_at, job_finished_at).await;
+
+        let build_canonical = check_runs.list_check_runs_by_context_prefix(repo_id, "build-task/build").await.unwrap();
+        assert_eq!(build_canonical.len(), 1);
+        assert_eq!(build_canonical[0].conclusion, Some(CheckConclusion::Success));
+        let build_scenario = check_runs.list_check_runs_by_context_prefix(repo_id, "ci/scenario/build").await.unwrap();
+        assert_eq!(build_scenario.len(), 1);
+        assert_eq!(build_scenario[0].details, build_canonical[0].details, "the declared scenario context must carry the exact same result");
+
+        let test_run = check_runs.list_check_runs_by_context_prefix(repo_id, "build-task/test").await.unwrap();
+        assert_eq!(test_run[0].conclusion, Some(CheckConclusion::Failure));
+        assert!(test_run[0].details["logs"].as_str().unwrap().contains("test failing output"));
+
+        let package_run = check_runs.list_check_runs_by_context_prefix(repo_id, "build-task/package").await.unwrap();
+        assert_eq!(package_run.len(), 1, "a never-reached task must still be persisted, not silently dropped");
+        assert_eq!(package_run[0].conclusion, Some(CheckConclusion::Cancelled));
+        assert!(package_run[0].details["logs"].as_str().unwrap().contains("skipped"));
+    }
+
+    #[tokio::test]
+    async fn persist_validation_task_results_skips_the_synthetic_legacy_verify_task() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("repo-{repo_id}"))
+            .bind(format!("/tmp/repo-{repo_id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let check_runs: Arc<dyn CheckRunRepository> = Arc::new(metadata::PostgresCheckRunRepository::new(pool));
+        let sha = common::Oid::new("a".repeat(40)).unwrap();
+        let commands = vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: vec!["true".into()], contexts: Vec::new() }];
+        let now = chrono::Utc::now();
+
+        persist_validation_task_results(check_runs.as_ref(), repo_id, &sha, "acme/widgets", &commands, "irrelevant", now, now).await;
+
+        assert!(check_runs.list_check_runs_by_context_prefix(repo_id, "build-task/legacy-verify").await.unwrap().is_empty());
     }
 
     #[test]
@@ -8646,7 +8884,7 @@ impl AgentGateway {
             let commands: Vec<ValidationCommand> = execution
                 .tasks
                 .into_iter()
-                .map(|task| ValidationCommand { id: task.id, task_type: task.task_type, command: task.command })
+                .map(|task| ValidationCommand { id: task.id, task_type: task.task_type, command: task.command, contexts: task.contexts })
                 .collect();
             let evidence = AcceptanceEvidence {
                 requirement_id: binding.requirement_id.clone(),
@@ -8822,7 +9060,7 @@ impl AgentGateway {
             Some(bytes) => parse_validation_task_graph(&bytes)
                 .map_err(|e| McpError::invalid_request(format!("invalid {tasks_path}: {e}"), None)),
             None if legacy_command.is_empty() => Err(McpError::invalid_request("command must not be empty", None)),
-            None => Ok(vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: legacy_command.to_vec() }]),
+            None => Ok(vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: legacy_command.to_vec(), contexts: Vec::new() }]),
         }
     }
 
@@ -8899,6 +9137,7 @@ impl AgentGateway {
                 id: task.id,
                 task_type: task.task_type,
                 command: task.command,
+                contexts: task.contexts,
             })
             .collect();
         Ok((
@@ -9017,6 +9256,7 @@ impl AgentGateway {
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
 
+        let job_started_at = chrono::Utc::now();
         let mut result = match &self.validation_job_runner {
             Some(runner) => runner(sha.to_string(), image.to_owned(), commands.clone()).await,
             None => {
@@ -9031,6 +9271,7 @@ impl AgentGateway {
                 .await
             }
         };
+        let job_finished_at = chrono::Utc::now();
         let target_url = validation_target_url(repo_id, &sha);
         if let Ok(output) = &mut result {
             output.implementation_sha = Some(sha.to_string());
@@ -9087,6 +9328,13 @@ impl AgentGateway {
         };
         if let Err(e) = self.check_runs.upsert_check_run(repo_id, &sha, check_context, check_status, Some(check_conclusion), details, Some(&target_url), &[]).await {
             tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, context = check_context, "failed to record the validation Check Run");
+        }
+
+        // REQ-RBT-002/REQ-RBT-005 (`repository-native-build-tasks` 2.1):
+        // additive, per-task evidence alongside the one aggregate Check
+        // Run above -- never in place of it.
+        if let Ok(output) = &result {
+            persist_validation_task_results(self.check_runs.as_ref(), repo_id, &sha, &clone_url, &commands, &output.logs, job_started_at, job_finished_at).await;
         }
 
         result

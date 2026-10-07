@@ -6,7 +6,7 @@
 - [x] 1.2 Добавить нормализованную модель результата задачи и persistence/check context —
   **Sonnet**, сложность средняя. Зависит от 1.1; ловушка — не потерять commit SHA и
   причину пропуска при удалении ephemeral Job.
-- [ ] 2.1 Реализовать executor внутренних типов `build`, `test`, `lint`, `package` без
+- [x] 2.1 Реализовать executor внутренних типов `build`, `test`, `lint`, `package` без
   знания Cargo/npm в gateway — **Sonnet**, сложность высокая. Зависит от 1.1–1.2;
   ловушка — спрятать экосистемную логику в сервере вместо runner adapter.
 - [ ] 2.2 Реализовать внешний runner/adapter с image, command, сетью, лимитами, cache и
