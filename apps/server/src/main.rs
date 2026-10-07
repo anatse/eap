@@ -10756,6 +10756,72 @@ rules:
         Ok(())
     }
 
+    /// model-deployment-token-budget task 6.1: a refused admission is re-estimated against its own
+    /// reservation (estimated input plus output cap) on the real ledger, and a reservation larger than the
+    /// whole limit never gets a retry time.
+    #[tokio::test]
+    async fn a_refused_reservation_retries_when_it_fits_and_an_oversized_one_never_does() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(
+            org, None, "Retry Org",
+            common::OrgSlug::new(format!("retry_{}", Uuid::new_v4().simple())).unwrap(),
+        ).await.unwrap();
+        let subject = "retry-agent";
+        bind_and_invalidate(&state, org, subject, metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo = create_repo_in_org(&state, org, &format!("retry-{}", Uuid::new_v4().simple())).await;
+        state.model_catalog.create(
+            org.as_uuid(), metadata::CatalogKind::Provider, "retry-provider",
+            &serde_json::json!({"display_name":"Retry test", "kind":"openai-compatible", "base_url":"http://model.test/v1", "secret_ref":{"store":"platform", "name":"retry-key"}, "external":false, "enabled":true}),
+            "test-admin",
+        ).await.unwrap();
+        let deployment = state.model_catalog.create(
+            org.as_uuid(), metadata::CatalogKind::Deployment, "retry-model",
+            &serde_json::json!({
+                "provider":"retry-provider", "model_id":"test-model",
+                "compatibility_profile":"openai-chat-completions-v1", "capabilities":[],
+                "max_concurrency":1, "enabled":true,
+                "token_limit":1000, "token_window_seconds":3600, "max_output_tokens":500
+            }),
+            "test-admin",
+        ).await.unwrap();
+        let run_id = Uuid::new_v4();
+        state.agent_runs.create(metadata::NewAgentRun {
+            id: run_id, repo_id: repo, system_id: None, spec_change_id: None, agent_task_id: None,
+            repository_change_id: None, parent_run_id: None, subject: subject.into(),
+            token_kind: "agent".into(), harness: "test".into(), provider: Some("openai-compatible".into()),
+            model_id: Some("test-model".into()), profile_id: None, profile_version: None,
+            deployment_id: Some("retry-model".into()), deployment_catalog_entity_id: Some(deployment.id),
+            deployment_version: Some(1), model_secret_store: Some("platform".into()),
+            model_secret_name: Some("retry-key".into()), model_secret_version: Some(1),
+        }).await.unwrap();
+        // One known response of 500 tokens is recorded now, so it leaves the window one hour from now.
+        state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
+            deployment_catalog_entity_id: deployment.id, repo_id: repo, agent_run_id: run_id, subject: subject.into(),
+            request_key: "retry-known".into(), origin: "propose".into(), input_tokens: Some(300), output_tokens: Some(200),
+        }).await.unwrap();
+        let window = state.agent_runs.deployment_usage_window(deployment.id, 3600).await.unwrap();
+        let recorded_at = window.events[0].server_recorded_at;
+
+        // Refused: 300 input + 500 output cap = 800 does not fit into the 500 that remain.
+        let refused = state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+            deployment_catalog_entity_id: deployment.id, repo_id: repo, agent_run_id: run_id, subject: subject.into(),
+            request_key: "retry-refused".into(), origin: "propose".into(), estimated_input_tokens: 300, max_output_tokens: Some(500),
+        }, Some(1000), Some(3600)).await.unwrap();
+        assert!(refused.is_none(), "the 800-token reservation must be refused while 500 is used");
+        let retry_at = crate::model_catalog::admission_retry_at(&state, deployment.id, 1000, 3600, 500, 800).await.unwrap();
+        assert_eq!(
+            retry_at,
+            Some(recorded_at + chrono::Duration::seconds(3600)),
+            "retry only when the refused 800-token reservation fits, i.e. when the known response leaves the window"
+        );
+
+        // Oversized: 600 input + 500 output cap = 1100 is larger than the whole limit of 1000.
+        let oversized = crate::model_catalog::admission_retry_at(&state, deployment.id, 1000, 3600, 500, 1100).await.unwrap();
+        assert_eq!(oversized, None, "a reservation larger than the whole limit never waits for a window expiry");
+    }
+
     /// model-deployment-token-budget task 1.4 (REQ-AOBS-004): the live
     /// deployment budget is organization-readable, combines repositories,
     /// and never presents an unknown report as free capacity.
