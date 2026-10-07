@@ -1,4 +1,5 @@
-schema_version: 1
+schema_version: 2
+execution_mode: controller_driven
 slug: ai-product-lifecycle
 name: Жизненный цикл AI-продукта
 description: Результаты исследования обосновывают разработку, проверку и приёмку человеком.
@@ -8,6 +9,10 @@ stages:
     track: discovery
     adapter: discussion_intent
     role: reader
+    agent:
+      profile_id: openai-compatible-explore-worker-explore-qwen-explorer
+      profile_version: 11
+      backend: kubernetes_job
     inputs: []
     outputs: [problem_statement]
     join: all
