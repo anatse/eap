@@ -8028,6 +8028,7 @@ dependencies = [
 name = "spec"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "common",
  "metadata",
