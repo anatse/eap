@@ -1454,6 +1454,19 @@ pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap,
                 if deployment.body["enabled"] != true {
                     return Err(error_response(Error::Conflict("the run's deployment is disabled".into())));
                 }
+                // model-deployment-token-budget task 2.4, decision 1 (design.md): while the deployment's
+                // quota is on, the key goes only to a run that already holds a live admitted reservation
+                // on this deployment -- a worker built before admission (2.1/2.2) never calls the admit
+                // route, so it never has one, and this is what stops it from reaching the provider.
+                if deployment.body.get("token_limit").and_then(Value::as_i64).is_some() {
+                    let admitted: Option<(Uuid,)> = sqlx::query_as(
+                        "SELECT id FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND agent_run_id = $2 AND request_state = 'reserved' LIMIT 1",
+                    ).bind(deployment.id).bind(run_id).fetch_optional(&state.db_pool).await
+                        .map_err(|e| error_response(Error::Other(e.to_string())))?;
+                    if admitted.is_none() {
+                        return Err(error_response(Error::Forbidden("the run has no live admitted model request on this deployment's token budget".into())));
+                    }
+                }
                 let profiles = state.model_catalog.list(Some(deployment.org_id), Some(CatalogKind::Profile)).await.map_err(error_response)?;
                 let profile = profiles.iter().find(|p| p.slug == profile_id && p.version == profile_version)
                     .filter(|p| p.body["ready"] == true)
@@ -1551,6 +1564,17 @@ async fn advisor_credential(state: AppState, claims: auth::Claims, repo_id: Uuid
     let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
     if current.body["enabled"] != true {
         return Err(error_response(Error::Conflict("the advisor deployment is disabled".into())));
+    }
+    // model-deployment-token-budget task 2.4, decision 1: the advisor's own deployment is
+    // quotable on its own budget (2.2); the same admission-bound key rule applies to it.
+    if current.body.get("token_limit").and_then(Value::as_i64).is_some() {
+        let admitted: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND agent_run_id = $2 AND request_state = 'reserved' LIMIT 1",
+        ).bind(current.id).bind(run_id).fetch_optional(&state.db_pool).await
+            .map_err(|e| other(Error::Other(e.to_string())))?;
+        if admitted.is_none() {
+            return Err(error_response(Error::Forbidden("the run has no live admitted model request on the advisor deployment's token budget".into())));
+        }
     }
     let provider_slug = current.body["provider"].as_str().unwrap_or_default();
     let providers = state.model_catalog.list(Some(org_id), Some(CatalogKind::Provider)).await.map_err(other)?;
