@@ -2224,14 +2224,20 @@ mod tests {
             Some(org_id.as_uuid()), &disk_path.to_string_lossy(),
         ).await.unwrap();
         state.system_repositories.add(org_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
-        state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Profile, "discovery-worker", &serde_json::json!({
+        let profile_id = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Profile, "openai-compatible-explore-worker-explore-qwen-explorer", &serde_json::json!({
             "ready": true, "capabilities": ["explore"], "isolation": "standard",
             "image_digest": "agent@sha256:abc", "service_account": "agent",
             "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
         }), "alice").await.unwrap();
-        let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml")
-            .replacen("schema_version: 1", "schema_version: 2\nexecution_mode: controller_driven", 1)
-            .replacen("    role: reader\n", "    role: reader\n    agent:\n      profile_id: discovery-worker\n      profile_version: 1\n      backend: kubernetes_job\n", 1);
+        let profile_body = serde_json::json!({
+            "ready": true, "capabilities": ["explore"], "isolation": "standard",
+            "image_digest": "agent@sha256:abc", "service_account": "agent",
+            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
+        });
+        for expected_version in 1..11 {
+            state.model_catalog.new_version(profile_id.id, expected_version, &profile_body, "alice").await.unwrap();
+        }
+        let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml").to_string();
         let work = tempfile::tempdir().unwrap();
         let work_path = work.path().to_string_lossy().to_string();
         run_git(&["init", "--initial-branch=main"], &work_path).await;
@@ -2259,6 +2265,14 @@ mod tests {
         };
         let event = serde_json::to_vec(&events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: "0".repeat(40), new: source_sha.clone() }).unwrap();
         assert!(matches!(spec_import::import(&importer, &event).await, dlq::HandlerOutcome::Handled));
+        let definitions = state.spec.get_process_definitions(repo_id).await.unwrap();
+        let definition = definitions.iter().find(|definition| definition.slug == "ai-product-lifecycle").unwrap();
+        assert_eq!(definition.schema_version, 2, "Git importer must publish the controller-driven schema from the checked-in document");
+        assert_eq!(definition.document["execution_mode"], "controller_driven");
+        assert_eq!(definition.document["stages"][0]["role"], "reader");
+        assert_eq!(definition.document["stages"][0]["agent"]["profile_id"], "openai-compatible-explore-worker-explore-qwen-explorer");
+        assert_eq!(definition.document["stages"][0]["agent"]["profile_version"], 11);
+        assert_eq!(definition.document["stages"][0]["agent"]["backend"], "kubernetes_job");
         let change_id: Uuid = sqlx::query_scalar("SELECT rc.id FROM repository_change rc JOIN spec_change c ON c.id = rc.spec_change_id WHERE c.repo_id = $1 AND c.slug = 'git-discovery'")
             .bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
 
