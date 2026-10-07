@@ -15,6 +15,7 @@ common = { workspace = true }
 # it before substituting into a pattern's own `url_template` is what
 # keeps that case from silently producing a broken/truncated link.
 percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form"] }
 # P2-7: org-configurable task-reference extraction patterns are real regexes
 # ("a Jira project-key regex", ARCHITECTURE.md §4.8's own example).
 regex = "1"
