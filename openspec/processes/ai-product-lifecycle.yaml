@@ -11,7 +11,7 @@ stages:
     role: reader
     agent:
       profile_id: openai-compatible-explore-worker
-      profile_version: 44
+      profile_version: 45
       backend: kubernetes_job
     inputs: []
     outputs: [problem_statement]
