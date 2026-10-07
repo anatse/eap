@@ -197,9 +197,24 @@ COPY --from=managed-agents-builder /build/target/release/agent-worker /usr/local
 # Its crates need pkg-config and libssl-dev (openssl-sys) and g++ (libstdc++ at link time); without them
 # the check never compiles and every evidence test is `unproven`, so no chain reaches the plan stage
 # (live stand 2026-10-01, task 8.7). Probed in a throwaway container: these three, and no cmake, are enough.
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates pkg-config libssl-dev g++ \
+#
+# Node.js/npm/Playwright: target repositories now also include web stacks (Strapi, Next.js) whose
+# evidence test runs through `npm`, and whose e2e tests need a real browser. NodeSource's setup script
+# is used because Trixie's own `nodejs` apt package lags behind the `engines` ranges these repos declare.
+# Browsers and their OS libraries are baked in at build time via `playwright install --with-deps`, not
+# fetched at container start -- the same build-has-network/runtime-doesn't precedent already used below
+# for the embedding model. `PLAYWRIGHT_BROWSERS_PATH` is set to a world-readable path before install so
+# the browsers land somewhere the non-root `worker` user (created after, below) can still read and run.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates pkg-config libssl-dev g++ curl \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && corepack enable \
+    && npm install -g playwright \
+    && npx --yes playwright install --with-deps chromium firefox webkit \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 65532 --create-home --home-dir /home/worker worker
+    && useradd --system --uid 65532 --create-home --home-dir /home/worker worker \
+    && chmod -R a+rX /opt/ms-playwright
 USER 65532:65532
 WORKDIR /tmp
 ENTRYPOINT ["/usr/local/bin/agent-worker"]
