@@ -1221,6 +1221,14 @@ pub async fn admit_deployment_model_request(
         estimated_input_tokens: request.estimated_input_tokens,
         max_output_tokens,
     };
+    // A request whose reservation exceeds the whole limit can never be admitted: refuse it now, without a retry time.
+    let needed_tokens = request.estimated_input_tokens.max(0).saturating_add(max_output_tokens.unwrap_or_default().max(0)) as u128;
+    if token_limit.is_some_and(|limit| needed_tokens > limit.max(0) as u128) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"code":"token_request_exceeds_budget","message":"model request reservation is larger than the deployment token limit","retry_at":null})),
+        ).into_response();
+    }
     match state.agent_runs.admit_deployment_usage_request(admission, token_limit, window_seconds).await {
         Ok(Some((event, created))) => (
             if created { StatusCode::CREATED } else { StatusCode::OK },
@@ -1236,7 +1244,7 @@ pub async fn admit_deployment_model_request(
         Ok(None) => {
             // The refusal says when the budget may admit again, so the worker waits for that instead of guessing.
             let retry_at = match (token_limit, window_seconds, max_output_tokens) {
-                (Some(limit), Some(window), Some(output)) => match crate::model_catalog::admission_retry_at(&state, deployment_id, limit, window, output).await {
+                (Some(limit), Some(window), Some(output)) => match crate::model_catalog::admission_retry_at(&state, deployment_id, limit, window, output, needed_tokens).await {
                     Ok(at) => at,
                     Err(error) => return error_response(error),
                 },
