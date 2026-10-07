@@ -623,7 +623,7 @@ pub struct ManagedJobIntent {
 struct ProductProcessCancellationWork {
     repo_id: String,
     execution_id: String,
-    operation_key: String,
+    operation_key: Option<String>,
     run_id: Option<String>,
 }
 
@@ -3181,10 +3181,7 @@ async fn reconcile_product_process_cancellations(
     kubernetes: &KubernetesJobClient,
 ) -> anyhow::Result<()> {
     for work in client.list_product_process_cancellation_work().await? {
-        let cancellation = match adapter.lookup(&work.operation_key).await? {
-            Some(operation) => adapter.cancel(&operation).await?,
-            None => AgentExecutionCancellation::Confirmed,
-        };
+        let cancellation = cancel_product_process_operation(adapter, work.operation_key.as_deref()).await?;
         if cancellation != AgentExecutionCancellation::Confirmed {
             continue;
         }
@@ -3205,6 +3202,19 @@ async fn reconcile_product_process_cancellations(
         tracing::info!(repo_id = %work.repo_id, execution_id = %work.execution_id, confirmed, "product-process cancellation reconciled");
     }
     Ok(())
+}
+
+async fn cancel_product_process_operation(
+    adapter: &impl AgentExecutionAdapter,
+    operation_key: Option<&str>,
+) -> anyhow::Result<AgentExecutionCancellation> {
+    let Some(operation_key) = operation_key else {
+        return Ok(AgentExecutionCancellation::Confirmed);
+    };
+    match adapter.lookup(operation_key).await? {
+        Some(operation) => adapter.cancel(&operation).await,
+        None => Ok(AgentExecutionCancellation::Confirmed),
+    }
 }
 
 async fn escalation_candidate(
@@ -5584,6 +5594,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingExecutionAdapter {
         existing: std::sync::Mutex<std::collections::HashSet<String>>,
+        lookups: std::sync::Mutex<Vec<String>>,
     }
 
     impl AgentExecutionAdapter for RecordingExecutionAdapter {
@@ -5604,6 +5615,7 @@ mod tests {
             &self,
             idempotency_key: &str,
         ) -> anyhow::Result<Option<AgentExecutionReference>> {
+            self.lookups.lock().unwrap().push(idempotency_key.to_owned());
             let existing = self.existing.lock().unwrap();
             Ok(existing.contains(idempotency_key).then(|| AgentExecutionReference {
                 operation_ref: format!("job-{idempotency_key}"),
@@ -5628,6 +5640,15 @@ mod tests {
         ) -> anyhow::Result<AgentExecutionCancellation> {
             Ok(AgentExecutionCancellation::Confirmed)
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_without_a_managed_operation_skips_adapter_lookup() {
+        let adapter = RecordingExecutionAdapter::default();
+        let result = cancel_product_process_operation(&adapter, None).await.unwrap();
+
+        assert_eq!(result, AgentExecutionCancellation::Confirmed);
+        assert!(adapter.lookups.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

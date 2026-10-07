@@ -2084,6 +2084,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn product_process_cancellation_without_managed_work_is_offered_to_controller() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let (repo_id, _) = create_test_repo(&state, &format!("product-process-cancel-{}", Uuid::new_v4())).await;
+        let source_sha = "6371cb19c4c030de2963cd2098f14262b5e67923";
+        let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let mut definition: spec::ProductProcessDefinition = serde_yaml::from_str(process).unwrap();
+        definition.schema_version = 1;
+        definition.execution_mode = spec::ProductProcessExecutionMode::Observation;
+        for stage in &mut definition.stages {
+            stage.agent = None;
+            stage.before_skills.clear();
+            stage.after_skills.clear();
+        }
+        let process_v1 = serde_yaml::to_string(&definition).unwrap();
+        let definition = spec::parse_product_process("ai-product-lifecycle", &process_v1).unwrap();
+        state.spec.replace_specs(repo_id, None, spec::SpecScope::Repository, source_sha, &[]).await.unwrap();
+        state.spec.replace_process_definitions(repo_id, source_sha, &[definition]).await.unwrap();
+        let change = state.spec.ensure_operations_change(repo_id).await.unwrap();
+        let auth = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state.clone());
+        let endpoint = format!("/repos/{}/changes/{}/product-process-executions", repo_id.as_uuid(), change.id);
+        let (start_status, execution) = post_json_as(
+            &app,
+            Some(&auth),
+            &endpoint,
+            serde_json::json!({"process_slug":"ai-product-lifecycle","idempotency_key":"cancel-without-job"}),
+        ).await;
+        assert_eq!(start_status, StatusCode::CREATED, "the execution must be started through the real route: {execution}");
+        let execution_id = Uuid::parse_str(execution["id"].as_str().unwrap()).unwrap();
+        let (cancel_status, cancelling) = post_json_as(
+            &app,
+            Some(&auth),
+            &format!("{endpoint}/{execution_id}/commands"),
+            serde_json::json!({"action":"cancel","idempotency_key":"cancel","expected_revision":0,"reason":"cancel before dispatch"}),
+        ).await;
+        assert_eq!(cancel_status, StatusCode::ACCEPTED, "cancellation must be durably requested: {cancelling}");
+
+        let (work_status, work) = get_json_as(&app, Some(&auth), "/product-process-executions/cancelling-work").await;
+        assert_eq!(work_status, StatusCode::OK);
+        assert!(work.as_array().unwrap().iter().any(|item| {
+            item["execution_id"] == execution_id.to_string()
+                && item["operation_key"].is_null()
+                && item["run_id"].is_null()
+        }), "an execution without a managed intent still needs a controller safe-boundary check: {work}");
+
+        let (confirmation_status, confirmation) = post_json_as(
+            &app,
+            Some(&auth),
+            &format!("/repos/{}/product-process-executions/{execution_id}/cancellation-confirmation", repo_id.as_uuid()),
+            serde_json::json!({}),
+        ).await;
+        assert_eq!(confirmation_status, StatusCode::OK, "the controller can confirm no-job cancellation at a safe boundary: {confirmation}");
+        assert_eq!(confirmation["confirmed"], true);
+        let saved = state.spec.list_product_process_executions(repo_id, change.id).await.unwrap();
+        assert_eq!(saved.iter().find(|item| item.id == execution_id).unwrap().status, "cancelled");
+    }
+
+    #[tokio::test]
     async fn product_process_commands_enforce_ownership_revision_and_resume_idempotency() {
         let repo_root = tempfile::tempdir().unwrap();
         let state = test_state_real_db(repo_root.path()).await;
@@ -2098,6 +2157,15 @@ mod tests {
         bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
 
         let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let mut definition: spec::ProductProcessDefinition = serde_yaml::from_str(process).unwrap();
+        definition.schema_version = 1;
+        definition.execution_mode = spec::ProductProcessExecutionMode::Observation;
+        for stage in &mut definition.stages {
+            stage.agent = None;
+            stage.before_skills.clear();
+            stage.after_skills.clear();
+        }
+        let process_v1 = serde_yaml::to_string(&definition).unwrap();
         let source_sha = "6371cb19c4c030de2963cd2098f14262b5e67923";
         let mut repo_changes = Vec::new();
         for name in ["owned", "foreign"] {
@@ -2111,7 +2179,7 @@ mod tests {
                 &disk_path.to_string_lossy(),
             ).await.unwrap();
             state.spec.replace_specs(repo_id, None, spec::SpecScope::Repository, source_sha, &[]).await.unwrap();
-            let definition = spec::parse_product_process("ai-product-lifecycle", process).unwrap();
+            let definition = spec::parse_product_process("ai-product-lifecycle", &process_v1).unwrap();
             state.spec.replace_process_definitions(repo_id, source_sha, &[definition]).await.unwrap();
             let change = state.spec.ensure_operations_change(repo_id).await.unwrap();
             repo_changes.push((repo_id, change.id));
