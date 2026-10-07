@@ -801,6 +801,8 @@
     "usage_output_tokens": "output: {{count}} tokens",
     "usage_cost": "cost: ${{amount}}",
     "usage_source": "reported by {{source}}",
+    "usage_not_reported": "not reported",
+    "usage_external_note": "External self-report; the deployment token quota does not guarantee it.",
     "run_without_summary": "No outcome summary has been added yet.",
     "run_summary_from_actions": "Actions taken: {{actions}}",
     "run_started": "Created: {{date}}",

@@ -801,6 +801,8 @@
     "usage_output_tokens": "выход: {{count}} токенов",
     "usage_cost": "стоимость: ${{amount}}",
     "usage_source": "передано {{source}}",
+    "usage_not_reported": "не передано",
+    "usage_external_note": "Внешний self-report: квота deployment его не гарантирует и не ограничивает.",
     "run_without_summary": "Описание результата ещё не добавлено.",
     "run_summary_from_actions": "Выполненные действия: {{actions}}",
     "run_started": "Создано: {{date}}",

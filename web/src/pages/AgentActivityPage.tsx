@@ -527,17 +527,18 @@ function RunDetail({
           )}
         </p>
       )}
-      {(run.input_tokens !== undefined || run.output_tokens !== undefined || run.reported_cost_micros !== undefined || run.usage_source) && (
-        <div className="mt-3 rounded-md border bg-muted/20 p-2 text-xs">
-          <div className="font-medium">{t("agent_activity_page.usage_title")}</div>
-          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
-            {run.input_tokens !== undefined && <span>{t("agent_activity_page.usage_input_tokens", { count: run.input_tokens })}</span>}
-            {run.output_tokens !== undefined && <span>{t("agent_activity_page.usage_output_tokens", { count: run.output_tokens })}</span>}
-            {run.reported_cost_micros !== undefined && <span>{t("agent_activity_page.usage_cost", { amount: (run.reported_cost_micros / 1_000_000).toFixed(4) })}</span>}
-          </div>
-          {run.usage_source && <div className="mt-1 text-muted-foreground">{t("agent_activity_page.usage_source", { source: run.usage_source })}</div>}
+      <div className="mt-3 rounded-md border bg-muted/20 p-2 text-xs">
+        <div className="font-medium">{t("agent_activity_page.usage_title")}</div>
+        <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
+          {/* A missing report is unknown, never zero: `null` from the API is not a number to print. */}
+          <span>{run.input_tokens != null ? t("agent_activity_page.usage_input_tokens", { count: run.input_tokens }) : t("agent_activity_page.usage_not_reported")}</span>
+          <span>{run.output_tokens != null ? t("agent_activity_page.usage_output_tokens", { count: run.output_tokens }) : t("agent_activity_page.usage_not_reported")}</span>
+          {run.reported_cost_micros != null && <span>{t("agent_activity_page.usage_cost", { amount: (run.reported_cost_micros / 1_000_000).toFixed(4) })}</span>}
         </div>
-      )}
+        {/* Run totals are an external self-report: the deployment quota does not enforce or guarantee them. */}
+        <div className="mt-1 text-muted-foreground">{t("agent_activity_page.usage_external_note")}</div>
+        {run.usage_source && <div className="mt-1 text-muted-foreground">{t("agent_activity_page.usage_source", { source: run.usage_source })}</div>}
+      </div>
       {run.context_pack_id && (
         <div className="mt-3 rounded-md border border-primary/20 bg-primary/5 p-2 text-xs">
           <div className="font-medium">{t("agent_activity_page.context_pack")}</div>
