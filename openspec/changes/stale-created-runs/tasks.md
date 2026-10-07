@@ -20,5 +20,6 @@
 
 ## 2. Документация
 
-- [ ] 2.1 `docs/ru/manual` (4.12 и 13.1.2): что такое «идущий run» и что брошенный не считается; `openspec/project.md`: запись о
+- [x] 2.1 `docs/ru/manual` (4.12 и 13.1.2): что такое «идущий run» и что брошенный не считается; `openspec/project.md`: запись о
   `waiting_human` (SCR-D3) (Sonnet; зависит от 1.1; доказательство: названия и срок совпадают с кодом).
+  Сделано: `docs/ru/manual/04-repositories.md` (4.12, «Что считается идущим запуском»), `13-devops-and-deployment.md` (13.1.2), `openspec/project.md`; срок 24 часа и перечень статусов сверены с `run_under_way_sql`.
