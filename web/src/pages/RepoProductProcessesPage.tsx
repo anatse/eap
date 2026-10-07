@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { AlertCircle, Workflow } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
-import { getProductProcesses, type ProductProcessAdapter, type ProductProcessDefinition, type ProductProcessStage } from "@/api";
+import { getProductProcesses, getSpecStatus, type ProductProcessAdapter, type ProductProcessDefinition, type ProductProcessStage } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
@@ -26,15 +26,24 @@ export function RepoProductProcessesPage() {
   const repoName = useRepoDisplayName(repoId);
   const [definitions, setDefinitions] = useState<ProductProcessDefinition[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [importIssue, setImportIssue] = useState<{ sourceSha: string; lastGoodSha: string | null; message: string } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     setDefinitions(null);
     setError(null);
+    setImportIssue(null);
     void getProductProcesses(repoId).then((result) => {
       if (!cancelled) setDefinitions(result);
     }).catch((reason: unknown) => {
       if (!cancelled) setError(String(reason));
+    });
+    void getSpecStatus(repoId).then((result) => {
+      if (!cancelled && result.parse_error) {
+        setImportIssue({ sourceSha: result.source_sha ?? result.current_sha ?? "", lastGoodSha: result.last_good_sha, message: result.parse_error });
+      }
+    }).catch((reason: unknown) => {
+      if (!cancelled) setError((current) => current ?? String(reason));
     });
     return () => { cancelled = true; };
   }, [repoId]);
@@ -62,6 +71,18 @@ export function RepoProductProcessesPage() {
       </header>
 
       {error && <Alert variant="destructive" className="mb-4"><AlertCircle /><AlertTitle>{t("common.something_went_wrong")}</AlertTitle><AlertDescription>{error}</AlertDescription></Alert>}
+      {importIssue && <Alert variant="destructive" className="mb-4">
+        <AlertCircle />
+        <AlertTitle>{t("product_processes.import_problem_title")}</AlertTitle>
+        <AlertDescription className="space-y-2">
+          <p>{t("product_processes.import_problem_description")}</p>
+          <p>{t("product_processes.import_error")}: {importIssue.message}</p>
+          <dl className="grid gap-2 text-xs sm:grid-cols-2">
+            <VersionField label={t("product_processes.source_sha")} value={importIssue.sourceSha} mono />
+            <VersionField label={t("product_processes.last_good_sha")} value={importIssue.lastGoodSha ?? t("product_processes.no_successful_import")} mono={Boolean(importIssue.lastGoodSha)} />
+          </dl>
+        </AlertDescription>
+      </Alert>}
       {definitions === null && !error && <div className="space-y-3"><Skeleton className="h-24 w-full" /><Skeleton className="h-64 w-full" /></div>}
       {definitions?.length === 0 && <Card className="p-6 text-sm text-muted-foreground">{t("product_processes.empty")}</Card>}
       {definitions?.map((definition) => <DefinitionViewer key={definition.slug} definition={definition} repoId={repoId} />)}
