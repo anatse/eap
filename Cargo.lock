@@ -5013,6 +5013,7 @@ dependencies = [
 name = "metadata"
 version = "0.0.0"
 dependencies = [
+ "agent-controller-core",
  "async-trait",
  "axum",
  "chrono",

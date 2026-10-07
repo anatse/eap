@@ -27,6 +27,7 @@ pub mod agent_run;
 pub mod agent_run_path_policy;
 pub mod agent_run_action_budget;
 pub mod agent_write_trace_policy;
+pub mod agent_catalog;
 pub mod architecture_conformance;
 pub mod agent_run_feedback;
 pub mod branch_protection;

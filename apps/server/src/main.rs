@@ -9638,9 +9638,13 @@ rules:
             make("runtime", &runtime_slug, serde_json::json!({"profile_id": profile_slug, "profile_version": 1, "role": "explore", "deployment": deployment_slug, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"], "enabled": true})),
         ];
         let mut deployment_id = String::new();
+        let mut profile_id = String::new();
         for (kind, slug, body) in &entities {
             let (status, created) = post_json_as(&app, Some(&controller), &uri_a, serde_json::json!({"kind": kind, "slug": slug, "body": body, "accept_unverified": true})).await;
             assert_eq!(status, StatusCode::CREATED, "{kind} {slug}: {created}");
+            if *kind == "profile" {
+                profile_id = created["id"].as_str().unwrap().to_owned();
+            }
             if *kind == "deployment" {
                 deployment_id = created["id"].as_str().unwrap().to_owned();
             }
@@ -9699,6 +9703,17 @@ rules:
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(fetch(controller.clone(), Some(etag.clone())).await.0, StatusCode::NOT_MODIFIED, "an unrelated write must not invalidate this poll");
 
+        // A profile edit follows the current version without rewriting its runtime.
+        let mut changed_profile = entities[0].2.clone();
+        changed_profile["deadline_seconds"] = serde_json::json!(901);
+        let (status, _) = put_json_as(&app, Some(&controller), &format!("/model-catalog/{profile_id}"), serde_json::json!({"expected_version": 1, "body": changed_profile})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, _, updated) = fetch(controller.clone(), None).await;
+        let updated = DispatchCatalog::from_json(&updated).unwrap();
+        let current = updated.for_profile(&profile_slug, None).dispatch(&request()).unwrap();
+        assert_eq!((current.profile.version, current.runtime.profile_version), (2, 2));
+        assert!(updated.for_profile(&profile_slug, Some(1)).dispatch(&request()).is_err());
+
         // 3. An edit through the REST is a new version, seen by the next poll.
         let mut edited = entities[2].2.clone();
         edited["model_id"] = serde_json::json!("qwen2.5-coder:7b-instruct");
@@ -9719,6 +9734,7 @@ rules:
         let catalog = DispatchCatalog::from_json(&bytes).unwrap();
         assert!(!catalog.deployments[0].ready);
         assert!(catalog.dispatch(&request()).is_err(), "a disabled deployment must not be dispatched to");
+        assert!(catalog.for_profile(&profile_slug, None).dispatch(&request()).is_err());
 
         // 5. Someone who administers nothing sees an empty catalog, not someone else's.
         let (status, _, bytes) = fetch(developer, None).await;

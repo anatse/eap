@@ -7,9 +7,9 @@
 //! it, because `DispatchCatalog` denies unknown fields.
 
 use crate::{authn, state::AppState};
-use agent_controller_core::{
-    AgentProfile, DispatchCatalog, IsolationClass, HistoryProfile, ModelDeployment, ProfileAssignment, ProfileAssignmentEffect, ProfileAssignmentScope, ProfileRole, ProfileRuntime, SecretRef, SkillProfile,
-};
+use agent_controller_core::DispatchCatalog;
+#[cfg(test)]
+use agent_controller_core::{IsolationClass, ProfileRole};
 use auth::authz::{Action, Resource};
 use axum::{
     extract::State,
@@ -24,211 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
-fn text(body: &Value, key: &str) -> String {
-    body.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
-}
-
-fn flag(body: &Value, key: &str) -> bool {
-    body.get(key).and_then(Value::as_bool).unwrap_or(false)
-}
-
-fn number(body: &Value, key: &str) -> u64 {
-    body.get(key).and_then(Value::as_u64).unwrap_or(0)
-}
-
-fn number_or(body: &Value, key: &str, default: u64) -> u64 {
-    body.get(key).and_then(Value::as_u64).unwrap_or(default)
-}
-
-fn strings(body: &Value, key: &str) -> Vec<String> {
-    body.get(key).and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
-}
-
-/// The skills profile the controller is given for a deployment, and whether the
-/// skill set it names is missing from the feed (`skill-sets` REQ-SKS-003). The set
-/// supplies `notes` and `tools`; the form and the budget stay the deployment's own
-/// because they depend on the model's window. The `set` key never leaves this
-/// function.
-pub(crate) fn resolve_skill_set(skills: Option<&Value>, sets: &BTreeMap<&str, &CatalogEntity>) -> (Option<Value>, bool) {
-    let Some(skills) = skills.filter(|v| !v.is_null()) else {
-        return (None, false);
-    };
-    let mut profile = skills.clone();
-    let Some(name) = profile.as_object_mut().and_then(|map| map.remove("set")).and_then(|v| v.as_str().map(str::to_owned)) else {
-        return (Some(profile), false);
-    };
-    let Some(set) = sets.get(name.as_str()) else {
-        return (Some(profile), true);
-    };
-    if let Some(map) = profile.as_object_mut() {
-        for key in ["notes", "tools"] {
-            if let Some(value) = set.body.get(key).filter(|v| !v.is_null()) {
-                map.insert(key.to_owned(), value.clone());
-            }
-        }
-    }
-    (Some(profile), false)
-}
-
-/// Projects catalog entities into the controller's document. Pure: the same
-/// entities always give the same document.
-///
-/// A deployment or runtime that cannot be expressed (its provider or
-/// deployment is missing, which the repository refuses to create but a later
-/// change could in principle orphan) is left out rather than emitted half-formed.
-///
-/// A runtime for the `propose` role is emitted only when its deployment stands
-/// admitted (`admitted_for_propose`): a model that has not written a valid
-/// proposal for the fixture conversation is not given real ones (REQ-AAP-008).
-pub fn build_catalog(
-    entities: &[CatalogEntity],
-    admitted_for_propose: &HashSet<Uuid>,
-    admitted_for_coding: &HashSet<Uuid>,
-    ready_deployments: &HashSet<Uuid>,
-) -> DispatchCatalog {
-    let of = |kind: CatalogKind| entities.iter().filter(move |e| e.kind == kind);
-    let providers: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Provider).map(|e| (e.slug.as_str(), e)).collect();
-    let deployments_by_slug: BTreeMap<(Uuid, &str), &CatalogEntity> = of(CatalogKind::Deployment).map(|e| ((e.org_id, e.slug.as_str()), e)).collect();
-    // Skill sets a deployment may name (`skills.set`). Slugs are unique per kind.
-    let skillsets: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Skillset).map(|e| (e.slug.as_str(), e)).collect();
-    // A runtime or a rule names a profile by slug. Its stored `profile_version` is
-    // the version current when it was written, and every edit of the profile is a
-    // new version, so following the stored number would leave it pointing at a
-    // profile the feed no longer contains. The feed refers to the profile it
-    // actually serves, as it already does for a runtime's deployment.
-    let profile_versions: BTreeMap<&str, u32> = of(CatalogKind::Profile).map(|e| (e.slug.as_str(), e.version as u32)).collect();
-
-    let profiles = of(CatalogKind::Profile)
-        .map(|e| AgentProfile {
-            id: e.slug.clone(),
-            version: e.version as u32,
-            ready: flag(&e.body, "ready"),
-            capabilities: strings(&e.body, "capabilities"),
-            allowed_tools: strings(&e.body, "allowed_tools"),
-            isolation: if text(&e.body, "isolation") == "kata" { IsolationClass::Kata } else { IsolationClass::Standard },
-            image_digest: text(&e.body, "image_digest"),
-            service_account: text(&e.body, "service_account"),
-            cpu_limit: text(&e.body, "cpu_limit"),
-            memory_limit: text(&e.body, "memory_limit"),
-            deadline_seconds: number(&e.body, "deadline_seconds"),
-            max_attempts: number_or(&e.body, "max_attempts", 3) as u32,
-            escalation_depth: number_or(&e.body, "escalation_depth", 1) as u32,
-            advisor_consultations_per_attempt: number_or(&e.body, "advisor_consultations_per_attempt", 1) as u32,
-            provider_retry_delay_seconds: number_or(&e.body, "provider_retry_delay_seconds", 300) as u32,
-            max_model_limit_wait_seconds: number_or(&e.body, "max_model_limit_wait_seconds", 172_800).min(604_800) as u32,
-            process_ref: e.body.get("process_ref").and_then(Value::as_str).map(str::to_owned),
-            // The profile names its advisor by slug; the feed's deployments carry the stable catalog id, as a
-            // runtime's `deployment_id` does. A slug that names no deployment of the org gives no advisor.
-            advisor_deployment: e.body.get("advisor_deployment").and_then(Value::as_str).filter(|slug| !slug.is_empty())
-                .and_then(|slug| deployments_by_slug.get(&(e.org_id, slug))).map(|deployment| deployment.id.to_string()),
-        })
-        .collect();
-
-    let deployments = of(CatalogKind::Deployment)
-        .filter_map(|e| {
-            let provider = providers.get(text(&e.body, "provider").as_str())?;
-            let secret = provider.body.get("secret_ref")?;
-            // A deployment may name a skill set instead of carrying its own notes and
-            // tools. The controller denies unknown fields, so the reference is resolved
-            // here and it is given an ordinary profile.
-            let (skills_body, set_missing) = resolve_skill_set(e.body.get("skills"), &skillsets);
-            let skills = skills_body.and_then(|v| serde_json::from_value::<SkillProfile>(v).ok());
-            let history = e.body.get("history").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value::<HistoryProfile>(v.clone()).ok());
-            Some(ModelDeployment {
-                // Runs and budgets use the stable organization-scoped catalog identity.
-                id: e.id.to_string(),
-                version: e.version as u32,
-                // The controller's `provider` is the kind of provider (which transport
-                // adapter speaks to it), not the platform's name for the entity.
-                provider: text(&provider.body, "kind"),
-                model_id: text(&e.body, "model_id"),
-                base_url: text(&provider.body, "base_url"),
-                compatibility_profile: text(&e.body, "compatibility_profile"),
-                credential_ref: SecretRef { store: text(secret, "store"), name: text(secret, "name"), version: secret.get("version").and_then(Value::as_u64).map(|v| v as u32) },
-                skills,
-                history,
-                capabilities: strings(&e.body, "capabilities"),
-                // A deployment whose set is not in the feed must be seen not to run, not
-                // run quietly without the words it was given.
-                ready: flag(&e.body, "enabled")
-                    && flag(&provider.body, "enabled")
-                    && !set_missing
-                    && ready_deployments.contains(&e.id),
-                max_concurrency: number(&e.body, "max_concurrency") as u32,
-            })
-        })
-        .collect();
-
-    let runtimes = of(CatalogKind::Runtime)
-        .filter(|e| flag(&e.body, "enabled"))
-        .filter_map(|e| {
-            let deployment_slug = text(&e.body, "deployment");
-            let deployment = deployments_by_slug.get(&(e.org_id, deployment_slug.as_str()))?;
-            let profile_version = *profile_versions.get(text(&e.body, "profile_id").as_str())?;
-            let role = match text(&e.body, "role").as_str() {
-                "explore" => ProfileRole::Explore,
-                "propose" if admitted_for_propose.contains(&deployment.id) => ProfileRole::Propose,
-                "propose" => return None,
-                // agent-coding-iteration REQ-ACI-024: coding, like propose,
-                // dispatches only an admitted deployment -- run `1c237fa8`
-                // (7B, zero edit calls, still reported completion) is exactly
-                // what this fixture refuses before dispatch, not after.
-                _ if admitted_for_coding.contains(&deployment.id) => ProfileRole::Coding,
-                _ => return None,
-            };
-            Some(ProfileRuntime {
-                profile_id: text(&e.body, "profile_id"),
-                profile_version,
-                role,
-                deployment_id: deployment.id.to_string(),
-                deployment_version: deployment.version as u32,
-                priority: e.body.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32,
-                max_concurrency: number(&e.body, "max_concurrency") as u32,
-                allowed_networks: strings(&e.body, "allowed_networks"),
-            })
-        })
-        .collect();
-
-    // Once one assignment exists the controller treats the list as closed by
-    // default: only assigned profiles are dispatched. Disabled ones are absent.
-    let assignments = of(CatalogKind::Assignment)
-        .filter(|e| flag(&e.body, "enabled"))
-        .filter_map(|e| {
-            let scope = e.body.get("scope")?;
-            let id = text(scope, "id");
-            let profile_version = *profile_versions.get(text(&e.body, "profile_id").as_str())?;
-            Some(ProfileAssignment {
-                profile_id: text(&e.body, "profile_id"),
-                profile_version,
-                scope: if text(scope, "kind") == "repository" { ProfileAssignmentScope::Repository { repo_id: id } } else { ProfileAssignmentScope::Organization { organization_id: id } },
-                effect: if text(&e.body, "effect") == "deny" { ProfileAssignmentEffect::Deny } else { ProfileAssignmentEffect::Allow },
-            })
-        })
-        .collect();
-
-    // agent-coding-iteration REQ-ACI-018: named stage sequences, projected
-    // the same structural way a skill set's `tools` already is -- a
-    // malformed body cannot reach this point (the repository's
-    // `validate_body` refused it at write time), so a stage list that fails
-    // to parse here is left out rather than panicking the feed.
-    let processes = of(CatalogKind::Process)
-        .filter_map(|e| {
-            let mut stages: Vec<agent_controller_core::ProcessStage> = serde_json::from_value(e.body.get("stages")?.clone()).ok()?;
-            // REQ-ACI-003/020: a stage carries the notes of the skill-sets it names, so the document a
-            // chain is pinned to holds the exact text its attempts walk.
-            for stage in &mut stages {
-                stage.notes = stage
-                    .skills
-                    .iter()
-                    .filter_map(|slug| Some((slug.clone(), skillsets.get(slug.as_str())?.body.get("notes")?.as_str()?.to_owned())))
-                    .collect();
-            }
-            Some(agent_controller_core::ProcessDefinition { id: e.slug.clone(), version: e.version as u32, stages })
-        })
-        .collect();
-
-    DispatchCatalog { profiles, deployments, runtimes, assignments, processes }
-}
+pub use metadata::agent_catalog::{build_catalog, resolve_skill_set};
 
 /// The ETag: a digest of exactly what this caller would be served -- the
 /// (entity, version) of every entity in its scope. Every change is a new
@@ -376,7 +172,7 @@ mod tests {
     fn entity(kind: CatalogKind, slug: &str, version: i32, body: Value) -> CatalogEntity {
         CatalogEntity {
             id: Uuid::new_v4(),
-            org_id: Uuid::new_v4(),
+            org_id: Uuid::nil(),
             kind,
             slug: slug.to_owned(),
             version,
