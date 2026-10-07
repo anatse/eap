@@ -174,10 +174,10 @@ export function RepoChangeViewPage() {
             {execution.status === "pausing" && <span role="status" className="text-muted-foreground">Ожидается безопасная граница работающего шага</span>}
             {execution.status === "paused" && <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={commandingId === execution.id} onClick={() => void commandExecution(execution, "resume")}>Продолжить</button>}
             {["active", "pausing", "paused"].includes(execution.status) && <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={commandingId === execution.id} onClick={() => void commandExecution(execution, "cancel")}>Отменить</button>}
-            {execution.status === "cancelling" && <span role="status" className="text-muted-foreground">Ожидается остановка принадлежащей работы</span>}
           </div>
           <p className="mt-2 break-all text-xs text-muted-foreground">{t("product_processes.execution_id")}: {execution.id}</p>
           {execution.git_source_sha && <p className="break-all text-xs text-muted-foreground">Git Discovery: <code>openspec/changes/{execution.git_change_slug}</code> · <code>{execution.git_source_sha}</code> · {execution.conversation_session_id && <Link className="underline" to={`/repos/${repoId}/conversations/${execution.conversation_session_id}`}>Explore session</Link>} · task <code>{execution.explore_task_id}</code></p>}
+          {execution.resolved_profile_id && execution.resolved_profile_version !== null && <p className="text-xs text-muted-foreground">Agent profile: {execution.resolved_profile_id}@{execution.resolved_profile_version}</p>}
           <p className="break-all text-xs text-muted-foreground">{t("product_processes.pinned_version")}: {execution.definition_sha} · {execution.content_sha}</p>
           <p className="text-xs text-muted-foreground">{t("product_processes.execution_mode")}: {t(`product_processes.execution_modes.${execution.execution_mode}`)}</p>
           {execution.discovery_results.map((result) => <section key={result.id} className="mt-3 rounded border p-3" aria-label={`Discovery ${result.output}`}>

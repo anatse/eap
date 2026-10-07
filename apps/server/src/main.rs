@@ -2288,14 +2288,28 @@ mod tests {
         state.git_backend.create_repo(repo_id).await.unwrap();
         let disk_path = state.storage.repo_dir(repo_id);
         state.metadata.create_repository(
-            repo_id, common::RepoPath::new(format!("git-discovery-{}", Uuid::new_v4().simple())).unwrap(),
             Some(org_id.as_uuid()), &disk_path.to_string_lossy(),
         ).await.unwrap();
         state.system_repositories.add(org_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
+        let provider = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Provider, "git-discovery-provider", &serde_json::json!({
+            "display_name": "Git Discovery provider", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1",
+            "secret_ref": {"store": "kubernetes", "name": "git-discovery-key", "version": 1}, "external": false, "enabled": true,
+        }), "alice").await.unwrap();
+        let deployment = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Deployment, "git-discovery-deployment", &serde_json::json!({
+            "provider": provider.slug, "model_id": "test-model", "compatibility_profile": "openai-chat-completions-v1",
+            "capabilities": ["explore"], "max_concurrency": 1, "enabled": true,
+        }), "alice").await.unwrap();
+        let config_hash = model_catalog::verification_hash(&deployment.body, &provider.body);
+        sqlx::query("INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by, accepted_by, accepted_reason) VALUES ($1,$2,false,'[]'::jsonb,'alice','alice','test fixture')")
+            .bind(deployment.id).bind(config_hash).execute(&state.db_pool).await.unwrap();
         let profile_id = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Profile, "openai-compatible-explore-worker", &serde_json::json!({
             "ready": true, "capabilities": ["explore"], "isolation": "standard",
             "image_digest": "agent@sha256:abc", "service_account": "agent",
             "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
+        }), "alice").await.unwrap();
+        state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Assignment, "git-discovery-assignment", &serde_json::json!({
+            "profile_id": profile_id.slug, "profile_version": 1,
+            "scope": {"kind": "organization", "id": org_id.as_uuid()}, "effect": "allow", "enabled": true,
         }), "alice").await.unwrap();
         let profile_body = serde_json::json!({
             "ready": true, "capabilities": ["explore"], "isolation": "standard",
@@ -2305,15 +2319,22 @@ mod tests {
         for expected_version in 1..44 {
             state.model_catalog.new_version(profile_id.id, expected_version, &profile_body, "alice").await.unwrap();
         }
-        let pinned_process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml").replace("profile_version: 45", "profile_version: 44");
-        let process = pinned_process.replace("      profile_version: 44\n", "");
+        state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Runtime, "git-discovery-runtime", &serde_json::json!({
+            "profile_id": profile_id.slug, "profile_version": 1, "role": "explore", "deployment": deployment.slug,
+            "priority": 1, "max_concurrency": 1, "enabled": true,
+        }), "alice").await.unwrap();
+        let process = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml").to_owned();
+        let pinned_process = process.replace(
+            "      profile_id: openai-compatible-explore-worker\n",
+            "      profile_id: openai-compatible-explore-worker\n      profile_version: 45\n",
+        );
         let work = tempfile::tempdir().unwrap();
         let work_path = work.path().to_string_lossy().to_string();
         run_git(&["init", "--initial-branch=main"], &work_path).await;
         run_git(&["config", "user.email", "git-discovery@example.test"], &work_path).await;
         run_git(&["config", "user.name", "Git Discovery Test"], &work_path).await;
         let files = [
-            ("openspec/processes/ai-product-lifecycle.yaml", process),
+            ("openspec/processes/ai-product-lifecycle.yaml", process.clone()),
             ("openspec/changes/git-discovery/proposal.md", "# Git Discovery\n".to_string()),
             ("openspec/changes/git-discovery/tasks.md", "- [ ] 1. Explore the imported specification\n".to_string()),
             ("openspec/changes/git-discovery/scope.yaml", format!("repositories:\n  - repo_id: {repo_id}\n")),
@@ -2379,15 +2400,54 @@ mod tests {
                        (SELECT id::text FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'))",
         ).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
         let (unresolved_status, unresolved_body) = post_json_as(&app, Some(&auth), &endpoint, unresolved_request).await;
-        assert_eq!(unresolved_status, StatusCode::CONFLICT, "Start must reject the unresolved current profile until atomic resolution exists: {unresolved_body}");
+        assert_eq!(unresolved_status, StatusCode::CREATED, "a current-profile Git binding must resolve on a new Start: {unresolved_body}");
+        assert_eq!(unresolved_body["resolved_profile_id"], "openai-compatible-explore-worker");
+        assert_eq!(unresolved_body["resolved_profile_version"], 44, "Start must pin the current catalog version separately from the Git definition hash");
+        assert!(unresolved_body["definition"]["stages"][0]["agent"].get("profile_version").is_none(), "execution binding must not rewrite its Git definition snapshot");
+        assert_eq!(unresolved_body["definition_sha"], definition.source_sha);
+        assert_eq!(unresolved_body["content_sha"], definition.content_sha);
+        let retry_request = serde_json::json!({
+            "process_slug":"ai-product-lifecycle", "idempotency_key":"git-discovery-unresolved",
+            "session_id":unresolved_session["id"], "source_sha":source_sha,
+            "instruction":"Investigate the pinned Git specification for this change.",
+        });
+        let (retry_status, retry_body) = post_json_as(&app, Some(&auth), &endpoint, retry_request.clone()).await;
+        assert_eq!(retry_status, StatusCode::OK);
+        assert_eq!(retry_body["id"], unresolved_body["id"]);
+        let mcp_retry = mcp_call_tool(&app, &mcp_session, Some(&mcp_bearer), "start_product_process_execution", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "repository_change_id": change_id, "process_slug": "ai-product-lifecycle",
+            "idempotency_key": "git-discovery-unresolved", "session_id": unresolved_session["id"],
+            "source_sha": source_sha, "instruction": "Investigate the pinned Git specification for this change.",
+        })).await;
+        assert_eq!(mcp_retry["result"]["structuredContent"]["execution"]["id"], unresolved_body["id"], "MCP retry must return the same REST-created execution");
+        assert_eq!(mcp_retry["result"]["structuredContent"]["execution"]["resolved_profile_version"], 44);
+        state.model_catalog.new_version(profile_id.id, 44, &serde_json::json!({
+            "ready": true, "capabilities": ["explore"], "isolation": "standard",
+            "image_digest": "agent@sha256:next", "service_account": "agent",
+            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
+        }), "alice").await.unwrap();
+        let (after_update_status, after_update_retry) = post_json_as(&app, Some(&auth), &endpoint, retry_request).await;
+        assert_eq!(after_update_status, StatusCode::OK);
+        assert_eq!(after_update_retry["id"], unresolved_body["id"]);
+        assert_eq!(after_update_retry["resolved_profile_version"], 44, "retry must return the original pin without resolving against the newer catalog");
+        let (_, next_session) = post_json_as(&app, Some(&auth), &sessions, serde_json::json!({
+            "mode":"explore", "client_key":format!("{change_id}:ai-product-lifecycle:git-discovery-next-version"), "spec_sha":source_sha,
+        })).await;
+        let next_start = mcp_call_tool(&app, &mcp_session, Some(&mcp_bearer), "start_product_process_execution", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "repository_change_id": change_id, "process_slug": "ai-product-lifecycle",
+            "idempotency_key": "git-discovery-next-version", "session_id": next_session["id"],
+            "source_sha": source_sha, "instruction": "Investigate the pinned Git specification for this change.",
+        })).await;
+        assert_eq!(next_start["result"]["structuredContent"]["created"], true, "a new MCP key resolves the catalog again");
+        assert_eq!(next_start["result"]["structuredContent"]["execution"]["resolved_profile_version"], 45);
         let (after_execution, after_task, after_outbox): (i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM product_process_execution WHERE repo_id = $1 AND idempotency_key = 'git-discovery-unresolved'), \
                     (SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'), \
                     (SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND payload->>'task_id' IN \
                        (SELECT id::text FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'))",
         ).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
-        assert_eq!((after_execution, after_task, after_outbox), (before_execution, before_task, before_outbox),
-            "a rejected unresolved Start must leave no execution, task, or outbox work");
+        assert_eq!((after_execution, after_task, after_outbox), (before_execution + 1, before_task + 2, before_outbox + 2),
+            "the first Start and the later new-key Start must each create one execution, Explore task, and outbox event");
 
         std::fs::write(work.path().join("openspec/processes/ai-product-lifecycle.yaml"), &pinned_process).unwrap();
         run_git(&["add", "-A"], &work_path).await;
@@ -2397,7 +2457,7 @@ mod tests {
         let pin_event = serde_json::to_vec(&events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: unpinned_source_sha, new: source_sha.clone() }).unwrap();
         assert!(matches!(spec_import::import(&importer, &pin_event).await, dlq::HandlerOutcome::Handled));
         let repinned = state.spec.get_process_definitions(repo_id).await.unwrap();
-        assert_eq!(repinned[0].document["stages"][0]["agent"]["profile_version"], 44);
+        assert_eq!(repinned[0].document["stages"][0]["agent"]["profile_version"], 45);
 
         let sessions = format!("/repos/{}/conversations", repo_id.as_uuid());
         let session_request = serde_json::json!({"mode":"explore", "client_key":format!("{change_id}:ai-product-lifecycle:git-discovery-once"), "spec_sha":source_sha});
@@ -2420,9 +2480,47 @@ mod tests {
         let task_count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE product_process_execution_id = $1 AND 'explore' = ANY(skill_tags)")
             .bind(Uuid::parse_str(started["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
         assert_eq!(task_count, 1, "Start retries must dispatch one linked Explore task");
+        let tags: Vec<String> = sqlx::query_scalar("SELECT skill_tags FROM agent_task WHERE product_process_execution_id = $1")
+            .bind(Uuid::parse_str(started["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
+        assert!(tags.contains(&"product-process-profile:openai-compatible-explore-worker@45".to_owned()), "the durable Explore task must carry the resolved current profile pin");
         let outbox_count: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND payload->>'task_id' IN (SELECT id::text FROM agent_task WHERE product_process_execution_id = $1)")
             .bind(Uuid::parse_str(started["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
         assert_eq!(outbox_count, 1, "the same task must have one durable controller event");
+
+        state.model_catalog.new_version(profile_id.id, 45, &serde_json::json!({
+            "ready": false, "capabilities": ["explore"], "isolation": "standard",
+            "image_digest": "agent@sha256:unavailable", "service_account": "agent",
+            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
+        }), "alice").await.unwrap();
+        std::fs::write(work.path().join("openspec/processes/ai-product-lifecycle.yaml"), &process).unwrap();
+        run_git(&["add", "-A"], &work_path).await;
+        run_git(&["commit", "-m", "restore current profile reference"], &work_path).await;
+        run_git(&["push", disk_path.to_str().unwrap(), "HEAD:refs/heads/main"], &work_path).await;
+        let unavailable_source_sha = rev_parse(&work_path, "HEAD").await;
+        let unavailable_event = serde_json::to_vec(&events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: source_sha, new: unavailable_source_sha.clone() }).unwrap();
+        assert!(matches!(spec_import::import(&importer, &unavailable_event).await, dlq::HandlerOutcome::Handled));
+        let (_, unavailable_session) = post_json_as(&app, Some(&auth), &sessions, serde_json::json!({
+            "mode":"explore", "client_key":format!("{change_id}:ai-product-lifecycle:git-discovery-unavailable"), "spec_sha":unavailable_source_sha,
+        })).await;
+        let unavailable_request = serde_json::json!({
+            "process_slug":"ai-product-lifecycle", "idempotency_key":"git-discovery-unavailable",
+            "session_id":unavailable_session["id"], "source_sha":unavailable_source_sha,
+            "instruction":"Investigate the pinned Git specification for this change.",
+        });
+        let (before_unavailable_execution, before_unavailable_task, before_unavailable_outbox): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM product_process_execution WHERE repo_id = $1 AND idempotency_key = 'git-discovery-unavailable'), \
+                    (SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem' AND product_process_execution_id IN (SELECT id FROM product_process_execution WHERE idempotency_key = 'git-discovery-unavailable')), \
+                    (SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND payload->>'task_id' IN (SELECT id::text FROM agent_task WHERE product_process_execution_id IN (SELECT id FROM product_process_execution WHERE idempotency_key = 'git-discovery-unavailable'))) ",
+        ).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+        let (unavailable_status, unavailable_body) = post_json_as(&app, Some(&auth), &endpoint, unavailable_request).await;
+        assert_eq!(unavailable_status, StatusCode::CONFLICT, "an unavailable current profile must block before Start writes: {unavailable_body}");
+        let (after_unavailable_execution, after_unavailable_task, after_unavailable_outbox): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM product_process_execution WHERE repo_id = $1 AND idempotency_key = 'git-discovery-unavailable'), \
+                    (SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem' AND product_process_execution_id IN (SELECT id FROM product_process_execution WHERE idempotency_key = 'git-discovery-unavailable')), \
+                    (SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND payload->>'task_id' IN (SELECT id::text FROM agent_task WHERE product_process_execution_id IN (SELECT id FROM product_process_execution WHERE idempotency_key = 'git-discovery-unavailable'))) ",
+        ).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!((after_unavailable_execution, after_unavailable_task, after_unavailable_outbox),
+            (before_unavailable_execution, before_unavailable_task, before_unavailable_outbox), "an unavailable profile must leave no execution, task, or outbox event");
     }
 
     #[tokio::test]

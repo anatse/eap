@@ -6,10 +6,10 @@
 //! version it started on, and history is never rewritten by an edit.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use common::{Error, Result};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::Digest;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -619,6 +619,19 @@ macro_rules! select_version {
 
 fn db_error(error: sqlx::Error) -> Error {
     Error::Other(error.to_string())
+}
+
+/// The deployment probe's stable dependency hash; catalog readiness and edits use the same inputs.
+#[allow(clippy::indexing_slicing)]
+pub fn verification_hash(deployment: &Value, provider: &Value) -> String {
+    let subject = serde_json::json!({
+        "model_id": deployment["model_id"],
+        "compatibility_profile": deployment["compatibility_profile"],
+        "base_url": provider["base_url"],
+        "secret_ref": provider["secret_ref"],
+    });
+    let digest = sha2::Sha256::digest(subject.to_string().as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl PostgresModelCatalogRepository {

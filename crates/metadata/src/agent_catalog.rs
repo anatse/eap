@@ -2,15 +2,105 @@
 //! Selection uses agent_controller_core::DispatchCatalog; admission facts are
 //! supplied by the existing deployment verification and role admission stores.
 
-use crate::{CatalogEntity, CatalogKind};
+use crate::{CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository};
 use agent_controller_core::{
-    AgentProfile, DispatchCatalog, IsolationClass, HistoryProfile, ModelDeployment,
+    AgentProfile, DispatchCatalog, DispatchError, DispatchRequest, DispatchSelection, IsolationClass, HistoryProfile, ModelDeployment,
     ProfileAssignment, ProfileAssignmentEffect, ProfileAssignmentScope, ProfileRole,
-    ProfileRuntime, SecretRef, SkillProfile,
+    ProfileRuntime, SecretRef, SkillProfile, TaskRequirements,
 };
+use common::{Error, RepoId, Result};
+use sqlx::PgPool;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
+
+/// Loads the same current organization catalog used by the controller feed for one repository.
+/// Product-process Start uses this snapshot to resolve an immutable profile binding before it
+/// writes execution/task/outbox rows.
+pub async fn current_dispatch_catalog(pool: &PgPool, repo_id: RepoId) -> Result<(Option<Uuid>, DispatchCatalog)> {
+    let org_id: Option<Uuid> = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1")
+        .bind(repo_id.as_uuid())
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to resolve repository organization for agent catalog: {error}")))?
+        .flatten();
+    let Some(org_id) = org_id else {
+        return Ok((None, DispatchCatalog::default()));
+    };
+    let repository = PostgresModelCatalogRepository::new(pool.clone());
+    let entities = repository.list(Some(org_id), None).await?;
+    let entities = expand_subtree_assignments(pool, entities).await?;
+    let ready = ready_deployments(pool, &entities).await?;
+    let catalog = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &ready);
+    Ok((Some(org_id), catalog))
+}
+
+/// Selects one binding through the controller's own profile/runtime/assignment rules.
+pub fn resolve_current_profile(
+    catalog: &DispatchCatalog,
+    profile_id: &str,
+    profile_version: Option<u32>,
+    repo_id: RepoId,
+    org_id: Option<Uuid>,
+) -> std::result::Result<DispatchSelection, DispatchError> {
+    catalog.for_profile(profile_id, profile_version).dispatch(&DispatchRequest {
+        repo_id: repo_id.to_string(),
+        organization_id: org_id.map(|id| id.to_string()),
+        role: ProfileRole::Explore,
+        requirements: TaskRequirements {
+            required_capabilities: vec!["explore".to_owned()],
+            optional_capabilities: Vec::new(),
+            minimum_isolation: IsolationClass::Standard,
+        },
+        in_flight: Default::default(),
+    })
+}
+
+pub async fn expand_subtree_assignments(pool: &PgPool, entities: Vec<CatalogEntity>) -> Result<Vec<CatalogEntity>> {
+    let mut roots = Vec::new();
+    for entity in entities.iter().filter(|entity| entity.kind == CatalogKind::Assignment && entity.body["scope"]["kind"] == "subtree") {
+        let root = entity.body["scope"]["id"].as_str().and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or_else(|| Error::Other("agent profile assignment has an invalid subtree scope id".into()))?;
+        roots.push(root);
+    }
+    let descendants: Vec<(Uuid, Uuid)> = if roots.is_empty() { Vec::new() } else {
+        sqlx::query_as(
+            "SELECT root.id, descendant.id FROM organization root JOIN organization descendant ON descendant.path <@ root.path WHERE root.id = ANY($1) ORDER BY root.id, nlevel(descendant.path), descendant.path",
+        ).bind(&roots).fetch_all(pool).await
+            .map_err(|error| Error::Other(format!("failed to expand profile assignment scopes: {error}")))?
+    };
+    let mut expanded = Vec::with_capacity(entities.len());
+    for entity in entities {
+        if entity.kind != CatalogKind::Assignment || entity.body["scope"]["kind"] != "subtree" {
+            expanded.push(entity);
+            continue;
+        }
+        let root = entity.body["scope"]["id"].as_str().and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or_else(|| Error::Other("agent profile assignment has an invalid subtree scope id".into()))?;
+        for (_, org_id) in descendants.iter().filter(|(candidate, _)| *candidate == root) {
+            let mut assignment = entity.clone();
+            assignment.body["scope"] = serde_json::json!({ "kind": "organization", "id": org_id });
+            expanded.push(assignment);
+        }
+    }
+    Ok(expanded)
+}
+
+pub async fn ready_deployments(pool: &PgPool, entities: &[CatalogEntity]) -> Result<HashSet<Uuid>> {
+    let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT entity_id, config_hash, usage_confirmed FROM catalog_verification WHERE ok OR accepted_by IS NOT NULL",
+    ).fetch_all(pool).await.map_err(|error| Error::Other(format!("failed to load deployment verification for agent catalog: {error}")))?;
+    let mut ready = HashSet::new();
+    for deployment in entities.iter().filter(|entity| entity.kind == CatalogKind::Deployment) {
+        let Some(provider) = entities.iter().find(|entity| entity.kind == CatalogKind::Provider && entity.org_id == deployment.org_id && entity.slug == deployment.body["provider"].as_str().unwrap_or_default()) else { continue };
+        let config_hash = crate::model_catalog::verification_hash(&deployment.body, &provider.body);
+        let requires_usage = deployment.body.get("token_limit").and_then(Value::as_i64).is_some();
+        if rows.iter().any(|(id, hash, usage_confirmed)| *id == deployment.id && *hash == config_hash && (!requires_usage || *usage_confirmed)) {
+            ready.insert(deployment.id);
+        }
+    }
+    Ok(ready)
+}
 
 fn text(body: &Value, key: &str) -> String {
     body.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()

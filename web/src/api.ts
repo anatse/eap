@@ -2939,10 +2939,11 @@ export interface ProductProcessExecution {
   revision: number;
   started_by: string;
   created_at: string;
-  conversation_session_id: string | null;
   git_source_sha: string | null;
   git_change_slug: string | null;
   explore_task_id: string | null;
+  resolved_profile_id: string | null;
+  resolved_profile_version: number | null;
   discovery_results: ProductProcessDiscoveryResult[];
   delivery_stages: ProductProcessDeliveryStage[];
   history: { event_type: string; from_status: string; to_status: string; reason: string; actor_subject: string; created_at: string }[];
