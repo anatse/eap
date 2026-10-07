@@ -3738,9 +3738,16 @@ fn task_logs_slice(logs: &str, task_id: &str) -> String {
 /// declared task from the validation Job's own combined log text
 /// (REQ-RBT-002/REQ-RBT-005) -- additive to, never replacing, the single
 /// aggregate `agent/validate` Check Run `run_validation_with_commands`
-/// already writes. Skipped for the synthetic `legacy-verify` task
-/// (`.platform/verify.yaml` has no per-task identity to persist
-/// against) and for an empty command list.
+/// already writes.
+///
+/// `repository-native-build-tasks` 3.1/REQ-RBT-006: the synthetic
+/// `legacy-verify` task (what a repository with only `.platform/
+/// verify.yaml` resolves to, `resolve_validation_commands`'s own
+/// fallback) is persisted through this exact same path, not a second,
+/// legacy-specific one -- "он преобразуется в одну задачу и получает
+/// тот же структурированный результат", not a divergent executor for
+/// the old format. Its id is deterministic and stable across runs
+/// (`"legacy-verify"`), same contract any other declared task id gives.
 #[allow(clippy::too_many_arguments)]
 async fn persist_validation_task_results(
     check_runs: &dyn metadata::CheckRunRepository,
@@ -3752,9 +3759,6 @@ async fn persist_validation_task_results(
     job_started_at: chrono::DateTime<chrono::Utc>,
     job_finished_at: chrono::DateTime<chrono::Utc>,
 ) {
-    if commands.iter().any(|command| command.task_type == "legacy") {
-        return;
-    }
     let markers = parse_task_result_markers(logs);
     let at_timestamp = |ts: Option<i64>, fallback: chrono::DateTime<chrono::Utc>| {
         ts.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0)).unwrap_or(fallback)
@@ -4116,8 +4120,12 @@ tasks:
         assert!(package_run[0].details["logs"].as_str().unwrap().contains("skipped"));
     }
 
+    /// `repository-native-build-tasks` 3.1/REQ-RBT-006: a repository with
+    /// only `.platform/verify.yaml` gets the exact same structured,
+    /// persisted result a declared task would -- not a second,
+    /// legacy-only code path, and not silently skipped.
     #[tokio::test]
-    async fn persist_validation_task_results_skips_the_synthetic_legacy_verify_task() {
+    async fn persist_validation_task_results_persists_the_synthetic_legacy_verify_task_like_any_other() {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = RepoId::generate();
         sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
@@ -4130,11 +4138,16 @@ tasks:
         let check_runs: Arc<dyn CheckRunRepository> = Arc::new(metadata::PostgresCheckRunRepository::new(pool));
         let sha = common::Oid::new("a".repeat(40)).unwrap();
         let commands = vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None }];
-        let now = chrono::Utc::now();
+        let logs = "TASK_RESULT id=legacy-verify type=legacy status=started ts=1000\nverify output\nTASK_RESULT id=legacy-verify type=legacy status=success ts=1001\n";
+        let job_started_at = chrono::DateTime::from_timestamp(1000, 0).unwrap();
+        let job_finished_at = chrono::DateTime::from_timestamp(1001, 0).unwrap();
 
-        persist_validation_task_results(check_runs.as_ref(), repo_id, &sha, "acme/widgets", &commands, "irrelevant", now, now).await;
+        persist_validation_task_results(check_runs.as_ref(), repo_id, &sha, "acme/widgets", &commands, logs, job_started_at, job_finished_at).await;
 
-        assert!(check_runs.list_check_runs_by_context_prefix(repo_id, "build-task/legacy-verify").await.unwrap().is_empty());
+        let legacy_run = check_runs.list_check_runs_by_context_prefix(repo_id, "build-task/legacy-verify").await.unwrap();
+        assert_eq!(legacy_run.len(), 1, "a verify.yaml-only repository must still get a durable, structured result");
+        assert_eq!(legacy_run[0].conclusion, Some(CheckConclusion::Success));
+        assert!(legacy_run[0].details["logs"].as_str().unwrap().contains("verify output"));
     }
 
     #[test]
