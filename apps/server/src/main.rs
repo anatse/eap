@@ -10836,6 +10836,103 @@ rules:
         assert_eq!(oversized, None, "a reservation larger than the whole limit never waits for a window expiry");
     }
 
+    /// model-deployment-token-budget task 2.4, decision 1: while a deployment's quota is on, the model
+    /// key goes only to a run that holds a live admitted reservation on it -- a worker built before
+    /// admission never calls the admit route, so it never has one, and this is what stops it calling
+    /// the provider. A deployment with no quota configured is unaffected (back-compat).
+    #[tokio::test]
+    async fn a_model_key_is_issued_only_to_a_run_with_a_live_admitted_reservation() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let mut state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let blob_root = tempfile::tempdir().unwrap();
+        state.blob_store = Arc::new(storage::OpenDalBlobStore::new(&storage::BlobStoreConfig::Fs { root: blob_root.path().to_string_lossy().to_string() }).unwrap());
+        let controller = authenticated_as(&pool, "admission-key-admin").await;
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(
+            org_id, None, "Admission Key Org",
+            common::OrgSlug::new(format!("admission_key_{}", Uuid::new_v4().simple())).unwrap(),
+        ).await.unwrap();
+        bind_and_invalidate(&state, org_id, "admission-key-admin", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let repo_id = create_repo_in_org(&state, org_id, &format!("admission-key-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state.clone());
+        let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
+        let key = "sk-admission-bound-secret-7788";
+        let (status, _) = put_json_as(&app, Some(&controller), &format!("/orgs/{}/model-catalog-secrets/key-{s}", org_id.as_uuid()), serde_json::json!({"value": key})).await;
+        assert_eq!(status, StatusCode::OK);
+        // Created directly on the catalog repository, like the retry_at test above: the REST route's own
+        // risk-acceptance gate refuses a quota on a deployment model verification has not confirmed, which
+        // this test has no reason to drive through. 2.4's admission-bound key check runs regardless of how
+        // the deployment got its quota.
+        let profile = format!("admission-key-profile-{s}");
+        let runtime = format!("admission-key-runtime-{s}");
+        state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Profile, &profile,
+            &serde_json::json!({"display_name": "Admission key test", "purpose": "test admission-bound key issuance", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60}),
+            "test-admin",
+        ).await.unwrap();
+        state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Provider, &format!("provider-{s}"),
+            &serde_json::json!({"display_name": "p", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1", "secret_ref": {"store": "platform", "name": format!("key-{s}"), "version": 1}, "external": false, "enabled": true}),
+            "test-admin",
+        ).await.unwrap();
+        let deployment = state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Deployment, &format!("dep-{s}"),
+            &serde_json::json!({
+                "provider": format!("provider-{s}"), "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [],
+                "max_concurrency": 1, "enabled": true,
+                "token_limit": 1000, "token_window_seconds": 3600, "max_output_tokens": 500
+            }),
+            "test-admin",
+        ).await.unwrap();
+        state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Runtime, &runtime,
+            &serde_json::json!({"profile_id": profile, "profile_version": 1, "role": "coding", "deployment": format!("dep-{s}"), "priority": 1, "max_concurrency": 1, "enabled": true}),
+            "test-admin",
+        ).await.unwrap();
+        let deployment_entity = deployment.id.to_string();
+        bind_and_invalidate(&state, org_id, "admission-key-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let agent_scope = auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: Some(vec!["get_working_agreement".to_owned()]), agent_run_id: None };
+        let agent_token = auth::pat::create_agent_scoped(&pool, "admission-key-agent", "admission key test agent", None, agent_scope).await.unwrap();
+        let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let (status, created) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs", repo_id.as_uuid()), serde_json::json!({
+            "harness": "managed", "provider": "openai-compatible", "model_id": "m",
+            "profile_id": profile, "profile_version": 1,
+            "deployment_id": deployment_entity, "deployment_version": 1,
+            "model_secret_store": "platform", "model_secret_name": format!("key-{s}"), "model_secret_version": 1
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let run_id = created["id"].as_str().expect("created Agent Run response has its id").to_owned();
+
+        let issue = |auth: String, repo: RepoId, run: String, dep: String| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder().method("POST").uri(format!("/repos/{}/agent-runs/{run}/model-credential", repo.as_uuid())).header("authorization", auth).header("content-type", "application/json").body(Body::from(serde_json::json!({"deployment_id": dep, "deployment_version": 1}).to_string())).unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+            }
+        };
+
+        // Before 2.4's check ever reserves anything for this run, the key must not be issued.
+        let (status, refused) = issue(controller.clone(), repo_id, run_id.clone(), deployment_entity.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "no key before the run has a live admitted reservation: {refused}");
+        assert!(!refused.to_string().contains(key));
+
+        // The real admission route -- the same one 2.1/2.2 put in front of every managed model call.
+        let (status, admitted) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs/{run_id}/model-requests/admit", repo_id.as_uuid()), serde_json::json!({
+            "deployment_catalog_entity_id": deployment_entity, "request_key": "admission-key-request-1", "origin": "coding-edit", "estimated_input_tokens": 100,
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{admitted}");
+        assert_eq!(admitted["send_to_model"], true);
+
+        // Now the run holds a live reservation on this deployment: the key is issued.
+        let (status, issued) = issue(controller.clone(), repo_id, run_id.clone(), deployment_entity.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{issued}");
+        assert_eq!(issued["value"], key);
+    }
+
     /// model-deployment-token-budget task 1.4 (REQ-AOBS-004): the live
     /// deployment budget is organization-readable, combines repositories,
     /// and never presents an unknown report as free capacity.
