@@ -713,6 +713,26 @@ pub struct DispatchCatalog {
 }
 
 impl DispatchCatalog {
+    /// Restricts selection to one profile, retaining the shared dispatch rules.
+    /// An absent version resolves the current version without historical fallback.
+    pub fn for_profile(&self, profile_id: &str, version: Option<u32>) -> Self {
+        let version = version.or_else(|| {
+            self.profiles
+                .iter()
+                .filter(|profile| profile.id == profile_id)
+                .map(|profile| profile.version)
+                .max()
+        });
+        let mut eligible = self.clone();
+        eligible.profiles.retain(|profile| {
+            profile.id == profile_id && Some(profile.version) == version
+        });
+        eligible.runtimes.retain(|runtime| {
+            runtime.profile_id == profile_id && Some(runtime.profile_version) == version
+        });
+        eligible
+    }
+
     pub fn from_json(payload: &[u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(payload)
     }
@@ -1560,6 +1580,28 @@ mod tests {
             in_flight: std::collections::BTreeMap::new(),
         });
         assert_eq!(result.unwrap().deployment.model_id, "coding-model");
+    }
+
+    #[test]
+    fn named_profile_resolution_keeps_exact_pins_and_never_falls_back() {
+        let catalog = DispatchCatalog {
+            profiles: vec![
+                profile("worker", 1, true, IsolationClass::Standard),
+                profile("worker", 2, false, IsolationClass::Standard),
+                profile("other", 3, true, IsolationClass::Standard),
+            ],
+            ..DispatchCatalog::default()
+        };
+        let current = catalog.for_profile("worker", None);
+        assert_eq!(current.profiles.len(), 1);
+        assert_eq!(current.profiles[0].version, 2);
+        assert!(!current.profiles[0].ready);
+        let pinned = catalog.for_profile("worker", Some(1));
+        assert_eq!(pinned.profiles.len(), 1);
+        assert_eq!(pinned.profiles[0].version, 1);
+        assert!(catalog.for_profile("missing", None).profiles.is_empty());
+        assert!(catalog.for_profile("worker", Some(99)).profiles.is_empty());
+        assert_eq!(catalog.profiles.len(), 3);
     }
 
     #[test]

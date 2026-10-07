@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+agent-controller-core = { workspace = true }
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 common = { workspace = true }

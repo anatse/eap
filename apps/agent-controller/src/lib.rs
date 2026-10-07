@@ -1388,12 +1388,10 @@ fn pinned_product_process_profile(skill_tags: &[String]) -> anyhow::Result<Optio
 }
 
 fn catalog_for_task(catalog: &agent_controller_core::DispatchCatalog, skill_tags: &[String]) -> anyhow::Result<agent_controller_core::DispatchCatalog> {
-    let mut eligible = catalog.clone();
     if let Some((profile_id, version)) = pinned_product_process_profile(skill_tags)? {
-        eligible.profiles.retain(|profile| profile.id == profile_id && profile.version == version);
-        eligible.runtimes.retain(|runtime| runtime.profile_id == profile_id && runtime.profile_version == version);
+        return Ok(catalog.for_profile(profile_id, Some(version)));
     }
-    Ok(eligible)
+    Ok(catalog.clone())
 }
 
 #[cfg(test)]
