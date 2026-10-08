@@ -4745,6 +4745,60 @@ mod tests {
         }
     }
 
+    /// agent-images-and-run-journal 1.5 (REQ-ARI-003), through the whole path a Job takes: the catalog the platform serves, the controller's
+    /// dispatch, the Job spec and the manifest. A profile that names an image runs the reference the catalog holds NOW -- an edit of the image
+    /// reaches the next Job, and a stale `image_digest` left in the profile body is not what runs; a profile written before images existed
+    /// still runs its own string; a profile whose image has left the catalog does not run on a copy.
+    #[test]
+    fn a_job_runs_the_reference_of_the_image_its_profile_names_as_the_catalog_holds_it_now() {
+        use metadata::{CatalogEntity, CatalogKind};
+        let org = uuid::Uuid::new_v4();
+        let entity = |kind, slug: &str, version, body: serde_json::Value| CatalogEntity {
+            id: uuid::Uuid::new_v4(), org_id: org, kind, slug: slug.to_owned(), version, body,
+            created_by: "t".into(), changed_by: "t".into(), changed_at: chrono::Utc::now(),
+        };
+        let reference = |digit: &str| format!("harbor.corp/agents/rust@sha256:{}", digit.repeat(64));
+        let catalog_with = |image: Option<(i32, String)>| {
+            let mut entities = vec![
+                entity(CatalogKind::Provider, "ollama", 1, serde_json::json!({"display_name": "o", "kind": "openai-compatible", "base_url": "http://x/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})),
+                entity(CatalogKind::Deployment, "qwen", 1, serde_json::json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true})),
+                entity(CatalogKind::Profile, "named", 1, serde_json::json!({"ready": true, "capabilities": ["explore", "named"], "isolation": "standard", "image": "rust", "image_digest": "stale@sha256:0000", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
+                entity(CatalogKind::Profile, "legacy", 1, serde_json::json!({"ready": true, "capabilities": ["explore", "legacy"], "isolation": "standard", "image_digest": "legacy@sha256:1111", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
+                entity(CatalogKind::Runtime, "named-explore", 1, serde_json::json!({"profile_id": "named", "profile_version": 1, "role": "explore", "deployment": "qwen", "priority": 1, "max_concurrency": 1, "enabled": true})),
+                entity(CatalogKind::Runtime, "legacy-explore", 1, serde_json::json!({"profile_id": "legacy", "profile_version": 1, "role": "explore", "deployment": "qwen", "priority": 1, "max_concurrency": 1, "enabled": true})),
+            ];
+            if let Some((version, reference)) = image {
+                entities.push(entity(CatalogKind::Image, "rust", version, serde_json::json!({"display_name": "Rust", "registry": "corp", "reference": reference, "roles": ["explore"]})));
+            }
+            let ready = entities.iter().filter(|e| e.kind == CatalogKind::Deployment).map(|e| e.id).collect();
+            metadata::agent_catalog::build_catalog(&entities, &std::collections::HashSet::new(), &std::collections::HashSet::new(), &ready)
+        };
+        // What image a Job would start with, asking for the capability that selects the profile.
+        let job_image = |catalog: &agent_controller_core::DispatchCatalog, capability: &str| -> Option<String> {
+            let selection = catalog.dispatch(&agent_controller_core::DispatchRequest {
+                repo_id: "r".into(), organization_id: None, role: agent_controller_core::ProfileRole::Explore,
+                requirements: agent_controller_core::TaskRequirements { required_capabilities: vec![capability.into()], optional_capabilities: vec![], minimum_isolation: agent_controller_core::IsolationClass::Standard },
+                in_flight: std::collections::BTreeMap::new(),
+            }).ok()?;
+            let spec = agent_controller_core::build_job_spec("managed:r:t", &selection.profile_selection()).ok()?;
+            let manifest = serde_json::to_value(job_manifest_for_run(&spec, "secret", "r", "run", "task", "change", &test_worker_config())).unwrap();
+            manifest["spec"]["template"]["spec"]["containers"][0]["image"].as_str().map(str::to_owned)
+        };
+
+        let first = catalog_with(Some((1, reference("a"))));
+        assert_eq!(job_image(&first, "named"), Some(reference("a")), "the Job runs the image's reference, not the profile body's stale string");
+        assert_eq!(job_image(&first, "legacy"), Some("legacy@sha256:1111".to_owned()), "a profile written before images existed still runs");
+
+        // The image is edited -- a new digest, a new image version -- and the profile is not touched: the next Job gets the new reference.
+        let edited = catalog_with(Some((2, reference("b"))));
+        assert_eq!(job_image(&edited, "named"), Some(reference("b")), "an edit of the image reaches the Job");
+
+        // The image left the catalog: the profile is not ready, so nothing runs on a stale copy; the old profile is unaffected.
+        let gone = catalog_with(None);
+        assert_eq!(job_image(&gone, "named"), None);
+        assert_eq!(job_image(&gone, "legacy"), Some("legacy@sha256:1111".to_owned()));
+    }
+
     /// REQ-ACI-016: the Job carries the advisor under the advisor's own key. Its secret reference is not
     /// the executor's, and the run Secret holds both keys side by side, so no one key stands for two models.
     #[test]
