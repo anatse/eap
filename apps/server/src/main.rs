@@ -10320,6 +10320,56 @@ rules:
         assert_ne!(other_org, org);
     }
 
+    /// agent-images-and-run-journal 1.6 (REQ-ARI-004): the catalog the controller polls carries each organization's stack dictionary and, for
+    /// a profile that runs an image, the image's stack tags as `stack:<tag>` capabilities; editing the dictionary changes the ETag, so the
+    /// controller refetches and a tag that became a stack tag is a requirement from the next dispatch.
+    #[tokio::test]
+    async fn the_agent_catalog_carries_the_stack_dictionary_and_the_images_stacks() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Stacks", common::OrgSlug::new(format!("stacks_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-s", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-s").await;
+        let s = Uuid::new_v4().simple().to_string();
+        let org_id = org.as_uuid();
+        let make = |kind: metadata::CatalogKind, slug: String, body: serde_json::Value| {
+            let state = state.clone();
+            async move { state.model_catalog.create(org_id, kind, &slug, &body, "test").await.unwrap(); }
+        };
+        make(metadata::CatalogKind::Registry, format!("reg-{s}"), serde_json::json!({"display_name": "R", "url": "http://127.0.0.1:9", "enabled": true})).await;
+        make(metadata::CatalogKind::Image, format!("img-{s}"), serde_json::json!({"display_name": "I", "registry": format!("reg-{s}"), "reference": format!("127.0.0.1:9/agents/rust@sha256:{}", "ab".repeat(32)), "stack_tags": ["rust"], "tags": ["cargo-cache"], "roles": ["coding"]})).await;
+        make(metadata::CatalogKind::Profile, format!("prof-{s}"), serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": format!("img-{s}"), "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        let app = build_app(state.clone());
+
+        let fetch = || async {
+            let request = Request::builder().method("GET").uri("/agent-catalog").header("authorization", &admin).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let etag = response.headers().get("etag").unwrap().to_str().unwrap().to_owned();
+            let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+            (etag, body)
+        };
+        let (first_tag, catalog) = fetch().await;
+        let dictionary = catalog["stack_dictionaries"][org_id.to_string()].as_array().expect("the organization's dictionary is served").iter().map(|t| t.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert!(dictionary.contains(&"rust".to_owned()) && dictionary.contains(&"kotlin".to_owned()), "{dictionary:?}");
+        let profile = catalog["profiles"].as_array().unwrap().iter().find(|p| p["id"] == format!("prof-{s}").as_str()).unwrap();
+        let capabilities: Vec<&str> = profile["capabilities"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+        assert!(capabilities.contains(&"stack:rust") && capabilities.contains(&"coding"), "the image's stack is a capability of the profile: {capabilities:?}");
+        assert!(!capabilities.contains(&"stack:cargo-cache"), "only stack tags, not the free ones: {capabilities:?}");
+
+        // The administrator adds a tag: the controller's next conditional poll sees a different tag and a longer dictionary.
+        let mut longer = dictionary.clone();
+        longer.push("zig".to_owned());
+        assert_eq!(put_json_as(&app, Some(&admin), &format!("/orgs/{org_id}/stack-tags"), serde_json::json!({"tags": longer})).await.0, StatusCode::OK);
+        let (second_tag, catalog) = fetch().await;
+        assert_ne!(first_tag, second_tag, "editing the dictionary moves the ETag");
+        assert!(catalog["stack_dictionaries"][org_id.to_string()].as_array().unwrap().iter().any(|t| t == "zig"));
+    }
+
     /// agent-run-journal 2.1 (REQ-ARJ-001): the journal setting is off by default with 30 days of retention, any member reads it,
     /// only an administrator changes it, and a retention outside 1..365 is refused.
     #[tokio::test]
@@ -10506,7 +10556,7 @@ rules:
         let etag = etag.expect("an ETag");
         let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let keys: Vec<&str> = document.as_object().unwrap().keys().map(String::as_str).collect();
-        assert!(keys.iter().all(|k| ["profiles", "deployments", "runtimes", "assignments", "processes"].contains(k)), "the body must hold nothing DispatchCatalog denies, got {keys:?}");
+        assert!(keys.iter().all(|k| ["profiles", "deployments", "runtimes", "assignments", "processes", "stack_dictionaries"].contains(k)), "the body must hold nothing DispatchCatalog denies, got {keys:?}");
         let catalog = DispatchCatalog::from_json(&bytes).expect("the controller's own parser must accept the feed");
         let request = || DispatchRequest {
             repo_id: "repo".into(),

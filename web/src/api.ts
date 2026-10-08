@@ -1250,7 +1250,8 @@ export interface AgentTaskInfo {
 
 export interface DispatchWait {
   kind: "scheduled" | "queued";
-  reason: "start_time" | "profile_slot" | "deployment_paused" | "execution_paused" | "token_budget";
+  /// `no_profile_for_stack: <tag>` (REQ-ARI-004): the organization has no image of the task's stack.
+  reason: "start_time" | "profile_slot" | "deployment_paused" | "execution_paused" | "token_budget" | `no_profile_for_stack: ${string}`;
   until?: string;
 }
 

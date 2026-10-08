@@ -711,9 +711,57 @@ pub struct DispatchCatalog {
     /// may reference by `process_ref`.
     #[serde(default)]
     pub processes: Vec<ProcessDefinition>,
+    /// agent-images-and-run-journal D5 (REQ-ARI-004): each organization's dictionary of stack tags (language, stack, framework), by
+    /// organization id. A task tag in its organization's dictionary is a requirement, not a hint.
+    #[serde(default)]
+    pub stack_dictionaries: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+/// A profile's image stack tags travel as capabilities with this prefix (`stack:rust`), so a stack requirement of a task is an ordinary
+/// required capability: the profile that lacks it is excluded, with the reason `missing_capability:stack:<tag>`.
+pub const STACK_CAPABILITY_PREFIX: &str = "stack:";
+
 impl DispatchCatalog {
+    /// Splits a task's tags (REQ-ARI-004): those in the dictionary of the task's organization become required stack capabilities, the
+    /// others stay hints. When the organization is not known, every dictionary counts -- a stack tag is never relaxed into a hint just
+    /// because the lookup failed. A tag in no dictionary (`urgent-fix`) limits nothing.
+    pub fn split_task_tags(&self, organization_id: Option<&str>, tags: &[String]) -> (Vec<String>, Vec<String>) {
+        let in_dictionary = |tag: &str| match organization_id.and_then(|org| self.stack_dictionaries.get(org)) {
+            Some(dictionary) => dictionary.iter().any(|known| known == tag),
+            None if organization_id.is_some() => false,
+            None => self.stack_dictionaries.values().any(|dictionary| dictionary.iter().any(|known| known == tag)),
+        };
+        let (mut stacks, mut hints) = (Vec::new(), Vec::new());
+        for tag in tags {
+            if in_dictionary(tag) {
+                let capability = format!("{STACK_CAPABILITY_PREFIX}{tag}");
+                if !stacks.contains(&capability) {
+                    stacks.push(capability);
+                }
+            } else {
+                hints.push(tag.clone());
+            }
+        }
+        (stacks, hints)
+    }
+
+    /// The first required stack for which no profile of this role, assigned to this repository and ready, carries the stack -- the case
+    /// that is not a matter of waiting for a free slot but of the organization having no image of that stack. `None` when every
+    /// required stack exists somewhere (a different reason then keeps the task back).
+    pub fn missing_stack(&self, request: &DispatchRequest) -> Option<String> {
+        request.requirements.required_capabilities.iter().filter_map(|capability| capability.strip_prefix(STACK_CAPABILITY_PREFIX)).find(|stack| {
+            let wanted = format!("{STACK_CAPABILITY_PREFIX}{stack}");
+            !self.runtimes.iter().any(|runtime| {
+                runtime.role == request.role
+                    && self.assignment_allows(runtime, request)
+                    && self.profiles.iter().any(|profile| {
+                        profile.id == runtime.profile_id && profile.version == runtime.profile_version && profile.ready && profile.capabilities.contains(&wanted)
+                    })
+                    && self.deployments.iter().any(|deployment| deployment.id == runtime.deployment_id && deployment.version == runtime.deployment_version && deployment.ready)
+            })
+        }).map(str::to_owned)
+    }
+
     /// Restricts selection to one profile, retaining the shared dispatch rules.
     /// An absent version resolves the current version without historical fallback.
     pub fn for_profile(&self, profile_id: &str, version: Option<u32>) -> Self {
@@ -1530,6 +1578,7 @@ mod tests {
     #[test]
     fn dispatch_requires_assignment_and_capacity_ready_model_deployment() {
         let catalog = DispatchCatalog {
+            stack_dictionaries: Default::default(),
             processes: Vec::new(),
             profiles: vec![profile("coding", 1, true, IsolationClass::Standard)],
             deployments: vec![ModelDeployment {
@@ -1605,9 +1654,82 @@ mod tests {
         assert_eq!(catalog.profiles.len(), 3);
     }
 
+    /// A catalog with one ready model and three coding profiles whose images carry a stack each; `node` has the highest priority, so a
+    /// selection that treated the task's stack as a hint would send everything there.
+    fn stack_catalog() -> DispatchCatalog {
+        let stack_profile = |id: &str, stack: &str| {
+            let mut stacked = profile(id, 1, true, IsolationClass::Standard);
+            stacked.capabilities = vec![format!("{STACK_CAPABILITY_PREFIX}{stack}")];
+            stacked
+        };
+        let runtime = |id: &str, priority: i32| ProfileRuntime { profile_id: id.into(), profile_version: 1, role: ProfileRole::Coding, deployment_id: "model".into(), deployment_version: 1, priority, max_concurrency: 4, allowed_networks: Vec::new() };
+        DispatchCatalog {
+            profiles: vec![stack_profile("node-worker", "node"), stack_profile("java-worker", "java"), stack_profile("rust-worker", "rust")],
+            deployments: vec![ModelDeployment {
+                id: "model".into(), version: 1, provider: "internal".into(), model_id: "m".into(), base_url: "https://models.internal/v1".into(),
+                compatibility_profile: "openai-chat-completions-v1".into(),
+                credential_ref: SecretRef { store: "vault".into(), name: "models/coding".into(), version: None },
+                skills: None, history: None, capabilities: Vec::new(), ready: true, max_concurrency: 8,
+            }],
+            runtimes: vec![runtime("node-worker", 100), runtime("java-worker", 50), runtime("rust-worker", 10)],
+            stack_dictionaries: [("org-1".to_owned(), ["rust", "node", "java", "kotlin"].map(String::from).to_vec())].into(),
+            ..DispatchCatalog::default()
+        }
+    }
+
+    fn dispatch_for(catalog: &DispatchCatalog, organization: Option<&str>, tags: &[&str]) -> (Result<DispatchSelection, DispatchError>, Option<String>) {
+        let tags: Vec<String> = tags.iter().map(|tag| (*tag).to_owned()).collect();
+        let (required_capabilities, optional_capabilities) = catalog.split_task_tags(organization, &tags);
+        let request = DispatchRequest {
+            repo_id: "repo".into(), organization_id: organization.map(str::to_owned), role: ProfileRole::Coding,
+            requirements: TaskRequirements { required_capabilities, optional_capabilities, minimum_isolation: IsolationClass::Standard },
+            in_flight: std::collections::BTreeMap::new(),
+        };
+        (catalog.dispatch(&request), catalog.missing_stack(&request))
+    }
+
+    /// agent-images-and-run-journal 1.6 (REQ-ARI-004): the stack tags of a task are requirements, the others hints.
+    #[test]
+    fn a_stack_tag_of_a_task_is_a_requirement_and_the_other_tags_stay_hints() {
+        let catalog = stack_catalog();
+        // A `rust` task takes the rust profile although a node profile has the greater priority.
+        let (selected, missing) = dispatch_for(&catalog, Some("org-1"), &["rust"]);
+        assert_eq!(selected.unwrap().profile.id, "rust-worker");
+        assert_eq!(missing, None);
+        // Two stacks are both required: nothing carries both, so nothing takes the task, and neither is missing on its own.
+        let (selected, missing) = dispatch_for(&catalog, Some("org-1"), &["rust", "node"]);
+        assert!(matches!(selected, Err(DispatchError::NoEligibleProfile { .. })));
+        assert_eq!(missing, None, "each stack exists in some profile: this is not a missing stack");
+        // `kotlin` is in the dictionary and no profile carries it: the task is not given to `java`, and the missing stack is named.
+        let (selected, missing) = dispatch_for(&catalog, Some("org-1"), &["kotlin"]);
+        let Err(DispatchError::NoEligibleProfile { excluded }) = selected else { panic!("a kotlin task must not be dispatched") };
+        assert!(excluded.iter().all(|reason| reason.contains("missing_capability:stack:kotlin")), "{excluded:?}");
+        assert_eq!(missing.as_deref(), Some("kotlin"));
+        // A tag the dictionary does not know limits nothing: the first profile by priority takes the task, the tag is an unmet hint.
+        let (selected, missing) = dispatch_for(&catalog, Some("org-1"), &["urgent-fix"]);
+        let selected = selected.unwrap();
+        assert_eq!((selected.profile.id.as_str(), selected.unmatched_optional_capabilities.as_slice(), missing), ("node-worker", ["urgent-fix".to_owned()].as_slice(), None));
+        // A task with no tags is selected as before.
+        assert_eq!(dispatch_for(&catalog, Some("org-1"), &[]).0.unwrap().profile.id, "node-worker");
+    }
+
+    /// The dictionary is the organization's own. Another organization's `rust` is a hint; when the organization is not known, a tag in any
+    /// dictionary still counts as a requirement rather than being relaxed into a hint by a failed lookup.
+    #[test]
+    fn the_dictionary_is_per_organization_and_an_unknown_organization_does_not_relax_it() {
+        let mut catalog = stack_catalog();
+        catalog.stack_dictionaries.insert("org-2".to_owned(), vec!["go".to_owned()]);
+        let tags = ["rust".to_owned(), "go".to_owned()];
+        assert_eq!(catalog.split_task_tags(Some("org-2"), &tags), (vec!["stack:go".to_owned()], vec!["rust".to_owned()]));
+        assert_eq!(catalog.split_task_tags(Some("org-3"), &tags), (Vec::<String>::new(), tags.to_vec()), "an organization with no dictionary has no stack tags");
+        assert_eq!(catalog.split_task_tags(None, &tags), (vec!["stack:rust".to_owned(), "stack:go".to_owned()], Vec::<String>::new()));
+        assert_eq!(dispatch_for(&catalog, None, &["kotlin"]).1.as_deref(), Some("kotlin"));
+    }
+
     #[test]
     fn dispatch_exposes_capacity_and_scope_denials_without_fallback() {
         let mut catalog = DispatchCatalog {
+            stack_dictionaries: Default::default(),
             processes: Vec::new(),
             profiles: vec![profile("coding", 1, true, IsolationClass::Standard)],
             deployments: vec![ModelDeployment {
@@ -1697,6 +1819,7 @@ mod tests {
             capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
         };
         let catalog = DispatchCatalog {
+            stack_dictionaries: Default::default(),
             processes: Vec::new(),
             profiles: vec![profile("coding", 1, true, IsolationClass::Standard), profile("explore", 1, true, IsolationClass::Standard)],
             deployments: vec![deployment("coding-model", "coding-model"), deployment("explore-model", "explore-model")],
@@ -1733,6 +1856,7 @@ mod tests {
         };
         let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
         let catalog = DispatchCatalog {
+            stack_dictionaries: Default::default(),
             processes: Vec::new(),
             profiles: vec![profile("coding", 1, true, IsolationClass::Standard), profile("explore", 1, true, IsolationClass::Standard), profile("propose", 1, true, IsolationClass::Standard)],
             deployments: vec![deployment("coding"), deployment("explore"), deployment("propose")],
@@ -2008,6 +2132,7 @@ mod tests {
             stages: vec![ProcessStage { name: "locate".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() }],
         };
         let catalog = DispatchCatalog {
+            stack_dictionaries: Default::default(),
             profiles: Vec::new(),
             deployments: Vec::new(),
             runtimes: Vec::new(),

@@ -389,6 +389,7 @@
       "run_now": "Run now",
       "queued_line": "Queued: {{reason}}",
       "reasons": {
+        "no_profile_for_stack": "no image of the {{stack}} stack in the organization: register one and a profile on it",
         "profile_slot": "the profile has no free slot",
         "deployment_paused": "the model's limit is reached, waiting for the reset",
         "execution_paused": "the process is paused",

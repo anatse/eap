@@ -562,6 +562,12 @@ function ModelLimitWaitLine({ wait, pending, onContinue }: { wait: ModelLimitWai
 
 /// REQ-STS-005: what an open task waits for. A task with a time ahead says when it starts -- on the viewer's clock and in UTC --
 /// and offers to start it now; a task whose time has come says what holds it in the queue.
+/// The reason a task is queued, in words. `no_profile_for_stack: <tag>` carries its tag, which a fixed key cannot.
+function waitReasonText(t: (key: string, options?: Record<string, unknown>) => string, reason: DispatchWait["reason"]): string {
+  const stack = reason.startsWith("no_profile_for_stack:") ? reason.slice("no_profile_for_stack:".length).trim() : null;
+  return stack !== null ? t("repo_tasks_page.start_time.reasons.no_profile_for_stack", { stack }) : t(`repo_tasks_page.start_time.reasons.${reason}`, { defaultValue: reason });
+}
+
 function DispatchWaitLine({ wait, startNotBefore, pending, onRunNow }: { wait: DispatchWait; startNotBefore?: string; pending: boolean; onRunNow: () => void }) {
   const { t } = useTranslation();
   const at = wait.until ?? startNotBefore;
@@ -580,7 +586,7 @@ function DispatchWaitLine({ wait, startNotBefore, pending, onRunNow }: { wait: D
       ) : (
         <Badge variant="outline" className="gap-1 text-muted-foreground">
           <CircleDashed className="size-3" />
-          {t("repo_tasks_page.start_time.queued_line", { reason: t(`repo_tasks_page.start_time.reasons.${wait.reason}`, wait.reason) })}
+          {t("repo_tasks_page.start_time.queued_line", { reason: waitReasonText(t, wait.reason) })}
         </Badge>
       )}
     </div>

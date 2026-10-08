@@ -211,7 +211,7 @@ pub struct AgentTaskResponse {
 #[derive(Debug, Serialize, Clone)]
 pub struct DispatchWaitResponse {
     pub kind: &'static str,
-    pub reason: &'static str,
+    pub reason: String,
     pub until: Option<DateTime<Utc>>,
 }
 
