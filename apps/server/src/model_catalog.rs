@@ -932,6 +932,129 @@ pub async fn verify_image_route(State(state): State<AppState>, headers: HeaderMa
     Ok(Json(entity.into()))
 }
 
+// ---- finding images in a registry and registering one by choice (REQ-ARI-007) ----
+
+#[derive(Debug, Deserialize)]
+pub struct DiscoverQuery {
+    /// Fewer repositories than the platform's own limit, never more.
+    #[serde(default)]
+    pub max_repositories: Option<usize>,
+    #[serde(default)]
+    pub max_tags: Option<usize>,
+}
+
+/// The most repository names read from a catalog before the filters are applied: a registry with more than this is searched in its first part
+/// and says so.
+const CATALOG_SCAN_LIMIT: usize = 5000;
+
+/// `GET /model-catalog/{id}/discover` -- a LIVE search in the registry with the filters the registry carries: repository patterns (or exact names
+/// when the registry has no catalog API), a regular expression for the tags. Nothing is stored. The answer is bounded (repositories and tags
+/// per repository) and says when it was cut. `Admin` on the organization, like the page that registers images.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn discover_images(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Query(query): Query<DiscoverQuery>) -> Result<Json<Value>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let registry = state.model_catalog.get(id).await.map_err(error_response)?;
+    require_admin(&state, claims, registry.org_id, Some(&registry)).await?;
+    if registry.kind != CatalogKind::Registry {
+        return Err(error_response(Error::NotFound("registry not found".into())));
+    }
+    let body = &registry.body;
+    let base_url = body.get("url").and_then(Value::as_str).unwrap_or_default();
+    let credentials = registry_credentials(&state, registry.org_id, &registry.slug, body).await?;
+    let discovery = body.get("discovery").cloned().unwrap_or(Value::Null);
+    let patterns: Vec<String> = discovery.get("repositories").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let use_catalog = discovery.get("use_catalog_api").and_then(Value::as_bool).unwrap_or(true);
+    let tag_filter = match discovery.get("tag_pattern").and_then(Value::as_str).filter(|pattern| !pattern.is_empty()) {
+        Some(pattern) => Some(regex::Regex::new(pattern).map_err(|e| error_response(Error::InvalidInput(format!("discovery.tag_pattern is not a regular expression: {e}"))))?),
+        None => None,
+    };
+    let limits = crate::oci_registry::SearchLimits::capped(query.max_repositories, query.max_tags);
+    let client = crate::oci_registry::client();
+    let unprocessable = |e: crate::oci_registry::RegistryError| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response();
+
+    let mut truncated = false;
+    let (source, mut names) = if use_catalog {
+        let (scanned, scan_cut) = crate::oci_registry::list_repositories(&client, base_url, credentials.as_ref(), CATALOG_SCAN_LIMIT).await.map_err(unprocessable)?;
+        truncated |= scan_cut;
+        let wanted: Vec<String> = scanned.into_iter().filter(|name| patterns.is_empty() || patterns.iter().any(|pattern| crate::oci_registry::repository_matches(pattern, name))).collect();
+        ("catalog", wanted)
+    } else {
+        // No catalog to ask: the names are the registry's own list, exact.
+        ("names", patterns.clone())
+    };
+    names.sort();
+    names.dedup();
+    if names.len() > limits.max_repositories {
+        names.truncate(limits.max_repositories);
+        truncated = true;
+    }
+    let mut repositories = Vec::new();
+    for name in names {
+        match crate::oci_registry::list_tags(&client, base_url, &name, credentials.as_ref(), limits.max_tags_per_repository).await {
+            Ok((tags, tags_cut)) => {
+                let tags: Vec<String> = tags.into_iter().filter(|tag| tag_filter.as_ref().is_none_or(|filter| filter.is_match(tag))).collect();
+                truncated |= tags_cut;
+                if !tags.is_empty() {
+                    repositories.push(serde_json::json!({"name": name, "tags": tags, "tags_truncated": tags_cut}));
+                }
+            }
+            // One repository that cannot be read (it was removed since the catalog was read, or is not there at all) does not hide the others.
+            Err(error) => repositories.push(serde_json::json!({"name": name, "tags": [], "tags_truncated": false, "error": error.to_string()})),
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "registry": registry.slug, "source": source, "repositories": repositories, "truncated": truncated,
+        "limits": {"max_repositories": limits.max_repositories, "max_tags": limits.max_tags_per_repository},
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterImageRequest {
+    pub registry: String,
+    pub repository: String,
+    pub tag: String,
+    pub slug: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub stack_tags: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub roles: Vec<String>,
+}
+
+/// `POST /orgs/{id}/agent-images/register` -- registers the image a person chose from a search (REQ-ARI-007): the SERVER asks the registry which
+/// digest the tag points at now and registers THAT digest; the tag is kept as `source_tag` for information only. Nothing keeps the tag
+/// afterwards, so moving it in the registry does not change what a profile runs. `Admin` on the organization.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn register_image(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>, Json(request): Json<RegisterImageRequest>) -> Result<(StatusCode, Json<EntityResponse>), Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let claims = require_admin(&state, claims, org_id, None).await?;
+    let registries = state.model_catalog.list(Some(org_id), Some(CatalogKind::Registry)).await.map_err(error_response)?;
+    let registry = registries.iter().find(|entity| entity.slug == request.registry)
+        .ok_or_else(|| error_response(Error::InvalidInput(format!("registry {} does not exist in this organization", request.registry))))?;
+    let base_url = registry.body.get("url").and_then(Value::as_str).unwrap_or_default();
+    let host = metadata::model_catalog::registry_host(base_url).map_err(error_response)?;
+    let credentials = registry_credentials(&state, org_id, &registry.slug, &registry.body).await?;
+    let digest = crate::oci_registry::head_manifest(&crate::oci_registry::client(), base_url, &request.repository, &request.tag, credentials.as_ref())
+        .await
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response())?;
+    let body = serde_json::json!({
+        "display_name": request.display_name, "description": request.description, "registry": request.registry,
+        "reference": format!("{host}/{}@{digest}", request.repository), "source_tag": request.tag,
+        "stack_tags": request.stack_tags, "tags": request.tags, "roles": request.roles,
+    });
+    // From here it is the same road as an image typed by hand with its digest: the registry is asked about the digest, the shape and the
+    // dictionary are checked, and the entity is written.
+    let verified = verified_image_body(&state, org_id, &body, None).await?;
+    let entity = state.model_catalog.create(org_id, CatalogKind::Image, &request.slug, &verified, &claims.subject).await.map_err(error_response)?;
+    record(&state, org_id, Some(&entity), "created", &claims.subject).await;
+    Ok((StatusCode::CREATED, Json(entity.into())))
+}
+
 // ---- verification before enabling (REQ-MPA-005) -----------------------------
 
 /// What the probe depends on. Enabling or disabling does not change it; editing
