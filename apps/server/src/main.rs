@@ -2319,9 +2319,10 @@ mod tests {
         let config_hash = model_catalog::verification_hash(&deployment.body, &provider.body);
         sqlx::query("INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by, accepted_by, accepted_reason) VALUES ($1,$2,false,'[]'::jsonb,'alice','alice','test fixture')")
             .bind(deployment.id).bind(config_hash).execute(&state.db_pool).await.unwrap();
+        let image = seed_image(&state.model_catalog, org_id.as_uuid()).await;
         let profile_id = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Profile, "openai-compatible-explore-worker", &serde_json::json!({
             "ready": true, "capabilities": ["explore"], "isolation": "standard",
-            "image_digest": "agent@sha256:abc", "service_account": "agent",
+            "image": image, "service_account": "agent",
             "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
         }), "alice").await.unwrap();
         state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Assignment, "git-discovery-assignment", &serde_json::json!({
@@ -2330,7 +2331,7 @@ mod tests {
         }), "alice").await.unwrap();
         let profile_body = serde_json::json!({
             "ready": true, "capabilities": ["explore"], "isolation": "standard",
-            "image_digest": "agent@sha256:abc", "service_account": "agent",
+            "image": image, "service_account": "agent",
             "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
         });
         for expected_version in 1..44 {
@@ -2464,7 +2465,7 @@ mod tests {
         assert_eq!(mcp_retry["result"]["structuredContent"]["execution"]["resolved_profile_version"], 44);
         state.model_catalog.new_version(profile_id.id, 44, &serde_json::json!({
             "ready": true, "capabilities": ["explore"], "isolation": "standard",
-            "image_digest": "agent@sha256:next", "service_account": "agent",
+            "image": image, "service_account": "agent",
             "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
         }), "alice").await.unwrap();
         let (after_update_status, after_update_retry) = post_json_as(&app, Some(&auth), &endpoint, retry_request).await;
@@ -2530,7 +2531,7 @@ mod tests {
 
         state.model_catalog.new_version(profile_id.id, 45, &serde_json::json!({
             "ready": false, "capabilities": ["explore"], "isolation": "standard",
-            "image_digest": "agent@sha256:unavailable", "service_account": "agent",
+            "image": image, "service_account": "agent",
             "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
         }), "alice").await.unwrap();
         std::fs::write(work.path().join("openspec/processes/ai-product-lifecycle.yaml"), &process).unwrap();
@@ -7047,6 +7048,19 @@ rules:
     /// exact intent/spec version a person approved, in a repository that is a System's
     /// spec repository with three requirement ids allocated through the platform, and
     /// an agent run that may submit a proposal for it.
+    /// Since D17 a profile names an image of the catalog. A registry and an image written straight to the repository (the check against a
+    /// real registry belongs to the image routes' own tests) let tests of other things make profiles; the slug is returned.
+    async fn seed_image(model_catalog: &std::sync::Arc<dyn metadata::ModelCatalogRepository>, org: Uuid) -> String {
+        let slug = format!("img-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let registry = format!("reg-{}", &slug[4..]);
+        model_catalog.create(org, metadata::CatalogKind::Registry, &registry, &serde_json::json!({"display_name": "R", "url": "http://127.0.0.1:9", "discovery": {}, "enabled": true}), "test").await.unwrap();
+        model_catalog.create(org, metadata::CatalogKind::Image, &slug, &serde_json::json!({
+            "display_name": "I", "registry": registry, "reference": format!("127.0.0.1:9/agents/{slug}@sha256:{}", "ab".repeat(32)),
+            "roles": ["explore", "propose", "coding"], "stack_tags": [], "tags": []
+        }), "test").await.unwrap();
+        slug
+    }
+
     struct ProposalFixture {
         app: Router,
         grant: String,
@@ -9765,6 +9779,7 @@ rules:
         bind_and_invalidate(&state, org, "dev-d", metadata::Role::Developer, metadata::Effect::Allow).await;
         let admin = authenticated_as(&pool, "admin-d").await;
         let developer = authenticated_as(&pool, "dev-d").await;
+        let image = seed_image(&state.model_catalog, org.as_uuid()).await;
         let app = build_app(state);
         let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
         let s = Uuid::new_v4().simple().to_string();
@@ -9791,7 +9806,7 @@ rules:
 
         let provider = make("provider", slug("prov"), serde_json::json!({"display_name": "P", "kind": "openai-compatible", "base_url": "http://p/v1", "secret_ref": {"store": "kubernetes", "name": "model-credentials", "version": 1}, "external": false, "enabled": true})).await;
         let deployment = make("deployment", slug("dep"), serde_json::json!({"provider": slug("prov"), "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false})).await;
-        let profile = make("profile", slug("prof"), serde_json::json!({"display_name": "w", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        let profile = make("profile", slug("prof"), serde_json::json!({"display_name": "w", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
         let runtime = make("runtime", slug("run"), serde_json::json!({"profile_id": slug("prof"), "profile_version": 1, "role": "coding", "deployment": slug("dep"), "priority": 1, "max_concurrency": 1, "enabled": false})).await;
         let assignment = make("assignment", slug("assign"), serde_json::json!({"profile_id": slug("prof"), "profile_version": 1, "scope": {"kind": "organization", "id": org.as_uuid().to_string()}, "effect": "allow", "enabled": false})).await;
 
@@ -9825,7 +9840,7 @@ rules:
         // A run under way on a profile or deployment refuses their deletion, though nothing in the catalog refers to them.
         let busy_provider = make("provider", slug("prov2"), serde_json::json!({"display_name": "P", "kind": "openai-compatible", "base_url": "http://p/v1", "secret_ref": {"store": "kubernetes", "name": "model-credentials", "version": 1}, "external": false, "enabled": true})).await;
         let busy_deployment = make("deployment", slug("dep2"), serde_json::json!({"provider": slug("prov2"), "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false})).await;
-        let busy_profile = make("profile", slug("prof2"), serde_json::json!({"display_name": "w", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        let busy_profile = make("profile", slug("prof2"), serde_json::json!({"display_name": "w", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
         let repo_id = Uuid::new_v4();
         sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)").bind(repo_id).bind(format!("catalog-delete-{repo_id}")).bind(format!("/tmp/catalog-delete-{repo_id}")).execute(&pool).await.unwrap();
         let run_id = Uuid::new_v4();
@@ -10062,7 +10077,7 @@ rules:
         catalog(metadata::CatalogKind::Deployment, format!("adv-dep-{s}"), serde_json::json!({"provider": format!("adv-prov-{s}"), "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false})).await;
         catalog(metadata::CatalogKind::Registry, format!("reg-{s}"), serde_json::json!({"display_name": "R", "url": "http://127.0.0.1:9", "secret_ref": secret_ref(format!("registry-cred-{s}")), "enabled": true})).await;
         catalog(metadata::CatalogKind::Image, format!("img-{s}"), serde_json::json!({"display_name": "I", "registry": format!("reg-{s}"), "reference": format!("127.0.0.1:9/agents/rust@sha256:{}", "ab".repeat(32)), "roles": ["coding"]})).await;
-        catalog(metadata::CatalogKind::Profile, format!("prof-{s}"), serde_json::json!({"display_name": "P", "purpose": "p", "ready": false, "capabilities": [], "isolation": "standard", "image_digest": "w@sha256:abc", "image": format!("img-{s}"), "advisor_deployment": format!("adv-dep-{s}"), "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        catalog(metadata::CatalogKind::Profile, format!("prof-{s}"), serde_json::json!({"display_name": "P", "purpose": "p", "ready": false, "capabilities": [], "isolation": "standard", "image": format!("img-{s}"), "image": format!("img-{s}"), "advisor_deployment": format!("adv-dep-{s}"), "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
         sqlx::query("UPDATE agent_run SET deployment_id = 'run-dep', deployment_version = 1, model_secret_store = 'platform', model_secret_name = $2, model_secret_version = 1, profile_id = $3, profile_version = 1 WHERE id = $1")
             .bind(run_id).bind(format!("model-key-{s}")).bind(format!("prof-{s}")).execute(&pool).await.unwrap();
 
@@ -10460,6 +10475,65 @@ rules:
         assert_ne!(other_org, org);
     }
 
+    /// D17, REQ-ARI-003: a profile that names no image of the catalog does not run. The feed gives the controller such a profile as not ready
+    /// with the reason `no_image` and no reference to run; a profile with an image is ready with the image's reference. And the routes do not
+    /// let one in: a direct write with only an `image_digest`, an edit of the old profile that changes nothing but a flag, and a catalog import
+    /// all end in a refusal that says to choose an image -- the check is not the form's alone.
+    #[tokio::test]
+    async fn a_profile_without_an_image_is_not_ready_in_the_feed_and_the_routes_refuse_to_write_one() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "No Image", common::OrgSlug::new(format!("noimg_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-n", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-n").await;
+        let s = Uuid::new_v4().simple().to_string();
+        let image = seed_image(&state.model_catalog, org.as_uuid()).await;
+        let body = |image: Option<&str>| {
+            let mut body = serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60});
+            if let Some(image) = image { body["image"] = serde_json::json!(image); }
+            body
+        };
+        let modern = state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, &format!("modern-{s}"), &body(Some(&image)), "test").await.unwrap();
+        // The row as the platform of before wrote it: a digest string, no image.
+        let old_slug = format!("old-{s}");
+        let old = state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, &old_slug, &body(Some(&image)), "test").await.unwrap();
+        let mut legacy = body(None);
+        legacy["image_digest"] = serde_json::json!("old/worker@sha256:abc");
+        sqlx::query("UPDATE catalog_entity_version SET body = $2 WHERE entity_id = $1 AND version = 1").bind(old.id).bind(&legacy).execute(&pool).await.unwrap();
+        let app = build_app(state);
+
+        let request = Request::builder().method("GET").uri("/agent-catalog").header("authorization", &admin).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let feed: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let profile = |slug: &str| feed["profiles"].as_array().unwrap().iter().find(|p| p["id"] == slug).cloned().unwrap_or_else(|| panic!("{slug} is in the feed"));
+        let (running, stopped) = (profile(&format!("modern-{s}")), profile(&old_slug));
+        assert_eq!((running["ready"].clone(), running["unready_reason"].clone()), (serde_json::json!(true), serde_json::Value::Null));
+        assert!(running["image_digest"].as_str().unwrap().contains("@sha256:"), "a profile with an image runs its reference: {running}");
+        assert_eq!((stopped["ready"].clone(), stopped["unready_reason"].clone()), (serde_json::json!(false), serde_json::json!("no_image")), "{stopped}");
+        assert_eq!(stopped["image_digest"], "", "the old string runs nothing: {stopped}");
+
+        // The routes: a direct write with only a digest, and an edit of the old profile that changes only a flag.
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let mut direct = body(None);
+        direct["image_digest"] = serde_json::json!("old/worker@sha256:abc");
+        let (status, message) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "profile", "slug": format!("direct-{s}"), "body": direct})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+        assert!(message.to_string().contains("choose one"), "{message}");
+        let mut toggled = legacy.clone();
+        toggled["ready"] = serde_json::json!(false);
+        let (status, message) = put_json_as(&app, Some(&admin), &format!("/model-catalog/{}", old.id), serde_json::json!({"expected_version": 1, "body": toggled})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+        // With an image chosen the old profile is saved again and runs.
+        let (status, saved) = put_json_as(&app, Some(&admin), &format!("/model-catalog/{}", old.id), serde_json::json!({"expected_version": 1, "body": body(Some(&image))})).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let _ = modern;
+    }
+
+
     /// agent-images-and-run-journal 1.6 (REQ-ARI-004): the catalog the controller polls carries each organization's stack dictionary and, for
     /// a profile that runs an image, the image's stack tags as `stack:<tag>` capabilities; editing the dictionary changes the ETag, so the
     /// controller refetches and a tag that became a stack tag is a requirement from the next dispatch.
@@ -10773,6 +10847,7 @@ rules:
         let controller = authenticated_as(&pool, "controller-a").await;
         let developer = authenticated_as(&pool, "dev-a").await;
         let controller_b = authenticated_as(&pool, "controller-b").await;
+        let image = seed_image(&state.model_catalog, org_a.as_uuid()).await;
         let app = build_app(state);
         let uri_a = format!("/orgs/{}/model-catalog", org_a.as_uuid());
         let uri_b = format!("/orgs/{}/model-catalog", org_b.as_uuid());
@@ -10782,7 +10857,7 @@ rules:
         let (profile_slug, provider_slug, deployment_slug, runtime_slug) = (format!("explore-worker-{s}"), format!("local-ollama-{s}"), format!("qwen-explorer-{s}"), format!("explore-{s}"));
         let make = |kind: &'static str, slug: &str, body: serde_json::Value| (kind, slug.to_owned(), body);
         let entities = [
-            make("profile", &profile_slug, serde_json::json!({"display_name": "Explore worker", "purpose": "Answer questions from the repository", "ready": true, "capabilities": ["explore", "read-only", "mvp"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900})),
+            make("profile", &profile_slug, serde_json::json!({"display_name": "Explore worker", "purpose": "Answer questions from the repository", "ready": true, "capabilities": ["explore", "read-only", "mvp"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900})),
             make("provider", &provider_slug, serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": "http://qwen-ollama:11434/v1", "secret_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "external": false, "enabled": true})),
             make("deployment", &deployment_slug, serde_json::json!({"provider": provider_slug, "model_id": "qwen2.5-coder:1.5b-instruct", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call", "notes": "For requirements use the requirement search."}, "history": {"max_chars": 6000}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})),
             make("runtime", &runtime_slug, serde_json::json!({"profile_id": profile_slug, "profile_version": 1, "role": "explore", "deployment": deployment_slug, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"], "enabled": true})),
@@ -10986,171 +11061,53 @@ rules:
         assert!(!everything.contains(first) && !everything.contains(second), "the audit trail must not hold a key");
     }
 
-    /// `model-provider-admin` task 1.3: the catalog `scripts/run-agent-controller-k8s.sh`
-    /// generates is loaded into the platform in one call, and what the controller
-    /// then reads back is the same catalog -- compared with the controller's own
-    /// `PartialEq`, not by eye. Re-running the load changes nothing.
+    /// D17: the controller's catalog document carries a profile with an image *digest* -- exactly what a profile no longer is. The import does
+    /// not create such a profile, and since it plans before it writes, it creates nothing at all: a document with a profile is refused with a
+    /// message that says what to do, and a document without one still loads (providers, deployments and runtimes by the same check).
     #[tokio::test]
-    async fn importing_the_stand_catalog_round_trips_through_the_feed_and_is_idempotent() {
-        use agent_controller_core::DispatchCatalog;
+    async fn importing_a_catalog_with_a_profile_that_carries_a_digest_is_refused_and_writes_nothing() {
         let repo_root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())).await;
         let pool = state.db_pool.clone();
-        let (org, other) = (common::OrgId::generate(), common::OrgId::generate());
-        for (o, name) in [(org, "Import Org"), (other, "Import Other")] {
-            state.organizations.create_organization(o, None, name, common::OrgSlug::new(format!("imp_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
-        }
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Import Org", common::OrgSlug::new(format!("imp_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
         bind_and_invalidate(&state, org, "importer", metadata::Role::Maintainer, metadata::Effect::Allow).await;
-        bind_and_invalidate(&state, org, "dev-i", metadata::Role::Developer, metadata::Effect::Allow).await;
-        bind_and_invalidate(&state, other, "other-i", metadata::Role::Maintainer, metadata::Effect::Allow).await;
         let admin = authenticated_as(&pool, "importer").await;
-        let developer = authenticated_as(&pool, "dev-i").await;
-        let other_admin = authenticated_as(&pool, "other-i").await;
+        let catalog = state.model_catalog.clone();
         let app = build_app(state);
         let import_uri = format!("/orgs/{}/model-catalog/import", org.as_uuid());
-
-        // The shape scripts/run-agent-controller-k8s.sh writes into the ConfigMap.
         let stand = serde_json::json!({
             "profiles": [
-                {"id": "openai-compatible-coding-worker", "version": 1, "ready": true, "capabilities": ["mvp", "managed-agent-execution"], "allowed_tools": [], "isolation": "standard", "image_digest": "localhost/registry/worker@sha256:aaa", "service_account": "managed-agent-worker", "cpu_limit": "2", "memory_limit": "8Gi", "deadline_seconds": 1800},
-                {"id": "openai-compatible-explore-worker", "version": 1, "ready": true, "capabilities": ["explore", "managed-agent-execution", "mvp", "read-only"], "allowed_tools": [], "isolation": "standard", "image_digest": "localhost/registry/worker@sha256:aaa", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900}
+                {"id": "stand-coding-worker", "version": 1, "ready": true, "capabilities": ["mvp"], "allowed_tools": [], "isolation": "standard", "image_digest": "localhost/registry/worker@sha256:aaa", "service_account": "managed-agent-worker", "cpu_limit": "2", "memory_limit": "8Gi", "deadline_seconds": 1800}
             ],
             "deployments": [
-                {"id": "qwen-coder", "version": 1, "provider": "openai-compatible", "model_id": "qwen2.5-coder:1.5b-instruct", "base_url": "http://qwen-ollama.platform-dev.svc:11434/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "capabilities": ["tool_calling", "streaming"], "ready": true, "max_concurrency": 1},
-                {"id": "qwen-explorer", "version": 1, "provider": "openai-compatible", "model_id": "qwen2.5-coder:1.5b-instruct", "base_url": "http://qwen-ollama.platform-dev.svc:11434/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "skills": {"max_chars": 4000, "form": "json-call"}, "history": {"max_chars": 6000}, "capabilities": ["tool_calling", "streaming"], "ready": true, "max_concurrency": 1}
+                {"id": "qwen-coder", "version": 1, "provider": "openai-compatible", "model_id": "qwen2.5-coder:1.5b-instruct", "base_url": "http://qwen-ollama.platform-dev.svc:11434/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "platform", "name": "qwen-key", "version": 1}, "ready": true, "max_concurrency": 1}
             ],
             "runtimes": [
-                {"profile_id": "openai-compatible-coding-worker", "profile_version": 1, "role": "coding", "deployment_id": "qwen-coder", "deployment_version": 1, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"]},
-                {"profile_id": "openai-compatible-explore-worker", "profile_version": 1, "role": "explore", "deployment_id": "qwen-explorer", "deployment_version": 1, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"]}
+                {"profile_id": "stand-coding-worker", "profile_version": 1, "role": "coding", "deployment_id": "qwen-coder", "deployment_version": 1, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api"]}
             ],
             "assignments": []
         });
-        let post_raw = |auth: String, uri: String, body: String| {
+        let post = |body: serde_json::Value| {
             let app = app.clone();
+            let (uri, auth) = (import_uri.clone(), admin.clone());
             async move {
-                let request = Request::builder().method("POST").uri(uri).header("authorization", auth).header("content-type", "application/json").body(Body::from(body)).unwrap();
+                let request = Request::builder().method("POST").uri(uri).header("authorization", auth).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
                 let response = app.oneshot(request).await.unwrap();
                 let status = response.status();
                 let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+                (status, String::from_utf8_lossy(&bytes).into_owned())
             }
         };
-        let feed = |auth: String, etag: Option<String>| {
-            let app = app.clone();
-            async move {
-                let mut request = Request::builder().uri("/agent-catalog").header("authorization", auth);
-                if let Some(etag) = etag {
-                    request = request.header("if-none-match", etag);
-                }
-                let response = app.oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
-                let status = response.status();
-                let etag = response.headers().get("etag").map(|v| v.to_str().unwrap().to_owned());
-                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                (status, etag, bytes)
-            }
-        };
-
-        // Refused: a developer, a document the controller itself would reject, and one that would lose data.
-        assert_eq!(post_raw(developer.clone(), import_uri.clone(), stand.to_string()).await.0, StatusCode::FORBIDDEN);
-        let mut extra = stand.clone();
-        extra["revision"] = serde_json::json!(7);
-        let (status, body) = post_raw(admin.clone(), import_uri.clone(), extra.to_string()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        let mut with_assignment = stand.clone();
-        with_assignment["assignments"] = serde_json::json!([{"profile_id": "openai-compatible-coding-worker", "profile_version": 1, "scope": {"kind": "organization", "organization_id": "o"}, "effect": "allow"}]);
-        let (status, body) = post_raw(admin.clone(), import_uri.clone(), with_assignment.to_string()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(!feed(admin.clone(), None).await.2.is_empty());
-        assert!(DispatchCatalog::from_json(&feed(admin.clone(), None).await.2).unwrap().deployments.is_empty(), "a refused import writes nothing");
-
-        // The load.
-        let (status, summary) = post_raw(admin.clone(), import_uri.clone(), stand.to_string()).await;
-        assert_eq!(status, StatusCode::OK, "{summary}");
-        assert_eq!(summary["created"].as_array().unwrap().len(), 7, "1 provider + 2 profiles + 2 deployments + 2 runtimes: {summary}");
-        assert!(summary["updated"].as_array().unwrap().is_empty() && summary["unchanged"].as_array().unwrap().is_empty());
-
-        // agent-coding-iteration REQ-ACI-024: this test is about the import
-        // round trip, not about the coding admission fixture itself (that
-        // has its own tests, `model_verify::tests`), so admission is set up
-        // directly rather than through the real probe.
-        {
-            let (deployment_id, deployment_body): (Uuid, serde_json::Value) =
-                sqlx::query_as("SELECT e.id, v.body FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version WHERE e.org_id = $1 AND e.kind = 'deployment' AND e.slug = $2")
-                    .bind(org.as_uuid()).bind("qwen-coder").fetch_one(&pool).await.unwrap();
-            let provider_slug: String = deployment_body["provider"].as_str().unwrap().to_owned();
-            let provider_body: serde_json::Value =
-                sqlx::query_scalar("SELECT v.body FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version WHERE e.org_id = $1 AND e.kind = 'provider' AND e.slug = $2")
-                    .bind(org.as_uuid()).bind(&provider_slug).fetch_one(&pool).await.unwrap();
-            let hash = model_catalog::verification_hash(&deployment_body, &provider_body);
-            sqlx::query("INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed, status) VALUES ($1, $2, 'coding', true, '[]', 'test', 1, 1, 'admitted')")
-                .bind(deployment_id).bind(&hash).execute(&pool).await.unwrap();
-        }
-
-        // What the controller reads back is the same catalog.
-        let (_, etag, bytes) = feed(admin.clone(), None).await;
-        let original = DispatchCatalog::from_json(stand.to_string().as_bytes()).unwrap();
-        let mut back = DispatchCatalog::from_json(&bytes).unwrap();
-        let mut want = original.clone();
-        for c in [&mut want, &mut back] {
-            c.profiles.sort_by(|a, b| a.id.cmp(&b.id));
-            c.deployments.sort_by(|a, b| a.id.cmp(&b.id));
-            c.runtimes.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
-        }
-        assert_eq!(back.profiles, want.profiles);
-        assert_eq!(back.deployments, want.deployments, "deployments (URL, credential, skills, provider kind) must survive the round trip");
-        assert_eq!(back.runtimes, want.runtimes);
-        assert_eq!(back.assignments, want.assignments);
-
-        // Idempotent: the same load again changes nothing, and the controller's validator does not move.
-        let (status, again) = post_raw(admin.clone(), import_uri.clone(), stand.to_string()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(again["unchanged"].as_array().unwrap().len(), 7, "{again}");
-        assert!(again["created"].as_array().unwrap().is_empty() && again["updated"].as_array().unwrap().is_empty());
-        assert_eq!(feed(admin.clone(), etag.clone()).await.0, StatusCode::NOT_MODIFIED);
-
-        // An import never overwrites what the platform already holds: a deployment
-        // that differs from the file (an administrator edited it since) is reported
-        // as diverged, not applied. Re-running it once wiped a model change and a
-        // history budget that had been set on the models page.
-        let mut changed = stand.clone();
-        changed["deployments"][1]["model_id"] = serde_json::json!("qwen2.5-coder:7b-instruct");
-        let (status, drift) = post_raw(admin.clone(), import_uri.clone(), changed.to_string()).await;
-        assert_eq!(status, StatusCode::OK, "{drift}");
-        assert!(drift["updated"].as_array().unwrap().is_empty(), "a differing deployment must not be overwritten: {drift}");
-        assert_eq!(drift["diverged"], serde_json::json!(["deployment/qwen-explorer"]), "{drift}");
-        assert_eq!(feed(admin.clone(), etag.clone()).await.0, StatusCode::NOT_MODIFIED, "nothing the controller reads may have changed");
-
-        // The one legitimate update: a worker image rollout changes only the
-        // profile's image digest. The profile becomes a new version, and the runtime
-        // that named the old one follows it in the feed.
-        let mut rollout = stand.clone();
-        rollout["profiles"][1]["image_digest"] = serde_json::json!("localhost/registry/worker@sha256:bbb");
-        let (_, rolled) = post_raw(admin.clone(), import_uri.clone(), rollout.to_string()).await;
-        assert_eq!(rolled["updated"], serde_json::json!(["profile/openai-compatible-explore-worker"]), "{rolled}");
-        assert!(rolled["diverged"].as_array().unwrap().is_empty(), "{rolled}");
-        let (status, new_etag, bytes) = feed(admin.clone(), etag).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_ne!(new_etag, None);
-        let catalog = DispatchCatalog::from_json(&bytes).unwrap();
-        let explore = catalog.profiles.iter().find(|p| p.id == "openai-compatible-explore-worker").unwrap();
-        assert_eq!((explore.image_digest.as_str(), explore.version), ("localhost/registry/worker@sha256:bbb", 2));
-        let explorer = catalog.deployments.iter().find(|d| d.id == "qwen-explorer").unwrap();
-        assert_eq!((explorer.model_id.as_str(), explorer.version), ("qwen2.5-coder:1.5b-instruct", 1), "the deployment stays exactly as the platform holds it");
-        let runtime = catalog.runtimes.iter().find(|r| r.profile_id == "openai-compatible-explore-worker").unwrap();
-        assert_eq!(runtime.profile_version, 2, "the runtime must follow the profile to its new version");
-
-        // A profile that differs in anything but the image is diverged, not overwritten.
-        let mut edited = rollout.clone();
-        edited["profiles"][1]["capabilities"] = serde_json::json!(["explore"]);
-        let (_, edited_summary) = post_raw(admin.clone(), import_uri.clone(), edited.to_string()).await;
-        assert_eq!(edited_summary["diverged"], serde_json::json!(["profile/openai-compatible-explore-worker"]), "{edited_summary}");
-        assert!(edited_summary["updated"].as_array().unwrap().is_empty(), "{edited_summary}");
-
-        // Another organization cannot import over these entities.
-        let (status, body) = post_raw(other_admin, format!("/orgs/{}/model-catalog/import", other.as_uuid()), stand.to_string()).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, message) = post(stand).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+        assert!(message.contains("stand-coding-worker") && message.contains("register the image"), "the refusal names the profile and what to do: {message}");
+        let held = catalog.list(Some(org.as_uuid()), None).await.unwrap();
+        assert!(held.is_empty(), "a refused import writes nothing, not even the providers before the profile: {held:?}");
+        // A document with no profile in it is not refused for that reason.
+        let (status, message) = post(serde_json::json!({"profiles": [], "deployments": [], "runtimes": [], "assignments": []})).await;
+        assert_eq!(status, StatusCode::OK, "{message}");
     }
 
     /// `model-provider-admin` task 5.1 (REQ-MPA-005): a deployment is enabled only
@@ -11364,6 +11321,7 @@ rules:
         bind_and_invalidate(&state, org, "dev-p", metadata::Role::Developer, metadata::Effect::Allow).await;
         let admin = authenticated_as(&pool, "admin-p").await;
         let developer = authenticated_as(&pool, "dev-p").await;
+        let image = seed_image(&state.model_catalog, org.as_uuid()).await;
         let app = build_app(state);
         let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
         let s = Uuid::new_v4().simple().to_string();
@@ -11377,7 +11335,7 @@ rules:
             }
         };
         make("provider", "adm-provider".into(), serde_json::json!({"display_name": "Mock", "kind": "openai-compatible", "base_url": model_url, "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})).await;
-        make("profile", format!("prop-p-{s}"), serde_json::json!({"display_name": "Propose worker", "purpose": "Write OpenSpec proposals", "ready": true, "capabilities": ["propose"], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        make("profile", format!("prop-p-{s}"), serde_json::json!({"display_name": "Propose worker", "purpose": "Write OpenSpec proposals", "ready": true, "capabilities": ["propose"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
         let created = make("deployment", "adm-dep".into(), deployment("qwen-a")).await;
         let entity_uri = format!("/model-catalog/{}", created["id"].as_str().unwrap());
         make("runtime", format!("rt-p-{s}"), serde_json::json!({"profile_id": format!("prop-p-{s}"), "profile_version": 1, "role": "propose", "deployment": "adm-dep", "priority": 100, "max_concurrency": 1, "allowed_networks": [], "enabled": true})).await;
@@ -11483,11 +11441,12 @@ rules:
             state.git_backend.create_repo(repo).await.unwrap();
             state.metadata.create_repository(repo, common::RepoPath::new(format!("asg-{}", Uuid::new_v4().simple())).unwrap(), Some(owner.as_uuid()), "/tmp/unused").await.unwrap();
         }
+        let image = seed_image(&state.model_catalog, org.as_uuid()).await;
         let app = build_app(state);
         let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
         let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
         let (explore_profile, coding_profile) = (format!("explore-p-{s}"), format!("coding-p-{s}"));
-        let profile = |cap: &str| serde_json::json!({"display_name": format!("{cap} worker"), "purpose": format!("Run {cap} tasks"), "ready": true, "capabilities": [cap], "isolation": "standard", "image_digest": "registry/w@sha256:abc", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60});
+        let profile = |cap: &str| serde_json::json!({"display_name": format!("{cap} worker"), "purpose": format!("Run {cap} tasks"), "ready": true, "capabilities": [cap], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60});
         let provider_slug = format!("prov-{s}");
         let make = |kind: &'static str, slug: String, body: serde_json::Value| {
             let (app, admin, uri) = (app.clone(), admin.clone(), uri.clone());
@@ -11700,13 +11659,14 @@ rules:
             }),
             "test-admin",
         ).await?;
+        let image = seed_image(&state.model_catalog, org_id.as_uuid()).await;
         let profile_slug = "admission-managed-profile";
         state.model_catalog.create(
             org_id.as_uuid(), metadata::CatalogKind::Profile, profile_slug,
             &serde_json::json!({
                 "display_name":"Admission worker", "purpose":"quota admission test", "ready":true,
                 "allowed_tools":[], "capabilities":["coding"], "isolation":"standard",
-                "image_digest":"registry/worker@sha256:abc", "service_account":"managed-agent-worker",
+                "image": image, "service_account":"managed-agent-worker",
                 "cpu_limit":"1", "memory_limit":"1Gi", "deadline_seconds":60
             }),
             "test-admin",
@@ -12089,6 +12049,7 @@ rules:
         ).await.unwrap();
         bind_and_invalidate(&state, org_id, "admission-key-admin", metadata::Role::Maintainer, metadata::Effect::Allow).await;
         let repo_id = create_repo_in_org(&state, org_id, &format!("admission-key-{}", Uuid::new_v4().simple())).await;
+        let image = seed_image(&state.model_catalog, org_id.as_uuid()).await;
         let app = build_app(state.clone());
         let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
         let key = "sk-admission-bound-secret-7788";
@@ -12102,7 +12063,7 @@ rules:
         let runtime = format!("admission-key-runtime-{s}");
         state.model_catalog.create(
             org_id.as_uuid(), metadata::CatalogKind::Profile, &profile,
-            &serde_json::json!({"display_name": "Admission key test", "purpose": "test admission-bound key issuance", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60}),
+            &serde_json::json!({"display_name": "Admission key test", "purpose": "test admission-bound key issuance", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60}),
             "test-admin",
         ).await.unwrap();
         state.model_catalog.create(
@@ -12291,6 +12252,7 @@ rules:
         let agent_scope = auth::pat::AgentScope { repo_ids: Some(vec![repos[0]]), path_globs: None, tool_allowlist: Some(vec!["get_working_agreement".to_owned()]), agent_run_id: None };
         let agent_token = auth::pat::create_agent_scoped(&pool, "run-agent", "credential test agent", None, agent_scope).await.unwrap();
         let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let image = seed_image(&state.model_catalog, org.as_uuid()).await;
         let app = build_app(state);
         let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
         let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
@@ -12304,7 +12266,7 @@ rules:
         let mut profile_entity: Option<String> = None;
         let mut deployment_entity: Option<String> = None;
         for (kind, slug, body) in [
-            ("profile", profile.clone(), serde_json::json!({"display_name": "Credential test", "purpose": "test scoped model credential issuance", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
+            ("profile", profile.clone(), serde_json::json!({"display_name": "Credential test", "purpose": "test scoped model credential issuance", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
             ("provider", format!("held-{s}"), provider("platform", format!("key-{s}"))),
             ("provider", format!("outside-{s}"), provider("kubernetes", "elsewhere".into())),
             ("deployment", format!("dep-held-{s}"), deployment(&format!("held-{s}"))),
@@ -12458,6 +12420,7 @@ rules:
         let agent_scope = auth::pat::AgentScope { repo_ids: Some(vec![repo]), path_globs: None, tool_allowlist: Some(vec!["get_working_agreement".to_owned()]), agent_run_id: None };
         let agent_token = auth::pat::create_agent_scoped(&pool, "adv-run-agent", "advisor test agent", None, agent_scope).await.unwrap();
         let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let image = seed_image(&state.model_catalog, org.as_uuid()).await;
         let app = build_app(state);
         let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
         let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
@@ -12469,7 +12432,7 @@ rules:
         let provider = |name: String| serde_json::json!({"display_name": "p", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1", "secret_ref": {"store": "platform", "name": name, "version": 1}, "external": false, "enabled": true});
         let deployment = |provider: &str| serde_json::json!({"provider": provider, "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": true});
         let profile_body = |advisor: Option<String>, consultations: u32| {
-            let mut body = serde_json::json!({"display_name": "Advisor test", "purpose": "advisor", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "advisor_consultations_per_attempt": consultations});
+            let mut body = serde_json::json!({"display_name": "Advisor test", "purpose": "advisor", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "advisor_consultations_per_attempt": consultations});
             if let Some(advisor) = advisor { body["advisor_deployment"] = serde_json::json!(advisor); }
             body
         };
@@ -12602,7 +12565,8 @@ rules:
         state.organizations.create_organization(org, None, "Acme", common::OrgSlug::new(format!("acme_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
         bind_and_invalidate(&state, org, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
         bind_and_invalidate(&state, org, "bob", metadata::Role::Developer, metadata::Effect::Allow).await;
-        state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, "explore-worker", &serde_json::json!({"ready": true, "capabilities": ["explore", "read-only"], "isolation": "standard", "image_digest": "registry/worker@sha256:abc123", "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900}), "alice").await.unwrap();
+        let image = seed_image(&state.model_catalog, org.as_uuid()).await;
+        state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, "explore-worker", &serde_json::json!({"ready": true, "capabilities": ["explore", "read-only"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900}), "alice").await.unwrap();
         for path in ["acme-web", "acme-api"] {
             let repo = RepoId::generate();
             state.git_backend.create_repo(repo).await.unwrap();

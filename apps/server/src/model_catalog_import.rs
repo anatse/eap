@@ -7,10 +7,9 @@
 //! The load only adds what is missing. An entity the platform already holds is
 //! never overwritten: whatever an administrator has set on the models page
 //! (a model, a history budget, a concurrency limit) outranks the file, and a
-//! difference is reported under `diverged` instead of being applied. The one
-//! exception is a profile whose *image digest* differs: that is how a new worker
-//! image is rolled out, so the profile gets a new version with the new digest and
-//! keeps everything else it already had. Order is providers, profiles,
+//! difference is reported under `diverged` instead of being applied. A document that carries a
+//! profile is refused (D17: a profile runs an image of the catalog, and the document
+//! only has a digest). Order is providers, profiles,
 //! deployments, runtimes, so a re-run after a failure finishes the job.
 
 use crate::{authn, model_catalog::require_admin, state::AppState};
@@ -80,6 +79,11 @@ pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
     if !catalog.assignments.is_empty() {
         return Err("the catalog carries profile assignments, which this import does not hold; refusing to drop them".into());
     }
+    // D17: a profile runs an image of the catalog. The controller's document carries a profile with an image *digest*, which is exactly what
+    // the platform no longer accepts, so the import does not create profiles: the images and the profiles on them are made on the models page.
+    if let Some(profile) = catalog.profiles.first() {
+        return Err(format!("profile {} carries an image digest, not an image of the catalog: register the image and create the profile on the models page, then import the rest", profile.id));
+    }
     let mut planned: Vec<Planned> = Vec::new();
 
     // providers: one per distinct (url, credential)
@@ -111,14 +115,6 @@ pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
             json!({"display_name": candidate, "kind": d.provider, "base_url": d.base_url, "secret_ref": secret, "external": is_external(&d.base_url), "enabled": true}),
         ));
         provider_of.insert(key, candidate);
-    }
-
-    for p in &catalog.profiles {
-        planned.push((
-            CatalogKind::Profile,
-            p.id.clone(),
-            json!({"ready": p.ready, "capabilities": p.capabilities, "allowed_tools": p.allowed_tools, "isolation": serde_json::to_value(p.isolation).map_err(|e| e.to_string())?, "image_digest": p.image_digest, "service_account": p.service_account, "cpu_limit": p.cpu_limit, "memory_limit": p.memory_limit, "deadline_seconds": p.deadline_seconds}),
-        ));
     }
 
     for d in &catalog.deployments {
@@ -172,17 +168,6 @@ pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMa
                 return Err((StatusCode::CONFLICT, format!("{label} already exists in another organization")).into_response());
             }
             Some(found) if found.body == body => summary.unchanged.push(label),
-            Some(found) if kind == CatalogKind::Profile => {
-                let (rolled, differs_elsewhere) = profile_rollout(&found.body, &body);
-                if rolled != found.body {
-                    let entity = state.model_catalog.new_version(found.id, found.version, &rolled, &claims.subject).await.map_err(crate::model_catalog::error_response)?;
-                    crate::model_catalog::record(&state, org_id, Some(&entity), "versioned", &claims.subject).await;
-                    summary.updated.push(label.clone());
-                }
-                if differs_elsewhere {
-                    summary.diverged.push(label);
-                }
-            }
             Some(_) => summary.diverged.push(label),
             None => {
                 crate::model_catalog::require_platform_secret(&state, org_id, kind, &body).await?;
@@ -195,25 +180,6 @@ pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMa
         }
     }
     Ok(Json(summary))
-}
-
-/// What an import may do to a profile that already exists: take the incoming
-/// worker image digest and nothing else. Returns the body to store and whether
-/// the profile also differs from the file in some other field (which is reported,
-/// not applied).
-// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
-#[allow(clippy::indexing_slicing)]
-fn profile_rollout(existing: &Value, incoming: &Value) -> (Value, bool) {
-    let mut rolled = existing.clone();
-    if let Some(digest) = incoming.get("image_digest") {
-        rolled["image_digest"] = digest.clone();
-    }
-    let strip = |body: &Value| {
-        let mut body = body.clone();
-        body["image_digest"] = Value::Null;
-        body
-    };
-    (rolled, strip(existing) != strip(incoming))
 }
 
 /// The catalog being loaded describes deployments that already run. Loading it

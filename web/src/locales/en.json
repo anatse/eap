@@ -1680,7 +1680,7 @@
     "filter_none": "No image matches the filter.",
     "current_gone": "The image {{slug}} chosen earlier is no longer available. Choose another one.",
     "load_error": "The images could not be loaded.",
-    "legacy_image": "This profile still runs the reference {{reference}} from before images existed. Choose an image to replace it."
+    "legacy_image": "This profile has no image and does not run: it still holds the reference {{reference}} from before images existed. Choose an image to make it work again."
   },
   "task_history": {
     "badge": "History",

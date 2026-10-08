@@ -778,8 +778,8 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [profileCapabilities, setProfileCapabilities] = useState(list(body, "capabilities").join(","));
   const [profileTools, setProfileTools] = useState(list(body, "allowed_tools").join(","));
   const [profileIsolation, setProfileIsolation] = useState(text(body, "isolation") || "standard");
-  // REQ-ARI-003: the image is chosen from the organization's images; a reference is never typed here. A profile written before images
-  // existed keeps its old reference until an image is chosen.
+  // REQ-ARI-003 / D17: the image is chosen from the organization's images; a reference is never typed here. A profile written before
+  // images existed has no image and does not run: it is saved again only with an image chosen.
   const [profileImage, setProfileImage] = useState(text(body, "image"));
   const legacyImageDigest = text(body, "image_digest");
   const [profileServiceAccount, setProfileServiceAccount] = useState(text(body, "service_account"));
@@ -888,7 +888,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
       } else if (kind === "skillset") {
         next = buildSkillset(displayName, skillNotes, skillTools);
       } else if (kind === "profile") {
-        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, ...(profileImage ? { image: profileImage } : { image_digest: legacyImageDigest }), service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations), ...(advisorDeployment ? { advisor_deployment: advisorDeployment } : {}), provider_retry_delay_seconds: Number(providerRetryDelay) };
+        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image: profileImage, service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations), ...(advisorDeployment ? { advisor_deployment: advisorDeployment } : {}), provider_retry_delay_seconds: Number(providerRetryDelay) };
       } else {
         const profile = profiles.find((p) => p.slug === profileId);
         next = { profile_id: profileId, profile_version: profile?.version ?? num(body, "profile_version", 1), role, deployment: deploymentSlug, priority: Number(priority), max_concurrency: Number(concurrency), allowed_networks: csv(networks), enabled };
@@ -908,7 +908,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const validTokenBudget = [tokenLimit, tokenWindowSeconds, maxOutputTokens].every((value) => value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) > 0);
   const validSlug = isValidCatalogSlug(slug);
   const slugInvalid = !editing && slug.length > 0 && !validSlug;
-  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && (profileImage !== "" || legacyImageDigest !== ""))) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && validRequestTimeout)) && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && validRequestTimeout)) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>

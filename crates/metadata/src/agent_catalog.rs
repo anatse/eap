@@ -183,7 +183,7 @@ pub fn build_catalog(
     // The stack tags of each image (REQ-ARI-004): a profile that runs the image carries them as `stack:<tag>` capabilities, which is
     // how a task's stack requirement reaches the existing capability check.
     let image_stacks: BTreeMap<(Uuid, &str), Vec<String>> = of(CatalogKind::Image).map(|e| ((e.org_id, e.slug.as_str()), strings(&e.body, "stack_tags"))).collect();
-    // A profile written before images existed names none and keeps its `image_digest` string.
+    // A profile written before images existed names none and is not ready (D17).
     fn image_of(e: &CatalogEntity) -> Option<&str> {
         e.body.get("image").and_then(Value::as_str).filter(|slug| !slug.is_empty())
     }
@@ -192,8 +192,14 @@ pub fn build_catalog(
         .map(|e| AgentProfile {
             id: e.slug.clone(),
             version: e.version as u32,
-            // A profile whose image is gone from the catalog is not ready: it must be seen not to run, not run on a stale copy.
-            ready: flag(&e.body, "ready") && image_of(e).is_none_or(|slug| image_references.contains_key(&(e.org_id, slug))),
+            // A profile that names no image of the catalog, or whose image is gone, is not ready: it must be seen not to run, not run on a
+            // stale copy or on a reference no one chose (D17).
+            ready: flag(&e.body, "ready") && image_of(e).is_some_and(|slug| image_references.contains_key(&(e.org_id, slug))),
+            unready_reason: match image_of(e) {
+                None if flag(&e.body, "ready") => Some("no_image".to_owned()),
+                Some(slug) if flag(&e.body, "ready") && !image_references.contains_key(&(e.org_id, slug)) => Some("image_missing".to_owned()),
+                _ => None,
+            },
             capabilities: {
                 let mut capabilities = strings(&e.body, "capabilities");
                 for tag in image_of(e).and_then(|slug| image_stacks.get(&(e.org_id, slug))).into_iter().flatten() {
@@ -206,10 +212,8 @@ pub fn build_catalog(
             },
             allowed_tools: strings(&e.body, "allowed_tools"),
             isolation: if text(&e.body, "isolation") == "kata" { IsolationClass::Kata } else { IsolationClass::Standard },
-            image_digest: match image_of(e) {
-                Some(slug) => image_references.get(&(e.org_id, slug)).cloned().unwrap_or_default(),
-                None => text(&e.body, "image_digest"),
-            },
+            // Only an image of the catalog gives a Job its reference; a stored `image_digest` string runs nothing any more.
+            image_digest: image_of(e).and_then(|slug| image_references.get(&(e.org_id, slug))).cloned().unwrap_or_default(),
             service_account: text(&e.body, "service_account"),
             cpu_limit: text(&e.body, "cpu_limit"),
             memory_limit: text(&e.body, "memory_limit"),
