@@ -336,5 +336,5 @@ Change [`agent-images-and-run-journal`](changes/agent-images-and-run-journal/pro
 Новые capability `agent-runtime-images` (REQ-ARI-001…005) и `agent-run-journal` (REQ-ARJ-001…006).
 Пользователь 2026-10-08 выбрал: образ собирает и пушит в registry сам пользователь, платформа только
 регистрирует ссылку с digest и проверяет её (I1); журнал пишет полные тексты раундов с маскированием
-секретов (J1). Открыто до реализации (задача 0.1): D3 — образы стенда, которых нет в registry; D5 —
-какие теги задачи обязательны при выборе профиля. См. [design.md](changes/agent-images-and-run-journal/design.md).
+секретов (J1); свой registry в `demo/`, адрес registry не зашит, в проде внешний (D3); обязателен стековый
+тег задачи — по словарю стековых тегов организации (D5). См. [design.md](changes/agent-images-and-run-journal/design.md).
