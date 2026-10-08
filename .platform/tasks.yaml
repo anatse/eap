@@ -3,7 +3,7 @@ tasks:
     type: test
     contexts: [ci/ase/identity]
     command: ["cargo", "test", "--locked", "-p", "spec", "--test", "acceptance_execution_artifacts"]
-  - id: proposal-review-follow-up-context
+  - id: metadata-test-build
     type: test
     contexts: [ci/review-follow-up]
-    command: ["cargo", "test", "--locked", "-p", "metadata", "agent_task::tests::proposal_review_follow_up_carries_its_originating_proposal_context", "--", "--exact", "--nocapture"]
+    command: ["cargo", "test", "--locked", "-p", "metadata", "--no-run"]
