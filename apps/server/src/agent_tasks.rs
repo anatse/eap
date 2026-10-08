@@ -1005,6 +1005,28 @@ pub async fn list_task_attempts(State(state): State<AppState>, headers: HeaderMa
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct HistoryQuery {
+    pub after_seq: Option<i32>,
+    pub limit: Option<i64>,
+}
+
+/// `GET /repos/{id}/tasks/{task_id}/history?after_seq&limit` -- `read` (REQ-ATH-002). The history of the task, all its runs, a page at a time.
+/// Run events carry only the state of the run's journal; the bodies are read through `GET .../agent-runs/{run}/journal`.
+pub async fn get_task_history(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>, Query(query): Query<HistoryQuery>) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    match agentgw::task_history::read_page(state.agent_tasks.as_ref(), task_id, query.after_seq, query.limit).await {
+        Ok(page) => Json(page).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
 /// `GET /repos/{id}/tasks/{task_id}/blocked` -- `read`. What `task_id`
 /// is holding up -- the reverse direction, so a dependency is visible
 /// from both ends (task 1.3's own DoD), not only from the task that

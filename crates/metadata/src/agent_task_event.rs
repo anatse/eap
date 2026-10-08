@@ -30,6 +30,38 @@ pub async fn list(pool: &PgPool, task_id: Uuid, after_seq: i32, limit: i64) -> R
         .map_err(|e| Error::Other(e.to_string()))
 }
 
+/// An event with what its run says about the detailed journal -- the mark the task page needs to say "no journal was written" or to offer
+/// the rounds. Never the journal itself: bodies are read through the run, with the rights to read the run.
+#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
+pub struct TaskHistoryEvent {
+    pub seq: i32,
+    pub kind: String,
+    pub run_id: Option<Uuid>,
+    pub actor: Option<String>,
+    pub data: Value,
+    pub recorded_at: DateTime<Utc>,
+    pub journal_enabled: Option<bool>,
+    pub journal_incomplete: Option<bool>,
+    pub journal_entries: Option<i64>,
+}
+
+/// The history of a task after `after_seq`, oldest first, at most `limit` (1..=500); events of a run carry the state of its journal.
+pub async fn history(pool: &PgPool, task_id: Uuid, after_seq: i32, limit: i64) -> Result<Vec<TaskHistoryEvent>> {
+    sqlx::query_as(
+        "SELECT e.seq, e.kind, e.run_id, e.actor, e.data, e.recorded_at,
+                r.journal_enabled, (r.journal_first_missing_seq IS NOT NULL) AS journal_incomplete,
+                (SELECT count(*) FROM agent_run_journal_entry j WHERE j.run_id = e.run_id) AS journal_entries
+           FROM agent_task_event e LEFT JOIN agent_run r ON r.id = e.run_id
+          WHERE e.task_id = $1 AND e.seq > $2 ORDER BY e.seq LIMIT $3",
+    )
+    .bind(task_id)
+    .bind(after_seq.max(0))
+    .bind(limit.clamp(1, 500))
+    .fetch_all(pool)
+    .await
+    .map_err(|e| Error::Other(e.to_string()))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {

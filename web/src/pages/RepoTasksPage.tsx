@@ -35,6 +35,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StartTimeFields } from "@/components/StartTimeFields";
+import { TaskHistoryBadge } from "@/components/TaskHistory";
 import { Textarea } from "@/components/ui/textarea";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { TASK_KINDS, type TaskKind, taskKind } from "@/lib/taskKind";
@@ -444,6 +445,7 @@ export function RepoTasksPage() {
                     )}
                     <AgentRunBadge repoId={repoId} task={task} run={latestRunByTask.get(task.id)} />
                     {latestRunByTask.has(task.id) && <AttemptsBadge repoId={repoId} taskId={task.id} />}
+                    <TaskHistoryBadge repoId={repoId} taskId={task.id} />
                   </div>
                   {task.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p>}
                   {task.dispatch_wait && (
