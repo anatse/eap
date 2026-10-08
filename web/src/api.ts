@@ -3004,10 +3004,12 @@ export interface ProductProcessDiscoveryResult {
   outcome: "positive" | "negative" | "unknown";
   summary: string;
   reason: string | null;
-  intent_sha: string;
+  intent_sha: string | null;
   spec_sha: string;
   sources: ProductProcessDiscoverySource[];
   recorded_by: string;
+  source_run_id: string | null;
+  visit_number: number | null;
   created_at: string;
 }
 

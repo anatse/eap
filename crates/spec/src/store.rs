@@ -61,7 +61,7 @@ struct ProductProcessExecutionRow {
     resolved_profile_version: Option<i32>,
 }
 type ProductProcessVisitRow = (String, i32, i32, String, Option<String>, String, String, String, Option<String>, DateTime<Utc>);
-type ProductProcessDiscoveryRow = (Uuid, Uuid, String, String, String, String, Option<String>, String, String, serde_json::Value, String, DateTime<Utc>);
+type ProductProcessDiscoveryRow = (Uuid, Uuid, String, String, String, String, Option<String>, Option<String>, String, serde_json::Value, String, Option<Uuid>, Option<i32>, DateTime<Utc>);
 type GitDiscoveryExecutionKeyRow = (Uuid, String, Option<Uuid>, Option<String>, Option<String>, Option<String>, String);
 type GitDiscoverySessionRow = (Uuid, String, String, Option<String>, Option<String>, Option<String>, String);
 
@@ -1238,7 +1238,7 @@ impl SpecStore {
 
     async fn list_product_process_discovery_results(&self, execution_id: Uuid) -> Result<Vec<ProductProcessDiscoveryResult>> {
         let rows: Vec<ProductProcessDiscoveryRow> = sqlx::query_as(
-            "SELECT id, execution_id, stage_id, output, outcome, summary, reason, intent_sha, spec_sha, sources, recorded_by, created_at
+            "SELECT id, execution_id, stage_id, output, outcome, summary, reason, intent_sha, spec_sha, sources, recorded_by, source_run_id, visit_number, created_at
              FROM product_process_discovery_result WHERE execution_id = $1 ORDER BY created_at, id",
         )
         .bind(execution_id)
@@ -1261,7 +1261,9 @@ impl SpecStore {
                     sources: serde_json::from_value(row.9)
                         .map_err(|error| Error::Other(format!("stored Discovery sources are invalid: {error}")))?,
                     recorded_by: row.10,
-                    created_at: row.11,
+                    source_run_id: row.11,
+                    visit_number: row.12,
+                    created_at: row.13,
                 })
             })
             .collect()
@@ -1335,7 +1337,7 @@ impl SpecStore {
             "INSERT INTO product_process_discovery_result
                (id, execution_id, stage_id, output, outcome, summary, reason, intent_sha, spec_sha, sources, recorded_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-             RETURNING id, execution_id, stage_id, output, outcome, summary, reason, intent_sha, spec_sha, sources, recorded_by, created_at",
+             RETURNING id, execution_id, stage_id, output, outcome, summary, reason, intent_sha, spec_sha, sources, recorded_by, source_run_id, visit_number, created_at",
         )
         .bind(id)
         .bind(execution_id)
@@ -1372,8 +1374,143 @@ impl SpecStore {
             spec_sha: row.8,
             sources: serde_json::from_value(row.9).map_err(|error| Error::Other(format!("stored Discovery sources are invalid: {error}")))?,
             recorded_by: row.10,
-            created_at: row.11,
+            source_run_id: row.11,
+            visit_number: row.12,
+            created_at: row.13,
         })
+    }
+
+    /// Accepts the publication made by the Explore run bound to the current
+    /// Git Discovery visit. The transaction makes run ownership, visit state,
+    /// typed evidence, and the next-stage projection one atomic decision.
+    pub async fn accept_git_discovery_run_result(
+        &self,
+        repo_id: RepoId,
+        repository_change_id: Uuid,
+        execution_id: Uuid,
+        task_id: Uuid,
+        run_id: Uuid,
+        summary: &str,
+        sources: &[ProductProcessDiscoverySource],
+        recorded_by: &str,
+    ) -> Result<ProductProcessDiscoveryResult> {
+        let summary = summary.trim();
+        if summary.is_empty() || summary.len() > 4000 || recorded_by.trim().is_empty() || sources.is_empty() {
+            return Err(Error::InvalidInput("a grounded summary, Git source, and actor are required".into()));
+        }
+
+        let mut tx = self.db_pool.begin().await.map_err(|error| Error::Other(format!("failed to begin Git Discovery callback: {error}")))?;
+        if let Some((old_execution_id, old_summary, old_sources, old_visit)) = sqlx::query_as::<_, (Uuid, String, serde_json::Value, i32)>(
+            "SELECT execution_id, summary, sources, visit_number FROM product_process_discovery_result WHERE source_run_id = $1",
+        ).bind(run_id).fetch_optional(&mut *tx).await.map_err(|error| Error::Other(format!("failed to check Git Discovery callback replay: {error}")))? {
+            let requested_sources = serde_json::to_value(sources).map_err(|error| Error::Other(format!("failed to encode Git Discovery sources: {error}")))?;
+            if old_execution_id != execution_id || old_summary != summary || old_sources != requested_sources {
+                return Err(Error::Conflict("Explore run already published a different Discovery result".into()));
+            }
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to finish Git Discovery callback replay: {error}")))?;
+            return self.list_product_process_discovery_results(execution_id).await?
+                .into_iter().find(|result| result.source_run_id == Some(run_id) && result.visit_number == Some(old_visit))
+                .ok_or_else(|| Error::Other("replayed Git Discovery result disappeared".into()));
+        }
+
+        let execution: Option<(Uuid, Uuid, String, String, Option<String>, Option<String>, Option<Uuid>, serde_json::Value)> = sqlx::query_as(
+            "SELECT repo_id, repository_change_id, status, current_stage_id, git_source_sha, git_change_slug, explore_task_id, definition
+               FROM product_process_execution WHERE id = $1 FOR UPDATE",
+        ).bind(execution_id).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to lock Git Discovery execution: {error}")))?;
+        let Some((execution_repo, execution_change, status, stage_id, source_sha, _change_slug, explore_task_id, definition)) = execution else {
+            return Err(Error::NotFound("Git Discovery execution not found".into()));
+        };
+        if execution_repo != repo_id.as_uuid() || execution_change != repository_change_id || status != "active" {
+            return Err(Error::Conflict("Git Discovery execution is outside this callback's active scope".into()));
+        }
+        if explore_task_id != Some(task_id) {
+            return Err(Error::Conflict("Explore task no longer owns the current Git Discovery visit".into()));
+        }
+        let task_execution: Option<Uuid> = sqlx::query_scalar(
+            "SELECT product_process_execution_id FROM agent_task WHERE id = $1 AND repo_id = $2 FOR SHARE",
+        ).bind(task_id).bind(repo_id.as_uuid()).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to verify Git Discovery task ownership: {error}")))?;
+        if task_execution != Some(execution_id) {
+            return Err(Error::NotFound("Explore task is not linked to this Git Discovery execution".into()));
+        }
+        let run_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM agent_run WHERE id = $1 AND repo_id = $2 AND agent_task_id = $3 FOR SHARE",
+        ).bind(run_id).bind(repo_id.as_uuid()).bind(task_id).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to verify Git Discovery Run ownership: {error}")))?;
+        if run_status.as_deref() != Some("running") {
+            return Err(Error::Conflict("only the active Explore Run may complete the current Git Discovery visit".into()));
+        }
+        let Some(source_sha) = source_sha else {
+            return Err(Error::Conflict("Git Discovery execution has no pinned source commit".into()));
+        };
+        if sources.iter().any(|source| !matches!(source, ProductProcessDiscoverySource::GitDocument { sha, .. } if sha == &source_sha)) {
+            return Err(Error::InvalidInput("Git Discovery callback sources must resolve to its pinned commit".into()));
+        }
+
+        let process: crate::ProductProcessDefinition = serde_json::from_value(definition)
+            .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
+        let stage = process.stages.iter().find(|stage| stage.id == stage_id)
+            .ok_or_else(|| Error::Other("current stage is absent from the pinned process definition".into()))?;
+        if stage.track != crate::ProductProcessTrack::Discovery || stage.outputs.len() != 1 {
+            return Err(Error::Conflict("the current Discovery visit must declare exactly one typed output".into()));
+        }
+        let output = stage.outputs[0].clone();
+        let visit: Option<(i32, String, Option<String>)> = sqlx::query_as(
+            "SELECT visit_number, state, source_ref FROM product_process_stage_visit
+              WHERE execution_id = $1 AND stage_id = $2
+              ORDER BY visit_number DESC, event_number DESC LIMIT 1",
+        ).bind(execution_id).bind(&stage_id).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to read current Git Discovery visit: {error}")))?;
+        let Some((visit_number, visit_state, visit_source)) = visit else {
+            return Err(Error::Conflict("Git Discovery has no durable current visit".into()));
+        };
+        if visit_state != "running" || visit_source.as_deref() != Some(source_sha.as_str()) {
+            return Err(Error::Conflict("Git Discovery callback does not belong to the running pinned visit".into()));
+        }
+        let duplicate_visit_result: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM product_process_discovery_result WHERE execution_id = $1 AND stage_id = $2 AND visit_number = $3)",
+        ).bind(execution_id).bind(&stage_id).bind(visit_number).fetch_one(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to check Discovery visit result: {error}")))?;
+        if duplicate_visit_result {
+            return Err(Error::Conflict("the current Git Discovery visit already has a result from another Run".into()));
+        }
+        let available_outputs: Vec<String> = sqlx::query_scalar(
+            "SELECT output FROM product_process_discovery_result WHERE execution_id = $1",
+        ).bind(execution_id).fetch_all(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to check completed Discovery outputs: {error}")))?;
+        let next = process.transitions.iter()
+            .find(|transition| transition.from == stage_id && transition.kind == crate::ProductProcessTransitionKind::Forward && transition.condition == crate::ProductProcessCondition::Always)
+            .and_then(|transition| process.stages.iter().find(|candidate| candidate.id == transition.to))
+            .filter(|candidate| candidate.inputs.iter().all(|input| input == &output || available_outputs.contains(input)))
+            .ok_or_else(|| Error::Conflict("no forward stage is ready from the verified Discovery output".into()))?;
+
+        let sources_json = serde_json::to_value(sources).map_err(|error| Error::Other(format!("failed to encode Git Discovery sources: {error}")))?;
+        let result_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO product_process_discovery_result
+                (id, execution_id, stage_id, output, outcome, summary, reason, intent_sha, spec_sha, sources, recorded_by, source_run_id, visit_number)
+             VALUES ($1,$2,$3,$4,'unknown',$5,NULL,NULL,$6,$7,$8,$9,$10)",
+        ).bind(result_id).bind(execution_id).bind(&stage_id).bind(&output).bind(summary).bind(&source_sha)
+            .bind(&sources_json).bind(recorded_by).bind(run_id).bind(visit_number).execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to persist Git Discovery Run result: {error}")))?;
+        sqlx::query("SELECT record_product_process_stage_visit($1,$2,'succeeded','verified Explore Run result','explore_run',$3)")
+            .bind(execution_id).bind(&stage_id).bind(run_id.to_string()).execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to complete Git Discovery visit: {error}")))?;
+        if next.track == crate::ProductProcessTrack::Delivery && next.gate != crate::ProductProcessGate::None {
+            let gate = serde_json::to_value(next.gate).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_else(|| "human approval".into());
+            sqlx::query("SELECT record_product_process_stage_visit($1,$2,'waiting',$3,'human_gate',$4)")
+                .bind(execution_id).bind(&next.id).bind(format!("waiting for required gate: {gate}"))
+                .bind(gate).execute(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to record the next-stage human gate: {error}")))?;
+        }
+        sqlx::query("UPDATE product_process_execution SET current_stage_id = $2, revision = revision + 1 WHERE id = $1")
+            .bind(execution_id).bind(&next.id).execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to advance Git Discovery stage projection: {error}")))?;
+        tx.commit().await.map_err(|error| Error::Other(format!("failed to commit Git Discovery Run result: {error}")))?;
+        self.list_product_process_discovery_results(execution_id).await?
+            .into_iter().find(|result| result.id == result_id)
+            .ok_or_else(|| Error::Other("saved Git Discovery result disappeared".into()))
     }
 
     /// Reconciles the current product-process projection from one Git tree.

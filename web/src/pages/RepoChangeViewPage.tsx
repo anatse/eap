@@ -184,7 +184,8 @@ export function RepoChangeViewPage() {
             <div className="flex flex-wrap items-center gap-2"><Badge variant={result.outcome === "negative" ? "destructive" : "secondary"}>Discovery · {result.outcome}</Badge><span>{result.stage_id} · {result.output}</span></div>
             <p className="mt-2">{result.summary}</p>
             {result.reason && <p className="text-muted-foreground">Причина: {result.reason}</p>}
-            <p className="mt-2 break-all text-xs text-muted-foreground">Intent {result.intent_sha} · Spec {result.spec_sha}</p>
+            <p className="mt-2 break-all text-xs text-muted-foreground">{result.intent_sha ? `Intent ${result.intent_sha}` : "Intent отсутствует"} · Spec {result.spec_sha}</p>
+            {result.source_run_id && <p className="mt-1 text-xs text-muted-foreground">Explore Run <Link className="underline" to={`/repos/${repoId}/agent-activity?run=${encodeURIComponent(result.source_run_id)}`}>{result.source_run_id}</Link> · посещение {result.visit_number}</p>}
             <ul className="mt-2 space-y-1 text-xs">
               {result.sources.map((source) => source.kind === "git_document"
                 ? <li key={`${source.kind}-${source.sha}-${source.path}`}><a className="underline" href={`/repos/${repoId}/blob?ref=${encodeURIComponent(source.sha)}&path=${encodeURIComponent(source.path)}`}>Git · {source.path} · {source.sha}</a></li>

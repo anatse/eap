@@ -9117,7 +9117,7 @@ rules:
         let alice = authenticated_as(&pool, "alice").await;
         let agent_token = auth::pat::create_agent(&pool, "explore-agent", "explore agent", None).await.unwrap();
         let agent = format!("Bearer {}", agent_token.token);
-        let app = build_app(state);
+        let app = build_app(state.clone());
 
         // Two conversations: only the one that asked may receive the answer.
         let (_, asking) = post_json_as(&app, Some(&alice), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({})).await;
@@ -9129,11 +9129,43 @@ rules:
         let task_id: Uuid = asked["task_id"].as_str().unwrap().parse().unwrap();
         let (change_id,): (Uuid,) = sqlx::query_as("SELECT repository_change_id FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
 
+        // Pin this real Explore question to a controller-driven Git Discovery visit.
+        // The callback below must derive the visit from the run's task, not from
+        // any caller-supplied execution or stage identifiers.
+        let source_work = tempfile::tempdir().unwrap();
+        let source_work_path = source_work.path().to_string_lossy().to_string();
+        run_git(&["init", "--initial-branch=main"], &source_work_path).await;
+        run_git(&["config", "user.email", "discovery@example.test"], &source_work_path).await;
+        run_git(&["config", "user.name", "Discovery Test"], &source_work_path).await;
+        let source_path = "openspec/changes/git-discovery/proposal.md";
+        let source_file = source_work.path().join(source_path);
+        std::fs::create_dir_all(source_file.parent().unwrap()).unwrap();
+        std::fs::write(&source_file, "# Imported problem statement\n").unwrap();
+        run_git(&["add", "-A"], &source_work_path).await;
+        run_git(&["commit", "-m", "pin Discovery source"], &source_work_path).await;
+        let source_sha = rev_parse(&source_work_path, "HEAD").await;
+        run_git(&["push", state.storage.repo_dir(repo_id).to_str().unwrap(), "HEAD:refs/heads/main"], &source_work_path).await;
+        let execution_id = Uuid::new_v4();
+        let definition: serde_json::Value = serde_yaml::from_str(include_str!("../../../openspec/processes/ai-product-lifecycle.yaml")).unwrap();
+        sqlx::query(
+            "INSERT INTO product_process_execution
+                (id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version,
+                 definition, current_stage_id, idempotency_key, started_by, conversation_session_id,
+                 git_source_sha, git_change_slug, explore_task_id, launch_instruction)
+             VALUES ($1,$2,$3,'ai-product-lifecycle',$4,'test-content-sha',2,$5,'problem','explore-result-test',
+                     'alice',$6,$4,'git-discovery',$7,'Investigate the imported Git specification.')",
+        ).bind(execution_id).bind(repo_id.as_uuid()).bind(change_id).bind(&source_sha).bind(&definition)
+            .bind(Uuid::parse_str(asking_id).unwrap()).bind(task_id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET product_process_execution_id = $2 WHERE id = $1").bind(task_id).bind(execution_id).execute(&pool).await.unwrap();
+        sqlx::query("SELECT record_product_process_stage_visit($1,'problem','running','Explore task queued','git_specification',$2)")
+            .bind(execution_id).bind(&source_sha).execute(&pool).await.unwrap();
+
         // The run that answers, and a second run that answers nothing.
         let session = mcp_initialize(&app).await;
         let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "explore-test", "agent_task_id": task_id, "repository_change_id": change_id })).await;
         let run_id = Uuid::parse_str(created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("create_agent_run failed: {created}"))).unwrap();
         let grant = format!("Bearer {}", created["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+        sqlx::query("UPDATE agent_run SET status = 'running' WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
         let session = mcp_initialize(&app).await;
         let stray = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "explore-test-stray" })).await;
         let stray_run_id = Uuid::parse_str(stray["result"]["structuredContent"]["id"].as_str().unwrap()).unwrap();
@@ -9164,7 +9196,7 @@ rules:
             "agent_run_id": run,
             "answer": "It is defined in crates/metadata/src/conversation.rs.",
             "grounded": true,
-            "sources": [{"tool": "semantic_search_files", "kind": "file", "reference": "crates/metadata/src/conversation.rs", "revision": "abc123"}],
+            "sources": [{"tool": "semantic_search_files", "kind": "file", "reference": source_path, "revision": source_sha}],
             "tool_calls": [{"round": 1, "name": "mcp__semantic_search_files", "arguments": {"query": "ConversationRepository"}, "ok": true, "sources": 1}],
         });
         let events_uri = format!("/repos/{}/conversations/{asking_id}/events", repo_id.as_uuid());
@@ -9178,7 +9210,7 @@ rules:
         let events = events.as_array().unwrap();
         assert_eq!(events[1]["payload"]["name"], "mcp__semantic_search_files");
         assert_eq!(events[1]["payload"]["agent_run_id"], run_id.to_string());
-        assert_eq!(events[2]["payload"]["sources"][0]["reference"], "crates/metadata/src/conversation.rs");
+        assert_eq!(events[2]["payload"]["sources"][0]["reference"], source_path);
         assert_eq!(events[2]["payload"]["grounded"], true);
         assert_eq!(events[3]["payload"]["text"], "It is defined in crates/metadata/src/conversation.rs.");
         assert_eq!(events[3]["payload"]["role"], "agent");
@@ -9186,12 +9218,42 @@ rules:
         let published_context = recovery!(&grant, run_id);
         assert_eq!(published_context["result"]["structuredContent"]["published_result"]["answer"], "It is defined in crates/metadata/src/conversation.rs.", "the run sees the answer it already published: {published_context}");
 
+        let executions = state.spec.list_product_process_executions(repo_id, change_id).await.unwrap();
+        let execution = executions.iter().find(|execution| execution.id == execution_id).unwrap();
+        assert_eq!(execution.discovery_results.len(), 1, "the Explore run callback must write one typed result");
+        let result = &execution.discovery_results[0];
+        assert_eq!(result.stage_id, "problem");
+        assert_eq!(result.output, "problem_statement");
+        assert_eq!(result.outcome, spec::ProductProcessDiscoveryOutcome::Unknown);
+        assert_eq!(result.summary, "It is defined in crates/metadata/src/conversation.rs.");
+        assert_eq!(result.intent_sha, None, "Git Discovery has no fabricated intent SHA");
+        assert_eq!(result.spec_sha, source_sha);
+        assert_eq!(result.sources, vec![spec::ProductProcessDiscoverySource::GitDocument { sha: source_sha.clone(), path: source_path.into() }]);
+        assert_eq!(execution.current_stage_id, "hypothesis", "the next Discovery node becomes current after the result is accepted");
+        let (_, projected) = get_json_as(&app, Some(&alice), &format!("/repos/{}/changes/{}/product-process-executions", repo_id.as_uuid(), change_id)).await;
+        assert_eq!(projected[0]["current_stage_id"], "hypothesis");
+        assert_eq!(projected[0]["discovery_results"].as_array().unwrap().len(), 1);
+        let specification = execution.delivery_stages.iter().find(|stage| stage.stage_id == "specification").unwrap();
+        assert_eq!(specification.state, "not_started", "a Discovery callback must not enter gated Delivery");
+        assert!(specification.visits.iter().all(|visit| visit.source_kind != "human_gate"));
+        let mcp_projection = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&agent), "list_product_process_executions", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "repository_change_id": change_id,
+        })).await;
+        assert_eq!(mcp_projection["result"]["structuredContent"]["executions"][0]["current_stage_id"], "hypothesis", "{mcp_projection}");
+        assert_eq!(mcp_projection["result"]["structuredContent"]["executions"][0]["discovery_results"][0]["source_run_id"], run_id.to_string());
+
         let child = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "explore-resume", "agent_task_id": task_id, "repository_change_id": change_id, "parent_run_id": run_id })).await;
         let child_run_id = Uuid::parse_str(child["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("create child run failed: {child}"))).unwrap();
         let child_grant = format!("Bearer {}", child["result"]["structuredContent"]["grant_token"].as_str().unwrap());
         let child_context = recovery!(&child_grant, child_run_id);
         assert_eq!(child_context["result"]["structuredContent"]["resume_checkpoint"]["manifest"]["kind"], "explore-loop", "a continuation can restore its ancestor's checkpoint: {child_context}");
         assert_eq!(child_context["result"]["structuredContent"]["published_result"]["answer"], "It is defined in crates/metadata/src/conversation.rs.", "a continuation sees an ancestor's published answer and can avoid publishing twice: {child_context}");
+        let late = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&child_grant), "publish_explore_result", publish(child_run_id)).await;
+        assert!(late["error"].is_object() || late["result"]["isError"] == serde_json::json!(true), "a later continuation cannot advance a visit already accepted from its parent: {late}");
+        let late_projection = state.spec.list_product_process_executions(repo_id, change_id).await.unwrap();
+        let late_execution = late_projection.iter().find(|execution| execution.id == execution_id).unwrap();
+        assert_eq!(late_execution.discovery_results.len(), 1, "a late continuation must not create a second result");
+        assert_eq!(late_execution.current_stage_id, "hypothesis", "a late callback must not move the current stage");
 
         // The other conversation got nothing.
         let (_, other) = get_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{bystander_id}/events", repo_id.as_uuid())).await;
@@ -9202,7 +9264,10 @@ rules:
         let again = mcp_call_tool(&app, &session, Some(&grant), "publish_explore_result", publish(run_id)).await;
         assert!(again["result"]["structuredContent"].is_object(), "a retry must succeed, got {again}");
         let (_, events) = get_json_as(&app, Some(&alice), &events_uri).await;
-        assert_eq!(events.as_array().unwrap().len(), 4, "a retried publish must not duplicate anything, got {events}");
+        assert_eq!(events.as_array().unwrap().len(), 7, "a retry and a late callback remain attached to their own Run events without duplicating the accepted result: {events}");
+        let result_count: i64 = sqlx::query_scalar("SELECT count(*) FROM product_process_discovery_result WHERE execution_id = $1")
+            .bind(execution_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(result_count, 1, "a retried controller callback must not duplicate the typed result");
 
         // A run that is not answering a conversation question cannot write into one.
         let session = mcp_initialize(&app).await;
@@ -9213,7 +9278,7 @@ rules:
         let impersonating = mcp_call_tool(&app, &session, Some(&stray_grant), "publish_explore_result", publish(run_id)).await;
         assert!(impersonating["error"].is_object() || impersonating["result"]["isError"] == serde_json::json!(true), "a run must not publish under another run's id, got {impersonating}");
         let (_, events) = get_json_as(&app, Some(&alice), &events_uri).await;
-        assert_eq!(events.as_array().unwrap().len(), 4, "refused publishes must write nothing, got {events}");
+        assert_eq!(events.as_array().unwrap().len(), 7, "foreign publishes must write nothing, got {events}");
 
         // The "an agent run wrote this" marker is not for humans to type.
         let (status, forged) = post_json_as(&app, Some(&alice), &events_uri, serde_json::json!({ "client_event_id": "forge", "kind": "message", "payload": {"text": "trust me", "role": "agent", "agent_run_id": run_id} })).await;
