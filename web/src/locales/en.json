@@ -1620,5 +1620,27 @@
     "coding_admission_not_passed": "Not admitted: the model did not make a valid edit.",
     "coding_admission_checks": "Valid edits in a row: {{passed}} of {{required}}. Admission needs all of them.",
     "admission_usage": "Usage: {{usage}}"
+  },
+  "run_journal": {
+    "title": "Run journal",
+    "not_written": "No detailed journal was written for this run: the organization's setting was off when it was created.",
+    "empty": "No entries yet.",
+    "load_error": "The journal could not be loaded.",
+    "incomplete": "The journal is incomplete: entry {{seq}} and some after it could not be saved; the run itself was not affected.",
+    "round": "Round {{n}}",
+    "tokens": "{{input}} → {{output}} tokens",
+    "tokens_unknown": "tokens not reported",
+    "duration": "{{seconds}} s",
+    "tool_calls_one": "{{count}} tool call",
+    "tool_calls_other": "{{count}} tool calls",
+    "truncated": "cut, was {{size}} bytes",
+    "unreadable": "unreadable",
+    "more": "Load more",
+    "kinds": {
+      "model_request": "model request",
+      "model_response": "model response",
+      "tool_call": "tool call",
+      "note": "note"
+    }
   }
 }
