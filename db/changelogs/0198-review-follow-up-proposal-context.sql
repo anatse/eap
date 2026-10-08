@@ -23,7 +23,7 @@ DECLARE
     feedback_payload JSONB;
     instruction TEXT;
     client_event_id TEXT;
-    next_sequence BIGINT;
+    allocated_sequence BIGINT;
 BEGIN
     SELECT task.id,
            task.repo_id,
@@ -104,13 +104,13 @@ BEGIN
     END IF;
 
     client_event_id := 'review-follow-up:' || p_review_link_id::TEXT;
-    SELECT next_sequence
-      INTO next_sequence
-      FROM conversation_session
-     WHERE id = session_id
+    SELECT session_row.next_sequence
+      INTO allocated_sequence
+      FROM conversation_session AS session_row
+     WHERE session_row.id = session_id
      FOR UPDATE;
 
-    IF next_sequence IS NULL THEN
+    IF allocated_sequence IS NULL THEN
         RETURN;
     END IF;
 
@@ -122,9 +122,9 @@ BEGIN
         INSERT INTO conversation_event (
             session_id, sequence, client_event_id, kind, actor_subject, payload
         )
-        VALUES (session_id, next_sequence, client_event_id, 'message', actor_subject, feedback_payload);
+        VALUES (session_id, allocated_sequence, client_event_id, 'message', actor_subject, feedback_payload);
         UPDATE conversation_session
-           SET next_sequence = next_sequence + 1,
+           SET next_sequence = allocated_sequence + 1,
                updated_at = now()
          WHERE id = session_id;
     END IF;
