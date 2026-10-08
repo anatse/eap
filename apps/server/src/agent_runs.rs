@@ -60,6 +60,9 @@ pub struct AgentRunResponse {
     pub summary: Option<String>,
     /// REQ-ARJ-001: whether a detailed journal was written for this run (fixed when the run was created).
     pub journal_enabled: bool,
+    /// REQ-ARJ-006: the journal has a gap from this entry (the worker could not record it); `journal_incomplete` says so.
+    pub journal_incomplete: bool,
+    pub journal_first_missing_seq: Option<i32>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     /// The immutable deterministic policy result created with this run.
@@ -166,6 +169,8 @@ impl From<AgentRun> for AgentRunResponse {
             outcome: run.outcome,
             summary: run.summary,
             journal_enabled: run.journal_enabled,
+            journal_incomplete: run.journal_first_missing_seq.is_some(),
+            journal_first_missing_seq: run.journal_first_missing_seq,
             created_at: run.created_at,
             updated_at: run.updated_at,
             policy_decision_id: None,

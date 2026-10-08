@@ -146,6 +146,8 @@ pub struct AgentRun {
     /// REQ-ARJ-001: whether a detailed journal is written for this run. Taken from the organization's setting when the run was
     /// created and never changed afterwards.
     pub journal_enabled: bool,
+    /// REQ-ARJ-006: the first entry of the journal the worker could not record; `None` when nothing is known to be missing.
+    pub journal_first_missing_seq: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -445,11 +447,12 @@ struct Row {
     outcome: Option<String>,
     summary: Option<String>,
     journal_enabled: bool,
+    journal_first_missing_seq: Option<i32>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
 
-const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, journal_enabled, created_at, updated_at";
+const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, journal_enabled, journal_first_missing_seq, created_at, updated_at";
 
 fn row_to_run(row: Row) -> Result<AgentRun> {
     Ok(AgentRun {
@@ -485,6 +488,7 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
         outcome: row.outcome,
         summary: row.summary,
         journal_enabled: row.journal_enabled,
+        journal_first_missing_seq: row.journal_first_missing_seq,
         created_at: row.created_at,
         updated_at: row.updated_at,
     })

@@ -167,7 +167,7 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) async fn run_propose(mut self) -> Result<()> {
+    pub(super) async fn run_propose(&mut self) -> Result<()> {
         self.emit(HarnessEvent::Started { model: self.config.model_id.clone(), workspace: "(none: propose is read-only)".into() });
         self.mcp.initialize().await?;
         // Best effort: a run already `running` refuses the transition, which is as good.
@@ -256,6 +256,7 @@ impl Worker {
                 tool_calls.iter().map(|call| json!({ "id": call.id, "type": "function", "function": { "name": call.name, "arguments": call.arguments.to_string() } })).collect(),
             );
             for call in tool_calls {
+                let tool_started = std::time::Instant::now();
                 let allowed = propose_mcp_tool_allowed(&call.name) && offered.contains(&call.name);
                 let mut terminal_submission = None;
                 let content = if allowed && call.name == "mcp__request_proposal_input" && !checkpoint.challenged {
@@ -265,16 +266,19 @@ impl Worker {
                         "Before you ask: the request in the conversation is: \"{}\". If it names something to build or change, that is enough: write the proposal now (allocate_requirement_ids, then one call to submit_proposal). Call request_proposal_input again only if you cannot write even one requirement from it.",
                         truncate_chars(request, 400)
                     );
+                    self.journal_tool_call(&call.name, &call.id, &call.arguments, Err(&reminder), tool_started);
                     self.emit(HarnessEvent::ProposeTool { round, name: call.name.clone(), call_id: call.id.clone(), arguments: call.arguments.clone(), ok: false, error: Some(reminder.clone()) });
                     json!({ "error": reminder }).to_string()
                 } else if !allowed {
                     let error = format!("tool {} does not exist or is outside what a proposal run may call; the tools you can call are: {}", call.name, offered.join(", "));
+                    self.journal_tool_call(&call.name, &call.id, &call.arguments, Err(&error), tool_started);
                     self.emit(HarnessEvent::ProposeTool { round, name: call.name.clone(), call_id: call.id.clone(), arguments: call.arguments.clone(), ok: false, error: Some(error.clone()) });
                     json!({ "error": error }).to_string()
                 } else {
                     let spec = &specs[&call.name];
                     match prepare_explore_arguments(spec, &call.arguments) {
                         Err(hint) => {
+                            self.journal_tool_call(&call.name, &call.id, &call.arguments, Err(&hint), tool_started);
                             self.emit(HarnessEvent::ProposeTool { round, name: call.name.clone(), call_id: call.id.clone(), arguments: call.arguments.clone(), ok: false, error: Some(hint.clone()) });
                             json!({ "error": hint }).to_string()
                         }
@@ -296,6 +300,8 @@ impl Worker {
                                 }
                             }
                             let result = self.mcp.call(&call.name, arguments.clone()).await;
+                            let failure_text = result.as_ref().err().map(ToString::to_string);
+                            self.journal_tool_call(&call.name, &call.id, &arguments, match (&result, failure_text.as_deref()) { (Ok(value), _) => Ok(value), (Err(_), error) => Err(error.unwrap_or("tool failed")) }, tool_started);
                             self.emit(HarnessEvent::ProposeTool { round, name: call.name.clone(), call_id: call.id.clone(), arguments: arguments.clone(), ok: result.is_ok(), error: result.as_ref().err().map(|error| truncate_chars(&error.to_string(), 500)) });
                             match result {
                                 Err(error) => json!({ "error": error.to_string() }).to_string(),
@@ -400,6 +406,15 @@ mod tests {
         let saved_checkpoint: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
         let resume_checkpoint = saved_checkpoint.clone();
         let address = serve(move |path, body| {
+            // The run's own record: its journal is on when a test says so (2.3).
+            if path.ends_with("/agent-runs/run-1") {
+                let on = test_lock(&seen).iter().any(|(name, value)| name == "test_journal_enabled" && value == &json!(true));
+                return ("application/json", vec![], json!({"journal_enabled": on}).to_string());
+            }
+            if let Some((_, seq)) = path.split_once("/journal/") {
+                test_lock(&seen).push(("journal_entry".into(), json!({"seq": seq.parse::<i64>().unwrap_or(0), "entry": body})));
+                return ("application/json", vec![], json!({"recorded": true}).to_string());
+            }
             if path.ends_with("/model-requests/admit") {
                 let admission_number = {
                     let mut calls = test_lock(&seen);
@@ -690,6 +705,34 @@ mod tests {
         assert!(events.iter().any(|event| event["event"] == "finished" && event["outcome"] == "proposal_created"));
         assert_eq!(arguments_of(&calls, "submit_proposal").len(), 1);
         assert_eq!(test_lock(&requests).len(), 1, "a child run must not make another paid model request after publication");
+    }
+
+    /// agent-images-and-run-journal 2.3 (REQ-ARJ-009): a propose run journals too, not only the coding worker -- the request that went to
+    /// the model, its answer with the call, and each tool call with what it asked and what came back, in the order they happened.
+    #[tokio::test]
+    async fn a_propose_run_with_a_journal_records_its_rounds_and_tool_calls() -> anyhow::Result<()> {
+        let (mcp, calls) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": []})]).await;
+        test_lock(&calls).push(("test_journal_enabled".into(), json!(true)));
+        let (model, requests) = scripted_model(vec![
+            Err(("mcp__get_file_content", json!({"path": "seed.txt"}))),
+            Err(("mcp__submit_proposal", a_submission())),
+        ], None).await;
+        run(config(model, mcp)).await.0?;
+
+        let mut entries: Vec<(i64, Value)> = test_lock(&calls).iter().filter(|(name, _)| name == "journal_entry").map(|(_, value)| (value["seq"].as_i64().unwrap_or(0), value["entry"].clone())).collect();
+        entries.sort_by_key(|(seq, _)| *seq);
+        let kinds: Vec<(&str, i64)> = entries.iter().map(|(_, entry)| (entry["kind"].as_str().unwrap_or(""), entry["round"].as_i64().unwrap_or(0))).collect();
+        assert_eq!(kinds, [("model_request", 1), ("model_response", 1), ("tool_call", 1), ("model_request", 2), ("model_response", 2), ("tool_call", 2)], "{entries:#?}");
+        let sent = test_lock(&requests).clone();
+        assert_eq!(entries[0].1["body"]["messages"], sent[0]["messages"], "the journal holds the messages the endpoint received");
+        assert_eq!(entries[3].1["body"]["messages"], sent[1]["messages"]);
+        assert_eq!(entries[0].1["body"]["origin"], "propose");
+        let (first, second) = (&entries[2].1["body"], &entries[5].1["body"]);
+        assert_eq!((first["name"].as_str(), first["ok"].as_bool()), (Some("mcp__get_file_content"), Some(true)));
+        assert!(first["result"].to_string().contains("seed"), "{first}");
+        assert_eq!(second["name"], "mcp__submit_proposal");
+        assert_eq!(second["arguments"]["slug"], a_submission()["slug"], "the arguments the call was made with");
+        Ok(())
     }
 
     #[tokio::test]

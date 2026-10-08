@@ -1525,6 +1525,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-runs/{run_id}/transition", post(agent_runs::transition_agent_run))
         .route("/repos/{id}/agent-runs/{run_id}/advisor-consultations", post(agent_runs::take_advisor_consultation_handler))
         .route("/repos/{id}/agent-runs/{run_id}/events", post(agent_runs::record_run_event))
+        .route("/repos/{id}/agent-runs/{run_id}/journal-state", put(agent_run_journal::put_gap))
         .route("/repos/{id}/agent-runs/{run_id}/journal/{seq}", put(agent_run_journal::put_entry).layer(axum::extract::DefaultBodyLimit::max(agent_run_journal::MAX_REQUEST_BYTES)))
         .route("/repos/{id}/agent-runs/{run_id}/usage", post(agent_runs::record_deployment_usage))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
@@ -3746,6 +3747,7 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/transition", body: Some(r#"{"status":"running"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/advisor-consultations", body: Some(r#"{"purpose":"plan"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/events", body: Some(r#"{"event":"started","data":{}}"#) },
+        RouteSpec { method: "PUT", path: "/repos/{id}/agent-runs/{run_id}/journal-state", body: Some(r#"{"first_missing_seq":1}"#) },
         RouteSpec { method: "PUT", path: "/repos/{id}/agent-runs/{run_id}/journal/{seq}", body: Some(r#"{"kind":"note","body":{}}"#) },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/agent-tools", body: None },
@@ -10037,6 +10039,19 @@ rules:
         assert!(row(run_id, 4).await.is_none(), "no index row for a body that was not stored");
         let (status, retried) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 4), serde_json::json!({"kind": "note", "body": {"n": 1}})).await;
         assert_eq!((status, &retried["recorded"]), (StatusCode::OK, &serde_json::json!(true)));
+
+        // 6a. A gap the worker reports marks the run incomplete from the smallest entry it could not record, and shows on the run.
+        let state_uri = format!("/repos/{repo}/agent-runs/{run_id}/journal-state");
+        for (reported, expected) in [(9, 9), (5, 5), (7, 5)] {
+            let (status, body) = put_json_as(&app_of(&fixture), Some(&grant), &state_uri, serde_json::json!({"first_missing_seq": reported})).await;
+            assert_eq!((status, body["journal_first_missing_seq"].as_i64()), (StatusCode::OK, Some(expected)), "{body}");
+        }
+        let (status, shown) = get_json_as(&app_of(&fixture), Some(&grant), &format!("/repos/{repo}/agent-runs/{run_id}")).await;
+        assert_eq!((status, shown["journal_incomplete"].clone(), shown["journal_first_missing_seq"].as_i64()), (StatusCode::OK, serde_json::json!(true), Some(5)), "{shown}");
+        let (status, _) = put_json_as(&app_of(&fixture), Some(&stranger), &state_uri, serde_json::json!({"first_missing_seq": 1})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = put_json_as(&app_of(&fixture), Some(&grant), &state_uri, serde_json::json!({"first_missing_seq": 0})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // 6. A run that is over writes no more.
         sqlx::query("UPDATE agent_run SET status = 'completed', finished_at = now() WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
