@@ -519,6 +519,9 @@ impl SecretRef {
     }
 }
 
+/// Seconds of silence after which a worker gives a model request up when its deployment names no other value.
+pub const DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS: u64 = 180;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelDeployment {
@@ -540,6 +543,10 @@ pub struct ModelDeployment {
     /// a successful verification or an explicit administrator acceptance.
     pub ready: bool,
     pub max_concurrency: u32,
+    /// Seconds of silence from the provider after which the worker gives a model request up; the deployment's own
+    /// setting. `None` means the default of the worker (180 s).
+    #[serde(default)]
+    pub request_timeout_seconds: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1598,7 +1605,7 @@ mod tests {
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
-            }],
+             request_timeout_seconds: None, }],
             runtimes: vec![ProfileRuntime {
                 profile_id: "coding".into(),
                 profile_version: 1,
@@ -1670,7 +1677,7 @@ mod tests {
                 compatibility_profile: "openai-chat-completions-v1".into(),
                 credential_ref: SecretRef { store: "vault".into(), name: "models/coding".into(), version: None },
                 skills: None, history: None, capabilities: Vec::new(), ready: true, max_concurrency: 8,
-            }],
+             request_timeout_seconds: None, }],
             runtimes: vec![runtime("node-worker", 100), runtime("java-worker", 50), runtime("rust-worker", 10)],
             stack_dictionaries: [("org-1".to_owned(), ["rust", "node", "java", "kotlin"].map(String::from).to_vec())].into(),
             ..DispatchCatalog::default()
@@ -1749,7 +1756,7 @@ mod tests {
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
-            }],
+             request_timeout_seconds: None, }],
             runtimes: vec![ProfileRuntime {
                 profile_id: "coding".into(),
                 profile_version: 1,
@@ -1817,7 +1824,7 @@ mod tests {
             skills: None,
             history: None,
             capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
-        };
+         request_timeout_seconds: None, };
         let catalog = DispatchCatalog {
             stack_dictionaries: Default::default(),
             processes: Vec::new(),
@@ -1853,7 +1860,7 @@ mod tests {
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
             skills: None, history: None, capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
-        };
+         request_timeout_seconds: None, };
         let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
         let catalog = DispatchCatalog {
             stack_dictionaries: Default::default(),
@@ -1894,7 +1901,7 @@ mod tests {
             capabilities: vec!["tool_calling".into()],
             ready: true,
             max_concurrency: 2,
-        };
+         request_timeout_seconds: None, };
         let encoded = serde_json::to_string(&deployment).unwrap();
         assert!(encoded.contains("model/token"));
         assert!(!encoded.contains("Bearer "));

@@ -224,6 +224,7 @@ impl JenkinsAgentExecutionAdapter {
         params.insert("AGENT_WORKER_MODEL_URL".into(), worker_config.model_url.clone());
         params.insert("AGENT_WORKER_MODEL_ID".into(), worker_config.model_id.clone());
         params.insert("AGENT_WORKER_MODEL_TOOL_CALL_MODE".into(), worker_config.model_tool_call_mode.clone());
+        params.insert("AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS".into(), worker_config.model_request_timeout_seconds.to_string());
         params.insert("AGENT_WORKER_MODE".into(), worker_config.worker_mode.clone());
         params.insert("AGENT_WORKER_TASK_PROMPT".into(), worker_config.task_prompt.clone());
         params.insert("AGENT_WORKER_CHECK_COMMAND".into(), worker_config.check_command.clone());

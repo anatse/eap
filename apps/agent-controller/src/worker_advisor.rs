@@ -26,6 +26,8 @@ pub struct AdvisorConfig {
     pub model_url: String,
     pub model_id: String,
     pub api_key: String,
+    /// The advisor deployment's own silence limit (`AGENT_WORKER_ADVISOR_REQUEST_TIMEOUT_SECONDS`).
+    pub request_timeout: std::time::Duration,
 }
 
 /// Reads the advisor from the environment. All three variables or none: a half-described advisor
@@ -35,7 +37,7 @@ pub fn advisor_from_env() -> Result<Option<AdvisorConfig>> {
     let (deployment_id, url, id, key) = (read("AGENT_WORKER_ADVISOR_DEPLOYMENT_ID"), read("AGENT_WORKER_ADVISOR_MODEL_URL"), read("AGENT_WORKER_ADVISOR_MODEL_ID"), read("AGENT_WORKER_ADVISOR_API_KEY"));
     match (deployment_id, url, id, key) {
         (None, None, None, None) => Ok(None),
-        (Some(deployment_catalog_entity_id), Some(url), Some(model_id), Some(api_key)) => Ok(Some(AdvisorConfig { deployment_catalog_entity_id, model_url: url.trim_end_matches('/').to_owned(), model_id, api_key })),
+        (Some(deployment_catalog_entity_id), Some(url), Some(model_id), Some(api_key)) => Ok(Some(AdvisorConfig { deployment_catalog_entity_id, model_url: url.trim_end_matches('/').to_owned(), model_id, api_key, request_timeout: super::request_timeout_from_env("AGENT_WORKER_ADVISOR_REQUEST_TIMEOUT_SECONDS")? })),
         _ => bail!("AGENT_WORKER_ADVISOR_DEPLOYMENT_ID, AGENT_WORKER_ADVISOR_MODEL_URL, AGENT_WORKER_ADVISOR_MODEL_ID and AGENT_WORKER_ADVISOR_API_KEY are set together or not at all"),
     }
 }
@@ -105,7 +107,7 @@ impl Worker {
 
 /// One advisor request: no tools, no tool choice, the advisor deployment's own key.
 async fn ask_advisor(worker: &mut Worker, advisor: &AdvisorConfig, purpose: &str, question: &str, context: &str) -> Result<String> {
-    let adapter = OpenAiCompatibleAdapter::with(advisor.model_url.clone(), advisor.model_id.clone(), advisor.api_key.clone(), ModelToolCallMode::Standard, worker.config.tls_insecure)?;
+    let adapter = OpenAiCompatibleAdapter::with(advisor.model_url.clone(), advisor.model_id.clone(), advisor.api_key.clone(), ModelToolCallMode::Standard, worker.config.tls_insecure, advisor.request_timeout)?;
     let digest: String = context.chars().take(ADVISOR_CONTEXT_CHARS).collect();
     let messages: Vec<Value> = vec![
         json!({ "role": "system", "content": ADVISOR_SYSTEM }),

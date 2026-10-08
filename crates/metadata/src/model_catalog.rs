@@ -165,7 +165,15 @@ struct DeploymentBody {
     token_window_seconds: Option<i64>,
     #[serde(default)]
     max_output_tokens: Option<i64>,
+    /// How long the worker waits for the provider to send anything before it gives the request up. Absent means
+    /// the worker's default of 180 s; models that think for minutes before the first token need more.
+    #[serde(default)]
+    request_timeout_seconds: Option<i64>,
 }
+
+/// The bounds of a deployment's `request_timeout_seconds`: below ten seconds no provider answers, above an hour a dead
+/// connection holds the worker's attempt longer than its own deadline.
+pub const MODEL_REQUEST_TIMEOUT_SECONDS_RANGE: std::ops::RangeInclusive<i64> = 10..=3600;
 
 /// A named set of notes and tools for a model (`skill-sets`, REQ-SKS-001). The
 /// tools are checked against the platform's registry by the server, which owns
@@ -559,6 +567,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.max_output_tokens.is_some_and(|limit| limit <= 0) {
                 return Err(invalid("max_output_tokens must be greater than 0"));
+            }
+            if body.request_timeout_seconds.is_some_and(|seconds| !MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.contains(&seconds)) {
+                return Err(invalid(format!("request_timeout_seconds must be between {} and {} seconds", MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.start(), MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.end())));
             }
             if !matches!(body.compatibility_profile.as_str(), "openai-chat-completions-v1" | "ollama-json-content-v1") {
                 return Err(invalid(format!("unknown compatibility_profile {}", body.compatibility_profile)));
@@ -1219,6 +1230,36 @@ mod tests {
 
     fn deployment(provider: &str, model: &str) -> Value {
         json!({"provider": provider, "model_id": model, "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})
+    }
+
+    /// A deployment carries the worker's silence limit for its model: a whole number of seconds from ten to an hour, kept as typed
+    /// through the catalog; a deployment that sets none stays valid (the worker then waits 180 s).
+    #[tokio::test]
+    async fn a_deployments_request_timeout_is_a_bounded_whole_number_of_seconds_and_round_trips() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+
+        let mut slow = deployment("ollama", "qwen");
+        slow["request_timeout_seconds"] = json!(900);
+        let created = repo.create(org, CatalogKind::Deployment, "slow", &slow, "alice").await?;
+        assert_eq!(created.body["request_timeout_seconds"], 900);
+        assert_eq!(repo.get(created.id).await?.body, slow);
+        assert!(validate_body(CatalogKind::Deployment, &deployment("ollama", "qwen")).is_ok(), "none set is valid");
+        for seconds in [10, 3600] {
+            let mut body = deployment("ollama", "qwen");
+            body["request_timeout_seconds"] = json!(seconds);
+            assert!(validate_body(CatalogKind::Deployment, &body).is_ok(), "{seconds} s is within the bounds");
+        }
+        for (label, value) in [("below the lower bound", json!(9)), ("zero", json!(0)), ("negative", json!(-5)), ("above the upper bound", json!(3601)), ("fractional", json!(180.5)), ("a string", json!("180")), ("null-like text", json!(""))] {
+            let mut body = deployment("ollama", "qwen");
+            body["request_timeout_seconds"] = value;
+            assert!(validate_body(CatalogKind::Deployment, &body).is_err(), "{label} must be rejected");
+        }
+        Ok(())
     }
 
     #[tokio::test]
