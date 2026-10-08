@@ -209,4 +209,5 @@
     <include file="0191-agent-run-journal-entry.sql" relativeToChangelogFile="true"/>
     <include file="0192-agent-run-journal-gap.sql" relativeToChangelogFile="true"/>
     <include file="0193-product-process-git-discovery-run-result.sql" relativeToChangelogFile="true"/>
+    <include file="0194-agent-task-event.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

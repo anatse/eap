@@ -10370,6 +10370,32 @@ rules:
         assert!(catalog["stack_dictionaries"][org_id.to_string()].as_array().unwrap().iter().any(|t| t == "zig"));
     }
 
+    /// agent-task-history 2.6 (REQ-ATH-001): the history of a task is the top layer and does not depend on the detailed journal -- not on the
+    /// organization's setting, not on "Delete journals", not on the journal's term.
+    #[tokio::test]
+    async fn the_history_of_a_task_does_not_depend_on_the_detailed_journal() {
+        let fixture = proposal_fixture(false).await;
+        let (pool, state) = (fixture.pool.clone(), fixture.state.clone());
+        let repo = fixture.repo_id;
+        let org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1").bind(repo.as_uuid()).fetch_one(&pool).await.unwrap();
+        let history = |task: Uuid| {
+            let pool = pool.clone();
+            async move { metadata::agent_task_event::list(&pool, task, 0, 500).await.unwrap().into_iter().map(|e| e.kind).collect::<Vec<_>>() }
+        };
+        // The journal is OFF: the task is created, claimed and completed, and the history is there.
+        let task = state.agent_tasks.create(Uuid::new_v4(), repo, "history task", "", metadata::agent_task::AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        state.agent_tasks.claim(task.id, "agent-1").await.unwrap();
+        assert_eq!(history(task.id).await, ["created", "claimed"], "written with the journal off");
+
+        // The journal is switched on, written, and then every journal of the organization is deleted and the setting switched off.
+        state.organizations.set_journal_settings(common::OrgId::new(org_id), metadata::AgentRunJournalSettings { enabled: true, retention_days: 1 }).await.unwrap();
+        let deleted = agent_run_journal_retention::purge_organization(&pool, &state.blob_store, org_id).await.unwrap();
+        state.organizations.set_journal_settings(common::OrgId::new(org_id), metadata::AgentRunJournalSettings { enabled: false, retention_days: 1 }).await.unwrap();
+        assert_eq!(agent_run_journal_retention::purge_expired(&pool, &state.blob_store).await.unwrap(), 0);
+        state.agent_tasks.complete(task.id, "agent-1").await.unwrap();
+        assert_eq!(history(task.id).await, ["created", "claimed", "completed"], "untouched by the journal, and still written after it (deleted {deleted} entries)");
+    }
+
     /// agent-run-journal 2.1 (REQ-ARJ-001): the journal setting is off by default with 30 days of retention, any member reads it,
     /// only an administrator changes it, and a retention outside 1..365 is refused.
     #[tokio::test]
