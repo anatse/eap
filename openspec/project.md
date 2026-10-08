@@ -329,3 +329,12 @@ Jenkins-путь явно отказал без конфигурации — ч�
 per-task не потребляются исполнителем — один общий `image` вызова `validate_proposed_change` управляет всем
 resolved-набором; нет Basic/token-аутентификации к самому Jenkins; смешанный `runner`-граф в одном вызове не
 поддержан — решение пользователя, когда это понадобится.
+
+### Образы агентов и детальный журнал managed-запуска (2026-10-08)
+
+Change [`agent-images-and-run-journal`](changes/agent-images-and-run-journal/proposal.md), постановка.
+Новые capability `agent-runtime-images` (REQ-ARI-001…005) и `agent-run-journal` (REQ-ARJ-001…006).
+Пользователь 2026-10-08 выбрал: образ собирает и пушит в registry сам пользователь, платформа только
+регистрирует ссылку с digest и проверяет её (I1); журнал пишет полные тексты раундов с маскированием
+секретов (J1). Открыто до реализации (задача 0.1): D3 — образы стенда, которых нет в registry; D5 —
+какие теги задачи обязательны при выборе профиля. См. [design.md](changes/agent-images-and-run-journal/design.md).
