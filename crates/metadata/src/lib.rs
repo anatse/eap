@@ -21,6 +21,7 @@
 //! (ratified 2026-07-28, see the method's own doc).
 
 pub mod agent_task;
+pub mod agent_task_event;
 pub mod dispatch_wait;
 pub mod model_limit_wait;
 pub mod agent_run;
