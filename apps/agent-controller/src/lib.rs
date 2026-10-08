@@ -1357,19 +1357,36 @@ fn dispatch_role(skill_tags: &[String]) -> agent_controller_core::ProfileRole {
     }
 }
 
-/// Task tags are operator-authored matching hints, not claims that the worker
-/// must implement a capability. Role routing remains an explicit dispatch
-/// mode; tags are passed to the catalog only as optional hints.
-fn task_requirements_from_tags(skill_tags: &[String]) -> agent_controller_core::TaskRequirements {
+/// A task tag that is in its organization's stack dictionary (a language, a stack, a framework) is a requirement: only a profile whose image
+/// carries that stack may take the task (REQ-ARI-004), so a `kotlin` task never lands on a `java` image. Every other tag stays what it
+/// always was, an operator-authored matching hint. Role routing remains an explicit dispatch mode.
+fn task_requirements_from_tags(catalog: &agent_controller_core::DispatchCatalog, organization_id: Option<&str>, skill_tags: &[String]) -> agent_controller_core::TaskRequirements {
+    let tags: Vec<String> = skill_tags
+        .iter()
+        .map(|tag| tag.trim().to_owned())
+        .filter(|tag| !tag.is_empty() && !tag.starts_with("product-process-profile:"))
+        .collect();
+    let (required_capabilities, optional_capabilities) = catalog.split_task_tags(organization_id, &tags);
     agent_controller_core::TaskRequirements {
-        required_capabilities: Vec::new(),
-        optional_capabilities: skill_tags
-            .iter()
-            .map(|tag| tag.trim().to_owned())
-            .filter(|tag| !tag.is_empty() && !tag.starts_with("product-process-profile:"))
-            .collect(),
+        required_capabilities,
+        optional_capabilities,
         minimum_isolation: agent_controller_core::IsolationClass::Standard,
     }
+}
+
+/// What the controller records when no profile takes a task (the dispatch evaluation a person reads to see why it waits). A stack no profile
+/// carries (REQ-ARI-004) is named in `reason` as `no_profile_for_stack: <tag>`, which the task's wait line shows; any other cause stays in
+/// `excluded_candidates`.
+fn waiting_explanation(catalog: &agent_controller_core::DispatchCatalog, request: &agent_controller_core::DispatchRequest, excluded: &[String]) -> serde_json::Value {
+    let missing_stack = catalog.missing_stack(request);
+    serde_json::json!({
+        "role": request.role,
+        "required_capabilities": request.requirements.required_capabilities,
+        "optional_hints": request.requirements.optional_capabilities,
+        "minimum_isolation": request.requirements.minimum_isolation,
+        "excluded_candidates": excluded,
+        "reason": missing_stack.map(|stack| format!("no_profile_for_stack: {stack}")),
+    })
 }
 
 fn pinned_product_process_profile(skill_tags: &[String]) -> anyhow::Result<Option<(&str, u32)>> {
@@ -3232,7 +3249,7 @@ async fn escalation_candidate(
     }
     let task = client.task_details(&retry.repo_id, &retry.task_id).await?;
     let organization_id = client.repository_org_id(&retry.repo_id).await?;
-    let requirements = task_requirements_from_tags(&task.skill_tags);
+    let requirements = task_requirements_from_tags(catalog, organization_id.as_deref(), &task.skill_tags);
     let mut eligible_catalog = catalog.clone();
     eligible_catalog.runtimes.retain(|runtime| {
         (runtime.profile_id != retry.root_profile_id || runtime.profile_version != retry.root_profile_version)
@@ -3448,7 +3465,6 @@ async fn dispatch_managed_plan(
             tracing::warn!(task_id = %plan.task_id, "managed dispatch blocked: profile catalog is not configured");
             return Ok(());
         };
-        let requirements = task_requirements_from_tags(&plan.skill_tags);
         let role = dispatch_role(&plan.skill_tags);
         let eligible_catalog = match catalog_for_task(catalog, &plan.skill_tags) {
             Ok(eligible) => eligible,
@@ -3459,7 +3475,8 @@ async fn dispatch_managed_plan(
             }
         };
         // An organization-scoped assignment can only match when the
-        // repository's organization is known.
+        // repository's organization is known; so can the stack dictionary
+        // that tells a stack requirement from a hint.
         let organization_id = match client.repository_org_id(&plan.repo_id).await {
             Ok(org) => org,
             Err(error) => {
@@ -3467,24 +3484,24 @@ async fn dispatch_managed_plan(
                 None
             }
         };
+        let requirements = task_requirements_from_tags(catalog, organization_id.as_deref(), &plan.skill_tags);
         let selection = match eligible_catalog.dispatch(&agent_controller_core::DispatchRequest {
             repo_id: plan.repo_id.clone(),
-            organization_id,
+            organization_id: organization_id.clone(),
             role,
             requirements: requirements.clone(),
             in_flight: std::collections::BTreeMap::new(),
         }) {
             Ok(selection) => selection,
             Err(error) => {
-                let explanation = match &error {
-                    agent_controller_core::DispatchError::NoEligibleProfile { excluded } => serde_json::json!({
-                        "role": role,
-                        "required_capabilities": requirements.required_capabilities,
-                        "optional_hints": requirements.optional_capabilities,
-                        "minimum_isolation": requirements.minimum_isolation,
-                        "excluded_candidates": excluded,
-                    }),
-                };
+                let agent_controller_core::DispatchError::NoEligibleProfile { excluded } = &error;
+                let explanation = waiting_explanation(&eligible_catalog, &agent_controller_core::DispatchRequest {
+                    repo_id: plan.repo_id.clone(),
+                    organization_id: organization_id.clone(),
+                    role,
+                    requirements: requirements.clone(),
+                    in_flight: std::collections::BTreeMap::new(),
+                }, excluded);
                 if let Err(persist_error) = client.record_dispatch_evaluation(
                     &plan.repo_id,
                     &plan.task_id,
@@ -4209,6 +4226,7 @@ mod tests {
             deployment_id: "model".into(), deployment_version: 1, priority, max_concurrency: 1, allowed_networks: Vec::new(),
         };
         let catalog = agent_controller_core::DispatchCatalog {
+            stack_dictionaries: Default::default(),
             profiles: vec![profile("weak", 1), profile("strong", 0)],
             processes: Vec::new(),
             deployments: vec![agent_controller_core::ModelDeployment {
@@ -4653,7 +4671,7 @@ mod tests {
 
     #[test]
     fn task_skill_tags_are_optional_hints_and_never_required_capabilities() {
-        let requirements = task_requirements_from_tags(&[
+        let requirements = task_requirements_from_tags(&agent_controller_core::DispatchCatalog::default(), None, &[
             "rust".into(),
             "privileged-secret-reader".into(),
             "  ".into(),
@@ -4771,7 +4789,7 @@ mod tests {
                 entities.push(entity(CatalogKind::Image, "rust", version, serde_json::json!({"display_name": "Rust", "registry": "corp", "reference": reference, "roles": ["explore"]})));
             }
             let ready = entities.iter().filter(|e| e.kind == CatalogKind::Deployment).map(|e| e.id).collect();
-            metadata::agent_catalog::build_catalog(&entities, &std::collections::HashSet::new(), &std::collections::HashSet::new(), &ready)
+            metadata::agent_catalog::build_catalog(&entities, &std::collections::HashSet::new(), &std::collections::HashSet::new(), &ready, &std::collections::BTreeMap::new())
         };
         // What image a Job would start with, asking for the capability that selects the profile.
         let job_image = |catalog: &agent_controller_core::DispatchCatalog, capability: &str| -> Option<String> {
@@ -4797,6 +4815,65 @@ mod tests {
         let gone = catalog_with(None);
         assert_eq!(job_image(&gone, "named"), None);
         assert_eq!(job_image(&gone, "legacy"), Some("legacy@sha256:1111".to_owned()));
+    }
+
+    /// agent-images-and-run-journal 1.6 (REQ-ARI-004) through the path a task takes: the catalog the platform serves (images with their
+    /// stack tags, the organization's dictionary), over the wire to the controller, the task's tags turned into requirements, dispatch.
+    /// A `rust` task goes to the rust image though a node image has the greater priority; a `kotlin` task with only a java image waits and
+    /// the evaluation names the stack; a tag outside the dictionary limits nothing.
+    #[test]
+    fn a_task_goes_only_to_a_profile_whose_image_has_its_stack() {
+        use metadata::{CatalogEntity, CatalogKind};
+        use serde_json::json;
+        let org = uuid::Uuid::new_v4();
+        let entity = |kind, slug: &str, body: serde_json::Value| CatalogEntity {
+            id: uuid::Uuid::new_v4(), org_id: org, kind, slug: slug.to_owned(), version: 1, body,
+            created_by: "t".into(), changed_by: "t".into(), changed_at: chrono::Utc::now(),
+        };
+        let reference = |digit: &str| format!("harbor.corp/agents/x@sha256:{}", digit.repeat(64));
+        let profile = |slug: &str, image: &str| entity(CatalogKind::Profile, slug, json!({"ready": true, "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60}));
+        let runtime = |slug: &str, profile: &str, priority: i32| entity(CatalogKind::Runtime, slug, json!({"profile_id": profile, "profile_version": 1, "role": "coding", "deployment": "qwen", "priority": priority, "max_concurrency": 1, "enabled": true}));
+        let mut entities = vec![
+            entity(CatalogKind::Provider, "ollama", json!({"display_name": "o", "kind": "openai-compatible", "base_url": "http://x/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})),
+            entity(CatalogKind::Deployment, "qwen", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 4, "enabled": true})),
+            entity(CatalogKind::Image, "node-img", json!({"display_name": "Node", "registry": "corp", "reference": reference("a"), "stack_tags": ["node"], "roles": ["coding"]})),
+            entity(CatalogKind::Image, "rust-img", json!({"display_name": "Rust", "registry": "corp", "reference": reference("b"), "stack_tags": ["rust"], "roles": ["coding"]})),
+            entity(CatalogKind::Image, "java-img", json!({"display_name": "Java", "registry": "corp", "reference": reference("c"), "stack_tags": ["java"], "roles": ["coding"]})),
+            profile("node-worker", "node-img"), profile("rust-worker", "rust-img"), profile("java-worker", "java-img"),
+            runtime("node-coding", "node-worker", 100), runtime("rust-coding", "rust-worker", 10), runtime("java-coding", "java-worker", 50),
+        ];
+        let deployment = entities.iter().find(|e| e.kind == CatalogKind::Deployment).map(|e| e.id).unwrap();
+        let dictionaries = std::collections::BTreeMap::from([(org, ["rust", "node", "java", "kotlin"].map(String::from).to_vec())]);
+        let built = |entities: &[CatalogEntity]| metadata::agent_catalog::build_catalog(entities, &std::collections::HashSet::new(), &std::collections::HashSet::from([deployment]), &std::collections::HashSet::from([deployment]), &dictionaries);
+        // Over the wire, as the controller receives it.
+        let catalog = agent_controller_core::DispatchCatalog::from_json(&serde_json::to_vec(&built(&entities)).unwrap()).unwrap();
+        let org_id = org.to_string();
+        let ask = |tags: &[&str]| {
+            let tags: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
+            let requirements = task_requirements_from_tags(&catalog, Some(&org_id), &tags);
+            let request = agent_controller_core::DispatchRequest { repo_id: "r".into(), organization_id: Some(org_id.clone()), role: agent_controller_core::ProfileRole::Coding, requirements, in_flight: std::collections::BTreeMap::new() };
+            (catalog.dispatch(&request).map(|selection| selection.profile.id), request)
+        };
+
+        assert_eq!(ask(&["rust"]).0.unwrap(), "rust-worker", "the stack is a requirement: not the profile with the greater priority");
+        assert_eq!(ask(&["node"]).0.unwrap(), "node-worker");
+        assert_eq!(ask(&["urgent-fix"]).0.unwrap(), "node-worker", "a tag outside the dictionary limits nothing: the first profile by priority");
+        assert_eq!(ask(&[]).0.unwrap(), "node-worker");
+        let (kotlin, request) = ask(&["kotlin"]);
+        let Err(agent_controller_core::DispatchError::NoEligibleProfile { excluded }) = kotlin else { panic!("a kotlin task must wait, not go to the java profile") };
+        assert!(excluded.iter().any(|reason| reason.starts_with("java-worker@1:missing_capability:stack:kotlin")), "{excluded:?}");
+        let explanation = waiting_explanation(&catalog, &request, &excluded);
+        assert_eq!(explanation["reason"], "no_profile_for_stack: kotlin", "the evaluation names the stack that is missing");
+        assert_eq!(explanation["required_capabilities"], json!(["stack:kotlin"]));
+
+        // An image of the stack is registered and given a profile: the next time the task is looked at, it goes there.
+        entities.push(entity(CatalogKind::Image, "kotlin-img", json!({"display_name": "Kotlin", "registry": "corp", "reference": reference("d"), "stack_tags": ["kotlin"], "roles": ["coding"]})));
+        entities.push(profile("kotlin-worker", "kotlin-img"));
+        entities.push(runtime("kotlin-coding", "kotlin-worker", 1));
+        let catalog = agent_controller_core::DispatchCatalog::from_json(&serde_json::to_vec(&built(&entities)).unwrap()).unwrap();
+        let requirements = task_requirements_from_tags(&catalog, Some(&org_id), &["kotlin".to_owned()]);
+        let request = agent_controller_core::DispatchRequest { repo_id: "r".into(), organization_id: Some(org_id.clone()), role: agent_controller_core::ProfileRole::Coding, requirements, in_flight: std::collections::BTreeMap::new() };
+        assert_eq!(catalog.dispatch(&request).unwrap().profile.id, "kotlin-worker");
     }
 
     /// REQ-ACI-016: the Job carries the advisor under the advisor's own key. Its secret reference is not
@@ -5506,6 +5583,7 @@ mod tests {
     #[test]
     fn persisted_intent_keeps_the_profile_identity_across_reconciliation() {
         let catalog = agent_controller_core::DispatchCatalog {
+            stack_dictionaries: Default::default(),
             profiles: vec![agent_controller_core::AgentProfile {
                 id: "rust".into(),
                 version: 3,

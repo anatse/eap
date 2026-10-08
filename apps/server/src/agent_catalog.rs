@@ -20,7 +20,7 @@ use axum::{
 use common::OrgId;
 use metadata::{CatalogEntity, CatalogKind};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 pub use metadata::agent_catalog::{build_catalog, resolve_skill_set};
@@ -39,6 +39,7 @@ fn etag(
     admitted_for_propose: &HashSet<Uuid>,
     admitted_for_coding: &HashSet<Uuid>,
     ready_deployments: &HashSet<Uuid>,
+    stack_dictionaries: &BTreeMap<Uuid, Vec<String>>,
 ) -> String {
     let mut admitted: Vec<Uuid> = scoped.iter().map(|e| e.id).filter(|id| admitted_for_propose.contains(id)).collect();
     admitted.sort();
@@ -70,6 +71,15 @@ fn etag(
         hasher.update(b"ready-deployment");
         hasher.update(id.as_bytes());
     }
+    // The stack dictionaries are served too (REQ-ARI-004): an administrator adding a tag changes which task tags are requirements.
+    for (org, tags) in stack_dictionaries {
+        hasher.update(b"stack-dictionary");
+        hasher.update(org.as_bytes());
+        for tag in tags {
+            hasher.update(tag.as_bytes());
+            hasher.update([0]);
+        }
+    }
     let digest = hasher.finalize();
     let tag: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
     format!("\"{tag}\"")
@@ -95,11 +105,24 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
     let admitted = crate::model_catalog::admitted_for_propose(&state, &expanded).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
     let admitted_coding = crate::model_catalog::admitted_for_coding(&state, &expanded).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
     let ready = crate::model_catalog::ready_deployments(&state, &expanded).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
-    let tag = etag(&expanded, &admitted, &admitted_coding, &ready);
+    let dictionaries = stack_dictionaries(&state, &visible).await?;
+    let tag = etag(&expanded, &admitted, &admitted_coding, &ready, &dictionaries);
     let matches = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v == tag);
-    let mut response = if matches { StatusCode::NOT_MODIFIED.into_response() } else { Json(build_catalog(&expanded, &admitted, &admitted_coding, &ready)).into_response() };
+    let mut response = if matches { StatusCode::NOT_MODIFIED.into_response() } else { Json(build_catalog(&expanded, &admitted, &admitted_coding, &ready, &dictionaries)).into_response() };
     response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&tag).expect("an ETag is ASCII"));
     Ok(response)
+}
+
+/// The stack tag dictionary of each organization the caller sees (REQ-ARI-004).
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+async fn stack_dictionaries(state: &AppState, organizations: &[Uuid]) -> Result<BTreeMap<Uuid, Vec<String>>, Response> {
+    let rows: Vec<(Uuid, Vec<String>)> = sqlx::query_as("SELECT id, stack_tags FROM organization WHERE id = ANY($1)")
+        .bind(organizations)
+        .fetch_all(&state.db_pool)
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response())?;
+    Ok(rows.into_iter().map(|(org, mut tags)| { tags.sort(); (org, tags) }).collect())
 }
 
 /// The dispatch contract matches exact organization ids. Expand a catalog
@@ -131,7 +154,7 @@ mod tests {
             .filter(|entity| entity.kind == CatalogKind::Deployment)
             .map(|entity| entity.id)
             .collect();
-        build_catalog(entities, admitted, &HashSet::new(), &ready)
+        build_catalog(entities, admitted, &HashSet::new(), &ready, &BTreeMap::new())
     }
 
     fn entity(kind: CatalogKind, slug: &str, version: i32, body: Value) -> CatalogEntity {
@@ -163,7 +186,7 @@ mod tests {
             changed_at: chrono::Utc::now(),
         };
         let no_admissions = HashSet::new();
-        assert_ne!(etag(&[make(Uuid::new_v4())], &no_admissions, &no_admissions, &no_admissions), etag(&[make(Uuid::new_v4())], &no_admissions, &no_admissions, &no_admissions));
+        assert_ne!(etag(&[make(Uuid::new_v4())], &no_admissions, &no_admissions, &no_admissions, &BTreeMap::new()), etag(&[make(Uuid::new_v4())], &no_admissions, &no_admissions, &no_admissions, &BTreeMap::new()));
     }
 
     fn catalog_after_a_profile_edit() -> Vec<CatalogEntity> {
@@ -343,7 +366,7 @@ mod tests {
         assert_eq!((old_catalog.profiles[0].provider_retry_delay_seconds, new_catalog.profiles[0].provider_retry_delay_seconds), (300, 900), "the pause before a provider retry is the profile's setting, 300 s when it names none");
         assert_eq!((new_catalog.profiles[0].max_attempts, new_catalog.profiles[0].escalation_depth, new_catalog.profiles[0].advisor_consultations_per_attempt), (5, 0, 2));
         assert_eq!(old_catalog.deployments[0].version, new_catalog.deployments[0].version, "editing the profile does not require a deployment edit");
-        assert_ne!(etag(&before, &HashSet::new(), &HashSet::new(), &HashSet::new()), etag(&after, &HashSet::new(), &HashSet::new(), &HashSet::new()), "the controller's next conditional poll must observe the new profile version");
+        assert_ne!(etag(&before, &HashSet::new(), &HashSet::new(), &HashSet::new(), &BTreeMap::new()), etag(&after, &HashSet::new(), &HashSet::new(), &HashSet::new(), &BTreeMap::new()), "the controller's next conditional poll must observe the new profile version");
         let document = serde_json::to_vec(&new_catalog).unwrap();
         let parsed = DispatchCatalog::from_json(&document).expect("the live controller accepts the updated profile");
         assert_eq!(parsed.profiles[0].max_attempts, 5);
@@ -353,13 +376,13 @@ mod tests {
     fn only_a_deployment_verified_for_its_current_configuration_is_dispatch_ready() {
         let entities = catalog_after_a_profile_edit();
         let deployment_id = entities.iter().find(|entity| entity.kind == CatalogKind::Deployment).unwrap().id;
-        let not_verified = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &HashSet::new());
+        let not_verified = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &HashSet::new(), &BTreeMap::new());
         assert!(!not_verified.deployments[0].ready);
-        let verified = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &HashSet::from([deployment_id]));
+        let verified = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &HashSet::from([deployment_id]), &BTreeMap::new());
         assert!(verified.deployments[0].ready);
         assert_ne!(
-            etag(&entities, &HashSet::new(), &HashSet::new(), &HashSet::new()),
-            etag(&entities, &HashSet::new(), &HashSet::new(), &HashSet::from([deployment_id])),
+            etag(&entities, &HashSet::new(), &HashSet::new(), &HashSet::new(), &BTreeMap::new()),
+            etag(&entities, &HashSet::new(), &HashSet::new(), &HashSet::from([deployment_id]), &BTreeMap::new()),
             "verification changes the controller feed even when no catalog entity changed",
         );
     }
@@ -379,7 +402,7 @@ mod tests {
         assert_eq!(a.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("Old words."));
         assert_eq!(b.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("New words."));
         assert_eq!(a.deployments[0].version, b.deployments[0].version, "the deployment itself was not edited");
-        assert_ne!(etag(&before, &HashSet::new(), &HashSet::new(), &HashSet::new()), etag(&after, &HashSet::new(), &HashSet::new(), &HashSet::new()), "a controller polling with the old validator must fetch again");
+        assert_ne!(etag(&before, &HashSet::new(), &HashSet::new(), &HashSet::new(), &BTreeMap::new()), etag(&after, &HashSet::new(), &HashSet::new(), &HashSet::new(), &BTreeMap::new()), "a controller polling with the old validator must fetch again");
     }
 
     /// A reference to a set the feed does not contain must be visible, not a
@@ -434,6 +457,6 @@ mod tests {
     fn an_admission_moves_the_etag_although_no_entity_changed() {
         let entities = propose_catalog();
         let deployment = entities.iter().find(|e| e.kind == CatalogKind::Deployment).unwrap().id;
-        assert_ne!(etag(&entities, &HashSet::new(), &HashSet::new(), &HashSet::new()), etag(&entities, &HashSet::from([deployment]), &HashSet::new(), &HashSet::new()));
+        assert_ne!(etag(&entities, &HashSet::new(), &HashSet::new(), &HashSet::new(), &BTreeMap::new()), etag(&entities, &HashSet::from([deployment]), &HashSet::new(), &HashSet::new(), &BTreeMap::new()));
     }
 }

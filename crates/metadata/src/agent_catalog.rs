@@ -31,7 +31,7 @@ pub async fn current_dispatch_catalog(pool: &PgPool, repo_id: RepoId) -> Result<
     let entities = repository.list(Some(org_id), None).await?;
     let entities = expand_subtree_assignments(pool, entities).await?;
     let ready = ready_deployments(pool, &entities).await?;
-    let catalog = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &ready);
+    let catalog = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &ready, &BTreeMap::new());
     Ok((Some(org_id), catalog))
 }
 
@@ -163,6 +163,7 @@ pub fn build_catalog(
     admitted_for_propose: &HashSet<Uuid>,
     admitted_for_coding: &HashSet<Uuid>,
     ready_deployments: &HashSet<Uuid>,
+    stack_dictionaries: &BTreeMap<Uuid, Vec<String>>,
 ) -> DispatchCatalog {
     let of = |kind: CatalogKind| entities.iter().filter(move |e| e.kind == kind);
     let providers: BTreeMap<&str, &CatalogEntity> = of(CatalogKind::Provider).map(|e| (e.slug.as_str(), e)).collect();
@@ -179,6 +180,9 @@ pub fn build_catalog(
     // The reference of each image, by organization and slug (REQ-ARI-003): a profile that names an image runs the reference the catalog
     // holds now, so editing or re-verifying the image reaches the next Job, and the profile body never carries a copy of it.
     let image_references: BTreeMap<(Uuid, &str), String> = of(CatalogKind::Image).map(|e| ((e.org_id, e.slug.as_str()), text(&e.body, "reference"))).collect();
+    // The stack tags of each image (REQ-ARI-004): a profile that runs the image carries them as `stack:<tag>` capabilities, which is
+    // how a task's stack requirement reaches the existing capability check.
+    let image_stacks: BTreeMap<(Uuid, &str), Vec<String>> = of(CatalogKind::Image).map(|e| ((e.org_id, e.slug.as_str()), strings(&e.body, "stack_tags"))).collect();
     // A profile written before images existed names none and keeps its `image_digest` string.
     fn image_of(e: &CatalogEntity) -> Option<&str> {
         e.body.get("image").and_then(Value::as_str).filter(|slug| !slug.is_empty())
@@ -190,7 +194,16 @@ pub fn build_catalog(
             version: e.version as u32,
             // A profile whose image is gone from the catalog is not ready: it must be seen not to run, not run on a stale copy.
             ready: flag(&e.body, "ready") && image_of(e).is_none_or(|slug| image_references.contains_key(&(e.org_id, slug))),
-            capabilities: strings(&e.body, "capabilities"),
+            capabilities: {
+                let mut capabilities = strings(&e.body, "capabilities");
+                for tag in image_of(e).and_then(|slug| image_stacks.get(&(e.org_id, slug))).into_iter().flatten() {
+                    let capability = format!("{}{tag}", agent_controller_core::STACK_CAPABILITY_PREFIX);
+                    if !capabilities.contains(&capability) {
+                        capabilities.push(capability);
+                    }
+                }
+                capabilities
+            },
             allowed_tools: strings(&e.body, "allowed_tools"),
             isolation: if text(&e.body, "isolation") == "kata" { IsolationClass::Kata } else { IsolationClass::Standard },
             image_digest: match image_of(e) {
@@ -317,5 +330,8 @@ pub fn build_catalog(
         })
         .collect();
 
-    DispatchCatalog { profiles, deployments, runtimes, assignments, processes }
+    DispatchCatalog {
+        profiles, deployments, runtimes, assignments, processes,
+        stack_dictionaries: stack_dictionaries.iter().map(|(org, tags)| (org.to_string(), tags.clone())).collect(),
+    }
 }
