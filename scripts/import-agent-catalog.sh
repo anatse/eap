@@ -3,10 +3,11 @@
 # (model-provider-admin task 1.3). It only ADDS what the platform lacks: an entity
 # that already exists is never overwritten (what was set on the models page
 # outranks this file), and a difference is listed under "diverged". Since
-# agent-images-and-run-journal D17 it no longer creates profiles: a profile runs an image
-# of the catalog, and this file only has an image digest, so a catalog that carries a
-# profile is refused with the profile's name. Register the image and make the profile on
-# the models page (or demo/stand-live-image-run.sh), then import the rest.
+# agent-images-and-run-journal D17 it never writes a profile: a profile runs an image of
+# the catalog, and this file only has an image digest. The profiles of the file, and the
+# runtimes whose profile is not in the catalog, are listed under "skipped" with the reason.
+# Register the image and make the profile on the models page (or
+# demo/stand-live-image-run.sh); the rest loads.
 #
 #   ORG_ID=<organization uuid> AUTH_HEADER='Authorization: Bearer <token>' \
 #     sh scripts/import-agent-catalog.sh [catalog.json]
