@@ -12,6 +12,7 @@
 
 mod availability;
 mod agent_run_journal;
+mod agent_run_journal_retention;
 mod agent_tasks;
 mod anchor_remap;
 mod agent_tools;
@@ -995,6 +996,7 @@ async fn async_main(cfg: AppConfig) {
         std::time::Duration::from_secs(3600),
     );
     agent_run_grant_retention::spawn_scheduler(state.db_pool.clone(), std::time::Duration::from_secs(900));
+    agent_run_journal_retention::spawn_scheduler(&state, std::time::Duration::from_secs(900));
     // P3-7: periodic pull-mirror sync (real `git fetch`, deduped across
     // nodes via `lease::mirror_job_kind`). Five minutes is a real,
     // conservative default -- see `mirror_scheduler.rs`'s own module doc
@@ -1457,6 +1459,7 @@ fn build_app(state: AppState) -> Router {
         .route("/orgs/{id}/agent-images", get(model_catalog::list_images))
         .route("/orgs/{id}/stack-tags", get(model_catalog::get_stack_tags).put(model_catalog::put_stack_tags))
         .route("/orgs/{id}/agent-run-journal", get(agent_runs::get_journal_settings).put(agent_runs::put_journal_settings))
+        .route("/orgs/{id}/agent-run-journal/entries", axum::routing::delete(agent_runs::delete_journals))
         .route("/orgs/{id}/model-catalog-secrets", get(model_catalog::list_secrets))
         .route("/orgs/{id}/model-catalog-secrets/{name}", put(model_catalog::put_secret).delete(model_catalog::delete_secret))
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version).delete(model_catalog::delete))
@@ -3598,6 +3601,7 @@ mod tests {
         RouteSpec { method: "PUT", path: "/orgs/{id}/stack-tags", body: Some(r#"{"tags":["rust"]}"#) },
         RouteSpec { method: "GET", path: "/orgs/{id}/agent-run-journal", body: None },
         RouteSpec { method: "PUT", path: "/orgs/{id}/agent-run-journal", body: Some(r#"{"enabled":true,"retention_days":30}"#) },
+        RouteSpec { method: "DELETE", path: "/orgs/{id}/agent-run-journal/entries", body: None },
         RouteSpec { method: "POST", path: "/orgs/{id}/model-catalog", body: Some(r#"{"kind":"provider","slug":"x","body":{}}"#) },
         RouteSpec { method: "GET", path: "/model-catalog/{id}", body: None },
         RouteSpec { method: "GET", path: "/model-catalog/{id}/budget", body: None },
@@ -10226,6 +10230,94 @@ rules:
         let entry = &after_tamper["entries"][0];
         assert!(entry["body"].is_null() && entry["error"].as_str().is_some_and(|e| e.contains("read back")), "{entry}");
         assert!(!after_tamper.to_string().contains("FORGED"));
+    }
+
+    /// agent-images-and-run-journal 2.5 (REQ-ARJ-004): an entry older than its organization's term is removed with its BODY in the object
+    /// store, not only its index row; switching the setting off removes nothing by itself; "Delete journals" removes every entry of the
+    /// organization -- bodies and rows -- leaves the runs, leaves another organization's journals, and is for a person who administers.
+    #[tokio::test]
+    async fn a_journal_is_removed_with_its_bodies_by_term_and_on_request_and_only_in_its_organization() {
+        // Two organizations, each with a run that wrote four entries through the real route into the real object store.
+        async fn journaled_run(fixture: &ProposalFixture) -> (Uuid, Uuid, String) {
+            let repo = fixture.repo_id.as_uuid();
+            let org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1").bind(repo).fetch_one(&fixture.pool).await.unwrap();
+            fixture.state.organizations.set_journal_settings(common::OrgId::new(org_id), metadata::AgentRunJournalSettings { enabled: true, retention_days: 7 }).await.unwrap();
+            let session = mcp_initialize(&fixture.app).await;
+            let created = mcp_call_tool(&fixture.app, &session, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "retention-test"})).await;
+            let run = created["result"]["structuredContent"].clone();
+            let run_id: Uuid = run["id"].as_str().unwrap().parse().unwrap();
+            let grant = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", run["grant_token"].as_str().unwrap())));
+            for seq in 1..=4 {
+                let (status, put) = put_json_as(&fixture.app, Some(&grant), &format!("/repos/{repo}/agent-runs/{run_id}/journal/{seq}"), serde_json::json!({"kind": "note", "body": {"n": seq}})).await;
+                assert_eq!(status, StatusCode::OK, "{put}");
+            }
+            (org_id, run_id, grant)
+        }
+        let (mine, other) = (proposal_fixture(false).await, proposal_fixture(false).await);
+        let (org, run, _) = journaled_run(&mine).await;
+        let (other_org, other_run, _) = journaled_run(&other).await;
+        let (pool, blobs) = (mine.pool.clone(), mine.state.blob_store.clone());
+        let keys = |run: Uuid| {
+            let pool = pool.clone();
+            async move { sqlx::query_as::<_, (i32, String)>("SELECT seq, blob_key FROM agent_run_journal_entry WHERE run_id = $1 ORDER BY seq").bind(run).fetch_all(&pool).await.unwrap() }
+        };
+        let held = |keys: Vec<(i32, String)>| {
+            let blobs = blobs.clone();
+            async move {
+                let mut present = Vec::new();
+                for (seq, key) in keys {
+                    if blobs.stat(&key).await.is_ok() {
+                        present.push(seq);
+                    }
+                }
+                present
+            }
+        };
+        let age = |run: Uuid, seq: i32, days: i32| {
+            let pool = pool.clone();
+            async move { sqlx::query("UPDATE agent_run_journal_entry SET recorded_at = now() - make_interval(days => $3) WHERE run_id = $1 AND seq = $2").bind(run).bind(seq).bind(days).execute(&pool).await.unwrap(); }
+        };
+        let all_keys = keys(run).await;
+        assert_eq!(held(all_keys.clone()).await, [1, 2, 3, 4], "the bodies are in the store");
+
+        // By term: entries 1 and 2 are older than the 7 days of the organization, 3 is not, 4 is new. Both halves go, for the two only.
+        age(run, 1, 10).await;
+        age(run, 2, 8).await;
+        age(run, 3, 3).await;
+        age(other_run, 1, 10).await; // another organization's term is its own: also 7 days here, so it goes too
+        assert_eq!(agent_run_journal_retention::purge_expired(&pool, &blobs).await.unwrap(), 3);
+        assert_eq!(keys(run).await.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [3, 4], "the rows of the expired entries are gone");
+        assert_eq!(held(all_keys.clone()).await, [3, 4], "and so are their bodies in the object store, not only the index");
+
+        // Switching the setting off removes nothing by itself, and the term keeps running for what was written.
+        mine.state.organizations.set_journal_settings(common::OrgId::new(org), metadata::AgentRunJournalSettings { enabled: false, retention_days: 7 }).await.unwrap();
+        assert_eq!(agent_run_journal_retention::purge_expired(&pool, &blobs).await.unwrap(), 0);
+        assert_eq!(held(all_keys.clone()).await, [3, 4]);
+        age(run, 3, 30).await;
+        assert_eq!(agent_run_journal_retention::purge_expired(&pool, &blobs).await.unwrap(), 1, "an entry past the term goes though the journal is off now");
+
+        // "Delete journals": a person who administers; an agent token is refused; the other organization is untouched; the runs stay.
+        let uri = |org: Uuid| format!("/orgs/{org}/agent-run-journal/entries");
+        let owner_token = auth::pat::create(&pool, &mine.subject, "owner", None).await.unwrap().token;
+        let human = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{owner_token}")));
+        let stranger_token = auth::pat::create(&pool, "somebody-else", "stranger", None).await.unwrap().token;
+        let stranger = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{stranger_token}")));
+        let delete = |auth: String, org: Uuid| {
+            let app = mine.app.clone();
+            async move { delete_as(&app, Some(&auth), &uri(org)).await }
+        };
+        assert_eq!(delete(stranger, org).await.0, StatusCode::FORBIDDEN, "someone who does not administer the organization");
+        assert_eq!(keys(run).await.len(), 1, "a refused request deletes nothing");
+        let (status, deleted) = delete(human.clone(), org).await;
+        assert_eq!((status, deleted["deleted"].as_u64()), (StatusCode::OK, Some(1)), "{deleted}");
+        assert!(keys(run).await.is_empty());
+        assert_eq!(held(all_keys).await, Vec::<i32>::new(), "no body of the organization is left");
+        let other_keys = keys(other_run).await;
+        assert_eq!(other_keys.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [2, 3, 4], "another organization's journal is not touched");
+        assert_eq!(held(other_keys).await, [2, 3, 4]);
+        let (status, still_there) = get_json_as(&mine.app, Some(&human), &format!("/repos/{}/agent-runs/{run}", mine.repo_id.as_uuid())).await;
+        assert_eq!(status, StatusCode::OK, "the run stays: {still_there}");
+        assert_ne!(other_org, org);
     }
 
     /// agent-run-journal 2.1 (REQ-ARJ-001): the journal setting is off by default with 30 days of retention, any member reads it,

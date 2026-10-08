@@ -1642,5 +1642,25 @@
       "tool_call": "tool call",
       "note": "note"
     }
+  },
+  "org_run_journal": {
+    "title": "Detailed journal of managed agents",
+    "description": "Full texts of requests to the model, its answers and tool calls, secrets masked. A run takes the setting when it is created: switching it does not change runs under way.",
+    "enabled": "Write the detailed journal",
+    "retention": "Keep for",
+    "days": "days",
+    "retention_range": "The term is 1 to 365 days.",
+    "off_keeps": "Switching it off deletes nothing: what was written is kept until its term ends.",
+    "save": "Save",
+    "saved": "Saved.",
+    "load_error": "The setting could not be loaded.",
+    "save_error": "Could not save.",
+    "delete_all": "Delete journals",
+    "delete_confirm": "Delete the journals of all runs of the organization? The runs themselves stay.",
+    "delete_yes": "Yes, delete",
+    "cancel": "Cancel",
+    "deleted_one": "{{count}} entry deleted.",
+    "deleted_other": "{{count}} entries deleted.",
+    "delete_error": "Could not delete the journals."
   }
 }
