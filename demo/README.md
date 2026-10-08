@@ -28,6 +28,29 @@ level above `cargo test`.
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 
+## Image registry of the stand
+
+The stand has its own OCI registry (`distribution`), so the images of the stand -- the validation image and the worker images -- are pulled
+from a registry the way they are in production, not imported into the node's containerd. Nothing in the platform knows its address: it is an
+ordinary registry in the model catalog of the stand's organization (`agent-images-and-run-journal` D3, REQ-ARI-002).
+
+```sh
+./demo/stand-registry.sh up         # the registry on the local cluster (k8s/dev-stack/registry.yaml), port 5000 on the host
+./demo/stand-registry.sh push       # push rust-validation and the worker image into it
+PLATFORM_TOKEN=<administrator's PAT> ORG_ID=<organization of the stand> ./demo/stand-registry.sh register
+./demo/stand-registry.sh status     # what the registry holds
+```
+
+The address, the slug of the registry in the catalog, the platform URL and the list of images are settings in `stand-registry.env`. The
+`podman compose` stand has the same registry as the `registry` service of `docker-compose.yml` (port `DEMO_REGISTRY_PORT`, 5000 by default).
+
+**Nodes.** The cluster here is a single node on this machine, so the node's containerd reaches the registry as `localhost:5000`; containerd
+treats `localhost` as a registry that may speak plain HTTP, and no node configuration is needed. For a registry on another host, or for a
+cluster with more nodes, each node needs a `hosts.toml` for it (containerd `config_path`), for example
+`/etc/containerd/certs.d/<host:port>/hosts.toml` with `server = "http://<host:port>"` and a `[host."http://<host:port>"]` table with
+`capabilities = ["pull", "resolve"]`. `register` creates the registry in the catalog and registers each image by its tag: the platform resolves
+the tag to a digest and checks it with the registry, so the profiles run the digest.
+
 ## Agent-Ready partner showcase
 
 Product materials:
