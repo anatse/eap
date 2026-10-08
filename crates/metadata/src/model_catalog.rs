@@ -564,9 +564,6 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             check_image_reference(&body.reference)?;
             check_tags("stack_tags", &body.stack_tags)?;
             check_tags("tags", &body.tags)?;
-            if let Some(tag) = body.stack_tags.iter().find(|tag| body.tags.contains(tag)) {
-                return Err(invalid(format!("{tag} is both a stack tag and a free tag: a stack tag belongs in stack_tags only")));
-            }
             if body.roles.is_empty() {
                 return Err(invalid("an image must name at least one role it serves (explore, propose, coding)"));
             }
@@ -1534,7 +1531,6 @@ mod image_tests {
             ("a tag with a space", with("tags", json!(["has gpu"]))),
             ("a repeated tag", with("tags", json!(["gpu", "gpu"]))),
             ("a repeated stack tag", with("stack_tags", json!(["rust", "rust"]))),
-            ("a tag that is both stack and free", with("tags", json!(["rust"]))),
             ("a role that does not exist", with("roles", json!(["coding", "reviewer"]))),
             ("no roles", with("roles", json!([]))),
             ("an empty name", with("display_name", json!("  "))),
@@ -1543,6 +1539,8 @@ mod image_tests {
         ] {
             assert!(matches!(validate_body(CatalogKind::Image, &body), Err(Error::InvalidInput(_))), "{label} must be refused");
         }
+        // The same tag may be a stack tag and a free tag at once (decided 2026-10-08): the two lists are separate.
+        assert!(validate_body(CatalogKind::Image, &with("tags", json!(["rust"]))).is_ok());
         let all_roles = with("roles", json!(["explore", "propose", "coding"]));
         assert!(validate_body(CatalogKind::Image, &all_roles).is_ok());
         assert_eq!(CatalogKind::parse("image").unwrap(), CatalogKind::Image);
