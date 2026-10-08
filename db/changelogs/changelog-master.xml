@@ -202,4 +202,5 @@
     <include file="0184-managed-retry-wait-limit.sql" relativeToChangelogFile="true"/>
     <include file="0185-scheduled-task-start.sql" relativeToChangelogFile="true"/>
     <include file="0186-product-process-git-discovery-start.sql" relativeToChangelogFile="true"/>
+    <include file="0187-product-process-resolved-agent-profile.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
