@@ -333,8 +333,8 @@ resolved-набором; нет Basic/token-аутентификации к са
 ### Образы агентов и детальный журнал managed-запуска (2026-10-08)
 
 Change [`agent-images-and-run-journal`](changes/agent-images-and-run-journal/proposal.md), постановка.
-Новые capability `agent-runtime-images` (REQ-ARI-001…005) и `agent-run-journal` (REQ-ARJ-001…006).
+Новые capability `agent-runtime-images` (REQ-ARI-001…007) и `agent-run-journal` (REQ-ARJ-001…006).
 Пользователь 2026-10-08 выбрал: образ собирает и пушит в registry сам пользователь, платформа только
 регистрирует ссылку с digest и проверяет её (I1); журнал пишет полные тексты раундов с маскированием
-секретов (J1); свой registry в `demo/`, адрес registry не зашит, в проде внешний (D3); обязателен стековый
+секретов (J1); свой registry в `demo/`, адрес не зашит, registry — сущности каталога организации, их много, с настраиваемым поиском образов (D3, D3a, D3b); обязателен стековый
 тег задачи — по словарю стековых тегов организации (D5). См. [design.md](changes/agent-images-and-run-journal/design.md).
