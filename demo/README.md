@@ -51,6 +51,14 @@ cluster with more nodes, each node needs a `hosts.toml` for it (containerd `conf
 `capabilities = ["pull", "resolve"]`. `register` creates the registry in the catalog and registers each image by its tag: the platform resolves
 the tag to a digest and checks it with the registry, so the profiles run the digest.
 
+**Pitfall: do not pull a stand image from the registry by hand.** The stand still runs some images from the node's containerd under their
+local names (`localhost/enterprise-git-platform/...`, `imagePullPolicy: Never`). If the kubelet itself pulls the same image through the
+registry name (`localhost:5000/agents/...`, for example from a test Pod), it records the pull against that name
+(`/var/lib/kubelet/image_manager/pulled/`), and a Pod that asks for the image by its local name with `Never` is then refused with
+`ErrImageNeverPull` -- even though the image is on the node. Proving that a Job pulls from the registry is therefore done with an image that
+no Pod uses by a local name, or the two records are removed and the kubelet restarted afterwards. Pushing to the registry (`push`) does not
+touch the kubelet and is safe.
+
 ## Agent-Ready partner showcase
 
 Product materials:
