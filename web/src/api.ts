@@ -2263,6 +2263,29 @@ export async function getAgentRunJournal(repoId: string, runId: string, afterSeq
   return (await res.json()) as AgentRunJournalPage;
 }
 
+/// `GET /repos/{id}/tasks/{task}/history` (REQ-ATH-002): the history of a task over all its runs. A run event says whether a detailed journal
+/// was written; the journal itself is read with `getAgentRunJournal`.
+export interface TaskHistoryEvent {
+  seq: number;
+  kind: string;
+  run_id: string | null;
+  actor: string | null;
+  data: Record<string, unknown>;
+  recorded_at: string;
+  journal: { enabled: boolean; incomplete: boolean; entries: number; state: "written" | "not_written" } | null;
+}
+
+export interface TaskHistoryPage {
+  task_id: string;
+  events: TaskHistoryEvent[];
+  next_after_seq: number | null;
+}
+
+export async function getTaskHistory(repoId: string, taskId: string, afterSeq = 0, limit = 100): Promise<TaskHistoryPage> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/tasks/${taskId}/history?after_seq=${afterSeq}&limit=${limit}`), "GET task history");
+  return (await res.json()) as TaskHistoryPage;
+}
+
 /// REQ-ARJ-001 / REQ-ARJ-004: the organization's detailed run journal -- on or off, how many days it is kept, and "delete journals".
 export interface RunJournalSettings {
   enabled: boolean;

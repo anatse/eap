@@ -1451,6 +1451,7 @@ fn build_app(state: AppState) -> Router {
         )
         .route("/repos/{id}/tasks/{task_id}/blocked", get(agent_tasks::list_task_blocked))
         .route("/repos/{id}/tasks/{task_id}/attempts", get(agent_tasks::list_task_attempts))
+        .route("/repos/{id}/tasks/{task_id}/history", get(agent_tasks::get_task_history))
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
         .route("/repos/{id}/agent-runs/{run_id}/model-requests/admit", post(agent_runs::admit_deployment_model_request))
         .route("/agent-catalog", get(agent_catalog::get))
@@ -3720,6 +3721,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/tasks", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/tasks", body: Some(r#"{"title":"x"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/tasks/{task_id}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/tasks/{task_id}/history", body: None },
         RouteSpec { method: "PATCH", path: "/repos/{id}/tasks/{task_id}", body: Some(r#"{"title":"x"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/tasks/{task_id}", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/claim", body: Some("{}") },
@@ -10234,6 +10236,116 @@ rules:
         let entry = &after_tamper["entries"][0];
         assert!(entry["body"].is_null() && entry["error"].as_str().is_some_and(|e| e.contains("read back")), "{entry}");
         assert!(!after_tamper.to_string().contains("FORGED"));
+    }
+
+    /// agent-images-and-run-journal 2.7 (REQ-ATH-002): the history of a task that ran three times reads page by page, by REST and by the MCP
+    /// tool, with the events of EVERY run in order, each run event marked with the state of its journal (written / not written because the
+    /// setting was off or the journals are gone) and never carrying a body; a person without the right to read the task gets nothing, and the
+    /// bodies stay behind the run's own tool, which a grant bound to another run cannot open.
+    #[tokio::test]
+    async fn the_history_of_a_task_of_three_runs_is_read_by_page_in_both_channels_without_the_journal_bodies() {
+        let fixture = proposal_fixture(false).await;
+        let (pool, state) = (fixture.pool.clone(), fixture.state.clone());
+        let repo = fixture.repo_id.as_uuid();
+        let org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1").bind(repo).fetch_one(&pool).await.unwrap();
+        let set_journal = |enabled: bool| {
+            let state = state.clone();
+            async move { state.organizations.set_journal_settings(common::OrgId::new(org_id), metadata::AgentRunJournalSettings { enabled, retention_days: 30 }).await.unwrap() }
+        };
+        let agent = fixture.agent_bearer.clone();
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let change_id = output(&call(agent.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await)["repository_change_id"].as_str().unwrap().to_owned();
+        let task_id: Uuid = output(&call(agent.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "three runs", "repository_change_id": change_id})).await)["id"].as_str().unwrap().parse().unwrap();
+        output(&call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let new_run = || async {
+            let run = output(&call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "history-test", "repository_change_id": change_id, "agent_task_id": task_id})).await);
+            (run["id"].as_str().unwrap().parse::<Uuid>().unwrap(), run["grant_token"].as_str().unwrap().to_owned())
+        };
+        let set_status = |run: Uuid, status: &'static str| {
+            let pool = pool.clone();
+            async move { sqlx::query("UPDATE agent_run SET status = $2, started_at = COALESCE(started_at, now()) WHERE id = $1").bind(run).bind(status).execute(&pool).await.unwrap() }
+        };
+
+        // Run A wrote a journal with a recognisable prompt; B ran with the setting off; C ran with it on and its journal is gone.
+        set_journal(true).await;
+        let (run_a, grant_a) = new_run().await;
+        set_status(run_a, "running").await;
+        for seq in 1..=2 {
+            let (status, put) = put_json_as(&fixture.app, Some(&basic(&grant_a)), &format!("/repos/{repo}/agent-runs/{run_a}/journal/{seq}"), serde_json::json!({"kind": "note", "body": {"text": "SECRET-PROMPT-OF-RUN-A"}})).await;
+            assert_eq!(status, StatusCode::OK, "{put}");
+        }
+        set_status(run_a, "failed").await;
+        set_journal(false).await;
+        let (run_b, _) = new_run().await;
+        set_status(run_b, "running").await;
+        set_status(run_b, "failed").await;
+        set_journal(true).await;
+        let (run_c, grant_c) = new_run().await;
+        set_status(run_c, "running").await;
+        set_status(run_c, "completed").await;
+
+        let owner_token = auth::pat::create(&pool, &fixture.subject, "reader", None).await.unwrap().token;
+        let (owner_rest, owner_mcp) = (basic(&owner_token), format!("Bearer {owner_token}"));
+        let history = |query: &str| format!("/repos/{repo}/tasks/{task_id}/history{query}");
+
+        // Every run is in the history, in order, each run event marked with the state of its journal.
+        let (status, full) = get_json_as(&fixture.app, Some(&owner_rest), &history("")).await;
+        assert_eq!(status, StatusCode::OK, "{full}");
+        let events = full["events"].as_array().unwrap();
+        let seqs: Vec<i64> = events.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "oldest first: {seqs:?}");
+        let started: Vec<String> = events.iter().filter(|e| e["kind"] == "run_started").map(|e| e["run_id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(started, [run_a, run_b, run_c].map(|r| r.to_string()), "the events of every run, not the last one only: {full}");
+        let mark = |run: Uuid| events.iter().find(|e| e["kind"] == "run_started" && e["run_id"] == run.to_string()).unwrap()["journal"].clone();
+        assert_eq!(mark(run_a), serde_json::json!({"enabled": true, "incomplete": false, "entries": 2, "state": "written"}));
+        assert_eq!(mark(run_b), serde_json::json!({"enabled": false, "incomplete": false, "entries": 0, "state": "not_written"}), "the setting was off");
+        assert_eq!(mark(run_c), serde_json::json!({"enabled": true, "incomplete": false, "entries": 0, "state": "not_written"}), "enabled, but nothing to open");
+        assert!(events.iter().filter(|e| e["run_id"].is_null()).all(|e| e["journal"].is_null()), "only run events carry a journal mark");
+        assert!(!full.to_string().contains("SECRET-PROMPT-OF-RUN-A"), "the history never carries a journal body: {full}");
+
+        // Pages of two follow one another to the same events, none lost or repeated.
+        let mut paged = Vec::new();
+        let mut after = 0;
+        loop {
+            let (status, page) = get_json_as(&fixture.app, Some(&owner_rest), &history(&format!("?after_seq={after}&limit=2"))).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            assert!(page["events"].as_array().unwrap().len() <= 2);
+            paged.extend(page["events"].as_array().unwrap().iter().map(|e| e["seq"].as_i64().unwrap()));
+            match page["next_after_seq"].as_i64() {
+                Some(next) => after = next as i32,
+                None => break,
+            }
+        }
+        assert_eq!(paged, seqs);
+
+        // The MCP tool gives the same page.
+        let sid = mcp_initialize(&fixture.app).await;
+        let mcp_page = output(&mcp_call_tool(&fixture.app, &sid, Some(&owner_mcp), "get_task_history", serde_json::json!({"repo_id": repo, "task_id": task_id, "after_seq": seqs[2], "limit": 3})).await);
+        assert_eq!(mcp_page["events"].as_array().unwrap().iter().map(|e| e["seq"].as_i64().unwrap()).collect::<Vec<_>>(), seqs[3..6]);
+        assert_eq!(mcp_page["next_after_seq"].as_i64(), Some(seqs[5]));
+
+        // A person who cannot read the task gets nothing, in either channel; an unknown task is not found.
+        let stranger_token = auth::pat::create(&pool, "somebody-else", "stranger", None).await.unwrap().token;
+        let (status, _) = get_json_as(&fixture.app, Some(&basic(&stranger_token)), &history("")).await;
+        assert_ne!(status, StatusCode::OK);
+        let denied = mcp_call_tool(&fixture.app, &sid, Some(&format!("Bearer {stranger_token}")), "get_task_history", serde_json::json!({"repo_id": repo, "task_id": task_id})).await;
+        assert!(denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true), "{denied}");
+        let (status, _) = get_json_as(&fixture.app, Some(&owner_rest), &format!("/repos/{repo}/tasks/{}/history", Uuid::new_v4())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // The bodies are behind the run: the journal of run A opens for a reader of it, and not for a grant bound to run C.
+        let (status, journal) = get_json_as(&fixture.app, Some(&owner_rest), &format!("/repos/{repo}/agent-runs/{run_a}/journal")).await;
+        assert_eq!((status, journal["entries"][0]["body"]["text"].clone()), (StatusCode::OK, serde_json::json!("SECRET-PROMPT-OF-RUN-A")), "{journal}");
+        let other = mcp_call_tool(&fixture.app, &sid, Some(&format!("Bearer {grant_c}")), "get_agent_run_journal", serde_json::json!({"repo_id": repo, "run_id": run_a})).await;
+        assert!(other["error"].is_object() || other["result"]["isError"] == serde_json::json!(true), "a grant bound to run C reads no journal of run A: {other}");
+        assert!(!other.to_string().contains("SECRET-PROMPT-OF-RUN-A"));
     }
 
     /// agent-images-and-run-journal 2.5 (REQ-ARJ-004): an entry older than its organization's term is removed with its BODY in the object

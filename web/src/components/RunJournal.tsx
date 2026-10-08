@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { getAgentRunJournal, type AgentRunInfo, type AgentRunJournalEntry } from "@/api";
+import { getAgentRunJournal, type AgentRunJournalEntry } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
@@ -26,7 +26,7 @@ function roundSummary(entries: AgentRunJournalEntry[]) {
   return { input, output, durationMs, origin, tools: entries.filter((entry) => entry.kind === "tool_call").length };
 }
 
-export function RunJournal({ repoId, run }: { repoId: string; run: AgentRunInfo }) {
+export function RunJournal({ repoId, run }: { repoId: string; run: { id: string } }) {
   const { t } = useTranslation();
   const [entries, setEntries] = useState<AgentRunJournalEntry[]>([]);
   const [next, setNext] = useState<number | null>(null);

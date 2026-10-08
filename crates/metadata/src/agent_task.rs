@@ -354,6 +354,8 @@ pub trait AgentTaskRepository: Send + Sync {
     /// what makes a dependency visible from both ends rather than only
     /// from the task that declared it.
     async fn list_blocked_by(&self, blocking: Uuid) -> Result<Vec<AgentTask>>;
+    /// The task's history after `after_seq` (REQ-ATH-002), oldest first, with the journal state of each event's run.
+    async fn history(&self, task_id: Uuid, after_seq: i32, limit: i64) -> Result<Vec<crate::agent_task_event::TaskHistoryEvent>>;
 
     /// `agent-task-orchestration` task 1.2 (REQ-AEP-005). Call after
     /// `blocking` transitions to `done`: every dependent whose *every*
@@ -1133,6 +1135,10 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         );
         let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(blocked).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         rows.into_iter().map(row_to_task).collect()
+    }
+
+    async fn history(&self, task_id: Uuid, after_seq: i32, limit: i64) -> Result<Vec<crate::agent_task_event::TaskHistoryEvent>> {
+        crate::agent_task_event::history(&self.pool, task_id, after_seq, limit).await
     }
 
     async fn list_blocked_by(&self, blocking: Uuid) -> Result<Vec<AgentTask>> {

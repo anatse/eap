@@ -1622,6 +1622,25 @@
     "coding_admission_checks": "Valid edits in a row: {{passed}} of {{required}}. Admission needs all of them.",
     "admission_usage": "Usage: {{usage}}"
   },
+  "task_history": {
+    "badge": "History",
+    "title": "History of the task",
+    "loading": "Loading…",
+    "empty": "Nothing has happened to this task yet.",
+    "load_error": "The history could not be loaded.",
+    "more": "Load more",
+    "profile": "profile {{profile}}",
+    "show_journal_one": "Detailed journal ({{count}} entry)",
+    "show_journal_other": "Detailed journal ({{count}} entries)",
+    "hide_journal": "Hide the journal",
+    "journal_off": "No detailed journal was written for this run: the setting was off when it started.",
+    "journal_gone": "No detailed journal is kept for this run: it wrote none, or the journals were deleted.",
+    "kinds": {
+      "created": "created", "waiting": "waiting", "dispatched": "dispatched", "claimed": "claimed", "released": "released",
+      "run_started": "run started", "run_finished": "run finished", "retry_scheduled": "retry scheduled", "escalated": "escalated",
+      "cancelled": "cancelled", "reopened": "reopened", "completed": "completed", "blocked": "blocked", "mr_linked": "merge request linked"
+    }
+  },
   "run_journal": {
     "title": "Run journal",
     "not_written": "No detailed journal was written for this run: the organization's setting was off when it was created.",

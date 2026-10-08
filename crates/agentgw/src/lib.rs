@@ -167,6 +167,7 @@
 //! `tasks/phase-7-context.md`, not claimed done here.
 
 pub mod journal_read;
+pub mod task_history;
 pub mod edit_scope;
 mod jenkins_runner;
 pub mod tool_skills;
@@ -6702,6 +6703,18 @@ pub struct GetAgentRunParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetTaskHistoryParams {
+    pub repo_id: Uuid,
+    pub task_id: Uuid,
+    /// Return events after this `seq` (0 or absent: from the start). Use the previous page's `next_after_seq`.
+    #[serde(default)]
+    pub after_seq: Option<i32>,
+    /// At most this many events (default 100, at most 500).
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetAgentRunJournalParams {
     pub repo_id: Uuid,
     pub run_id: Uuid,
@@ -7749,6 +7762,7 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "get_blame", "list_replies", "list_tasks", "list_task_blocked", "list_task_blockers",
     // The journal holds the prompts and answers of a run: for people and analysts, not for a worker's own use.
     "get_agent_run_journal",
+    "get_task_history",
     "list_conversation_events",
     "list_product_process_definitions",
 ];
@@ -12212,6 +12226,23 @@ impl AgentGateway {
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
         Ok(Json(self.agent_run_output(run).await?))
+    }
+
+    #[tool(name = "get_task_history", description = "Read the history of a task page by page: dispatch decisions and waits (with the reason), claims, every run with its outcome, retries, escalations, cancellations. Each run event says whether a detailed journal was written; the journal itself is read with get_agent_run_journal, which needs the rights to read the run")]
+    async fn get_task_history(
+        &self,
+        Parameters(params): Parameters<GetTaskHistoryParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<task_history::TaskHistoryPage>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_task_history", path: None, resource_ref: "" }).await?;
+        let task = self.agent_tasks.get(params.task_id).await.map_err(Self::map_task_error)?;
+        if task.repo_id != repo_id {
+            return Err(McpError::invalid_request("task is not in this repository", None));
+        }
+        let page = task_history::read_page(self.agent_tasks.as_ref(), params.task_id, params.after_seq, params.limit).await.map_err(Self::map_task_error)?;
+        Ok(Json(page))
     }
 
     #[tool(name = "get_agent_run_journal", description = "Read the detailed journal of one managed run page by page: the messages sent to the model, its answers, and each tool call with its arguments and result, secrets masked. Readable with the rights to read the run")]
