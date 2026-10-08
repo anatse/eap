@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Среда автономной разработки</title>
+<style>
+  :root {
+    --ink: #14181f;
+    --ink-2: #4a5260;
+    --ink-3: #7b8494;
+    --wash: #f3f5f8;
+    --night: #10151d;
+    --night-2: #1b2330;
+    --human: #d9622b;
+    --human-soft: #fbe9df;
+    --agent: #1f7a8c;
+    --agent-soft: #dcf0f3;
+    --platform: #3d4a5c;
+    --platform-soft: #e6e9ee;
+    --font: "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b0f15; font-family: var(--font); color: var(--ink); -webkit-font-smoothing: antialiased; }
+  h1, h2, h3, p, ul { margin: 0; }
+
+  .deck { position: relative; width: 100vw; height: 100vh; overflow: hidden; }
+  .slide {
+    position: absolute; left: 50%; top: 50%;
+    width: 1280px; height: 720px;
+    background: #fff;
+    padding: 44px 56px 36px;
+    display: none; flex-direction: column;
+  }
+  .slide.active { display: flex; }
+
+  .kicker { font-size: 13px; letter-spacing: .14em; text-transform: uppercase; font-weight: 700; color: var(--ink-3); margin-bottom: 10px; display: flex; align-items: center; gap: 10px; }
+  .kicker i { width: 18px; height: 18px; border-radius: 5px; background: linear-gradient(135deg, var(--human) 0 50%, var(--agent) 50% 100%); }
+  h1 { font-size: 34px; line-height: 1.12; letter-spacing: -.015em; }
+  h1 em { font-style: normal; color: var(--agent); }
+  h2 { font-size: 32px; line-height: 1.15; letter-spacing: -.01em; }
+  .sub { margin-top: 12px; font-size: 17px; line-height: 1.45; color: var(--ink-2); max-width: 1060px; }
+  .sub b { color: var(--ink); }
+  .foot { margin-top: auto; padding-top: 12px; font-size: 12px; color: var(--ink-3); display: flex; justify-content: space-between; }
+
+  .role { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; padding: 4px 10px 4px 8px; border-radius: 999px; white-space: nowrap; }
+  .role::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .role.h { color: var(--human); background: var(--human-soft); }
+  .role.a { color: var(--agent); background: var(--agent-soft); }
+  .role.p { color: var(--platform); background: var(--platform-soft); }
+
+  /* слайд 1 */
+  .flow { margin-top: 20px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .step { border-radius: 14px; padding: 16px 18px 18px; }
+  .step.h { background: var(--human-soft); }
+  .step.a { background: var(--agent-soft); }
+  .step .n { font-size: 13px; font-weight: 800; color: var(--ink-3); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+  .step h3 { font-size: 18px; margin-bottom: 6px; }
+  .step p { font-size: 14px; line-height: 1.42; color: var(--ink-2); }
+  .band { margin-top: 10px; background: var(--platform-soft); border-radius: 12px; padding: 11px 18px; display: flex; gap: 14px; align-items: center; }
+  .band p { font-size: 14px; line-height: 1.4; color: var(--ink-2); }
+  .band b { color: var(--ink); }
+
+  .bottom { margin-top: 14px; display: grid; grid-template-columns: 1.55fr 1fr; gap: 14px; }
+  .dlc { background: var(--night); color: #eef1f5; border-radius: 16px; padding: 20px 22px; display: flex; flex-direction: column; }
+  .dlc .lbl { font-size: 12px; letter-spacing: .12em; text-transform: uppercase; font-weight: 700; color: #8e99ab; margin-bottom: 6px; }
+  .dlc h3 { font-size: 19px; line-height: 1.25; margin-bottom: 10px; }
+  .dlc ul { list-style: none; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .dlc li { background: var(--night-2); border-radius: 10px; padding: 9px 12px; font-size: 13.5px; line-height: 1.35; color: #c8d0dc; }
+  .dlc li b { color: #fff; }
+  .only { background: var(--human-soft); border-radius: 16px; padding: 20px 22px; }
+  .only h3 { font-size: 17px; line-height: 1.3; margin: 8px 0 8px; }
+  .only ul { list-style: none; padding: 0; display: grid; gap: 7px; }
+  .only li { font-size: 14px; line-height: 1.35; color: var(--ink-2); padding-left: 18px; position: relative; }
+  .only li::before { content: ""; position: absolute; left: 0; top: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--human); }
+
+  /* слайд 2 */
+  .s2 { margin-top: 20px; display: grid; grid-template-columns: 2fr 1fr; gap: 18px; }
+  .caps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .cap { background: var(--wash); border-radius: 14px; padding: 16px 16px 18px; }
+  .cap-hd { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .ico { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; flex: none; }
+  .ico svg { width: 17px; height: 17px; stroke: #fff; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .ico.h { background: var(--human); } .ico.a { background: var(--agent); } .ico.p { background: var(--platform); }
+  .cap h3 { font-size: 16px; line-height: 1.2; }
+  .cap p { font-size: 13.5px; line-height: 1.42; color: var(--ink-2); }
+  .ctrl { background: var(--night); color: #eef1f5; border-radius: 14px; padding: 18px 20px; }
+  .ctrl .lbl { font-size: 12px; letter-spacing: .12em; text-transform: uppercase; font-weight: 700; color: #8e99ab; margin-bottom: 12px; }
+  .rule { display: grid; grid-template-columns: 30px 1fr; gap: 8px; }
+  .rule + .rule { margin-top: 12px; }
+  .rule .num { font-size: 18px; font-weight: 800; color: #5fc0d2; line-height: 1.2; }
+  .rule h3 { font-size: 15px; margin-bottom: 2px; }
+  .rule p { font-size: 13px; line-height: 1.4; color: #b9c2d0; }
+
+  .values { margin-top: auto; display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; padding-top: 18px; }
+  .values-hd { margin-top: 22px; font-size: 13px; letter-spacing: .14em; text-transform: uppercase; font-weight: 700; color: var(--ink-3); }
+  .value { border-top: 3px solid var(--agent); padding-top: 12px; }
+  .value:nth-child(2) { border-color: var(--human); }
+  .value:nth-child(3) { border-color: var(--platform); }
+  .value:nth-child(4) { border-color: #5fc0d2; }
+  .value h3 { font-size: 16px; margin-bottom: 4px; }
+  .value p { font-size: 13.5px; line-height: 1.42; color: var(--ink-2); }
+
+  .nav { position: fixed; bottom: 14px; right: 18px; display: flex; gap: 8px; z-index: 10; opacity: .25; transition: opacity .2s; }
+  .nav:hover { opacity: 1; }
+  .nav button { background: #1b2330; color: #dfe5ee; border: 1px solid #2c3646; border-radius: 8px; width: 34px; height: 30px; cursor: pointer; font-size: 15px; }
+  .nav button:hover { background: #263142; }
+
+  @media print {
+    @page { size: 1280px 720px; margin: 0; }
+    html, body { background: #fff; height: auto; }
+    .deck { width: auto; height: auto; overflow: visible; }
+    .slide { position: relative; left: 0; top: 0; transform: none !important; display: flex !important; break-after: page; }
+    .nav { display: none; }
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  }
+</style>
+</head>
+<body>
+<div class="deck">
+
+  <!-- Слайд 1 -->
+  <section class="slide">
+    <p class="kicker"><i></i>Среда автономной разработки</p>
+    <h1>Люди и ИИ-агенты в одной команде. <em>Под нашим контролем.</em></h1>
+    <p class="sub">Управляемые агенты берут задачи из общей очереди наравне с инженерами, работают в заданных правах и бюджетах и передают результат на проверку. <b>Вся работа ведётся по SDD — от спецификации — на фреймворке OpenSpec.</b></p>
+
+    <div class="flow">
+      <div class="step h"><div class="n">01 <span class="role h">Человек</span></div><h3>Ставит цель</h3><p>Описывает задачу в диалоге. Агент отвечает по коду, требованиям и прошлым решениям.</p></div>
+      <div class="step a"><div class="n">02 <span class="role a">Агент</span></div><h3>Пишет спецификацию</h3><p>Требования, сценарии приёмки и план в OpenSpec. Согласованный план становится задачами.</p></div>
+      <div class="step a"><div class="n">03 <span class="role a">Агенты</span></div><h3>Выполняют задачи</h3><p>Берут задачи из очереди, пишут тесты и код, исправляют замечания ревью. Параллельно.</p></div>
+      <div class="step h"><div class="n">04 <span class="role h">Человек</span></div><h3>Принимает результат</h3><p>Видит готовое изменение с пройденными проверками и полной историей работы.</p></div>
+    </div>
+    <div class="band"><span class="role p">Платформа</span><p><b>Распределяет работу, выдаёт права и бюджет, запускает агентов в изоляции, проверяет результат</b>, записывает каждое действие.</p></div>
+
+    <div class="bottom">
+      <div class="dlc">
+        <p class="lbl">Свой процесс DLC</p>
+        <h3>Шаги выше — пример. Жизненный цикл разработки настраивается под нашу компанию</h3>
+        <ul>
+          <li><b>Этапы.</b> Discovery и Delivery в любом составе</li>
+          <li><b>Переходы.</b> Включая возврат на доработку</li>
+          <li><b>Контрольные точки</b> решений человека</li>
+          <li><b>Агент на этапе.</b> Свой профиль и роль</li>
+        </ul>
+      </div>
+      <div class="only">
+        <span class="role h">Только человек</span>
+        <h3>Ключевые решения заложены в продукт, а не в регламент</h3>
+        <ul>
+          <li>Принять результат и включить его в продукт</li>
+          <li>Одобрить запуск агента с высоким риском</li>
+          <li>Отменить чужую задачу или вернуть её в работу</li>
+        </ul>
+      </div>
+    </div>
+    <div class="foot"><span>Среда автономной разработки</span><span>1 / 2</span></div>
+  </section>
+
+  <!-- Слайд 2 -->
+  <section class="slide">
+    <p class="kicker"><i></i>Возможности и контроль</p>
+    <h2>Всё, что нужно, чтобы доверить агенту задачу</h2>
+
+    <div class="s2">
+      <div class="caps">
+        <div class="cap"><div class="cap-hd"><div class="ico h"><svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg></div><h3>Общая очередь задач</h3></div><p>Одни задачи для людей и агентов: приоритеты, зависимости, ночной запуск.</p></div>
+        <div class="cap"><div class="cap-hd"><div class="ico a"><svg viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4M9 13h.01M15 13h.01"/></svg></div><h3>Управляемые агенты</h3></div><p>Агенты из AIHub подключаются в платформу, запуск изолирован. Через MCP могут подключаться пользовательские агенты, такие как GigaCode.</p></div>
+        <div class="cap"><div class="cap-hd"><div class="ico p"><svg viewBox="0 0 24 24"><path d="M6 4h9l3 3v13H6z"/><path d="M9 11h6M9 15h6"/></svg></div><h3>SDD на OpenSpec</h3></div><p>Сначала согласованная спецификация, потом код. От требования видны задачи и изменения.</p></div>
+        <div class="cap"><div class="cap-hd"><div class="ico a"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg></div><h3>Знания проекта</h3></div><p>Смысловой поиск по коду, требованиям, архитектуре и истории решений.</p></div>
+        <div class="cap"><div class="cap-hd"><div class="ico p"><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg></div><h3>Встроенное качество</h3></div><p>Сборка, тесты и сценарии приёмки на каждой версии. Без них изменение не принять.</p></div>
+        <div class="cap"><div class="cap-hd"><div class="ico h"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/></svg></div><h3>Корпоративный контур</h3></div><p>Единый вход, роли, журнал действий. В нашей инфраструктуре, на локальных моделях.</p></div>
+      </div>
+      <div class="ctrl">
+        <p class="lbl">Автономия в наших границах</p>
+        <div class="rule"><div class="num">01</div><div><h3>Права на одну задачу</h3><p>Доступ только к нужному и только на время работы.</p></div></div>
+        <div class="rule"><div class="num">02</div><div><h3>Уровень риска</h3><p>Рискованный запуск стартует после одобрения человека.</p></div></div>
+        <div class="rule"><div class="num">03</div><div><h3>Бюджет на модели</h3><p>Квота токенов на модель, расход виден в любой момент.</p></div></div>
+        <div class="rule"><div class="num">04</div><div><h3>Работа не теряется</h3><p>При лимите модели — пауза и продолжение с того же места.</p></div></div>
+      </div>
+    </div>
+
+    <p class="values-hd">Что получает компания</p>
+    <div class="values" style="margin-top: 12px; padding-top: 0;">
+      <div class="value"><h3>Инженеры заняты главным</h3><p>Рутину берут агенты, люди — постановку и решения.</p></div>
+      <div class="value"><h3>Предсказуемые расходы</h3><p>Бюджеты на модели заданы заранее и прозрачны.</p></div>
+      <div class="value"><h3>Прозрачность для аудита</h3><p>Для любого изменения видно, кто и почему его сделал.</p></div>
+      <div class="value"><h3>Данные внутри компании</h3><p>Код, знания и модели остаются в нашем контуре.</p></div>
+    </div>
+    <div class="foot"><span>Среда автономной разработки</span><span>2 / 2</span></div>
+  </section>
+
+</div>
+<div class="nav"><button id="prev" aria-label="Назад">‹</button><button id="next" aria-label="Вперёд">›</button></div>
+<script>
+  const slides = [...document.querySelectorAll('.slide')];
+  let cur = 0;
+  function fit() {
+    const s = Math.min(window.innerWidth / 1280, window.innerHeight / 720);
+    slides.forEach(el => el.style.transform = `translate(-50%, -50%) scale(${s})`);
+  }
+  function go(i) {
+    cur = Math.max(0, Math.min(slides.length - 1, i));
+    slides.forEach((el, k) => el.classList.toggle('active', k === cur));
+    history.replaceState(null, '', '#' + (cur + 1));
+  }
+  document.getElementById('prev').onclick = () => go(cur - 1);
+  document.getElementById('next').onclick = () => go(cur + 1);
+  document.addEventListener('keydown', e => {
+    if (['ArrowRight', 'PageDown', ' '].includes(e.key)) { e.preventDefault(); go(cur + 1); }
+    if (['ArrowLeft', 'PageUp'].includes(e.key)) { e.preventDefault(); go(cur - 1); }
+  });
+  window.addEventListener('resize', fit);
+  fit();
+  go((parseInt(location.hash.slice(1), 10) || 1) - 1);
+</script>
+</body>
+</html>
