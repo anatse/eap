@@ -1663,6 +1663,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_follow_up_is_ready_for_dispatch_with_an_operations_trace_and_proposal_role() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_merge_request(&pool, repo_id).await;
+        sqlx::query("UPDATE merge_request SET source_branch = $2 WHERE id = $1")
+            .bind(mr_id)
+            .bind(format!("agent/proposal/session-{mr_id}/public-dialogs"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO mr_review (mr_id, reviewer_subject, state) VALUES ($1, 'reviewer', 'changes_requested')",
+        )
+            .bind(mr_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let task_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM agent_task WHERE merge_request_id = $1 AND task_kind = 'review_follow_up'",
+        )
+        .bind(mr_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let (repository_change_id, skill_tags): (Option<Uuid>, Vec<String>) =
+            sqlx::query_as("SELECT repository_change_id, skill_tags FROM agent_task WHERE id = $1")
+                .bind(task_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let repository_change_id =
+            repository_change_id.expect("managed follow-up must carry an operations trace");
+        let (kind,): (String,) =
+            sqlx::query_as("SELECT kind FROM repository_change WHERE id = $1")
+                .bind(repository_change_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(kind, "operations");
+        assert_eq!(skill_tags, vec!["propose"]);
+
+        let coding_ready: bool = sqlx::query_scalar(
+            "SELECT (payload->>'coding_ready')::boolean FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1",
+        )
+        .bind(task_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(coding_ready, "the initial event must pass the controller's plan_for gate");
+
+        sqlx::query(
+            "UPDATE agent_task SET repository_change_id = NULL, skill_tags = ARRAY[]::TEXT[] WHERE id = $1",
+        )
+            .bind(task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE outbox SET payload = payload - 'coding_ready', sent_at = now() WHERE event_key = $1",
+        )
+            .bind(task_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("SELECT repair_review_follow_up_dispatch()")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let replay_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM outbox WHERE event_key = $1",
+        )
+        .bind(format!("review-follow-up-replay:{task_id}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(replay_count, 1, "a stranded open task gets one replay event");
+        let replay_payload: serde_json::Value = sqlx::query_scalar(
+            "SELECT payload FROM outbox WHERE event_key = $1",
+        )
+        .bind(format!("review-follow-up-replay:{task_id}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(replay_payload["coding_ready"].as_bool().unwrap());
+        assert_eq!(replay_payload["skill_tags"], serde_json::json!(["propose"]));
+
+        sqlx::query("SELECT repair_review_follow_up_dispatch()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let replay_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM outbox WHERE event_key = $1",
+        )
+        .bind(format!("review-follow-up-replay:{task_id}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(replay_count, 1, "reconciliation remains idempotent");
+    }
+
+    #[tokio::test]
     async fn update_fields_only_touches_the_field_given() {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
