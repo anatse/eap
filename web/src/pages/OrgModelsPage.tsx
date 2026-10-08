@@ -36,6 +36,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { ImagePicker, OrgImagesSections } from "@/components/OrgImages";
 import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -375,11 +376,12 @@ export function OrgModelsPage() {
           {of("assignment").some((a) => flag(a.body, "enabled")) && (
             <p className="-mt-3 text-xs text-muted-foreground">{t("org_models.closed_by_default")}</p>
           )}
+          <OrgImagesSections orgId={orgId} entities={entities} onChanged={() => void load()} onDelete={(e) => void removeEntity(e)} onToggle={(e) => void toggle(e)} />
           <Section title={t("org_models.profiles")} onAdd={() => setDialog({ kind: "profile" })}>
               {of("profile").map((e) => (
                 <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "profile", entity: e })}
                   detail={<><span>{text(e.body, "display_name") || e.slug}</span><span className="ml-2 text-muted-foreground">{text(e.body, "purpose")}</span></>}
-                  extra={`${e.slug} · v${e.version} · ${flag(e.body, "ready") ? t("org_models.profile_ready_short") : t("org_models.profile_not_ready")} · ${text(e.body, "image_digest")}`} />
+                  extra={`${e.slug} · v${e.version} · ${flag(e.body, "ready") ? t("org_models.profile_ready_short") : t("org_models.profile_not_ready")} · ${text(e.body, "image") || text(e.body, "image_digest")}`} />
               ))}
           </Section>
         </div>
@@ -776,7 +778,10 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [profileCapabilities, setProfileCapabilities] = useState(list(body, "capabilities").join(","));
   const [profileTools, setProfileTools] = useState(list(body, "allowed_tools").join(","));
   const [profileIsolation, setProfileIsolation] = useState(text(body, "isolation") || "standard");
-  const [profileImage, setProfileImage] = useState(text(body, "image_digest"));
+  // REQ-ARI-003: the image is chosen from the organization's images; a reference is never typed here. A profile written before images
+  // existed keeps its old reference until an image is chosen.
+  const [profileImage, setProfileImage] = useState(text(body, "image"));
+  const legacyImageDigest = text(body, "image_digest");
   const [profileServiceAccount, setProfileServiceAccount] = useState(text(body, "service_account"));
   const [profileCpu, setProfileCpu] = useState(text(body, "cpu_limit") || "1");
   const [profileMemory, setProfileMemory] = useState(text(body, "memory_limit") || "1Gi");
@@ -875,7 +880,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
       } else if (kind === "skillset") {
         next = buildSkillset(displayName, skillNotes, skillTools);
       } else if (kind === "profile") {
-        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image_digest: profileImage.trim(), service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations), ...(advisorDeployment ? { advisor_deployment: advisorDeployment } : {}), provider_retry_delay_seconds: Number(providerRetryDelay) };
+        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, ...(profileImage ? { image: profileImage } : { image_digest: legacyImageDigest }), service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations), ...(advisorDeployment ? { advisor_deployment: advisorDeployment } : {}), provider_retry_delay_seconds: Number(providerRetryDelay) };
       } else {
         const profile = profiles.find((p) => p.slug === profileId);
         next = { profile_id: profileId, profile_version: profile?.version ?? num(body, "profile_version", 1), role, deployment: deploymentSlug, priority: Number(priority), max_concurrency: Number(concurrency), allowed_networks: csv(networks), enabled };
@@ -894,7 +899,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const validTokenBudget = [tokenLimit, tokenWindowSeconds, maxOutputTokens].every((value) => value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) > 0);
   const validSlug = isValidCatalogSlug(slug);
   const slugInvalid = !editing && slug.length > 0 && !validSlug;
-  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits)) && (kind !== "deployment" || !tokenBudgetEnabled || validTokenBudget) && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && (profileImage !== "" || legacyImageDigest !== ""))) && (kind !== "deployment" || !tokenBudgetEnabled || validTokenBudget) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -951,7 +956,12 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
               <Field label={t("org_models.profile_capabilities")}><Input value={profileCapabilities} onChange={(e) => setProfileCapabilities(e.target.value)} /></Field>
               <Field label={t("org_models.profile_tools")}><Input value={profileTools} onChange={(e) => setProfileTools(e.target.value)} /></Field>
               <Field label={t("org_models.profile_isolation")}><select className={SELECT_CLASS} value={profileIsolation} onChange={(e) => setProfileIsolation(e.target.value)}><option value="standard">standard</option><option value="kata">kata</option></select></Field>
-              <Field label={t("org_models.profile_image_digest")}><Input value={profileImage} onChange={(e) => setProfileImage(e.target.value)} /></Field>
+              <Field label={t("org_models.profile_image")}>
+                <>
+                  {!profileImage && legacyImageDigest && <p className="text-xs text-muted-foreground" data-testid="profile-legacy-image">{t("org_images.legacy_image", { reference: legacyImageDigest })}</p>}
+                  <ImagePicker orgId={orgId} value={profileImage} onChange={setProfileImage} />
+                </>
+              </Field>
               <Field label={t("org_models.profile_service_account")}><Input value={profileServiceAccount} onChange={(e) => setProfileServiceAccount(e.target.value)} /></Field>
               <div className="grid grid-cols-3 gap-2">
                 <Field label={t("org_models.profile_cpu")}><Input value={profileCpu} onChange={(e) => setProfileCpu(e.target.value)} /></Field>
