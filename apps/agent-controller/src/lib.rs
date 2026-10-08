@@ -395,6 +395,56 @@ trait AgentExecutionAdapter: Send + Sync {
     ) -> anyhow::Result<AgentExecutionCancellation>;
 }
 
+/// What the platform issues for the registry of a run's image (`registry-pull-credential`).
+#[derive(Clone, Deserialize)]
+pub struct RegistryPullCredential {
+    pub registry_host: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for RegistryPullCredential {
+    // The password never reaches a log line or a panic message, whatever formats this.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryPullCredential").field("registry_host", &self.registry_host).field("username", &self.username).field("password", &"***").finish()
+    }
+}
+
+/// The name of the pull Secret of a run (REQ-ARI-008). A Secret of its own, labelled apart from the run Secret: the run Secret is looked up
+/// by its label and refuses to be deleted when two carry it.
+fn pull_secret_name(run_id: &str) -> String {
+    format!("agent-managed-pull-{}", label_value(run_id))
+}
+
+const PULL_SECRET_LABEL: &str = "platform.example/managed-pull-run";
+
+/// The `kubernetes.io/dockerconfigjson` Secret the kubelet pulls the run's image with: the registry host AS THE IMAGE REFERENCE NAMES IT
+/// (the kubelet looks credentials up by that host), the user, the password and their `auth` form.
+fn pull_secret_manifest(name: &str, run_id: &str, credential: &RegistryPullCredential) -> serde_json::Value {
+    use base64::Engine;
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", credential.username, credential.password));
+    let docker_config = serde_json::json!({"auths": {credential.registry_host.as_str(): {"username": credential.username, "password": credential.password, "auth": auth}}});
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": name, "labels": {
+            "app.kubernetes.io/name": "managed-agent",
+            PULL_SECRET_LABEL: label_value(run_id),
+        }},
+        "type": "kubernetes.io/dockerconfigjson",
+        "immutable": true,
+        "stringData": {".dockerconfigjson": docker_config.to_string()},
+    })
+}
+
+/// The Pod of the Job pulls its image with the run's pull Secret, when there is one. No Secret, no field: an anonymous registry changes nothing.
+fn with_image_pull_secret(mut body: DynamicObject, pull_secret: Option<&str>) -> DynamicObject {
+    if let Some(name) = pull_secret {
+        body.data["spec"]["template"]["spec"]["imagePullSecrets"] = serde_json::json!([{"name": name}]);
+    }
+    body
+}
+
 /// Key of the model API key inside the per-run Secret (the grant is under `token`).
 const MODEL_KEY_IN_RUN_SECRET: &str = "model_api_key";
 /// Key of the advisor's API key inside the per-run Secret, beside the executor's.
@@ -1010,19 +1060,27 @@ impl KubernetesJobClient {
             }
             Err(error) => return Err(error.into()),
         }
-        let body = job_manifest_for_run(
-            spec,
-            &secret_name,
-            repo_id,
-            run_id,
-            task_id,
-            repository_change_id,
-            &worker_config,
+        // REQ-ARI-008: the credentials of the registry of the image, as a pull Secret of this run.
+        let pull_secret = self.ensure_pull_secret(platform, repo_id, run_id).await?;
+        let body = with_image_pull_secret(
+            job_manifest_for_run(
+                spec,
+                &secret_name,
+                repo_id,
+                run_id,
+                task_id,
+                repository_change_id,
+                &worker_config,
+            ),
+            pull_secret.as_ref().map(|(name, _)| name.as_str()),
         );
         if let Err(error) = self.jobs.create(&PostParams::default(), &body).await {
             let already_exists = matches!(&error, kube::Error::Api(response) if response.code == 409);
             if created_secret && job_create_error_is_definite_rejection(&error) {
                 let _ = self.secrets.delete(&secret_name, &DeleteParams::default()).await;
+            }
+            if pull_secret.as_ref().is_some_and(|(_, created)| *created) && job_create_error_is_definite_rejection(&error) {
+                let _ = self.delete_pull_secret_for_run(run_id).await;
             }
             if already_exists {
                 return Ok(());
@@ -1107,7 +1165,38 @@ impl KubernetesJobClient {
         Ok(())
     }
 
+    /// REQ-ARI-008: the pull Secret of the run, made from the credentials the platform issues for the registry of the run's image. An existing
+    /// one is kept (a retry converges on it); the platform answering no credentials (anonymous registry) leaves the Job without one; a refusal
+    /// of the platform is an error, so the Job is not created only to stand in `ImagePullBackOff` far from the cause.
+    async fn ensure_pull_secret(&self, platform: &PlatformTaskClient, repo_id: &str, run_id: &str) -> anyhow::Result<Option<(String, bool)>> {
+        let name = pull_secret_name(run_id);
+        match self.secrets.get(&name).await {
+            Ok(_) => return Ok(Some((name, false))),
+            Err(error) if is_not_found(&error) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let Some(credential) = platform.registry_pull_credential(repo_id, run_id).await? else {
+            return Ok(None);
+        };
+        let manifest = pull_secret_manifest(&name, run_id, &credential);
+        match self.secrets.create(&PostParams::default(), &serde_json::from_value(manifest)?).await {
+            Ok(_) => Ok(Some((name, true))),
+            Err(kube::Error::Api(response)) if response.code == 409 => Ok(Some((name, false))),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Removes the pull Secret of a run, if it has one, with the run's other Secrets.
+    async fn delete_pull_secret_for_run(&self, run_id: &str) -> anyhow::Result<()> {
+        let selector = format!("{PULL_SECRET_LABEL}={}", label_value(run_id));
+        for secret in self.secrets.list(&ListParams::default().labels(&selector)).await?.items {
+            self.secrets.delete(&secret.name_any(), &DeleteParams::default()).await?;
+        }
+        Ok(())
+    }
+
     async fn delete_managed_secret_for_run(&self, run_id: &str) -> anyhow::Result<()> {
+        self.delete_pull_secret_for_run(run_id).await?;
         let selector = format!("platform.example/managed-run={}", label_value(run_id));
         let secrets = self
             .secrets
@@ -1856,6 +1945,27 @@ impl PlatformTaskClient {
         }
         let body: serde_json::Value = response.json().await?;
         body.get("value").and_then(serde_json::Value::as_str).map(str::to_owned).ok_or_else(|| anyhow::anyhow!("platform model credential response has no value"))
+    }
+
+    /// REQ-ARI-008: the credentials of the registry of the image the run's profile runs, for one live run. `None` when that registry holds none
+    /// (anonymous): the Job then gets no pull secret. The password is not logged and an error carries the status only.
+    pub async fn registry_pull_credential(&self, repo_id: &str, run_id: &str) -> anyhow::Result<Option<RegistryPullCredential>> {
+        let response = self
+            .http
+            .post(format!("{}/repos/{repo_id}/agent-runs/{run_id}/registry-pull-credential", self.base_url))
+            .basic_auth("git", Some(&self.bearer_token))
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            anyhow::bail!("platform refused the registry credentials of the image of run {run_id}: HTTP {status}");
+        }
+        let credential = response.json::<RegistryPullCredential>().await.map_err(|_| anyhow::anyhow!("platform registry credential response for run {run_id} is not readable"))?;
+        Ok(Some(credential))
     }
 
     /// Where a worker clones the repository of `repo_id` from, and which branch (task: the coding agent works on the
@@ -4576,6 +4686,77 @@ mod tests {
         assert!(lowered.contains("authorization: basic") && request.contains(r#"{"deployment_id":"dep-a","deployment_version":3}"#), "{request}");
         let error = client.model_credential("r1", "ended", "dep-a", 3).await.unwrap_err().to_string();
         assert!(error.contains("409") && error.contains("dep-a"), "{error}");
+    }
+
+    /// REQ-ARI-008: the credentials of the registry of the run's image are asked of the platform for this run; `204` is an anonymous registry
+    /// (`None`), a refusal is an error that names the run and the status and holds nothing the platform said, and the password is not in what
+    /// a log line can print.
+    #[tokio::test]
+    async fn the_registry_credentials_are_fetched_for_the_run_and_a_refusal_carries_no_value() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    log.lock().unwrap().push(head.clone());
+                    let (status, body) = if head.starts_with("POST /repos/r1/agent-runs/locked/registry-pull-credential ") {
+                        ("200 OK", r#"{"registry_host":"registry.corp:5000","username":"puller","password":"pw:with:colons"}"#)
+                    } else if head.starts_with("POST /repos/r1/agent-runs/open/registry-pull-credential ") {
+                        ("204 No Content", "")
+                    } else {
+                        ("409 Conflict", r#"{"error":"the platform said pw-leak-canary"}"#)
+                    };
+                    let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let credential = client.registry_pull_credential("r1", "locked").await.unwrap().expect("a registry with credentials gives them");
+        assert_eq!((credential.registry_host.as_str(), credential.username.as_str(), credential.password.as_str()), ("registry.corp:5000", "puller", "pw:with:colons"));
+        assert!(!format!("{credential:?}").contains("pw:with:colons"), "the password is not printed by Debug: {credential:?}");
+        assert!(client.registry_pull_credential("r1", "open").await.unwrap().is_none(), "an anonymous registry gives nothing");
+        let error = client.registry_pull_credential("r1", "ended").await.unwrap_err().to_string();
+        assert!(error.contains("409") && error.contains("ended") && !error.contains("pw-leak-canary"), "{error}");
+        let request = seen.lock().unwrap()[0].to_lowercase();
+        assert!(request.contains("authorization: basic"), "{request}");
+    }
+
+    /// REQ-ARI-008: the pull Secret is a `kubernetes.io/dockerconfigjson` for the registry host the image names, with the user, the password and
+    /// the `auth` form; it carries a label of its own (the run Secret's lookup refuses a second Secret under its label); the Pod uses it through
+    /// `imagePullSecrets` only when there is one; and the password is in the Secret and nowhere in the Job.
+    #[test]
+    fn the_pull_secret_is_a_dockerconfigjson_for_the_images_host_and_the_job_names_it_without_holding_the_password() {
+        use base64::Engine;
+        let credential = RegistryPullCredential { registry_host: "registry.corp:5000".into(), username: "puller".into(), password: "pw:with:colons".into() };
+        let name = pull_secret_name("run-1");
+        let secret = pull_secret_manifest(&name, "run-1", &credential);
+        assert_eq!((secret["type"].as_str(), secret["kind"].as_str(), secret["immutable"].as_bool()), (Some("kubernetes.io/dockerconfigjson"), Some("Secret"), Some(true)));
+        let docker_config: serde_json::Value = serde_json::from_str(secret["stringData"][".dockerconfigjson"].as_str().unwrap()).unwrap();
+        let entry = &docker_config["auths"]["registry.corp:5000"];
+        assert_eq!((entry["username"].as_str(), entry["password"].as_str()), (Some("puller"), Some("pw:with:colons")));
+        let auth = base64::engine::general_purpose::STANDARD.decode(entry["auth"].as_str().unwrap()).unwrap();
+        assert_eq!(String::from_utf8(auth).unwrap(), "puller:pw:with:colons");
+        assert_eq!(docker_config["auths"].as_object().unwrap().len(), 1, "only the host of the image");
+        let labels = secret["metadata"]["labels"].as_object().unwrap();
+        assert!(labels.contains_key("platform.example/managed-pull-run") && !labels.contains_key("platform.example/managed-run"), "{labels:?}");
+        assert_ne!(name, format!("agent-managed-run-{}", label_value("run-1")), "a Secret of its own, not the run Secret");
+
+        let spec = test_job_spec();
+        let config = test_worker_config();
+        let manifest = |pull: Option<&str>| serde_json::to_value(with_image_pull_secret(job_manifest_for_run(&spec, "agent-managed-run-1", "repo-1", "run-1", "task-1", "change-1", &config), pull)).unwrap();
+        assert_eq!(manifest(Some(&name))["spec"]["template"]["spec"]["imagePullSecrets"], serde_json::json!([{"name": name}]));
+        assert!(manifest(None)["spec"]["template"]["spec"].get("imagePullSecrets").is_none(), "an anonymous registry changes nothing in the Job");
+        let job = serde_json::to_string(&manifest(Some(&name))).unwrap();
+        assert!(!job.contains("pw:with:colons") && !job.contains("puller"), "the credentials are in the Secret, not in the Job: {job}");
     }
 
     #[tokio::test]
