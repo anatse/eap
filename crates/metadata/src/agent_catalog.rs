@@ -258,6 +258,7 @@ pub fn build_catalog(
                     && !set_missing
                     && ready_deployments.contains(&e.id),
                 max_concurrency: number(&e.body, "max_concurrency") as u32,
+                request_timeout_seconds: e.body.get("request_timeout_seconds").and_then(Value::as_u64),
             })
         })
         .collect();

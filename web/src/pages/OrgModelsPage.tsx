@@ -806,6 +806,8 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [tokenLimit, setTokenLimit] = useState(body.token_limit == null ? "" : String(body.token_limit));
   const [tokenWindowSeconds, setTokenWindowSeconds] = useState(body.token_window_seconds == null ? "" : String(body.token_window_seconds));
   const [maxOutputTokens, setMaxOutputTokens] = useState(body.max_output_tokens == null ? "" : String(body.max_output_tokens));
+  // How long a worker waits for the provider to send anything before it gives the model request up. Empty: the worker's 180 s.
+  const [requestTimeout, setRequestTimeout] = useState(body.request_timeout_seconds == null ? "" : String(body.request_timeout_seconds));
   const skills = body.skills as { max_chars?: number; form?: string; notes?: string | null; tools?: string[] | null; set?: string | null } | null | undefined;
   const [skillForm, setSkillForm] = useState<string>(skills?.form ?? "json-call");
   const [skillChars, setSkillChars] = useState(String(skills?.max_chars ?? 4000));
@@ -864,6 +866,11 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           setBusy(false);
           return;
         }
+        if (!validRequestTimeout) {
+          setError(t("org_models.request_timeout_invalid"));
+          setBusy(false);
+          return;
+        }
         next = {
           provider: providerSlug,
           model_id: modelId,
@@ -875,6 +882,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           token_limit: tokenBudgetEnabled ? Number(tokenLimit) : null,
           token_window_seconds: tokenBudgetEnabled ? Number(tokenWindowSeconds) : null,
           max_output_tokens: tokenBudgetEnabled ? Number(maxOutputTokens) : null,
+          ...(requestTimeout.trim() === "" ? {} : { request_timeout_seconds: Number(requestTimeout) }),
           enabled,
         };
       } else if (kind === "skillset") {
@@ -896,10 +904,11 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   }
 
   const validProfileLimits = Number.isInteger(Number(maxAttempts)) && Number(maxAttempts) >= 1 && Number.isInteger(Number(escalationDepth)) && Number(escalationDepth) >= 0 && Number(escalationDepth) <= 1 && Number.isInteger(Number(advisorConsultations)) && Number(advisorConsultations) >= 0;
+  const validRequestTimeout = requestTimeout.trim() === "" || (Number.isInteger(Number(requestTimeout)) && Number(requestTimeout) >= 10 && Number(requestTimeout) <= 3600);
   const validTokenBudget = [tokenLimit, tokenWindowSeconds, maxOutputTokens].every((value) => value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) > 0);
   const validSlug = isValidCatalogSlug(slug);
   const slugInvalid = !editing && slug.length > 0 && !validSlug;
-  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && (profileImage !== "" || legacyImageDigest !== ""))) && (kind !== "deployment" || !tokenBudgetEnabled || validTokenBudget) && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && (profileImage !== "" || legacyImageDigest !== ""))) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && validRequestTimeout)) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -1012,6 +1021,10 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                   {!validTokenBudget && <p className="text-xs text-destructive" role="alert">{t("org_models.budget_validation")}</p>}
                 </>
               )}
+              <Field label={t("org_models.request_timeout_label")} hint={t("org_models.request_timeout_hint")}>
+                <Input aria-label={t("org_models.request_timeout_label")} type="number" min={10} max={3600} step={1} placeholder="180" value={requestTimeout} onChange={(e) => setRequestTimeout(e.target.value)} />
+              </Field>
+              {!validRequestTimeout && <p className="text-xs text-destructive" role="alert">{t("org_models.request_timeout_invalid")}</p>}
               <Field label={t("org_models.compatibility")} hint={t("org_models.compatibility_hint")}>
                 <select className={SELECT_CLASS} value={compat} onChange={(e) => setCompat(e.target.value)}>
                   {COMPATIBILITY.map((c) => <option key={c} value={c}>{c}</option>)}

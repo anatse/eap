@@ -268,6 +268,8 @@ struct ManagedWorkerConfig {
     model_url: String,
     model_id: String,
     model_tool_call_mode: String,
+    /// Seconds of silence from the provider after which the worker gives a model request up: the deployment's own setting.
+    model_request_timeout_seconds: u64,
     model_secret_name: String,
     model_secret_key: String,
     task_prompt: String,
@@ -306,7 +308,7 @@ impl AdvisorSettings {
             "kubernetes" => (advisor.credential_ref.name.clone(), kubernetes_key.to_owned()),
             other => anyhow::bail!("advisor deployment {} uses unsupported credential store {other}", advisor.id),
         };
-        Ok(Self { deployment_catalog_entity_id: advisor.id.to_string(), model_url: advisor.base_url.clone(), model_id: advisor.model_id.clone(), secret_name, secret_key })
+        Ok(Self { deployment_catalog_entity_id: advisor.id.to_string(), model_url: advisor.base_url.clone(), model_id: advisor.model_id.clone(), secret_name, secret_key, request_timeout_seconds: advisor.request_timeout_seconds.unwrap_or(agent_controller_core::DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS) })
     }
 }
 
@@ -319,6 +321,8 @@ struct AdvisorSettings {
     model_id: String,
     secret_name: String,
     secret_key: String,
+    /// The advisor deployment's own silence limit, not the executor's.
+    request_timeout_seconds: u64,
 }
 
 /// What a worker clones: the address and the branch of the repository of its task.
@@ -489,6 +493,7 @@ impl ManagedWorkerConfig {
             model_url: model("APP_WORKER_MODEL_URL", deployment.map(|d| d.base_url.clone()))?,
             model_id: model("APP_WORKER_MODEL_ID", deployment.map(|d| d.model_id.clone()))?,
             model_tool_call_mode: tool_call_mode,
+            model_request_timeout_seconds: deployment.and_then(|d| d.request_timeout_seconds).unwrap_or(agent_controller_core::DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS),
             model_secret_name: model("APP_WORKER_MODEL_SECRET_NAME", deployment.map(|d| d.credential_ref.name.clone()))?,
             model_secret_key: env("APP_WORKER_MODEL_SECRET_KEY").unwrap_or_else(|| "api_key".into()),
             task_prompt,
@@ -1546,6 +1551,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_MODEL_URL", "value": worker_config.model_url},
             {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
             {"name": "AGENT_WORKER_MODEL_TOOL_CALL_MODE", "value": worker_config.model_tool_call_mode},
+            {"name": "AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS", "value": worker_config.model_request_timeout_seconds.to_string()},
             {"name": "AGENT_WORKER_SKILLS", "value": worker_config.skills},
             {"name": "AGENT_WORKER_HISTORY_MAX_CHARS", "value": worker_config.history_max_chars.map(|n| n.to_string())},
             {"name": "AGENT_WORKER_VALIDATION_IMAGE", "value": worker_config.validation_image},
@@ -1577,6 +1583,7 @@ fn job_manifest_for_run(
         env.push(serde_json::json!({"name": "AGENT_WORKER_ADVISOR_DEPLOYMENT_ID", "value": advisor.deployment_catalog_entity_id}));
         env.push(serde_json::json!({"name": "AGENT_WORKER_ADVISOR_MODEL_URL", "value": advisor.model_url}));
         env.push(serde_json::json!({"name": "AGENT_WORKER_ADVISOR_MODEL_ID", "value": advisor.model_id}));
+        env.push(serde_json::json!({"name": "AGENT_WORKER_ADVISOR_REQUEST_TIMEOUT_SECONDS", "value": advisor.request_timeout_seconds.to_string()}));
         env.push(serde_json::json!({
             "name": "AGENT_WORKER_ADVISOR_API_KEY",
             "valueFrom": {"secretKeyRef": {"name": advisor.secret_name, "key": advisor.secret_key}}
@@ -4147,6 +4154,7 @@ mod tests {
             capabilities: vec![],
             ready: true,
             max_concurrency: 1,
+            request_timeout_seconds: None,
         }
     }
 
@@ -4234,7 +4242,7 @@ mod tests {
                 base_url: "https://model.internal/v1".into(), compatibility_profile: "openai-chat-completions-v1".into(),
                 credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "model-credentials".into(), version: Some(1) },
                 capabilities: vec!["streaming".into(), "tool_calling".into()], ready: true, max_concurrency: 1, skills: None, history: None,
-            }],
+             request_timeout_seconds: None, }],
             runtimes: vec![runtime("weak", 1), runtime("strong", 2)],
             assignments: Vec::new(),
         };
@@ -4701,7 +4709,7 @@ mod tests {
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(),
-            model_tool_call_mode: "standard".into(),
+            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
             worker_mode: "coding".into(),
             skills: None,
             history_max_chars: None,
@@ -4758,7 +4766,7 @@ mod tests {
             base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(), model_secret_key: "api_key".into(), task_prompt: "Implement the task".into(),
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(),
-            tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), worker_mode: "coding".into(), skills: None,
+            tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, worker_mode: "coding".into(), skills: None,
             history_max_chars: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None,
         }
     }
@@ -4881,7 +4889,7 @@ mod tests {
     #[test]
     fn the_job_gets_the_advisors_own_key_beside_the_executors() {
         let mut config = test_worker_config();
-        config.advisor = Some(AdvisorSettings { deployment_catalog_entity_id: "advisor-deployment-id".into(), model_url: "https://strong.internal/v1".into(), model_id: "strong-model".into(), secret_name: "agent-managed-run-1".into(), secret_key: ADVISOR_KEY_IN_RUN_SECRET.into() });
+        config.advisor = Some(AdvisorSettings { deployment_catalog_entity_id: "advisor-deployment-id".into(), model_url: "https://strong.internal/v1".into(), model_id: "strong-model".into(), secret_name: "agent-managed-run-1".into(), secret_key: ADVISOR_KEY_IN_RUN_SECRET.into(), request_timeout_seconds: 180 });
         let spec = test_job_spec();
         let manifest = serde_json::to_value(job_manifest_for_run(&spec, "agent-managed-run-1", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
         let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
@@ -4903,6 +4911,36 @@ mod tests {
         let manifest = serde_json::to_value(job_manifest_for_run(&spec, "agent-managed-run-1", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
         let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
         assert!(env.iter().all(|entry| !entry["name"].as_str().unwrap().starts_with("AGENT_WORKER_ADVISOR_")));
+    }
+
+    /// A model that thinks for minutes before its first token needs a longer silence limit than the worker's 180 s: the limit is the
+    /// deployment's own setting, it reaches the Job of the executor and, separately, of the advisor, and the controller's environment
+    /// does not decide it for every model.
+    #[test]
+    fn the_job_carries_the_silence_limit_of_the_deployment_of_each_model() {
+        let env_of = |config: &ManagedWorkerConfig| {
+            let manifest = serde_json::to_value(job_manifest_for_run(&test_job_spec(), "agent-managed-run-1", "repo-1", "run-1", "task-1", "change-1", config)).unwrap();
+            manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().clone()
+        };
+        let value = |env: &[serde_json::Value], name: &str| env.iter().find(|entry| entry["name"] == name).map(|entry| entry["value"].clone());
+        let mut slow = deployment_for_test("openai-chat-completions-v1");
+        slow.request_timeout_seconds = Some(900);
+        // The controller's own environment names another limit: it must not win over the deployment.
+        let env_with_limit = |name: &str| if name == "APP_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS" { Some("30".to_owned()) } else { stale_env(name) };
+        let mut config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &slow, &env_with_limit).unwrap();
+        assert_eq!(config.model_request_timeout_seconds, 900);
+        assert_eq!(value(&env_of(&config), "AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS"), Some(serde_json::json!("900")));
+        // A deployment that sets none: the worker's default, spelled out in the Job.
+        let unset = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("openai-chat-completions-v1"), &env_with_limit).unwrap();
+        assert_eq!(value(&env_of(&unset), "AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS"), Some(serde_json::json!("180")));
+        // The advisor has its own deployment and its own limit.
+        let mut strong = test_deployment();
+        strong.id = "strong".into();
+        strong.request_timeout_seconds = Some(1200);
+        config.advisor = Some(AdvisorSettings::for_deployment(&strong, "agent-managed-run-1", "api_key").unwrap());
+        let env = env_of(&config);
+        assert_eq!(value(&env, "AGENT_WORKER_ADVISOR_REQUEST_TIMEOUT_SECONDS"), Some(serde_json::json!("1200")));
+        assert_eq!(value(&env, "AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS"), Some(serde_json::json!("900")), "the advisor's limit does not replace the executor's");
     }
 
     /// REQ-ACI-016: where the worker reads the advisor's key follows the advisor's own credential store.
@@ -5132,7 +5170,7 @@ mod tests {
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(),
-            model_tool_call_mode: "standard".into(),
+            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
             worker_mode: "coding".into(),
             skills: None,
             history_max_chars: None,
@@ -5229,7 +5267,7 @@ mod tests {
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(),
-            model_tool_call_mode: "standard".into(),
+            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
             worker_mode: "explore".into(),
             skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
             history_max_chars: None,
@@ -5619,7 +5657,7 @@ mod tests {
                 max_concurrency: 1,
                 skills: None,
                 history: None,
-            }],
+             request_timeout_seconds: None, }],
             runtimes: vec![agent_controller_core::ProfileRuntime {
                 profile_id: "rust".into(),
                 profile_version: 3,

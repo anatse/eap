@@ -158,6 +158,9 @@ pub struct WorkerConfig {
     pub model_id: String,
     pub model_api_key: String,
     pub model_tool_call_mode: ModelToolCallMode,
+    /// How long a model request may stay silent before it is given up: the deployment's setting
+    /// (`AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS`), 180 s when the controller names none.
+    pub model_request_timeout: Duration,
     pub task_prompt: String,
     pub check_command: Vec<String>,
     /// agent-coding-iteration REQ-ACI-013: commands run in order before
@@ -255,6 +258,7 @@ impl WorkerConfig {
                 &env::var("AGENT_WORKER_MODEL_TOOL_CALL_MODE")
                     .unwrap_or_else(|_| "standard".into()),
             )?,
+            model_request_timeout: request_timeout_from_env("AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS")?,
             task_prompt: required("AGENT_WORKER_TASK_PROMPT")?,
             check_command,
             proof_stages,
@@ -469,8 +473,25 @@ struct AssistantTurn {
 
 /// How long a model request may stay silent (no bytes of the stream) before it is given up. A free provider
 /// can hold a request for minutes and then close it empty; without a bound the worker waits, its platform
-/// session expires, and the attempt's outcome is lost (live stand 2026-10-01, task 8.7).
-const MODEL_READ_TIMEOUT: Duration = Duration::from_secs(180);
+/// session expires, and the attempt's outcome is lost (live stand 2026-10-01, task 8.7). The bound is a setting
+/// of the model deployment (`request_timeout_seconds`, carried to the worker by the controller); this is only
+/// the value for a deployment that sets none.
+const DEFAULT_MODEL_READ_TIMEOUT: Duration = Duration::from_secs(agent_controller_core::DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS);
+
+/// A silence limit from the environment, in whole seconds; absent means the default, anything else than a positive integer stops the worker.
+fn request_timeout_from_env(name: &str) -> Result<Duration> {
+    parse_request_timeout(name, env::var(name).ok())
+}
+
+fn parse_request_timeout(name: &str, value: Option<String>) -> Result<Duration> {
+    match value.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()) {
+        None => Ok(DEFAULT_MODEL_READ_TIMEOUT),
+        Some(value) => match value.parse::<u64>() {
+            Ok(seconds) if seconds > 0 => Ok(Duration::from_secs(seconds)),
+            _ => bail!("{name} must be a positive whole number of seconds, got {value}"),
+        },
+    }
+}
 
 #[derive(Clone)]
 struct OpenAiCompatibleAdapter {
@@ -647,7 +668,7 @@ fn with_provider_class(error: anyhow::Error, repository_limit: Option<u64>) -> a
     }
 }
 
-/// A request that went silent for [`MODEL_READ_TIMEOUT`] anywhere in its error chain.
+/// A request that went silent for its deployment's `request_timeout_seconds` anywhere in its error chain.
 fn is_model_timeout(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout))
 }
@@ -655,7 +676,7 @@ fn is_model_timeout(error: &anyhow::Error) -> bool {
 impl OpenAiCompatibleAdapter {
     fn new(config: &WorkerConfig) -> Result<Self> {
         Ok(Self {
-            client: Self::build_client(config.tls_insecure, MODEL_READ_TIMEOUT)?,
+            client: Self::build_client(config.tls_insecure, config.model_request_timeout)?,
             url: format!("{}/chat/completions", config.model_url),
             api_key: config.model_api_key.clone(),
             model: config.model_id.clone(),
@@ -675,8 +696,8 @@ impl OpenAiCompatibleAdapter {
     }
 
     /// An adapter for a model other than the worker's own (the advisor): its own URL, id and key.
-    fn with(model_url: String, model: String, api_key: String, tool_call_mode: ModelToolCallMode, tls_insecure: bool) -> Result<Self> {
-        Ok(Self { client: Self::build_client(tls_insecure, MODEL_READ_TIMEOUT)?, url: format!("{}/chat/completions", model_url.trim_end_matches('/')), api_key, model, tool_call_mode })
+    fn with(model_url: String, model: String, api_key: String, tool_call_mode: ModelToolCallMode, tls_insecure: bool, read_timeout: Duration) -> Result<Self> {
+        Ok(Self { client: Self::build_client(tls_insecure, read_timeout)?, url: format!("{}/chat/completions", model_url.trim_end_matches('/')), api_key, model, tool_call_mode })
     }
 
     #[cfg(test)]
@@ -3446,7 +3467,7 @@ mod tests {
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard,
+            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -3475,7 +3496,7 @@ mod tests {
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard,
+            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -3555,7 +3576,7 @@ mod tests {
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard,
+            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
             task_prompt: "change a file".into(),
             check_command,
             proof_stages,
@@ -3984,7 +4005,7 @@ mod tests {
         worker.config.model_api_key = "EXECUTOR-KEY".into();
         worker.config.platform_token = "RUN-GRANT".into();
         worker.config.platform_url = platform.to_owned();
-        worker.config.advisor = Some(super::advisor::AdvisorConfig { deployment_catalog_entity_id: "00000000-0000-0000-0000-000000000111".into(), model_url: advisor_url.to_owned(), model_id: "strong".into(), api_key: "ADVISOR-KEY".into() });
+        worker.config.advisor = Some(super::advisor::AdvisorConfig { deployment_catalog_entity_id: "00000000-0000-0000-0000-000000000111".into(), model_url: advisor_url.to_owned(), model_id: "strong".into(), api_key: "ADVISOR-KEY".into(), request_timeout: std::time::Duration::from_secs(180) });
         worker
     }
 
@@ -5693,6 +5714,56 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// A provider that sends nothing for a while and then answers: with the worker's configured silence limit shorter than the
+    /// wait the request is given up as a timeout, with a longer one the answer is read. The limit is the one in the worker's
+    /// configuration (the deployment's setting), for the executor's adapter and for the advisor's.
+    #[tokio::test]
+    async fn the_silence_limit_of_a_model_request_is_the_configured_one() -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = read_request(&mut socket).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"slow answer\"}}]}\n\ndata: [DONE]\n\n";
+                    let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let ask = |adapter: OpenAiCompatibleAdapter| async move { adapter.stream_chat_with_output_cap(&[json!({"role": "user", "content": "q"})], &[], None, None).await };
+        let mut worker = worker_with_check_stages(unique_workspace("silence-limit"), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
+        worker.config.model_url = url.clone();
+
+        worker.config.model_request_timeout = std::time::Duration::from_millis(400);
+        let short = ask(OpenAiCompatibleAdapter::new(&worker.config)?).await.expect_err("a 400 ms limit gives up a 1.5 s silence");
+        assert!(super::is_model_timeout(&short), "{short:?}");
+        worker.config.model_request_timeout = std::time::Duration::from_secs(10);
+        let long = ask(OpenAiCompatibleAdapter::new(&worker.config)?).await.expect("a 10 s limit waits for the answer");
+        assert_eq!(long.text, "slow answer");
+
+        // The advisor's adapter takes its own limit, not the executor's.
+        let advisor_short = ask(OpenAiCompatibleAdapter::with(url.clone(), "m".into(), "k".into(), ModelToolCallMode::Standard, false, std::time::Duration::from_millis(400))?).await.expect_err("the advisor's short limit gives up");
+        assert!(super::is_model_timeout(&advisor_short));
+        let advisor_long = ask(OpenAiCompatibleAdapter::with(url, "m".into(), "k".into(), ModelToolCallMode::Standard, false, std::time::Duration::from_secs(10))?).await.expect("the advisor's long limit waits");
+        assert_eq!(advisor_long.text, "slow answer");
+        Ok(())
+    }
+
+    /// The limit arrives as whole seconds in the Job's environment: absent is the default, anything else than a positive integer stops the worker at start.
+    #[test]
+    fn the_silence_limit_from_the_environment_is_a_positive_whole_number_of_seconds_or_the_default() {
+        let parse = |value: Option<&str>| super::parse_request_timeout("AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS", value.map(str::to_owned));
+        assert_eq!(parse(None).unwrap(), std::time::Duration::from_secs(180));
+        assert_eq!(parse(Some("  ")).unwrap(), std::time::Duration::from_secs(180));
+        assert_eq!(parse(Some("900")).unwrap(), std::time::Duration::from_secs(900));
+        for bad in ["0", "-1", "1.5", "ten", "900s"] {
+            assert!(parse(Some(bad)).is_err(), "{bad} must stop the worker");
+        }
+    }
+
     /// A managed model request that goes silent is not retried: the endpoint may have received and billed
     /// it, so retrying without another durable admission could create a second paid call.
     #[tokio::test]
@@ -5865,7 +5936,7 @@ mod tests {
             model_url: format!("http://{address}"),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard,
+            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -5902,7 +5973,7 @@ mod tests {
             mode: WorkerMode::Propose,
             repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
-            model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard,
+            model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
             task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, history_max_chars: None, process: None, advisor: None,
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
@@ -5943,7 +6014,7 @@ mod tests {
             model_url: format!("http://{address}"),
             model_id: "qwen2.5-coder:1.5b-instruct".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::OllamaJsonContent,
+            model_request_timeout: std::time::Duration::from_secs(180), model_tool_call_mode: ModelToolCallMode::OllamaJsonContent,
             task_prompt: "read a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,

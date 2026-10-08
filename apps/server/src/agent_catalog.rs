@@ -279,6 +279,27 @@ mod tests {
         ]
     }
 
+    /// A deployment's `request_timeout_seconds` is the worker's silence limit for its model: it reaches the controller in the feed
+    /// as typed, and a deployment that sets none reaches it as `None` (the worker then keeps its 180 s); the document parses in the
+    /// controller as before.
+    #[test]
+    fn a_deployments_request_timeout_reaches_the_controller_in_the_feed() {
+        let with = |extra: Option<u64>| {
+            let mut body = json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true});
+            if let Some(seconds) = extra { body["request_timeout_seconds"] = json!(seconds); }
+            vec![
+                entity(CatalogKind::Provider, "ollama", 1, json!({"display_name": "o", "kind": "openai-compatible", "base_url": "http://x/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})),
+                entity(CatalogKind::Deployment, "qwen", 3, body),
+            ]
+        };
+        let slow = build_test_catalog(&with(Some(900)), &HashSet::new());
+        assert_eq!(slow.deployments[0].request_timeout_seconds, Some(900));
+        let unset = build_test_catalog(&with(None), &HashSet::new());
+        assert_eq!(unset.deployments[0].request_timeout_seconds, None);
+        let document = serde_json::to_vec(&slow).unwrap();
+        assert_eq!(DispatchCatalog::from_json(&document).unwrap().deployments[0].request_timeout_seconds, Some(900));
+    }
+
     /// `skill-sets` REQ-SKS-003: the controller is given a plain skills profile. The
     /// reference is resolved here, so what the controller parses (and it denies
     /// unknown fields) never sees a `set`.

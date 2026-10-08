@@ -552,7 +552,7 @@ mod tests {
             model_url: format!("http://{model}"),
             model_id: "test-model".into(),
             model_api_key: "k".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard,
+            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
             task_prompt: "Write the proposal".into(),
             check_command: Vec::new(),
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
