@@ -1452,6 +1452,8 @@ fn build_app(state: AppState) -> Router {
         .route("/agent-catalog", get(agent_catalog::get))
         .route("/orgs/{id}/model-catalog", get(model_catalog::list).post(model_catalog::create))
         .route("/orgs/{id}/model-catalog/import", post(model_catalog_import::import))
+        .route("/orgs/{id}/agent-images", get(model_catalog::list_images))
+        .route("/orgs/{id}/stack-tags", get(model_catalog::get_stack_tags).put(model_catalog::put_stack_tags))
         .route("/orgs/{id}/model-catalog-secrets", get(model_catalog::list_secrets))
         .route("/orgs/{id}/model-catalog-secrets/{name}", put(model_catalog::put_secret).delete(model_catalog::delete_secret))
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version).delete(model_catalog::delete))
@@ -3584,6 +3586,9 @@ mod tests {
         RouteSpec { method: "GET", path: "/agent-catalog", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/model-catalog-secrets", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/model-catalog", body: None },
+        RouteSpec { method: "GET", path: "/orgs/{id}/agent-images", body: None },
+        RouteSpec { method: "GET", path: "/orgs/{id}/stack-tags", body: None },
+        RouteSpec { method: "PUT", path: "/orgs/{id}/stack-tags", body: Some(r#"{"tags":["rust"]}"#) },
         RouteSpec { method: "POST", path: "/orgs/{id}/model-catalog", body: Some(r#"{"kind":"provider","slug":"x","body":{}}"#) },
         RouteSpec { method: "GET", path: "/model-catalog/{id}", body: None },
         RouteSpec { method: "GET", path: "/model-catalog/{id}/budget", body: None },
@@ -9729,6 +9734,59 @@ rules:
         // A new reference to a deleted entity is refused.
         let (status, refused) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "runtime", "slug": slug("run2"), "body": {"profile_id": slug("prof"), "profile_version": 1, "role": "coding", "deployment": slug("dep"), "priority": 1, "max_concurrency": 1, "enabled": false}})).await;
         assert_eq!(status, StatusCode::CONFLICT, "a runtime on a deleted deployment: {refused}");
+    }
+
+    /// agent-images-and-run-journal 1.1 (REQ-ARI-001, REQ-ARI-005): a member reads the organization's images and its stack tag
+    /// dictionary, only an administrator registers an image or edits the dictionary, and an image with a stack tag outside the
+    /// dictionary is refused with the tag named.
+    #[tokio::test]
+    async fn any_member_reads_agent_images_and_only_an_administrator_writes_them() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Agent Images", common::OrgSlug::new(format!("agent_img_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-i", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "dev-i", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-i").await;
+        let developer = authenticated_as(&pool, "dev-i").await;
+        let stranger = authenticated_as(&pool, "stranger-i").await;
+        let app = build_app(state);
+        let catalog = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let images = format!("/orgs/{}/agent-images", org.as_uuid());
+        let dictionary = format!("/orgs/{}/stack-tags", org.as_uuid());
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let image = |stack: &str| serde_json::json!({"kind": "image", "slug": "rust-198", "body": {"display_name": "Rust 1.98", "reference": format!("harbor.corp/agents/rust@{digest}"), "stack_tags": [stack], "tags": ["cargo-cache"], "roles": ["coding"]}});
+
+        // Only an administrator registers an image or edits the dictionary.
+        assert_eq!(post_json_as(&app, Some(&developer), &catalog, image("rust")).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(put_json_as(&app, Some(&developer), &dictionary, serde_json::json!({"tags": ["rust", "zig"]})).await.0, StatusCode::FORBIDDEN);
+
+        // A stack tag outside the dictionary is refused, naming the tag.
+        let (status, refused) = post_json_as(&app, Some(&admin), &catalog, image("rustt")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(refused.to_string().contains("rustt"), "{refused}");
+        let (status, created) = post_json_as(&app, Some(&admin), &catalog, image("rust")).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+
+        // Any member reads both; a stranger to the organization reads neither.
+        let (status, listed) = get_json_as(&app, Some(&developer), &images).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed.as_array().unwrap().iter().map(|e| e["slug"].as_str().unwrap()).collect::<Vec<_>>(), vec!["rust-198"]);
+        let (status, tags) = get_json_as(&app, Some(&developer), &dictionary).await;
+        assert_eq!(status, StatusCode::OK, "{tags}");
+        assert!(tags["tags"].as_array().unwrap().iter().any(|t| t == "rust"), "{tags}");
+        assert_eq!(get_json_as(&app, Some(&stranger), &images).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(get_json_as(&app, Some(&stranger), &dictionary).await.0, StatusCode::FORBIDDEN);
+
+        // The administrator edits the dictionary; the new tag is then accepted and a bad one is refused.
+        let (status, _) = put_json_as(&app, Some(&admin), &dictionary, serde_json::json!({"tags": ["rust", "rustt"]})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(put_json_as(&app, Some(&admin), &dictionary, serde_json::json!({"tags": ["Not A Tag"]})).await.0, StatusCode::BAD_REQUEST);
+        let (status, again) = post_json_as(&app, Some(&admin), &catalog, serde_json::json!({"kind": "image", "slug": "rust-typo", "body": image("rustt")["body"]})).await;
+        assert_eq!(status, StatusCode::CREATED, "{again}");
     }
 
     /// `model-provider-admin` (REQ-MPA-001/002): the administrator REST over
