@@ -857,18 +857,21 @@ pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind
 
 // ---- agent images: the registry has the manifest (REQ-ARI-002) --------------
 
-/// The registry's pull credentials, when it has any: a platform secret holding `username:password`. A secret held outside the
-/// platform cannot be read here, and an image of such a registry cannot be verified.
-// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
-#[allow(clippy::result_large_err)]
-async fn registry_credentials(state: &AppState, org_id: Uuid, registry_slug: &str, registry: &Value) -> Result<Option<crate::oci_registry::Credentials>, Response> {
-    let unverifiable = |why: String| (StatusCode::UNPROCESSABLE_ENTITY, format!("registry {registry_slug}: {why}")).into_response();
+/// Why a registry's credentials cannot be used (the secret is not where or what it must be), or a failure of the platform itself.
+enum RegistryCredentialsError {
+    Unusable(String),
+    Internal(Response),
+}
+
+/// The registry's pull credentials, when it has any: a platform secret holding `username:password`, split at the FIRST colon (a password
+/// may hold colons). A secret held outside the platform cannot be read here, and an image of such a registry cannot be verified.
+async fn registry_credentials_core(state: &AppState, org_id: Uuid, registry: &Value) -> Result<Option<crate::oci_registry::Credentials>, RegistryCredentialsError> {
     let secret = &registry["secret_ref"];
     if secret.is_null() {
         return Ok(None);
     }
     if secret["store"].as_str() != Some("platform") {
-        return Err(unverifiable("its credentials are held outside the platform, which cannot read them to verify an image".to_owned()));
+        return Err(RegistryCredentialsError::Unusable("its credentials are held outside the platform, which cannot read them".to_owned()));
     }
     let name = secret["name"].as_str().unwrap_or_default();
     let row: Option<(Uuid,)> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2")
@@ -876,16 +879,93 @@ async fn registry_credentials(state: &AppState, org_id: Uuid, registry_slug: &st
         .bind(name)
         .fetch_optional(&state.db_pool)
         .await
-        .map_err(|e| error_response(Error::Other(e.to_string())))?;
+        .map_err(|e| RegistryCredentialsError::Internal(error_response(Error::Other(e.to_string()))))?;
     let Some((secret_id,)) = row else {
-        return Err(unverifiable(format!("secret {name} does not exist in this organization")));
+        return Err(RegistryCredentialsError::Unusable(format!("secret {name} does not exist in this organization")));
     };
-    let value = state.secret_store.resolve(SecretId::new(secret_id)).await.map_err(|_| unverifiable(format!("secret {name} could not be read from the SecretStore")))?;
-    let text = String::from_utf8(value.as_bytes().to_vec()).map_err(|_| unverifiable(format!("secret {name} is not text")))?;
+    let value = state.secret_store.resolve(SecretId::new(secret_id)).await.map_err(|_| RegistryCredentialsError::Unusable(format!("secret {name} could not be read from the SecretStore")))?;
+    let text = String::from_utf8(value.as_bytes().to_vec()).map_err(|_| RegistryCredentialsError::Unusable(format!("secret {name} is not text")))?;
     match text.split_once(':') {
         Some((username, password)) if !username.is_empty() => Ok(Some(crate::oci_registry::Credentials { username: username.to_owned(), password: password.to_owned() })),
-        _ => Err(unverifiable(format!("secret {name} must hold username:password"))),
+        _ => Err(RegistryCredentialsError::Unusable(format!("secret {name} must hold username:password"))),
     }
+}
+
+/// [`registry_credentials_core`] for the routes that verify and search: an unusable secret is a 422 naming the registry.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+async fn registry_credentials(state: &AppState, org_id: Uuid, registry_slug: &str, registry: &Value) -> Result<Option<crate::oci_registry::Credentials>, Response> {
+    registry_credentials_core(state, org_id, registry).await.map_err(|failure| match failure {
+        RegistryCredentialsError::Unusable(why) => (StatusCode::UNPROCESSABLE_ENTITY, format!("registry {registry_slug}: {why}")).into_response(),
+        RegistryCredentialsError::Internal(response) => response,
+    })
+}
+
+#[derive(Serialize)]
+pub struct RegistryPullCredential {
+    pub registry_host: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// REQ-ARI-008: the pull credentials of the registry of the image the run's profile runs, issued to the controller for one live run so that
+/// the Job can pull with them. Like the model key: only an administrator of the organization (the controller), only for a run of a repository
+/// of that organization that has not ended, and only for the registry of the image of THE RUN'S profile (as pinned when the run was created) --
+/// the request names nothing, so no other registry can be asked for. `204` for a registry without credentials. Every issue is audited with the
+/// run and never with the value.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn registry_pull_credential(State(state): State<AppState>, headers: HeaderMap, Path((repo_id, run_id)): Path<(Uuid, Uuid)>) -> Result<Response, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let run = state.agent_runs.get(run_id).await.map_err(error_response)?;
+    if run.repo_id.as_uuid() != repo_id {
+        return Err(error_response(Error::NotFound(format!("agent run {run_id}"))));
+    }
+    if !matches!(run.status, metadata::AgentRunStatus::Created | metadata::AgentRunStatus::Running) {
+        return Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into())));
+    }
+    let (Some(profile_slug), Some(profile_version)) = (run.profile_id.clone(), run.profile_version) else {
+        return Err(error_response(Error::Forbidden("the run has no profile, so no image".into())));
+    };
+    let org: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1").bind(repo_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
+    let Some((Some(org_id),)) = org else {
+        return Err(error_response(Error::Forbidden("the run repository has no organization".into())));
+    };
+    let profiles = state.model_catalog.list(Some(org_id), Some(CatalogKind::Profile)).await.map_err(error_response)?;
+    let current = profiles.iter().find(|p| p.slug == profile_slug).filter(|p| p.body["ready"] == true)
+        .ok_or_else(|| error_response(Error::Conflict("the run's profile was revoked or is not ready".into())))?;
+    let claims = require_admin(&state, claims, org_id, Some(current)).await?;
+    let pinned = state.model_catalog.get_version(current.id, profile_version).await.map_err(error_response)?;
+    let image_slug = pinned.body["image"].as_str().filter(|slug| !slug.is_empty())
+        .ok_or_else(|| error_response(Error::Conflict("the run's profile names no image of the catalog".into())))?;
+    let images = state.model_catalog.list(Some(org_id), Some(CatalogKind::Image)).await.map_err(error_response)?;
+    let image = images.iter().find(|image| image.slug == image_slug).filter(|image| image.body["deleted"] != true)
+        .ok_or_else(|| error_response(Error::Conflict("the run's image is no longer in the catalog".into())))?;
+    let registries = state.model_catalog.list(Some(org_id), Some(CatalogKind::Registry)).await.map_err(error_response)?;
+    let registry_slug = image.body["registry"].as_str().unwrap_or_default();
+    let registry = registries.iter().find(|registry| registry.slug == registry_slug && registry.body["deleted"] != true)
+        .ok_or_else(|| error_response(Error::Conflict("the registry of the run's image is no longer in the catalog".into())))?;
+    let credentials = match registry_credentials_core(&state, org_id, &registry.body).await {
+        Ok(Some(credentials)) => credentials,
+        Ok(None) => return Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(RegistryCredentialsError::Unusable(why)) => return Err(error_response(Error::Conflict(format!("registry {registry_slug}: {why}")))),
+        Err(RegistryCredentialsError::Internal(response)) => return Err(response),
+    };
+    let reference = image.body["reference"].as_str().unwrap_or_default();
+    let registry_host = metadata::model_catalog::reference_host(reference).ok_or_else(|| error_response(Error::Conflict("the image reference has no host".into())))?;
+    let secret_name = registry.body["secret_ref"]["name"].as_str().unwrap_or_default().to_owned();
+    let event = events::ModelCatalogChanged {
+        org_id: org_id.to_string(), entity_id: Some(registry.id.to_string()),
+        kind: Some("secret".to_owned()), slug: Some(secret_name), version: None,
+        action: "registry_secret_resolved".to_owned(), actor: claims.subject.clone(),
+        occurred_at: chrono::Utc::now().to_rfc3339(), run_id: Some(run_id.to_string()),
+    };
+    let payload = serde_json::to_value(&event).expect("ModelCatalogChanged always serializes");
+    outbox::record_event(&state.db_pool, org_id, events::MODEL_CATALOG_CHANGED_TOPIC, &format!("resolve:{run_id}:{}", Uuid::new_v4()), &payload)
+        .await.map_err(|e| error_response(Error::Other(format!("could not record the resolution: {e}"))))?;
+    let mut response = Json(RegistryPullCredential { registry_host, username: credentials.username, password: credentials.password }).into_response();
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 /// Asks the image's registry whether the manifest at the image's digest exists, and returns the body with `verified_at` and

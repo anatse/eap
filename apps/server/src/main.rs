@@ -1475,6 +1475,7 @@ fn build_app(state: AppState) -> Router {
         .route("/model-catalog/{id}/verify-coding", post(model_catalog::verify_coding))
         .route("/model-catalog/{id}/coding-admission", get(model_catalog::coding_admission))
         .route("/repos/{id}/agent-runs/{run_id}/model-credential", post(model_catalog::model_credential))
+        .route("/repos/{id}/agent-runs/{run_id}/registry-pull-credential", post(model_catalog::registry_pull_credential))
         .route("/model-catalog/{id}/verification", get(model_catalog::verification))
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
         .route("/repos/{id}/changes/{change_id}/view", get(change_view::get_change_view))
@@ -3750,6 +3751,7 @@ mod tests {
         RouteSpec { method: "PATCH", path: "/repos/{id}/tasks/{task_id}", body: Some(r#"{"title":"x"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/tasks/{task_id}", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/claim", body: Some("{}") },
+        RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/registry-pull-credential", body: Some("{}") },
         RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/release", body: Some("{}") },
         RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/complete", body: Some("{}") },
         RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/cancel", body: Some("{}") },
@@ -12030,12 +12032,149 @@ rules:
         assert_eq!(oversized, None, "a reservation larger than the whole limit never waits for a window expiry");
     }
 
-    /// model-deployment-token-budget task 2.4, decision 1: while a deployment's quota is on, the model
-    /// key goes only to a run that holds a live admitted reservation on it -- a worker built before
-    /// admission never calls the admit route, so it never has one, and this is what stops it calling
-    /// the provider. A deployment with no quota configured is unaffected (back-compat).
+ 
+    /// agent-runtime-images REQ-ARI-008 (registry-pull-secret 1.1): the controller is given the credentials of the registry of THE RUN'S image,
+    /// for a live run, and nothing else. Against a real `distribution` that asks for a password: the credentials that are issued are the ones
+    /// that registry accepts (a password with a colon in it comes whole), a registry without credentials gives 204, and the route refuses an
+    /// ended run, a run of another repository, a profile with no image, a caller who does not administer the organization, and a secret that
+    /// is not `user:password`. The issue is audited with the run and without the value, and the answer is not cached.
     #[tokio::test]
-    async fn a_model_key_is_issued_only_to_a_run_with_a_live_admitted_reservation() {
+    async fn the_controller_is_given_the_credentials_of_the_registry_of_the_runs_own_image_and_only_for_a_live_run() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let controller = authenticated_as(&pool, "pull-admin").await;
+        let outsider = authenticated_as(&pool, "pull-outsider").await;
+        let (org, other_org) = (common::OrgId::generate(), common::OrgId::generate());
+        for (id, name) in [(org, "Pull Org"), (other_org, "Other Pull Org")] {
+            state.organizations.create_organization(id, None, name, common::OrgSlug::new(format!("pull_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        }
+        bind_and_invalidate(&state, org, "pull-admin", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, other_org, "pull-outsider", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "pull-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = create_repo_in_org(&state, org, &format!("pull-{}", Uuid::new_v4().simple())).await;
+        let other_repo = create_repo_in_org(&state, org, &format!("pull-other-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state.clone());
+        let s = Uuid::new_v4().simple().to_string();
+        let catalog = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let secrets = |name: &str| format!("/orgs/{}/model-catalog-secrets/{name}", org.as_uuid());
+
+        let open = crate::oci_registry::test_registry::TestRegistry::start(false).await;
+        let locked = crate::oci_registry::test_registry::TestRegistry::start(true).await;
+        let open_digest = open.push_image("agents/rust", None, "pull-open", false).await;
+        let locked_digest = locked.push_image("agents/node", None, "pull-locked", true).await;
+        let user = crate::oci_registry::test_registry::USER;
+        let password = crate::oci_registry::test_registry::PASSWORD;
+        // The password the registry accepts, and a secret that is not user:password.
+        for (name, value) in [(format!("pull-{s}"), format!("{user}:{password}")), (format!("nocolon-{s}"), "justapassword".to_owned())] {
+            assert_eq!(put_json_as(&app, Some(&controller), &secrets(&name), serde_json::json!({"value": value})).await.0, StatusCode::OK);
+        }
+        let make = |kind: &str, slug: String, body: serde_json::Value| {
+            let (app, controller, catalog) = (app.clone(), controller.clone(), catalog.clone());
+            let kind = kind.to_owned();
+            async move {
+                let (status, made) = post_json_as(&app, Some(&controller), &catalog, serde_json::json!({"kind": kind, "slug": slug, "body": body})).await;
+                assert_eq!(status, StatusCode::CREATED, "{kind} {slug}: {made}");
+            }
+        };
+        let secret_ref = |name: String| serde_json::json!({"store": "platform", "name": name, "version": 1});
+        make("registry", format!("open-{s}"), serde_json::json!({"display_name": "open", "url": open.url(), "enabled": true})).await;
+        make("registry", format!("locked-{s}"), serde_json::json!({"display_name": "locked", "url": locked.url(), "secret_ref": secret_ref(format!("pull-{s}")), "enabled": true})).await;
+        make("registry", format!("broken-{s}"), serde_json::json!({"display_name": "broken", "url": open.url(), "secret_ref": secret_ref(format!("nocolon-{s}")), "enabled": true})).await;
+        make("image", format!("open-img-{s}"), serde_json::json!({"display_name": "o", "registry": format!("open-{s}"), "reference": format!("{}/agents/rust@{open_digest}", open.host()), "stack_tags": ["rust"], "roles": ["coding"]})).await;
+        make("image", format!("locked-img-{s}"), serde_json::json!({"display_name": "l", "registry": format!("locked-{s}"), "reference": format!("{}/agents/node@{locked_digest}", locked.host()), "stack_tags": ["node"], "roles": ["coding"]})).await;
+        // The image of the registry with the broken secret is written straight to the repository: the route that verifies it would refuse the secret too.
+        state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Image, &format!("broken-img-{s}"), &serde_json::json!({"display_name": "b", "registry": format!("broken-{s}"), "reference": format!("{}/agents/rust@{open_digest}", open.host()), "roles": ["coding"], "stack_tags": [], "tags": []}), "test").await.unwrap();
+        let profile = |image: Option<String>| {
+            let mut body = serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60});
+            if let Some(image) = image { body["image"] = serde_json::json!(image); }
+            body
+        };
+        for (name, image) in [("locked-prof", Some(format!("locked-img-{s}"))), ("open-prof", Some(format!("open-img-{s}"))), ("broken-prof", Some(format!("broken-img-{s}")))] {
+            make("profile", format!("{name}-{s}"), profile(image)).await;
+        }
+        // A profile that lost its image (written before images existed) cannot be created now; make one and strip it as the old platform wrote it.
+        let bare = state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, &format!("bare-prof-{s}"), &profile(Some(format!("open-img-{s}"))), "test").await.unwrap();
+        let mut legacy = profile(None);
+        legacy["image_digest"] = serde_json::json!("old/worker@sha256:abc");
+        sqlx::query("UPDATE catalog_entity_version SET body = $2 WHERE entity_id = $1 AND version = 1").bind(bare.id).bind(&legacy).execute(&pool).await.unwrap();
+
+        let agent_scope = auth::pat::AgentScope { repo_ids: Some(vec![repo_id, other_repo]), path_globs: None, tool_allowlist: Some(vec!["get_working_agreement".to_owned()]), agent_run_id: None };
+        let agent_token = auth::pat::create_agent_scoped(&pool, "pull-agent", "pull test agent", None, agent_scope).await.unwrap();
+        let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let run_of = |repo: RepoId, profile: String| {
+            let (app, agent) = (app.clone(), agent.clone());
+            async move {
+                let (status, created) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs", repo.as_uuid()), serde_json::json!({"harness": "managed", "model_id": "m", "profile_id": profile, "profile_version": 1})).await;
+                assert_eq!(status, StatusCode::CREATED, "{created}");
+                created["id"].as_str().unwrap().to_owned()
+            }
+        };
+        let issue = |auth: Option<String>, repo: RepoId, run: String| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder().method("POST").uri(format!("/repos/{}/agent-runs/{run}/registry-pull-credential", repo.as_uuid())).header("content-type", "application/json");
+                if let Some(auth) = auth { request = request.header("authorization", auth); }
+                let response = app.oneshot(request.body(Body::from("{}")).unwrap()).await.unwrap();
+                let (status, cache) = (response.status(), response.headers().get("cache-control").and_then(|v| v.to_str().ok()).map(str::to_owned));
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, cache, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+            }
+        };
+
+        // The registry with a password: what is issued is what that registry accepts, and the host is the image's.
+        let locked_run = run_of(repo_id, format!("locked-prof-{s}")).await;
+        let (status, cache, issued) = issue(Some(controller.clone()), repo_id, locked_run.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{issued}");
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!((issued["registry_host"].clone(), issued["username"].clone(), issued["password"].clone()), (serde_json::json!(locked.host()), serde_json::json!(user), serde_json::json!(password)));
+        let credentials = crate::oci_registry::Credentials { username: issued["username"].as_str().unwrap().to_owned(), password: issued["password"].as_str().unwrap().to_owned() };
+        crate::oci_registry::head_manifest(&crate::oci_registry::client(), &locked.url(), "agents/node", &locked_digest, Some(&credentials)).await.expect("the issued credentials are the registry's");
+        // A password with a colon in it comes whole: the secret is split at the first colon only.
+        assert_eq!(put_json_as(&app, Some(&controller), &secrets(&format!("pull-{s}")), serde_json::json!({"value": format!("{user}:{password}:with:colons")})).await.0, StatusCode::OK);
+        let (_, _, colons) = issue(Some(controller.clone()), repo_id, locked_run.clone()).await;
+        assert_eq!(colons["password"], format!("{password}:with:colons"));
+        assert_eq!(put_json_as(&app, Some(&controller), &secrets(&format!("pull-{s}")), serde_json::json!({"value": format!("{user}:{password}")})).await.0, StatusCode::OK);
+
+        // A registry without credentials: nothing to issue.
+        let open_run = run_of(repo_id, format!("open-prof-{s}")).await;
+        let (status, _, body) = issue(Some(controller.clone()), repo_id, open_run.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        // The refusals. The run is the key: a run of the other repository, a caller outside the organization, nobody.
+        let (status, _, _) = issue(Some(controller.clone()), other_repo, locked_run.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a run is asked for under its own repository only");
+        let (status, _, body) = issue(Some(outsider.clone()), repo_id, locked_run.clone()).await;
+        assert!(status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED, "{status}: {body}");
+        assert!(!body.to_string().contains(password));
+        let (status, _, _) = issue(None, repo_id, locked_run.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // The agent that owns the run is not the controller: it does not administer the organization.
+        let (status, _, body) = issue(Some(agent.clone()), repo_id, locked_run.clone()).await;
+        assert!(status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED, "{status}: {body}");
+        assert!(!body.to_string().contains(password));
+        // A profile with no image, and a registry whose secret is not user:password.
+        let bare_run = run_of(repo_id, format!("bare-prof-{s}")).await;
+        let (status, _, body) = issue(Some(controller.clone()), repo_id, bare_run).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.to_string().contains("names no image"), "a profile with no image says so, it is not 'the image is gone': {body}");
+        let broken_run = run_of(repo_id, format!("broken-prof-{s}")).await;
+        let (status, _, body) = issue(Some(controller.clone()), repo_id, broken_run).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.to_string().contains("user") && body.to_string().contains("password"), "the reason says what the secret must hold: {body}");
+        // An ended run is given nothing.
+        sqlx::query("UPDATE agent_run SET status = 'completed', finished_at = now() WHERE id = $1").bind(Uuid::parse_str(&locked_run).unwrap()).execute(&pool).await.unwrap();
+        let (status, _, body) = issue(Some(controller.clone()), repo_id, locked_run.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!body.to_string().contains(password));
+
+        // Every issue is audited with the run, and the audit holds no value.
+        let audited: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND payload->>'action' = 'registry_secret_resolved' AND payload->>'run_id' = $2")
+            .bind(events::MODEL_CATALOG_CHANGED_TOPIC).bind(&locked_run).fetch_all(&pool).await.unwrap();
+        assert_eq!(audited.len(), 2, "one record per issue (the two before the run ended): {audited:?}");
+        assert!(!serde_json::to_string(&audited).unwrap().contains(password), "the audit trail must not hold a password");
+    }
+   async fn a_model_key_is_issued_only_to_a_run_with_a_live_admitted_reservation() {
         let repo_root = tempfile::tempdir().unwrap();
         let mut state = test_state_real_db(repo_root.path()).await;
         let pool = state.db_pool.clone();
