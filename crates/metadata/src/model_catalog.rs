@@ -308,9 +308,12 @@ struct ProfileBody {
     #[serde(default)]
     allowed_tools: Vec<String>,
     isolation: String,
+    /// The image a profile written before the catalog had images carries as a string. Still accepted and run; a profile that names an
+    /// `image` does not need it, and when both are there the image wins (REQ-ARI-003).
+    #[serde(default)]
     image_digest: String,
-    /// REQ-ARI-003: the slug of the `Image` this profile runs. Until the controller reads it (task 1.5), `image_digest` is still what
-    /// the Job gets; the reference is what stops the image being deleted from under the profile.
+    /// REQ-ARI-003: the slug of the `Image` this profile runs. The feed gives the controller that image's reference, so editing the
+    /// image reaches the next Job; the reference also stops the image being deleted from under the profile.
     #[serde(default)]
     image: Option<String>,
     service_account: String,
@@ -391,6 +394,10 @@ fn process_reference(process_ref: &Option<String>) -> Result<Option<String>> {
         return Err(invalid("process_ref must be the slug of a process definition"));
     }
     Ok(Some(process_ref.to_owned()))
+}
+
+fn strings_of(body: &Value, key: &str) -> Vec<String> {
+    body.get(key).and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -596,7 +603,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
         }
         CatalogKind::Profile => {
             let body: ProfileBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid profile: {e}")))?;
-            non_empty("image_digest", &body.image_digest)?;
+            if body.image.as_deref().is_none_or(str::is_empty) {
+                non_empty("image_digest", &body.image_digest).map_err(|_| invalid("a profile needs an image: choose one from the organization's images"))?;
+            }
             non_empty("service_account", &body.service_account)?;
             if !matches!(body.isolation.as_str(), "standard" | "kata") {
                 return Err(invalid(format!("isolation must be standard or kata, got {}", body.isolation)));
@@ -900,6 +909,47 @@ impl PostgresModelCatalogRepository {
         check_image_against_registry(body, slug, &registry, !reference_kept)
     }
 
+    /// REQ-ARI-003: a profile runs only in roles its image serves. Two writes can break that -- a runtime that gives a profile a role its image
+    /// does not list, and a profile that moves to an image which does not list a role a runtime already gives it -- and both are refused,
+    /// naming the role and the image.
+    async fn require_image_roles(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, org_id: Uuid, kind: CatalogKind, slug: &str, body: &Value) -> Result<()> {
+        let current = |kind: &'static str, slug: String| {
+            sqlx::query_as::<_, (Value,)>(
+                "SELECT v.body FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version
+                  WHERE e.org_id = $1 AND e.kind = $2 AND e.slug = $3",
+            ).bind(org_id).bind(kind).bind(slug)
+        };
+        let roles_of = |image: &Value| -> Vec<String> { strings_of(image, "roles") };
+        match kind {
+            CatalogKind::Runtime => {
+                let (Some(profile_slug), Some(role)) = (body.get("profile_id").and_then(Value::as_str), body.get("role").and_then(Value::as_str)) else { return Ok(()) };
+                let Some((profile,)) = current("profile", profile_slug.to_owned()).fetch_optional(&mut **tx).await.map_err(db_error)? else { return Ok(()) };
+                let Some(image_slug) = profile.get("image").and_then(Value::as_str).filter(|slug| !slug.is_empty()) else { return Ok(()) };
+                let Some((image,)) = current("image", image_slug.to_owned()).fetch_optional(&mut **tx).await.map_err(db_error)? else { return Ok(()) };
+                if !roles_of(&image).iter().any(|r| r == role) {
+                    return Err(invalid(format!("profile {profile_slug} runs image {image_slug}, which serves {} but not {role}: choose an image for the {role} role or another profile", roles_of(&image).join(", "))));
+                }
+            }
+            CatalogKind::Profile => {
+                let Some(image_slug) = body.get("image").and_then(Value::as_str).filter(|slug| !slug.is_empty()) else { return Ok(()) };
+                let Some((image,)) = current("image", image_slug.to_owned()).fetch_optional(&mut **tx).await.map_err(db_error)? else { return Ok(()) };
+                let roles = roles_of(&image);
+                let runtimes: Vec<(String, Value)> = sqlx::query_as(
+                    "SELECT e.slug, v.body FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version
+                      WHERE e.org_id = $1 AND e.kind = 'runtime'",
+                ).bind(org_id).fetch_all(&mut **tx).await.map_err(db_error)?;
+                for (runtime_slug, runtime) in runtimes {
+                    let role = runtime.get("role").and_then(Value::as_str).unwrap_or_default();
+                    if !is_deleted(&runtime) && runtime.get("profile_id").and_then(Value::as_str) == Some(slug) && !roles.iter().any(|r| r == role) {
+                        return Err(invalid(format!("runtime {runtime_slug} gives profile {slug} the {role} role, which image {image_slug} does not serve (it serves {})", roles.join(", "))));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     async fn bump_revision(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
         sqlx::query("UPDATE catalog_revision SET revision = revision + 1 WHERE id = 1").execute(&mut **tx).await.map_err(db_error)?;
         Ok(())
@@ -917,6 +967,7 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         self.require_references(&mut tx, org_id, references).await?;
         self.require_stack_tags(&mut tx, org_id, kind, body).await?;
         self.require_image_registry(&mut tx, org_id, kind, body, None).await?;
+        self.require_image_roles(&mut tx, org_id, kind, slug, body).await?;
         let inserted: std::result::Result<(Uuid,), sqlx::Error> =
             sqlx::query_as("INSERT INTO catalog_entity (org_id, kind, slug, current_version, created_by) VALUES ($1, $2, $3, 1, $4) RETURNING id")
                 .bind(org_id)
@@ -944,12 +995,12 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
 
     async fn new_version(&self, id: Uuid, expected_version: i32, body: &Value, actor: &str) -> Result<CatalogEntity> {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
-        let head: Option<(Uuid, String, i32)> = sqlx::query_as("SELECT org_id, kind, current_version FROM catalog_entity WHERE id = $1 FOR UPDATE")
+        let head: Option<(Uuid, String, i32, String)> = sqlx::query_as("SELECT org_id, kind, current_version, slug FROM catalog_entity WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_error)?;
-        let (org_id, kind, current) = head.ok_or_else(|| Error::NotFound(format!("catalog entity {id}")))?;
+        let (org_id, kind, current, slug) = head.ok_or_else(|| Error::NotFound(format!("catalog entity {id}")))?;
         let kind = CatalogKind::parse(&kind)?;
         if current != expected_version {
             return Err(Error::Conflict(format!("the entity is at version {current}, not {expected_version}: reload and retry")));
@@ -959,6 +1010,7 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         self.require_stack_tags(&mut tx, org_id, kind, body).await?;
         let (previous,): (Value,) = sqlx::query_as("SELECT body FROM catalog_entity_version WHERE entity_id = $1 AND version = $2").bind(id).bind(current).fetch_one(&mut *tx).await.map_err(db_error)?;
         self.require_image_registry(&mut tx, org_id, kind, body, Some(&previous)).await?;
+        self.require_image_roles(&mut tx, org_id, kind, &slug, body).await?;
         let next = current + 1;
         sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, $4)")
             .bind(id)
@@ -1608,6 +1660,10 @@ mod image_tests {
         json!({"display_name": "Rust 1.98", "registry": "corp-harbor", "reference": reference, "stack_tags": ["rust"], "tags": ["cargo-cache"], "roles": ["coding", "explore"]})
     }
 
+    fn provider_body() -> Value {
+        json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": "http://ollama:11434/v1", "secret_ref": {"store": "kubernetes", "name": "model-credentials", "version": 1}, "external": false, "enabled": true})
+    }
+
     fn registry(url: &str) -> Value {
         json!({"display_name": "Corp Harbor", "url": url, "secret_ref": {"store": "platform", "name": "harbor-pull", "version": 1}, "discovery": {"repositories": ["agents/*"], "tag_pattern": "^[0-9]+\\.", "use_catalog_api": true}, "enabled": true})
     }
@@ -1801,6 +1857,62 @@ mod image_tests {
         // Once no image refers to it, the registry goes.
         repo.delete(created.id, 2, "alice").await?;
         repo.delete(harbor.id, 2, "alice").await?;
+        Ok(())
+    }
+
+    /// REQ-ARI-003: a profile names an image or, as before, an `image_digest`; one with neither is refused. And it runs only in roles its image
+    /// serves: a runtime that gives it another role, and a profile that moves to an image lacking a role a runtime already gives it, are refused.
+    #[tokio::test]
+    async fn a_profile_runs_only_in_roles_its_image_serves() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Registry, "corp-harbor", &registry("https://harbor.corp"), "alice").await?;
+        let mut explore_only = image(&pinned());
+        explore_only["roles"] = json!(["explore"]);
+        repo.create(org, CatalogKind::Image, "explore-img", &explore_only, "alice").await?;
+        let mut coding_too = image(&pinned());
+        coding_too["roles"] = json!(["coding", "explore"]);
+        repo.create(org, CatalogKind::Image, "coding-img", &coding_too, "alice").await?;
+        repo.create(org, CatalogKind::Provider, "ollama", &provider_body(), "alice").await?;
+        repo.create(org, CatalogKind::Deployment, "qwen", &json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false}), "alice").await?;
+        let profile = |image: Option<&str>, digest: Option<&str>| {
+            let mut body = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+            if let Some(image) = image { body["image"] = json!(image); }
+            if let Some(digest) = digest { body["image_digest"] = json!(digest); }
+            body
+        };
+        let runtime = |profile: &str, role: &str| json!({"profile_id": profile, "profile_version": 1, "role": role, "deployment": "qwen", "priority": 1, "max_concurrency": 1, "enabled": true});
+
+        // A profile with neither an image nor a digest is refused and says to choose an image; the old way still works.
+        let error = repo.create(org, CatalogKind::Profile, "nothing", &profile(None, None), "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)) && error.to_string().contains("image"), "{error:?}");
+        repo.create(org, CatalogKind::Profile, "legacy", &profile(None, Some("old@sha256:abc")), "alice").await?;
+        repo.create(org, CatalogKind::Runtime, "legacy-coding", &runtime("legacy", "coding"), "alice").await?;
+
+        // A runtime gives the profile a role its image does not serve.
+        let worker = repo.create(org, CatalogKind::Profile, "worker", &profile(Some("explore-img"), None), "alice").await?;
+        let error = repo.create(org, CatalogKind::Runtime, "worker-coding", &runtime("worker", "coding"), "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+        assert!(error.to_string().contains("explore-img") && error.to_string().contains("coding"), "the refusal names the image and the role: {error}");
+        repo.create(org, CatalogKind::Runtime, "worker-explore", &runtime("worker", "explore"), "alice").await?;
+
+        // A profile moves to an image that does not serve a role a runtime already gives it.
+        let mut moved = profile(Some("coding-img"), None);
+        moved["ready"] = json!(false);
+        let moved_version = repo.new_version(worker.id, 1, &moved, "alice").await?;
+        assert_eq!(moved_version.version, 2, "coding-img serves explore as well, so the move is fine");
+        let moved_back = repo.new_version(worker.id, 2, &profile(Some("explore-img"), None), "alice").await;
+        assert!(moved_back.is_ok(), "explore-img serves the runtime's explore role: {moved_back:?}");
+        repo.create(org, CatalogKind::Runtime, "worker-coding-2", &runtime("worker", "coding"), "alice").await.unwrap_err();
+        let error = repo.new_version(worker.id, 3, &profile(Some("coding-img"), None), "alice").await;
+        assert!(error.is_ok(), "coding-img serves both: {error:?}");
+        repo.create(org, CatalogKind::Runtime, "worker-coding-ok", &runtime("worker", "coding"), "alice").await?;
+        let error = repo.new_version(worker.id, 4, &profile(Some("explore-img"), None), "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+        assert!(error.to_string().contains("worker-coding-ok") && error.to_string().contains("explore-img"), "the refusal names the runtime and the image: {error}");
         Ok(())
     }
 

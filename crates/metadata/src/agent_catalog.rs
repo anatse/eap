@@ -176,15 +176,27 @@ pub fn build_catalog(
     // actually serves, as it already does for a runtime's deployment.
     let profile_versions: BTreeMap<&str, u32> = of(CatalogKind::Profile).map(|e| (e.slug.as_str(), e.version as u32)).collect();
 
+    // The reference of each image, by organization and slug (REQ-ARI-003): a profile that names an image runs the reference the catalog
+    // holds now, so editing or re-verifying the image reaches the next Job, and the profile body never carries a copy of it.
+    let image_references: BTreeMap<(Uuid, &str), String> = of(CatalogKind::Image).map(|e| ((e.org_id, e.slug.as_str()), text(&e.body, "reference"))).collect();
+    // A profile written before images existed names none and keeps its `image_digest` string.
+    fn image_of(e: &CatalogEntity) -> Option<&str> {
+        e.body.get("image").and_then(Value::as_str).filter(|slug| !slug.is_empty())
+    }
+
     let profiles = of(CatalogKind::Profile)
         .map(|e| AgentProfile {
             id: e.slug.clone(),
             version: e.version as u32,
-            ready: flag(&e.body, "ready"),
+            // A profile whose image is gone from the catalog is not ready: it must be seen not to run, not run on a stale copy.
+            ready: flag(&e.body, "ready") && image_of(e).is_none_or(|slug| image_references.contains_key(&(e.org_id, slug))),
             capabilities: strings(&e.body, "capabilities"),
             allowed_tools: strings(&e.body, "allowed_tools"),
             isolation: if text(&e.body, "isolation") == "kata" { IsolationClass::Kata } else { IsolationClass::Standard },
-            image_digest: text(&e.body, "image_digest"),
+            image_digest: match image_of(e) {
+                Some(slug) => image_references.get(&(e.org_id, slug)).cloned().unwrap_or_default(),
+                None => text(&e.body, "image_digest"),
+            },
             service_account: text(&e.body, "service_account"),
             cpu_limit: text(&e.body, "cpu_limit"),
             memory_limit: text(&e.body, "memory_limit"),
