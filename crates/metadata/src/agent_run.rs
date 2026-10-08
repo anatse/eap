@@ -143,6 +143,9 @@ pub struct AgentRun {
     pub usage_source: Option<String>,
     pub outcome: Option<String>,
     pub summary: Option<String>,
+    /// REQ-ARJ-001: whether a detailed journal is written for this run. Taken from the organization's setting when the run was
+    /// created and never changed afterwards.
+    pub journal_enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -441,11 +444,12 @@ struct Row {
     usage_source: Option<String>,
     outcome: Option<String>,
     summary: Option<String>,
+    journal_enabled: bool,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
 
-const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, created_at, updated_at";
+const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, journal_enabled, created_at, updated_at";
 
 fn row_to_run(row: Row) -> Result<AgentRun> {
     Ok(AgentRun {
@@ -480,6 +484,7 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
         usage_source: row.usage_source,
         outcome: row.outcome,
         summary: row.summary,
+        journal_enabled: row.journal_enabled,
         created_at: row.created_at,
         updated_at: row.updated_at,
     })
@@ -489,7 +494,8 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
 impl AgentRunRepository for PostgresAgentRunRepository {
     async fn create(&self, run: NewAgentRun) -> Result<AgentRun> {
         let query = format!(
-            "INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) RETURNING {RUN_COLUMNS}"
+            "INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, journal_enabled) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
+            COALESCE((SELECT o.agent_run_journal_enabled FROM repository r JOIN organization o ON o.id = r.org_id WHERE r.id = $2), false)) RETURNING {RUN_COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(run.id)
@@ -918,6 +924,51 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    /// agent-run-journal 2.1 (REQ-ARJ-001): a run takes the organization's journal setting when it is created and keeps it; a
+    /// switch mid-run changes the next run only, and a retention outside 1..365 days is refused.
+    #[tokio::test]
+    async fn a_run_keeps_the_journal_setting_it_was_created_with() {
+        use crate::{AgentRunJournalSettings, OrganizationRepository, PostgresOrganizationRepository};
+        let pool = test_support::ephemeral_db_pool().await;
+        let organizations = PostgresOrganizationRepository::new(pool.clone());
+        let org = common::OrgId::generate();
+        organizations.create_organization(org, None, "Journal", common::OrgSlug::new(format!("journal_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = make_repo(&pool).await;
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org.as_uuid()).execute(&pool).await.unwrap();
+        let repository = PostgresAgentRunRepository::new(pool.clone());
+        let new_run = |id: Uuid| NewAgentRun {
+            id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+            subject: "agent-a".into(), token_kind: "agent".into(), harness: "claude".into(), provider: None, model_id: None,
+            profile_id: None, profile_version: None, deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        };
+
+        let defaults = organizations.journal_settings(org).await.unwrap();
+        assert_eq!(defaults, AgentRunJournalSettings { enabled: false, retention_days: 30 }, "off by default, kept 30 days");
+        let before = Uuid::new_v4();
+        assert!(!repository.create(new_run(before)).await.unwrap().journal_enabled);
+
+        organizations.set_journal_settings(org, AgentRunJournalSettings { enabled: true, retention_days: 7 }).await.unwrap();
+        let after = Uuid::new_v4();
+        assert!(repository.create(new_run(after)).await.unwrap().journal_enabled, "the next run writes a journal");
+        assert!(!repository.get(before).await.unwrap().journal_enabled, "the run created before the switch stays without one");
+
+        organizations.set_journal_settings(org, AgentRunJournalSettings { enabled: false, retention_days: 7 }).await.unwrap();
+        assert!(repository.get(after).await.unwrap().journal_enabled, "switching off mid-run does not take the journal from a run that has it");
+        assert_eq!(organizations.journal_settings(org).await.unwrap().retention_days, 7);
+
+        for days in [0, 366, -1] {
+            let refused = organizations.set_journal_settings(org, AgentRunJournalSettings { enabled: true, retention_days: days }).await;
+            assert!(matches!(refused, Err(Error::InvalidInput(_))), "{days} days: {refused:?}");
+        }
+        assert_eq!(organizations.journal_settings(org).await.unwrap().retention_days, 7, "a refused write changes nothing");
+        // A repository without an organization has no setting to take: its run has no journal.
+        let orphan = make_repo(&pool).await;
+        let mut run = new_run(Uuid::new_v4());
+        run.repo_id = orphan;
+        assert!(!repository.create(run).await.unwrap().journal_enabled);
     }
 
     #[tokio::test]

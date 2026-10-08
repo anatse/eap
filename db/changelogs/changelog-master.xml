@@ -204,4 +204,5 @@
     <include file="0186-product-process-git-discovery-start.sql" relativeToChangelogFile="true"/>
     <include file="0187-product-process-resolved-agent-profile.sql" relativeToChangelogFile="true"/>
     <include file="0188-agent-image-catalog.sql" relativeToChangelogFile="true"/>
+    <include file="0189-agent-run-journal-setting.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
