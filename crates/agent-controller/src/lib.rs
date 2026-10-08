@@ -270,6 +270,10 @@ pub struct AgentProfile {
     /// It is independent from `ModelDeployment::ready`, which reflects the
     /// deployment's current provider/model verification.
     pub ready: bool,
+    /// Why a profile that the operator marked ready is not: `no_image` (it names no image of the catalog -- a profile written
+    /// before images existed, D17) or `image_missing` (its image is gone). `None` when it is ready or simply not marked so.
+    #[serde(default)]
+    pub unready_reason: Option<String>,
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub allowed_tools: Vec<String>,
@@ -881,7 +885,7 @@ impl DispatchCatalog {
                 continue;
             }
             if !profile.ready || !deployment.ready {
-                excluded.push(format!("{key}:not_ready"));
+                excluded.push(format!("{key}:{}", profile.unready_reason.as_deref().filter(|_| !profile.ready).unwrap_or("not_ready")));
                 continue;
             }
             if profile.isolation < request.requirements.minimum_isolation {
@@ -1027,7 +1031,7 @@ pub fn select_profile(
     let mut excluded = Vec::new();
     for profile in profiles {
         let reason = if !profile.ready {
-            Some("not_ready")
+            Some(profile.unready_reason.as_deref().unwrap_or("not_ready"))
         } else if profile.isolation < requirements.minimum_isolation {
             Some("insufficient_isolation")
         } else if requirements.required_capabilities.iter().any(|required| {
@@ -1534,7 +1538,7 @@ mod tests {
     }
 
     fn profile(id: &str, version: u32, ready: bool, isolation: IsolationClass) -> AgentProfile {
-        AgentProfile {
+        AgentProfile { unready_reason: None,
             id: id.into(),
             version,
             ready,
@@ -1718,6 +1722,28 @@ mod tests {
         assert_eq!((selected.profile.id.as_str(), selected.unmatched_optional_capabilities.as_slice(), missing), ("node-worker", ["urgent-fix".to_owned()].as_slice(), None));
         // A task with no tags is selected as before.
         assert_eq!(dispatch_for(&catalog, Some("org-1"), &[]).0.unwrap().profile.id, "node-worker");
+    }
+
+    /// D17: a profile the feed gives as not ready for want of an image (`unready_reason`) takes no task, and the refusal says why instead of
+    /// the general `not_ready`; the same profile with its image takes the task again.
+    #[test]
+    fn a_profile_without_an_image_takes_no_task_and_the_refusal_says_why() {
+        let mut catalog = stack_catalog();
+        let rust = catalog.profiles.iter_mut().find(|p| p.id == "rust-worker").unwrap();
+        rust.ready = false;
+        rust.unready_reason = Some("no_image".into());
+        let (selected, _) = dispatch_for(&catalog, Some("org-1"), &["rust"]);
+        let Err(DispatchError::NoEligibleProfile { excluded }) = selected else { panic!("a profile without an image must not take the task") };
+        assert!(excluded.iter().any(|reason| reason == "rust-worker@1:no_image"), "{excluded:?}");
+        // An operator-set `not ready` keeps its own word.
+        let rust = catalog.profiles.iter_mut().find(|p| p.id == "rust-worker").unwrap();
+        rust.unready_reason = None;
+        let Err(DispatchError::NoEligibleProfile { excluded }) = dispatch_for(&catalog, Some("org-1"), &["rust"]).0 else { panic!("not ready takes no task") };
+        assert!(excluded.iter().any(|reason| reason == "rust-worker@1:not_ready"), "{excluded:?}");
+        // With its image the profile is ready and takes the task.
+        let rust = catalog.profiles.iter_mut().find(|p| p.id == "rust-worker").unwrap();
+        rust.ready = true;
+        assert_eq!(dispatch_for(&catalog, Some("org-1"), &["rust"]).0.unwrap().profile.id, "rust-worker");
     }
 
     /// The dictionary is the organization's own. Another organization's `rust` is a hint; when the organization is not known, a tag in any

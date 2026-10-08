@@ -908,12 +908,28 @@ mod tests {
             .await
             .unwrap();
 
+        // A profile names an image of the catalog (D17); the registry check belongs to the image routes' own tests.
+        let suffix = Uuid::new_v4().simple().to_string();
+        deps.model_catalog
+            .create(org_id.as_uuid(), CatalogKind::Registry, &format!("discovery-reg-{suffix}"), &serde_json::json!({"display_name": "R", "url": "http://127.0.0.1:9", "discovery": {}, "enabled": true}), "test")
+            .await
+            .unwrap();
+        deps.model_catalog
+            .create(
+                org_id.as_uuid(),
+                CatalogKind::Image,
+                &format!("discovery-image-{suffix}"),
+                &serde_json::json!({"display_name": "I", "registry": format!("discovery-reg-{suffix}"), "reference": format!("127.0.0.1:9/agents/agent@sha256:{}", "ab".repeat(32)), "roles": ["explore"], "stack_tags": [], "tags": []}),
+                "test",
+            )
+            .await
+            .unwrap();
         let profile_body = serde_json::json!({
             "ready": true,
             "capabilities": [],
             "allowed_tools": [],
             "isolation": "standard",
-            "image_digest": "agent@sha256:abc",
+            "image": format!("discovery-image-{suffix}"),
             "service_account": "agent",
             "cpu_limit": "1",
             "memory_limit": "1Gi",

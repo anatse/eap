@@ -17,6 +17,11 @@ const image = (slug: string, stack: string[], roles: string[]) => entity("image"
   display_name: slug.toUpperCase(), registry: "stand", reference: `registry.stand:5000/agents/${slug}@sha256:${"a".repeat(64)}`,
   source_tag: "1.0", stack_tags: stack, tags: [], roles, verified_at: "2026-10-08T08:00:00Z", verified_digest: `sha256:${"a".repeat(64)}`,
 });
+// A profile written before images existed: a digest string and no image (D17: it does not run).
+const oldProfile = entity("profile", "old-worker", {
+  display_name: "Old worker", purpose: "Coding", ready: true, capabilities: ["coding"], isolation: "standard", image_digest: "old/worker@sha256:abc",
+  service_account: "worker", cpu_limit: "1", memory_limit: "1Gi", deadline_seconds: 60,
+});
 const images = [image("rust-coding", ["rust"], ["coding", "explore"]), image("node-coding", ["node"], ["coding"]), image("rust-explore", ["rust"], ["explore"])];
 
 async function setup(page: Page, options: { verifyFails?: boolean } = {}) {
@@ -33,7 +38,7 @@ async function setup(page: Page, options: { verifyFails?: boolean } = {}) {
     if (path === `/orgs/${orgId}`) {
       await route.fulfill({ json: { id: orgId, name: "Acme", slug: "acme", path: "acme", parent_id: null, kind: "ORGANIZATION", created_at: "2026-10-08T08:00:00Z" } });
     } else if (path === `/orgs/${orgId}/model-catalog` && request.method() === "GET") {
-      await route.fulfill({ json: [registry, ...images] });
+      await route.fulfill({ json: [registry, ...images, oldProfile] });
     } else if (path === `/orgs/${orgId}/agent-images`) {
       await route.fulfill({ json: images });
     } else if (path === `/orgs/${orgId}/stack-tags`) {
@@ -48,7 +53,7 @@ async function setup(page: Page, options: { verifyFails?: boolean } = {}) {
     } else if (path === `/model-catalog/${images[0].id}/verify-image`) {
       if (options.verifyFails) await route.fulfill({ status: 422, body: "the registry no longer has the manifest sha256:aaaa" });
       else await route.fulfill({ json: images[0] });
-    } else if (request.method() === "POST") {
+    } else if (request.method() === "POST" || request.method() === "PUT") {
       posts.push({ path, body: request.postDataJSON() });
       await route.fulfill({ status: 201, json: entity("image", "created", {}) });
     } else if (path === "/users") {
@@ -131,4 +136,21 @@ test("a profile takes its image from the list, filtered by tag and role, and has
   expect(posts[0].body.kind).toBe("profile");
   expect(posts[0].body.body.image).toBe("rust-coding");
   expect(posts[0].body.body.image_digest).toBeUndefined();
+});
+
+test("an old profile with only a reference says it does not run and is saved only with an image chosen", async ({ page }) => {
+  const writes = await setup(page);
+  await page.locator("li", { hasText: "old-worker" }).getByRole("button", { name: "Edit" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByTestId("profile-legacy-image")).toContainText("does not run");
+  await expect(dialog.getByTestId("profile-legacy-image")).toContainText("old/worker@sha256:abc");
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+
+  await dialog.getByTestId("image-option-rust-coding").locator("input").check();
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0].path).toBe(`/model-catalog/${oldProfile.id}`);
+  expect(writes[0].body.body.image).toBe("rust-coding");
+  expect("image_digest" in writes[0].body.body).toBe(false);
 });

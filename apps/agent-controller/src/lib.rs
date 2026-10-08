@@ -1422,7 +1422,7 @@ mod product_process_profile_tests {
 
     #[test]
     fn controller_dispatch_catalog_is_restricted_to_the_pinned_explore_profile() {
-        let profile = |id: &str| agent_controller_core::AgentProfile {
+        let profile = |id: &str| agent_controller_core::AgentProfile { unready_reason: None,
             id: id.into(), version: 1, ready: true, capabilities: vec!["explore".into()], allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
@@ -4223,7 +4223,7 @@ mod tests {
     /// every reservation, not only once the current profile's attempts are spent.
     #[tokio::test]
     async fn escalation_is_offered_before_the_profile_attempts_are_spent() {
-        let profile = |id: &str, depth: u32| agent_controller_core::AgentProfile {
+        let profile = |id: &str, depth: u32| agent_controller_core::AgentProfile { unready_reason: None,
             id: id.into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
@@ -4746,7 +4746,7 @@ mod tests {
     }
 
     fn catalog_profile() -> agent_controller_core::AgentProfile {
-        agent_controller_core::AgentProfile {
+        agent_controller_core::AgentProfile { unready_reason: None,
             id: "weak".into(), version: 1, ready: true, capabilities: vec![], allowed_tools: vec![], isolation: agent_controller_core::IsolationClass::Standard,
             image_digest: "x@sha256:y".into(), service_account: "sa".into(), cpu_limit: "1".into(), memory_limit: "1Gi".into(),
             deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 1, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
@@ -4774,7 +4774,7 @@ mod tests {
     /// agent-images-and-run-journal 1.5 (REQ-ARI-003), through the whole path a Job takes: the catalog the platform serves, the controller's
     /// dispatch, the Job spec and the manifest. A profile that names an image runs the reference the catalog holds NOW -- an edit of the image
     /// reaches the next Job, and a stale `image_digest` left in the profile body is not what runs; a profile written before images existed
-    /// still runs its own string; a profile whose image has left the catalog does not run on a copy.
+    /// runs nothing (D17); a profile whose image has left the catalog does not run on a copy.
     #[test]
     fn a_job_runs_the_reference_of_the_image_its_profile_names_as_the_catalog_holds_it_now() {
         use metadata::{CatalogEntity, CatalogKind};
@@ -4813,16 +4813,16 @@ mod tests {
 
         let first = catalog_with(Some((1, reference("a"))));
         assert_eq!(job_image(&first, "named"), Some(reference("a")), "the Job runs the image's reference, not the profile body's stale string");
-        assert_eq!(job_image(&first, "legacy"), Some("legacy@sha256:1111".to_owned()), "a profile written before images existed still runs");
+        assert_eq!(job_image(&first, "legacy"), None, "a profile written before images existed (D17) runs nothing: no image of the catalog, no Job");
 
         // The image is edited -- a new digest, a new image version -- and the profile is not touched: the next Job gets the new reference.
         let edited = catalog_with(Some((2, reference("b"))));
         assert_eq!(job_image(&edited, "named"), Some(reference("b")), "an edit of the image reaches the Job");
 
-        // The image left the catalog: the profile is not ready, so nothing runs on a stale copy; the old profile is unaffected.
+        // The image left the catalog: the profile is not ready, so nothing runs on a stale copy; the old profile stays without an image.
         let gone = catalog_with(None);
         assert_eq!(job_image(&gone, "named"), None);
-        assert_eq!(job_image(&gone, "legacy"), Some("legacy@sha256:1111".to_owned()));
+        assert_eq!(job_image(&gone, "legacy"), None);
     }
 
     /// agent-images-and-run-journal 1.6 (REQ-ARI-004) through the path a task takes: the catalog the platform serves (images with their
@@ -5080,7 +5080,7 @@ mod tests {
 
     #[test]
     fn job_manifest_contains_isolation_and_resource_guards() {
-        let profile = agent_controller_core::AgentProfile {
+        let profile = agent_controller_core::AgentProfile { unready_reason: None,
             id: "smoke".into(),
             version: 1,
             ready: true,
@@ -5363,7 +5363,7 @@ mod tests {
         use agent_controller_core::{ProcessDefinition, ProcessStage, ProcessStageKind::{Model, Platform}, ProfileRole};
         let stage = |name: &str, kind| ProcessStage { name: name.into(), kind, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() };
         let weak_cycle = ProcessDefinition { id: "weak-model-cycle".into(), version: 3, stages: vec![stage("locate", Platform), stage("second-look", Model), stage("edit", Model)] };
-        let profile = |process_ref: Option<&str>| agent_controller_core::AgentProfile {
+        let profile = |process_ref: Option<&str>| agent_controller_core::AgentProfile { unready_reason: None,
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
@@ -5398,7 +5398,7 @@ mod tests {
         let version = |version, stages| ProcessDefinition { id: "weak-model-cycle".into(), version, stages };
         let first = version(1, vec![stage("locate", Platform), stage("edit", Model)]);
         let second = version(2, vec![stage("locate", Platform), stage("second-look", Model), stage("edit", Model)]);
-        let profile = agent_controller_core::AgentProfile {
+        let profile = agent_controller_core::AgentProfile { unready_reason: None,
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
@@ -5512,7 +5512,7 @@ mod tests {
     fn recovery_manifest_bounds_live_operation_identity_for_kubernetes() {
         let operation_key = "recovery:b55623ed-10b1-414b-8985-3f8da06df039:813d04e5-f924-40df-9691-f1150e3594f7";
         let selection = agent_controller_core::ProfileSelection {
-            profile: agent_controller_core::AgentProfile {
+            profile: agent_controller_core::AgentProfile { unready_reason: None,
                 id: "continuity-live".into(),
                 version: 1,
                 ready: true,
@@ -5622,7 +5622,7 @@ mod tests {
     fn persisted_intent_keeps_the_profile_identity_across_reconciliation() {
         let catalog = agent_controller_core::DispatchCatalog {
             stack_dictionaries: Default::default(),
-            profiles: vec![agent_controller_core::AgentProfile {
+            profiles: vec![agent_controller_core::AgentProfile { unready_reason: None,
                 id: "rust".into(),
                 version: 3,
                 ready: true,

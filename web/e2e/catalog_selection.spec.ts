@@ -12,7 +12,7 @@ function entity(kind: string, slug: string, body: Record<string, unknown>, id: s
 
 const provider = (slug: string, enabled: boolean) => entity("provider", slug, { display_name: slug, kind: "openai-compatible", base_url: "http://p/v1", secret_ref: { store: "kubernetes", name: "k", version: 1 }, external: false, enabled }, `p-${slug}`);
 const deployment = (slug: string, enabled: boolean) => entity("deployment", slug, { provider: "prov-on", model_id: `model-${slug}`, compatibility_profile: "openai-chat-completions-v1", capabilities: [], max_concurrency: 1, enabled }, `d-${slug}`);
-const profile = (slug: string, ready: boolean) => entity("profile", slug, { display_name: slug, purpose: "p", ready, capabilities: ["coding"], isolation: "standard", image_digest: "r/w@sha256:a", service_account: "w", cpu_limit: "1", memory_limit: "1Gi", deadline_seconds: 60 }, `f-${slug}`);
+const profile = (slug: string, ready: boolean) => entity("profile", slug, { display_name: slug, purpose: "p", ready, capabilities: ["coding"], isolation: "standard", image: "worker-image", service_account: "w", cpu_limit: "1", memory_limit: "1Gi", deadline_seconds: 60 }, `f-${slug}`);
 const runtime = (slug: string, profileId: string, deploymentSlug: string) => entity("runtime", slug, { profile_id: profileId, profile_version: 1, role: "coding", deployment: deploymentSlug, priority: 1, max_concurrency: 1, enabled: false }, `r-${slug}`);
 
 async function mock(page: Page, catalog: unknown[]) {

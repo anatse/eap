@@ -196,7 +196,8 @@ mod tests {
         vec![
             entity(CatalogKind::Provider, "ollama", 1, json!({"display_name": "o", "kind": "openai-compatible", "base_url": "http://x/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})),
             entity(CatalogKind::Deployment, "qwen", 3, json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true})),
-            entity(CatalogKind::Profile, "explore-worker", 2, json!({"ready": true, "capabilities": ["explore"], "allowed_tools": [], "isolation": "standard", "image_digest": "img@sha256:new", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
+            entity(CatalogKind::Image, "worker-img", 1, json!({"display_name": "w", "registry": "r", "reference": "reg/img@sha256:new", "roles": ["explore"], "stack_tags": [], "tags": []})),
+            entity(CatalogKind::Profile, "explore-worker", 2, json!({"ready": true, "capabilities": ["explore"], "allowed_tools": [], "isolation": "standard", "image": "worker-img", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
             entity(CatalogKind::Runtime, "explore-qwen", 1, json!({"profile_id": "explore-worker", "profile_version": 1, "role": "explore", "deployment": "qwen", "priority": 1, "max_concurrency": 1, "enabled": true})),
             entity(CatalogKind::Assignment, "rule-1", 1, json!({"profile_id": "explore-worker", "profile_version": 1, "scope": {"kind": "organization", "id": "org-7"}, "effect": "allow", "enabled": true})),
         ]
@@ -268,7 +269,7 @@ mod tests {
                 in_flight: BTreeMap::new(),
             })
             .expect("an explore question must still be dispatchable after the profile was edited");
-        assert_eq!(selection.profile.image_digest, "img@sha256:new", "the Job must get the edited profile's image");
+        assert_eq!(selection.profile.image_digest, "reg/img@sha256:new", "the Job must get the edited profile's image");
     }
 
     fn with_a_set(notes: &str, set_version: i32) -> Vec<CatalogEntity> {
@@ -347,8 +348,10 @@ mod tests {
                 {"name": "plan", "kind": "model", "skills": ["plan-v1", "plan-v2"], "tools": ["find_code_references"]},
             ]})),
             entity(CatalogKind::Deployment, "qwen", 3, json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true})),
-            entity(CatalogKind::Profile, "with-process", 1, json!({"ready": true, "capabilities": [], "allowed_tools": [], "isolation": "standard", "image_digest": "img@sha256:a", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "process_ref": "weak-model-cycle"})),
-            entity(CatalogKind::Profile, "without-process", 1, json!({"ready": true, "capabilities": [], "allowed_tools": [], "isolation": "standard", "image_digest": "img@sha256:b", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
+            entity(CatalogKind::Image, "img-a", 1, json!({"display_name": "a", "registry": "r", "reference": "reg/img@sha256:a", "roles": ["coding"], "stack_tags": [], "tags": []})),
+            entity(CatalogKind::Image, "img-b", 1, json!({"display_name": "b", "registry": "r", "reference": "reg/img@sha256:b", "roles": ["coding"], "stack_tags": [], "tags": []})),
+            entity(CatalogKind::Profile, "with-process", 1, json!({"ready": true, "capabilities": [], "allowed_tools": [], "isolation": "standard", "image": "img-a", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "process_ref": "weak-model-cycle"})),
+            entity(CatalogKind::Profile, "without-process", 1, json!({"ready": true, "capabilities": [], "allowed_tools": [], "isolation": "standard", "image": "img-b", "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
         ];
         let catalog = build_test_catalog(&entities, &HashSet::new());
 

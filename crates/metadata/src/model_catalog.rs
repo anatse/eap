@@ -614,8 +614,13 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
         }
         CatalogKind::Profile => {
             let body: ProfileBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid profile: {e}")))?;
+            // D17: a profile runs the image the catalog holds, never a reference typed into it. A profile without `image` is not saved,
+            // and neither is one that still carries an `image_digest` string.
             if body.image.as_deref().is_none_or(str::is_empty) {
-                non_empty("image_digest", &body.image_digest).map_err(|_| invalid("a profile needs an image: choose one from the organization's images"))?;
+                return Err(invalid("a profile needs an image: choose one from the organization's images"));
+            }
+            if !body.image_digest.is_empty() {
+                return Err(invalid("image_digest is no longer accepted in a profile: the image chosen from the organization's images gives the reference"));
             }
             non_empty("service_account", &body.service_account)?;
             if !matches!(body.isolation.as_str(), "standard" | "kata") {
@@ -1558,7 +1563,10 @@ mod tests {
         assert_eq!(edited.version, 2);
         assert!(repo.list(Some(org), Some(CatalogKind::Process)).await?.iter().any(|e| e.slug == "weak-model-cycle"));
 
-        let mut profile_body = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        // A profile names an image of the catalog (D17), which names a registry of the organization.
+        repo.create(org, CatalogKind::Registry, "corp-harbor", &json!({"display_name": "Corp Harbor", "url": "https://harbor.corp", "discovery": {}, "enabled": true}), "alice").await?;
+        repo.create(org, CatalogKind::Image, "worker-image", &json!({"display_name": "Worker", "registry": "corp-harbor", "reference": format!("harbor.corp/agents/worker@sha256:{}", "0".repeat(64)), "roles": ["coding"]}), "alice").await?;
+        let mut profile_body = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
         profile_body["process_ref"] = json!("weak-model-cycle");
         repo.create(org, CatalogKind::Profile, "worker", &profile_body, "alice").await?;
 
@@ -1593,7 +1601,7 @@ mod role_tests {
     /// are rejected by the same pure validator used by catalog writes.
     #[test]
     fn profile_iteration_limits_are_validated() {
-        let valid = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_attempts":3,"escalation_depth":1,"advisor_consultations_per_attempt":1});
+        let valid = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_attempts":3,"escalation_depth":1,"advisor_consultations_per_attempt":1});
         assert!(validate_body(CatalogKind::Profile, &valid).is_ok());
 
         let mut no_attempts = valid.clone();
@@ -1652,7 +1660,7 @@ mod role_tests {
     /// that asks for more is refused when it is saved, not silently cut at dispatch.
     #[test]
     fn a_profile_cannot_ask_for_a_provider_pause_longer_than_the_platform_allows() {
-        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
         assert!(validate_body(CatalogKind::Profile, &base).is_ok(), "the setting is optional");
         let mut at_cap = base.clone();
         at_cap["provider_retry_delay_seconds"] = json!(3600);
@@ -1676,7 +1684,7 @@ mod role_tests {
     /// `skills.set` already is, not as free text.
     #[test]
     fn profile_process_ref_is_validated_as_a_slug() {
-        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
         assert!(validate_body(CatalogKind::Profile, &base).is_ok(), "process_ref is optional");
 
         let mut with_ref = base.clone();
@@ -1901,7 +1909,8 @@ mod image_tests {
         Ok(())
     }
 
-    /// REQ-ARI-003: a profile names an image or, as before, an `image_digest`; one with neither is refused. And it runs only in roles its image
+    /// REQ-ARI-003 / D17: a profile names an image of the catalog; one without an image is refused, and so is one that still carries an
+    /// `image_digest` string. And it runs only in roles its image
     /// serves: a runtime that gives it another role, and a profile that moves to an image lacking a role a runtime already gives it, are refused.
     #[tokio::test]
     async fn a_profile_runs_only_in_roles_its_image_serves() -> Result<()> {
@@ -1927,11 +1936,13 @@ mod image_tests {
         };
         let runtime = |profile: &str, role: &str| json!({"profile_id": profile, "profile_version": 1, "role": role, "deployment": "qwen", "priority": 1, "max_concurrency": 1, "enabled": true});
 
-        // A profile with neither an image nor a digest is refused and says to choose an image; the old way still works.
+        // A profile with neither an image nor a digest is refused and says to choose an image; the old way, a digest string, is refused too.
         let error = repo.create(org, CatalogKind::Profile, "nothing", &profile(None, None), "alice").await.unwrap_err();
         assert!(matches!(error, Error::InvalidInput(_)) && error.to_string().contains("image"), "{error:?}");
-        repo.create(org, CatalogKind::Profile, "legacy", &profile(None, Some("old@sha256:abc")), "alice").await?;
-        repo.create(org, CatalogKind::Runtime, "legacy-coding", &runtime("legacy", "coding"), "alice").await?;
+        let error = repo.create(org, CatalogKind::Profile, "legacy", &profile(None, Some("old@sha256:abc")), "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)) && error.to_string().contains("choose one"), "an image_digest alone does not make a profile: {error:?}");
+        let error = repo.create(org, CatalogKind::Profile, "both", &profile(Some("coding-img"), Some("old@sha256:abc")), "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)) && error.to_string().contains("image_digest"), "a digest beside an image is not carried along: {error:?}");
 
         // A runtime gives the profile a role its image does not serve.
         let worker = repo.create(org, CatalogKind::Profile, "worker", &profile(Some("explore-img"), None), "alice").await?;
@@ -1957,6 +1968,42 @@ mod image_tests {
         Ok(())
     }
 
+    /// D17: a profile saved before images existed (an `image_digest` string and no `image`) stays in the catalog as data, but it cannot be
+    /// saved again as it is -- not edited, not switched to ready -- and it is saved once an image of the catalog is chosen for it.
+    #[tokio::test]
+    async fn a_profile_saved_before_images_cannot_be_saved_again_without_an_image() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        repo.create(org, CatalogKind::Registry, "corp-harbor", &registry("https://harbor.corp"), "alice").await?;
+        repo.create(org, CatalogKind::Image, "coding-img", &image(&pinned()), "alice").await?;
+        let modern = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"coding-img","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let stored = repo.create(org, CatalogKind::Profile, "worker", &modern, "alice").await?;
+        // The row as it was written by the platform of before: the image string, no image.
+        let legacy = json!({"display_name":"Worker","purpose":"Coding","ready":true,"capabilities":[],"isolation":"standard","image_digest":"old@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        sqlx::query("UPDATE catalog_entity_version SET body = $2 WHERE entity_id = $1 AND version = 1").bind(stored.id).bind(&legacy).execute(&pool).await.unwrap();
+        assert_eq!(repo.get(stored.id).await?.body, legacy, "the old row is read as it is");
+
+        // Switching it on, or editing anything else, is not enough: it needs an image.
+        let mut toggled = legacy.clone();
+        toggled["ready"] = json!(false);
+        let error = repo.new_version(stored.id, 1, &toggled, "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)) && error.to_string().contains("choose one"), "{error:?}");
+        // With an image chosen and the old string dropped it is saved.
+        let mut chosen = legacy.clone();
+        chosen.as_object_mut().unwrap().remove("image_digest");
+        chosen["image"] = json!("coding-img");
+        let saved = repo.new_version(stored.id, 1, &chosen, "alice").await?;
+        assert_eq!((saved.version, saved.body["image"].clone()), (2, json!("coding-img")));
+        // The string kept beside the image is refused: the reference comes from the image.
+        let mut kept = chosen.clone();
+        kept["image_digest"] = json!("old@sha256:abc");
+        assert!(matches!(repo.new_version(stored.id, 2, &kept, "alice").await, Err(Error::InvalidInput(_))));
+        Ok(())
+    }
+
     /// REQ-ARI-001 / REQ-MCC-003: an image a profile points at is not deleted, and the refusal names the profile; once the profile
     /// is gone the image goes, softly, and its history stays.
     #[tokio::test]
@@ -1969,7 +2016,7 @@ mod image_tests {
         repo.create(org, CatalogKind::Registry, "corp-harbor", &registry("https://harbor.corp"), "alice").await?;
         let created = repo.create(org, CatalogKind::Image, "rust-198", &image(&pinned()), "alice").await?;
 
-        let profile = |image: &str| json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","image": image,"service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let profile = |image: &str| json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image": image,"service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
         let dangling = repo.create(org, CatalogKind::Profile, "worker", &profile("no-such-image"), "alice").await.unwrap_err();
         assert!(matches!(dangling, Error::InvalidInput(_)), "a profile cannot point at an image that does not exist: {dangling:?}");
         let worker = repo.create(org, CatalogKind::Profile, "worker", &profile("rust-198"), "alice").await?;
