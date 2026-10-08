@@ -401,10 +401,17 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
     require_known_skill_tools(kind, &request.body)?;
     require_known_process_stages(kind, &request.body)?;
     check_assignment(&state, org_id, kind, &request.body).await?;
+    let verified_image;
+    let request_body = if kind == CatalogKind::Image {
+        verified_image = verified_image_body(&state, org_id, &request.body, None).await?;
+        &verified_image
+    } else {
+        &request.body
+    };
     let gate = verification_gate(&state, org_id, kind, None, &request.body, request.accept_unverified).await?;
     // An assignment has no name of its own worth typing: it is named by what it says.
     let slug = if kind == CatalogKind::Assignment && request.slug.trim().is_empty() { assignment_slug(&request.body) } else { request.slug.clone() };
-    let entity = state.model_catalog.create(org_id, kind, &slug, &request.body, &claims.subject).await.map_err(error_response)?;
+    let entity = state.model_catalog.create(org_id, kind, &slug, request_body, &claims.subject).await.map_err(error_response)?;
     if let Gate::Override(hash) = gate {
         accept_unverified(&state, &entity, &hash, &claims.subject, request.reason.as_deref().unwrap_or("accepted by the administrator")).await;
     }
@@ -497,8 +504,15 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     require_known_skill_tools(current.kind, &request.body)?;
     require_known_process_stages(current.kind, &request.body)?;
     check_assignment(&state, current.org_id, current.kind, &request.body).await?;
+    let verified_image;
+    let request_body = if current.kind == CatalogKind::Image {
+        verified_image = verified_image_body(&state, current.org_id, &request.body, Some(&current.body)).await?;
+        &verified_image
+    } else {
+        &request.body
+    };
     let gate = verification_gate(&state, current.org_id, current.kind, Some(&current), &request.body, request.accept_unverified).await?;
-    let entity = state.model_catalog.new_version(id, request.expected_version, &request.body, &claims.subject).await.map_err(error_response)?;
+    let entity = state.model_catalog.new_version(id, request.expected_version, request_body, &claims.subject).await.map_err(error_response)?;
     if current.kind == CatalogKind::Deployment {
         // A catalog version can raise a quota or turn it off. Wake durable
         // budget waits in the database itself; periodic reconciliation then
@@ -821,7 +835,7 @@ pub(crate) fn require_known_process_stages(kind: CatalogKind, body: &Value) -> R
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind: CatalogKind, body: &Value) -> Result<(), Response> {
-    if kind != CatalogKind::Provider {
+    if !matches!(kind, CatalogKind::Provider | CatalogKind::Registry) {
         return Ok(());
     }
     let secret = &body["secret_ref"];
@@ -839,6 +853,83 @@ pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind
         return Err(error_response(Error::InvalidInput(format!("secret {name} does not exist in this organization: enter the key first"))));
     }
     Ok(())
+}
+
+// ---- agent images: the registry has the manifest (REQ-ARI-002) --------------
+
+/// The registry's pull credentials, when it has any: a platform secret holding `username:password`. A secret held outside the
+/// platform cannot be read here, and an image of such a registry cannot be verified.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+async fn registry_credentials(state: &AppState, org_id: Uuid, registry_slug: &str, registry: &Value) -> Result<Option<crate::oci_registry::Credentials>, Response> {
+    let unverifiable = |why: String| (StatusCode::UNPROCESSABLE_ENTITY, format!("registry {registry_slug}: {why}")).into_response();
+    let secret = &registry["secret_ref"];
+    if secret.is_null() {
+        return Ok(None);
+    }
+    if secret["store"].as_str() != Some("platform") {
+        return Err(unverifiable("its credentials are held outside the platform, which cannot read them to verify an image".to_owned()));
+    }
+    let name = secret["name"].as_str().unwrap_or_default();
+    let row: Option<(Uuid,)> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2")
+        .bind(org_id)
+        .bind(name)
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|e| error_response(Error::Other(e.to_string())))?;
+    let Some((secret_id,)) = row else {
+        return Err(unverifiable(format!("secret {name} does not exist in this organization")));
+    };
+    let value = state.secret_store.resolve(SecretId::new(secret_id)).await.map_err(|_| unverifiable(format!("secret {name} could not be read from the SecretStore")))?;
+    let text = String::from_utf8(value.as_bytes().to_vec()).map_err(|_| unverifiable(format!("secret {name} is not text")))?;
+    match text.split_once(':') {
+        Some((username, password)) if !username.is_empty() => Ok(Some(crate::oci_registry::Credentials { username: username.to_owned(), password: password.to_owned() })),
+        _ => Err(unverifiable(format!("secret {name} must hold username:password"))),
+    }
+}
+
+/// Asks the image's registry whether the manifest at the image's digest exists, and returns the body with `verified_at` and
+/// `verified_digest` set by the server (a person cannot type them). The registry's address, state and host are checked before
+/// the network is touched; the answer of the registry decides the rest. Nothing is saved here.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn verified_image_body(state: &AppState, org_id: Uuid, body: &Value, previous: Option<&Value>) -> Result<Value, Response> {
+    let slug = body.get("registry").and_then(Value::as_str).unwrap_or_default();
+    let registries = state.model_catalog.list(Some(org_id), Some(CatalogKind::Registry)).await.map_err(error_response)?;
+    let registry = registries.iter().find(|entity| entity.slug == slug).ok_or_else(|| error_response(Error::InvalidInput(format!("registry {slug} does not exist in this organization"))))?;
+    let kept = previous.is_some_and(|previous| previous.get("reference") == body.get("reference") && previous.get("registry") == body.get("registry"));
+    metadata::model_catalog::check_image_against_registry(body, slug, &registry.body, !kept).map_err(error_response)?;
+    let reference = body.get("reference").and_then(Value::as_str).unwrap_or_default();
+    let parsed = crate::oci_registry::parse_reference(reference).ok_or_else(|| error_response(Error::InvalidInput(format!("image reference {reference:?} is not <host>/<repository>@sha256:<digest>"))))?;
+    let credentials = registry_credentials(state, org_id, slug, &registry.body).await?;
+    let base_url = registry.body.get("url").and_then(Value::as_str).unwrap_or_default();
+    let held = crate::oci_registry::head_manifest(&crate::oci_registry::client(), base_url, &parsed.repository, &parsed.digest, credentials.as_ref())
+        .await
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response())?;
+    let mut verified = body.clone();
+    if let Some(object) = verified.as_object_mut() {
+        object.insert("verified_at".to_owned(), Value::String(chrono::Utc::now().to_rfc3339()));
+        object.insert("verified_digest".to_owned(), Value::String(held));
+    }
+    Ok(verified)
+}
+
+/// `POST /model-catalog/{id}/verify-image` -- the "Check" button: asks the registry again about a registered image and, when it
+/// answers, records the time as a new version. `Admin` on the organization. A registry that no longer has the manifest is a 422 with
+/// the reason, and the image is left as it was.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn verify_image_route(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<EntityResponse>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let current = state.model_catalog.get(id).await.map_err(error_response)?;
+    let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
+    if current.kind != CatalogKind::Image {
+        return Err(error_response(Error::NotFound("image not found".into())));
+    }
+    let verified = verified_image_body(&state, current.org_id, &current.body, Some(&current.body)).await?;
+    let entity = state.model_catalog.new_version(id, current.version, &verified, &claims.subject).await.map_err(error_response)?;
+    record(&state, entity.org_id, Some(&entity), "image_verified", &claims.subject).await;
+    Ok(Json(entity.into()))
 }
 
 // ---- verification before enabling (REQ-MPA-005) -----------------------------
