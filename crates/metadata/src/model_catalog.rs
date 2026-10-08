@@ -30,6 +30,9 @@ pub enum CatalogKind {
     /// numeric attempt/escalation/advisor limits stay on the profile
     /// (REQ-ACI-004, decided 2026-09-28) and are not part of this entity.
     Process,
+    /// An agent image pinned by digest (`agent-images-and-run-journal`, REQ-ARI-001): what the organization built, pushed to a
+    /// registry and registered. The platform stores a reference to it, never the image.
+    Image,
 }
 
 impl CatalogKind {
@@ -42,6 +45,7 @@ impl CatalogKind {
             Self::Assignment => "assignment",
             Self::Skillset => "skillset",
             Self::Process => "process",
+            Self::Image => "image",
         }
     }
 
@@ -54,6 +58,7 @@ impl CatalogKind {
             "assignment" => Ok(Self::Assignment),
             "skillset" => Ok(Self::Skillset),
             "process" => Ok(Self::Process),
+            "image" => Ok(Self::Image),
             other => Err(Error::InvalidInput(format!("unknown catalog kind {other}"))),
         }
     }
@@ -97,6 +102,11 @@ pub trait ModelCatalogRepository: Send + Sync {
     async fn delete(&self, id: Uuid, expected_version: i32, actor: &str) -> Result<CatalogEntity>;
     /// The catalog-wide revision (the controller's ETag).
     async fn revision(&self) -> Result<i64>;
+    /// The organization's dictionary of stack tags (language, stack, framework), sorted (REQ-ARI-004). An image may carry only these as
+    /// `stack_tags`.
+    async fn stack_tags(&self, org_id: Uuid) -> Result<Vec<String>>;
+    /// Replaces the dictionary. A tag already on an image stays there: the dictionary gates writes, it does not rewrite history.
+    async fn set_stack_tags(&self, org_id: Uuid, tags: &[String]) -> Result<Vec<String>>;
 }
 
 /// Shape-only: the fields are read by serde into a validated type, not by callers.
@@ -215,6 +225,32 @@ struct AssignmentScope {
     id: String,
 }
 
+/// An agent image: a registry reference pinned by digest, the tags the picker filters by and the roles it may serve
+/// (`agent-images-and-run-journal` D1). The registry it lives in is a catalog entity of its own (task 1.2) and `registry` names it
+/// by slug; `verified_at`/`verified_digest` are written by the server after it asked the registry (task 1.2), not typed by a person.
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageBody {
+    display_name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    registry: Option<String>,
+    reference: String,
+    #[serde(default)]
+    source_tag: Option<String>,
+    #[serde(default)]
+    stack_tags: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    roles: Vec<String>,
+    #[serde(default)]
+    verified_at: Option<String>,
+    #[serde(default)]
+    verified_digest: Option<String>,
+}
+
 /// A worker profile: what runs (image), with what limits and isolation. Its id
 /// and version are the entity's slug and version.
 fn default_profile_max_attempts() -> u32 { 3 }
@@ -237,6 +273,10 @@ struct ProfileBody {
     allowed_tools: Vec<String>,
     isolation: String,
     image_digest: String,
+    /// REQ-ARI-003: the slug of the `Image` this profile runs. Until the controller reads it (task 1.5), `image_digest` is still what
+    /// the Job gets; the reference is what stops the image being deleted from under the profile.
+    #[serde(default)]
+    image: Option<String>,
     service_account: String,
     cpu_limit: String,
     memory_limit: String,
@@ -334,6 +374,49 @@ fn valid_slug(slug: &str) -> bool {
         && bytes.len() <= 63
         && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
         && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// The roles a managed worker can take; an image names those it may serve.
+const IMAGE_ROLES: [&str; 3] = ["explore", "propose", "coding"];
+
+/// `[a-z0-9][a-z0-9.+-]*`: a tag on an image or in the stack dictionary.
+fn valid_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    bytes.len() <= 63
+        && bytes.first().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-'))
+}
+
+fn check_tags(field: &str, tags: &[String]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for tag in tags {
+        if !valid_tag(tag) {
+            return Err(invalid(format!("{field}: {tag:?} is not a tag (lowercase letters, digits, '.', '+' and '-', starting with a letter or digit)")));
+        }
+        if !seen.insert(tag.as_str()) {
+            return Err(invalid(format!("{field}: {tag} is listed twice")));
+        }
+    }
+    Ok(())
+}
+
+/// An image reference must pin a digest: `<name>@sha256:<64 lowercase hex>` (REQ-ARI-001). A substring test for `sha256` would let
+/// `repo:sha256` or a truncated digest through, and the profile would then run an image nobody verified.
+fn check_image_reference(reference: &str) -> Result<()> {
+    let Some((name, digest)) = reference.split_once("@sha256:") else {
+        return Err(invalid(format!("image reference {reference:?} has no digest: a registered image is pinned as <name>@sha256:<64 hex digits>, a tag alone can move")));
+    };
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(invalid(format!("image reference {reference:?}: a sha256 digest is 64 lowercase hex digits")));
+    }
+    let name_ok = !name.is_empty()
+        && name.contains('/')
+        && !name.starts_with(['/', ':', '.', '-'])
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'));
+    if !name_ok {
+        return Err(invalid(format!("image reference {reference:?}: expected <registry host>/<repository>[:tag]@sha256:<digest>")));
+    }
+    Ok(())
 }
 
 /// A shape check that needs no other rows. What the body refers to is checked
@@ -458,6 +541,12 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                 return Err(invalid("max_model_limit_wait_seconds must not exceed 604800 (7 days)"));
             }
             let mut references = Vec::new();
+            if let Some(image) = body.image.as_deref().filter(|value| !value.is_empty()) {
+                if !valid_slug(image) {
+                    return Err(invalid("profile.image must be the slug of an agent image"));
+                }
+                references.push((CatalogKind::Image, image.to_owned()));
+            }
             if let Some(process) = process_reference(&body.process_ref)? {
                 references.push((CatalogKind::Process, process));
             }
@@ -468,6 +557,29 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                 references.push((CatalogKind::Deployment, advisor.to_owned()));
             }
             Ok(references)
+        }
+        CatalogKind::Image => {
+            let body: ImageBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid image: {e}")))?;
+            non_empty("display_name", &body.display_name)?;
+            check_image_reference(&body.reference)?;
+            check_tags("stack_tags", &body.stack_tags)?;
+            check_tags("tags", &body.tags)?;
+            if let Some(tag) = body.stack_tags.iter().find(|tag| body.tags.contains(tag)) {
+                return Err(invalid(format!("{tag} is both a stack tag and a free tag: a stack tag belongs in stack_tags only")));
+            }
+            if body.roles.is_empty() {
+                return Err(invalid("an image must name at least one role it serves (explore, propose, coding)"));
+            }
+            check_tags("roles", &body.roles)?;
+            if let Some(role) = body.roles.iter().find(|role| !IMAGE_ROLES.contains(&role.as_str())) {
+                return Err(invalid(format!("image role must be explore, propose or coding, got {role}")));
+            }
+            if let Some(registry) = body.registry.as_deref()
+                && !valid_slug(registry)
+            {
+                return Err(invalid("image.registry must be a registry slug"));
+            }
+            Ok(Vec::new())
         }
         CatalogKind::Process => {
             let body: ProcessDefinitionBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid process definition: {e}")))?;
@@ -658,6 +770,24 @@ impl PostgresModelCatalogRepository {
         Ok(())
     }
 
+    /// REQ-ARI-001: a stack tag of an image comes from the organization's dictionary. The message names the tag and lists the
+    /// dictionary, so a typo (`rustt`) is seen for what it is.
+    async fn require_stack_tags(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, org_id: Uuid, kind: CatalogKind, body: &Value) -> Result<()> {
+        if kind != CatalogKind::Image {
+            return Ok(());
+        }
+        let wanted: Vec<&str> = body.get("stack_tags").and_then(Value::as_array).map(|tags| tags.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let (known,): (Vec<String>,) = sqlx::query_as("SELECT stack_tags FROM organization WHERE id = $1").bind(org_id).fetch_optional(&mut **tx).await.map_err(db_error)?
+            .ok_or_else(|| Error::NotFound(format!("organization {org_id}")))?;
+        if let Some(tag) = wanted.iter().find(|tag| !known.iter().any(|k| k == *tag)) {
+            return Err(invalid(format!("stack tag {tag} is not in this organization's stack tag dictionary ({}); an administrator adds it there first", known.join(", "))));
+        }
+        Ok(())
+    }
+
     async fn bump_revision(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
         sqlx::query("UPDATE catalog_revision SET revision = revision + 1 WHERE id = 1").execute(&mut **tx).await.map_err(db_error)?;
         Ok(())
@@ -673,6 +803,7 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         let references = validate_body(kind, body)?;
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         self.require_references(&mut tx, org_id, references).await?;
+        self.require_stack_tags(&mut tx, org_id, kind, body).await?;
         let inserted: std::result::Result<(Uuid,), sqlx::Error> =
             sqlx::query_as("INSERT INTO catalog_entity (org_id, kind, slug, current_version, created_by) VALUES ($1, $2, $3, 1, $4) RETURNING id")
                 .bind(org_id)
@@ -712,6 +843,7 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         }
         let references = validate_body(kind, body)?;
         self.require_references(&mut tx, org_id, references).await?;
+        self.require_stack_tags(&mut tx, org_id, kind, body).await?;
         let next = current + 1;
         sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, $4)")
             .bind(id)
@@ -864,6 +996,24 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         let (revision,): (i64,) = sqlx::query_as("SELECT revision FROM catalog_revision WHERE id = 1").fetch_one(&self.pool).await.map_err(db_error)?;
         Ok(revision)
     }
+
+    async fn stack_tags(&self, org_id: Uuid) -> Result<Vec<String>> {
+        let row: Option<(Vec<String>,)> = sqlx::query_as("SELECT stack_tags FROM organization WHERE id = $1").bind(org_id).fetch_optional(&self.pool).await.map_err(db_error)?;
+        let (mut tags,) = row.ok_or_else(|| Error::NotFound(format!("organization {org_id}")))?;
+        tags.sort();
+        Ok(tags)
+    }
+
+    async fn set_stack_tags(&self, org_id: Uuid, tags: &[String]) -> Result<Vec<String>> {
+        check_tags("stack tag dictionary", tags)?;
+        let mut sorted = tags.to_vec();
+        sorted.sort();
+        let updated = sqlx::query("UPDATE organization SET stack_tags = $2 WHERE id = $1").bind(org_id).bind(&sorted).execute(&self.pool).await.map_err(db_error)?;
+        if updated.rows_affected() == 0 {
+            return Err(Error::NotFound(format!("organization {org_id}")));
+        }
+        Ok(sorted)
+    }
 }
 
 #[cfg(test)]
@@ -874,15 +1024,15 @@ mod tests {
     /// The revision is one row for the whole catalog, and every test in this
     /// binary shares one database; tests that write take turns so the
     /// revision assertions are about their own writes.
-    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Slugs are global, so a test starts from an empty catalog. Safe because
     /// tests here run one at a time and the database is this binary's own.
-    async fn reset(pool: &PgPool) {
+    pub(super) async fn reset(pool: &PgPool) {
         sqlx::query("TRUNCATE catalog_entity_version, catalog_entity CASCADE").execute(pool).await.unwrap();
     }
 
-    async fn org(pool: &PgPool) -> Uuid {
+    pub(super) async fn org(pool: &PgPool) -> Uuid {
         let id = Uuid::new_v4();
         let slug = format!("org_{}", id.simple());
         sqlx::query("INSERT INTO organization (id, parent_id, name, slug, path) VALUES ($1, NULL, $2, $3, $4::ltree)")
@@ -1328,5 +1478,146 @@ mod role_tests {
         let mut bad_ref = base;
         bad_ref["process_ref"] = json!("Not A Slug");
         assert!(matches!(validate_body(CatalogKind::Profile, &bad_ref), Err(Error::InvalidInput(_))));
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::tests::{org, reset, SERIAL};
+    use super::*;
+    use serde_json::json;
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn image(reference: &str) -> Value {
+        json!({"display_name": "Rust 1.98", "reference": reference, "stack_tags": ["rust"], "tags": ["cargo-cache"], "roles": ["coding", "explore"]})
+    }
+
+    fn pinned() -> String {
+        format!("harbor.corp/agents/rust@{DIGEST}")
+    }
+
+    /// REQ-ARI-001: the reference must pin a digest, and "pin" is a format, not a substring.
+    #[test]
+    fn an_image_reference_must_carry_a_well_formed_digest() {
+        assert!(validate_body(CatalogKind::Image, &image(&pinned())).is_ok());
+        assert!(validate_body(CatalogKind::Image, &image(&format!("harbor.corp:5000/agents/rust:1.98@{DIGEST}"))).is_ok(), "a host:port and a source tag are fine");
+        for (label, reference) in [
+            ("a tag only", "registry.example/agents/rust:latest".to_owned()),
+            ("a tag that mentions sha256", "registry.example/agents/rust:sha256".to_owned()),
+            ("sha256 without the @", format!("registry.example/agents/rust{DIGEST}")),
+            ("a truncated digest", "registry.example/agents/rust@sha256:abc".to_owned()),
+            ("an upper-case digest", format!("registry.example/agents/rust@sha256:{}", "ABCDEF0123456789".repeat(4))),
+            ("a non-hex digest", format!("registry.example/agents/rust@sha256:{}", "g".repeat(64))),
+            ("a digest with trailing text", format!("registry.example/agents/rust@{DIGEST} --privileged")),
+            ("no repository", format!("@{DIGEST}")),
+            ("no registry host", format!("rust@{DIGEST}")),
+        ] {
+            let error = validate_body(CatalogKind::Image, &image(&reference)).expect_err(label);
+            assert!(matches!(error, Error::InvalidInput(_)), "{label}: {error:?}");
+        }
+        let message = validate_body(CatalogKind::Image, &image("registry.example/agents/rust:latest")).unwrap_err().to_string();
+        assert!(message.contains("digest"), "the refusal explains that a digest is needed: {message}");
+    }
+
+    /// REQ-ARI-001 / D1: tags, roles and the shape of the body.
+    #[test]
+    fn an_image_body_is_held_to_its_shape() {
+        let with = |field: &str, value: Value| {
+            let mut body = image(&pinned());
+            body[field] = value;
+            body
+        };
+        for (label, body) in [
+            ("an upper-case tag", with("tags", json!(["GPU"]))),
+            ("a tag starting with a dash", with("tags", json!(["-gpu"]))),
+            ("a tag with a space", with("tags", json!(["has gpu"]))),
+            ("a repeated tag", with("tags", json!(["gpu", "gpu"]))),
+            ("a repeated stack tag", with("stack_tags", json!(["rust", "rust"]))),
+            ("a tag that is both stack and free", with("tags", json!(["rust"]))),
+            ("a role that does not exist", with("roles", json!(["coding", "reviewer"]))),
+            ("no roles", with("roles", json!([]))),
+            ("an empty name", with("display_name", json!("  "))),
+            ("an unknown field", with("image_digest", json!("x"))),
+            ("a registry that is not a slug", with("registry", json!("Corp Harbor"))),
+        ] {
+            assert!(matches!(validate_body(CatalogKind::Image, &body), Err(Error::InvalidInput(_))), "{label} must be refused");
+        }
+        let all_roles = with("roles", json!(["explore", "propose", "coding"]));
+        assert!(validate_body(CatalogKind::Image, &all_roles).is_ok());
+        assert_eq!(CatalogKind::parse("image").unwrap(), CatalogKind::Image);
+    }
+
+    /// REQ-ARI-001 / REQ-ARI-004: a stack tag comes from the organization's dictionary, the refusal names the tag, and the dictionary
+    /// is the organization's own and an administrator edits it.
+    #[tokio::test]
+    async fn a_stack_tag_must_be_in_the_organizations_dictionary() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let (one, two) = (org(&pool).await, org(&pool).await);
+        let repo = PostgresModelCatalogRepository::new(pool);
+
+        let defaults = repo.stack_tags(one).await?;
+        for tag in ["rust", "java", "kotlin", "node", "typescript", "react", "python", "go"] {
+            assert!(defaults.iter().any(|t| t == tag), "the default dictionary has {tag}: {defaults:?}");
+        }
+
+        let created = repo.create(one, CatalogKind::Image, "rust-198", &image(&pinned()), "alice").await?;
+        assert_eq!((created.kind, created.version), (CatalogKind::Image, 1));
+
+        let mut typo = image(&pinned());
+        typo["stack_tags"] = json!(["rustt"]);
+        let error = repo.create(one, CatalogKind::Image, "rust-typo", &typo, "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+        assert!(error.to_string().contains("rustt"), "the refusal names the tag: {error}");
+        let edit_error = repo.new_version(created.id, 1, &typo, "alice").await.unwrap_err();
+        assert!(edit_error.to_string().contains("rustt"), "an edit is held to the dictionary as well: {edit_error}");
+
+        // An administrator adds the tag; the same body is then accepted, in this organization only.
+        let mut extended = defaults.clone();
+        extended.push("rustt".to_owned());
+        repo.set_stack_tags(one, &extended).await?;
+        repo.create(one, CatalogKind::Image, "rust-typo", &typo, "alice").await?;
+        let other = repo.create(two, CatalogKind::Image, "rust-typo-two", &typo, "alice").await.unwrap_err();
+        assert!(other.to_string().contains("rustt"), "another organization's dictionary is unchanged: {other}");
+
+        // A badly formed dictionary is refused and leaves the old one.
+        for bad in [vec!["Rust".to_owned()], vec!["go".to_owned(), "go".to_owned()], vec![String::new()]] {
+            assert!(matches!(repo.set_stack_tags(one, &bad).await, Err(Error::InvalidInput(_))), "{bad:?}");
+        }
+        assert_eq!(repo.stack_tags(one).await?, { let mut e = extended; e.sort(); e });
+        Ok(())
+    }
+
+    /// REQ-ARI-001 / REQ-MCC-003: an image a profile points at is not deleted, and the refusal names the profile; once the profile
+    /// is gone the image goes, softly, and its history stays.
+    #[tokio::test]
+    async fn an_image_under_a_profile_is_not_deleted() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        let created = repo.create(org, CatalogKind::Image, "rust-198", &image(&pinned()), "alice").await?;
+
+        let profile = |image: &str| json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","image": image,"service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let dangling = repo.create(org, CatalogKind::Profile, "worker", &profile("no-such-image"), "alice").await.unwrap_err();
+        assert!(matches!(dangling, Error::InvalidInput(_)), "a profile cannot point at an image that does not exist: {dangling:?}");
+        let worker = repo.create(org, CatalogKind::Profile, "worker", &profile("rust-198"), "alice").await?;
+
+        let refused = repo.delete(created.id, 1, "alice").await.unwrap_err();
+        assert!(matches!(refused, Error::Conflict(_)), "{refused:?}");
+        assert!(refused.to_string().contains("profile worker"), "the refusal names the profile: {refused}");
+        assert!(!is_deleted(&repo.get(created.id).await?.body), "a refused deletion changes nothing");
+
+        repo.delete(worker.id, 1, "alice").await?;
+        let deleted = repo.delete(created.id, 1, "alice").await?;
+        assert!(is_deleted(&deleted.body));
+        assert!(repo.list(Some(org), Some(CatalogKind::Image)).await?.is_empty(), "a deleted image leaves the list");
+        assert_eq!(repo.history(created.id).await?.len(), 2, "the history stays");
+        // A new reference to a deleted image is refused (REQ-MCC-002).
+        assert!(matches!(repo.create(org, CatalogKind::Profile, "worker-2", &profile("rust-198"), "alice").await, Err(Error::Conflict(_))));
+        Ok(())
     }
 }

@@ -516,6 +516,43 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     Ok(Json(entity.into()))
 }
 
+/// `GET /orgs/{id}/agent-images` -- the organization's registered agent images, readable by any member (REQ-ARI-005): the picker a
+/// profile is made from. Writing stays on the admin-only catalog routes. A deleted image is left out.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn list_images(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>) -> Result<Json<Vec<EntityResponse>>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Read).await.map_err(authn::forbidden)?;
+    let images = state.model_catalog.list(Some(org_id), Some(CatalogKind::Image)).await.map_err(error_response)?;
+    Ok(Json(images.into_iter().map(EntityResponse::from).collect()))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StackTags {
+    pub tags: Vec<String>,
+}
+
+/// `GET /orgs/{id}/stack-tags` -- the organization's dictionary of stack tags (REQ-ARI-004), readable by any member.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn get_stack_tags(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>) -> Result<Json<StackTags>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Read).await.map_err(authn::forbidden)?;
+    let tags = state.model_catalog.stack_tags(org_id).await.map_err(error_response)?;
+    Ok(Json(StackTags { tags }))
+}
+
+/// `PUT /orgs/{id}/stack-tags` -- replaces the dictionary; `Admin` on the organization.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn put_stack_tags(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>, Json(request): Json<StackTags>) -> Result<Json<StackTags>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let claims = require_admin(&state, claims, org_id, None).await?;
+    let tags = state.model_catalog.set_stack_tags(org_id, &request.tags).await.map_err(error_response)?;
+    record(&state, org_id, None, "stack_tags_changed", &claims.subject).await;
+    Ok(Json(StackTags { tags }))
+}
+
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
 #[allow(clippy::result_large_err)]
 pub async fn history(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Vec<EntityResponse>>, Response> {
