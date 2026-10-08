@@ -1454,6 +1454,7 @@ fn build_app(state: AppState) -> Router {
         .route("/orgs/{id}/model-catalog/import", post(model_catalog_import::import))
         .route("/orgs/{id}/agent-images", get(model_catalog::list_images))
         .route("/orgs/{id}/stack-tags", get(model_catalog::get_stack_tags).put(model_catalog::put_stack_tags))
+        .route("/orgs/{id}/agent-run-journal", get(agent_runs::get_journal_settings).put(agent_runs::put_journal_settings))
         .route("/orgs/{id}/model-catalog-secrets", get(model_catalog::list_secrets))
         .route("/orgs/{id}/model-catalog-secrets/{name}", put(model_catalog::put_secret).delete(model_catalog::delete_secret))
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version).delete(model_catalog::delete))
@@ -3589,6 +3590,8 @@ mod tests {
         RouteSpec { method: "GET", path: "/orgs/{id}/agent-images", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/stack-tags", body: None },
         RouteSpec { method: "PUT", path: "/orgs/{id}/stack-tags", body: Some(r#"{"tags":["rust"]}"#) },
+        RouteSpec { method: "GET", path: "/orgs/{id}/agent-run-journal", body: None },
+        RouteSpec { method: "PUT", path: "/orgs/{id}/agent-run-journal", body: Some(r#"{"enabled":true,"retention_days":30}"#) },
         RouteSpec { method: "POST", path: "/orgs/{id}/model-catalog", body: Some(r#"{"kind":"provider","slug":"x","body":{}}"#) },
         RouteSpec { method: "GET", path: "/model-catalog/{id}", body: None },
         RouteSpec { method: "GET", path: "/model-catalog/{id}/budget", body: None },
@@ -9787,6 +9790,39 @@ rules:
         assert_eq!(put_json_as(&app, Some(&admin), &dictionary, serde_json::json!({"tags": ["Not A Tag"]})).await.0, StatusCode::BAD_REQUEST);
         let (status, again) = post_json_as(&app, Some(&admin), &catalog, serde_json::json!({"kind": "image", "slug": "rust-typo", "body": image("rustt")["body"]})).await;
         assert_eq!(status, StatusCode::CREATED, "{again}");
+    }
+
+    /// agent-run-journal 2.1 (REQ-ARJ-001): the journal setting is off by default with 30 days of retention, any member reads it,
+    /// only an administrator changes it, and a retention outside 1..365 is refused.
+    #[tokio::test]
+    async fn the_journal_setting_is_read_by_members_and_changed_by_an_administrator() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Journal Setting", common::OrgSlug::new(format!("journal_set_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-j", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "dev-j", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-j").await;
+        let developer = authenticated_as(&pool, "dev-j").await;
+        let stranger = authenticated_as(&pool, "stranger-j").await;
+        let app = build_app(state);
+        let uri = format!("/orgs/{}/agent-run-journal", org.as_uuid());
+
+        let (status, current) = get_json_as(&app, Some(&developer), &uri).await;
+        assert_eq!((status, current), (StatusCode::OK, serde_json::json!({"enabled": false, "retention_days": 30})));
+        assert_eq!(get_json_as(&app, Some(&stranger), &uri).await.0, StatusCode::FORBIDDEN);
+
+        assert_eq!(put_json_as(&app, Some(&developer), &uri, serde_json::json!({"enabled": true, "retention_days": 7})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(get_json_as(&app, Some(&admin), &uri).await.1["enabled"], false, "a refused write changes nothing");
+        for days in [0, 366] {
+            assert_eq!(put_json_as(&app, Some(&admin), &uri, serde_json::json!({"enabled": true, "retention_days": days})).await.0, StatusCode::BAD_REQUEST, "{days} days");
+        }
+        let (status, saved) = put_json_as(&app, Some(&admin), &uri, serde_json::json!({"enabled": true, "retention_days": 7})).await;
+        assert_eq!((status, saved), (StatusCode::OK, serde_json::json!({"enabled": true, "retention_days": 7})));
+        assert_eq!(get_json_as(&app, Some(&developer), &uri).await.1, serde_json::json!({"enabled": true, "retention_days": 7}));
     }
 
     /// `model-provider-admin` (REQ-MPA-001/002): the administrator REST over

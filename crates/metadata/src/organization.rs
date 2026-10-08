@@ -53,6 +53,13 @@ impl OrgKind {
     }
 }
 
+/// Whether managed workers of this organization write the detailed run journal, and for how many days it is kept.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AgentRunJournalSettings {
+    pub enabled: bool,
+    pub retention_days: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Organization {
     pub id: OrgId,
@@ -116,6 +123,10 @@ pub trait OrganizationRepository: Send + Sync {
     /// focused method per real operation" split this crate's other
     /// repositories already follow).
     async fn update_project_fields(&self, id: OrgId, kind: OrgKind, architecture_doc: Option<&str>) -> Result<Organization>;
+    /// The organization's detailed-journal setting (`agent-run-journal`, REQ-ARJ-001).
+    async fn journal_settings(&self, id: OrgId) -> Result<AgentRunJournalSettings>;
+    /// Replaces it. `retention_days` outside 1..=365 is `InvalidInput`. A run already under way keeps the value it was created with.
+    async fn set_journal_settings(&self, id: OrgId, settings: AgentRunJournalSettings) -> Result<AgentRunJournalSettings>;
     /// All nodes strictly below `id` in the tree, at any depth, root-first.
     async fn list_descendants(&self, id: OrgId) -> Result<Vec<Organization>>;
     /// All nodes strictly above `id` in the tree, root-first — the shape
@@ -314,6 +325,33 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         .map_err(|e| Error::Other(e.to_string()))?;
 
         row_to_organization(row.ok_or_else(|| Error::NotFound(format!("organization {id}")))?)
+    }
+
+    async fn journal_settings(&self, id: OrgId) -> Result<AgentRunJournalSettings> {
+        let row: Option<(bool, i32)> = sqlx::query_as("SELECT agent_run_journal_enabled, agent_run_journal_retention_days FROM organization WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let (enabled, retention_days) = row.ok_or_else(|| Error::NotFound(format!("organization {id}")))?;
+        Ok(AgentRunJournalSettings { enabled, retention_days })
+    }
+
+    async fn set_journal_settings(&self, id: OrgId, settings: AgentRunJournalSettings) -> Result<AgentRunJournalSettings> {
+        if !(1..=365).contains(&settings.retention_days) {
+            return Err(Error::InvalidInput("journal retention must be between 1 and 365 days".to_owned()));
+        }
+        let updated = sqlx::query("UPDATE organization SET agent_run_journal_enabled = $2, agent_run_journal_retention_days = $3 WHERE id = $1")
+            .bind(id.as_uuid())
+            .bind(settings.enabled)
+            .bind(settings.retention_days)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        if updated.rows_affected() == 0 {
+            return Err(Error::NotFound(format!("organization {id}")));
+        }
+        Ok(settings)
     }
 
     async fn list_descendants(&self, id: OrgId) -> Result<Vec<Organization>> {

@@ -58,6 +58,8 @@ pub struct AgentRunResponse {
     pub usage_source: Option<String>,
     pub outcome: Option<String>,
     pub summary: Option<String>,
+    /// REQ-ARJ-001: whether a detailed journal was written for this run (fixed when the run was created).
+    pub journal_enabled: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     /// The immutable deterministic policy result created with this run.
@@ -163,6 +165,7 @@ impl From<AgentRun> for AgentRunResponse {
             usage_source: run.usage_source,
             outcome: run.outcome,
             summary: run.summary,
+            journal_enabled: run.journal_enabled,
             created_at: run.created_at,
             updated_at: run.updated_at,
             policy_decision_id: None,
@@ -1533,4 +1536,26 @@ pub async fn record_run_event(
         Ok(recorded) => Json(serde_json::json!({ "recorded": recorded })).into_response(),
         Err(error) => error_response(Error::Other(error.to_string())),
     }
+}
+
+/// `GET /orgs/{id}/agent-run-journal` -- the organization's detailed-journal setting (REQ-ARJ-001), readable by any member.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn get_journal_settings(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>) -> Result<Json<metadata::AgentRunJournalSettings>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    state.authorizer.enforce(&claims, Resource::Organization(common::OrgId::new(org_id)), Action::Read).await.map_err(authn::forbidden)?;
+    let settings = state.organizations.journal_settings(common::OrgId::new(org_id)).await.map_err(crate::model_catalog::error_response)?;
+    Ok(Json(settings))
+}
+
+/// `PUT /orgs/{id}/agent-run-journal` -- switches the journal on or off and sets its retention (1..365 days); `Admin` on the
+/// organization. Runs already under way keep the value they were created with.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn put_journal_settings(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>, Json(request): Json<metadata::AgentRunJournalSettings>) -> Result<Json<metadata::AgentRunJournalSettings>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let claims = crate::model_catalog::require_admin(&state, claims, org_id, None).await?;
+    let settings = state.organizations.set_journal_settings(common::OrgId::new(org_id), request).await.map_err(crate::model_catalog::error_response)?;
+    crate::model_catalog::record(&state, org_id, None, "agent_run_journal_changed", &claims.subject).await;
+    Ok(Json(settings))
 }
