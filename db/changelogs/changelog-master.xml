@@ -206,4 +206,5 @@
     <include file="0188-agent-image-catalog.sql" relativeToChangelogFile="true"/>
     <include file="0189-agent-run-journal-setting.sql" relativeToChangelogFile="true"/>
     <include file="0190-registry-catalog.sql" relativeToChangelogFile="true"/>
+    <include file="0191-agent-run-journal-entry.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
