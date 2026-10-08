@@ -775,6 +775,7 @@ pub struct StartProductProcessExecutionRequest {
     pub process_slug: String,
     pub idempotency_key: String,
     pub session_id: Option<Uuid>,
+    pub source_conversation_session_id: Option<Uuid>,
     pub source_sha: Option<String>,
     pub instruction: Option<String>,
 }
@@ -794,15 +795,19 @@ pub async fn start_product_process_execution(
     if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await {
         return authn::forbidden(error);
     }
-    let started = match (request.session_id, request.source_sha.as_deref(), request.instruction.as_deref()) {
-        (Some(session_id), Some(source_sha), Some(instruction)) => state.spec.start_git_discovery_execution(
+    let started = match (request.session_id, request.source_conversation_session_id, request.source_sha.as_deref(), request.instruction.as_deref()) {
+        (Some(session_id), None, Some(source_sha), Some(instruction)) => state.spec.start_git_discovery_execution(
             repo_id, change_id, &request.process_slug, &request.idempotency_key,
-            session_id, source_sha, instruction, &claims.subject,
+            Some(session_id), None, source_sha, instruction, &claims.subject,
         ).await,
-        (None, None, None) => state.spec.start_product_process_execution(
+        (None, source_session_id, Some(source_sha), Some(instruction)) => state.spec.start_git_discovery_execution(
+            repo_id, change_id, &request.process_slug, &request.idempotency_key,
+            None, source_session_id, source_sha, instruction, &claims.subject,
+        ).await,
+        (None, None, None, None) => state.spec.start_product_process_execution(
             repo_id, change_id, &request.process_slug, &request.idempotency_key, &claims.subject,
         ).await,
-        _ => Err(common::Error::InvalidInput("Git Discovery Start needs session_id, source_sha and instruction together".into())),
+        _ => Err(common::Error::InvalidInput("Git Discovery Start needs one source context, source_sha and instruction together".into())),
     };
     match started {
         Ok((execution, created)) => {

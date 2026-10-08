@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
-import { acceptChange, attachTaskToProductProcessExecution, commandProductProcessExecution, createConversationSession, getChangeView, getConversationSession, getProductProcesses, listProductProcessExecutions, startProductProcessExecution, type ChangeViewInfo, type ProductProcessDefinition, type ProductProcessExecution } from "@/api";
+import { acceptChange, attachTaskToProductProcessExecution, commandProductProcessExecution, getChangeView, getConversationSession, getProductProcesses, listConversationSessions, listProductProcessExecutions, startProductProcessExecution, type ChangeViewInfo, type ConversationSessionInfo, type ProductProcessDefinition, type ProductProcessExecution } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -38,6 +38,8 @@ export function RepoChangeViewPage() {
   const { repoId = "", changeId = "" } = useParams<{ repoId: string; changeId: string }>();
   const [view, setView] = useState<ChangeViewInfo | null>(null);
   const [processes, setProcesses] = useState<ProductProcessDefinition[]>([]);
+  const [conversationSessions, setConversationSessions] = useState<ConversationSessionInfo[]>([]);
+  const [sourceConversationId, setSourceConversationId] = useState("");
   const [executions, setExecutions] = useState<ProductProcessExecution[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [acceptanceMessage, setAcceptanceMessage] = useState<string | null>(null);
@@ -51,8 +53,10 @@ export function RepoChangeViewPage() {
   useEffect(() => {
     setView(null);
     setError(null);
+    setSourceConversationId("");
     void getChangeView(repoId, changeId).then(setView).catch((reason: unknown) => setError(String(reason)));
     void getProductProcesses(repoId).then(setProcesses).catch((reason: unknown) => setProcessMessage(String(reason)));
+    void listConversationSessions(repoId).then(setConversationSessions).catch((reason: unknown) => setProcessMessage(String(reason)));
     void listProductProcessExecutions(repoId, changeId).then(setExecutions).catch((reason: unknown) => setProcessMessage(String(reason)));
   }, [repoId, changeId]);
 
@@ -103,12 +107,9 @@ export function RepoChangeViewPage() {
         if (!view.spec_change_id || !instruction) {
           throw new Error("Для Git Discovery выберите импортированный change и явно задайте поручение агенту.");
         }
-        const session = await createConversationSession(repoId, {
-          mode: "explore", client_key: `${changeId}:${processSlug}:${idempotencyKey}`, spec_sha: process.source_sha,
-          title: `Git Discovery · ${process.document.entry_stage}`,
-        });
         await startProductProcessExecution(repoId, changeId, processSlug, idempotencyKey, {
-          session_id: session.id, source_sha: process.source_sha, instruction,
+          ...(sourceConversationId ? { source_conversation_session_id: sourceConversationId } : {}),
+          source_sha: process.source_sha, instruction,
         });
       } else {
         await startProductProcessExecution(repoId, changeId, processSlug, idempotencyKey);
@@ -164,6 +165,12 @@ export function RepoChangeViewPage() {
         {processes.map((process) => <div key={process.slug} className="space-y-2 rounded border p-3">
           <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="font-medium">{process.document.name}</p><p className="text-xs text-muted-foreground">{process.slug} · {t("product_processes.source_sha")}: {process.source_sha}</p></div>
           <div className="flex items-center gap-3"><Link className="text-sm text-primary underline" to={`/repos/${repoId}/product-processes`}>{t("product_processes.open_definition")}</Link><button type="button" className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50" disabled={startingSlug !== null || (process.document.execution_mode === "controller_driven" && (!view.spec_change_id || !launchInstructions[process.slug]?.trim()))} onClick={() => void startProcess(process.slug)}>{startingSlug === process.slug ? t("product_processes.starting") : t("product_processes.start")}</button></div></div>
+          {process.document.execution_mode === "controller_driven" && <label className="block text-sm">Исходный диалог (необязательно; последнее сообщение не используется как поручение)
+            <select className="mt-1 w-full rounded border bg-background p-2" value={sourceConversationId} onChange={(event) => setSourceConversationId(event.target.value)}>
+              <option value="">Только выбранная Git-спецификация</option>
+              {conversationSessions.map((session) => <option key={session.id} value={session.id}>{session.title || `Беседа ${session.id.slice(0, 8)}`} · {session.mode}</option>)}
+            </select>
+          </label>}
           {process.document.execution_mode === "controller_driven" && <label className="block text-sm">Поручение для Discovery · {process.document.entry_stage}<textarea className="mt-1 w-full rounded border bg-background p-2" value={launchInstructions[process.slug] ?? ""} onChange={(event) => setLaunchInstructions((current) => ({ ...current, [process.slug]: event.target.value }))} placeholder="Что исследовать в выбранной Git-спецификации?" /></label>}
         </div>)}
         {processMessage && <p role="status" className="text-sm">{processMessage}</p>}
@@ -176,7 +183,7 @@ export function RepoChangeViewPage() {
             {["active", "pausing", "paused"].includes(execution.status) && <button type="button" className="rounded border px-2 py-1 disabled:opacity-50" disabled={commandingId === execution.id} onClick={() => void commandExecution(execution, "cancel")}>Отменить</button>}
           </div>
           <p className="mt-2 break-all text-xs text-muted-foreground">{t("product_processes.execution_id")}: {execution.id}</p>
-          {execution.git_source_sha && <p className="break-all text-xs text-muted-foreground">Git Discovery: <code>openspec/changes/{execution.git_change_slug}</code> · <code>{execution.git_source_sha}</code> · {execution.conversation_session_id && <Link className="underline" to={`/repos/${repoId}/conversations/${execution.conversation_session_id}`}>Explore session</Link>} · task <code>{execution.explore_task_id}</code></p>}
+          {execution.git_source_sha && <p className="break-all text-xs text-muted-foreground">Git Discovery: <code>openspec/changes/{execution.git_change_slug}</code> · <code>{execution.git_source_sha}</code> · {execution.source_conversation_session_id && <Link className="underline" to={`/repos/${repoId}/conversations/${execution.source_conversation_session_id}`}>Исходный диалог</Link>} · {execution.conversation_session_id && <Link className="underline" to={`/repos/${repoId}/conversations/${execution.conversation_session_id}`}>Рабочая Explore-сессия</Link>} · task <code>{execution.explore_task_id}</code></p>}
           {execution.resolved_profile_id && execution.resolved_profile_version !== null && <p className="text-xs text-muted-foreground">Agent profile: {execution.resolved_profile_id}@{execution.resolved_profile_version}</p>}
           <p className="break-all text-xs text-muted-foreground">{t("product_processes.pinned_version")}: {execution.definition_sha} · {execution.content_sha}</p>
           <p className="text-xs text-muted-foreground">{t("product_processes.execution_mode")}: {t(`product_processes.execution_modes.${execution.execution_mode}`)}</p>
