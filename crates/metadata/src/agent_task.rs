@@ -1767,6 +1767,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proposal_review_follow_up_carries_its_originating_proposal_context() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_merge_request(&pool, repo_id).await;
+        let session_id = Uuid::new_v4();
+        let original_task_id = Uuid::new_v4();
+        let original_run_id = Uuid::new_v4();
+        let source_branch = format!("agent/proposal/{session_id}/public-dialogs");
+
+        sqlx::query("UPDATE merge_request SET source_branch = $2 WHERE id = $1")
+            .bind(mr_id)
+            .bind(&source_branch)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO conversation_session (id, repo_id, subject, title, intent_sha, spec_sha, mode) \
+             VALUES ($1, $2, 'alice', 'Public dialogs', 'intent-pin', 'spec-pin', 'intent')",
+        )
+            .bind(session_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject) \
+             VALUES ($1, $2, 'Initial proposal', 'Build public dialogs', 'normal', 'alice')",
+        )
+            .bind(original_task_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO conversation_proposal_request \
+             (session_id, agent_task_id, client_event_id, requested_by, instruction) \
+             VALUES ($1, $2, 'initial-proposal', 'alice', 'Build public dialogs')",
+        )
+            .bind(session_id)
+            .bind(original_task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO conversation_event \
+             (session_id, sequence, client_event_id, kind, actor_subject, payload) \
+             VALUES ($1, 1, 'initial-proposal-created', 'provenance', 'alice', $2)",
+        )
+            .bind(session_id)
+            .bind(serde_json::json!({
+                "action": "proposal_created",
+                "agent_run_id": original_run_id,
+                "merge_request_id": mr_id,
+                "branch": source_branch,
+            }))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE conversation_session SET next_sequence = 2 WHERE id = $1")
+            .bind(session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO mr_review (mr_id, reviewer_subject, state) \
+             VALUES ($1, 'reviewer', 'changes_requested')",
+        )
+            .bind(mr_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let follow_up_task_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM agent_task WHERE merge_request_id = $1 AND task_kind = 'review_follow_up'",
+        )
+        .bind(mr_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let (linked_session_id, instruction): (Uuid, String) = sqlx::query_as(
+            "SELECT session_id, instruction FROM conversation_proposal_request WHERE agent_task_id = $1",
+        )
+        .bind(follow_up_task_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the proposal worker needs a durable request linked to this review follow-up task");
+        assert_eq!(linked_session_id, session_id);
+        assert!(instruction.contains(&mr_id.to_string()), "{instruction}");
+
+        let feedback: String = sqlx::query_scalar(
+            "SELECT payload->>'text' FROM conversation_event \
+             WHERE session_id = $1 AND client_event_id LIKE 'review-follow-up:%' \
+             ORDER BY sequence DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the proposal conversation should carry the actual review feedback");
+        assert!(feedback.contains("changes_requested"), "{feedback}");
+    }
+
+    #[tokio::test]
     async fn update_fields_only_touches_the_field_given() {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;

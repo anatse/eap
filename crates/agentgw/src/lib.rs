@@ -10574,11 +10574,19 @@ impl AgentGateway {
             })
             .collect();
         let published_payload: Option<serde_json::Value> = sqlx::query_scalar(
-            "SELECT payload FROM conversation_event
-             WHERE session_id = $1 AND kind = 'provenance' AND payload->>'action' = 'proposal_created'
-             ORDER BY sequence DESC LIMIT 1",
+            "SELECT event.payload FROM conversation_event event
+             WHERE event.session_id = $1
+               AND event.kind = 'provenance'
+               AND event.payload->>'action' IN ('proposal_created', 'proposal_updated')
+               AND EXISTS (
+                   SELECT 1 FROM agent_run run
+                    WHERE run.agent_task_id = $2
+                      AND run.id::TEXT = event.payload->>'agent_run_id'
+               )
+             ORDER BY event.sequence DESC LIMIT 1",
         )
             .bind(session.id)
+            .bind(task_id)
             .fetch_optional(&self.db_pool)
             .await
             .map_err(|error| McpError::internal_error(format!("failed to read published proposal state: {error}"), None))?;
