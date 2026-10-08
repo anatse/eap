@@ -490,7 +490,7 @@ fn error_response(error: Error) -> Response {
 
 // Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
-async fn authorize(
+pub(crate) async fn authorize(
     state: &AppState,
     headers: &HeaderMap,
     repo_id: RepoId,
@@ -505,7 +505,7 @@ async fn authorize(
     Ok(claims)
 }
 
-async fn get_owned(state: &AppState, repo_id: RepoId, run_id: Uuid) -> Result<AgentRun, Error> {
+pub(crate) async fn get_owned(state: &AppState, repo_id: RepoId, run_id: Uuid) -> Result<AgentRun, Error> {
     let run = state.agent_runs.get(run_id).await?;
     if run.repo_id != repo_id {
         return Err(Error::NotFound(format!(

@@ -11,6 +11,7 @@
 //! concrete type directly.
 
 mod availability;
+mod agent_run_journal;
 mod agent_tasks;
 mod anchor_remap;
 mod agent_tools;
@@ -1524,6 +1525,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-runs/{run_id}/transition", post(agent_runs::transition_agent_run))
         .route("/repos/{id}/agent-runs/{run_id}/advisor-consultations", post(agent_runs::take_advisor_consultation_handler))
         .route("/repos/{id}/agent-runs/{run_id}/events", post(agent_runs::record_run_event))
+        .route("/repos/{id}/agent-runs/{run_id}/journal/{seq}", put(agent_run_journal::put_entry).layer(axum::extract::DefaultBodyLimit::max(agent_run_journal::MAX_REQUEST_BYTES)))
         .route("/repos/{id}/agent-runs/{run_id}/usage", post(agent_runs::record_deployment_usage))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
         // Backlog item 2: the "about this repository" sidebar API.
@@ -3744,6 +3746,7 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/transition", body: Some(r#"{"status":"running"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/advisor-consultations", body: Some(r#"{"purpose":"plan"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/events", body: Some(r#"{"event":"started","data":{}}"#) },
+        RouteSpec { method: "PUT", path: "/repos/{id}/agent-runs/{run_id}/journal/{seq}", body: Some(r#"{"kind":"note","body":{}}"#) },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/agent-tools", body: None },
         RouteSpec { method: "GET", path: "/users", body: None },
@@ -7070,6 +7073,10 @@ rules:
         ProposalFixture { state: kept_state, subject: subject.clone(), app, grant, agent_bearer: bearer.clone(), run_id: Uuid::parse_str(run["id"].as_str().unwrap()).unwrap(), repo_id, session_id: session.id, ids, pool, git_backend, _guard: repo_root }
     }
 
+    fn app_of(fixture: &ProposalFixture) -> Router {
+        fixture.app.clone()
+    }
+
     fn a_real_proposal(ids: &[String]) -> serde_json::Value {
         let spec = format!("## ADDED Requirements\n\n### Requirement: Модель видна под ответом\n<!-- id: {} -->\nСтраница разговора MUST показывать модель, которой дан ответ.\nИсточник: message:1, file:seed.txt\n\n#### Scenario: Ответ с моделью\n- **WHEN** explorer ответил\n- **THEN** под ответом видна модель\n", ids[0]);
         let tasks = format!("## 1. Реализация\n\n- [ ] 1.1 Показать модель под ответом explorer'а на странице разговора (Sonnet; {}; доказательство: живой прогон показывает модель ответа; ловушка: страница берёт модель из настроек, а не из запуска)\n", ids[0]);
@@ -9901,6 +9908,140 @@ rules:
         let (status, body) = post_json_as(&app, Some(&admin), &format!("/model-catalog/{image_id}/verify-image"), serde_json::json!({})).await;
         refused(status, &body, "not in the registry");
         assert_eq!(get_json_as(&app, Some(&admin), &format!("/model-catalog/{image_id}")).await.1["version"], 2, "a failed check changes nothing");
+    }
+
+    /// agent-images-and-run-journal 2.2 (REQ-ARJ-002, REQ-ARJ-003, REQ-ARJ-006): the server takes one journal entry of the run at a
+    /// time. It masks the run's own secrets BY VALUE -- the grant, the key of its model, the key of the advisor its profile names, the
+    /// credentials of the registry its image lives in, none of which has a recognisable shape -- as well as token shapes; it cuts what is
+    /// over 1 MiB and says the original size; the body is in the real object store (MinIO) and only the index in Postgres; the same entry
+    /// again records nothing; and a run that is not the caller's, is over, or has no journal takes nothing.
+    #[tokio::test]
+    async fn the_server_takes_journal_entries_masked_bounded_and_once() {
+        use futures::StreamExt;
+        let fixture = proposal_fixture(false).await;
+        let (pool, state) = (fixture.pool.clone(), fixture.state.clone());
+        let repo = fixture.repo_id.as_uuid();
+        let org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1").bind(repo).fetch_one(&pool).await.unwrap();
+        let s = Uuid::new_v4().simple().to_string();
+        let off_run = fixture.run_id;
+
+        // The organization turns the journal on; the run made after that writes one, the one made before does not.
+        state.organizations.set_journal_settings(common::OrgId::new(org_id), metadata::AgentRunJournalSettings { enabled: true, retention_days: 30 }).await.unwrap();
+        let session = mcp_initialize(&fixture.app).await;
+        let created = mcp_call_tool(&fixture.app, &session, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "journal-test"})).await;
+        let run = created["result"]["structuredContent"].clone();
+        let run_id: Uuid = run["id"].as_str().unwrap().parse().unwrap();
+        let grant_token = run["grant_token"].as_str().unwrap().to_owned();
+        let grant = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{grant_token}")));
+        let uri = |run: Uuid, seq: i32| format!("/repos/{repo}/agent-runs/{run}/journal/{seq}");
+
+        // The secrets this run is known to hold, each in the shape a real key has: nothing a pattern could recognise.
+        let model_key = format!("plain-model-key-{s}");
+        let advisor_key = format!("plain-advisor-key-{s}");
+        let registry_password = format!("registry-pass-{s}");
+        let put_secret = |name: String, value: String| {
+            let (state, pool) = (state.clone(), pool.clone());
+            async move {
+                let id = state.secret_store.put_secret(value.as_bytes()).await.unwrap();
+                sqlx::query("INSERT INTO catalog_secret (org_id, name, secret_id, version, created_by, updated_by) VALUES ($1, $2, $3, 1, 'test', 'test')")
+                    .bind(org_id).bind(name).bind(id.as_uuid()).execute(&pool).await.unwrap();
+            }
+        };
+        put_secret(format!("model-key-{s}"), model_key.clone()).await;
+        put_secret(format!("advisor-key-{s}"), advisor_key.clone()).await;
+        put_secret(format!("registry-cred-{s}"), format!("puller:{registry_password}")).await;
+        let catalog = |kind: metadata::CatalogKind, slug: String, body: serde_json::Value| {
+            let state = state.clone();
+            async move { state.model_catalog.create(org_id, kind, &slug, &body, "test").await.unwrap(); }
+        };
+        let secret_ref = |name: String| serde_json::json!({"store": "platform", "name": name, "version": 1});
+        catalog(metadata::CatalogKind::Provider, format!("adv-prov-{s}"), serde_json::json!({"display_name": "Advisor", "kind": "openai-compatible", "base_url": "http://adv/v1", "secret_ref": secret_ref(format!("advisor-key-{s}")), "external": false, "enabled": true})).await;
+        catalog(metadata::CatalogKind::Deployment, format!("adv-dep-{s}"), serde_json::json!({"provider": format!("adv-prov-{s}"), "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false})).await;
+        catalog(metadata::CatalogKind::Registry, format!("reg-{s}"), serde_json::json!({"display_name": "R", "url": "http://127.0.0.1:9", "secret_ref": secret_ref(format!("registry-cred-{s}")), "enabled": true})).await;
+        catalog(metadata::CatalogKind::Image, format!("img-{s}"), serde_json::json!({"display_name": "I", "registry": format!("reg-{s}"), "reference": format!("127.0.0.1:9/agents/rust@sha256:{}", "ab".repeat(32)), "roles": ["coding"]})).await;
+        catalog(metadata::CatalogKind::Profile, format!("prof-{s}"), serde_json::json!({"display_name": "P", "purpose": "p", "ready": false, "capabilities": [], "isolation": "standard", "image_digest": "w@sha256:abc", "image": format!("img-{s}"), "advisor_deployment": format!("adv-dep-{s}"), "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        sqlx::query("UPDATE agent_run SET deployment_id = 'run-dep', deployment_version = 1, model_secret_store = 'platform', model_secret_name = $2, model_secret_version = 1, profile_id = $3, profile_version = 1 WHERE id = $1")
+            .bind(run_id).bind(format!("model-key-{s}")).bind(format!("prof-{s}")).execute(&pool).await.unwrap();
+
+        let read_blob = |key: String| {
+            let state = state.clone();
+            async move {
+                let mut stream = state.blob_store.get_stream(&key).await.unwrap();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    bytes.extend_from_slice(&chunk.unwrap());
+                }
+                String::from_utf8(bytes).unwrap()
+            }
+        };
+        let row = |run: Uuid, seq: i32| {
+            let pool = pool.clone();
+            async move { sqlx::query_as::<_, (String, Option<i32>, i32, i32, bool, String)>("SELECT kind, round, size_bytes, original_size_bytes, truncated, blob_key FROM agent_run_journal_entry WHERE run_id = $1 AND seq = $2").bind(run).bind(seq).fetch_optional(&pool).await.unwrap() }
+        };
+
+        // 1. The run's secrets are replaced by value, wherever in the entry they stand, and token shapes with them.
+        let leaky = serde_json::json!({
+            "tool": "shell", "arguments": {"cmd": format!("curl -H 'Authorization: Bearer {grant_token}' --key {model_key}")},
+            "result": [format!("advisor said {advisor_key}"), {"pull": format!("puller:{registry_password}"), "again": registry_password.clone()}],
+            "env": "OPENAI=sk-or-v1-0123456789abcdef0123456789 AWS=AKIAABCDEFGHIJKLMNOP",
+            "pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\n-----END RSA PRIVATE KEY-----"
+        });
+        let (status, taken) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 1), serde_json::json!({"kind": "tool_call", "round": 3, "body": leaky})).await;
+        assert_eq!((status, &taken["recorded"]), (StatusCode::OK, &serde_json::json!(true)), "{taken}");
+        let (kind, round, size, original, truncated, key) = row(run_id, 1).await.expect("the index row");
+        assert_eq!((kind.as_str(), round, truncated), ("tool_call", Some(3), false));
+        assert_eq!(size, original);
+        assert_eq!(key, format!("agent-run-journal/{org_id}/{run_id}/1.json"));
+        let stored = read_blob(key.clone()).await;
+        assert_eq!(stored.len() as i32, size, "the object in the store is the one the index describes");
+        for secret in [grant_token.as_str(), &model_key, &advisor_key, &registry_password, "sk-or-v1", "AKIAABCDEFGHIJKLMNOP", "MIIEabc"] {
+            assert!(!stored.contains(secret), "{secret} reached the store: {stored}");
+        }
+        assert!(stored.contains("shell") && stored.contains("***"), "what is not secret is kept: {stored}");
+
+        // 2. The same entry again records nothing; another body for the same seq is a conflict; the original stays.
+        let (status, again) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 1), serde_json::json!({"kind": "tool_call", "round": 3, "body": leaky})).await;
+        assert_eq!((status, &again["recorded"]), (StatusCode::OK, &serde_json::json!(false)), "{again}");
+        let (status, _) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 1), serde_json::json!({"kind": "note", "body": {"other": true}})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let held: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run_journal_entry WHERE run_id = $1").bind(run_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(held, 1, "a retry is not a second entry");
+        assert_eq!(read_blob(key).await, stored);
+
+        // 3. An entry over the limit is cut, marked, and keeps the size it had.
+        let (status, big) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 2), serde_json::json!({"kind": "model_response", "round": 3, "body": {"text": "x".repeat(2 * 1024 * 1024)}})).await;
+        assert_eq!((status, &big["truncated"]), (StatusCode::OK, &serde_json::json!(true)), "{big}");
+        let (_, _, size, original, truncated, key) = row(run_id, 2).await.unwrap();
+        assert!(truncated && size as usize <= agent_run_journal::MAX_ENTRY_BYTES && original as usize > 2 * 1024 * 1024, "{size} {original}");
+        let cut: serde_json::Value = serde_json::from_str(&read_blob(key).await).unwrap();
+        assert_eq!((cut["truncated"].clone(), cut["original_size_bytes"].as_i64()), (serde_json::json!(true), Some(i64::from(original))));
+
+        // 4. Not the run's own, not a kind there is, and a run whose journal was off when it was made.
+        let stranger = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", auth::pat::create_agent(&pool, "somebody-else", "stranger", None).await.unwrap().token)));
+        let (status, _) = put_json_as(&app_of(&fixture), Some(&stranger), &uri(run_id, 3), serde_json::json!({"kind": "note", "body": {}})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 3), serde_json::json!({"kind": "stdout", "body": {}})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let off_grant = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", fixture.grant.trim_start_matches("Bearer "))));
+        let (status, off) = put_json_as(&app_of(&fixture), Some(&off_grant), &uri(off_run, 1), serde_json::json!({"kind": "note", "body": {}})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{off}");
+        assert!(row(off_run, 1).await.is_none());
+
+        // 5. A store that does not answer takes the entry back as a 503: nothing half-written, nothing unmasked, and the retry works.
+        let mut broken = state.clone();
+        broken.blob_store = std::sync::Arc::new(storage::OpenDalBlobStore::new(&storage::BlobStoreConfig::S3(storage::S3Config {
+            bucket: "nowhere".into(), endpoint: "http://127.0.0.1:1".into(), region: "us-east-1".into(), access_key_id: "x".into(), secret_access_key: "y".into(),
+        })).unwrap());
+        let (status, _) = put_json_as(&build_app(broken), Some(&grant), &uri(run_id, 4), serde_json::json!({"kind": "note", "body": {"n": 1}})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(row(run_id, 4).await.is_none(), "no index row for a body that was not stored");
+        let (status, retried) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 4), serde_json::json!({"kind": "note", "body": {"n": 1}})).await;
+        assert_eq!((status, &retried["recorded"]), (StatusCode::OK, &serde_json::json!(true)));
+
+        // 6. A run that is over writes no more.
+        sqlx::query("UPDATE agent_run SET status = 'completed', finished_at = now() WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
+        let (status, _) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 5), serde_json::json!({"kind": "note", "body": {}})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
     }
 
     /// agent-run-journal 2.1 (REQ-ARJ-001): the journal setting is off by default with 30 days of retention, any member reads it,
