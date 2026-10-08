@@ -1457,6 +1457,8 @@ fn build_app(state: AppState) -> Router {
         .route("/orgs/{id}/model-catalog", get(model_catalog::list).post(model_catalog::create))
         .route("/orgs/{id}/model-catalog/import", post(model_catalog_import::import))
         .route("/orgs/{id}/agent-images", get(model_catalog::list_images))
+        .route("/orgs/{id}/agent-images/register", post(model_catalog::register_image))
+        .route("/model-catalog/{id}/discover", get(model_catalog::discover_images))
         .route("/orgs/{id}/stack-tags", get(model_catalog::get_stack_tags).put(model_catalog::put_stack_tags))
         .route("/orgs/{id}/agent-run-journal", get(agent_runs::get_journal_settings).put(agent_runs::put_journal_settings))
         .route("/orgs/{id}/agent-run-journal/entries", axum::routing::delete(agent_runs::delete_journals))
@@ -3597,6 +3599,8 @@ mod tests {
         RouteSpec { method: "GET", path: "/orgs/{id}/model-catalog-secrets", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/model-catalog", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/agent-images", body: None },
+        RouteSpec { method: "POST", path: "/orgs/{id}/agent-images/register", body: Some(r#"{"registry":"x","repository":"a/b","tag":"1","slug":"x","display_name":"x","roles":["coding"]}"#) },
+        RouteSpec { method: "GET", path: "/model-catalog/{id}/discover", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/stack-tags", body: None },
         RouteSpec { method: "PUT", path: "/orgs/{id}/stack-tags", body: Some(r#"{"tags":["rust"]}"#) },
         RouteSpec { method: "GET", path: "/orgs/{id}/agent-run-journal", body: None },
@@ -10394,6 +10398,108 @@ rules:
         assert_eq!(agent_run_journal_retention::purge_expired(&pool, &state.blob_store).await.unwrap(), 0);
         state.agent_tasks.complete(task.id, "agent-1").await.unwrap();
         assert_eq!(history(task.id).await, ["created", "claimed", "completed"], "untouched by the journal, and still written after it (deleted {deleted} entries)");
+    }
+
+    /// agent-images-and-run-journal 1.3 (REQ-ARI-007) against a REAL `distribution` with several repositories and tags: the repository patterns and
+    /// the tag expression select exactly what they say; a registry without a catalog is searched by the names it is given; a limit cuts and says
+    /// so; an image chosen from the result is registered with the digest the tag had at that moment and stays on it when the tag is moved.
+    #[tokio::test]
+    async fn images_are_found_in_a_registry_by_its_filters_and_registered_pinned_to_the_digest_of_the_tag() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Discovery", common::OrgSlug::new(format!("discovery_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-d", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "dev-d", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-d").await;
+        let developer = authenticated_as(&pool, "dev-d").await;
+        let app = build_app(state);
+        let catalog = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let s = Uuid::new_v4().simple().to_string();
+
+        // A registry with five repositories.
+        let registry = crate::oci_registry::test_registry::TestRegistry::start(false).await;
+        let mut rust_198_at_first = String::new();
+        for (repository, tags) in [("agents/rust", vec!["1.97", "1.98", "latest", "dev"]), ("agents/node", vec!["1.0", "2.0"]), ("platform/worker-a", vec!["1.0"]), ("platform/other", vec!["1.0"]), ("misc/tool", vec!["1.0"])] {
+            for tag in tags {
+                let digest = registry.push_image(repository, Some(tag), &format!("{repository}:{tag}"), false).await;
+                if (repository, tag) == ("agents/rust", "1.98") {
+                    rust_198_at_first = digest;
+                }
+            }
+        }
+        let make_registry = |name: &str, discovery: serde_json::Value| {
+            let (app, admin, catalog, url) = (app.clone(), admin.clone(), catalog.clone(), registry.url());
+            let slug = format!("{name}-{s}");
+            async move {
+                let (status, made) = post_json_as(&app, Some(&admin), &catalog, serde_json::json!({"kind": "registry", "slug": slug, "body": {"display_name": slug, "url": url, "discovery": discovery, "enabled": true}})).await;
+                assert_eq!(status, StatusCode::CREATED, "{made}");
+                made["id"].as_str().unwrap().to_owned()
+            }
+        };
+        let found = |id: String, query: &'static str| {
+            let (app, admin) = (app.clone(), admin.clone());
+            async move { get_json_as(&app, Some(&admin), &format!("/model-catalog/{id}/discover{query}")).await }
+        };
+        let listing = |body: &serde_json::Value| body["repositories"].as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap().to_owned(), r["tags"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_owned()).collect::<Vec<_>>())).collect::<Vec<_>>();
+
+        // 1. Patterns and a tag expression take exactly what they name, nothing else.
+        let filtered = make_registry("filtered", serde_json::json!({"repositories": ["agents/*"], "tag_pattern": "^1\\.", "use_catalog_api": true})).await;
+        let (status, body) = found(filtered.clone(), "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(listing(&body), [("agents/node".to_owned(), vec!["1.0".to_owned()]), ("agents/rust".to_owned(), vec!["1.97".to_owned(), "1.98".to_owned()])], "{body}");
+        assert_eq!((body["truncated"].clone(), body["source"].clone()), (serde_json::json!(false), serde_json::json!("catalog")));
+
+        // 2. No filters: every repository, every tag. A pattern in the middle of a name.
+        let open = make_registry("open", serde_json::json!({})).await;
+        let (_, body) = found(open, "").await;
+        assert_eq!(listing(&body).len(), 5, "{body}");
+        let worker = make_registry("worker", serde_json::json!({"repositories": ["platform/worker-*"]})).await;
+        assert_eq!(listing(&found(worker, "").await.1), [("platform/worker-a".to_owned(), vec!["1.0".to_owned()])]);
+
+        // 3. A registry without a catalog: only the names it was given are asked about -- `platform/other` exists but was not named.
+        let by_names = make_registry("names", serde_json::json!({"repositories": ["platform/worker-a", "agents/rust"], "use_catalog_api": false, "tag_pattern": "^1\\.9"})).await;
+        let (_, body) = found(by_names, "").await;
+        assert_eq!(body["source"], "names");
+        assert_eq!(listing(&body), [("agents/rust".to_owned(), vec!["1.97".to_owned(), "1.98".to_owned()])], "{body}");
+
+        // 4. A limit cuts the answer and says so.
+        let (_, cut) = found(filtered.clone(), "?max_repositories=1").await;
+        assert_eq!((cut["truncated"].clone(), listing(&cut).len()), (serde_json::json!(true), 1), "{cut}");
+        let (_, cut_tags) = found(filtered.clone(), "?max_tags=1").await;
+        assert_eq!(cut_tags["truncated"], true, "{cut_tags}");
+        assert!(cut_tags["repositories"].as_array().unwrap().iter().any(|r| r["tags_truncated"] == true), "{cut_tags}");
+
+        // 5. Only an administrator searches.
+        let (status, _) = get_json_as(&app, Some(&developer), &format!("/model-catalog/{filtered}/discover")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 6. Register `agents/rust:1.98` by choice: the digest is the one the tag has now; the tag is kept for information only.
+        let register = format!("/orgs/{}/agent-images/register", org.as_uuid());
+        let chosen = serde_json::json!({"registry": format!("filtered-{s}"), "repository": "agents/rust", "tag": "1.98", "slug": format!("rust-198-{s}"), "display_name": "Rust 1.98", "stack_tags": ["rust"], "roles": ["coding"]});
+        let (status, image) = post_json_as(&app, Some(&admin), &register, chosen.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{image}");
+        let digest_then = image["body"]["verified_digest"].as_str().unwrap().to_owned();
+        assert_eq!(image["body"]["reference"], format!("{}/agents/rust@{digest_then}", registry.host()).as_str(), "{image}");
+        assert_eq!(image["body"]["source_tag"], "1.98");
+        assert_eq!(digest_then, rust_198_at_first, "the digest of the tag the person chose, not of another");
+
+        // The tag is moved to other content in the registry: the registered image stays on the digest it was registered with.
+        let digest_now = registry.push_image("agents/rust", Some("1.98"), "something else entirely", false).await;
+        assert_ne!(digest_now, digest_then, "the tag really moved");
+        let (_, kept) = get_json_as(&app, Some(&admin), &format!("/model-catalog/{}", image["id"].as_str().unwrap())).await;
+        assert_eq!(kept["body"]["reference"], image["body"]["reference"], "the image does not follow the tag");
+        let (_, again) = post_json_as(&app, Some(&admin), &register, serde_json::json!({"registry": format!("filtered-{s}"), "repository": "agents/rust", "tag": "1.98", "slug": format!("rust-198b-{s}"), "display_name": "Rust 1.98 (moved)", "stack_tags": ["rust"], "roles": ["coding"]})).await;
+        assert_eq!(again["body"]["verified_digest"], digest_now.as_str(), "a registration made after the move pins the new digest");
+
+        // 7. A tag the registry does not have, and a registration by a person who does not administer, are refused.
+        let (status, missing) = post_json_as(&app, Some(&admin), &register, serde_json::json!({"registry": format!("filtered-{s}"), "repository": "agents/rust", "tag": "9.9", "slug": format!("nope-{s}"), "display_name": "n", "roles": ["coding"]})).await;
+        assert!(status == StatusCode::UNPROCESSABLE_ENTITY && missing.to_string().contains("not in the registry"), "{status} {missing}");
+        let (status, _) = post_json_as(&app, Some(&developer), &register, chosen).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     /// agent-run-journal 2.1 (REQ-ARJ-001): the journal setting is off by default with 30 days of retention, any member reads it,

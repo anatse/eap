@@ -81,23 +81,116 @@ pub async fn head_manifest(client: &reqwest::Client, base_url: &str, repository:
             }
         }
         404 => Err(RegistryError::NotFound(format!("manifest {reference} of {repository} is not in the registry {base_url}"))),
-        401 | 403 => {
-            let challenge = response.headers().get(reqwest::header::WWW_AUTHENTICATE).and_then(|value| value.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
-            if challenge.starts_with("bearer") {
-                Err(RegistryError::TokenAuthUnsupported(format!("registry {base_url} authenticates with a token service (Bearer), which the platform does not support yet")))
-            } else if credentials.is_some() {
-                Err(RegistryError::Unauthorized(format!("registry {base_url} rejected the credentials")))
-            } else {
-                Err(RegistryError::Unauthorized(format!("registry {base_url} needs credentials: set a secret on the registry")))
-            }
-        }
+        401 | 403 => Err(auth_error(base_url, response.headers(), credentials)),
         other => Err(RegistryError::Other(format!("registry {base_url} answered {other} to the manifest request"))),
     }
+}
+
+/// Why a registry refused: a token service it wants (not supported yet), wrong credentials, or none given.
+fn auth_error(base_url: &str, headers: &reqwest::header::HeaderMap, credentials: Option<&Credentials>) -> RegistryError {
+    let challenge = headers.get(reqwest::header::WWW_AUTHENTICATE).and_then(|value| value.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
+    if challenge.starts_with("bearer") {
+        RegistryError::TokenAuthUnsupported(format!("registry {base_url} authenticates with a token service (Bearer), which the platform does not support yet"))
+    } else if credentials.is_some() {
+        RegistryError::Unauthorized(format!("registry {base_url} rejected the credentials"))
+    } else {
+        RegistryError::Unauthorized(format!("registry {base_url} needs credentials: set a secret on the registry"))
+    }
+}
+
+/// What a search returns and how much of it: the limits are the platform's, the caller may only ask for less (REQ-ARI-007).
+#[derive(Clone, Copy, Debug)]
+pub struct SearchLimits {
+    pub max_repositories: usize,
+    pub max_tags_per_repository: usize,
+}
+
+impl SearchLimits {
+    pub const MAX: SearchLimits = SearchLimits { max_repositories: 200, max_tags_per_repository: 100 };
+
+    pub fn capped(requested_repositories: Option<usize>, requested_tags: Option<usize>) -> SearchLimits {
+        SearchLimits {
+            max_repositories: requested_repositories.map_or(Self::MAX.max_repositories, |n| n.clamp(1, Self::MAX.max_repositories)),
+            max_tags_per_repository: requested_tags.map_or(Self::MAX.max_tags_per_repository, |n| n.clamp(1, Self::MAX.max_tags_per_repository)),
+        }
+    }
+}
+
+/// The page address a `Link: <...>; rel="next"` header names, as a path and query on the same registry.
+fn next_page(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let link = headers.get(reqwest::header::LINK)?.to_str().ok()?;
+    let target = link.split(';').next()?.trim().trim_start_matches('<').trim_end_matches('>');
+    target.starts_with("/v2/").then(|| target.to_owned())
+}
+
+/// One list of names the registry serves page by page (`/v2/_catalog`, `/v2/<name>/tags/list`): at most `max` of them, and whether there
+/// were more. `field` is the JSON key holding the names.
+async fn list_names(client: &reqwest::Client, base_url: &str, first_path: String, field: &str, max: usize, credentials: Option<&Credentials>, what: &str) -> Result<(Vec<String>, bool), RegistryError> {
+    let mut names: Vec<String> = Vec::new();
+    let mut path = Some(first_path);
+    while let Some(current) = path {
+        let mut request = client.get(format!("{}{current}", base_url.trim_end_matches('/')));
+        if let Some(credentials) = credentials {
+            request = request.basic_auth(&credentials.username, Some(&credentials.password));
+        }
+        let response = request.send().await.map_err(|e| RegistryError::Unreachable(format!("registry {base_url} did not answer: {}", e.without_url())))?;
+        match response.status().as_u16() {
+            200 => {}
+            404 => return Err(RegistryError::NotFound(format!("registry {base_url} does not serve {what}"))),
+            401 | 403 => return Err(auth_error(base_url, response.headers(), credentials)),
+            other => return Err(RegistryError::Other(format!("registry {base_url} answered {other} to the request for {what}"))),
+        }
+        let next = next_page(response.headers());
+        let body: serde_json::Value = response.json().await.map_err(|e| RegistryError::Other(format!("registry {base_url} sent {what} that is not JSON: {}", e.without_url())))?;
+        names.extend(body.get(field).and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str).map(str::to_owned));
+        if names.len() > max {
+            names.truncate(max);
+            return Ok((names, true));
+        }
+        path = next;
+    }
+    Ok((names, false))
+}
+
+/// The repositories of a registry through its catalog API (`GET /v2/_catalog`), paged. A registry that does not serve it (GHCR, Docker Hub,
+/// part of Harbor/ECR) answers 404 or refuses: the message then says to list repository names by hand instead.
+pub async fn list_repositories(client: &reqwest::Client, base_url: &str, credentials: Option<&Credentials>, max: usize) -> Result<(Vec<String>, bool), RegistryError> {
+    list_names(client, base_url, "/v2/_catalog?n=100".to_owned(), "repositories", max, credentials, "its repository catalog (set use_catalog_api to false and list repository names)").await
+}
+
+/// The tags of one repository (`GET /v2/<name>/tags/list`), paged.
+pub async fn list_tags(client: &reqwest::Client, base_url: &str, repository: &str, credentials: Option<&Credentials>, max: usize) -> Result<(Vec<String>, bool), RegistryError> {
+    list_names(client, base_url, format!("/v2/{repository}/tags/list?n=100"), "tags", max, credentials, &format!("the tags of {repository}")).await
+}
+
+/// `agents/*`-style names: `*` is any part of the name, everything else is itself.
+pub fn repository_matches(pattern: &str, name: &str) -> bool {
+    let mut escaped = String::from("^");
+    for (index, part) in pattern.split('*').enumerate() {
+        if index > 0 {
+            escaped.push_str(".*");
+        }
+        escaped.push_str(&regex::escape(part));
+    }
+    escaped.push('$');
+    regex::Regex::new(&escaped).is_ok_and(|re| re.is_match(name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repository_pattern_means_any_part_for_a_star_and_the_name_otherwise() {
+        assert!(repository_matches("agents/*", "agents/rust"));
+        assert!(repository_matches("agents/*", "agents/team/rust"));
+        assert!(!repository_matches("agents/*", "platform/agents/rust"));
+        assert!(repository_matches("platform/worker-*", "platform/worker-a"));
+        assert!(!repository_matches("platform/worker-*", "platform/other"));
+        assert!(repository_matches("agents/rust", "agents/rust"));
+        assert!(!repository_matches("agents/rust", "agents/rusty"));
+        assert!(!repository_matches("a.b", "axb"), "a dot in a name is a dot, not any character");
+    }
 
     #[test]
     fn a_reference_is_taken_apart_into_host_repository_and_digest() {
