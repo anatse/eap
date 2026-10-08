@@ -33,6 +33,9 @@ pub struct ImportSummary {
     pub unchanged: Vec<String>,
     /// Entities that differ from the file and were left as the platform holds them.
     pub diverged: Vec<String>,
+    /// Entities of the file the import does not write, with the reason: a profile (D17, it carries a digest, not an image of the catalog)
+    /// and a runtime whose profile is not in the catalog. Nothing is dropped silently: the operator reads here what did not arrive.
+    pub skipped: Vec<String>,
 }
 
 /// One entity to write: kind, slug, body.
@@ -73,6 +76,11 @@ fn is_external(url: &str) -> bool {
 /// share one provider. `assignments` (who may use which profile) belong to
 /// `agent-profiles-and-access`, not this catalog: a document that carries any
 /// is refused rather than silently losing them.
+/// The profiles of the document, which the import does not write, with the reason.
+pub fn skipped_profiles(catalog: &DispatchCatalog) -> Vec<String> {
+    catalog.profiles.iter().map(|profile| format!("profile/{}: carries an image digest, not an image of the catalog; register the image and create the profile on the models page", profile.id)).collect()
+}
+
 // JSON Value reads return Null for absent keys; writes use constructed or validated objects.
 #[allow(clippy::indexing_slicing)]
 pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
@@ -80,10 +88,8 @@ pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
         return Err("the catalog carries profile assignments, which this import does not hold; refusing to drop them".into());
     }
     // D17: a profile runs an image of the catalog. The controller's document carries a profile with an image *digest*, which is exactly what
-    // the platform no longer accepts, so the import does not create profiles: the images and the profiles on them are made on the models page.
-    if let Some(profile) = catalog.profiles.first() {
-        return Err(format!("profile {} carries an image digest, not an image of the catalog: register the image and create the profile on the models page, then import the rest", profile.id));
-    }
+    // the platform no longer accepts, so the import never writes a profile (it reports the profiles of the document as skipped, see
+    // [`skipped_profiles`]): the images and the profiles on them are made on the models page.
     let mut planned: Vec<Planned> = Vec::new();
 
     // providers: one per distinct (url, credential)
@@ -160,7 +166,7 @@ pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMa
     let catalog = DispatchCatalog::from_json(&body).map_err(|e| (StatusCode::BAD_REQUEST, format!("not a controller catalog: {e}")).into_response())?;
     let planned = plan(&catalog).map_err(|e| (StatusCode::BAD_REQUEST, e).into_response())?;
     let existing = state.model_catalog.list(None, None).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
-    let mut summary = ImportSummary::default();
+    let mut summary = ImportSummary { skipped: skipped_profiles(&catalog), ..ImportSummary::default() };
     for (kind, slug, body) in planned {
         let label = format!("{}/{slug}", kind.as_str());
         match existing.iter().find(|e| e.kind == kind && e.slug == slug) {
@@ -169,6 +175,9 @@ pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMa
             }
             Some(found) if found.body == body => summary.unchanged.push(label),
             Some(_) => summary.diverged.push(label),
+            None if kind == CatalogKind::Runtime && !profile_in_catalog(&existing, org_id, body["profile_id"].as_str().unwrap_or_default()) => {
+                summary.skipped.push(format!("{label}: its profile {} is not in the catalog (profiles are made on the models page)", body["profile_id"].as_str().unwrap_or_default()));
+            }
             None => {
                 crate::model_catalog::require_platform_secret(&state, org_id, kind, &body).await?;
                 crate::model_catalog::require_known_skill_tools(kind, &body)?;
@@ -180,6 +189,11 @@ pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMa
         }
     }
     Ok(Json(summary))
+}
+
+/// A profile of the organization, not deleted: what a runtime of the document may name.
+fn profile_in_catalog(existing: &[metadata::CatalogEntity], org_id: Uuid, slug: &str) -> bool {
+    existing.iter().any(|entity| entity.kind == CatalogKind::Profile && entity.org_id == org_id && entity.slug == slug && entity.body.get("deleted").and_then(Value::as_bool) != Some(true))
 }
 
 /// The catalog being loaded describes deployments that already run. Loading it

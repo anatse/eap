@@ -11063,11 +11063,12 @@ rules:
         assert!(!everything.contains(first) && !everything.contains(second), "the audit trail must not hold a key");
     }
 
-    /// D17: the controller's catalog document carries a profile with an image *digest* -- exactly what a profile no longer is. The import does
-    /// not create such a profile, and since it plans before it writes, it creates nothing at all: a document with a profile is refused with a
-    /// message that says what to do, and a document without one still loads (providers, deployments and runtimes by the same check).
+    /// D17: the controller's catalog document carries profiles with an image *digest* -- exactly what a profile no longer is. The import never
+    /// writes a profile; it does not refuse the whole document for them either: providers, deployments and the runtimes of profiles that exist
+    /// load, and what did not arrive is listed under `skipped` with the reason (a profile of the file, a runtime whose profile is not in the
+    /// catalog), so the operator does not take a missing profile for a loaded one.
     #[tokio::test]
-    async fn importing_a_catalog_with_a_profile_that_carries_a_digest_is_refused_and_writes_nothing() {
+    async fn importing_a_catalog_skips_its_profiles_reports_them_and_loads_the_rest() {
         let repo_root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())).await;
@@ -11076,19 +11077,22 @@ rules:
         state.organizations.create_organization(org, None, "Import Org", common::OrgSlug::new(format!("imp_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
         bind_and_invalidate(&state, org, "importer", metadata::Role::Maintainer, metadata::Effect::Allow).await;
         let admin = authenticated_as(&pool, "importer").await;
+        let s = Uuid::new_v4().simple().to_string();
+        // A profile the organization already has (made on the models page, on an image of the catalog).
+        let image = seed_image(&state.model_catalog, org.as_uuid()).await;
+        let existing = format!("made-by-hand-{s}");
+        state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, &existing, &serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60}), "test").await.unwrap();
         let catalog = state.model_catalog.clone();
         let app = build_app(state);
         let import_uri = format!("/orgs/{}/model-catalog/import", org.as_uuid());
+        let profile = |id: &str| serde_json::json!({"id": id, "version": 1, "ready": true, "capabilities": ["mvp"], "allowed_tools": [], "isolation": "standard", "image_digest": "localhost/registry/worker@sha256:aaa", "service_account": "managed-agent-worker", "cpu_limit": "2", "memory_limit": "8Gi", "deadline_seconds": 1800});
+        let runtime = |profile: &str| serde_json::json!({"profile_id": profile, "profile_version": 1, "role": "coding", "deployment_id": format!("qwen-coder-{s}"), "deployment_version": 1, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api"]});
         let stand = serde_json::json!({
-            "profiles": [
-                {"id": "stand-coding-worker", "version": 1, "ready": true, "capabilities": ["mvp"], "allowed_tools": [], "isolation": "standard", "image_digest": "localhost/registry/worker@sha256:aaa", "service_account": "managed-agent-worker", "cpu_limit": "2", "memory_limit": "8Gi", "deadline_seconds": 1800}
-            ],
+            "profiles": [profile(&format!("stand-coding-worker-{s}")), profile(&existing)],
             "deployments": [
-                {"id": "qwen-coder", "version": 1, "provider": "openai-compatible", "model_id": "qwen2.5-coder:1.5b-instruct", "base_url": "http://qwen-ollama.platform-dev.svc:11434/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "platform", "name": "qwen-key", "version": 1}, "ready": true, "max_concurrency": 1}
+                {"id": format!("qwen-coder-{s}"), "version": 1, "provider": "openai-compatible", "model_id": "qwen2.5-coder:1.5b-instruct", "base_url": "http://qwen-ollama.platform-dev.svc:11434/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "kubernetes", "name": "qwen-key", "version": 1}, "ready": true, "max_concurrency": 1}
             ],
-            "runtimes": [
-                {"profile_id": "stand-coding-worker", "profile_version": 1, "role": "coding", "deployment_id": "qwen-coder", "deployment_version": 1, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api"]}
-            ],
+            "runtimes": [runtime(&format!("stand-coding-worker-{s}")), runtime(&existing)],
             "assignments": []
         });
         let post = |body: serde_json::Value| {
@@ -11099,17 +11103,31 @@ rules:
                 let response = app.oneshot(request).await.unwrap();
                 let status = response.status();
                 let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                (status, String::from_utf8_lossy(&bytes).into_owned())
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
             }
         };
-        let (status, message) = post(stand).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
-        assert!(message.contains("stand-coding-worker") && message.contains("register the image"), "the refusal names the profile and what to do: {message}");
-        let held = catalog.list(Some(org.as_uuid()), None).await.unwrap();
-        assert!(held.is_empty(), "a refused import writes nothing, not even the providers before the profile: {held:?}");
-        // A document with no profile in it is not refused for that reason.
-        let (status, message) = post(serde_json::json!({"profiles": [], "deployments": [], "runtimes": [], "assignments": []})).await;
-        assert_eq!(status, StatusCode::OK, "{message}");
+        let (status, summary) = post(stand.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        let list = |name: &str| summary[name].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let (created, skipped) = (list("created"), list("skipped"));
+        assert!(created.iter().any(|c| c.starts_with("deployment/")), "the deployment loads: {summary}");
+        assert!(created.iter().any(|c| c.starts_with("provider/")), "the provider loads: {summary}");
+        assert!(created.iter().any(|c| c.starts_with("runtime/") && c.contains(&existing)), "the runtime of a profile that exists loads: {summary}");
+        assert!(skipped.iter().any(|c| c.starts_with(&format!("profile/stand-coding-worker-{s}")) && c.contains("image digest")), "a profile of the file is reported, with the reason: {summary}");
+        assert!(skipped.iter().any(|c| c.starts_with(&format!("profile/{existing}"))), "even a profile that exists is not written from the digest: {summary}");
+        assert!(skipped.iter().any(|c| c.starts_with("runtime/") && c.contains(&format!("stand-coding-worker-{s}")) && c.contains("not in the catalog")), "a runtime without its profile is reported: {summary}");
+        assert!(!created.iter().chain(list("updated").iter()).any(|c| c.starts_with("profile/")), "nothing about a profile is written by the import: {summary}");
+        let profiles = catalog.list(Some(org.as_uuid()), Some(metadata::CatalogKind::Profile)).await.unwrap();
+        assert_eq!(profiles.len(), 1, "the one profile made by hand, untouched: {profiles:?}");
+        assert_eq!(profiles[0].version, 1);
+        // A second run changes nothing and reports the same skips.
+        let (status, again) = post(stand).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert!(again["created"].as_array().unwrap().is_empty(), "{again}");
+        assert_eq!(again["skipped"].as_array().unwrap().len(), skipped.len(), "{again}");
+        // A document without a profile is as it was.
+        let (status, _) = post(serde_json::json!({"profiles": [], "deployments": [], "runtimes": [], "assignments": []})).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     /// `model-provider-admin` task 5.1 (REQ-MPA-005): a deployment is enabled only
