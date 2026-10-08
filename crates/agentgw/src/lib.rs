@@ -4442,6 +4442,7 @@ pub struct StartProductProcessExecutionParams {
     pub process_slug: String,
     pub idempotency_key: String,
     pub session_id: Option<Uuid>,
+    pub source_conversation_session_id: Option<Uuid>,
     pub source_sha: Option<String>,
     pub instruction: Option<String>,
 }
@@ -13469,15 +13470,19 @@ impl AgentGateway {
             .enforce(&claims, Resource::Repository(repo_id), Action::Write)
             .await
             .map_err(|_| McpError::invalid_request("repository change is not writable", None))?;
-        let started = match (params.session_id, params.source_sha.as_deref(), params.instruction.as_deref()) {
-            (Some(session_id), Some(source_sha), Some(instruction)) => self.spec.start_git_discovery_execution(
+        let started = match (params.session_id, params.source_conversation_session_id, params.source_sha.as_deref(), params.instruction.as_deref()) {
+            (Some(session_id), None, Some(source_sha), Some(instruction)) => self.spec.start_git_discovery_execution(
                 repo_id, params.repository_change_id, &params.process_slug, &params.idempotency_key,
-                session_id, source_sha, instruction, &claims.subject,
+                Some(session_id), None, source_sha, instruction, &claims.subject,
             ).await,
-            (None, None, None) => self.spec.start_product_process_execution(
+            (None, source_session_id, Some(source_sha), Some(instruction)) => self.spec.start_git_discovery_execution(
+                repo_id, params.repository_change_id, &params.process_slug, &params.idempotency_key,
+                None, source_session_id, source_sha, instruction, &claims.subject,
+            ).await,
+            (None, None, None, None) => self.spec.start_product_process_execution(
                 repo_id, params.repository_change_id, &params.process_slug, &params.idempotency_key, &claims.subject,
             ).await,
-            _ => Err(common::Error::InvalidInput("Git Discovery Start needs session_id, source_sha and instruction together".into())),
+            _ => Err(common::Error::InvalidInput("Git Discovery Start needs one source context, source_sha and instruction together".into())),
         };
         let (execution, created) = started.map_err(Self::map_conversation_error)?;
         Ok(Json(serde_json::json!({"execution": execution, "created": created})))

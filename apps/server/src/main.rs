@@ -2398,16 +2398,20 @@ mod tests {
         assert!(mcp_definitions["result"]["structuredContent"]["definitions"][0]["document"]["stages"][0]["agent"].get("profile_version").is_none(),
             "MCP must preserve a current-profile link as unpinned");
 
-        let unresolved_session_key = format!("{change_id}:ai-product-lifecycle:git-discovery-unresolved");
         let sessions = format!("/repos/{}/conversations", repo_id.as_uuid());
-        let (unresolved_session_status, unresolved_session) = post_json_as(&app, Some(&auth), &sessions, serde_json::json!({
-            "mode":"explore", "client_key":unresolved_session_key, "spec_sha":source_sha,
+        let (source_session_status, source_session) = post_json_as(&app, Some(&auth), &sessions, serde_json::json!({
+            "mode":"intent", "title":"Original product discussion", "spec_sha":source_sha,
         })).await;
-        assert_eq!(unresolved_session_status, StatusCode::OK);
+        assert_eq!(source_session_status, StatusCode::OK);
+        state.conversations.append_event(metadata::NewConversationEvent {
+            session_id: Uuid::parse_str(source_session["id"].as_str().unwrap()).unwrap(),
+            client_event_id: "original-latest-message".into(), kind: "message".into(), actor_subject: "alice".into(),
+            payload: serde_json::json!({"text":"Unselected latest message must never become the Explore task."}),
+        }).await.unwrap();
         let endpoint = format!("/repos/{}/changes/{change_id}/product-process-executions", repo_id.as_uuid());
         let unresolved_request = serde_json::json!({
             "process_slug":"ai-product-lifecycle", "idempotency_key":"git-discovery-unresolved",
-            "session_id":unresolved_session["id"], "source_sha":source_sha,
+            "source_conversation_session_id":source_session["id"], "source_sha":source_sha,
             "instruction":"Investigate the pinned Git specification for this change.",
         });
         let (before_execution, before_task, before_outbox): (i64, i64, i64) = sqlx::query_as(
@@ -2420,20 +2424,40 @@ mod tests {
         assert_eq!(unresolved_status, StatusCode::CREATED, "a current-profile Git binding must resolve on a new Start: {unresolved_body}");
         assert_eq!(unresolved_body["resolved_profile_id"], "openai-compatible-explore-worker");
         assert_eq!(unresolved_body["resolved_profile_version"], 44, "Start must pin the current catalog version separately from the Git definition hash");
+        assert_eq!(unresolved_body["source_conversation_session_id"], source_session["id"]);
+        assert_ne!(unresolved_body["conversation_session_id"], source_session["id"], "Discovery must run in a separate Explore session");
+        let (source_session_events, source_mode): (i64, String) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM conversation_event WHERE session_id = $1), mode FROM conversation_session WHERE id = $1",
+        )
+            .bind(Uuid::parse_str(source_session["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!((source_session_events, source_mode.as_str()), (1, "intent"), "starting Discovery must preserve the original dialogue and its mode");
+        let task_description: String = sqlx::query_scalar("SELECT description FROM agent_task WHERE product_process_execution_id = $1")
+            .bind(Uuid::parse_str(unresolved_body["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
+        assert!(task_description.contains("Investigate the pinned Git specification"));
+        assert!(!task_description.contains("Unselected latest message"), "a source message is context, never an implicit task");
         assert!(unresolved_body["definition"]["stages"][0]["agent"].get("profile_version").is_none(), "execution binding must not rewrite its Git definition snapshot");
         assert_eq!(unresolved_body["definition_sha"], definition.source_sha);
         assert_eq!(unresolved_body["content_sha"], definition.content_sha);
         let retry_request = serde_json::json!({
             "process_slug":"ai-product-lifecycle", "idempotency_key":"git-discovery-unresolved",
-            "session_id":unresolved_session["id"], "source_sha":source_sha,
+            "source_conversation_session_id":source_session["id"], "source_sha":source_sha,
             "instruction":"Investigate the pinned Git specification for this change.",
         });
         let (retry_status, retry_body) = post_json_as(&app, Some(&auth), &endpoint, retry_request.clone()).await;
         assert_eq!(retry_status, StatusCode::OK);
         assert_eq!(retry_body["id"], unresolved_body["id"]);
+        let mut different_source_request = retry_request.clone();
+        different_source_request["source_conversation_session_id"] = serde_json::json!(Uuid::new_v4());
+        let (different_source_status, _) = post_json_as(&app, Some(&auth), &endpoint, different_source_request).await;
+        assert_eq!(different_source_status, StatusCode::CONFLICT, "an idempotency key cannot be rebound to another source dialogue");
+        let mut different_session_flow = retry_request.clone();
+        different_session_flow.as_object_mut().unwrap().remove("source_conversation_session_id");
+        different_session_flow["session_id"] = unresolved_body["conversation_session_id"].clone();
+        let (different_session_status, _) = post_json_as(&app, Some(&auth), &endpoint, different_session_flow).await;
+        assert_eq!(different_session_status, StatusCode::CONFLICT, "an internally prepared session cannot be rebound as caller-prepared context");
         let mcp_retry = mcp_call_tool(&app, &mcp_session, Some(&mcp_bearer), "start_product_process_execution", serde_json::json!({
             "repo_id": repo_id.as_uuid(), "repository_change_id": change_id, "process_slug": "ai-product-lifecycle",
-            "idempotency_key": "git-discovery-unresolved", "session_id": unresolved_session["id"],
+            "idempotency_key": "git-discovery-unresolved", "source_conversation_session_id": source_session["id"],
             "source_sha": source_sha, "instruction": "Investigate the pinned Git specification for this change.",
         })).await;
         assert_eq!(mcp_retry["result"]["structuredContent"]["execution"]["id"], unresolved_body["id"], "MCP retry must return the same REST-created execution");
@@ -2447,24 +2471,24 @@ mod tests {
         assert_eq!(after_update_status, StatusCode::OK);
         assert_eq!(after_update_retry["id"], unresolved_body["id"]);
         assert_eq!(after_update_retry["resolved_profile_version"], 44, "retry must return the original pin without resolving against the newer catalog");
-        let (_, next_session) = post_json_as(&app, Some(&auth), &sessions, serde_json::json!({
-            "mode":"explore", "client_key":format!("{change_id}:ai-product-lifecycle:git-discovery-next-version"), "spec_sha":source_sha,
-        })).await;
         let next_start = mcp_call_tool(&app, &mcp_session, Some(&mcp_bearer), "start_product_process_execution", serde_json::json!({
             "repo_id": repo_id.as_uuid(), "repository_change_id": change_id, "process_slug": "ai-product-lifecycle",
-            "idempotency_key": "git-discovery-next-version", "session_id": next_session["id"],
+            "idempotency_key": "git-discovery-next-version",
             "source_sha": source_sha, "instruction": "Investigate the pinned Git specification for this change.",
         })).await;
         assert_eq!(next_start["result"]["structuredContent"]["created"], true, "a new MCP key resolves the catalog again");
         assert_eq!(next_start["result"]["structuredContent"]["execution"]["resolved_profile_version"], 45);
-        let (after_execution, after_task, after_outbox): (i64, i64, i64) = sqlx::query_as(
+        let (after_execution, after_task, after_outbox, working_sessions): (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM product_process_execution WHERE repo_id = $1 AND idempotency_key = 'git-discovery-unresolved'), \
                     (SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'), \
                     (SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND payload->>'task_id' IN \
-                       (SELECT id::text FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'))",
-        ).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+                       (SELECT id::text FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem')), \
+                    (SELECT count(*) FROM conversation_session WHERE repo_id = $1 AND client_key = $2)",
+        ).bind(repo_id.as_uuid()).bind(format!("{change_id}:ai-product-lifecycle:git-discovery-unresolved"))
+            .fetch_one(&state.db_pool).await.unwrap();
         assert_eq!((after_execution, after_task, after_outbox), (before_execution + 1, before_task + 2, before_outbox + 2),
             "the first Start and the later new-key Start must each create one execution, Explore task, and outbox event");
+        assert_eq!(working_sessions, 1, "REST and MCP retries must reuse the one transactionally prepared Explore session");
 
         std::fs::write(work.path().join("openspec/processes/ai-product-lifecycle.yaml"), &pinned_process).unwrap();
         run_git(&["add", "-A"], &work_path).await;

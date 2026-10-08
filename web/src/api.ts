@@ -3015,6 +3015,8 @@ export interface ProductProcessExecution {
   created_at: string;
   git_source_sha: string | null;
   git_change_slug: string | null;
+  conversation_session_id: string | null;
+  source_conversation_session_id: string | null;
   explore_task_id: string | null;
   resolved_profile_id: string | null;
   resolved_profile_version: number | null;
@@ -3097,7 +3099,7 @@ export async function startProductProcessExecution(
   changeId: string,
   processSlug: string,
   idempotencyKey: string,
-  gitDiscovery?: { session_id: string; source_sha: string; instruction: string },
+  gitDiscovery?: { session_id?: string; source_conversation_session_id?: string; source_sha: string; instruction: string },
 ): Promise<ProductProcessExecution> {
   const res = await apiMutate(`/repos/${repoId}/changes/${changeId}/product-process-executions`, "POST", {
     process_slug: processSlug,
