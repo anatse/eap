@@ -1,0 +1,52 @@
+# The stand's own image registry (`agent-images-and-run-journal` D3, REQ-ARI-002): a plain OCI `distribution` registry, so the images of the
+# stand (the validation image, the worker images) are pulled from a registry like in production instead of being imported into the node's
+# containerd. It is an ordinary registry of the stand's organization in the model catalog; no code knows its address.
+#
+# The address is a setting of the stand: the port below (`REGISTRY_HTTP_ADDR`) and the host in `demo/stand-registry.env`. The registry
+# runs on the host network like the rest of the dev stack, so the node's containerd reaches it as `localhost:5000` -- containerd treats
+# `localhost` as a registry that may speak plain HTTP, so no node configuration is needed on this single-node cluster. A cluster with
+# more nodes, or a registry on another host, needs `hosts.toml` on each node: see docs/ru/manual/13-devops-and-deployment.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: registry
+  namespace: platform-dev
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: registry
+  template:
+    metadata:
+      labels:
+        app: registry
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: registry
+          image: docker.io/library/registry:2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: REGISTRY_HTTP_ADDR
+              value: "0.0.0.0:5000"
+            - name: REGISTRY_STORAGE_DELETE_ENABLED
+              value: "true"
+          ports:
+            - containerPort: 5000
+          readinessProbe:
+            httpGet:
+              path: /v2/
+              port: 5000
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/registry
+      volumes:
+        - name: data
+          hostPath:
+            path: /var/lib/platform-dev-stack/registry-data
+            type: DirectoryOrCreate
