@@ -65,8 +65,11 @@ change самодостаточен. Порядок фиксируется в д
 | `model-catalog-lifecycle` | 4 | архив `model-catalog-cleanup` (REQ-MCC-001…004) |
 | `agent-run-liveness` | 2 | архив `stale-created-runs` (REQ-SCR-001…002) |
 | `repository-build-tasks` | 6 | архив `repository-native-build-tasks` (REQ-RBT-001…006) |
+| `agent-runtime-images` | 7 | архив `agent-images-and-run-journal` (REQ-ARI-001…007) |
+| `agent-run-journal` | 7 | архив `agent-images-and-run-journal` (REQ-ARJ-001…006, 009) |
+| `agent-task-history` | 2 | архив `agent-images-and-run-journal` (REQ-ATH-001…002) |
 
-Всего 91 требование. Проверяется разбором собственным парсером платформы:
+Всего 123 требования в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
@@ -332,9 +335,9 @@ resolved-набором; нет Basic/token-аутентификации к са
 
 ### Образы агентов и детальный журнал managed-запуска (2026-10-08)
 
-Change [`agent-images-and-run-journal`](changes/agent-images-and-run-journal/proposal.md), постановка.
-Новые capability `agent-runtime-images` (REQ-ARI-001…007) и `agent-run-journal` (REQ-ARJ-001…006, 009) и `agent-task-history` (REQ-ATH-001…002).
+Change `agent-images-and-run-journal` заархивирован 2026-10-08 ([`archive/2026-10-08-agent-images-and-run-journal`](changes/archive/2026-10-08-agent-images-and-run-journal/proposal.md)); доказательство живого прогона — `evidence/3.1-live-run-2026-10-08.md` там же.
+Принятые capability `agent-runtime-images` (REQ-ARI-001…007), `agent-run-journal` (REQ-ARJ-001…006, 009) и `agent-task-history` (REQ-ATH-001…002).
 Пользователь 2026-10-08 выбрал: образ собирает и пушит в registry сам пользователь, платформа только
 регистрирует ссылку с digest и проверяет её (I1); журнал пишет полные тексты раундов с маскированием
 секретов (J1); свой registry в `demo/`, адрес не зашит, registry — сущности каталога организации, их много, с настраиваемым поиском образов (D3, D3a, D3b); обязателен стековый
-тег задачи — по словарю стековых тегов организации (D5); история ведётся не только в run, но и в задаче: история задачи (события управления, пишутся всегда) и раскрываемый из неё детальный журнал run, который включается и выключается (D14–D16, вариант B). См. [design.md](changes/agent-images-and-run-journal/design.md).
+тег задачи — по словарю стековых тегов организации (D5); история ведётся не только в run, но и в задаче: история задачи (события управления, пишутся всегда) и раскрываемый из неё детальный журнал run, который включается и выключается (D14–D16, вариант B). См. [design.md](changes/archive/2026-10-08-agent-images-and-run-journal/design.md). Решение D17 (профиль без образа не работает) и список открытых вопросов — в конце design.md. Не построено и вынесено за пределы change'а: pull secret для Job'а из учётных данных registry (платформенная задача `c2430106-8484-4bd0-9ab9-61b5c930aeb3`; последнее предложение прежней REQ-ARI-006 из принятой правды убрано), Bearer-аутентификация registry, организационная область slug registry и образа.
