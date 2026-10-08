@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { RunJournal } from "@/components/RunJournal";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
@@ -539,6 +540,7 @@ function RunDetail({
         <div className="mt-1 text-muted-foreground">{t("agent_activity_page.usage_external_note")}</div>
         {run.usage_source && <div className="mt-1 text-muted-foreground">{t("agent_activity_page.usage_source", { source: run.usage_source })}</div>}
       </div>
+      <RunJournal repoId={repoId} run={run} />
       {run.context_pack_id && (
         <div className="mt-3 rounded-md border border-primary/20 bg-primary/5 p-2 text-xs">
           <div className="font-medium">{t("agent_activity_page.context_pack")}</div>

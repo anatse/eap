@@ -617,6 +617,11 @@ export interface AgentRunInfo {
   usage_source?: string;
   outcome?: string;
   summary?: string;
+  /// REQ-ARJ-001: a detailed journal was written for this run (the organization's setting when the run was created).
+  journal_enabled?: boolean;
+  /// REQ-ARJ-006: the worker could not record some entries; the journal is missing them from `journal_first_missing_seq`.
+  journal_incomplete?: boolean;
+  journal_first_missing_seq?: number | null;
   created_at: string;
   updated_at: string;
   /// `agent-work-continuity` task 2.7 (REQ-AWC-009): the concrete external
@@ -2234,6 +2239,29 @@ export async function getChangeView(repoId: string, changeId: string): Promise<C
 /// Evidence endpoints used to render one human-readable Agent Run timeline.
 /// They are read-only and repository-scoped by the server, just like the run
 /// list itself.
+/// `GET /repos/{id}/agent-runs/{run}/journal` (REQ-ARJ-005): one page of the detailed journal of a managed run, with the rights to read the run.
+export interface AgentRunJournalEntry {
+  seq: number;
+  kind: "model_request" | "model_response" | "tool_call" | "note";
+  round: number | null;
+  recorded_at: string;
+  truncated: boolean;
+  original_size_bytes: number;
+  body: unknown;
+  error: string | null;
+}
+
+export interface AgentRunJournalPage {
+  run: { enabled: boolean; incomplete: boolean; first_missing_seq: number | null };
+  entries: AgentRunJournalEntry[];
+  next_after_seq: number | null;
+}
+
+export async function getAgentRunJournal(repoId: string, runId: string, afterSeq = 0, limit = 50): Promise<AgentRunJournalPage> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/journal?after_seq=${afterSeq}&limit=${limit}`), "GET agent run journal");
+  return (await res.json()) as AgentRunJournalPage;
+}
+
 export async function listAgentRunFeedback(repoId: string, runId: string): Promise<AgentRunFeedbackEvent[]> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/feedback`), "GET agent run feedback");
   return (await res.json()) as AgentRunFeedbackEvent[];

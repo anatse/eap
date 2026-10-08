@@ -1526,6 +1526,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-runs/{run_id}/advisor-consultations", post(agent_runs::take_advisor_consultation_handler))
         .route("/repos/{id}/agent-runs/{run_id}/events", post(agent_runs::record_run_event))
         .route("/repos/{id}/agent-runs/{run_id}/journal-state", put(agent_run_journal::put_gap))
+        .route("/repos/{id}/agent-runs/{run_id}/journal", get(agent_run_journal::get_journal))
         .route("/repos/{id}/agent-runs/{run_id}/journal/{seq}", put(agent_run_journal::put_entry).layer(axum::extract::DefaultBodyLimit::max(agent_run_journal::MAX_REQUEST_BYTES)))
         .route("/repos/{id}/agent-runs/{run_id}/usage", post(agent_runs::record_deployment_usage))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
@@ -3747,6 +3748,7 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/transition", body: Some(r#"{"status":"running"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/advisor-consultations", body: Some(r#"{"purpose":"plan"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/events", body: Some(r#"{"event":"started","data":{}}"#) },
+        RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/journal", body: None },
         RouteSpec { method: "PUT", path: "/repos/{id}/agent-runs/{run_id}/journal-state", body: Some(r#"{"first_missing_seq":1}"#) },
         RouteSpec { method: "PUT", path: "/repos/{id}/agent-runs/{run_id}/journal/{seq}", body: Some(r#"{"kind":"note","body":{}}"#) },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
@@ -10122,6 +10124,108 @@ rules:
         sqlx::query("UPDATE agent_run SET status = 'completed', finished_at = now() WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
         let (status, _) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 5), serde_json::json!({"kind": "note", "body": {}})).await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    /// agent-images-and-run-journal 2.4 (REQ-ARJ-005): the journal is read page by page, by REST and by the MCP tool, with the rights to read the
+    /// run -- the same answer for each caller as reading the run itself gives in the same channel, so neither channel is the soft one. A page
+    /// ends where `next_after_seq` says and no entry is lost or repeated between pages; an object that changed in the store is not shown as
+    /// the entry.
+    #[tokio::test]
+    async fn the_journal_is_read_page_by_page_with_the_rights_of_reading_the_run_in_both_channels() {
+        let fixture = proposal_fixture(false).await;
+        let (pool, state) = (fixture.pool.clone(), fixture.state.clone());
+        let repo = fixture.repo_id.as_uuid();
+        let org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1").bind(repo).fetch_one(&pool).await.unwrap();
+        let off_run = fixture.run_id;
+        state.organizations.set_journal_settings(common::OrgId::new(org_id), metadata::AgentRunJournalSettings { enabled: true, retention_days: 30 }).await.unwrap();
+        let session = mcp_initialize(&fixture.app).await;
+        let created = mcp_call_tool(&fixture.app, &session, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "journal-read-test"})).await;
+        let run = created["result"]["structuredContent"].clone();
+        let run_id: Uuid = run["id"].as_str().unwrap().parse().unwrap();
+        let grant_token = run["grant_token"].as_str().unwrap().to_owned();
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let grant = basic(&grant_token);
+
+        // Five entries, the third one over the limit; one of them carries a recognisable marker.
+        for seq in 1..=5 {
+            let body = if seq == 3 { serde_json::json!({"text": "y".repeat(1_500_000)}) } else { serde_json::json!({"text": format!("entry {seq}")}) };
+            let kind = ["model_request", "model_response", "tool_call", "note", "note"][seq as usize - 1];
+            let (status, put) = put_json_as(&fixture.app, Some(&grant), &format!("/repos/{repo}/agent-runs/{run_id}/journal/{seq}"), serde_json::json!({"kind": kind, "round": 1, "body": body})).await;
+            assert_eq!(status, StatusCode::OK, "{put}");
+        }
+
+        // A reader of the repository: the PAT of the fixture's subject (an owner), by REST and by MCP.
+        let owner_token = auth::pat::create(&pool, &fixture.subject, "reader", None).await.unwrap().token;
+        let owner_rest = basic(&owner_token);
+        let owner_mcp = format!("Bearer {owner_token}");
+        let journal = |run: Uuid, query: &str| format!("/repos/{repo}/agent-runs/{run}/journal{query}");
+
+        // Pages of two follow each other to the end: every seq once, in order, the cut entry marked, nothing between pages lost.
+        let mut seen = Vec::new();
+        let mut after = 0;
+        let mut pages = 0;
+        loop {
+            let (status, page) = get_json_as(&fixture.app, Some(&owner_rest), &journal(run_id, &format!("?after_seq={after}&limit=2"))).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            pages += 1;
+            for entry in page["entries"].as_array().unwrap() {
+                seen.push((entry["seq"].as_i64().unwrap(), entry["kind"].as_str().unwrap().to_owned(), entry["truncated"].as_bool().unwrap()));
+            }
+            assert_eq!(page["run"], serde_json::json!({"enabled": true, "incomplete": false, "first_missing_seq": null}));
+            match page["next_after_seq"].as_i64() {
+                Some(next) => after = next as i32,
+                None => break,
+            }
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(seen.iter().map(|(seq, _, _)| *seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+        assert_eq!(seen.iter().map(|(_, kind, _)| kind.as_str()).collect::<Vec<_>>(), ["model_request", "model_response", "tool_call", "note", "note"]);
+        assert_eq!(seen.iter().map(|(_, _, truncated)| *truncated).collect::<Vec<_>>(), [false, false, true, false, false]);
+        let (_, first) = get_json_as(&fixture.app, Some(&owner_rest), &journal(run_id, "?limit=1")).await;
+        assert_eq!(first["entries"][0]["body"], serde_json::json!({"text": "entry 1"}), "the body of the entry, not its envelope");
+        assert!(first["next_after_seq"].is_number());
+
+        // The same page through the MCP tool.
+        let sid = mcp_initialize(&fixture.app).await;
+        let mcp_page = output(&mcp_call_tool(&fixture.app, &sid, Some(&owner_mcp), "get_agent_run_journal", serde_json::json!({"repo_id": repo, "run_id": run_id, "after_seq": 3, "limit": 5})).await);
+        assert_eq!(mcp_page["entries"].as_array().unwrap().iter().map(|e| e["seq"].as_i64().unwrap()).collect::<Vec<_>>(), [4, 5]);
+        assert!(mcp_page["next_after_seq"].is_null());
+
+        // Who may read: for each caller and each run, the journal answers as reading the run does, in each channel.
+        let stranger_token = auth::pat::create(&pool, "somebody-else", "stranger", None).await.unwrap().token;
+        let callers = [("owner", owner_rest.clone(), owner_mcp.clone()), ("stranger", basic(&stranger_token), format!("Bearer {stranger_token}")), ("anonymous", String::new(), String::new())];
+        let mut matrix = Vec::new();
+        for (who, rest, mcp) in &callers {
+            let auth_header = (!rest.is_empty()).then_some(rest.as_str());
+            let mcp_header = (!mcp.is_empty()).then_some(mcp.as_str());
+            for target in [run_id, off_run, Uuid::new_v4()] {
+                let (run_status, _) = get_json_as(&fixture.app, auth_header, &format!("/repos/{repo}/agent-runs/{target}")).await;
+                let (journal_status, _) = get_json_as(&fixture.app, auth_header, &journal(target, "")).await;
+                assert_eq!(journal_status, run_status, "REST: {who} reading the journal of {target} must get what reading the run gets");
+                let sid = mcp_initialize(&fixture.app).await;
+                let run_answer = mcp_call_tool(&fixture.app, &sid, mcp_header, "get_agent_run", serde_json::json!({"repo_id": repo, "run_id": target})).await;
+                let journal_answer = mcp_call_tool(&fixture.app, &sid, mcp_header, "get_agent_run_journal", serde_json::json!({"repo_id": repo, "run_id": target})).await;
+                let denied = |answer: &serde_json::Value| answer["error"].is_object() || answer["result"]["isError"] == serde_json::json!(true);
+                assert_eq!(denied(&journal_answer), denied(&run_answer), "MCP: {who} reading the journal of {target}: {journal_answer} vs the run: {run_answer}");
+                matrix.push((*who, target == run_id, run_status.as_u16(), denied(&journal_answer)));
+            }
+        }
+        assert!(matrix.contains(&("owner", true, 200, false)), "{matrix:?}");
+        assert!(matrix.iter().filter(|(who, ..)| *who == "stranger").all(|(_, _, status, mcp_denied)| *status != 200 && *mcp_denied), "a stranger reads no journal in either channel: {matrix:?}");
+        assert!(matrix.iter().filter(|(who, ..)| *who == "anonymous").all(|(_, _, status, mcp_denied)| *status == 401 && *mcp_denied), "{matrix:?}");
+
+        // A run created before the journal was on has an empty journal and says it is off.
+        let (status, empty) = get_json_as(&fixture.app, Some(&owner_rest), &journal(off_run, "")).await;
+        assert_eq!((status, empty["entries"].as_array().map(Vec::len), empty["run"]["enabled"].clone()), (StatusCode::OK, Some(0), serde_json::json!(false)), "{empty}");
+
+        // An object that changed in the store is not shown as the entry it was.
+        let key: String = sqlx::query_scalar("SELECT blob_key FROM agent_run_journal_entry WHERE run_id = $1 AND seq = 2").bind(run_id).fetch_one(&pool).await.unwrap();
+        let tampered: std::io::Result<bytes::Bytes> = Ok(bytes::Bytes::from_static(br#"{"kind":"model_response","round":1,"body":{"text":"FORGED"}}"#));
+        state.blob_store.put_stream(&key, Box::pin(futures::stream::iter(vec![tampered]))).await.unwrap();
+        let (_, after_tamper) = get_json_as(&fixture.app, Some(&owner_rest), &journal(run_id, "?after_seq=1&limit=1")).await;
+        let entry = &after_tamper["entries"][0];
+        assert!(entry["body"].is_null() && entry["error"].as_str().is_some_and(|e| e.contains("read back")), "{entry}");
+        assert!(!after_tamper.to_string().contains("FORGED"));
     }
 
     /// agent-run-journal 2.1 (REQ-ARJ-001): the journal setting is off by default with 30 days of retention, any member reads it,

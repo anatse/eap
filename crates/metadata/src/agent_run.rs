@@ -152,6 +152,21 @@ pub struct AgentRun {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One row of the journal index of a run (`agent_run_journal_entry`): what an entry is and where its body is. The body is in the object
+/// store under `blob_key`; `content_sha256` and `size_bytes` are those of the stored object, so a reader can refuse one that changed.
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
+pub struct JournalEntryRow {
+    pub seq: i32,
+    pub kind: String,
+    pub round: Option<i32>,
+    pub recorded_at: DateTime<Utc>,
+    pub size_bytes: i32,
+    pub original_size_bytes: i32,
+    pub truncated: bool,
+    pub content_sha256: String,
+    pub blob_key: String,
+}
+
 /// The classes of REQ-ACI-011, the only ones a failure may carry. The database repeats the list in a
 /// `CHECK`, so the two cannot drift apart unnoticed (a test inserts outside the list).
 pub const FAILURE_CLASSES: [&str; 11] = [
@@ -318,6 +333,8 @@ pub trait AgentRunRepository: Send + Sync {
     async fn set_context_pack_id(&self, id: Uuid, subject: &str, context_pack_id: Uuid) -> Result<AgentRun>;
     async fn get(&self, id: Uuid) -> Result<AgentRun>;
     async fn list_for_repo(&self, repo_id: RepoId, limit: i64) -> Result<Vec<AgentRun>>;
+    /// The journal index of a run after `after_seq`, oldest first, at most `limit` rows (REQ-ARJ-005).
+    async fn journal_entries(&self, run_id: Uuid, after_seq: i32, limit: i64) -> Result<Vec<JournalEntryRow>>;
     /// `usage`'s own fields `COALESCE` onto the run the same way
     /// `summary`/`outcome` already do -- a later transition that doesn't
     /// report usage must not erase an earlier one that did, since final
@@ -557,6 +574,19 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
         row_to_run(row.ok_or_else(|| Error::NotFound(format!("agent run {id}")))?)
+    }
+
+    async fn journal_entries(&self, run_id: Uuid, after_seq: i32, limit: i64) -> Result<Vec<JournalEntryRow>> {
+        sqlx::query_as(
+            "SELECT seq, kind, round, recorded_at, size_bytes, original_size_bytes, truncated, content_sha256, blob_key
+               FROM agent_run_journal_entry WHERE run_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+        )
+        .bind(run_id)
+        .bind(after_seq.max(0))
+        .bind(limit.clamp(1, 1000))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))
     }
 
     async fn list_for_repo(&self, repo_id: RepoId, limit: i64) -> Result<Vec<AgentRun>> {

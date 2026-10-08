@@ -166,6 +166,7 @@
 //! attempted in this one). All named as follow-up in
 //! `tasks/phase-7-context.md`, not claimed done here.
 
+pub mod journal_read;
 pub mod edit_scope;
 mod jenkins_runner;
 pub mod tool_skills;
@@ -6615,6 +6616,11 @@ pub struct AgentRunOutput {
     pub usage_source: Option<String>,
     pub outcome: Option<String>,
     pub summary: Option<String>,
+    /// A detailed journal was written for this run (the setting when it was created); read it with `get_agent_run_journal`.
+    pub journal_enabled: bool,
+    /// The worker could not record some entries; the journal is missing them from `journal_first_missing_seq`.
+    pub journal_incomplete: bool,
+    pub journal_first_missing_seq: Option<i32>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     /// The immutable deterministic policy result created with this run.
@@ -6693,6 +6699,18 @@ pub struct ListAgentRunsOutput {
 pub struct GetAgentRunParams {
     pub repo_id: Uuid,
     pub run_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetAgentRunJournalParams {
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    /// Return entries after this `seq` (0 or absent: from the start). Use the previous page's `next_after_seq`.
+    #[serde(default)]
+    pub after_seq: Option<i32>,
+    /// At most this many entries (default 50, at most 200); a page of large entries may end earlier.
+    #[serde(default)]
+    pub limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -7729,6 +7747,8 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     // Read-only, not needed by any run yet. Add to `AGENT_RUN_TOOLS` when a
     // profile actually needs one.
     "get_blame", "list_replies", "list_tasks", "list_task_blocked", "list_task_blockers",
+    // The journal holds the prompts and answers of a run: for people and analysts, not for a worker's own use.
+    "get_agent_run_journal",
     "list_conversation_events",
     "list_product_process_definitions",
 ];
@@ -7925,7 +7945,7 @@ impl From<AgentRun> for AgentRunOutput {
             started_at: run.started_at, finished_at: run.finished_at,
             input_tokens: run.input_tokens, output_tokens: run.output_tokens,
             reported_cost_micros: run.reported_cost_micros, usage_source: run.usage_source,
-            outcome: run.outcome, summary: run.summary, created_at: run.created_at,
+            outcome: run.outcome, summary: run.summary, journal_enabled: run.journal_enabled, journal_incomplete: run.journal_first_missing_seq.is_some(), journal_first_missing_seq: run.journal_first_missing_seq, created_at: run.created_at,
             updated_at: run.updated_at, policy_decision_id: None, risk_class: None,
             grant_token: None,
             timeline: Vec::new(),
@@ -12192,6 +12212,28 @@ impl AgentGateway {
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
         Ok(Json(self.agent_run_output(run).await?))
+    }
+
+    #[tool(name = "get_agent_run_journal", description = "Read the detailed journal of one managed run page by page: the messages sent to the model, its answers, and each tool call with its arguments and result, secrets masked. Readable with the rights to read the run")]
+    async fn get_agent_run_journal(
+        &self,
+        Parameters(params): Parameters<GetAgentRunJournalParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<journal_read::JournalPage>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        // The same checks as reading the run itself (`get_agent_run` above): read access to the repository, the run in that repository,
+        // and a grant bound to one run reads only that run.
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_agent_run_journal", path: None, resource_ref: "" }).await?;
+        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
+        if run.repo_id != repo_id {
+            return Err(McpError::invalid_request("agent run is not in this repository", None));
+        }
+        Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
+        let page = journal_read::read_page(&self.agent_runs, &self.blob_store, &run, params.after_seq, params.limit)
+            .await
+            .map_err(Self::map_agent_run_error)?;
+        Ok(Json(page))
     }
 
     #[tool(name = "transition_agent_run", description = "Advance an agent execution lifecycle and revoke its child grant when it finishes")]

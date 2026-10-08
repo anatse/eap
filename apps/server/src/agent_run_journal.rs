@@ -7,7 +7,7 @@ use crate::agent_runs::{authorize, get_owned};
 use crate::state::AppState;
 use auth::authz::Action;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -265,6 +265,37 @@ pub async fn put_entry(
             let _ = state.blob_store.delete(&key).await;
             error_response(Error::Other(error.to_string()))
         }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct JournalQuery {
+    #[serde(default)]
+    after_seq: Option<i32>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// `GET /repos/{id}/agent-runs/{run_id}/journal?after_seq&limit` -- a page of the run's journal (REQ-ARJ-005), with the rights to read the run:
+/// the same check as `GET .../agent-runs/{run_id}` (read access to the repository, the run in that repository). The MCP tool
+/// `get_agent_run_journal` makes the same decision through its own `get_agent_run` checks, and a test holds the two to each other.
+pub async fn get_journal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<JournalQuery>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    let run = match get_owned(&state, repo_id, run_id).await {
+        Ok(run) => run,
+        Err(error) => return error_response(error),
+    };
+    match agentgw::journal_read::read_page(&state.agent_runs, &state.blob_store, &run, query.after_seq, query.limit).await {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => error_response(error),
     }
 }
 
