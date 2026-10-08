@@ -3525,7 +3525,7 @@ export async function askExplorer(repoId: string, sessionId: string, clientEvent
 
 // ---- model-provider-admin: providers, model deployments, runtimes ----------
 
-export type CatalogKind = "provider" | "deployment" | "runtime" | "profile" | "assignment" | "skillset";
+export type CatalogKind = "provider" | "deployment" | "runtime" | "profile" | "assignment" | "skillset" | "image" | "registry";
 
 export interface CatalogEntity {
   id: string;
@@ -3609,6 +3609,69 @@ export async function deleteCatalogEntity(id: string): Promise<CatalogEntity> {
 export async function listCatalogHistory(id: string): Promise<CatalogEntity[]> {
   const res = await expectOk(await apiFetch(`/model-catalog/${id}/history`), "GET model catalog history");
   return (await res.json()) as CatalogEntity[];
+}
+
+// ---- agent-runtime-images: registries, images, the stack dictionary -----------
+
+/// `GET /orgs/{id}/agent-images`: the images of the organization, readable by any member (the picker a profile is made from).
+export async function listAgentImages(orgId: string): Promise<CatalogEntity[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/agent-images`), "GET agent images");
+  return (await res.json()) as CatalogEntity[];
+}
+
+export interface DiscoveredRepository {
+  name: string;
+  tags: string[];
+  tags_truncated: boolean;
+  error?: string;
+}
+
+export interface DiscoverResult {
+  registry: string;
+  source: "catalog" | "names";
+  repositories: DiscoveredRepository[];
+  truncated: boolean;
+  limits: { max_repositories: number; max_tags: number };
+}
+
+/// `GET /model-catalog/{id}/discover`: a live search of a registry with the filters it carries. Nothing is stored.
+export async function discoverImages(registryId: string): Promise<DiscoverResult> {
+  const res = await expectOk(await apiFetch(`/model-catalog/${registryId}/discover`), "GET registry discovery");
+  return (await res.json()) as DiscoverResult;
+}
+
+export interface RegisterImageRequest {
+  registry: string;
+  repository: string;
+  tag: string;
+  slug: string;
+  display_name: string;
+  description?: string;
+  stack_tags: string[];
+  tags: string[];
+  roles: string[];
+}
+
+/// `POST /orgs/{id}/agent-images/register`: the server resolves the chosen tag to a digest and registers THAT digest.
+export async function registerImage(orgId: string, request: RegisterImageRequest): Promise<CatalogEntity> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/agent-images/register`, "POST", request), "POST register agent image");
+  return (await res.json()) as CatalogEntity;
+}
+
+/// `POST /model-catalog/{id}/verify-image`: asks the registry again whether it still has the image.
+export async function verifyImage(id: string): Promise<CatalogEntity> {
+  const res = await expectOk(await apiMutate(`/model-catalog/${id}/verify-image`, "POST", {}), "POST verify agent image");
+  return (await res.json()) as CatalogEntity;
+}
+
+export async function getStackTags(orgId: string): Promise<string[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/stack-tags`), "GET stack tags");
+  return ((await res.json()) as { tags: string[] }).tags;
+}
+
+export async function putStackTags(orgId: string, tags: string[]): Promise<string[]> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/stack-tags`, "PUT", { tags }), "PUT stack tags");
+  return ((await res.json()) as { tags: string[] }).tags;
 }
 
 export async function listCatalogSecrets(orgId: string): Promise<CatalogSecretRef[]> {
