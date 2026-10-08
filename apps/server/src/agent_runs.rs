@@ -1564,3 +1564,20 @@ pub async fn put_journal_settings(State(state): State<AppState>, headers: Header
     crate::model_catalog::record(&state, org_id, None, "agent_run_journal_changed", &claims.subject).await;
     Ok(Json(settings))
 }
+
+/// `DELETE /orgs/{id}/agent-run-journal/entries` -- "Delete journals" (REQ-ARJ-004): every journal entry of every run of the organization,
+/// bodies and index rows; the runs stay. `Admin` on the organization, and a person: an agent does not delete the record of what agents did.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn delete_journals(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>) -> Result<Json<serde_json::Value>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let claims = crate::model_catalog::require_admin(&state, claims, org_id, None).await?;
+    if token_kind(&state, &headers).await == "agent" {
+        return Err((StatusCode::FORBIDDEN, "only a person may delete run journals").into_response());
+    }
+    let deleted = crate::agent_run_journal_retention::purge_organization(&state.db_pool, &state.blob_store, org_id)
+        .await
+        .map_err(|error| crate::model_catalog::error_response(Error::Other(error.to_string())))?;
+    crate::model_catalog::record(&state, org_id, None, "agent_run_journals_deleted", &claims.subject).await;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}

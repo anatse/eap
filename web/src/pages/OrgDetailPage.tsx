@@ -5,6 +5,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import { getOrg, type OrgSummary } from "@/api";
 import { OrgBranchProtectionDefaultsPanel } from "@/components/OrgBranchProtectionDefaultsPanel";
 import { OrgReposPanel } from "@/components/OrgReposPanel";
+import { OrgRunJournalPanel } from "@/components/OrgRunJournalPanel";
 import { ProjectPanel } from "@/components/ProjectPanel";
 import { RoleBindingsPanel } from "@/components/RoleBindingsPanel";
 import { SystemRepositoriesPanel } from "@/components/SystemRepositoriesPanel";
@@ -108,6 +109,8 @@ export function OrgDetailPage() {
           <OrgBranchProtectionDefaultsPanel orgId={org.id} />
           <Separator />
           <TaskReferencePatternsPanel orgId={org.id} />
+          <Separator />
+          <OrgRunJournalPanel orgId={org.id} />
           <Separator />
           <OrgReposPanel orgId={org.id} />
         </Card>

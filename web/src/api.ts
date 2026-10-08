@@ -2262,6 +2262,28 @@ export async function getAgentRunJournal(repoId: string, runId: string, afterSeq
   return (await res.json()) as AgentRunJournalPage;
 }
 
+/// REQ-ARJ-001 / REQ-ARJ-004: the organization's detailed run journal -- on or off, how many days it is kept, and "delete journals".
+export interface RunJournalSettings {
+  enabled: boolean;
+  retention_days: number;
+}
+
+export async function getRunJournalSettings(orgId: string): Promise<RunJournalSettings> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/agent-run-journal`), "GET run journal settings");
+  return (await res.json()) as RunJournalSettings;
+}
+
+export async function putRunJournalSettings(orgId: string, settings: RunJournalSettings): Promise<RunJournalSettings> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/agent-run-journal`, "PUT", settings), "PUT run journal settings");
+  return (await res.json()) as RunJournalSettings;
+}
+
+/// Removes every journal entry of every run of the organization, bodies and index; the runs stay. Returns how many entries went.
+export async function deleteRunJournals(orgId: string): Promise<number> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/agent-run-journal/entries`, "DELETE"), "DELETE run journals");
+  return ((await res.json()) as { deleted: number }).deleted;
+}
+
 export async function listAgentRunFeedback(repoId: string, runId: string): Promise<AgentRunFeedbackEvent[]> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/feedback`), "GET agent run feedback");
   return (await res.json()) as AgentRunFeedbackEvent[];
