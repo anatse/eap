@@ -468,7 +468,7 @@ impl Worker {
     /// MCP tools, then answer with the sources those tools returned. No
     /// checkout, no local tools, no commit, no merge request -- the worker
     /// has nothing to write with, so a prompt cannot talk it into writing.
-    pub(super) async fn run_explore(mut self) -> Result<()> {
+    pub(super) async fn run_explore(&mut self) -> Result<()> {
         self.emit(HarnessEvent::Started {
             model: self.config.model_id.clone(),
             workspace: "(none: explore is read-only)".into(),
@@ -744,6 +744,8 @@ impl Worker {
             let mut repeated_a_call = false;
             for mut call in turn.tool_calls {
                 tool_calls += 1;
+                let tool_started = std::time::Instant::now();
+                let asked_arguments = call.arguments.clone();
                 if let Some(canonical) = canonical_offered_tool_name(&call.name, &offered) {
                     call.name = canonical.to_owned();
                 }
@@ -800,6 +802,8 @@ impl Worker {
                     .as_ref()
                     .map(|value| extract_explore_sources(&call.name, &arguments, value))
                     .unwrap_or_default();
+                let failure_text = result.as_ref().err().map(ToString::to_string);
+                self.journal_tool_call(&call.name, &call.id, &asked_arguments, match (&result, failure_text.as_deref()) { (Ok(value), _) => Ok(value), (Err(_), error) => Err(error.unwrap_or("tool failed")) }, tool_started);
                 self.emit(HarnessEvent::ExploreTool {
                     round,
                     name: call.name.clone(),
@@ -970,6 +974,28 @@ pub(super) mod tests {
         let calls: McpCalls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
         let address = serve(move |path, body| {
+            // The run's own record: the journal is on when a test says so (the snapshot taken when the run was created).
+            if path.ends_with("/agent-runs/run-1") || path.ends_with("/agent-runs/run-2") {
+                let mut seen = seen.lock().unwrap();
+                seen.push(("journal_setting_asked".into(), Value::Null));
+                let on = seen.iter().any(|(name, value)| name == "test_journal_enabled" && value == &json!(true));
+                return ("application/json", vec![], json!({"journal_enabled": on}).to_string());
+            }
+            // The journal: entries are kept; from the `seq` a test names, the store is "down".
+            if let Some((_, seq)) = path.split_once("/journal/") {
+                let seq: i64 = seq.parse().unwrap_or(0);
+                let down_from = seen.lock().unwrap().iter().find(|(name, _)| name == "test_journal_down_from").and_then(|(_, value)| value.as_i64());
+                if down_from.is_some_and(|from| seq >= from) {
+                    seen.lock().unwrap().push(("journal_entry_refused".into(), json!({"seq": seq})));
+                    return ("application/json", vec![("X-Test-Status", "503 Service Unavailable".to_owned())], "{}".to_owned());
+                }
+                seen.lock().unwrap().push(("journal_entry".into(), json!({"seq": seq, "entry": body})));
+                return ("application/json", vec![], json!({"recorded": true}).to_string());
+            }
+            if path.ends_with("/journal-state") {
+                seen.lock().unwrap().push(("journal_gap".into(), body));
+                return ("application/json", vec![], json!({"journal_incomplete": true}).to_string());
+            }
             if path.ends_with("/model-requests/admit") {
                 let previous_admissions = seen.lock().unwrap().iter().filter(|(name, _)| name == "admit_model_request").count();
                 let deny_second = previous_admissions == 1 && seen.lock().unwrap().iter().any(|(name, value)| name == "test_deny_second_admission" && value == &json!(true));
@@ -1121,6 +1147,86 @@ pub(super) mod tests {
 
     fn terminal(calls: &McpCalls) -> Option<Value> {
         calls.lock().unwrap().iter().rev().find(|(name, _)| name == "transition_agent_run").map(|(_, args)| args.clone())
+    }
+
+    /// The journal entries the mock platform kept, in the order they were recorded (by `seq`).
+    fn journal_entries(calls: &McpCalls) -> Vec<(i64, Value)> {
+        let mut kept: Vec<(i64, Value)> = calls.lock().unwrap().iter().filter(|(name, _)| name == "journal_entry").map(|(_, value)| (value["seq"].as_i64().unwrap(), value["entry"].clone())).collect();
+        kept.sort_by_key(|(seq, _)| *seq);
+        kept
+    }
+
+    /// agent-images-and-run-journal 2.3 (REQ-ARJ-002): a run whose journal is on records, in order, the request that went to the model --
+    /// exactly what the model endpoint received -- its answer with the tool call, and the tool call with what it returned. The setting is
+    /// asked once, not at every round.
+    #[tokio::test]
+    async fn an_explore_run_with_a_journal_records_its_rounds_in_order_and_what_was_sent() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "crates/metadata/src/conversation.rs", "blob_oid": "abc123", "distance": 0.1}])).await;
+        calls.lock().unwrap().push(("test_journal_enabled".into(), json!(true)));
+        let (model, requests) = mock_model(vec![
+            Err(("mcp__semantic_search_files", json!({"repo_id": "repo-1", "query": "conversation events"}))),
+            Ok("Events live in crates/metadata/src/conversation.rs."),
+        ]).await;
+
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+
+        let entries = journal_entries(&calls);
+        let kinds: Vec<(&str, i64)> = entries.iter().map(|(_, entry)| (entry["kind"].as_str().unwrap(), entry["round"].as_i64().unwrap())).collect();
+        assert_eq!(kinds, [("model_request", 1), ("model_response", 1), ("tool_call", 1), ("model_request", 2), ("model_response", 2)], "{entries:#?}");
+        assert_eq!(entries.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5], "numbered without gaps, in the order things happened");
+
+        // What went to the model, not what the worker had before it built the request.
+        let sent = requests.lock().unwrap().clone();
+        for (index, (_, entry)) in entries.iter().enumerate().filter(|(_, (_, entry))| entry["kind"] == "model_request") {
+            let round = entry["round"].as_u64().unwrap() as usize - 1;
+            assert_eq!(entry["body"]["messages"], sent[round]["messages"], "entry {index}: the journal holds the messages the endpoint received");
+            assert_eq!(entry["body"]["tools"], sent[round]["tools"]);
+            assert_eq!(entry["body"]["origin"], "explore");
+        }
+        assert_eq!(entries[1].1["body"]["tool_calls"][0]["name"], "mcp__semantic_search_files");
+        assert_eq!(entries[1].1["body"]["tool_calls"][0]["arguments"]["query"], "conversation events");
+        let tool = &entries[2].1["body"];
+        assert_eq!((tool["name"].as_str(), tool["ok"].as_bool()), (Some("mcp__semantic_search_files"), Some(true)));
+        assert_eq!(tool["arguments"]["query"], "conversation events", "what the model asked");
+        assert!(tool["result"].to_string().contains("abc123"), "what came back: {tool}");
+        assert!(tool["duration_ms"].is_u64());
+        assert!(entries[4].1["body"]["text"].as_str().unwrap().contains("conversation.rs"));
+        assert_eq!(calls.lock().unwrap().iter().filter(|(name, _)| name == "journal_setting_asked").count(), 1, "the setting is asked once, never per round");
+        assert!(!calls.lock().unwrap().iter().any(|(name, _)| name == "journal_gap"), "nothing is missing, nothing is reported");
+    }
+
+    /// REQ-ARJ-006: a store that does not take the entries costs the journal entries, never the run. The run ends as it would have, and the
+    /// platform is told the journal is incomplete from the first entry it could not take.
+    #[tokio::test]
+    async fn a_journal_the_platform_will_not_take_does_not_fail_the_run_and_is_reported_incomplete() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "crates/metadata/src/conversation.rs", "blob_oid": "abc123", "distance": 0.1}])).await;
+        calls.lock().unwrap().push(("test_journal_enabled".into(), json!(true)));
+        calls.lock().unwrap().push(("test_journal_down_from".into(), json!(3)));
+        let (model, _) = mock_model(vec![
+            Err(("mcp__semantic_search_files", json!({"repo_id": "repo-1", "query": "conversation events"}))),
+            Ok("Events live in crates/metadata/src/conversation.rs."),
+        ]).await;
+
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+
+        result.expect("a journal that cannot be written does not end the run");
+        assert_eq!(events.iter().find(|event| event["event"] == "explore_answer").unwrap()["grounded"], true, "the answer is the one the run would have given");
+        assert_eq!(journal_entries(&calls).iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [1, 2], "what the platform took stays");
+        let gaps: Vec<Value> = calls.lock().unwrap().iter().filter(|(name, _)| name == "journal_gap").map(|(_, value)| value.clone()).collect();
+        assert_eq!(gaps, [json!({"first_missing_seq": 3})], "the first entry it could not record, said once");
+    }
+
+    /// A run created with the journal off asks once, sends nothing, and reports no gap.
+    #[tokio::test]
+    async fn a_run_without_a_journal_sends_none() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, _) = mock_model(vec![Ok("No search needed.")]).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+        let names: Vec<String> = calls.lock().unwrap().iter().map(|(name, _)| name.clone()).collect();
+        assert!(!names.iter().any(|name| name.starts_with("journal_entry") || name == "journal_gap"), "{names:?}");
+        assert_eq!(names.iter().filter(|name| *name == "journal_setting_asked").count(), 1);
     }
 
     #[tokio::test]

@@ -14,7 +14,6 @@ use axum::{
 };
 use common::{Error, RepoId, SecretId};
 use metadata::{AgentRun, AgentRunStatus, CatalogKind};
-use serde::Deserialize;
 use serde_json::Value;
 use sha2::Digest;
 use std::sync::LazyLock;
@@ -28,7 +27,6 @@ const MAX_SEQ: i32 = 1_000_000;
 const MASK: &str = "***";
 /// A known secret shorter than this is not masked by value: it would shred ordinary text, and no real key is this short.
 const MIN_SECRET_LEN: usize = 8;
-const KINDS: [&str; 4] = ["model_request", "model_response", "tool_call", "note"];
 
 static PEM: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----").expect("static regex"));
 static AUTHORIZATION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)(authorization["']?\s*[:=]\s*["']?)(?:bearer\s+|basic\s+|token\s+)?[^\s"',;}]+"#).expect("static regex"));
@@ -167,14 +165,6 @@ async fn known_secrets(state: &AppState, headers: &HeaderMap, run: &AgentRun, or
     Ok(secrets)
 }
 
-#[derive(Deserialize)]
-pub struct JournalEntryRequest {
-    kind: String,
-    #[serde(default)]
-    round: Option<i32>,
-    body: Value,
-}
-
 /// The blob key of an entry: grouped by organization and run, so a run's journal is one prefix.
 pub(crate) fn blob_key(org_id: Uuid, run_id: Uuid, seq: i32) -> String {
     format!("agent-run-journal/{org_id}/{run_id}/{seq}.json")
@@ -192,14 +182,14 @@ pub async fn put_entry(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((id, run_id, seq)): Path<(Uuid, Uuid, i32)>,
-    Json(request): Json<JournalEntryRequest>,
+    Json(request): Json<agent_controller_core::journal::JournalEntry>,
 ) -> Response {
     let repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    if !KINDS.contains(&request.kind.as_str()) {
+    if !agent_controller_core::journal::KINDS.contains(&request.kind.as_str()) {
         return (StatusCode::BAD_REQUEST, "kind must be model_request, model_response, tool_call or note").into_response();
     }
     if !(1..=MAX_SEQ).contains(&seq) || request.round.is_some_and(|round| round < 0) {
@@ -275,6 +265,47 @@ pub async fn put_entry(
             let _ = state.blob_store.delete(&key).await;
             error_response(Error::Other(error.to_string()))
         }
+    }
+}
+
+/// `PUT /repos/{id}/agent-runs/{run_id}/journal-state` -- the run says its journal has a gap from `first_missing_seq` (REQ-ARJ-006): the worker
+/// could not record that entry after its retries. The run keeps working; its record shows the journal as incomplete from the smallest
+/// such `seq` ever reported. Only the run itself, while it is live.
+pub async fn put_gap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<agent_controller_core::journal::JournalGap>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if !(1..=MAX_SEQ).contains(&request.first_missing_seq) {
+        return (StatusCode::BAD_REQUEST, "first_missing_seq must be 1..=1000000").into_response();
+    }
+    let run = match get_owned(&state, repo_id, run_id).await {
+        Ok(run) => run,
+        Err(error) => return error_response(error),
+    };
+    if run.subject != claims.subject {
+        return error_response(Error::Forbidden("only the run itself reports a gap in its journal".into()));
+    }
+    if !run.journal_enabled {
+        return error_response(Error::Conflict("no journal is written for this run".into()));
+    }
+    let updated: Result<Option<(i32,)>, _> = sqlx::query_as(
+        "UPDATE agent_run SET journal_first_missing_seq = LEAST(COALESCE(journal_first_missing_seq, $2), $2), updated_at = now() WHERE id = $1 RETURNING journal_first_missing_seq",
+    )
+    .bind(run_id)
+    .bind(request.first_missing_seq)
+    .fetch_optional(&state.db_pool)
+    .await;
+    match updated {
+        Ok(Some((first,))) => Json(serde_json::json!({"journal_incomplete": true, "journal_first_missing_seq": first})).into_response(),
+        Ok(None) => error_response(Error::NotFound(format!("agent run {run_id}"))),
+        Err(error) => error_response(Error::Other(error.to_string())),
     }
 }
 

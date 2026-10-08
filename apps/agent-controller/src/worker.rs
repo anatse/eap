@@ -24,6 +24,8 @@ use tokio::{
 mod explore;
 #[path = "worker_history.rs"]
 mod history;
+#[path = "worker_journal.rs"]
+mod journal;
 #[path = "worker_skills.rs"]
 mod skills;
 #[path = "worker_propose.rs"]
@@ -1403,6 +1405,8 @@ pub struct Worker {
     /// Where the milestones of this attempt go to be sent to the platform (task 5.1); `None` until the relay starts.
     events_tx: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     events_relay: Option<tokio::task::JoinHandle<()>>,
+    /// The detailed journal of this run (REQ-ARJ-002): off unless the platform says the run was created with it on.
+    journal: journal::Journal,
     /// Tests read the harness events back instead of scraping stdout.
     #[cfg(test)]
     sink: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
@@ -1433,12 +1437,22 @@ impl Worker {
             known_usage_count: 0,
             events_tx: None,
             events_relay: None,
+            journal: journal::Journal::off(),
             #[cfg(test)]
             sink: None,
         })
     }
 
     pub async fn run(mut self) -> Result<()> {
+        // Asked once: the run's journal setting is the snapshot taken when it was created (REQ-ARJ-001), not the organization's now.
+        self.journal = journal::Journal::start(&self.config.platform_url, &self.config.repository_id, &self.config.agent_run_id, &self.config.platform_token, self.config.tls_insecure).await;
+        let result = self.run_mode().await;
+        // Whatever the run ended with, the journal says what it could not record; a gap never changes the run's result (REQ-ARJ-006).
+        self.journal.finish().await;
+        result
+    }
+
+    async fn run_mode(&mut self) -> Result<()> {
         if self.config.mode == WorkerMode::Explore {
             return self.run_explore().await;
         }
@@ -1863,7 +1877,28 @@ impl Worker {
             bail!("managed model request was already admitted; refusing a duplicate paid call");
         }
         let output_cap = admission.get("max_output_tokens").and_then(Value::as_u64);
+        // The journal gets what is sent: `messages` and `tools` here are the final ones, after the caller cut the history to fit, so a
+        // reader sees what the model saw and not the prompt as it was before it was trimmed (REQ-ARJ-002).
+        let journal_round = if origin.starts_with("advisor") { self.journal.current_round() } else { self.journal.begin_round() };
+        if self.journal.enabled() {
+            self.journal.record("model_request", Some(journal_round), json!({
+                "origin": origin, "request_key": request_key, "deployment_catalog_entity_id": deployment_catalog_entity_id,
+                "model": model.model, "messages": messages, "tools": tools, "tool_choice": tool_choice, "max_output_tokens": output_cap,
+            }));
+        }
+        let started = std::time::Instant::now();
         let result = model.stream_chat_with_output_cap(messages, tools, tool_choice, output_cap).await;
+        if self.journal.enabled() {
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let body = match &result {
+                Ok(turn) => json!({ "origin": origin, "request_key": request_key, "text": turn.text, "tool_calls": turn.tool_calls, "usage": turn.usage, "duration_ms": duration_ms }),
+                Err(error) => {
+                    let http_status = error.chain().find_map(|cause| cause.downcast_ref::<ModelHttpError>()).map(|http| http.status);
+                    json!({ "origin": origin, "request_key": request_key, "error": format!("{error:#}"), "http_status": http_status, "duration_ms": duration_ms })
+                }
+            };
+            self.journal.record("model_response", Some(journal_round), body);
+        }
         match result {
             Ok(mut turn) => {
                 self.record_model_response(origin, &request_key, deployment_catalog_entity_id, turn.usage.as_ref()).await?;
@@ -1876,6 +1911,21 @@ impl Worker {
                 Err(error)
             }
         }
+    }
+
+    /// One tool call of the model, with what it asked, what came back (or why it failed) and how long it took (REQ-ARJ-002). The round is the
+    /// model request that asked for it.
+    fn journal_tool_call(&self, name: &str, call_id: &str, arguments: &Value, outcome: std::result::Result<&Value, &str>, started: std::time::Instant) {
+        if !self.journal.enabled() {
+            return;
+        }
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut body = json!({ "name": name, "call_id": call_id, "arguments": arguments, "ok": outcome.is_ok(), "duration_ms": duration_ms });
+        match outcome {
+            Ok(result) => body["result"] = result.clone(),
+            Err(error) => body["error"] = json!(error),
+        }
+        self.journal.record("tool_call", Some(self.journal.current_round()), body);
     }
 
     fn add_terminal_usage(&self, arguments: &mut Value) {
@@ -3077,6 +3127,7 @@ impl CodingStages<'_> {
             let (cut, freed) = fit_tool_history(&mut self.messages, budget);
             if cut > 0 {
                 self.worker.emit(HarnessEvent::ToolHistoryTrimmed { results: cut, chars: freed });
+                self.worker.journal.record("note", Some(self.worker.journal.current_round() + 1), json!({ "note": "tool_history_trimmed", "results": cut, "chars": freed }));
             }
             let offered_tools = self.offered_tools();
             let turn = match self.worker.managed_model_turn("coding-edit", &self.messages, &offered_tools, None).await {
@@ -3123,6 +3174,8 @@ impl CodingStages<'_> {
                     call_id: call.id.clone(),
                     detail: tool_detail(&call.name, &call.arguments),
                 });
+                let tool_started = std::time::Instant::now();
+                let asked_arguments = call.arguments.clone();
                 let mut arguments = call.arguments;
                 let waiting_for_human = call.name == "mcp__transition_agent_run"
                     && arguments.get("status").and_then(Value::as_str)
@@ -3199,6 +3252,7 @@ impl CodingStages<'_> {
                 if ok && matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file" | "workspace__run_command") {
                     self.checkpoint(&format!("completed tool {}", call.name)).await?;
                 }
+                self.worker.journal_tool_call(&call.name, &call.id, &asked_arguments, if ok { Ok(&value) } else { Err(error.as_deref().unwrap_or("tool failed")) }, tool_started);
                 self.worker.emit(HarnessEvent::ToolFinished {
                     name: call.name.clone(),
                     call_id: call.id.clone(),
@@ -3584,6 +3638,73 @@ mod tests {
         assert_eq!(reports.iter().map(|args| args.get("origin").and_then(serde_json::Value::as_str)).collect::<Vec<_>>(), vec![Some("coding-plan"), Some("coding-edit")]);
         assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(serde_json::Value::as_i64), args.get("output_tokens").and_then(serde_json::Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5))]);
         assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(serde_json::Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
+        Ok(())
+    }
+
+    fn read_file_call(id: &str, path: &str) -> String {
+        json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": { "name": "workspace__read_file", "arguments": json!({ "path": path }).to_string() } }] }).to_string()
+    }
+
+    /// agent-images-and-run-journal 2.3 (REQ-ARJ-002): the coding worker journals what went to the model AFTER the history was cut to fit
+    /// its context -- not the prompt as it stood before -- and each tool call with its result, in order.
+    #[tokio::test]
+    async fn a_coding_run_journals_the_trimmed_request_that_was_sent_and_its_tool_calls() -> anyhow::Result<()> {
+        let workspace = unique_workspace("journal-coding");
+        fs::create_dir_all(&workspace)?;
+        let big = format!("BIGFILE-MARKER {}", "x".repeat(40_000));
+        fs::write(workspace.join("big.txt"), &big)?;
+        fs::write(workspace.join("small.txt"), "small")?;
+        let (model_url, _, requests) = mock_model_recording(vec![
+            read_file_call("c1", "big.txt"), read_file_call("c2", "small.txt"), read_file_call("c3", "small.txt"), read_file_call("c4", "small.txt"),
+            read_file_call("c5", "small.txt"), read_file_call("c6", "small.txt"), read_file_call("c7", "small.txt"), "done".into(),
+        ]).await;
+        let (platform, _) = mock_platform_answering(json!({})).await;
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i64, Value)>::new()));
+        let recorded = kept.clone();
+        let journal_platform = super::explore::tests::serve(move |path, body| {
+            if path.ends_with("/agent-runs/run") {
+                return ("application/json", vec![], json!({"journal_enabled": true}).to_string());
+            }
+            if let Some((_, seq)) = path.split_once("/journal/") {
+                recorded.lock().unwrap().push((seq.parse().unwrap_or(0), body));
+            }
+            ("application/json", vec![], json!({"recorded": true}).to_string())
+        }).await;
+
+        let mut worker = evidence_worker(workspace.clone(), &model_url);
+        worker.config.platform_url = platform;
+        worker.config.history_max_chars = Some(2_000);
+        worker.mcp = super::McpBridge::new(&worker.config)?;
+        worker.journal = super::journal::Journal::start(&format!("http://{journal_platform}"), "repo", "run", "secret", false).await;
+        {
+            let mut host = CodingStages::new(&mut worker, Vec::new(), vec![json!({"type": "function", "function": {"name": "workspace__read_file", "parameters": {}}})]);
+            host.tool_loop().await?;
+        }
+        worker.journal.finish().await;
+
+        let mut entries = kept.lock().unwrap().clone();
+        entries.sort_by_key(|(seq, _)| *seq);
+        let kinds: Vec<&str> = entries.iter().map(|(_, entry)| entry["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds.iter().filter(|kind| **kind == "model_request").count(), 8, "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|kind| **kind == "tool_call").count(), 7, "{kinds:?}");
+        assert_eq!(entries.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), (1..=entries.len() as i64).collect::<Vec<_>>(), "no gaps");
+        // The first tool call carries what the model asked and what the file held.
+        let first_tool = entries.iter().find(|(_, entry)| entry["kind"] == "tool_call").map(|(_, entry)| entry["body"].clone()).unwrap();
+        assert_eq!((first_tool["name"].as_str(), first_tool["arguments"]["path"].as_str(), first_tool["ok"].as_bool()), (Some("workspace__read_file"), Some("big.txt"), Some(true)));
+        assert!(first_tool["result"].to_string().contains("BIGFILE-MARKER"), "the journal holds the whole result, whatever the model is later shown");
+        // Every request in the journal is exactly what the endpoint received, and by the last one the big result has been cut
+        // out of the model's history -- so the journal must not show it either.
+        let sent = requests.lock().unwrap().clone();
+        let requests_in_journal: Vec<&Value> = entries.iter().filter(|(_, entry)| entry["kind"] == "model_request").map(|(_, entry)| &entry["body"]).collect();
+        for (journaled, received) in requests_in_journal.iter().zip(sent.iter()) {
+            assert_eq!(journaled["messages"], received["messages"]);
+            assert_eq!(journaled["origin"], "coding-edit");
+        }
+        let last = requests_in_journal.last().unwrap()["messages"].to_string();
+        assert!(!last.contains("BIGFILE-MARKER"), "the history was cut before the last request, and the journal shows the cut one");
+        assert!(last.contains("tool output removed"), "{last}");
+        assert!(entries.iter().any(|(_, entry)| entry["kind"] == "note" && entry["body"]["note"] == "tool_history_trimmed"), "the cut itself is noted");
+        fs::remove_dir_all(workspace)?;
         Ok(())
     }
 
