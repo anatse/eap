@@ -201,10 +201,12 @@ pub struct ProductProcessDiscoveryResult {
     pub outcome: ProductProcessDiscoveryOutcome,
     pub summary: String,
     pub reason: Option<String>,
-    pub intent_sha: String,
+    pub intent_sha: Option<String>,
     pub spec_sha: String,
     pub sources: Vec<ProductProcessDiscoverySource>,
     pub recorded_by: String,
+    pub source_run_id: Option<Uuid>,
+    pub visit_number: Option<i32>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 

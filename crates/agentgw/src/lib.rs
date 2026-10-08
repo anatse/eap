@@ -11128,6 +11128,17 @@ impl AgentGateway {
             sequences.push(event.sequence);
         }
 
+        self.accept_git_discovery_run_result(
+            repo_id,
+            task_id,
+            params.agent_run_id,
+            &params.answer,
+            params.grounded,
+            &params.sources,
+            &params.tool_calls,
+            &claims.subject,
+        ).await?;
+
         let meta = ProvenanceMeta {
             session_id: Self::session_id_header(&parts),
             repository_change_id: run.repository_change_id,
@@ -11138,6 +11149,78 @@ impl AgentGateway {
         };
         self.record_provenance(repo_id, &claims.subject, kind, "publish_explore_result", &link.session_id.to_string(), None, &meta).await;
         Ok(Json(PublishExploreResultOutput { session_id: link.session_id, sequences }))
+    }
+
+    /// A Git Discovery Explore task uses the same publication path as every
+    /// other Explore run. When one is linked, validate its tool-backed Git
+    /// sources and let SpecStore bind the result to the current durable visit.
+    #[allow(clippy::too_many_arguments)]
+    async fn accept_git_discovery_run_result(
+        &self,
+        repo_id: RepoId,
+        task_id: Uuid,
+        run_id: Uuid,
+        answer: &str,
+        grounded: bool,
+        sources: &[ExploreSourceParam],
+        tool_calls: &[ExploreToolTraceParam],
+        recorded_by: &str,
+    ) -> Result<(), McpError> {
+        let linked_execution: Option<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT product_process_execution_id FROM agent_task WHERE id = $1 AND repo_id = $2",
+        ).bind(task_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
+            .map_err(|error| McpError::internal_error(format!("failed to inspect Explore task ownership: {error}"), None))?;
+        let Some(Some(execution_id)) = linked_execution else {
+            // Ordinary Explore questions retain their existing conversation-only behavior.
+            return Ok(());
+        };
+        if !grounded || sources.is_empty() {
+            return Err(McpError::invalid_request("Git Discovery requires a grounded Explore answer with Git sources", None));
+        }
+        let execution: Option<(Uuid, Option<String>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT repository_change_id, git_source_sha, explore_task_id FROM product_process_execution
+              WHERE id = $1 AND repo_id = $2",
+        ).bind(execution_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
+            .map_err(|error| McpError::internal_error(format!("failed to inspect Git Discovery execution: {error}"), None))?;
+        let Some((repository_change_id, Some(source_sha), Some(current_task_id))) = execution else {
+            return Err(McpError::invalid_request("Explore task is not linked to a pinned Git Discovery visit", None));
+        };
+        if current_task_id != task_id {
+            return Err(McpError::invalid_request("Explore task no longer owns the current Git Discovery visit", None));
+        }
+        let commit = common::Oid::new(source_sha.clone()).map_err(|error| McpError::invalid_request(error.to_string(), None))?;
+        let mut verified_sources = Vec::with_capacity(sources.len());
+        for source in sources {
+            let tool_name = source.tool.strip_prefix("mcp__").unwrap_or(&source.tool);
+            let has_successful_trace = tool_calls.iter().any(|call| {
+                call.name.strip_prefix("mcp__").unwrap_or(&call.name) == tool_name && call.ok && call.sources > 0
+            });
+            let path = source.reference.trim();
+            if !has_successful_trace
+                || !matches!(source.kind.as_str(), "file" | "specification" | "architecture")
+                || path.is_empty()
+                || path.starts_with('/')
+                || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+            {
+                return Err(McpError::invalid_request("Git Discovery source must be a repository-relative file returned by a successful Explore tool call", None));
+            }
+            match self.git_backend.read_blob_at_path(repo_id, commit.clone(), path).await {
+                Ok(Some(_)) => verified_sources.push(spec::ProductProcessDiscoverySource::GitDocument { sha: source_sha.clone(), path: path.to_owned() }),
+                Ok(None) => return Err(McpError::invalid_request("Git Discovery source does not exist at the pinned commit", None)),
+                Err(error) => return Err(McpError::internal_error(format!("failed to verify Git Discovery source: {error}"), None)),
+            }
+        }
+        self.spec.accept_git_discovery_run_result(
+            repo_id,
+            repository_change_id,
+            execution_id,
+            task_id,
+            run_id,
+            answer,
+            &verified_sources,
+            recorded_by,
+        ).await.map_err(|error| McpError::invalid_request(format!("Git Discovery callback was rejected: {error}"), None))?;
+        Ok(())
     }
 
     /// The earlier finished questions and answers of the conversation this run's
