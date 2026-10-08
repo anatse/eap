@@ -38,6 +38,7 @@ mod conversations;
 mod model_catalog;
 mod model_catalog_import;
 mod model_verify;
+mod oci_registry;
 mod agent_catalog;
 mod config;
 mod dlq;
@@ -1461,6 +1462,7 @@ fn build_app(state: AppState) -> Router {
         .route("/model-catalog/{id}/budget", get(model_catalog::budget))
         .route("/model-catalog/{id}/history", get(model_catalog::history))
         .route("/model-catalog/{id}/verify", post(model_catalog::verify))
+        .route("/model-catalog/{id}/verify-image", post(model_catalog::verify_image_route))
         .route("/model-catalog/{id}/verify-propose", post(model_catalog::verify_propose))
         .route("/model-catalog/{id}/propose-admission", get(model_catalog::propose_admission))
         .route("/model-catalog/{id}/verify-coding", post(model_catalog::verify_coding))
@@ -9760,8 +9762,13 @@ rules:
         let catalog = format!("/orgs/{}/model-catalog", org.as_uuid());
         let images = format!("/orgs/{}/agent-images", org.as_uuid());
         let dictionary = format!("/orgs/{}/stack-tags", org.as_uuid());
-        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let image = |stack: &str| serde_json::json!({"kind": "image", "slug": "rust-198", "body": {"display_name": "Rust 1.98", "reference": format!("harbor.corp/agents/rust@{digest}"), "stack_tags": [stack], "tags": ["cargo-cache"], "roles": ["coding"]}});
+        // A real registry holds the image: registering one asks it (REQ-ARI-002).
+        let registry = crate::oci_registry::test_registry::TestRegistry::start(false).await;
+        let digest = registry.push_image("agents/rust", None, "rust-1.98", false).await;
+        let (status, made) = post_json_as(&app, Some(&admin), &catalog, serde_json::json!({"kind": "registry", "slug": format!("reg-{}", Uuid::new_v4().simple()), "body": {"display_name": "Test registry", "url": registry.url(), "enabled": true}})).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let registry_slug = made["slug"].as_str().unwrap().to_owned();
+        let image = |stack: &str| serde_json::json!({"kind": "image", "slug": "rust-198", "body": {"display_name": "Rust 1.98", "registry": registry_slug, "reference": format!("{}/agents/rust@{digest}", registry.host()), "stack_tags": [stack], "tags": ["cargo-cache"], "roles": ["coding"]}});
 
         // Only an administrator registers an image or edits the dictionary.
         assert_eq!(post_json_as(&app, Some(&developer), &catalog, image("rust")).await.0, StatusCode::FORBIDDEN);
@@ -9790,6 +9797,110 @@ rules:
         assert_eq!(put_json_as(&app, Some(&admin), &dictionary, serde_json::json!({"tags": ["Not A Tag"]})).await.0, StatusCode::BAD_REQUEST);
         let (status, again) = post_json_as(&app, Some(&admin), &catalog, serde_json::json!({"kind": "image", "slug": "rust-typo", "body": image("rustt")["body"]})).await;
         assert_eq!(status, StatusCode::CREATED, "{again}");
+    }
+
+    /// agent-images-and-run-journal 1.2 (REQ-ARI-002, REQ-ARI-006): images are registered from several registries of an organization,
+    /// one of them behind a password, and each is checked against the registry that holds it -- two REAL `distribution` containers,
+    /// not a stub that answers 200 to every path. An unknown digest, wrong or missing credentials, a registry that is not the
+    /// organization's or is switched off, and a host that is not the registry's are all refused with a reason; the registry under an
+    /// image is not deleted; "Check" asks the registry again.
+    #[tokio::test]
+    async fn images_are_verified_against_the_registries_of_their_organization() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Registries", common::OrgSlug::new(format!("registries_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-r", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-r").await;
+        let app = build_app(state);
+        let catalog = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let s = Uuid::new_v4().simple().to_string();
+        let secrets = |name: &str| format!("/orgs/{}/model-catalog-secrets/{name}", org.as_uuid());
+
+        let open = crate::oci_registry::test_registry::TestRegistry::start(false).await;
+        let locked = crate::oci_registry::test_registry::TestRegistry::start(true).await;
+        let open_digest = open.push_image("agents/rust", None, "rust-open", false).await;
+        let locked_digest = locked.push_image("agents/node", None, "node-locked", true).await;
+
+        // Credentials live in platform secrets as user:password; one secret is right, one is wrong.
+        for (name, value) in [(format!("pull-{s}"), format!("{}:{}", crate::oci_registry::test_registry::USER, crate::oci_registry::test_registry::PASSWORD)), (format!("badpull-{s}"), format!("{}:wrong", crate::oci_registry::test_registry::USER))] {
+            assert_eq!(put_json_as(&app, Some(&admin), &secrets(&name), serde_json::json!({"value": value})).await.0, StatusCode::OK);
+        }
+        let registry = |name: &str, url: String, secret: Option<String>, enabled: bool| {
+            let mut body = serde_json::json!({"display_name": name, "url": url, "enabled": enabled});
+            if let Some(secret) = secret {
+                body["secret_ref"] = serde_json::json!({"store": "platform", "name": secret, "version": 1});
+            }
+            serde_json::json!({"kind": "registry", "slug": format!("{name}-{s}"), "body": body})
+        };
+        let slug = |name: &str| format!("{name}-{s}");
+        for (name, url, secret, enabled) in [
+            ("open", open.url(), None, true),
+            ("locked", locked.url(), Some(format!("pull-{s}")), true),
+            ("lockedbad", locked.url(), Some(format!("badpull-{s}")), true),
+            ("lockednone", locked.url(), None, true),
+            ("off", open.url(), None, false),
+        ] {
+            let (status, made) = post_json_as(&app, Some(&admin), &catalog, registry(name, url, secret, enabled)).await;
+            assert_eq!(status, StatusCode::CREATED, "{name}: {made}");
+        }
+        let image = |slug: &str, registry: &str, host: &str, repository: &str, digest: &str| serde_json::json!({"kind": "image", "slug": format!("{slug}-{s}"), "body": {
+            "display_name": slug, "registry": format!("{registry}-{s}"), "reference": format!("{host}/{repository}@{digest}"), "stack_tags": ["rust"], "roles": ["coding"],
+            "verified_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"}});
+        let refused = |status: StatusCode, body: &serde_json::Value, needle: &str| {
+            assert!(status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::BAD_REQUEST, "{status}: {body}");
+            assert!(body.to_string().contains(needle), "the reason says {needle:?}: {body}");
+        };
+
+        // Both registries hold an image of the organization, each with the digest the registry itself confirmed -- not what was typed.
+        let (status, from_open) = post_json_as(&app, Some(&admin), &catalog, image("rust", "open", &open.host(), "agents/rust", &open_digest)).await;
+        assert_eq!(status, StatusCode::CREATED, "{from_open}");
+        assert_eq!(from_open["body"]["verified_digest"], open_digest.as_str(), "the server writes verified_digest, a typed one is overwritten");
+        assert!(from_open["body"]["verified_at"].is_string(), "{from_open}");
+        let (status, from_locked) = post_json_as(&app, Some(&admin), &catalog, image("node", "locked", &locked.host(), "agents/node", &locked_digest)).await;
+        assert_eq!(status, StatusCode::CREATED, "an image behind a password: {from_locked}");
+        assert_eq!(from_locked["body"]["verified_digest"], locked_digest.as_str());
+
+        // A digest the registry does not hold -- the case a stub that answers 200 to everything would let through.
+        let unknown = format!("sha256:{}", "ab".repeat(32));
+        let (status, body) = post_json_as(&app, Some(&admin), &catalog, image("typo", "open", &open.host(), "agents/rust", &unknown)).await;
+        refused(status, &body, "not in the registry");
+        // Right digest, wrong repository: the registry knows the manifest elsewhere, not here.
+        let (status, body) = post_json_as(&app, Some(&admin), &catalog, image("wrongrepo", "open", &open.host(), "agents/other", &open_digest)).await;
+        refused(status, &body, "not in the registry");
+        // Wrong credentials, and none at all.
+        let (status, body) = post_json_as(&app, Some(&admin), &catalog, image("badpw", "lockedbad", &locked.host(), "agents/node", &locked_digest)).await;
+        refused(status, &body, "rejected the credentials");
+        let (status, body) = post_json_as(&app, Some(&admin), &catalog, image("nopw", "lockednone", &locked.host(), "agents/node", &locked_digest)).await;
+        refused(status, &body, "needs credentials");
+        // A registry the organization has not set up, one that is switched off, and a host that is not the registry's.
+        let (status, body) = post_json_as(&app, Some(&admin), &catalog, image("nope", "nosuch", &open.host(), "agents/rust", &open_digest)).await;
+        refused(status, &body, "nosuch");
+        let (status, body) = post_json_as(&app, Some(&admin), &catalog, image("offimg", "off", &open.host(), "agents/rust", &open_digest)).await;
+        refused(status, &body, "disabled");
+        let (status, body) = post_json_as(&app, Some(&admin), &catalog, image("otherhost", "open", "ghcr.io", "agents/rust", &open_digest)).await;
+        refused(status, &body, "ghcr.io");
+
+        // The registry under an image stays.
+        let (status, listed) = get_json_as(&app, Some(&admin), &format!("{catalog}?kind=registry")).await;
+        assert_eq!(status, StatusCode::OK);
+        let open_id = listed.as_array().unwrap().iter().find(|e| e["slug"] == slug("open").as_str()).unwrap()["id"].as_str().unwrap().to_owned();
+        let (status, body) = delete_as(&app, Some(&admin), &format!("/model-catalog/{open_id}")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.to_string().contains(&format!("image rust-{s}")), "the refusal names the image: {body}");
+
+        // "Check" asks again: it records a new version while the manifest is there, and says why when it is not.
+        let image_id = from_open["id"].as_str().unwrap();
+        let (status, rechecked) = post_json_as(&app, Some(&admin), &format!("/model-catalog/{image_id}/verify-image"), serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{rechecked}");
+        assert_eq!(rechecked["version"], 2);
+        open.delete_manifest("agents/rust", &open_digest, false).await;
+        let (status, body) = post_json_as(&app, Some(&admin), &format!("/model-catalog/{image_id}/verify-image"), serde_json::json!({})).await;
+        refused(status, &body, "not in the registry");
+        assert_eq!(get_json_as(&app, Some(&admin), &format!("/model-catalog/{image_id}")).await.1["version"], 2, "a failed check changes nothing");
     }
 
     /// agent-run-journal 2.1 (REQ-ARJ-001): the journal setting is off by default with 30 days of retention, any member reads it,

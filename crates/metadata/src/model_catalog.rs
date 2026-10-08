@@ -33,6 +33,10 @@ pub enum CatalogKind {
     /// An agent image pinned by digest (`agent-images-and-run-journal`, REQ-ARI-001): what the organization built, pushed to a
     /// registry and registered. The platform stores a reference to it, never the image.
     Image,
+    /// An OCI registry an organization pushes images to (`agent-images-and-run-journal` D3a, REQ-ARI-006): address, credentials by
+    /// secret ref, discovery filters, enabled flag. There is no registry address anywhere else -- not in code, not in platform
+    /// configuration; the organization's registries are also the list of hosts an image may come from.
+    Registry,
 }
 
 impl CatalogKind {
@@ -46,6 +50,7 @@ impl CatalogKind {
             Self::Skillset => "skillset",
             Self::Process => "process",
             Self::Image => "image",
+            Self::Registry => "registry",
         }
     }
 
@@ -59,6 +64,7 @@ impl CatalogKind {
             "skillset" => Ok(Self::Skillset),
             "process" => Ok(Self::Process),
             "image" => Ok(Self::Image),
+            "registry" => Ok(Self::Registry),
             other => Err(Error::InvalidInput(format!("unknown catalog kind {other}"))),
         }
     }
@@ -225,9 +231,40 @@ struct AssignmentScope {
     id: String,
 }
 
+/// Where and how images of a registry are searched (D3b). Everything is optional: an empty filter list is "all", an absent tag pattern
+/// is "every tag".
+#[allow(dead_code)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryDiscovery {
+    #[serde(default)]
+    repositories: Vec<String>,
+    #[serde(default)]
+    tag_pattern: Option<String>,
+    #[serde(default = "default_true")]
+    use_catalog_api: bool,
+}
+
+fn default_true() -> bool { true }
+
+/// An OCI registry: its address, the secret holding the pull credentials, the search filters and whether new images may be
+/// registered from it (D3a).
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryBody {
+    display_name: String,
+    url: String,
+    #[serde(default)]
+    secret_ref: Option<SecretRefBody>,
+    #[serde(default)]
+    discovery: RegistryDiscovery,
+    enabled: bool,
+}
+
 /// An agent image: a registry reference pinned by digest, the tags the picker filters by and the roles it may serve
-/// (`agent-images-and-run-journal` D1). The registry it lives in is a catalog entity of its own (task 1.2) and `registry` names it
-/// by slug; `verified_at`/`verified_digest` are written by the server after it asked the registry (task 1.2), not typed by a person.
+/// (`agent-images-and-run-journal` D1). `registry` names the `Registry` entity it lives in by slug; `verified_at`/`verified_digest`
+/// are written by the server after it asked that registry, not typed by a person.
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -235,8 +272,7 @@ struct ImageBody {
     display_name: String,
     #[serde(default)]
     description: String,
-    #[serde(default)]
-    registry: Option<String>,
+    registry: String,
     reference: String,
     #[serde(default)]
     source_tag: Option<String>,
@@ -419,6 +455,46 @@ fn check_image_reference(reference: &str) -> Result<()> {
     Ok(())
 }
 
+/// `host[:port]` of a registry URL, lowercase. Only `http` and `https`, no credentials in the URL, no path: the address is the
+/// registry's root, the repositories are named by the images.
+pub fn registry_host(url: &str) -> Result<String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).ok_or_else(|| invalid("registry url must be an http(s) URL"))?;
+    let authority = rest.trim_end_matches('/');
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@', ' ']) {
+        return Err(invalid("registry url must be <scheme>://<host>[:port], without a path, query or credentials"));
+    }
+    let (host, port) = authority.rsplit_once(':').map_or((authority, None), |(host, port)| (host, Some(port)));
+    if host.is_empty() || port.is_some_and(|port| port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(invalid("registry url has an empty host or a port that is not a number"));
+    }
+    Ok(authority.to_ascii_lowercase())
+}
+
+/// The host part of an image reference (`harbor.corp:5000/agents/rust@sha256:..` -> `harbor.corp:5000`).
+pub fn reference_host(reference: &str) -> Option<String> {
+    reference.split_once('/').map(|(host, _)| host.to_ascii_lowercase())
+}
+
+/// REQ-ARI-002 / REQ-ARI-006: an image may be registered from a registry that exists, is enabled, and is the host its reference
+/// names. `registry` is the registry entity's body. A registry that is switched off keeps its images but takes no new ones, so
+/// `must_be_enabled` is false for an edit that leaves the reference alone.
+pub fn check_image_against_registry(image: &Value, registry_slug: &str, registry: &Value, must_be_enabled: bool) -> Result<()> {
+    if must_be_enabled && registry.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return Err(invalid(format!("registry {registry_slug} is disabled: no new image can be registered from it")));
+    }
+    let registry_host = registry_host(registry.get("url").and_then(Value::as_str).unwrap_or_default())?;
+    let reference = image.get("reference").and_then(Value::as_str).unwrap_or_default();
+    match reference_host(reference) {
+        Some(host) if host == registry_host => Ok(()),
+        other => Err(invalid(format!("image host {} is not the host of registry {registry_slug} ({registry_host})", other.as_deref().unwrap_or("(none)")))),
+    }
+}
+
+/// A repository filter: lowercase name characters and `*`.
+fn valid_repository_pattern(pattern: &str) -> bool {
+    !pattern.is_empty() && pattern.len() <= 255 && pattern.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'*'))
+}
+
 /// A shape check that needs no other rows. What the body refers to is checked
 /// against the database by the repository.
 fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, String)>> {
@@ -571,10 +647,29 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             if let Some(role) = body.roles.iter().find(|role| !IMAGE_ROLES.contains(&role.as_str())) {
                 return Err(invalid(format!("image role must be explore, propose or coding, got {role}")));
             }
-            if let Some(registry) = body.registry.as_deref()
-                && !valid_slug(registry)
-            {
-                return Err(invalid("image.registry must be a registry slug"));
+            if !valid_slug(&body.registry) {
+                return Err(invalid("image.registry must be the slug of a registry of this organization"));
+            }
+            Ok(vec![(CatalogKind::Registry, body.registry)])
+        }
+        CatalogKind::Registry => {
+            let body: RegistryBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid registry: {e}")))?;
+            non_empty("display_name", &body.display_name)?;
+            registry_host(&body.url)?;
+            if let Some(secret) = &body.secret_ref {
+                non_empty("secret_ref.store", &secret.store)?;
+                non_empty("secret_ref.name", &secret.name)?;
+            }
+            for pattern in &body.discovery.repositories {
+                if !valid_repository_pattern(pattern) {
+                    return Err(invalid(format!("discovery.repositories: {pattern:?} is not a repository name or pattern (lowercase letters, digits, '.', '_', '-', '/', '*')")));
+                }
+            }
+            if !body.discovery.use_catalog_api && body.discovery.repositories.iter().any(|name| name.contains('*')) {
+                return Err(invalid("discovery.repositories: without the catalog API the names are exact, '*' is not allowed"));
+            }
+            if let Some(pattern) = body.discovery.tag_pattern.as_deref().filter(|pattern| !pattern.is_empty()) {
+                regex::Regex::new(pattern).map_err(|e| invalid(format!("discovery.tag_pattern is not a valid regular expression: {e}")))?;
             }
             Ok(Vec::new())
         }
@@ -785,6 +880,26 @@ impl PostgresModelCatalogRepository {
         Ok(())
     }
 
+    /// REQ-ARI-002 / REQ-ARI-006: the registry an image names is one of this organization's, is on, and is the host of the
+    /// reference. An edit that keeps the reference is allowed on a registry that has been switched off since.
+    async fn require_image_registry(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, org_id: Uuid, kind: CatalogKind, body: &Value, previous: Option<&Value>) -> Result<()> {
+        if kind != CatalogKind::Image {
+            return Ok(());
+        }
+        let slug = body.get("registry").and_then(Value::as_str).unwrap_or_default();
+        let (registry,): (Value,) = sqlx::query_as(
+            "SELECT v.body FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version
+              WHERE e.org_id = $1 AND e.kind = 'registry' AND e.slug = $2",
+        )
+            .bind(org_id)
+            .bind(slug)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        let reference_kept = previous.is_some_and(|previous| previous.get("reference") == body.get("reference") && previous.get("registry") == body.get("registry"));
+        check_image_against_registry(body, slug, &registry, !reference_kept)
+    }
+
     async fn bump_revision(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
         sqlx::query("UPDATE catalog_revision SET revision = revision + 1 WHERE id = 1").execute(&mut **tx).await.map_err(db_error)?;
         Ok(())
@@ -801,6 +916,7 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         self.require_references(&mut tx, org_id, references).await?;
         self.require_stack_tags(&mut tx, org_id, kind, body).await?;
+        self.require_image_registry(&mut tx, org_id, kind, body, None).await?;
         let inserted: std::result::Result<(Uuid,), sqlx::Error> =
             sqlx::query_as("INSERT INTO catalog_entity (org_id, kind, slug, current_version, created_by) VALUES ($1, $2, $3, 1, $4) RETURNING id")
                 .bind(org_id)
@@ -841,6 +957,8 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         let references = validate_body(kind, body)?;
         self.require_references(&mut tx, org_id, references).await?;
         self.require_stack_tags(&mut tx, org_id, kind, body).await?;
+        let (previous,): (Value,) = sqlx::query_as("SELECT body FROM catalog_entity_version WHERE entity_id = $1 AND version = $2").bind(id).bind(current).fetch_one(&mut *tx).await.map_err(db_error)?;
+        self.require_image_registry(&mut tx, org_id, kind, body, Some(&previous)).await?;
         let next = current + 1;
         sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, $4)")
             .bind(id)
@@ -1487,7 +1605,11 @@ mod image_tests {
     const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn image(reference: &str) -> Value {
-        json!({"display_name": "Rust 1.98", "reference": reference, "stack_tags": ["rust"], "tags": ["cargo-cache"], "roles": ["coding", "explore"]})
+        json!({"display_name": "Rust 1.98", "registry": "corp-harbor", "reference": reference, "stack_tags": ["rust"], "tags": ["cargo-cache"], "roles": ["coding", "explore"]})
+    }
+
+    fn registry(url: &str) -> Value {
+        json!({"display_name": "Corp Harbor", "url": url, "secret_ref": {"store": "platform", "name": "harbor-pull", "version": 1}, "discovery": {"repositories": ["agents/*"], "tag_pattern": "^[0-9]+\\.", "use_catalog_api": true}, "enabled": true})
     }
 
     fn pinned() -> String {
@@ -1536,6 +1658,7 @@ mod image_tests {
             ("an empty name", with("display_name", json!("  "))),
             ("an unknown field", with("image_digest", json!("x"))),
             ("a registry that is not a slug", with("registry", json!("Corp Harbor"))),
+            ("no registry", { let mut body = image(&pinned()); body.as_object_mut().unwrap().remove("registry"); body }),
         ] {
             assert!(matches!(validate_body(CatalogKind::Image, &body), Err(Error::InvalidInput(_))), "{label} must be refused");
         }
@@ -1561,6 +1684,9 @@ mod image_tests {
             assert!(defaults.iter().any(|t| t == tag), "the default dictionary has {tag}: {defaults:?}");
         }
 
+        repo.create(one, CatalogKind::Registry, "corp-harbor", &registry("https://harbor.corp"), "alice").await?;
+        // Catalog slugs of every kind but deployments are platform-wide, so the second organization's registry has a slug of its own.
+        repo.create(two, CatalogKind::Registry, "harbor-two", &registry("https://harbor.corp"), "alice").await?;
         let created = repo.create(one, CatalogKind::Image, "rust-198", &image(&pinned()), "alice").await?;
         assert_eq!((created.kind, created.version), (CatalogKind::Image, 1));
 
@@ -1577,7 +1703,9 @@ mod image_tests {
         extended.push("rustt".to_owned());
         repo.set_stack_tags(one, &extended).await?;
         repo.create(one, CatalogKind::Image, "rust-typo", &typo, "alice").await?;
-        let other = repo.create(two, CatalogKind::Image, "rust-typo-two", &typo, "alice").await.unwrap_err();
+        let mut typo_two = typo.clone();
+        typo_two["registry"] = json!("harbor-two");
+        let other = repo.create(two, CatalogKind::Image, "rust-typo-two", &typo_two, "alice").await.unwrap_err();
         assert!(other.to_string().contains("rustt"), "another organization's dictionary is unchanged: {other}");
 
         // A badly formed dictionary is refused and leaves the old one.
@@ -1585,6 +1713,94 @@ mod image_tests {
             assert!(matches!(repo.set_stack_tags(one, &bad).await, Err(Error::InvalidInput(_))), "{bad:?}");
         }
         assert_eq!(repo.stack_tags(one).await?, { let mut e = extended; e.sort(); e });
+        Ok(())
+    }
+
+    /// REQ-ARI-006 / D3a-D3b: the address and the search filters of a registry are held to a shape.
+    #[test]
+    fn a_registry_body_is_held_to_its_shape() {
+        assert!(validate_body(CatalogKind::Registry, &registry("https://harbor.corp")).is_ok());
+        assert!(validate_body(CatalogKind::Registry, &registry("http://127.0.0.1:5000/")).is_ok(), "a port and a trailing slash are fine");
+        let minimal = json!({"display_name": "Open", "url": "https://ghcr.io", "enabled": true});
+        assert!(validate_body(CatalogKind::Registry, &minimal).is_ok(), "credentials and filters are optional");
+        let with = |field: &str, value: Value| {
+            let mut body = registry("https://harbor.corp");
+            body[field] = value;
+            body
+        };
+        let discovery = |value: Value| with("discovery", value);
+        for (label, body) in [
+            ("a url without a scheme", with("url", json!("harbor.corp"))),
+            ("a url with a path", with("url", json!("https://harbor.corp/v2"))),
+            ("a url with credentials", with("url", json!("https://user:pw@harbor.corp"))),
+            ("an ftp url", with("url", json!("ftp://harbor.corp"))),
+            ("a port that is not a number", with("url", json!("https://harbor.corp:abc"))),
+            ("an empty name", with("display_name", json!(" "))),
+            ("a secret ref without a name", with("secret_ref", json!({"store": "platform", "name": ""}))),
+            ("a tag pattern that is not a regex", discovery(json!({"tag_pattern": "([", "repositories": [], "use_catalog_api": true}))),
+            ("a repository pattern with spaces", discovery(json!({"repositories": ["agents /*"]}))),
+            ("a wildcard without the catalog api", discovery(json!({"repositories": ["agents/*"], "use_catalog_api": false}))),
+            ("an unknown field", with("password", json!("x"))),
+        ] {
+            assert!(matches!(validate_body(CatalogKind::Registry, &body), Err(Error::InvalidInput(_))), "{label} must be refused");
+        }
+        assert!(validate_body(CatalogKind::Registry, &discovery(json!({"repositories": ["agents/rust", "platform/worker"], "use_catalog_api": false}))).is_ok(), "exact names need no catalog api");
+        assert!(registry_host("HTTPS://x").is_err(), "the scheme is lower case, as in a url a person types");
+        assert_eq!(registry_host("https://Harbor.Corp:5000/").unwrap(), "harbor.corp:5000");
+        assert_eq!(reference_host(&pinned()).as_deref(), Some("harbor.corp"));
+    }
+
+    /// REQ-ARI-002 / REQ-ARI-006: an image names a registry of its organization that is on and is its host; the registry under an
+    /// image is not deleted, and switching a registry off takes no image away.
+    #[tokio::test]
+    async fn an_image_belongs_to_an_enabled_registry_of_its_host() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let (one, two) = (org(&pool).await, org(&pool).await);
+        let repo = PostgresModelCatalogRepository::new(pool);
+        let harbor = repo.create(one, CatalogKind::Registry, "corp-harbor", &registry("https://harbor.corp"), "alice").await?;
+        repo.create(one, CatalogKind::Registry, "ghcr", &json!({"display_name": "GHCR", "url": "https://ghcr.io", "enabled": true}), "alice").await?;
+        repo.create(two, CatalogKind::Registry, "other-org", &registry("https://harbor.corp"), "alice").await?;
+
+        // No registry of that name, a registry of another organization, and a host that is not the registry's.
+        let mut unknown = image(&pinned());
+        unknown["registry"] = json!("no-such-registry");
+        let error = repo.create(one, CatalogKind::Image, "i-unknown", &unknown, "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)) && error.to_string().contains("no-such-registry"), "{error:?}");
+        let mut foreign = image(&pinned());
+        foreign["registry"] = json!("other-org");
+        assert!(matches!(repo.create(one, CatalogKind::Image, "i-foreign", &foreign, "alice").await, Err(Error::InvalidInput(_))), "another organization's registry is not ours");
+        let mut elsewhere = image(&format!("ghcr.io/agents/rust@{DIGEST}"));
+        elsewhere["registry"] = json!("corp-harbor");
+        let error = repo.create(one, CatalogKind::Image, "i-elsewhere", &elsewhere, "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
+        assert!(error.to_string().contains("ghcr.io") && error.to_string().contains("harbor.corp"), "the refusal names both hosts: {error}");
+        // The same reference is fine under the registry whose host it is.
+        elsewhere["registry"] = json!("ghcr");
+        repo.create(one, CatalogKind::Image, "i-ghcr", &elsewhere, "alice").await?;
+
+        let created = repo.create(one, CatalogKind::Image, "rust-198", &image(&pinned()), "alice").await?;
+        let refused = repo.delete(harbor.id, 1, "alice").await.unwrap_err();
+        assert!(matches!(refused, Error::Conflict(_)) && refused.to_string().contains("image rust-198"), "the registry under an image stays and the refusal names the image: {refused:?}");
+
+        // Switched off: the image stays, an edit that keeps the reference is fine, a new image is refused.
+        let mut off = registry("https://harbor.corp");
+        off["enabled"] = json!(false);
+        repo.new_version(harbor.id, 1, &off, "alice").await?;
+        let mut renamed = image(&pinned());
+        renamed["display_name"] = json!("Rust 1.98 (renamed)");
+        repo.new_version(created.id, 1, &renamed, "alice").await?;
+        let error = repo.create(one, CatalogKind::Image, "rust-199", &image(&pinned()), "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)) && error.to_string().contains("disabled"), "{error:?}");
+        let mut moved = renamed.clone();
+        moved["reference"] = json!(format!("harbor.corp/agents/other@{DIGEST}"));
+        assert!(matches!(repo.new_version(created.id, 2, &moved, "alice").await, Err(Error::InvalidInput(_))), "pointing the image at another reference counts as registering it anew");
+        assert!(repo.list(Some(one), Some(CatalogKind::Image)).await?.iter().any(|e| e.slug == "rust-198"), "switching a registry off removes no image");
+
+        // Once no image refers to it, the registry goes.
+        repo.delete(created.id, 2, "alice").await?;
+        repo.delete(harbor.id, 2, "alice").await?;
         Ok(())
     }
 
@@ -1597,6 +1813,7 @@ mod image_tests {
         reset(&pool).await;
         let org = org(&pool).await;
         let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Registry, "corp-harbor", &registry("https://harbor.corp"), "alice").await?;
         let created = repo.create(org, CatalogKind::Image, "rust-198", &image(&pinned()), "alice").await?;
 
         let profile = |image: &str| json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image_digest":"worker@sha256:abc","image": image,"service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
