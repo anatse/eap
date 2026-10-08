@@ -101,6 +101,12 @@
   .value h3 { font-size: 16px; margin-bottom: 4px; }
   .value p { font-size: 13.5px; line-height: 1.42; color: var(--ink-2); }
 
+  /* доп. материалы */
+  .shot-cap { margin-top: 8px; font-size: 16px; line-height: 1.45; color: var(--ink-2); max-width: 1100px; }
+  .shot { margin-top: 16px; flex: 1; min-height: 0; background: var(--wash); border-radius: 14px; padding: 14px; display: flex; align-items: center; justify-content: center; }
+  .shot { cursor: zoom-in; }
+  .shot img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px; box-shadow: 0 1px 2px rgba(20,24,31,.08), 0 8px 24px rgba(20,24,31,.10); background: #fff; }
+
   .nav { position: fixed; bottom: 14px; right: 18px; display: flex; gap: 8px; z-index: 10; opacity: .25; transition: opacity .2s; }
   .nav:hover { opacity: 1; }
   .nav button { background: #1b2330; color: #dfe5ee; border: 1px solid #2c3646; border-radius: 8px; width: 34px; height: 30px; cursor: pointer; font-size: 15px; }
@@ -154,7 +160,7 @@
         </ul>
       </div>
     </div>
-    <div class="foot"><span>Среда автономной разработки</span><span>1 / 2</span></div>
+    <div class="foot"><span>Среда автономной разработки</span><span>1 / 6</span></div>
   </section>
 
   <!-- Слайд 2 -->
@@ -187,7 +193,43 @@
       <div class="value"><h3>Прозрачность для аудита</h3><p>Для любого изменения видно, кто и почему его сделал.</p></div>
       <div class="value"><h3>Данные внутри компании</h3><p>Код, знания и модели остаются в нашем контуре.</p></div>
     </div>
-    <div class="foot"><span>Среда автономной разработки</span><span>2 / 2</span></div>
+    <div class="foot"><span>Среда автономной разработки</span><span>2 / 6</span></div>
+  </section>
+
+  <!-- Слайд 3: доп. материалы -->
+  <section class="slide">
+    <p class="kicker"><i></i>Дополнительные материалы · экран продукта</p>
+    <h2>Диалог с агентом-исследователем</h2>
+    <p class="shot-cap">Человек задаёт вопрос, агент ищет ответ по архитектуре, файлам и спецификациям проекта. Видно каждое действие поиска и на каких источниках основан ответ.</p>
+    <a class="shot" href="screens/explorer-dialog.png" target="_blank" title="Открыть в полном размере"><img src="screens/explorer-dialog.png" alt="Диалог с агентом-исследователем"></a>
+    <div class="foot"><span>Среда автономной разработки</span><span>3 / 6</span></div>
+  </section>
+
+  <!-- Слайд 4: доп. материалы -->
+  <section class="slide">
+    <p class="kicker"><i></i>Дополнительные материалы · экран продукта</p>
+    <h2>Очередь задач</h2>
+    <p class="shot-cap">Задачи людей и агентов в одной очереди: кто взял задачу, состояние запуска агента, история попыток, запуск сейчас или по расписанию.</p>
+    <a class="shot" href="screens/task-queue.png" target="_blank" title="Открыть в полном размере"><img src="screens/task-queue.png" alt="Очередь задач"></a>
+    <div class="foot"><span>Среда автономной разработки</span><span>4 / 6</span></div>
+  </section>
+
+  <!-- Слайд 5: доп. материалы -->
+  <section class="slide">
+    <p class="kicker"><i></i>Дополнительные материалы · экран продукта</p>
+    <h2>Активность агентов</h2>
+    <p class="shot-cap">Каждый запуск агента на модели из AIHub: статус, расход токенов, хронология событий и переход к созданному merge request.</p>
+    <a class="shot" href="screens/agent-activity.png" target="_blank" title="Открыть в полном размере"><img src="screens/agent-activity.png" alt="Активность агентов"></a>
+    <div class="foot"><span>Среда автономной разработки</span><span>5 / 6</span></div>
+  </section>
+
+  <!-- Слайд 6: доп. материалы -->
+  <section class="slide">
+    <p class="kicker"><i></i>Дополнительные материалы · экран продукта</p>
+    <h2>Merge request: ревью спецификации</h2>
+    <p class="shot-cap">Агент подготовил спецификацию OpenSpec черновиком. Человек оставил блокирующее замечание, и пока оно не закрыто, изменение не будет слито.</p>
+    <a class="shot" href="screens/merge-request-review.png" target="_blank" title="Открыть в полном размере"><img src="screens/merge-request-review.png" alt="Merge request с ревью спецификации"></a>
+    <div class="foot"><span>Среда автономной разработки</span><span>6 / 6</span></div>
   </section>
 
 </div>

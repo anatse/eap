@@ -21,7 +21,7 @@ make that work.
 | [`DELIVERY_PLAN.md`](DELIVERY_PLAN.md) | The phase map (0 through 7) at a high level. |
 | [`tasks/`](tasks/) | Where the real work is tracked: one `phase-<n>-<name>.md` (task table) + `phase-<n>-context.md` (append-only decisions/gotchas log) per phase, detailed just before that phase starts. |
 | [`docs/ru/`](docs/ru/) | Russian-language business docs: verified feature inventory, product-vision one-pager, board presentation. |
-| [`presentation/`](presentation/) | **Презентации «Среда автономной разработки»** (HTML, открываются в браузере): [`one-pager.html`](presentation/one-pager.html) — два слайда для топ-менеджмента; [`landing.html`](presentation/landing.html) — рекламная страница; [`index.html`](presentation/index.html) — подробный дек на 7 слайдов со статусом и результатами пилота. |
+| [`presentation/`](presentation/) | **Презентации «Среда автономной разработки»** (HTML, открываются в браузере): [`one-pager.html`](presentation/one-pager.html) — два слайда для топ-менеджмента и четыре слайда со скриншотами продукта (`presentation/screens/`); [`landing.html`](presentation/landing.html) — рекламная страница; [`index.html`](presentation/index.html) — подробный дек на 7 слайдов со статусом и результатами пилота. |
 
 ## Current status
 
