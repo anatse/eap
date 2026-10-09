@@ -17,3 +17,6 @@ tasks:
   - id: validation-postgres-runtime
     type: test
     command: ["sh", "scripts/verify-validation-postgres-runtime.sh"]
+  - id: validation-execution-records
+    type: test
+    command: ["sh", "scripts/verify-validation-execution-records.sh"]
