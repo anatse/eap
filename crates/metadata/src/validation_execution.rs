@@ -162,8 +162,32 @@ impl PostgresValidationExecutionRepository {
         .await
         .map_err(db_error)?;
 
+        // Lock the principal row before recounting. This serializes reservations for one principal,
+        // while the count repairs stale counters left by pre-fix terminal executions.
+        sqlx::query("SELECT principal_id FROM validation_execution_quota WHERE principal_id = $1 FOR UPDATE")
+            .bind(&input.subject)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let active_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM validation_execution WHERE subject = $1 AND status IN ('queued', 'preparing', 'running', 'cancelling')",
+        )
+        .bind(&input.subject)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        sqlx::query(
+            "UPDATE validation_execution_quota SET active_count = $2, max_active = $3, updated_at = now() WHERE principal_id = $1",
+        )
+        .bind(&input.subject)
+        .bind(i32::try_from(active_count).map_err(|_| Error::Other("validation execution count exceeds integer range".into()))?)
+        .bind(max_active_per_principal)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
         let reserved: Option<i32> = sqlx::query_scalar(
-            "UPDATE validation_execution_quota SET active_count = active_count + 1, max_active = $2, updated_at = now() \
+            "UPDATE validation_execution_quota SET active_count = active_count + 1, updated_at = now() \
              WHERE principal_id = $1 AND active_count < $2 RETURNING active_count",
         )
         .bind(&input.subject)
@@ -355,19 +379,35 @@ impl PostgresValidationExecutionRepository {
         {
             return Err(Error::InvalidInput("invalid validation terminal update".into()));
         }
-        sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let subject: Option<String> = sqlx::query_scalar(
             "UPDATE validation_execution SET status = $3, stage = 'terminal', diagnostics = $4, \
              finished_at = now(), lease_token = NULL, lease_expires_at = NULL, updated_at = now() \
-             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling') AND lease_expires_at > now()",
+             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling') AND lease_expires_at > now() \
+             RETURNING subject",
         )
         .bind(id)
         .bind(lease_token)
         .bind(status)
         .bind(diagnostics)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map(|result| result.rows_affected() == 1)
-        .map_err(db_error)
+        .map_err(db_error)?;
+
+        if let Some(subject) = &subject {
+            let released = sqlx::query(
+                "UPDATE validation_execution_quota SET active_count = GREATEST(active_count - 1, 0), updated_at = now() WHERE principal_id = $1",
+            )
+            .bind(subject)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            if released.rows_affected() != 1 {
+                return Err(Error::Other("validation execution quota row disappeared before terminal release".into()));
+            }
+        }
+        tx.commit().await.map_err(db_error)?;
+        Ok(subject.is_some())
     }
 
     pub async fn get(&self, id: Uuid) -> Result<ValidationExecution> {
@@ -550,6 +590,37 @@ mod tests {
         let changed = input(repo_id, subject, "retry-key", json!({"tasks":[{"id":"check","command":["false"]}]}));
         assert!(matches!(repository.reserve(changed, 1).await, Err(Error::Conflict(_))));
         assert_eq!(repository.get(left.execution.id).await.unwrap().manifest_sha256, left.execution.manifest_sha256);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL service"]
+    async fn terminal_execution_releases_slot_and_reservation_repairs_stale_counter() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let repo_id = repo(&pool).await;
+        let subject = format!("quota-release-{}", Uuid::new_v4());
+        let first = input(repo_id, subject.clone(), "first", json!({"sha":"first"}));
+        let execution = repository.reserve(first, 1).await.unwrap().execution;
+        let lease = repository.claim(execution.id, 30).await.unwrap().unwrap();
+
+        assert!(repository.finish(execution.id, lease.lease_token, "succeeded", "done").await.unwrap());
+        let active_count: i32 = sqlx::query_scalar(
+            "SELECT active_count FROM validation_execution_quota WHERE principal_id = $1",
+        )
+        .bind(&subject)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(active_count, 0);
+
+        // Simulate the leaked derived counter from earlier releases.
+        sqlx::query("UPDATE validation_execution_quota SET active_count = 1 WHERE principal_id = $1")
+            .bind(&subject)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let second = input(repo_id, subject, "second", json!({"sha":"second"}));
+        assert!(repository.reserve(second, 1).await.is_ok());
     }
 
     #[tokio::test]
