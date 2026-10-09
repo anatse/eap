@@ -22,6 +22,7 @@ pub struct ValidationExecution {
     pub manifest: Value,
     pub manifest_sha256: String,
     pub idempotency_key: String,
+    pub runner: String,
     pub status: String,
     pub stage: String,
     pub current_task_id: Option<String>,
@@ -38,6 +39,7 @@ pub struct NewValidationExecution {
     pub implementation_sha: String,
     pub manifest: Value,
     pub idempotency_key: String,
+    pub runner: String,
     pub deadline_at: Option<DateTime<Utc>>,
 }
 
@@ -57,6 +59,7 @@ pub struct ValidationExecutionLease {
     pub implementation_sha: String,
     pub manifest: Value,
     pub lease_token: Uuid,
+    pub runner: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -68,6 +71,7 @@ struct LeaseRow {
     implementation_sha: String,
     manifest: Value,
     lease_token: Uuid,
+    runner: String,
 }
 
 impl From<LeaseRow> for ValidationExecutionLease {
@@ -80,6 +84,7 @@ impl From<LeaseRow> for ValidationExecutionLease {
             implementation_sha: row.implementation_sha,
             manifest: row.manifest,
             lease_token: row.lease_token,
+            runner: row.runner,
         }
     }
 }
@@ -94,6 +99,7 @@ struct ExecutionRow {
     manifest: Value,
     manifest_sha256: String,
     idempotency_key: String,
+    runner: String,
     status: String,
     stage: String,
     current_task_id: Option<String>,
@@ -112,6 +118,7 @@ impl From<ExecutionRow> for ValidationExecution {
             manifest: row.manifest,
             manifest_sha256: row.manifest_sha256,
             idempotency_key: row.idempotency_key,
+            runner: row.runner,
             status: row.status,
             stage: row.stage,
             current_task_id: row.current_task_id,
@@ -177,10 +184,10 @@ impl PostgresValidationExecutionRepository {
 
         let inserted: Option<ExecutionRow> = sqlx::query_as(
             "INSERT INTO validation_execution \
-             (id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, deadline_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             (id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, runner, deadline_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (repo_id, subject, idempotency_key) DO NOTHING \
-             RETURNING id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage, current_task_id, created_at, deadline_at",
+             RETURNING id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, runner, status, stage, current_task_id, created_at, deadline_at",
         )
         .bind(input.id)
         .bind(input.repo_id.as_uuid())
@@ -190,6 +197,7 @@ impl PostgresValidationExecutionRepository {
         .bind(&input.manifest)
         .bind(&manifest_sha256)
         .bind(&input.idempotency_key)
+        .bind(&input.runner)
         .bind(input.deadline_at)
         .fetch_optional(&mut *tx)
         .await
@@ -232,7 +240,7 @@ impl PostgresValidationExecutionRepository {
                  started_at = COALESCE(started_at, now()), updated_at = now() \
              WHERE id = $1 AND (status = 'queued' OR (status IN ('preparing', 'running', 'cancelling') \
                  AND COALESCE(lease_expires_at, '-infinity'::timestamptz) <= now())) \
-             RETURNING id, repo_id, subject, agent_run_id, implementation_sha, manifest, lease_token",
+             RETURNING id, repo_id, subject, agent_run_id, implementation_sha, manifest, lease_token, runner",
         )
         .bind(id)
         .bind(lease_token)
@@ -262,7 +270,7 @@ impl PostgresValidationExecutionRepository {
                  started_at = COALESCE(execution.started_at, now()), updated_at = now() \
              FROM candidate WHERE execution.id = candidate.id \
              RETURNING execution.id, execution.repo_id, execution.subject, execution.agent_run_id, \
-                 execution.implementation_sha, execution.manifest, execution.lease_token",
+                 execution.implementation_sha, execution.manifest, execution.lease_token, execution.runner",
         )
         .bind(lease_token)
         .bind(lease_seconds)
@@ -285,7 +293,7 @@ impl PostgresValidationExecutionRepository {
         }
         sqlx::query(
             "UPDATE validation_execution SET job_name = $3, job_uid_text = COALESCE($4, job_uid_text), updated_at = now() \
-             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling')",
+             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling') AND lease_expires_at > now()",
         )
         .bind(id)
         .bind(lease_token)
@@ -318,7 +326,7 @@ impl PostgresValidationExecutionRepository {
         sqlx::query(
             "UPDATE validation_execution SET status = $3, stage = $4, current_task_id = $5, diagnostics = $6, \
              lease_expires_at = now() + ($7 * interval '1 second'), updated_at = now() \
-             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling')",
+             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling') AND lease_expires_at > now()",
         )
         .bind(id)
         .bind(lease_token)
@@ -349,7 +357,7 @@ impl PostgresValidationExecutionRepository {
         sqlx::query(
             "UPDATE validation_execution SET status = $3, stage = 'terminal', diagnostics = $4, \
              finished_at = now(), lease_token = NULL, lease_expires_at = NULL, updated_at = now() \
-             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling')",
+             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling') AND lease_expires_at > now()",
         )
         .bind(id)
         .bind(lease_token)
@@ -363,7 +371,7 @@ impl PostgresValidationExecutionRepository {
 
     pub async fn get(&self, id: Uuid) -> Result<ValidationExecution> {
         let row = sqlx::query_as::<_, ExecutionRow>(
-            "SELECT id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage, current_task_id, created_at, deadline_at \
+            "SELECT id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, runner, status, stage, current_task_id, created_at, deadline_at \
              FROM validation_execution WHERE id = $1",
         )
         .bind(id)
@@ -382,7 +390,7 @@ async fn find_by_key(
     idempotency_key: &str,
 ) -> Result<Option<ExecutionRow>> {
     sqlx::query_as(
-        "SELECT id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage, current_task_id, created_at, deadline_at \
+        "SELECT id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, runner, status, stage, current_task_id, created_at, deadline_at \
          FROM validation_execution WHERE repo_id = $1 AND subject = $2 AND idempotency_key = $3",
     )
     .bind(repo_id.as_uuid())
@@ -412,6 +420,9 @@ fn validate_input(input: &NewValidationExecution, max_active: i32) -> Result<()>
     }
     if input.idempotency_key.trim().is_empty() || input.idempotency_key.len() > 200 {
         return Err(Error::InvalidInput("validation idempotency key must contain 1 to 200 bytes".into()));
+    }
+    if !matches!(input.runner.as_str(), "local" | "jenkins") {
+        return Err(Error::InvalidInput("validation runner must be local or jenkins".into()));
     }
     if max_active < 1 {
         return Err(Error::InvalidInput("validation principal quota must be positive".into()));
@@ -451,6 +462,7 @@ mod tests {
             implementation_sha: "a".repeat(40),
             manifest,
             idempotency_key: key.into(),
+            runner: "local".into(),
             deadline_at: None,
         }
     }
