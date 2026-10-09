@@ -292,7 +292,7 @@ impl PostgresValidationExecutionRepository {
             return Err(Error::InvalidInput("validation Job name must contain 1 to 63 bytes".into()));
         }
         sqlx::query(
-            "UPDATE validation_execution SET job_name = $3, job_uid_text = COALESCE($4, job_uid_text), updated_at = now() \
+            "UPDATE validation_execution SET job_name = $3, kubernetes_job_uid = COALESCE($4, kubernetes_job_uid), updated_at = now() \
              WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling') AND lease_expires_at > now()",
         )
         .bind(id)
