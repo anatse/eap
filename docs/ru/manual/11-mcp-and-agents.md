@@ -702,11 +702,30 @@ Allowlist образов (`APP_VALIDATION_IMAGE_ALLOWLIST`, раздел 11.6)
 image/risk policy; настройка профиля не разрешает репозиторию выбирать
 произвольный сервисный образ.
 
-В инкременте durable-validation-runtime 1.1 реализованы декларация,
-разрешение конфигурации и отказ до выдачи clone credential/вызова runner.
-Jenkins профили не поддерживает. Kubernetes запуск postgres-vector,
-preflight и cleanup реализуются задачей 1.2; до неё local также явно
-отклоняет service task. Одна лишь настройка image сервис не запускает.
+Kubernetes runner поддерживает профиль на Kubernetes 1.33 и новее.
+PostgreSQL запускается как native restartable init sidecar; обычный init
+preflight проверяет соединение и настоящие CREATE EXTENSION vector/ltree
+до checkout и компиляции. Jenkins и подменённый local runner профиль
+отклоняют.
+
+Сервис слушает только 127.0.0.1 внутри Pod. TEST_PG_MAINTENANCE_URL имеет
+значение postgres://validation@127.0.0.1:5432/postgres. Роль validation
+использует trust только в этом одноразовом Pod; credentials и данные
+shared PostgreSQL не используются. test-support создаёт отдельную БД
+и применяет зарегистрированные миграции проекта.
+
+Образ оператора должен предоставлять UID/GID 999 и команды sh, initdb,
+postgres, pg_isready, psql, timeout. Корневая ФС сервиса только для чтения,
+данные находятся в emptyDir размером 2 GiB. Preflight ограничен 60 секундами,
+runner ожидает успешный startup не более 120 секунд; общий deadline Job
+с профилем — 3600 секунд. Логи сервиса и preflight включаются в diagnostics.
+Native sidecar завершается вместе с main container; Job удаляется
+существующим cleanup runner. Долговечная отмена и подтверждённое освобождение
+quota относятся к задаче 2.4.
+
+Реальный прогон 1.2 на Kubernetes 1.35.1 подтвердил новую БД, vector/ltree,
+миграции и завершение sidecar при успехе, ошибке main и отказе preflight.
+После слияния оператор задаёт image и сам перезапускает backend.
 
 ## 11.7. Границы MCP и интерфейсов
 

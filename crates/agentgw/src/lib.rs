@@ -3296,10 +3296,18 @@ impl AgentGateway {
         image: &str,
         commands: &[ValidationCommand],
         sandbox_profile: &str,
+        services: &[validation_services::ResolvedValidationService],
     ) -> Result<ValidateProposedChangeOutput, McpError> {
         let client = kube::Client::try_default()
             .await
             .map_err(|e| McpError::internal_error(format!("no reachable Kubernetes cluster: {e}"), None))?;
+
+        if !services.is_empty() {
+            let version = client.apiserver_version().await
+                .map_err(|error| McpError::internal_error(format!("failed to check native sidecar support: {error}"), None))?;
+            validation_services::require_native_sidecars(&version.major, &version.minor)
+                .map_err(|error| McpError::invalid_request(error, None))?;
+        }
 
         let namespaces: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(client.clone());
         if namespaces
@@ -3320,105 +3328,25 @@ impl AgentGateway {
         }
 
         let job_name = format!("agent-validate-{}", Uuid::new_v4().simple());
-        let authenticated_clone_url = inject_credential(clone_url, pat_token);
-        // The generated script performs a bounded fetch of the one resolved
-        // immutable SHA and checks out FETCH_HEAD. It never walks the default
-        // branch or advertises/fetches every ref, which keeps repositories
-        // with many branches from turning validation bootstrap into a full
-        // clone. `/tmp/workspace`, not `/workspace` -- found live: an
-        // arbitrary caller-supplied `image` almost never has `/` itself
-        // writable by a non-root UID (mode 0755, root-owned, on
-        // virtually every base image), but `/tmp` is conventionally
-        // world-writable (mode 1777) everywhere.
-        let checkout_script = validation_checkout_script(&authenticated_clone_url, sha);
-        let command_script = validation_commands_script(commands);
-
-        // The validation image is intentionally a preloaded, offline toolchain.
-        // Do not overwrite its rustup PATH with the generic cargo path: the
-        // image keeps Rust 1.98.1 under /opt/rustup. The image also carries
-        // the pinned glibc ONNX Runtime archive used by ort-sys; these two
-        // variables make cargo test/build use that archive without a hidden
-        // network download or the image's musl-oriented static-link flags.
-        let mut validation_env = vec![
-            serde_json::json!({ "name": "PATH", "value": "/opt/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/opt/rustup/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }),
-        ];
-        if image.contains("rust-validation") {
-            validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_TARGET", "value": "x86_64-unknown-linux-gnu" }));
-            validation_env.push(serde_json::json!({ "name": "RUSTFLAGS", "value": "" }));
-            validation_env.push(serde_json::json!({ "name": "ORT_LIB_PATH", "value": "/opt/onnxruntime" }));
-            validation_env.push(serde_json::json!({ "name": "ORT_SKIP_DOWNLOAD", "value": "1" }));
-            // The workspace contains memory-heavy native crates. Keep cargo
-            // from discovering all host CPUs and starting enough rustc
-            // processes to hit the container limit during the final crates.
-            validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_JOBS", "value": "4" }));
-        }
-        let mut container_spec = serde_json::json!({
-            "name": "validate",
-            "image": image,
-            "command": ["sh", "-c", command_script],
-            "env": validation_env,
-            "securityContext": {
-                "allowPrivilegeEscalation": false,
-                "readOnlyRootFilesystem": false,
-                "capabilities": { "drop": ["ALL"] },
-            },
-            "resources": {
-                "requests": { "cpu": VALIDATE_CPU_REQUEST, "memory": VALIDATE_MEMORY_REQUEST },
-                "limits": { "cpu": VALIDATE_CPU_LIMIT, "memory": VALIDATE_MEMORY_LIMIT },
-            },
-        });
-        let mut pod_spec = serde_json::json!({
-            "restartPolicy": "Never",
-            "automountServiceAccountToken": false,
-            // `runAsUser` is load-bearing, not decorative -- found live:
-            // `runAsNonRoot: true` alone only *rejects* a container
-            // whose image happens to declare a root USER, it doesn't
-            // pick a non-root one, so any image without its own
-            // non-root USER (most arbitrary toolchain images, including
-            // the real `alpine/git` this tool's own test uses) fails to
-            // start at all with "container has runAsNonRoot and image
-            // will run as root". 1000 is the conventional non-root
-            // default UID (matches e.g. Node's own `node` user) --
-            // doesn't need to exist in `/etc/passwd` for `sh`/`git`/an
-            // arbitrary build command to run under it.
-            "securityContext": { "runAsNonRoot": true, "runAsUser": 1000, "seccompProfile": { "type": "RuntimeDefault" } },
-            "initContainers": [{
-                "name": "checkout",
-                "image": "docker.io/alpine/git:latest",
-                "command": ["sh", "-c", checkout_script],
-                "securityContext": {
-                    "allowPrivilegeEscalation": false,
-                    "readOnlyRootFilesystem": false,
-                    "capabilities": { "drop": ["ALL"] },
-                },
-                "volumeMounts": [{ "name": "workspace", "mountPath": "/tmp/workspace" }],
-            }],
-            "containers": [container_spec.take()],
-            "volumes": [{ "name": "workspace", "emptyDir": {} }],
-        });
-        pod_spec["containers"][0]["volumeMounts"] = serde_json::json!([{ "name": "workspace", "mountPath": "/tmp/workspace" }]);
-        let runtime_class = Self::runtime_class_for_sandbox_profile(sandbox_profile, self.kata_runtime_class.as_deref())
-            .map_err(|error| McpError::internal_error(error, None))?;
-        if let Some(runtime_class) = runtime_class {
-            pod_spec["runtimeClassName"] = serde_json::Value::String(runtime_class);
-        }
-        let job_spec = serde_json::json!({
-            "apiVersion": "batch/v1",
-            "kind": "Job",
-            "metadata": { "name": job_name, "namespace": Self::VALIDATION_NAMESPACE },
-            "spec": {
-                "backoffLimit": 0,
-                "ttlSecondsAfterFinished": 600,
-                "template": { "spec": pod_spec },
-            },
-        });
-        let job: Job = serde_json::from_value(job_spec).map_err(|e| McpError::internal_error(format!("failed to build the validation Job spec: {e}"), None))?;
+        let job = build_validation_job(ValidationJobSpec {
+            job_name: &job_name,
+            clone_url,
+            pat_token,
+            sha,
+            image,
+            commands,
+            sandbox_profile,
+            kata_runtime_class: self.kata_runtime_class.as_deref(),
+            services,
+        })?;
 
         let jobs: Api<Job> = Api::namespaced(client.clone(), Self::VALIDATION_NAMESPACE);
         if let Err(e) = jobs.create(&PostParams::default(), &job).await {
             return Err(McpError::internal_error(format!("failed to create the validation Job: {e}"), None));
         }
 
+        let startup_started = std::time::Instant::now();
+        let mut service_preflight_ready = services.is_empty();
         let outcome = loop {
             let current = match jobs.get(&job_name).await {
                 Ok(j) => j,
@@ -3434,6 +3362,18 @@ impl AgentGateway {
             if status.failed.unwrap_or(0) > 0 {
                 break "job failed";
             }
+            if !service_preflight_ready {
+                let pods: Api<Pod> = Api::namespaced(client.clone(), Self::VALIDATION_NAMESPACE);
+                if let Ok(list) = pods.list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}"))).await {
+                    service_preflight_ready = list.items.iter().any(|pod| pod.status.as_ref()
+                        .and_then(|status| status.init_container_statuses.as_ref())
+                        .is_some_and(|statuses| statuses.iter().any(|container| container.name == "service-preflight"
+                            && container.state.as_ref().and_then(|state| state.terminated.as_ref()).is_some_and(|state| state.exit_code == 0))));
+                }
+                if !service_preflight_ready && startup_started.elapsed().as_secs() >= validation_services::SERVICE_STARTUP_TIMEOUT_SECONDS {
+                    break "service preflight timed out";
+                }
+            }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         };
 
@@ -3443,7 +3383,11 @@ impl AgentGateway {
                 Some(pod_name) => {
                     let pod = list.items.first().expect("pod name came from the first pod");
                     let mut chunks = Vec::new();
-                    for container in ["checkout", "validate"] {
+                    let mut containers = vec!["checkout", "validate"];
+                    if !services.is_empty() {
+                        containers.splice(0..0, ["postgres-vector", "service-preflight"]);
+                    }
+                    for container in containers {
                         let result = pods
                             .logs(
                                 &pod_name,
@@ -3579,6 +3523,124 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
     format!(
         "set -eu; export GIT_CONFIG_GLOBAL=/tmp/gitconfig; mkdir -p /tmp/workspace; cd /tmp/workspace; git init --quiet; git config --global --add safe.directory /tmp/workspace; git remote add origin {clone_url}; git -c http.sslVerify=false fetch --quiet --depth=2 origin {sha}; git checkout --quiet --detach FETCH_HEAD; test \"$(git rev-parse HEAD)\" = {sha}"
     )
+}
+
+
+struct ValidationJobSpec<'a> {
+    job_name: &'a str,
+    clone_url: &'a str,
+    pat_token: &'a str,
+    sha: &'a str,
+    image: &'a str,
+    commands: &'a [ValidationCommand],
+    sandbox_profile: &'a str,
+    kata_runtime_class: Option<&'a str>,
+    services: &'a [validation_services::ResolvedValidationService],
+}
+
+/// The runner and its live tests serialize this same production Job artifact.
+fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
+    let ValidationJobSpec { job_name, clone_url, pat_token, sha, image, commands, sandbox_profile, kata_runtime_class, services } = spec;
+        let authenticated_clone_url = inject_credential(clone_url, pat_token);
+        // The generated script performs a bounded fetch of the one resolved
+        // immutable SHA and checks out FETCH_HEAD. It never walks the default
+        // branch or advertises/fetches every ref, which keeps repositories
+        // with many branches from turning validation bootstrap into a full
+        // clone. `/tmp/workspace`, not `/workspace` -- found live: an
+        // arbitrary caller-supplied `image` almost never has `/` itself
+        // writable by a non-root UID (mode 0755, root-owned, on
+        // virtually every base image), but `/tmp` is conventionally
+        // world-writable (mode 1777) everywhere.
+        let checkout_script = validation_checkout_script(&authenticated_clone_url, sha);
+        let command_script = validation_commands_script(commands);
+
+        // The validation image is intentionally a preloaded, offline toolchain.
+        // Do not overwrite its rustup PATH with the generic cargo path: the
+        // image keeps Rust 1.98.1 under /opt/rustup. The image also carries
+        // the pinned glibc ONNX Runtime archive used by ort-sys; these two
+        // variables make cargo test/build use that archive without a hidden
+        // network download or the image's musl-oriented static-link flags.
+        let mut validation_env = vec![
+            serde_json::json!({ "name": "PATH", "value": "/opt/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/opt/rustup/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }),
+        ];
+        if image.contains("rust-validation") {
+            validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_TARGET", "value": "x86_64-unknown-linux-gnu" }));
+            validation_env.push(serde_json::json!({ "name": "RUSTFLAGS", "value": "" }));
+            validation_env.push(serde_json::json!({ "name": "ORT_LIB_PATH", "value": "/opt/onnxruntime" }));
+            validation_env.push(serde_json::json!({ "name": "ORT_SKIP_DOWNLOAD", "value": "1" }));
+            // The workspace contains memory-heavy native crates. Keep cargo
+            // from discovering all host CPUs and starting enough rustc
+            // processes to hit the container limit during the final crates.
+            validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_JOBS", "value": "4" }));
+        }
+        let mut container_spec = serde_json::json!({
+            "name": "validate",
+            "image": image,
+            "command": ["sh", "-c", command_script],
+            "env": validation_env,
+            "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "readOnlyRootFilesystem": false,
+                "capabilities": { "drop": ["ALL"] },
+            },
+            "resources": {
+                "requests": { "cpu": VALIDATE_CPU_REQUEST, "memory": VALIDATE_MEMORY_REQUEST },
+                "limits": { "cpu": VALIDATE_CPU_LIMIT, "memory": VALIDATE_MEMORY_LIMIT },
+            },
+        });
+        let mut pod_spec = serde_json::json!({
+            "restartPolicy": "Never",
+            "automountServiceAccountToken": false,
+            // `runAsUser` is load-bearing, not decorative -- found live:
+            // `runAsNonRoot: true` alone only *rejects* a container
+            // whose image happens to declare a root USER, it doesn't
+            // pick a non-root one, so any image without its own
+            // non-root USER (most arbitrary toolchain images, including
+            // the real `alpine/git` this tool's own test uses) fails to
+            // start at all with "container has runAsNonRoot and image
+            // will run as root". 1000 is the conventional non-root
+            // default UID (matches e.g. Node's own `node` user) --
+            // doesn't need to exist in `/etc/passwd` for `sh`/`git`/an
+            // arbitrary build command to run under it.
+            "securityContext": { "runAsNonRoot": true, "runAsUser": 1000, "seccompProfile": { "type": "RuntimeDefault" } },
+            "initContainers": [{
+                "name": "checkout",
+                "image": "docker.io/alpine/git:latest",
+                "command": ["sh", "-c", checkout_script],
+                "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "readOnlyRootFilesystem": false,
+                    "capabilities": { "drop": ["ALL"] },
+                },
+                "volumeMounts": [{ "name": "workspace", "mountPath": "/tmp/workspace" }],
+            }],
+            "containers": [container_spec.take()],
+            "volumes": [{ "name": "workspace", "emptyDir": {} }],
+        });
+        pod_spec["containers"][0]["volumeMounts"] = serde_json::json!([{ "name": "workspace", "mountPath": "/tmp/workspace" }]);
+        validation_services::configure_postgres_runtime(&mut pod_spec, services)
+            .map_err(|error| McpError::invalid_request(error, None))?;
+        let runtime_class = AgentGateway::runtime_class_for_sandbox_profile(sandbox_profile, kata_runtime_class)
+            .map_err(|error| McpError::internal_error(error, None))?;
+        if let Some(runtime_class) = runtime_class {
+            pod_spec["runtimeClassName"] = serde_json::Value::String(runtime_class);
+        }
+        let mut job_spec = serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": { "name": job_name, "namespace": AgentGateway::VALIDATION_NAMESPACE },
+            "spec": {
+                "backoffLimit": 0,
+                "ttlSecondsAfterFinished": 600,
+                "template": { "spec": pod_spec },
+            },
+        });
+        if !services.is_empty() {
+            job_spec["spec"]["activeDeadlineSeconds"] = serde_json::json!(3600);
+        }
+        serde_json::from_value(job_spec).map_err(|e| McpError::internal_error(format!("failed to build the validation Job spec: {e}"), None))
+
+
 }
 
 #[derive(Debug, Clone)]
@@ -9323,7 +9385,8 @@ impl AgentGateway {
         } else {
             validation_services::ValidationServiceProfiles::default()
         };
-        validation_services::admit_service_profiles(&commands, &service_profiles, runner, &[])
+        let supported_local_profiles: &[&str] = if self.validation_job_runner.is_none() { &["postgres-vector"] } else { &[] };
+        let services = validation_services::admit_service_profiles(&commands, &service_profiles, runner, supported_local_profiles)
             .map_err(|error| McpError::invalid_request(error, None))?;
 
         // A fresh, minutes-lived credential for this one job -- never
@@ -9357,6 +9420,7 @@ impl AgentGateway {
                         image,
                         &commands,
                         &sandbox_profile,
+                        &services,
                     )
                     .await
                 }
@@ -14596,5 +14660,107 @@ mod merge_tool_surface_tests {
     fn exposes_backend_build_info_on_the_mcp_surface() {
         let registered = AgentGateway::registered_tool_names();
         assert!(registered.iter().any(|tool| tool.name == "get_backend_build_info"));
+    }
+}
+
+#[cfg(test)]
+mod validation_postgres_runtime_tests {
+    use super::*;
+
+    fn job(services: &[validation_services::ResolvedValidationService]) -> serde_json::Value {
+        let commands = vec![ValidationCommand { id: "probe".into(), task_type: "test".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: vec!["postgres-vector".into()] }];
+        serde_json::to_value(build_validation_job(ValidationJobSpec {
+            job_name: "validation-postgres-probe",
+            clone_url: "https://example.invalid/repository.git",
+            pat_token: "probe-not-secret",
+            sha: &"a".repeat(40),
+            image: "localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache",
+            commands: &commands,
+            sandbox_profile: "isolated",
+            kata_runtime_class: None,
+            services,
+        }).unwrap()).unwrap()
+    }
+
+    fn services() -> Vec<validation_services::ResolvedValidationService> {
+        vec![validation_services::ResolvedValidationService { name: "postgres-vector".into(), image: format!("registry.internal/pgvector@sha256:{}", "a".repeat(64)) }]
+    }
+
+    #[test]
+    fn postgres_is_a_native_sidecar_with_an_isolated_data_volume() {
+        let job = job(&services());
+        let pod = &job["spec"]["template"]["spec"];
+        assert_eq!(pod["initContainers"][0]["name"], "postgres-vector");
+        assert_eq!(pod["initContainers"][0]["restartPolicy"], "Always");
+        assert_eq!(pod["initContainers"][0]["securityContext"]["runAsUser"], 999);
+        assert_eq!(pod["securityContext"]["fsGroup"], 1000);
+        assert_eq!(pod["automountServiceAccountToken"], false);
+        assert!(pod.get("hostNetwork").is_none());
+        assert!(pod["volumes"].as_array().unwrap().iter().any(|volume| volume["name"] == "validation-postgres" && volume.get("emptyDir").is_some()));
+    }
+
+    #[test]
+    fn preflight_precedes_checkout_and_compile_and_injects_the_loopback_url() {
+        let job = job(&services());
+        let pod = &job["spec"]["template"]["spec"];
+        assert_eq!(pod["initContainers"][1]["name"], "service-preflight");
+        assert_eq!(pod["initContainers"][2]["name"], "checkout");
+        let script = pod["initContainers"][1]["command"][2].as_str().unwrap();
+        assert!(script.contains("CREATE EXTENSION IF NOT EXISTS vector"));
+        assert!(script.contains("CREATE EXTENSION IF NOT EXISTS ltree"));
+        assert!(script.contains("SERVICE_PREFLIGHT status=failed"));
+        assert!(pod["containers"][0]["env"].as_array().unwrap().iter().any(|env| env["name"] == "TEST_PG_MAINTENANCE_URL" && env["value"] == "postgres://validation@127.0.0.1:5432/postgres"));
+        assert!(job["spec"]["activeDeadlineSeconds"].as_u64().is_some_and(|seconds| seconds > 0));
+    }
+
+    /// Emits live probe manifests from the production builder. Host provisioning
+    /// replaces only checkout with an exact git archive streamed into the sandbox.
+    #[test]
+    #[ignore = "operator-driven live Kubernetes probe"]
+    fn emit_validation_postgres_probe_jobs() {
+        let directory = std::env::var("VALIDATION_PROBE_DIRECTORY").expect("probe directory");
+        let image = std::env::var("APP_VALIDATION_POSTGRES_VECTOR_IMAGE").expect("pinned probe service image");
+        let run_id = std::env::var("VALIDATION_PROBE_RUN_ID").expect("probe Agent Run trace");
+        std::fs::create_dir_all(&directory).unwrap();
+        for case in ["healthy", "unhealthy", "main-failure"] {
+            let command = match case {
+                "healthy" => vec!["sh".into(), "-c".into(), "deadline=$(($(date +%s) + 120)); while [ ! -f /tmp/workspace/.validation-ready ]; do test $(date +%s) -lt $deadline || exit 72; sleep 1; done; cargo test --locked -p test-support --lib isolated_validation_postgres_applies_real_migrations -- --ignored --nocapture".into()],
+                _ => vec!["sh".into(), "-c".into(), "echo VALIDATION_MAIN_REACHED; exit 23".into()],
+            };
+            let commands = vec![ValidationCommand { id: format!("postgres-{case}"), task_type: "test".into(), command, contexts: Vec::new(), runner: None, services: vec!["postgres-vector".into()] }];
+            let services = vec![validation_services::ResolvedValidationService { name: "postgres-vector".into(), image: image.clone() }];
+            let name = format!("validation-pg-{case}-{}", Uuid::new_v4().simple());
+            let mut job = serde_json::to_value(build_validation_job(ValidationJobSpec {
+                job_name: &name,
+                clone_url: "https://example.invalid/repository.git",
+                pat_token: "probe-not-secret",
+                sha: &"a".repeat(40),
+                image: "localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache",
+                commands: &commands,
+                sandbox_profile: "isolated",
+                kata_runtime_class: None,
+                services: &services,
+            }).unwrap()).unwrap();
+            job["metadata"]["annotations"] = serde_json::json!({ "enterprise-git-platform/agent-run-id": run_id });
+            job["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(900);
+            job["spec"]["activeDeadlineSeconds"] = serde_json::json!(600);
+            let pod = &mut job["spec"]["template"]["spec"];
+            pod["initContainers"].as_array_mut().unwrap().iter_mut()
+                .find(|container| container["name"] == "checkout").unwrap()["command"] = serde_json::json!(["sh", "-c", "true"]);
+            if case == "unhealthy" {
+                pod["initContainers"][0]["command"] = serde_json::json!(["sh", "-c", "exit 1"]);
+            }
+            std::fs::write(format!("{directory}/{case}.json"), serde_json::to_vec_pretty(&job).unwrap()).unwrap();
+            println!("VALIDATION_POSTGRES_PROBE_MANIFEST case={case} name={name}");
+        }
+    }
+
+    #[test]
+    fn a_legacy_job_has_no_database_sidecar_or_injected_database_url() {
+        let job = job(&[]);
+        let pod = &job["spec"]["template"]["spec"];
+        assert_eq!(pod["initContainers"].as_array().unwrap().len(), 1);
+        assert_eq!(pod["initContainers"][0]["name"], "checkout");
+        assert!(!pod["containers"][0]["env"].as_array().unwrap().iter().any(|env| env["name"] == "TEST_PG_MAINTENANCE_URL"));
     }
 }

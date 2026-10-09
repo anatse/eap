@@ -62,8 +62,7 @@ impl ValidationServiceProfiles {
 }
 
 /// Called before minting clone credentials or invoking either external runner.
-/// Task 1.2 supplies the Kubernetes fixture implementation; until that is present
-/// no configured profile can silently execute without its promised service.
+/// Supported profiles must match the selected runner's actual fixture implementation.
 pub fn admit_service_profiles(
     commands: &[ValidationCommand],
     profiles: &ValidationServiceProfiles,
@@ -78,6 +77,95 @@ pub fn admit_service_profiles(
         return Err(format!("runner local does not support validation service profile {:?}", profile.name));
     }
     Ok(resolved)
+}
+
+
+pub const POSTGRES_MAINTENANCE_URL: &str = "postgres://validation@127.0.0.1:5432/postgres";
+pub const SERVICE_STARTUP_TIMEOUT_SECONDS: u64 = 120;
+const SERVICE_PREFLIGHT_SECONDS: u64 = 60;
+
+/// Fail closed on clusters where native sidecars are not a stable API.
+pub fn require_native_sidecars(major: &str, minor: &str) -> Result<(), String> {
+    let major = major.parse::<u32>().ok();
+    let minor = minor.trim_end_matches('+').parse::<u32>().ok();
+    if major == Some(1) && minor.is_some_and(|minor| minor >= 33) {
+        Ok(())
+    } else {
+        Err("postgres-vector requires Kubernetes 1.33 or later with native sidecars".into())
+    }
+}
+
+/// Apply the operator-owned fixture to the actual validation Pod spec. Neither the
+/// repository nor its build image can supply a container, host address or credential.
+pub fn configure_postgres_runtime(
+    pod: &mut serde_json::Value,
+    services: &[ResolvedValidationService],
+) -> Result<(), String> {
+    if services.is_empty() {
+        return Ok(());
+    }
+    if services.len() != 1 || services[0].name != "postgres-vector" || !digest_pinned_image(&services[0].image) {
+        return Err("invalid or conflicting resolved validation service profiles".into());
+    }
+    let image = &services[0].image;
+    let mut init = pod["initContainers"].as_array().cloned().ok_or("validation Pod has no init containers")?;
+    let startup = "set -eu; initdb -D /tmp/validation-postgres/data -U validation --auth=trust --encoding=UTF8 --no-locale; exec postgres -D /tmp/validation-postgres/data -c listen_addresses=127.0.0.1 -c unix_socket_directories=/tmp/validation-postgres -c shared_buffers=32MB -c max_connections=40";
+    let preflight = format!(
+        "set -eu; echo 'SERVICE_PREFLIGHT status=started'; deadline=$(($(date +%s) + {SERVICE_PREFLIGHT_SECONDS})); while ! timeout 5s psql -X -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS ltree;' > /tmp/preflight-result 2>&1; do if [ $(date +%s) -ge $deadline ]; then cat /tmp/preflight-result; echo 'SERVICE_PREFLIGHT status=failed reason=postgres_not_ready_or_extensions_unavailable' >&2; exit 1; fi; sleep 1; done; cat /tmp/preflight-result; echo 'SERVICE_PREFLIGHT status=ready'"
+    );
+    let security = serde_json::json!({
+        "runAsNonRoot": true, "runAsUser": 999, "runAsGroup": 999,
+        "allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
+        "capabilities": { "drop": ["ALL"] }
+    });
+    init.splice(0..0, [
+        serde_json::json!({
+            "name": "postgres-vector", "image": image, "restartPolicy": "Always",
+            "command": ["sh", "-c", startup],
+            "securityContext": security,
+            "resources": { "requests": { "cpu": "100m", "memory": "128Mi" }, "limits": { "cpu": "1", "memory": "512Mi" } },
+            "volumeMounts": [{ "name": "validation-postgres", "mountPath": "/tmp/validation-postgres" }],
+            "readinessProbe": { "exec": { "command": ["pg_isready", "-h", "127.0.0.1", "-U", "validation", "-d", "postgres"] }, "periodSeconds": 2, "timeoutSeconds": 1 }
+        }),
+        serde_json::json!({
+            "name": "service-preflight", "image": image, "command": ["sh", "-c", preflight],
+            "env": [
+                { "name": "PGHOST", "value": "127.0.0.1" },
+                { "name": "PGUSER", "value": "validation" },
+                { "name": "PGDATABASE", "value": "postgres" },
+                { "name": "PGCONNECT_TIMEOUT", "value": "1" }
+            ],
+            "securityContext": security,
+            "resources": { "requests": { "cpu": "50m", "memory": "32Mi" }, "limits": { "cpu": "200m", "memory": "128Mi" } },
+            "volumeMounts": [{ "name": "validation-preflight", "mountPath": "/tmp" }]
+        }),
+    ]);
+    pod["initContainers"] = serde_json::json!(init);
+    pod["securityContext"]["fsGroup"] = serde_json::json!(1000);
+    pod["terminationGracePeriodSeconds"] = serde_json::json!(10);
+    let volumes = pod["volumes"].as_array_mut().ok_or("validation Pod has no volumes")?;
+    volumes.push(serde_json::json!({ "name": "validation-postgres", "emptyDir": { "sizeLimit": "2Gi" } }));
+    volumes.push(serde_json::json!({ "name": "validation-preflight", "emptyDir": { "sizeLimit": "1Mi" } }));
+    let containers = pod["containers"].as_array_mut().ok_or("validation Pod has no main containers")?;
+    for container in containers {
+        let env = container["env"].as_array_mut().ok_or("validation container has no environment")?;
+        env.push(serde_json::json!({ "name": "TEST_PG_MAINTENANCE_URL", "value": POSTGRES_MAINTENANCE_URL }));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod validation_postgres_config_tests {
+    use super::*;
+
+    #[test]
+    fn older_or_unknown_clusters_are_rejected() {
+        for (major, minor) in [("1", "28"), ("1", "32"), ("", ""), ("2", "0"), ("1", "unknown")] {
+            assert!(require_native_sidecars(major, minor).is_err());
+        }
+        assert!(require_native_sidecars("1", "35").is_ok());
+        assert!(require_native_sidecars("1", "33+").is_ok());
+    }
 }
 
 fn digest_pinned_image(image: &str) -> bool {
