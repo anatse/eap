@@ -3370,22 +3370,11 @@ impl AgentGateway {
                         None,
                     )
                 })?;
-                let execution_label = execution_id.simple().to_string();
-                let matches_execution = existing.as_ref().is_some_and(|existing| {
-                    existing.metadata.labels.as_ref()
-                        .and_then(|labels| labels.get("enterprisegitplatform.io/validation-execution"))
-                        .is_some_and(|value| value == &execution_label)
-                        && existing.metadata.annotations.as_ref()
-                            .and_then(|annotations| annotations.get("enterprisegitplatform.io/implementation-sha"))
-                            .is_some_and(|value| value == sha)
-                });
-                if !matches_execution {
-                    return Err(McpError::internal_error(
+                recover_validation_job_after_create_error(existing, execution_id, sha)
+                    .ok_or_else(|| McpError::internal_error(
                         format!("failed to create validation Job and no matching execution Job exists: {create_error}"),
                         None,
-                    ));
-                }
-                existing.expect("matching execution Job was checked above")
+                    ))?
             }
         };
         let job_uid = job_record.metadata.uid;
@@ -4119,11 +4108,19 @@ fn try_acquire_validation_slot(in_flight: &Arc<Mutex<HashMap<String, ()>>>, subj
 }
 
 fn recover_validation_job_after_create_error(
-    _existing: Option<k8s_openapi::api::batch::v1::Job>,
-    _execution_id: Uuid,
-    _sha: &str,
+    existing: Option<k8s_openapi::api::batch::v1::Job>,
+    execution_id: Uuid,
+    sha: &str,
 ) -> Option<k8s_openapi::api::batch::v1::Job> {
-    None
+    let execution_label = execution_id.simple().to_string();
+    existing.filter(|job| {
+        job.metadata.labels.as_ref()
+            .and_then(|labels| labels.get("enterprisegitplatform.io/validation-execution"))
+            .is_some_and(|value| value == &execution_label)
+            && job.metadata.annotations.as_ref()
+                .and_then(|annotations| annotations.get("enterprisegitplatform.io/implementation-sha"))
+                .is_some_and(|value| value == sha)
+    })
 }
 
 /// NF-6 (`tasks/new_features_plan.md`): a real, pure mapping from
