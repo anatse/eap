@@ -10714,6 +10714,76 @@ rules:
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
+    /// registry-bearer-auth 1.2 (REQ-ARI-009) through the routes: a registry that asks for a token, with the token service in its settings, is
+    /// searched, its image is registered by tag and an image is saved with its digest checked; the same registry without those settings, and with
+    /// a wrong password, is refused with a reason that says what to change.
+    #[tokio::test]
+    async fn a_registry_that_asks_for_a_token_is_searched_and_its_images_are_checked_through_the_service_in_its_settings() {
+        use crate::oci_registry::test_registry::{PASSWORD, USER};
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Token Registry", common::OrgSlug::new(format!("token_reg_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-t", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-t").await;
+        let app = build_app(state);
+        let catalog = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let s = Uuid::new_v4().simple().to_string();
+
+        let issuer = crate::oci_registry::token_service::TokenIssuer::new();
+        let service = crate::oci_registry::token_service::TokenService::start(&issuer, Some((USER, PASSWORD)), "token").await;
+        let registry = crate::oci_registry::test_registry::TestRegistry::start_with_tokens(&issuer, &service.url()).await;
+        let digest = registry.push_image("agents/node", Some("1.0"), "token-registry", false).await;
+        for (name, value) in [(format!("good-{s}"), format!("{USER}:{PASSWORD}")), (format!("bad-{s}"), format!("{USER}:wrong-password"))] {
+            assert_eq!(put_json_as(&app, Some(&admin), &format!("/orgs/{}/model-catalog-secrets/{name}", org.as_uuid()), serde_json::json!({"value": value})).await.0, StatusCode::OK);
+        }
+        let secret_ref = |name: String| serde_json::json!({"store": "platform", "name": name, "version": 1});
+        let make_registry = |name: &str, secret: String, login: serde_json::Value| {
+            let (app, admin, catalog, url) = (app.clone(), admin.clone(), catalog.clone(), registry.url());
+            let slug = format!("{name}-{s}");
+            let secret = secret_ref(secret);
+            async move {
+                let mut body = serde_json::json!({"display_name": slug, "url": url, "secret_ref": secret, "enabled": true});
+                body.as_object_mut().unwrap().extend(login.as_object().unwrap().clone());
+                let (status, made) = post_json_as(&app, Some(&admin), &catalog, serde_json::json!({"kind": "registry", "slug": slug, "body": body})).await;
+                assert_eq!(status, StatusCode::CREATED, "{made}");
+                made["id"].as_str().unwrap().to_owned()
+            }
+        };
+        let login = serde_json::json!({"login_type": "basic", "login_url": service.url()});
+        let good = make_registry("good", format!("good-{s}"), login.clone()).await;
+        let bad = make_registry("bad", format!("bad-{s}"), login).await;
+        let bare = make_registry("bare", format!("good-{s}"), serde_json::json!({})).await;
+
+        // Search: the catalog and the tags are read through the token.
+        let (status, found) = get_json_as(&app, Some(&admin), &format!("/model-catalog/{good}/discover")).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["repositories"][0]["name"], "agents/node", "{found}");
+        assert_eq!(found["repositories"][0]["tags"], serde_json::json!(["1.0"]), "{found}");
+
+        // Register by tag, and save an image by digest: both ask the registry for the manifest through a token.
+        let register = format!("/orgs/{}/agent-images/register", org.as_uuid());
+        let (status, image) = post_json_as(&app, Some(&admin), &register, serde_json::json!({"registry": format!("good-{s}"), "repository": "agents/node", "tag": "1.0", "slug": format!("node-{s}"), "display_name": "Node", "roles": ["coding"]})).await;
+        assert_eq!(status, StatusCode::CREATED, "{image}");
+        assert_eq!(image["body"]["verified_digest"], digest.as_str());
+        let reference = format!("{}/agents/node@{digest}", registry.host());
+        let (status, saved) = post_json_as(&app, Some(&admin), &catalog, serde_json::json!({"kind": "image", "slug": format!("node-d-{s}"), "body": {"display_name": "Node by digest", "registry": format!("good-{s}"), "reference": reference, "roles": ["coding"]}})).await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        assert_eq!(saved["body"]["verified_digest"], digest.as_str());
+
+        // Refusals: the reason names what to change, and nothing is saved.
+        let (status, refused) = get_json_as(&app, Some(&admin), &format!("/model-catalog/{bare}/discover")).await;
+        assert!(status == StatusCode::UNPROCESSABLE_ENTITY && refused.to_string().contains("set login_type and login_url"), "{status} {refused}");
+        let (status, refused) = post_json_as(&app, Some(&admin), &register, serde_json::json!({"registry": format!("bad-{s}"), "repository": "agents/node", "tag": "1.0", "slug": format!("node-bad-{s}"), "display_name": "Bad", "roles": ["coding"]})).await;
+        assert!(status == StatusCode::UNPROCESSABLE_ENTITY && refused.to_string().contains("token service") && refused.to_string().contains("rejected the credentials"), "{status} {refused}");
+        assert!(!refused.to_string().contains("wrong-password"), "{refused}");
+        let (_, listed) = get_json_as(&app, Some(&admin), &format!("{catalog}?kind=image")).await;
+        assert!(!listed.to_string().contains(&format!("node-bad-{s}")), "a refused image is not saved");
+    }
+
     /// agent-run-journal 2.1 (REQ-ARJ-001): the journal setting is off by default with 30 days of retention, any member reads it,
     /// only an administrator changes it, and a retention outside 1..365 is refused.
     #[tokio::test]
@@ -12147,7 +12217,7 @@ rules:
         assert_eq!(cache.as_deref(), Some("no-store"));
         assert_eq!((issued["registry_host"].clone(), issued["username"].clone(), issued["password"].clone()), (serde_json::json!(locked.host()), serde_json::json!(user), serde_json::json!(password)));
         let credentials = crate::oci_registry::Credentials { username: issued["username"].as_str().unwrap().to_owned(), password: issued["password"].as_str().unwrap().to_owned() };
-        crate::oci_registry::head_manifest(&crate::oci_registry::client(), &locked.url(), "agents/node", &locked_digest, Some(&credentials)).await.expect("the issued credentials are the registry's");
+        crate::oci_registry::head_manifest(&crate::oci_registry::client(), &locked.url(), "agents/node", &locked_digest, crate::oci_registry::Access { credentials: Some(&credentials), login: None }).await.expect("the issued credentials are the registry's");
         // A password with a colon in it comes whole: the secret is split at the first colon only.
         assert_eq!(put_json_as(&app, Some(&controller), &secrets(&format!("pull-{s}")), serde_json::json!({"value": format!("{user}:{password}:with:colons")})).await.0, StatusCode::OK);
         let (_, _, colons) = issue(Some(controller.clone()), repo_id, locked_run.clone()).await;
@@ -12192,7 +12262,13 @@ rules:
         assert_eq!(audited.len(), 2, "one record per issue (the two before the run ended): {audited:?}");
         assert!(!serde_json::to_string(&audited).unwrap().contains(password), "the audit trail must not hold a password");
     }
-   async fn a_model_key_is_issued_only_to_a_run_with_a_live_admitted_reservation() {
+
+    /// model-deployment-token-budget task 2.4, decision 1: while a deployment's quota is on, the model
+    /// key goes only to a run that holds a live admitted reservation on it -- a worker built before
+    /// admission never calls the admit route, so it never has one, and this is what stops it calling
+    /// the provider. A deployment with no quota configured is unaffected (back-compat).
+    #[tokio::test]
+    async fn a_model_key_is_issued_only_to_a_run_with_a_live_admitted_reservation() {
         let repo_root = tempfile::tempdir().unwrap();
         let mut state = test_state_real_db(repo_root.path()).await;
         let pool = state.db_pool.clone();
