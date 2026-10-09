@@ -147,6 +147,10 @@ function RegistryDialog({ orgId, entity, onClose, onSaved }: { orgId: string; en
   const [repositories, setRepositories] = useState((discovery.repositories ?? []).join("\n"));
   const [tagPattern, setTagPattern] = useState(discovery.tag_pattern ?? "");
   const [useCatalog, setUseCatalog] = useState(discovery.use_catalog_api ?? true);
+  const [tokenOn, setTokenOn] = useState(text(body, "login_type") !== "");
+  const [loginType, setLoginType] = useState(text(body, "login_type") || "basic");
+  const [loginUrl, setLoginUrl] = useState(text(body, "login_url"));
+  const [tokenField, setTokenField] = useState(text(body, "token_field"));
   const [enabled, setEnabled] = useState(entity ? body.enabled === true : true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -162,6 +166,7 @@ function RegistryDialog({ orgId, entity, onClose, onSaved }: { orgId: string; en
       display_name: displayName.trim(),
       url: url.trim(),
       ...(secretName ? { secret_ref: { store: "platform", name: secretName } } : {}),
+      ...(tokenOn ? { login_type: loginType, login_url: loginUrl.trim(), ...(tokenField.trim() ? { token_field: tokenField.trim() } : {}) } : {}),
       discovery: { repositories: repositories.split("\n").map((line) => line.trim()).filter(Boolean), ...(tagPattern.trim() ? { tag_pattern: tagPattern.trim() } : {}), use_catalog_api: useCatalog },
       enabled,
     };
@@ -175,7 +180,9 @@ function RegistryDialog({ orgId, entity, onClose, onSaved }: { orgId: string; en
     }
   }
 
-  const canSave = !busy && (!!entity || slugOk(slug)) && displayName.trim() !== "" && url.trim() !== "";
+  // A user name or password in the address of the token service would travel in the URL: the server refuses it too, this only says so before saving.
+  const loginUrlHasCredentials = tokenOn && /^[a-z]+:\/\/[^/?#]*@/i.test(loginUrl.trim());
+  const canSave = !busy && (!!entity || slugOk(slug)) && displayName.trim() !== "" && url.trim() !== "" && (!tokenOn || (loginUrl.trim() !== "" && !loginUrlHasCredentials));
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[85vh] overflow-y-auto">
@@ -193,6 +200,24 @@ function RegistryDialog({ orgId, entity, onClose, onSaved }: { orgId: string; en
               {secrets.map((s) => <option key={s.name} value={s.name}>{s.name}</option>)}
             </select>
           </Field>
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={tokenOn} onChange={(e) => setTokenOn(e.target.checked)} data-testid="registry-token" />{t("org_images.token_registry")}</label>
+          {tokenOn && (
+            <div className="flex flex-col gap-3 rounded border border-border p-3" data-testid="registry-token-fields">
+              <Field label={t("org_images.login_type")} hint={t("org_images.login_type_hint")}>
+                <select className={SELECT_CLASS} value={loginType} onChange={(e) => setLoginType(e.target.value)} data-testid="registry-login-type">
+                  <option value="basic">{t("org_images.login_basic")}</option>
+                  <option value="anonymous">{t("org_images.login_anonymous")}</option>
+                </select>
+              </Field>
+              <Field label={t("org_images.login_url")} hint={t("org_images.login_url_hint")}>
+                <Input value={loginUrl} onChange={(e) => setLoginUrl(e.target.value)} placeholder="https://harbor.corp/service/token?service=harbor-registry" data-testid="registry-login-url" />
+              </Field>
+              {loginUrlHasCredentials && <p className="text-sm text-destructive" data-testid="registry-login-url-credentials">{t("org_images.login_url_credentials")}</p>}
+              <Field label={t("org_images.token_field")} hint={t("org_images.token_field_hint")}>
+                <Input value={tokenField} onChange={(e) => setTokenField(e.target.value)} placeholder="token" data-testid="registry-token-field" />
+              </Field>
+            </div>
+          )}
           <Field label={t("org_images.repositories")} hint={t("org_images.repositories_hint")}><Textarea rows={3} value={repositories} onChange={(e) => setRepositories(e.target.value)} data-testid="registry-repositories" /></Field>
           <Field label={t("org_images.tag_pattern")} hint={t("org_images.tag_pattern_hint")}><Input value={tagPattern} onChange={(e) => setTagPattern(e.target.value)} data-testid="registry-tag-pattern" /></Field>
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={useCatalog} onChange={(e) => setUseCatalog(e.target.checked)} />{t("org_images.use_catalog")}</label>
