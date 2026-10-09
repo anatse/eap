@@ -13,6 +13,8 @@ pub struct RepositoryTask {
     pub command: Vec<String>,
     pub runner: Option<String>,
     pub contexts: Vec<String>,
+    /// Operator-owned fixture names; tasks cannot declare service container configuration.
+    pub services: Vec<String>,
     /// `repository-native-build-tasks` REQ-RBT-003/REQ-RBT-004: opaque
     /// executor-facing properties. This crate does not interpret them --
     /// no Cargo/npm knowledge belongs here (design.md's own constraint) --
@@ -101,6 +103,8 @@ struct TaskRecord {
     #[serde(default)]
     contexts: Vec<String>,
     #[serde(default)]
+    services: Vec<String>,
+    #[serde(default)]
     toolchain: Option<String>,
     #[serde(default)]
     image: Option<String>,
@@ -157,6 +161,15 @@ pub fn parse_repository_task_graph(bytes: &[u8]) -> Result<RepositoryTaskGraph, 
                 task.id
             ));
         }
+        let mut services = BTreeSet::new();
+        for service in &task.services {
+            if service != "postgres-vector" {
+                return Err(format!("task {} declares unknown service profile {service:?}", task.id));
+            }
+            if !services.insert(service) {
+                return Err(format!("task {} declares duplicate service profile {service:?}", task.id));
+            }
+        }
         if by_id.insert(task.id.clone(), task).is_some() {
             return Err("duplicate task id".into());
         }
@@ -206,6 +219,7 @@ pub fn parse_repository_task_graph(bytes: &[u8]) -> Result<RepositoryTaskGraph, 
             command: task.command,
             runner: task.runner,
             contexts: task.contexts,
+            services: task.services,
             toolchain: task.toolchain,
             image: task.image,
             network: task.network,
@@ -510,5 +524,39 @@ mod repository_native_build_tasks_tests {
         let yaml = include_bytes!("../../../openspec/changes/archive/2026-10-07-repository-native-build-tasks/examples/tasks.yaml");
         let graph = parse_repository_task_graph(yaml).expect("the design.md example document must itself be valid");
         assert_eq!(graph.tasks.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod validation_service_profiles_tests {
+    use super::*;
+
+    fn document(services: &str) -> String {
+        format!("tasks:\n  - id: test\n    type: test\n    command: [\"true\"]\n    services: {services}\n")
+    }
+
+    #[test]
+    fn known_profile_is_carried_and_legacy_tasks_default_to_empty() {
+        let graph = parse_repository_task_graph(document("[postgres-vector]").as_bytes()).unwrap();
+        assert_eq!(graph.tasks[0].services, ["postgres-vector"]);
+        let graph = parse_repository_task_graph(b"tasks:\n  - id: test\n    type: test\n    command: [\"true\"]\n").unwrap();
+        assert!(graph.tasks[0].services.is_empty());
+    }
+
+    #[test]
+    fn unknown_profiles_are_rejected() {
+        let error = parse_repository_task_graph(document("[production-postgres]").as_bytes()).unwrap_err();
+        assert!(error.contains("unknown service profile"), "{error}");
+    }
+
+    #[test]
+    fn duplicate_profiles_are_rejected() {
+        let error = parse_repository_task_graph(document("[postgres-vector, postgres-vector]").as_bytes()).unwrap_err();
+        assert!(error.contains("duplicate service profile"), "{error}");
+    }
+
+    #[test]
+    fn repository_cannot_supply_a_service_image_or_host_network() {
+        assert!(parse_repository_task_graph(document("[{image: postgres:latest, hostNetwork: true}]").as_bytes()).is_err());
     }
 }

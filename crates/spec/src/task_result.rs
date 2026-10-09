@@ -252,6 +252,7 @@ mod tests {
             command: vec!["make".into(), "build-ci".into()],
             runner: None,
             contexts: contexts.iter().map(|s| s.to_string()).collect(),
+            services: Vec::new(),
             toolchain: None,
             image: None,
             network: None,

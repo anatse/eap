@@ -170,6 +170,9 @@ pub async fn run_validation_job_jenkins(
     image: &str,
     commands: &[ValidationCommand],
 ) -> Result<ValidateProposedChangeOutput, McpError> {
+    if commands.iter().any(|command| !command.services.is_empty()) {
+        return Err(McpError::invalid_request("runner jenkins does not support validation service profiles", None));
+    }
     let script = crate::validation_commands_script(commands);
     let idempotency_key = format!("build-task-{}", uuid::Uuid::new_v4().simple());
     let credential_id = credential_id(&idempotency_key);
@@ -298,7 +301,7 @@ mod tests {
     use super::*;
 
     fn command(id: &str, runner: Option<&str>) -> ValidationCommand {
-        ValidationCommand { id: id.into(), task_type: "build".into(), command: vec!["true".into()], contexts: Vec::new(), runner: runner.map(str::to_owned) }
+        ValidationCommand { id: id.into(), task_type: "build".into(), command: vec!["true".into()], contexts: Vec::new(), runner: runner.map(str::to_owned), services: Vec::new() }
     }
 
     #[test]
@@ -322,6 +325,16 @@ mod tests {
     fn a_mixed_runner_graph_is_refused() {
         let error = resolved_runner(&[command("a", Some("local")), command("b", Some("jenkins"))]).unwrap_err();
         assert!(error.message.contains("cannot mix runners"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn validation_service_profiles_are_rejected_before_any_jenkins_request() {
+        // An invalid URL makes an attempted HTTP request distinguishable from admission.
+        let config = JenkinsRunnerConfig { base_url: "not-a-url".into(), job: "must-not-run".into() };
+        let mut command = command("test", Some("jenkins"));
+        command.services = vec!["postgres-vector".into()];
+        let error = run_validation_job_jenkins(&config, &Client::new(), "https://example.test/repo.git", "must-not-provision", &"a".repeat(40), "image", &[command]).await.unwrap_err();
+        assert_eq!(error.message, "runner jenkins does not support validation service profiles");
     }
 
     #[test]
@@ -438,7 +451,7 @@ pipeline {
         provision_job(&base_url, &job).await;
         let config = JenkinsRunnerConfig { base_url, job: job.clone() };
         let secret_token = "super-secret-clone-token-value";
-        let commands = vec![ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: Vec::new(), runner: Some("jenkins".into()) }];
+        let commands = vec![ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: Vec::new(), runner: Some("jenkins".into()), services: Vec::new() }];
 
         let output = run_validation_job_jenkins(&config, &Client::new(), "https://example.test/repo.git", secret_token, &"a".repeat(40), "irrelevant-image", &commands)
             .await
@@ -460,7 +473,7 @@ pipeline {
         let job = format!("agentgw-jenkins-runner-failure-{}", uuid::Uuid::new_v4().simple());
         provision_job(&base_url, &job).await;
         let config = JenkinsRunnerConfig { base_url, job: job.clone() };
-        let commands = vec![ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["false".into()], contexts: Vec::new(), runner: Some("jenkins".into()) }];
+        let commands = vec![ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["false".into()], contexts: Vec::new(), runner: Some("jenkins".into()), services: Vec::new() }];
 
         let output = run_validation_job_jenkins(&config, &Client::new(), "https://example.test/repo.git", "irrelevant-token", &"a".repeat(40), "irrelevant-image", &commands)
             .await
