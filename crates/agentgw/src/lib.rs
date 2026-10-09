@@ -169,6 +169,7 @@
 pub mod journal_read;
 pub mod task_history;
 pub mod edit_scope;
+pub mod validation_services;
 mod jenkins_runner;
 pub mod tool_skills;
 use auth::authz::{Action, Authorizer, Resource};
@@ -3599,6 +3600,8 @@ pub struct ValidationCommand {
     /// [`resolved_runner`], not by this parser -- same split 1.1 already
     /// made between declaring a runner and the executor supporting it).
     pub runner: Option<String>,
+    /// Named operator-owned fixtures, preserved through acceptance/task selection.
+    pub services: Vec<String>,
 }
 
 /// Runs a validation Job's commands on one exact commit (sha, image, commands) and returns its
@@ -3633,6 +3636,7 @@ fn parse_validation_task_graph(bytes: &[u8]) -> Result<Vec<ValidationCommand>, S
                 command: task.command,
                 contexts: task.contexts,
                 runner: task.runner,
+                services: task.services,
             })
             .collect()
     })
@@ -3827,7 +3831,7 @@ fn validation_shell_command(command: &[String]) -> String {
 
 #[cfg(test)]
 fn validation_command_script(command: &[String]) -> String {
-    validation_commands_script(&[ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: command.to_vec(), contexts: Vec::new(), runner: None }])
+    validation_commands_script(&[ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: command.to_vec(), contexts: Vec::new(), runner: None, services: Vec::new() }])
 }
 
 #[cfg(test)]
@@ -3876,6 +3880,7 @@ mod required_acceptance_runner_tests {
                 command: task.command,
                 contexts: task.contexts,
                 runner: task.runner,
+                services: task.services,
             })
             .collect();
 
@@ -4093,9 +4098,9 @@ tasks:
         let check_runs: Arc<dyn CheckRunRepository> = Arc::new(metadata::PostgresCheckRunRepository::new(pool));
         let sha = common::Oid::new("a".repeat(40)).unwrap();
         let commands = vec![
-            ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: vec!["ci/scenario/build".into()], runner: None },
-            ValidationCommand { id: "test".into(), task_type: "test".into(), command: vec!["false".into()], contexts: Vec::new(), runner: None },
-            ValidationCommand { id: "package".into(), task_type: "package".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None },
+            ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: vec!["ci/scenario/build".into()], runner: None, services: Vec::new() },
+            ValidationCommand { id: "test".into(), task_type: "test".into(), command: vec!["false".into()], contexts: Vec::new(), runner: None, services: Vec::new() },
+            ValidationCommand { id: "package".into(), task_type: "package".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: Vec::new() },
         ];
         // The script (`validation_commands_script`) exits after the first failing task, so
         // `package` is declared but never actually runs -- no marker for it at all.
@@ -4139,7 +4144,7 @@ tasks:
             .unwrap();
         let check_runs: Arc<dyn CheckRunRepository> = Arc::new(metadata::PostgresCheckRunRepository::new(pool));
         let sha = common::Oid::new("a".repeat(40)).unwrap();
-        let commands = vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None }];
+        let commands = vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: Vec::new() }];
         let logs = "TASK_RESULT id=legacy-verify type=legacy status=started ts=1000\nverify output\nTASK_RESULT id=legacy-verify type=legacy status=success ts=1001\n";
         let job_started_at = chrono::DateTime::from_timestamp(1000, 0).unwrap();
         let job_finished_at = chrono::DateTime::from_timestamp(1001, 0).unwrap();
@@ -8954,7 +8959,7 @@ impl AgentGateway {
             let commands: Vec<ValidationCommand> = execution
                 .tasks
                 .into_iter()
-                .map(|task| ValidationCommand { id: task.id, task_type: task.task_type, command: task.command, contexts: task.contexts, runner: task.runner })
+                .map(|task| ValidationCommand { id: task.id, task_type: task.task_type, command: task.command, contexts: task.contexts, runner: task.runner, services: task.services })
                 .collect();
             let evidence = AcceptanceEvidence {
                 requirement_id: binding.requirement_id.clone(),
@@ -9130,7 +9135,7 @@ impl AgentGateway {
             Some(bytes) => parse_validation_task_graph(&bytes)
                 .map_err(|e| McpError::invalid_request(format!("invalid {tasks_path}: {e}"), None)),
             None if legacy_command.is_empty() => Err(McpError::invalid_request("command must not be empty", None)),
-            None => Ok(vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: legacy_command.to_vec(), contexts: Vec::new(), runner: None }]),
+            None => Ok(vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: legacy_command.to_vec(), contexts: Vec::new(), runner: None, services: Vec::new() }]),
         }
     }
 
@@ -9209,6 +9214,7 @@ impl AgentGateway {
                 command: task.command,
                 contexts: task.contexts,
                 runner: task.runner,
+                services: task.services,
             })
             .collect();
         Ok((
@@ -9308,6 +9314,18 @@ impl AgentGateway {
             None => self.resolve_validation_commands(repo_id, &sha, command).await?,
         };
 
+        // Resolve runner and service policy before any external side effect,
+        // including minting an ephemeral clone credential (REQ-VAL-003/005).
+        let runner = jenkins_runner::resolved_runner(&commands)?;
+        let service_profiles = if commands.iter().any(|command| !command.services.is_empty()) {
+            validation_services::ValidationServiceProfiles::from_env()
+                .map_err(|error| McpError::invalid_request(error, None))?
+        } else {
+            validation_services::ValidationServiceProfiles::default()
+        };
+        validation_services::admit_service_profiles(&commands, &service_profiles, runner, &[])
+            .map_err(|error| McpError::invalid_request(error, None))?;
+
         // A fresh, minutes-lived credential for this one job -- never
         // the caller's own longer-lived PAT, which would otherwise sit
         // readable in the Job's own spec/env for as long as the cluster
@@ -9330,7 +9348,7 @@ impl AgentGateway {
         let job_started_at = chrono::Utc::now();
         let mut result = match &self.validation_job_runner {
             Some(runner) => runner(sha.to_string(), image.to_owned(), commands.clone()).await,
-            None => match jenkins_runner::resolved_runner(&commands)? {
+            None => match runner {
                 jenkins_runner::Runner::Local => {
                     self.run_validation_job(
                         &clone_url,
