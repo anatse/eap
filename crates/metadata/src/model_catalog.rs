@@ -381,6 +381,8 @@ struct ProfileBody {
     deadline_seconds: u64,
     #[serde(default = "default_profile_max_attempts")]
     max_attempts: u32,
+    #[serde(default)]
+    max_provider_attempts: Option<u32>,
     #[serde(default = "default_profile_escalation_depth")]
     escalation_depth: u32,
     #[serde(default = "default_profile_advisor_consultations_per_attempt")]
@@ -682,6 +684,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.max_attempts == 0 {
                 return Err(invalid("max_attempts must be greater than 0"));
+            }
+            if body.max_provider_attempts.is_some_and(|limit| !(1..=100).contains(&limit)) {
+                return Err(invalid("max_provider_attempts must be between 1 and 100"));
             }
             if body.escalation_depth > 1 {
                 return Err(invalid("escalation_depth must not exceed 1"));
@@ -1663,6 +1668,22 @@ mod role_tests {
         let mut too_deep = valid;
         too_deep["escalation_depth"] = json!(2);
         assert!(matches!(validate_body(CatalogKind::Profile, &too_deep), Err(Error::InvalidInput(_))));
+    }
+
+    #[test]
+    fn optional_provider_attempt_limit_is_bounded_and_legacy_profiles_remain_valid() {
+        let mut profile = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        assert!(validate_body(CatalogKind::Profile, &profile).is_ok());
+        profile["max_provider_attempts"] = Value::Null;
+        assert!(validate_body(CatalogKind::Profile, &profile).is_ok());
+        for limit in [1, 5, 100] {
+            profile["max_provider_attempts"] = json!(limit);
+            assert!(validate_body(CatalogKind::Profile, &profile).is_ok(), "limit {limit}");
+        }
+        for limit in [0, 101] {
+            profile["max_provider_attempts"] = json!(limit);
+            assert!(matches!(validate_body(CatalogKind::Profile, &profile), Err(Error::InvalidInput(_))), "limit {limit}");
+        }
     }
 
     /// REQ-ACI-018: the stage list is structurally validated the same way a

@@ -787,6 +787,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [profileMemory, setProfileMemory] = useState(text(body, "memory_limit") || "1Gi");
   const [profileDeadline, setProfileDeadline] = useState(String(num(body, "deadline_seconds", 900)));
   const [maxAttempts, setMaxAttempts] = useState(String(num(body, "max_attempts", 3)));
+  const [maxProviderAttempts, setMaxProviderAttempts] = useState(body.max_provider_attempts == null ? (entity ? "" : "5") : String(num(body, "max_provider_attempts", 5)));
   const [escalationDepth, setEscalationDepth] = useState(String(num(body, "escalation_depth", 1)));
   const [advisorConsultations, setAdvisorConsultations] = useState(String(num(body, "advisor_consultations_per_attempt", 1)));
   const [advisorDeployment, setAdvisorDeployment] = useState(text(body, "advisor_deployment"));
@@ -888,7 +889,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
       } else if (kind === "skillset") {
         next = buildSkillset(displayName, skillNotes, skillTools);
       } else if (kind === "profile") {
-        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image: profileImage, service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations), ...(advisorDeployment ? { advisor_deployment: advisorDeployment } : {}), provider_retry_delay_seconds: Number(providerRetryDelay) };
+        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image: profileImage, service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), ...(maxProviderAttempts.trim() === "" ? {} : { max_provider_attempts: Number(maxProviderAttempts) }), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations), ...(advisorDeployment ? { advisor_deployment: advisorDeployment } : {}), provider_retry_delay_seconds: Number(providerRetryDelay) };
       } else {
         const profile = profiles.find((p) => p.slug === profileId);
         next = { profile_id: profileId, profile_version: profile?.version ?? num(body, "profile_version", 1), role, deployment: deploymentSlug, priority: Number(priority), max_concurrency: Number(concurrency), allowed_networks: csv(networks), enabled };
@@ -903,7 +904,8 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
     }
   }
 
-  const validProfileLimits = Number.isInteger(Number(maxAttempts)) && Number(maxAttempts) >= 1 && Number.isInteger(Number(escalationDepth)) && Number(escalationDepth) >= 0 && Number(escalationDepth) <= 1 && Number.isInteger(Number(advisorConsultations)) && Number(advisorConsultations) >= 0;
+  const validProviderLimit = maxProviderAttempts.trim() === "" || (Number.isInteger(Number(maxProviderAttempts)) && Number(maxProviderAttempts) >= 1 && Number(maxProviderAttempts) <= 100);
+  const validProfileLimits = Number.isInteger(Number(maxAttempts)) && Number(maxAttempts) >= 1 && validProviderLimit && Number.isInteger(Number(escalationDepth)) && Number(escalationDepth) >= 0 && Number(escalationDepth) <= 1 && Number.isInteger(Number(advisorConsultations)) && Number(advisorConsultations) >= 0;
   const validRequestTimeout = requestTimeout.trim() === "" || (Number.isInteger(Number(requestTimeout)) && Number(requestTimeout) >= 10 && Number(requestTimeout) <= 3600);
   const validTokenBudget = [tokenLimit, tokenWindowSeconds, maxOutputTokens].every((value) => value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) > 0);
   const validSlug = isValidCatalogSlug(slug);
@@ -983,6 +985,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <Field label={t("org_models.profile_advisor_consultations")}><Input type="number" min={0} step={1} value={advisorConsultations} onChange={(e) => setAdvisorConsultations(e.target.value)} /></Field>
                 <Field label={t("org_models.profile_provider_retry_delay")}><Input type="number" min={0} max={3600} step={1} value={providerRetryDelay} onChange={(e) => setProviderRetryDelay(e.target.value)} /></Field>
               </div>
+              <Field label={t("org_models.profile_max_provider_attempts")} hint={t("org_models.profile_max_provider_attempts_hint")}><Input type="number" min={1} max={100} step={1} value={maxProviderAttempts} onChange={(e) => setMaxProviderAttempts(e.target.value)} /></Field>
               <Field label={t("org_models.profile_advisor_deployment")}>
                 <EntitySelect all={deployments} value={advisorDeployment} onChange={setAdvisorDeployment} label={(d) => `${d.slug} — ${text(d.body, "model_id")}`} emptyHint={t("org_models.no_enabled_deployment")} leading={{ value: "", label: t("org_models.profile_no_advisor") }} />
               </Field>

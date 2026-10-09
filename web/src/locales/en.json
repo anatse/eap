@@ -1514,6 +1514,8 @@
     "profile_memory": "Memory limit",
     "profile_deadline": "Deadline (seconds)",
     "profile_max_attempts": "Maximum attempts per profile",
+    "profile_max_provider_attempts": "Maximum provider attempts",
+    "profile_max_provider_attempts_hint": "Optional, 1–100. Empty keeps the time limit only.",
     "profile_escalation_depth": "Escalation depth (0–1)",
     "profile_advisor_consultations": "Advisor consultations per attempt",
     "profile_provider_retry_delay": "Pause before a retry when the model provider is unavailable, seconds (0–3600)",

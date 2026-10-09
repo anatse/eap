@@ -1536,6 +1536,8 @@
     "profile_memory": "Лимит памяти",
     "profile_deadline": "Лимит времени (секунды)",
     "profile_max_attempts": "Максимум попыток на профиль",
+    "profile_max_provider_attempts": "Максимум попыток провайдера",
+    "profile_max_provider_attempts_hint": "Необязательно, 1–100. Пустое значение оставляет только лимит времени.",
     "profile_escalation_depth": "Глубина эскалации (0–1)",
     "profile_advisor_consultations": "Консультаций советника на попытку",
     "profile_provider_retry_delay": "Пауза перед повтором при недоступном провайдере модели, секунд (0–3600)",
