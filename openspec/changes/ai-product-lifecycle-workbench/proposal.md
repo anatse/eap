@@ -55,6 +55,20 @@ managed worker с task event; `apps/agent-controller/src/worker.rs:2972`
 диалогом или новым execution. Пользователь потребовал интерфейсный запуск
 из существующих Git-спецификаций и возможность начать или повторить любой этап.
 
+Дополнение 2026-10-09 предлагается для merge/adoption до реализации.
+На master `2dbb440b614f72b01b4c94d1d803d4efd225739a`:
+`apps/agent-controller/src/worker_propose.rs:220` уже передаёт временный отказ
+в существующую retry-цепочку, а `crates/agentgw/src/lib.rs:12380` сохраняет
+proposal-задачу. Но `apps/server/src/managed_job_intents.rs:1054` ограничивает
+ожидание временем, не числом обращений; `crates/metadata/src/model_catalog.rs:401`
+и `crates/agent-controller/src/lib.rs:308` не содержат отдельного provider-лимита.
+Без известного reset `apps/server/src/managed_job_intents.rs:1131` не ставит
+общую паузу; `apps/server/src/agent_runs.rs:1176` допускает model requests по
+существующему бюджетному механизму, без circuit breaker.
+Реальный follow-up Run `30af0c36-3bf2-476d-bf26-1a1e8df81dd3` получил
+connection timeout на втором запросе и был отменён старым кодом.
+Пользователь поручил число попыток и breaker; новый change не создаётся.
+
 ## What changes
 
 1. Новая интеграционная capability `ai-product-lifecycle-workbench`, REQ-PLW-001…008:
@@ -78,10 +92,25 @@ managed worker с task event; `apps/agent-controller/src/worker.rs:2972`
    и внутренний `session_id` в Start; выбор любого этапа Discovery/Delivery,
    повтор с новым посещением и выбором версий входов. Права, gates и обязательные
    входы проверяются сервером, история и прежние результаты сохраняются.
-8. Вторая версия: визуальное редактирование того же контракта, предварительная
+8. Проект дополнения 2026-10-09, REQ-PLW-016…018: отдельный provider-лимит
+   закреплённого профиля, circuit breaker конкретной версии deployment модели
+   и автоматическое продолжение активной цепочки после временного отказа.
+   Старые профили без поля сохраняют принятую временную границу; существующие
+   cancel/pause/gates и immutable pins обязательны.
+9. Вторая версия: визуальное редактирование того же контракта, предварительная
    проверка и публикация для новых запусков. Не входит в готовность первой версии.
 
 ## Impact
+
+Дополнение provider recovery опирается на принятую capability
+`agent-coding-iteration` (REQ-ACI-025…030 из заархивированного
+`model-limit-continuation`) и merged proposal retry
+`c3833e09388a73fe7e0ae645f74f5aa9df05a3ca`.
+Затрагивает существующие profile/catalog validation, controller selection pins,
+managed retry reservation, model admission/usage, `model_deployment_pause`,
+проекцию ожидания и формы каталога `web/src/pages/OrgModelsPage.tsx`.
+Дополнение не переоткрывает архивный change и не вводит параллельный scheduler,
+retry manager или каталог. Задачи 4.46–4.49 ниже самостоятельны и не заменяют 5.1.
 
 - Новая capability связывает существующие `ai-programming-lifecycle`,
   `agent-coding-iteration`, `agent-native-sdd`, `agent-work-continuity`,

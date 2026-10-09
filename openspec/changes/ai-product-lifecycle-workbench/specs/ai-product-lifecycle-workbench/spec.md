@@ -6,6 +6,91 @@ Delivery, результаты исполнения и проверки возв
 
 ## ADDED Requirements
 
+Следующие REQ-PLW-016…018 предложены дополнением 2026-10-09 для merge/adoption;
+прочие требования и их статус принятия этим дополнением не меняются.
+
+### Requirement: Provider-попытки имеют отдельный лимит закреплённого профиля
+<!-- id: REQ-PLW-016 -->
+Источник: file:openspec/changes/ai-product-lifecycle-workbench/intent.md, file:openspec/changes/ai-product-lifecycle-workbench/design.md
+Профиль MUST поддерживать max_provider_attempts: целое 1…100 либо отсутствие/null.
+Отсутствие/null MUST сохранять прежний суммарный предел времени без отдельной
+числовой границы. Настроенное значение MUST ограничивать число Run одной managed
+цепочки, завершившихся provider_unavailable после обращения к модели, включая
+первый отказ. Deployment budget refusal MUST NOT расходовать этот счётчик.
+Контроллер MUST использовать immutable profile pins; API/UI MUST позволять
+настроить новую версию и видеть достигнутый предел. Restart, duplicate callback,
+pause/resume, resume-wait и escalation MUST NOT обнулять счётчик. При нескольких
+закреплённых границах MUST действовать наименьшая. Provider waits MUST NOT расходовать
+coding max_attempts. MUST сохраняться общий предел времени; первая достигнутая
+граница MUST завершать цепочку exhausted без новой Job и называть причину.
+
+#### Scenario: Пять обращений, а не пять повторов после первого
+- **WHEN** профиль закреплён с max_provider_attempts 5 и пять Run подряд завершаются provider_unavailable после реального запроса
+- **THEN** шестой Run/Job не создаётся, exhausted называет 5 из 5, coding max_attempts не расходуется
+
+#### Scenario: Старый профиль и новая версия
+- **WHEN** активная цепочка закрепила профиль без поля, а каталог получил версию с 5
+- **THEN** существующая цепочка сохраняет прежнюю политику, новая использует 5, сохранение старого профиля не добавляет поле молча
+
+#### Scenario: Восстановление и бюджет не дают лишней попытки
+- **WHEN** два controller повторяют reserve одного отказа, происходит restart и бюджетный admission отказывает следующему запросу
+- **THEN** provider-отказ учитывается один раз, бюджетное ожидание не учитывается, предел и время ожидания сохраняются
+
+### Requirement: Недоступный deployment модели имеет общий circuit breaker
+<!-- id: REQ-PLW-017 -->
+Источник: file:openspec/changes/ai-product-lifecycle-workbench/intent.md, file:openspec/changes/ai-product-lifecycle-workbench/design.md
+Версия deployment MUST допускать provider_circuit_breaker с failure_threshold
+1…100 и cooldown_seconds 1…3600; отсутствие/null MUST сохранять выключенный breaker.
+Breaker MUST иметь durable scope catalog entity + deployment version, общий для
+задач/ролей и процессов. Авторитетные model request receipts MUST быть проверены
+по Run/request/deployment pins и дедуплицированы. Timeout/connection и временные
+HTTP отказы MUST повышать серию; success MUST обнулять её. HTTP 400/401/403 и
+бюджетный admission MUST NOT повышать её. После порога MUST применяться существующие
+admission/deployment pause; известный reset и бюджет MUST NOT укорачиваться.
+После cooldown MUST существовать не более одного актуального probe permit с
+deadline/fencing. Success MUST закрывать breaker; transient failure MUST открывать
+его снова. Истечение permit и restart MUST допускать безопасное восстановление.
+Late/duplicate/foreign receipt MUST NOT менять новый permit или иную версию.
+Настройка и ожидание MUST быть видны через существующие REST/MCP/UI пути.
+
+#### Scenario: Общая пауза и один probe
+- **WHEN** deployment с порогом 3/cooldown 300 получает три временных отказа, а два процесса запрашивают admission
+- **THEN** до cooldown запросы и новые Run/Job не допускаются, после него выдаётся один актуальный probe permit, success закрывает breaker
+
+#### Scenario: Поздний успех не лечит новый отказ
+- **WHEN** probe завершился timeout, новый breaker открыт, затем пришёл late success старого permit
+- **THEN** новый breaker и permit не меняются; повтор того же receipt также ничего не меняет
+
+#### Scenario: Не ошибка сервиса
+- **WHEN** модель отвечает 400/401/403 либо budget admission отказал до запроса
+- **THEN** серия временных provider-отказов не увеличивается, прежний постоянный отказ и бюджетная пауза сохраняются
+
+### Requirement: Timeout допускает продолжение активной цепочки без обхода отмены
+<!-- id: REQ-PLW-018 -->
+Источник: file:openspec/changes/ai-product-lifecycle-workbench/intent.md, file:openspec/changes/ai-product-lifecycle-workbench/design.md
+Временный отказ MUST завершать Run с проверенным provider_unavailable и оставлять
+активную task/claim для существующего delayed retry/checkpoint. Продолжение MUST
+сохранять immutable pins, session/MR/visit связи, иметь новый grant и единственного
+родителя; один родитель MUST получать не более одного дочернего Run.
+Cancel MUST отменять pending retries/created Run и отзывать grant.
+Non-active execution MUST NOT dispatch; resume-wait для него MUST давать 409.
+Поздний ответ MUST принадлежать старому запуску и MUST NOT продвигать новый visit.
+Историческая cancelled task MUST NOT автоматически переоткрываться по предположению
+о причине; её восстановление MUST требовать явного разрешения, audit причины и
+существующей команды без переписывания history. Human gates MUST сохраняться.
+
+#### Scenario: Провайдер восстановился
+- **WHEN** активный proposal follow-up получил timeout и его provider-предел ещё не исчерпан
+- **THEN** controller после допустимой паузы создаёт одно продолжение прежнего checkpoint, которое может исправить proposal и ответить в том же MR
+
+#### Scenario: Отмена и новое посещение
+- **WHEN** человек отменил ожидающую работу либо execution больше не active, а старый ответ пришёл после нового visit
+- **THEN** retry не dispatch, grant отозван при отмене, resume-wait non-active execution отвечает 409, новое посещение не продвигается старым ответом
+
+#### Scenario: Старое cancelled состояние
+- **WHEN** старый Run сообщает timeout, но task уже cancelled и нет разрешённого восстановления
+- **THEN** task/claim/history остаются прежними, автоматический Run/Job не создаётся
+
 ### Requirement: Определение продуктового процесса имеет проверяемый контракт
 <!-- id: REQ-PLW-001 -->
 Источник: file:openspec/changes/ai-product-lifecycle-workbench/intent.md, file:openspec/changes/ai-product-lifecycle-workbench/design.md
