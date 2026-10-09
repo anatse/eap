@@ -534,3 +534,25 @@ mod formatted_sql_lint_tests {
         assert!(problems.is_empty(), "changelog header lines Liquibase would parse as directives:\n{}", problems.join("\n"));
     }
 }
+
+#[cfg(test)]
+mod validation_postgres_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires the isolated validation postgres-vector profile"]
+    async fn isolated_validation_postgres_applies_real_migrations() {
+        let maintenance = std::env::var("TEST_PG_MAINTENANCE_URL").expect("isolated maintenance URL must be explicitly injected");
+        assert_eq!(maintenance, "postgres://validation@127.0.0.1:5432/postgres");
+        let pool = ephemeral_db_pool().await;
+        let database: String = sqlx::query_scalar("SELECT current_database()").fetch_one(&pool).await.unwrap();
+        assert!(database.starts_with(DB_PREFIX), "{database}");
+        let role: String = sqlx::query_scalar("SELECT current_user").fetch_one(&pool).await.unwrap();
+        assert_eq!(role, "validation");
+        let extensions: Vec<String> = sqlx::query_scalar("SELECT extname FROM pg_extension WHERE extname IN ('vector', 'ltree')").fetch_all(&pool).await.unwrap();
+        assert_eq!(extensions.len(), 2);
+        let migrated: bool = sqlx::query_scalar("SELECT to_regclass('public.agent_run') IS NOT NULL").fetch_one(&pool).await.unwrap();
+        assert!(migrated, "the real registered migration chain must create agent_run");
+        println!("VALIDATION_POSTGRES_REAL_MIGRATIONS database={database} role={role}");
+    }
+}

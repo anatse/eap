@@ -3,7 +3,7 @@
 Опирается на принятые repository-native-build-tasks и spec-driven-acceptance-execution. Слияние proposal и adoption предшествуют выполнению задач. Runtime slice необходим для ai-product-lifecycle-workbench 4.47; shared server/controller перезапускает пользователь.
 
 ## 1. Тестовый runtime
-- [ ] 1.1 Реализовать разрешённые service profiles в manifest задач и конфигурации оператора с отказом для неизвестных/unsupported профилей (Opus → Sonnet; REQ-VAL-003, REQ-VAL-005; доказательство: red/green parser и policy тесты исполняют настоящие артефакты; ловушка: репозиторий выбирает произвольный image/hostNetwork).
+- [x] 1.1 Реализовать разрешённые service profiles в manifest задач и конфигурации оператора с отказом для неизвестных/unsupported профилей (Opus → Sonnet; REQ-VAL-003, REQ-VAL-005; доказательство: red/green parser и policy тесты исполняют настоящие артефакты; ловушка: репозиторий выбирает произвольный image/hostNetwork).
 - [ ] 1.2 Предоставить disposable postgres-vector, readiness/preflight, TEST_PG_MAINTENANCE_URL и уборку сервиса в Kubernetes runner (Sonnet; REQ-VAL-003; зависит от 1.1; доказательство: настоящий Job создаёт новую БД с vector/ltree, нездоровая БД отказывает до компиляции, Job завершается; ловушка: обычный бесконечный sidecar удерживает Job).
 - [ ] 1.3 Проверить внешние зависимости fixture и получить настоящий behavioral red теста receipt на ветке 4.47 с изолированным runtime (Sonnet; REQ-VAL-003; зависит от 1.2; доказательство: реальный server тест достигает receipt/pin assertion, Kafka предоставляется только при доказанной необходимости; ловушка: выдавать pool timeout за red продукта).
 

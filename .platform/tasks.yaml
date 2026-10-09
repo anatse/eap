@@ -14,3 +14,6 @@ tasks:
   - id: validation-service-profiles
     type: test
     command: ["sh", "scripts/verify-validation-service-profiles.sh"]
+  - id: validation-postgres-runtime
+    type: test
+    command: ["sh", "scripts/verify-validation-postgres-runtime.sh"]
