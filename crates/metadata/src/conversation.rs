@@ -78,6 +78,15 @@ pub struct ConversationSession {
     pub updated_at: DateTime<Utc>,
 }
 
+impl ConversationSession {
+    /// Whether `subject` may see this conversation at all (public-dialogs, REQ-DLG-018): its owner always, anyone else only when it is public.
+    /// The one place the rule lives, for the REST handlers and the MCP tools alike; the right to read or write the repository is the caller's own
+    /// check and comes before this one. A conversation that is not visible is answered as not found, so its existence is not told either.
+    pub fn is_visible_to(&self, subject: &str) -> bool {
+        self.subject == subject || self.visibility == ConversationVisibility::Public
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConversationEvent {
     pub id: Uuid,
