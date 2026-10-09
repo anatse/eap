@@ -215,4 +215,5 @@
     <include file="0197-review-follow-up-dispatch.sql" relativeToChangelogFile="true"/>
     <include file="0198-review-follow-up-proposal-context.sql" relativeToChangelogFile="true"/>
     <include file="0199-conversation-visibility.sql" relativeToChangelogFile="true"/>
+    <include file="0200-validation-execution.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

@@ -1,0 +1,344 @@
+//! Durable validation execution identity and principal quota (REQ-VAL-001/004).
+
+use chrono::{DateTime, Utc};
+use common::{Error, RepoId, Result};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidationExecution {
+    pub id: Uuid,
+    pub repo_id: RepoId,
+    pub subject: String,
+    pub agent_run_id: Option<Uuid>,
+    pub implementation_sha: String,
+    pub manifest: Value,
+    pub manifest_sha256: String,
+    pub idempotency_key: String,
+    pub status: String,
+    pub stage: String,
+    pub current_task_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub deadline_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewValidationExecution {
+    pub id: Uuid,
+    pub repo_id: RepoId,
+    pub subject: String,
+    pub agent_run_id: Option<Uuid>,
+    pub implementation_sha: String,
+    pub manifest: Value,
+    pub idempotency_key: String,
+    pub deadline_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidationExecutionReservation {
+    pub execution: ValidationExecution,
+    pub created: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct ExecutionRow {
+    id: Uuid,
+    repo_id: Uuid,
+    subject: String,
+    agent_run_id: Option<Uuid>,
+    implementation_sha: String,
+    manifest: Value,
+    manifest_sha256: String,
+    idempotency_key: String,
+    status: String,
+    stage: String,
+    current_task_id: Option<String>,
+    created_at: DateTime<Utc>,
+    deadline_at: Option<DateTime<Utc>>,
+}
+
+impl From<ExecutionRow> for ValidationExecution {
+    fn from(row: ExecutionRow) -> Self {
+        Self {
+            id: row.id,
+            repo_id: RepoId::new(row.repo_id),
+            subject: row.subject,
+            agent_run_id: row.agent_run_id,
+            implementation_sha: row.implementation_sha,
+            manifest: row.manifest,
+            manifest_sha256: row.manifest_sha256,
+            idempotency_key: row.idempotency_key,
+            status: row.status,
+            stage: row.stage,
+            current_task_id: row.current_task_id,
+            created_at: row.created_at,
+            deadline_at: row.deadline_at,
+        }
+    }
+}
+
+pub struct PostgresValidationExecutionRepository {
+    pool: PgPool,
+}
+
+impl PostgresValidationExecutionRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Persist execution identity and reserve one principal slot atomically.
+    /// A retry with the same key and manifest returns the original row.
+    pub async fn reserve(
+        &self,
+        input: NewValidationExecution,
+        max_active_per_principal: i32,
+    ) -> Result<ValidationExecutionReservation> {
+        validate_input(&input, max_active_per_principal)?;
+        let manifest_sha256 = manifest_sha256(&input.manifest)?;
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+
+        if let Some(existing) = find_by_key(&mut tx, input.repo_id, &input.subject, &input.idempotency_key).await? {
+            return finish_existing(tx, existing, &input, &manifest_sha256).await;
+        }
+
+        sqlx::query(
+            "INSERT INTO validation_execution_quota (principal_id, active_count, max_active) \
+             VALUES ($1, 0, $2) ON CONFLICT (principal_id) DO NOTHING",
+        )
+        .bind(&input.subject)
+        .bind(max_active_per_principal)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        let reserved: Option<i32> = sqlx::query_scalar(
+            "UPDATE validation_execution_quota SET active_count = active_count + 1, max_active = $2, updated_at = now() \
+             WHERE principal_id = $1 AND active_count < $2 RETURNING active_count",
+        )
+        .bind(&input.subject)
+        .bind(max_active_per_principal)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        if reserved.is_none() {
+            if let Some(existing) = find_by_key(&mut tx, input.repo_id, &input.subject, &input.idempotency_key).await? {
+                return finish_existing(tx, existing, &input, &manifest_sha256).await;
+            }
+            return Err(Error::Conflict(format!(
+                "validation execution quota reached for principal {:?}",
+                input.subject
+            )));
+        }
+
+        let inserted: Option<ExecutionRow> = sqlx::query_as(
+            "INSERT INTO validation_execution \
+             (id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, deadline_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (repo_id, subject, idempotency_key) DO NOTHING \
+             RETURNING id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage, current_task_id, created_at, deadline_at",
+        )
+        .bind(input.id)
+        .bind(input.repo_id.as_uuid())
+        .bind(&input.subject)
+        .bind(input.agent_run_id)
+        .bind(&input.implementation_sha)
+        .bind(&input.manifest)
+        .bind(&manifest_sha256)
+        .bind(&input.idempotency_key)
+        .bind(input.deadline_at)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        if let Some(row) = inserted {
+            tx.commit().await.map_err(db_error)?;
+            return Ok(ValidationExecutionReservation { execution: row.into(), created: true });
+        }
+
+        sqlx::query(
+            "UPDATE validation_execution_quota SET active_count = active_count - 1, updated_at = now() \
+             WHERE principal_id = $1 AND active_count > 0",
+        )
+        .bind(&input.subject)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let existing = find_by_key(&mut tx, input.repo_id, &input.subject, &input.idempotency_key)
+            .await?
+            .ok_or_else(|| Error::Other("idempotent validation execution disappeared during reservation".into()))?;
+        finish_existing(tx, existing, &input, &manifest_sha256).await
+    }
+
+    pub async fn get(&self, id: Uuid) -> Result<ValidationExecution> {
+        let row = sqlx::query_as::<_, ExecutionRow>(
+            "SELECT id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage, current_task_id, created_at, deadline_at \
+             FROM validation_execution WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Error::NotFound(format!("validation execution {id}")))?;
+        Ok(row.into())
+    }
+}
+
+async fn find_by_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: RepoId,
+    subject: &str,
+    idempotency_key: &str,
+) -> Result<Option<ExecutionRow>> {
+    sqlx::query_as(
+        "SELECT id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage, current_task_id, created_at, deadline_at \
+         FROM validation_execution WHERE repo_id = $1 AND subject = $2 AND idempotency_key = $3",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(subject)
+    .bind(idempotency_key)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)
+}
+
+async fn finish_existing(
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    existing: ExecutionRow,
+    input: &NewValidationExecution,
+    manifest_sha256: &str,
+) -> Result<ValidationExecutionReservation> {
+    if existing.implementation_sha != input.implementation_sha || existing.manifest_sha256 != manifest_sha256 {
+        return Err(Error::Conflict("idempotency key is already bound to a different validation manifest".into()));
+    }
+    tx.commit().await.map_err(db_error)?;
+    Ok(ValidationExecutionReservation { execution: existing.into(), created: false })
+}
+
+fn validate_input(input: &NewValidationExecution, max_active: i32) -> Result<()> {
+    if input.subject.trim().is_empty() || input.subject.len() > 255 {
+        return Err(Error::InvalidInput("validation execution subject must contain 1 to 255 bytes".into()));
+    }
+    if input.idempotency_key.trim().is_empty() || input.idempotency_key.len() > 200 {
+        return Err(Error::InvalidInput("validation idempotency key must contain 1 to 200 bytes".into()));
+    }
+    if max_active < 1 {
+        return Err(Error::InvalidInput("validation principal quota must be positive".into()));
+    }
+    let sha = &input.implementation_sha;
+    if !(sha.len() == 40 || sha.len() == 64) || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::InvalidInput("validation implementation SHA must be 40 or 64 hexadecimal characters".into()));
+    }
+    if !input.manifest.is_object() {
+        return Err(Error::InvalidInput("validation manifest must be a JSON object".into()));
+    }
+    Ok(())
+}
+
+fn manifest_sha256(manifest: &Value) -> Result<String> {
+    let bytes = serde_json::to_vec(manifest).map_err(|error| Error::InvalidInput(format!("validation manifest cannot be serialized: {error}")))?;
+    let digest = Sha256::digest(bytes);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn db_error(error: sqlx::Error) -> Error {
+    Error::Other(format!("validation execution persistence failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn input(repo_id: RepoId, subject: String, key: &str, manifest: Value) -> NewValidationExecution {
+        NewValidationExecution {
+            id: Uuid::new_v4(),
+            repo_id,
+            subject,
+            agent_run_id: None,
+            implementation_sha: "a".repeat(40),
+            manifest,
+            idempotency_key: key.into(),
+            deadline_at: None,
+        }
+    }
+
+    async fn repo(pool: &PgPool) -> RepoId {
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("validation-execution-{repo_id}"))
+            .bind(format!("/tmp/validation-execution-{repo_id}"))
+            .execute(pool).await.unwrap();
+        repo_id
+    }
+
+    #[test]
+    fn manifest_hash_is_stable_and_sensitive_to_task_changes() {
+        let first = json!({"tasks":[{"id":"check","command":["true"]}]});
+        let reordered = json!({"tasks":[{"command":["true"],"id":"check"}]});
+        let changed = json!({"tasks":[{"id":"check","command":["false"]}]});
+        assert_eq!(manifest_sha256(&first).unwrap(), manifest_sha256(&reordered).unwrap());
+        assert_ne!(manifest_sha256(&first).unwrap(), manifest_sha256(&changed).unwrap());
+    }
+
+    #[test]
+    fn validation_input_rejects_invalid_sha_quota_and_manifest() {
+        let repo_id = RepoId::generate();
+        let valid = input(repo_id, "subject".into(), "key", json!({"tasks":[]}));
+        assert!(validate_input(&valid, 1).is_ok());
+        assert!(validate_input(&valid, 0).is_err());
+        let mut invalid_sha = valid.clone();
+        invalid_sha.implementation_sha = "g".repeat(40);
+        assert!(validate_input(&invalid_sha, 1).is_err());
+        let mut invalid_manifest = valid;
+        invalid_manifest.manifest = json!([]);
+        assert!(validate_input(&invalid_manifest, 1).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL service"]
+    async fn concurrent_same_key_returns_one_execution_and_rejects_manifest_conflict() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = Arc::new(PostgresValidationExecutionRepository::new(pool.clone()));
+        let repo_id = repo(&pool).await;
+        let subject = format!("principal-{}", Uuid::new_v4());
+        let first = input(repo_id, subject.clone(), "retry-key", json!({"tasks":[{"id":"check","command":["true"]}]}));
+        let second = NewValidationExecution { id: Uuid::new_v4(), ..first.clone() };
+
+        let (left, right) = tokio::join!(
+            repository.reserve(first, 1),
+            repository.reserve(second, 1)
+        );
+        let left = left.unwrap();
+        let right = right.unwrap();
+        assert_eq!(left.execution.id, right.execution.id);
+        assert_ne!(left.created, right.created);
+
+        let changed = input(repo_id, subject, "retry-key", json!({"tasks":[{"id":"check","command":["false"]}]}));
+        assert!(matches!(repository.reserve(changed, 1).await, Err(Error::Conflict(_))));
+        assert_eq!(repository.get(left.execution.id).await.unwrap().manifest_sha256, left.execution.manifest_sha256);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL service"]
+    async fn principal_quota_cas_limits_concurrent_distinct_executions() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = Arc::new(PostgresValidationExecutionRepository::new(pool.clone()));
+        let first_repo = repo(&pool).await;
+        let second_repo = repo(&pool).await;
+        let subject = format!("quota-{}", Uuid::new_v4());
+        let first = input(first_repo, subject.clone(), "first", json!({"sha":"a"}));
+        let second = input(second_repo, subject.clone(), "second", json!({"sha":"b"}));
+
+        let (left, right) = tokio::join!(
+            repository.reserve(first, 1),
+            repository.reserve(second, 1)
+        );
+        assert_ne!(left.is_ok(), right.is_ok());
+        assert!(matches!(left, Err(Error::Conflict(_))) || matches!(right, Err(Error::Conflict(_))));
+    }
+}
