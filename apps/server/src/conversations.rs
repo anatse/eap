@@ -126,22 +126,41 @@ pub async fn create_session(State(state): State<AppState>, Path(repo_id): Path<U
 }
 
 #[derive(Debug, Deserialize)]
-pub struct RenameSessionRequest {
-    /// The new name; blank clears it.
-    pub title: Option<String>,
+pub struct UpdateSessionRequest {
+    /// The new name; blank or `null` clears it. Absent leaves the name as it is.
+    #[serde(default, deserialize_with = "present")]
+    pub title: Option<Option<String>>,
+    /// `private` or `public`. Absent leaves it as it is.
+    pub visibility: Option<String>,
 }
 
-/// `PATCH /repos/{id}/conversations/{session}`: gives the conversation a name. Only its owner may.
+/// A field that is in the body -- even as `null` -- is `Some`; one that is not is `None`.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// `PATCH /repos/{id}/conversations/{session}`: gives the conversation a name and/or makes it private or public. Only its owner may, public or not.
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
 #[allow(clippy::result_large_err)]
-pub async fn rename_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap, Json(request): Json<RenameSessionRequest>) -> Result<Json<SessionResponse>, Response> {
+pub async fn update_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap, Json(request): Json<UpdateSessionRequest>) -> Result<Json<SessionResponse>, Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
     let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
     if session.subject != claims.subject {
         return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
     }
-    let renamed = state.conversations.rename_session(session_id, request.title.as_deref()).await.map_err(error_response)?;
-    Ok(Json(renamed.into()))
+    if request.title.is_none() && request.visibility.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "give a title or a visibility to change").into_response());
+    }
+    // Everything that can be refused is refused before anything is written.
+    let visibility = request.visibility.as_deref().map(metadata::ConversationVisibility::parse).transpose().map_err(error_response)?;
+    let mut updated = session;
+    if let Some(title) = &request.title {
+        updated = state.conversations.rename_session(session_id, title.as_deref()).await.map_err(error_response)?;
+    }
+    if let Some(visibility) = visibility {
+        updated = state.conversations.set_visibility(session_id, visibility).await.map_err(error_response)?;
+    }
+    Ok(Json(updated.into()))
 }
 
 /// `DELETE /repos/{id}/conversations/{session}`: only its owner may. Refused (409) while an agent works

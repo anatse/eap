@@ -1480,7 +1480,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/conversations", get(conversations::list_sessions).post(conversations::create_session))
         .route("/repos/{id}/changes/{change_id}/view", get(change_view::get_change_view))
         .route("/repos/{id}/changes/{change_id}/acceptance", post(mvp_acceptance::accept_change))
-        .route("/repos/{id}/conversations/{session_id}", get(conversations::get_session).patch(conversations::rename_session).delete(conversations::delete_session))
+        .route("/repos/{id}/conversations/{session_id}", get(conversations::get_session).patch(conversations::update_session).delete(conversations::delete_session))
         .route(
             "/repos/{id}/conversations/{session_id}/events",
             get(conversations::list_events).post(conversations::append_event),
@@ -7836,6 +7836,53 @@ rules:
         assert_eq!(one["visibility"].as_str(), Some("public"), "read from the table: {one}");
         let list = listed().await;
         assert_eq!((list.get(&new_id), list.get(&old.to_string())), (Some(&Some("private".to_owned())), Some(&Some("public".to_owned()))), "{list:?}");
+    }
+
+    /// public-dialogs 1.3 (REQ-DLG-017, REQ-DLG-019): the owner makes a conversation public and private again through the same PATCH that names it; a
+    /// person who is not the owner is refused, and the visibility stays what it was. Naming and visibility do not touch each other.
+    #[tokio::test]
+    async fn only_the_owner_makes_a_conversation_public_or_private_through_the_patch_that_names_it() {
+        let fixture = proposal_fixture(false).await;
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let repo = fixture.repo_id;
+        let (_, created) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations"), serde_json::json!({"title": "Where is the catalog"})).await;
+        let uri = format!("/repos/{repo}/conversations/{}", created["id"].as_str().unwrap());
+        let stored = || {
+            let (pool, id) = (fixture.pool.clone(), created["id"].as_str().unwrap().parse::<Uuid>().unwrap());
+            async move { sqlx::query_as::<_, (String, Option<String>)>("SELECT visibility, title FROM conversation_session WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap() }
+        };
+
+        let (status, public) = patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({"visibility": "public"})).await;
+        assert_eq!((status, public["visibility"].as_str(), public["title"].as_str()), (StatusCode::OK, Some("public"), Some("Where is the catalog")), "the name stays when only the visibility is sent: {public}");
+        assert_eq!(stored().await, ("public".to_owned(), Some("Where is the catalog".to_owned())));
+        let (_, read) = get_json_as(&fixture.app, Some(&human), &uri).await;
+        assert_eq!(read["visibility"].as_str(), Some("public"), "{read}");
+        let (status, renamed) = patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({"title": "Renamed"})).await;
+        assert_eq!((status, renamed["visibility"].as_str(), renamed["title"].as_str()), (StatusCode::OK, Some("public"), Some("Renamed")), "naming leaves the visibility: {renamed}");
+        let (status, both) = patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({"title": null, "visibility": "private"})).await;
+        assert!(status.is_success() && both["visibility"] == "private" && both["title"].is_null(), "both at once; a null name clears it: {both}");
+        patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({"title": "Kept", "visibility": "public"})).await;
+
+        // Refused before anything is written.
+        let (status, _) = patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({"visibility": "secret"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a third word is refused");
+        let (status, _) = patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({"title": "x".repeat(121), "visibility": "private"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a PATCH that changes nothing says so");
+        assert_eq!(stored().await, ("public".to_owned(), Some("Kept".to_owned())), "none of the refused ones wrote");
+
+        // A person with write access who is not the owner: refused, in both directions, and nothing changes.
+        let other = format!("other-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&fixture.state, common::OrgId::new(sqlx::query_scalar::<_, Uuid>("SELECT org_id FROM repository WHERE id = $1").bind(repo.as_uuid()).fetch_one(&fixture.pool).await.unwrap()), &other, metadata::Role::Developer, metadata::Effect::Allow).await;
+        let stranger = authenticated_as(&fixture.pool, &other).await;
+        let (status, _) = patch_json_as(&fixture.app, Some(&stranger), &uri, serde_json::json!({"visibility": "private"})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a public conversation is not the stranger's to close");
+        assert_eq!(stored().await.0, "public");
+        patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({"visibility": "private"})).await;
+        let (status, _) = patch_json_as(&fixture.app, Some(&stranger), &uri, serde_json::json!({"visibility": "public"})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "nor a private one to open");
+        assert_eq!(stored().await.0, "private");
     }
 
     /// A person may delete their conversations. Not while an agent works on one, and not one whose version

@@ -434,6 +434,9 @@ pub trait ConversationRepository: Send + Sync {
     /// Gives a conversation its name (a person could not, and every conversation stayed untitled).
     /// A blank name clears it. The caller decides who may rename.
     async fn rename_session(&self, session_id: Uuid, title: Option<&str>) -> Result<ConversationSession>;
+    /// Makes a conversation private or public (public-dialogs, REQ-DLG-017). Not conversation activity, so `updated_at` -- which orders the
+    /// list -- stays. The caller decides who may.
+    async fn set_visibility(&self, session_id: Uuid, visibility: ConversationVisibility) -> Result<ConversationSession>;
     /// Deletes a conversation with its events and requests. Refused while an agent still works on it,
     /// and while a person's approval of one of its versions exists (that record must outlive the
     /// dialogue it came from). What is left of its queued requests is cancelled, so no agent starts on
@@ -691,6 +694,19 @@ impl ConversationRepository for PostgresConversationRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to rename conversation session: {e}")))?
+        .ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
+        Ok(session(row))
+    }
+
+    async fn set_visibility(&self, session_id: Uuid, visibility: ConversationVisibility) -> Result<ConversationSession> {
+        let row: SessionRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "UPDATE conversation_session SET visibility = $2 WHERE id = $1 RETURNING {SESSION_COLUMNS}"
+        )))
+        .bind(session_id)
+        .bind(visibility.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to set the visibility of a conversation session: {e}")))?
         .ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
         Ok(session(row))
     }
