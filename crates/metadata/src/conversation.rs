@@ -1070,46 +1070,49 @@ mod tests {
 
     /// public-dialogs 1.1 (REQ-DLG-016): the migration file itself, run on conversations that already exist, makes every one of them private; the
     /// default is in the table (a row written without naming the column is private too), and the column takes neither NULL nor a third word.
+    ///
+    /// It runs in a scratch schema: `ephemeral_db_pool` is one database shared by every test of this binary, which run concurrently, so a
+    /// test that dropped the column from the real table would break the others. The scratch table is the real one without the column
+    /// (`LIKE`, then `DROP COLUMN`), and `search_path` makes the migration's unqualified `ALTER TABLE` resolve to it.
     #[tokio::test]
     async fn a_conversation_is_private_unless_made_public_by_the_table_itself() {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = repository(&pool).await;
+        // One held connection: `search_path` belongs to the session.
+        let mut conn = pool.acquire().await.unwrap();
+        let schema = format!("mig_dlg_1_1_{}", Uuid::new_v4().simple());
+        for statement in [
+            format!("CREATE SCHEMA {schema}"),
+            format!("CREATE TABLE {schema}.conversation_session (LIKE public.conversation_session INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"),
+            format!("ALTER TABLE {schema}.conversation_session DROP COLUMN visibility"),
+            // The scratch table first, so the migration's unqualified name finds it; `public` stays for the types and functions.
+            format!("SET search_path TO {schema}, public"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&mut *conn).await.unwrap();
+        }
         let old_session = |subject: &'static str| {
-            let pool = pool.clone();
-            async move {
-                let id: Uuid = sqlx::query_scalar("INSERT INTO conversation_session (repo_id, subject) VALUES ($1, $2) RETURNING id")
-                    .bind(repo_id.as_uuid())
-                    .bind(subject)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-                id
-            }
+            let query = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!("INSERT INTO {schema}.conversation_session (repo_id, subject) VALUES ($1, $2) RETURNING id")));
+            query.bind(repo_id.as_uuid()).bind(subject)
         };
-        let visibility = |id: Uuid| {
-            let pool = pool.clone();
-            async move { sqlx::query_scalar::<_, String>("SELECT visibility FROM conversation_session WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap() }
-        };
-
-        // The table as it was before the migration, with conversations in it.
-        sqlx::query("ALTER TABLE conversation_session DROP COLUMN visibility").execute(&pool).await.unwrap();
-        let (first, second) = (old_session("alice").await, old_session("bob").await);
+        let (first, second) = (old_session("alice").fetch_one(&mut *conn).await.unwrap(), old_session("bob").fetch_one(&mut *conn).await.unwrap());
         // The migration file's own statements, as written.
         let migration = test_support::extract_changeset(MIGRATION_0199, "ai-author:0199-conversation-visibility");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(migration)).execute(&pool).await.unwrap();
-        assert_eq!((visibility(first).await, visibility(second).await), ("private".to_owned(), "private".to_owned()), "conversations that existed are private");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(migration)).execute(&mut *conn).await.unwrap();
 
+        let visibility = |id: Uuid| sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!("SELECT visibility FROM {schema}.conversation_session WHERE id = $1"))).bind(id);
+        assert_eq!((visibility(first).fetch_one(&mut *conn).await.unwrap(), visibility(second).fetch_one(&mut *conn).await.unwrap()), ("private".to_owned(), "private".to_owned()), "conversations that existed are private");
         // A row written without naming the column (the path that does not know about visibility) is private: the default is the table's.
-        assert_eq!(visibility(old_session("carol").await).await, "private");
+        let carol = old_session("carol").fetch_one(&mut *conn).await.unwrap();
+        assert_eq!(visibility(carol).fetch_one(&mut *conn).await.unwrap(), "private");
         // The two words are the whole vocabulary, and the column has a value.
-        let set = |value: &'static str| {
-            let pool = pool.clone();
-            async move { sqlx::query("UPDATE conversation_session SET visibility = $1").bind(value).execute(&pool).await }
-        };
-        assert!(set("secret").await.is_err(), "a third word is refused");
-        assert!(sqlx::query("UPDATE conversation_session SET visibility = NULL").execute(&pool).await.is_err(), "NULL is refused");
-        assert!(set("public").await.is_ok());
-        assert_eq!(visibility(first).await, "public");
+        let set = |value: &'static str| sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {schema}.conversation_session SET visibility = $1"))).bind(value);
+        assert!(set("secret").execute(&mut *conn).await.is_err(), "a third word is refused");
+        assert!(sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {schema}.conversation_session SET visibility = NULL"))).execute(&mut *conn).await.is_err(), "NULL is refused");
+        assert!(set("public").execute(&mut *conn).await.is_ok());
+        assert_eq!(visibility(first).fetch_one(&mut *conn).await.unwrap(), "public");
+
+        sqlx::query("SET search_path TO public").execute(&mut *conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&mut *conn).await.unwrap();
     }
 
     #[tokio::test]
