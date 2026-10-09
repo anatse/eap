@@ -424,6 +424,33 @@ mod tests {
         }
     }
 
+    /// registry-bearer-auth 2.1: the real thing, not the service of the tests above. Docker Hub and GHCR hand out anonymous tokens for public
+    /// images; the address of each service is the one a person writes in the settings of the registry. Run by hand:
+    /// `cargo test -p server a_public_registry_is_read_with_an_anonymous_token -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs the internet"]
+    async fn a_public_registry_is_read_with_an_anonymous_token_from_its_real_token_service() {
+        let client = client();
+        let hub = login(false, "https://auth.docker.io/token?service=registry.docker.io".to_owned(), "token");
+        let ghcr = login(false, "https://ghcr.io/token?service=ghcr.io".to_owned(), "token");
+
+        let hub_digest = head_manifest(&client, "https://registry-1.docker.io", "library/alpine", "3.20", Access { credentials: None, login: Some(&hub) }).await.expect("Docker Hub, anonymous token");
+        let ghcr_digest = head_manifest(&client, "https://ghcr.io", "actions/actions-runner", "latest", Access { credentials: None, login: Some(&ghcr) }).await.expect("GHCR, anonymous token");
+        println!("docker hub library/alpine:3.20 -> {hub_digest}\nghcr actions/actions-runner:latest -> {ghcr_digest}");
+        for digest in [&hub_digest, &ghcr_digest] {
+            assert!(digest.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64), "{digest}");
+        }
+        let (tags, _) = list_tags(&client, "https://registry-1.docker.io", "library/alpine", Access { credentials: None, login: Some(&hub) }, 20).await.expect("the tags of a public repository");
+        assert_eq!(tags.len(), 20, "the first 20 tags, cut at the limit asked: {tags:?}");
+
+        // Without the settings the platform says what to set (and sends nothing anywhere); with the other service's address the registry refuses the token.
+        let bare = head_manifest(&client, "https://registry-1.docker.io", "library/alpine", "3.20", Access::default()).await.unwrap_err();
+        assert!(matches!(bare, RegistryError::TokenAuthUnsupported(_)) && bare.to_string().contains("set login_type and login_url"), "{bare}");
+        let wrong = head_manifest(&client, "https://registry-1.docker.io", "library/alpine", "3.20", Access { credentials: None, login: Some(&ghcr) }).await.unwrap_err();
+        assert!(matches!(wrong, RegistryError::Unauthorized(_)), "{wrong:?}");
+        println!("without settings: {bare}\nwith the wrong service: {wrong}");
+    }
+
     /// The address of the token service comes from the settings of the registry, never from the answer of the registry: a registry that
     /// names another service in its challenge does not get the password sent there.
     #[tokio::test]
