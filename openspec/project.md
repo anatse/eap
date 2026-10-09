@@ -65,11 +65,11 @@ change самодостаточен. Порядок фиксируется в д
 | `model-catalog-lifecycle` | 4 | архив `model-catalog-cleanup` (REQ-MCC-001…004) |
 | `agent-run-liveness` | 2 | архив `stale-created-runs` (REQ-SCR-001…002) |
 | `repository-build-tasks` | 6 | архив `repository-native-build-tasks` (REQ-RBT-001…006) |
-| `agent-runtime-images` | 7 | архив `agent-images-and-run-journal` (REQ-ARI-001…007) |
+| `agent-runtime-images` | 8 | архив `agent-images-and-run-journal` (REQ-ARI-001…007) и `registry-pull-secret` (REQ-ARI-008) |
 | `agent-run-journal` | 7 | архив `agent-images-and-run-journal` (REQ-ARJ-001…006, 009) |
 | `agent-task-history` | 2 | архив `agent-images-and-run-journal` (REQ-ATH-001…002) |
 
-Всего 123 требования в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
+Всего 124 требования в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
@@ -340,4 +340,4 @@ Change `agent-images-and-run-journal` заархивирован 2026-10-08 ([`a
 Пользователь 2026-10-08 выбрал: образ собирает и пушит в registry сам пользователь, платформа только
 регистрирует ссылку с digest и проверяет её (I1); журнал пишет полные тексты раундов с маскированием
 секретов (J1); свой registry в `demo/`, адрес не зашит, registry — сущности каталога организации, их много, с настраиваемым поиском образов (D3, D3a, D3b); обязателен стековый
-тег задачи — по словарю стековых тегов организации (D5); история ведётся не только в run, но и в задаче: история задачи (события управления, пишутся всегда) и раскрываемый из неё детальный журнал run, который включается и выключается (D14–D16, вариант B). См. [design.md](changes/archive/2026-10-08-agent-images-and-run-journal/design.md). Решение D17 (профиль без образа не работает) и список открытых вопросов — в конце design.md. Не построено и вынесено за пределы change'а: pull secret для Job'а из учётных данных registry (платформенная задача `c2430106-8484-4bd0-9ab9-61b5c930aeb3`; последнее предложение прежней REQ-ARI-006 из принятой правды убрано), Bearer-аутентификация registry, организационная область slug registry и образа.
+тег задачи — по словарю стековых тегов организации (D5); история ведётся не только в run, но и в задаче: история задачи (события управления, пишутся всегда) и раскрываемый из неё детальный журнал run, который включается и выключается (D14–D16, вариант B). См. [design.md](changes/archive/2026-10-08-agent-images-and-run-journal/design.md). Решение D17 (профиль без образа не работает) и список открытых вопросов — в конце design.md. Вынесено за пределы change'а: Bearer-аутентификация registry (платформенная задача `25186e4d-9313-406f-838d-b6dc446e6ee5`), организационная область slug registry и образа. Pull secret для Job'а из учётных данных registry сделан отдельным change'ом `registry-pull-secret` (REQ-ARI-008, заархивирован 2026-10-09, [`archive/2026-10-09-registry-pull-secret`](changes/archive/2026-10-09-registry-pull-secret/proposal.md)): Job тянет образ из registry с паролем, проверено на стенде; не покрыты recovery-Job, образ валидации и советник.
