@@ -1785,7 +1785,8 @@ fn build_app(state: AppState) -> Router {
         // per-request the way every other route above does.
         .route_service(
             "/mcp",
-            agentgw::service(agentgw::AgentGateway::new(
+            agentgw::service({
+                let gateway = agentgw::AgentGateway::new(
                 state.db_pool.clone(),
                 state.authorizer.clone(),
                 state.metadata.clone(),
@@ -1822,7 +1823,10 @@ fn build_app(state: AppState) -> Router {
             .with_rate_limit_config(state.mcp_rate_limit_config)
             .with_agent_run_budget_config(state.agent_run_budget_config)
             .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone())
-            .with_validation_job_runner_if(state.validation_job_runner.clone()),
+            .with_validation_job_runner_if(state.validation_job_runner.clone());
+                gateway.start_validation_dispatcher();
+                gateway
+            },
                 state.mcp_allowed_hosts.clone(),
             ),
         )

@@ -7,6 +7,11 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// Return the Kubernetes Job name assigned to one durable execution.
+pub fn validation_job_name(execution_id: Uuid) -> String {
+    format!("agent-validate-{}", execution_id.simple())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationExecution {
     pub id: Uuid,
@@ -17,6 +22,7 @@ pub struct ValidationExecution {
     pub manifest: Value,
     pub manifest_sha256: String,
     pub idempotency_key: String,
+    pub runner: String,
     pub status: String,
     pub stage: String,
     pub current_task_id: Option<String>,
@@ -33,6 +39,7 @@ pub struct NewValidationExecution {
     pub implementation_sha: String,
     pub manifest: Value,
     pub idempotency_key: String,
+    pub runner: String,
     pub deadline_at: Option<DateTime<Utc>>,
 }
 
@@ -40,6 +47,46 @@ pub struct NewValidationExecution {
 pub struct ValidationExecutionReservation {
     pub execution: ValidationExecution,
     pub created: bool,
+}
+
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidationExecutionLease {
+    pub id: Uuid,
+    pub repo_id: RepoId,
+    pub subject: String,
+    pub agent_run_id: Option<Uuid>,
+    pub implementation_sha: String,
+    pub manifest: Value,
+    pub lease_token: Uuid,
+    pub runner: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct LeaseRow {
+    id: Uuid,
+    repo_id: Uuid,
+    subject: String,
+    agent_run_id: Option<Uuid>,
+    implementation_sha: String,
+    manifest: Value,
+    lease_token: Uuid,
+    runner: String,
+}
+
+impl From<LeaseRow> for ValidationExecutionLease {
+    fn from(row: LeaseRow) -> Self {
+        Self {
+            id: row.id,
+            repo_id: RepoId::new(row.repo_id),
+            subject: row.subject,
+            agent_run_id: row.agent_run_id,
+            implementation_sha: row.implementation_sha,
+            manifest: row.manifest,
+            lease_token: row.lease_token,
+            runner: row.runner,
+        }
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -52,6 +99,7 @@ struct ExecutionRow {
     manifest: Value,
     manifest_sha256: String,
     idempotency_key: String,
+    runner: String,
     status: String,
     stage: String,
     current_task_id: Option<String>,
@@ -70,6 +118,7 @@ impl From<ExecutionRow> for ValidationExecution {
             manifest: row.manifest,
             manifest_sha256: row.manifest_sha256,
             idempotency_key: row.idempotency_key,
+            runner: row.runner,
             status: row.status,
             stage: row.stage,
             current_task_id: row.current_task_id,
@@ -135,10 +184,10 @@ impl PostgresValidationExecutionRepository {
 
         let inserted: Option<ExecutionRow> = sqlx::query_as(
             "INSERT INTO validation_execution \
-             (id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, deadline_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             (id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, runner, deadline_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (repo_id, subject, idempotency_key) DO NOTHING \
-             RETURNING id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage, current_task_id, created_at, deadline_at",
+             RETURNING id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, runner, status, stage, current_task_id, created_at, deadline_at",
         )
         .bind(input.id)
         .bind(input.repo_id.as_uuid())
@@ -148,6 +197,7 @@ impl PostgresValidationExecutionRepository {
         .bind(&input.manifest)
         .bind(&manifest_sha256)
         .bind(&input.idempotency_key)
+        .bind(&input.runner)
         .bind(input.deadline_at)
         .fetch_optional(&mut *tx)
         .await
@@ -172,9 +222,157 @@ impl PostgresValidationExecutionRepository {
         finish_existing(tx, existing, &input, &manifest_sha256).await
     }
 
+    /// Claim one known execution with compare-and-set semantics.
+    pub async fn claim(
+        &self,
+        id: Uuid,
+        lease_seconds: i64,
+    ) -> Result<Option<ValidationExecutionLease>> {
+        if !(1..=3600).contains(&lease_seconds) {
+            return Err(Error::InvalidInput("validation dispatcher lease must be 1 to 3600 seconds".into()));
+        }
+        let lease_token = Uuid::new_v4();
+        let row = sqlx::query_as::<_, LeaseRow>(
+            "UPDATE validation_execution SET \
+                 status = CASE WHEN status = 'queued' THEN 'preparing' ELSE status END, \
+                 stage = CASE WHEN status = 'queued' THEN 'checkout' ELSE stage END, \
+                 lease_token = $2, lease_expires_at = now() + ($3 * interval '1 second'), \
+                 started_at = COALESCE(started_at, now()), updated_at = now() \
+             WHERE id = $1 AND (status = 'queued' OR (status IN ('preparing', 'running', 'cancelling') \
+                 AND COALESCE(lease_expires_at, '-infinity'::timestamptz) <= now())) \
+             RETURNING id, repo_id, subject, agent_run_id, implementation_sha, manifest, lease_token, runner",
+        )
+        .bind(id)
+        .bind(lease_token)
+        .bind(lease_seconds)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(row.map(Into::into))
+    }
+
+    /// Atomically lease the oldest queued execution or reclaim an expired dispatcher lease.
+    pub async fn claim_next(&self, lease_seconds: i64) -> Result<Option<ValidationExecutionLease>> {
+        if !(1..=3600).contains(&lease_seconds) {
+            return Err(Error::InvalidInput("validation dispatcher lease must be 1 to 3600 seconds".into()));
+        }
+        let lease_token = Uuid::new_v4();
+        let row = sqlx::query_as::<_, LeaseRow>(
+            "WITH candidate AS ( \
+                 SELECT id FROM validation_execution \
+                 WHERE status = 'queued' OR (status IN ('preparing', 'running', 'cancelling') AND COALESCE(lease_expires_at, '-infinity'::timestamptz) <= now()) \
+                 ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1 \
+             ) \
+             UPDATE validation_execution AS execution SET \
+                 status = CASE WHEN execution.status = 'queued' THEN 'preparing' ELSE execution.status END, \
+                 stage = CASE WHEN execution.status = 'queued' THEN 'checkout' ELSE execution.stage END, \
+                 lease_token = $1, lease_expires_at = now() + ($2 * interval '1 second'), \
+                 started_at = COALESCE(execution.started_at, now()), updated_at = now() \
+             FROM candidate WHERE execution.id = candidate.id \
+             RETURNING execution.id, execution.repo_id, execution.subject, execution.agent_run_id, \
+                 execution.implementation_sha, execution.manifest, execution.lease_token, execution.runner",
+        )
+        .bind(lease_token)
+        .bind(lease_seconds)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(row.map(Into::into))
+    }
+
+    /// Persist the deterministic Kubernetes identity before or after a create response.
+    pub async fn record_job_identity(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        job_name: &str,
+        job_uid: Option<&str>,
+    ) -> Result<bool> {
+        if job_name.is_empty() || job_name.len() > 63 {
+            return Err(Error::InvalidInput("validation Job name must contain 1 to 63 bytes".into()));
+        }
+        sqlx::query(
+            "UPDATE validation_execution SET job_name = $3, job_uid_text = COALESCE($4, job_uid_text), updated_at = now() \
+             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling') AND lease_expires_at > now()",
+        )
+        .bind(id)
+        .bind(lease_token)
+        .bind(job_name)
+        .bind(job_uid)
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(db_error)
+    }
+
+    /// Store bounded diagnostics and renew the lease while a Job is active.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_progress(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        status: &str,
+        stage: &str,
+        current_task_id: Option<&str>,
+        diagnostics: &str,
+        lease_seconds: i64,
+    ) -> Result<bool> {
+        if !matches!(status, "preparing" | "running" | "cancelling")
+            || !matches!(stage, "checkout" | "service_preflight" | "running")
+            || diagnostics.len() > 1_048_576
+            || !(1..=3600).contains(&lease_seconds)
+        {
+            return Err(Error::InvalidInput("invalid validation progress update".into()));
+        }
+        sqlx::query(
+            "UPDATE validation_execution SET status = $3, stage = $4, current_task_id = $5, diagnostics = $6, \
+             lease_expires_at = now() + ($7 * interval '1 second'), updated_at = now() \
+             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling') AND lease_expires_at > now()",
+        )
+        .bind(id)
+        .bind(lease_token)
+        .bind(status)
+        .bind(stage)
+        .bind(current_task_id)
+        .bind(diagnostics)
+        .bind(lease_seconds)
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(db_error)
+    }
+
+    /// Commit a terminal outcome once; a terminal record cannot be rewritten.
+    pub async fn finish(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        status: &str,
+        diagnostics: &str,
+    ) -> Result<bool> {
+        if !matches!(status, "succeeded" | "failed" | "cancelled" | "timed_out")
+            || diagnostics.len() > 1_048_576
+        {
+            return Err(Error::InvalidInput("invalid validation terminal update".into()));
+        }
+        sqlx::query(
+            "UPDATE validation_execution SET status = $3, stage = 'terminal', diagnostics = $4, \
+             finished_at = now(), lease_token = NULL, lease_expires_at = NULL, updated_at = now() \
+             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling') AND lease_expires_at > now()",
+        )
+        .bind(id)
+        .bind(lease_token)
+        .bind(status)
+        .bind(diagnostics)
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(db_error)
+    }
+
     pub async fn get(&self, id: Uuid) -> Result<ValidationExecution> {
         let row = sqlx::query_as::<_, ExecutionRow>(
-            "SELECT id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage, current_task_id, created_at, deadline_at \
+            "SELECT id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, runner, status, stage, current_task_id, created_at, deadline_at \
              FROM validation_execution WHERE id = $1",
         )
         .bind(id)
@@ -193,7 +391,7 @@ async fn find_by_key(
     idempotency_key: &str,
 ) -> Result<Option<ExecutionRow>> {
     sqlx::query_as(
-        "SELECT id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage, current_task_id, created_at, deadline_at \
+        "SELECT id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, runner, status, stage, current_task_id, created_at, deadline_at \
          FROM validation_execution WHERE repo_id = $1 AND subject = $2 AND idempotency_key = $3",
     )
     .bind(repo_id.as_uuid())
@@ -223,6 +421,9 @@ fn validate_input(input: &NewValidationExecution, max_active: i32) -> Result<()>
     }
     if input.idempotency_key.trim().is_empty() || input.idempotency_key.len() > 200 {
         return Err(Error::InvalidInput("validation idempotency key must contain 1 to 200 bytes".into()));
+    }
+    if !matches!(input.runner.as_str(), "local" | "jenkins") {
+        return Err(Error::InvalidInput("validation runner must be local or jenkins".into()));
     }
     if max_active < 1 {
         return Err(Error::InvalidInput("validation principal quota must be positive".into()));
@@ -262,6 +463,7 @@ mod tests {
             implementation_sha: "a".repeat(40),
             manifest,
             idempotency_key: key.into(),
+            runner: "local".into(),
             deadline_at: None,
         }
     }
@@ -274,6 +476,33 @@ mod tests {
             .bind(format!("/tmp/validation-execution-{repo_id}"))
             .execute(pool).await.unwrap();
         repo_id
+    }
+
+    #[test]
+    fn validation_job_name_is_deterministic_for_an_execution() {
+        let execution_id = Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
+        assert_eq!(validation_job_name(execution_id), "agent-validate-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(validation_job_name(execution_id), validation_job_name(execution_id));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL service"]
+    async fn dispatcher_lease_rejects_progress_from_an_expired_owner() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let repo_id = repo(&pool).await;
+        let input = input(repo_id, format!("lease-{}", Uuid::new_v4()), "lease-expiry", json!({"tasks":[]})); 
+        let execution = repository.reserve(input, 1).await.unwrap().execution;
+        let first_lease = repository.claim(execution.id, 1).await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        assert!(
+            !repository.update_progress(execution.id, first_lease.lease_token, "running", "running", Some("test"), "", 30).await.unwrap(),
+            "an expired lease owner must not extend or mutate the execution"
+        );
+        let second_lease = repository.claim(execution.id, 30).await.unwrap().unwrap();
+        assert_ne!(first_lease.lease_token, second_lease.lease_token);
+        assert!(repository.finish(execution.id, second_lease.lease_token, "succeeded", "done").await.unwrap());
     }
 
     #[test]

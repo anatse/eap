@@ -12,7 +12,7 @@ pub struct ValidationServiceProfiles {
     postgres_vector_image: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct ResolvedValidationService {
     pub name: String,
     pub image: String,

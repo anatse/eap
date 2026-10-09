@@ -3308,6 +3308,8 @@ impl AgentGateway {
     #[allow(clippy::too_many_arguments)]
     async fn run_validation_job(
         &self,
+        execution_id: Uuid,
+        lease_token: Uuid,
         clone_url: &str,
         pat_token: &str,
         sha: &str,
@@ -3345,7 +3347,7 @@ impl AgentGateway {
             ));
         }
 
-        let job_name = format!("agent-validate-{}", Uuid::new_v4().simple());
+        let job_name = metadata::validation_job_name(execution_id);
         let job = build_validation_job(ValidationJobSpec {
             job_name: &job_name,
             clone_url,
@@ -3359,9 +3361,42 @@ impl AgentGateway {
         })?;
 
         let jobs: Api<Job> = Api::namespaced(client.clone(), Self::VALIDATION_NAMESPACE);
-        if let Err(e) = jobs.create(&PostParams::default(), &job).await {
-            return Err(McpError::internal_error(format!("failed to create the validation Job: {e}"), None));
+        let job_record = match jobs.create(&PostParams::default(), &job).await {
+            Ok(created) => created,
+            Err(create_error) => {
+                let existing = jobs.get_opt(&job_name).await.map_err(|lookup_error| {
+                    McpError::internal_error(
+                        format!("validation Job create response was lost and identity lookup failed: {lookup_error}"),
+                        None,
+                    )
+                })?;
+                let execution_label = execution_id.simple().to_string();
+                let matches_execution = existing.as_ref().is_some_and(|existing| {
+                    existing.metadata.labels.as_ref()
+                        .and_then(|labels| labels.get("enterprisegitplatform.io/validation-execution"))
+                        .is_some_and(|value| value == &execution_label)
+                        && existing.metadata.annotations.as_ref()
+                            .and_then(|annotations| annotations.get("enterprisegitplatform.io/implementation-sha"))
+                            .is_some_and(|value| value == sha)
+                });
+                if !matches_execution {
+                    return Err(McpError::internal_error(
+                        format!("failed to create validation Job and no matching execution Job exists: {create_error}"),
+                        None,
+                    ));
+                }
+                existing.expect("matching execution Job was checked above")
+            }
+        };
+        let job_uid = job_record.metadata.uid;
+        let execution_repository = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone());
+        if !execution_repository.record_job_identity(execution_id, lease_token, &job_name, job_uid.as_deref())
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to persist validation Job identity: {error}"), None))?
+        {
+            return Err(McpError::invalid_request("validation execution lease was lost after Job creation", None));
         }
+        let mut last_lease_renewal = std::time::Instant::now();
 
         let startup_started = std::time::Instant::now();
         let mut service_preflight_ready = services.is_empty();
@@ -3369,8 +3404,10 @@ impl AgentGateway {
             let current = match jobs.get(&job_name).await {
                 Ok(j) => j,
                 Err(e) => {
-                    let _ = jobs.delete(&job_name, &DeleteParams::background()).await;
-                    return Err(McpError::internal_error(format!("failed to poll the validation Job: {e}"), None));
+                    return Err(McpError::internal_error(
+                        format!("failed to poll validation Job {job_name}; durable identity is retained for reconciliation: {e}"),
+                        None,
+                    ));
                 }
             };
             let status = current.status.unwrap_or_default();
@@ -3379,6 +3416,17 @@ impl AgentGateway {
             }
             if status.failed.unwrap_or(0) > 0 {
                 break "job failed";
+            }
+            if last_lease_renewal.elapsed() >= std::time::Duration::from_secs(15) {
+                let stage = if service_preflight_ready { "running" } else { "service_preflight" };
+                let status = if service_preflight_ready { "running" } else { "preparing" };
+                let renewed = execution_repository.update_progress(
+                    execution_id, lease_token, status, stage, None, "", 90,
+                ).await.map_err(|error| McpError::internal_error(format!("failed to renew validation dispatcher lease: {error}"), None))?;
+                if !renewed {
+                    return Err(McpError::invalid_request("validation dispatcher lease was lost while the Job is active", None));
+                }
+                last_lease_renewal = std::time::Instant::now();
             }
             if !service_preflight_ready {
                 let pods: Api<Pod> = Api::namespaced(client.clone(), Self::VALIDATION_NAMESPACE);
@@ -3433,7 +3481,19 @@ impl AgentGateway {
             Err(e) => (format!("(failed to list pods for this job: {e})"), "(pod status unavailable)".to_string()),
         };
         let logs = format!("{logs}\n[pod-status]\n{pod_status}");
+        let logs = logs.replace(pat_token, "[REDACTED]").replace(clone_url, "[REDACTED]");
         let truncated_logs = truncate_validation_logs(logs, Self::LOG_BYTE_LIMIT);
+        let terminal_status = match outcome {
+            "completed" => "succeeded",
+            "timed out" | "service preflight timed out" => "timed_out",
+            _ => "failed",
+        };
+        if !execution_repository.finish(execution_id, lease_token, terminal_status, &truncated_logs)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to persist terminal validation diagnostics: {error}"), None))?
+        {
+            return Err(McpError::invalid_request("validation dispatcher lease was lost before terminal persistence", None));
+        }
 
         if let Err(e) = jobs.delete(&job_name, &DeleteParams::background()).await {
             tracing::warn!(error = %e, job_name, "failed to delete the finished validation Job (ttlSecondsAfterFinished will still clean it up)");
@@ -3653,6 +3713,16 @@ fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
                 "template": { "spec": pod_spec },
             },
         });
+        let execution_id = job_name.strip_prefix("agent-validate-").unwrap_or(job_name);
+        let labels = serde_json::json!({
+            "enterprisegitplatform.io/validation-execution": execution_id,
+        });
+        job_spec["metadata"]["labels"] = labels.clone();
+        job_spec["metadata"]["annotations"] = serde_json::json!({
+            "enterprisegitplatform.io/implementation-sha": sha,
+        });
+        job_spec["spec"]["template"]["metadata"]["labels"] = labels;
+
         if !services.is_empty() {
             job_spec["spec"]["activeDeadlineSeconds"] = serde_json::json!(3600);
         }
@@ -3661,7 +3731,7 @@ fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
 
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ValidationCommand {
     pub id: String,
     pub task_type: String,
@@ -9350,6 +9420,115 @@ impl AgentGateway {
         .await
     }
 
+    /// Start the process-wide durable dispatcher once per server process.
+    pub fn start_validation_dispatcher(&self) {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let gateway = self.clone();
+        tokio::spawn(async move {
+            let repository = metadata::PostgresValidationExecutionRepository::new(gateway.db_pool.clone());
+            loop {
+                match repository.claim_next(90).await {
+                    Ok(Some(lease)) => {
+                        if let Err(error) = gateway.dispatch_validation_execution(lease).await {
+                            tracing::error!(%error, "durable validation dispatcher attempt failed; lease expiry permits reconciliation");
+                        }
+                    }
+                    Ok(None) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                    Err(error) => {
+                        tracing::error!(%error, "durable validation dispatcher could not claim work");
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn dispatch_validation_execution(
+        &self,
+        lease: metadata::ValidationExecutionLease,
+    ) -> Result<(), McpError> {
+        let manifest = lease.manifest;
+        let get_string = |key: &str| manifest.get(key).and_then(serde_json::Value::as_str)
+            .ok_or_else(|| McpError::internal_error(format!("validation execution manifest has no {key}"), None));
+        let clone_url = get_string("clone_url")?.to_owned();
+        let image = get_string("image")?.to_owned();
+        let sandbox_profile = get_string("sandbox_profile")?.to_owned();
+        let check_context = get_string("check_context")?.to_owned();
+        let runner_name = get_string("runner")?;
+        let commands: Vec<ValidationCommand> = serde_json::from_value(
+            manifest.get("commands").cloned().ok_or_else(|| McpError::internal_error("validation execution manifest has no commands", None))?
+        ).map_err(|error| McpError::internal_error(format!("invalid persisted validation commands: {error}"), None))?;
+        let services: Vec<validation_services::ResolvedValidationService> = serde_json::from_value(
+            manifest.get("services").cloned().ok_or_else(|| McpError::internal_error("validation execution manifest has no services", None))?
+        ).map_err(|error| McpError::internal_error(format!("invalid persisted validation services: {error}"), None))?;
+        let sha = common::Oid::new(lease.implementation_sha.clone())
+            .map_err(|error| McpError::internal_error(format!("invalid persisted validation SHA: {error}"), None))?;
+        let job_pat = auth::pat::create_agent_scoped(
+            &self.db_pool,
+            &lease.subject,
+            "validation dispatcher (ephemeral)",
+            None,
+            auth::pat::AgentScope { repo_ids: Some(vec![lease.repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: None },
+        ).await.map_err(|error| McpError::internal_error(format!("failed to mint dispatcher clone credential: {error}"), None))?;
+        let started_at = chrono::Utc::now();
+        let result = match runner_name {
+            "local" => self.run_validation_job(
+                lease.id, lease.lease_token, &clone_url, &job_pat.token, sha.as_str(), &image, &commands,
+                &sandbox_profile, &services,
+            ).await,
+            "jenkins" => {
+                let Some(config) = jenkins_runner::jenkins_runner_config_from_env() else {
+                    let _ = auth::pat::revoke(&self.db_pool, job_pat.id, &lease.subject).await;
+                    return Err(McpError::internal_error("persisted Jenkins validation has no configured runner", None));
+                };
+                jenkins_runner::run_validation_job_jenkins(
+                    &config, &reqwest::Client::new(), &clone_url, &job_pat.token, sha.as_str(), &image, &commands,
+                ).await
+            }
+            other => {
+                let _ = auth::pat::revoke(&self.db_pool, job_pat.id, &lease.subject).await;
+                return Err(McpError::internal_error(format!("unsupported persisted validation runner {other:?}"), None));
+            }
+        };
+        if let Err(error) = auth::pat::revoke(&self.db_pool, job_pat.id, &lease.subject).await {
+            tracing::warn!(%error, pat_id = %job_pat.id, "failed to revoke dispatcher clone credential");
+        }
+        let output = result.map_err(|error| {
+            tracing::error!(%error, execution_id = %lease.id, "validation execution remains leased for reconciliation");
+            error
+        })?;
+        if runner_name == "jenkins" {
+            let status = if output.succeeded { "succeeded" } else { "failed" };
+            let _ = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone())
+                .finish(lease.id, lease.lease_token, status, &output.logs)
+                .await;
+        }
+        let target_url = validation_target_url(lease.repo_id, &sha);
+        let (status, conclusion) = validation_outcome_to_check(&output.outcome);
+        let mut details = serde_json::json!({
+            "execution_id": lease.id,
+            "outcome": output.outcome,
+            "sandbox_profile": output.sandbox_profile,
+            "logs": output.logs,
+            "implementation_sha": sha.to_string(),
+        });
+        if let Some(acceptance) = manifest.get("acceptance") {
+            details["acceptance"] = acceptance.clone();
+        }
+        if let Err(error) = self.check_runs.upsert_check_run(
+            lease.repo_id, &sha, &check_context, status, Some(conclusion), details, Some(&target_url), &[],
+        ).await {
+            tracing::error!(%error, execution_id = %lease.id, "failed to persist terminal validation Check Run");
+        }
+        persist_validation_task_results(
+            self.check_runs.as_ref(), lease.repo_id, &sha, &clone_url, &commands, &output.logs, started_at, chrono::Utc::now(),
+        ).await;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_validation_with_commands(
         &self,
@@ -9407,6 +9586,80 @@ impl AgentGateway {
         let services = validation_services::admit_service_profiles(&commands, &service_profiles, runner, supported_local_profiles)
             .map_err(|error| McpError::invalid_request(error, None))?;
 
+        let candidate_execution_id = Uuid::new_v4();
+        let scope_key = meta.agent_run_id
+            .map(|run_id| format!("run:{run_id}"))
+            .or_else(|| meta.session_id.as_ref().map(|session_id| format!("session:{session_id}")))
+            .unwrap_or_else(|| format!("attempt:{candidate_execution_id}"));
+        let idempotency_material = format!("{scope_key}:{check_context}:{}", sha.as_str());
+        let idempotency_digest = Sha256::digest(idempotency_material.as_bytes());
+        let idempotency_key = format!(
+            "validation-{}",
+            idempotency_digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+        );
+        let manifest = serde_json::json!({
+            "clone_url": clone_url,
+            "image": image,
+            "sandbox_profile": sandbox_profile,
+            "runner": match runner { jenkins_runner::Runner::Local => "local", jenkins_runner::Runner::Jenkins => "jenkins" },
+            "check_context": check_context,
+            "commands": commands.iter().map(|command| serde_json::json!({
+                "id": command.id,
+                "task_type": command.task_type,
+                "command": command.command,
+                "contexts": command.contexts,
+                "services": command.services,
+                "runner": command.runner,
+            })).collect::<Vec<_>>(),
+            "services": services.iter().map(|service| serde_json::json!({
+                "name": service.name,
+                "image": service.image,
+            })).collect::<Vec<_>>(),
+            "acceptance": acceptance.as_ref().map(|evidence| serde_json::json!({
+                "requirement_id": evidence.requirement_id,
+                "scenario_key": evidence.scenario_key,
+                "verification_context": evidence.verification_context,
+                "task_id": evidence.task_id,
+            })),
+        });
+        let execution_repository = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone());
+        let reservation = execution_repository.reserve(
+            metadata::NewValidationExecution {
+                id: candidate_execution_id,
+                repo_id,
+                subject: subject.to_owned(),
+                agent_run_id: meta.agent_run_id,
+                implementation_sha: sha.to_string(),
+                manifest,
+                idempotency_key,
+                runner: match runner { jenkins_runner::Runner::Local => "local".into(), jenkins_runner::Runner::Jenkins => "jenkins".into() },
+                deadline_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            },
+            1,
+        ).await.map_err(|error| McpError::internal_error(format!("failed to reserve validation execution: {error}"), None))?;
+        let execution_id = reservation.execution.id;
+        let lease = execution_repository.claim(execution_id, 90).await
+            .map_err(|error| McpError::internal_error(format!("failed to claim validation execution: {error}"), None))?
+            .ok_or_else(|| McpError::invalid_request("validation execution is already active or terminal; no duplicate Job was started", None))?;
+        let lease_token = lease.lease_token;
+        let target_url = validation_target_url(repo_id, &sha);
+        if reservation.created
+            && let Err(error) = self.check_runs.upsert_check_run(
+                repo_id, &sha, check_context, CheckStatus::Queued, None,
+                serde_json::json!({"execution_id": execution_id, "stage": "queued"}),
+                Some(&target_url), &[],
+            ).await
+        {
+            tracing::warn!(%error, %execution_id, "failed to persist queued validation Check Run");
+        }
+        if let Err(error) = self.check_runs.upsert_check_run(
+            repo_id, &sha, check_context, CheckStatus::InProgress, None,
+            serde_json::json!({"execution_id": execution_id, "stage": "checkout"}),
+            Some(&target_url), &[],
+        ).await {
+            tracing::warn!(%error, %execution_id, "failed to persist in-progress validation Check Run");
+        }
+
         // A fresh, minutes-lived credential for this one job -- never
         // the caller's own longer-lived PAT, which would otherwise sit
         // readable in the Job's own spec/env for as long as the cluster
@@ -9432,6 +9685,8 @@ impl AgentGateway {
             None => match runner {
                 jenkins_runner::Runner::Local => {
                     self.run_validation_job(
+                        execution_id,
+                        lease_token,
                         &clone_url,
                         &job_pat.token,
                         sha.as_str(),
@@ -9454,6 +9709,21 @@ impl AgentGateway {
             },
         };
         let job_finished_at = chrono::Utc::now();
+        if runner == jenkins_runner::Runner::Jenkins || self.validation_job_runner.is_some() {
+            let terminal_status = match &result {
+                Ok(output) if output.succeeded => "succeeded",
+                Ok(output) if output.outcome.contains("timed out") => "timed_out",
+                Ok(_) | Err(_) => "failed",
+            };
+            let diagnostics = match &result {
+                Ok(output) => output.logs.clone(),
+                Err(error) => error.to_string(),
+            };
+            let diagnostics = truncate_validation_logs(diagnostics, Self::LOG_BYTE_LIMIT);
+            if let Err(error) = execution_repository.finish(execution_id, lease_token, terminal_status, &diagnostics).await {
+                tracing::error!(%error, %execution_id, "failed to persist non-Kubernetes validation terminal state");
+            }
+        }
         let target_url = validation_target_url(repo_id, &sha);
         if let Ok(output) = &mut result {
             output.implementation_sha = Some(sha.to_string());
