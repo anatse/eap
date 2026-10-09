@@ -3544,10 +3544,6 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
 }
 
 
-fn validation_job_name(_execution_id: Uuid) -> String {
-    format!("agent-validate-{}", Uuid::new_v4().simple())
-}
-
 struct ValidationJobSpec<'a> {
     job_name: &'a str,
     clone_url: &'a str,
@@ -4239,12 +4235,6 @@ tasks:
         assert_eq!(legacy_run.len(), 1, "a verify.yaml-only repository must still get a durable, structured result");
         assert_eq!(legacy_run[0].conclusion, Some(CheckConclusion::Success));
         assert!(legacy_run[0].details["logs"].as_str().unwrap().contains("verify output"));
-    }
-
-    #[test]
-    fn validation_job_name_is_deterministic_for_an_execution() {
-        let execution_id = Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
-        assert_eq!(validation_job_name(execution_id), validation_job_name(execution_id));
     }
 
     #[test]

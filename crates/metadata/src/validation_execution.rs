@@ -7,6 +7,11 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// Return the Kubernetes Job name assigned to one durable execution.
+pub fn validation_job_name(_execution_id: Uuid) -> String {
+    format!("agent-validate-{}", Uuid::new_v4().simple())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationExecution {
     pub id: Uuid,
@@ -274,6 +279,12 @@ mod tests {
             .bind(format!("/tmp/validation-execution-{repo_id}"))
             .execute(pool).await.unwrap();
         repo_id
+    }
+
+    #[test]
+    fn validation_job_name_is_deterministic_for_an_execution() {
+        let execution_id = Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
+        assert_eq!(validation_job_name(execution_id), validation_job_name(execution_id));
     }
 
     #[test]
