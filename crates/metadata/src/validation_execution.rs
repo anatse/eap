@@ -472,6 +472,26 @@ mod tests {
         assert_eq!(validation_job_name(execution_id), validation_job_name(execution_id));
     }
 
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL service"]
+    async fn dispatcher_lease_rejects_progress_from_an_expired_owner() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let repo_id = repo(&pool).await;
+        let input = input(repo_id, format!("lease-{}", Uuid::new_v4()), "lease-expiry", json!({"tasks":[]})); 
+        let execution = repository.reserve(input, 1).await.unwrap().execution;
+        let first_lease = repository.claim(execution.id, 1).await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        assert!(
+            !repository.update_progress(execution.id, first_lease.lease_token, "running", "running", Some("test"), "", 30).await.unwrap(),
+            "an expired lease owner must not extend or mutate the execution"
+        );
+        let second_lease = repository.claim(execution.id, 30).await.unwrap().unwrap();
+        assert_ne!(first_lease.lease_token, second_lease.lease_token);
+        assert!(repository.finish(execution.id, second_lease.lease_token, "succeeded", "done").await.unwrap());
+    }
+
     #[test]
     fn manifest_hash_is_stable_and_sensitive_to_task_changes() {
         let first = json!({"tasks":[{"id":"check","command":["true"]}]});

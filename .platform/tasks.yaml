@@ -23,4 +23,5 @@ tasks:
   - id: validation-job-identity
     type: test
     contexts: [ci/validation-execution]
+    services: [postgres-vector]
     command: ["sh", "scripts/verify-validation-job-identity.sh"]
