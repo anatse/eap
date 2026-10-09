@@ -178,7 +178,8 @@ async fn fetch_token(client: &reqwest::Client, login: &TokenLogin, credentials: 
     let response = request.send().await.map_err(|e| RegistryError::Unreachable(format!("token service {service} did not answer: {}", e.without_url())))?;
     match response.status().as_u16() {
         200 => {}
-        401 | 403 => return Err(RegistryError::Unauthorized(format!("token service {service} rejected the credentials of the registry"))),
+        401 | 403 if login.basic => return Err(RegistryError::Unauthorized(format!("token service {service} rejected the credentials of the registry"))),
+        401 | 403 => return Err(RegistryError::Unauthorized(format!("token service {service} gave no token to an anonymous login: the repository is private, or the registry needs credentials (login_type basic)"))),
         other => return Err(RegistryError::Other(format!("token service {service} answered {other}"))),
     }
     let body: serde_json::Value = response.json().await.map_err(|_| RegistryError::Other(format!("token service {service} did not answer with JSON")))?;
@@ -451,6 +452,46 @@ mod tests {
         println!("without settings: {bare}\nwith the wrong service: {wrong}");
     }
 
+    /// registry-auth-followups 1.1 (FU-D1): the refusals of the token service say what was asked and what to change -- an anonymous login is not
+    /// told that "the credentials of the registry" were rejected, a broken service gives its status code, and a basic login with no secret says so
+    /// without calling the service.
+    #[tokio::test]
+    async fn the_refusals_of_the_token_service_say_what_was_asked_and_what_to_change() {
+        let (registry, service, digest) = token_registry(Some((USER, PASSWORD)), "token").await;
+        let client = client();
+        let base = registry.url();
+        let anonymous = login(false, service.url(), "token");
+        let basic = login(true, service.url(), "token");
+        let right = credentials(PASSWORD);
+        let head = |creds: Option<&Credentials>, login: &TokenLogin| {
+            let (client, base, digest) = (client.clone(), base.clone(), digest.clone());
+            let (creds, login) = (creds.cloned(), login.clone());
+            async move { head_manifest(&client, &base, "agents/node", &digest, Access { credentials: creds.as_ref(), login: Some(&login) }).await }
+        };
+
+        // The service wants a password and the login is anonymous: the text is about the anonymous login, not about credentials that were not sent.
+        let refused = head(None, &anonymous).await.unwrap_err();
+        assert!(matches!(refused, RegistryError::Unauthorized(_)), "{refused:?}");
+        assert!(refused.to_string().contains("anonymous login") && refused.to_string().contains("login_type basic"), "{refused}");
+        assert!(!refused.to_string().contains("credentials of the registry"), "{refused}");
+        // A wrong password is still the credentials that were rejected.
+        let wrong = head(Some(&credentials("not-the-password")), &basic).await.unwrap_err();
+        assert!(wrong.to_string().contains("rejected the credentials of the registry"), "{wrong}");
+
+        // A basic login with no secret: the text says to set one, and the service is not called.
+        let before = service.hits().len();
+        let no_secret = head(None, &basic).await.unwrap_err();
+        assert!(matches!(no_secret, RegistryError::Unauthorized(_)), "{no_secret:?}");
+        assert!(no_secret.to_string().contains("needs credentials: set a secret on the registry"), "{no_secret}");
+        assert_eq!(service.hits().len() - before, 0, "the service is not asked without credentials");
+
+        // A broken service: its status code, and not "rejected".
+        service.set_mode(Mode::Fail);
+        let broken = head(Some(&right), &basic).await.unwrap_err();
+        assert!(matches!(broken, RegistryError::Other(_)), "{broken:?}");
+        assert!(broken.to_string().contains("answered 500") && !broken.to_string().contains("rejected"), "{broken}");
+    }
+
     /// The address of the token service comes from the settings of the registry, never from the answer of the registry: a registry that
     /// names another service in its challenge does not get the password sent there.
     #[tokio::test]
@@ -714,6 +755,8 @@ pub(crate) mod token_service {
         NoAccess,
         /// `403`, as for a user with no right to the repository.
         Refuse,
+        /// `500`, as for a service that is broken.
+        Fail,
     }
 
     /// One request the service received.
@@ -801,6 +844,8 @@ pub(crate) mod token_service {
             axum::http::StatusCode::UNAUTHORIZED.into_response()
         } else if mode == Mode::Refuse {
             axum::http::StatusCode::FORBIDDEN.into_response()
+        } else if mode == Mode::Fail {
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
         } else {
             let access: Vec<serde_json::Value> = if mode == Mode::NoAccess {
                 Vec::new()
