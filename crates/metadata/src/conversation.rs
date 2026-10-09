@@ -1066,6 +1066,52 @@ mod tests {
         id
     }
 
+    const MIGRATION_0199: &str = include_str!("../../../db/changelogs/0199-conversation-visibility.sql");
+
+    /// public-dialogs 1.1 (REQ-DLG-016): the migration file itself, run on conversations that already exist, makes every one of them private; the
+    /// default is in the table (a row written without naming the column is private too), and the column takes neither NULL nor a third word.
+    #[tokio::test]
+    async fn a_conversation_is_private_unless_made_public_by_the_table_itself() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = repository(&pool).await;
+        let old_session = |subject: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let id: Uuid = sqlx::query_scalar("INSERT INTO conversation_session (repo_id, subject) VALUES ($1, $2) RETURNING id")
+                    .bind(repo_id.as_uuid())
+                    .bind(subject)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                id
+            }
+        };
+        let visibility = |id: Uuid| {
+            let pool = pool.clone();
+            async move { sqlx::query_scalar::<_, String>("SELECT visibility FROM conversation_session WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap() }
+        };
+
+        // The table as it was before the migration, with conversations in it.
+        sqlx::query("ALTER TABLE conversation_session DROP COLUMN visibility").execute(&pool).await.unwrap();
+        let (first, second) = (old_session("alice").await, old_session("bob").await);
+        // The migration file's own statements, as written.
+        let migration = test_support::extract_changeset(MIGRATION_0199, "ai-author:0199-conversation-visibility");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(migration)).execute(&pool).await.unwrap();
+        assert_eq!((visibility(first).await, visibility(second).await), ("private".to_owned(), "private".to_owned()), "conversations that existed are private");
+
+        // A row written without naming the column (the path that does not know about visibility) is private: the default is the table's.
+        assert_eq!(visibility(old_session("carol").await).await, "private");
+        // The two words are the whole vocabulary, and the column has a value.
+        let set = |value: &'static str| {
+            let pool = pool.clone();
+            async move { sqlx::query("UPDATE conversation_session SET visibility = $1").bind(value).execute(&pool).await }
+        };
+        assert!(set("secret").await.is_err(), "a third word is refused");
+        assert!(sqlx::query("UPDATE conversation_session SET visibility = NULL").execute(&pool).await.is_err(), "NULL is refused");
+        assert!(set("public").await.is_ok());
+        assert_eq!(visibility(first).await, "public");
+    }
+
     #[tokio::test]
     async fn approving_new_version_preserves_history_and_is_idempotent() -> Result<()> {
         let pool = test_support::ephemeral_db_pool().await;
