@@ -1417,6 +1417,8 @@ impl SpecStore {
     /// Accepts the publication made by the Explore run bound to the current
     /// Git Discovery visit. The transaction makes run ownership, visit state,
     /// typed evidence, and the next-stage projection one atomic decision.
+    // Keep independent scope and actor pins explicit at this transaction boundary.
+    #[allow(clippy::too_many_arguments)]
     pub async fn accept_git_discovery_run_result(
         &self,
         repo_id: RepoId,
@@ -1447,7 +1449,8 @@ impl SpecStore {
                 .ok_or_else(|| Error::Other("replayed Git Discovery result disappeared".into()));
         }
 
-        let execution: Option<(Uuid, Uuid, String, String, Option<String>, Option<String>, Option<Uuid>, serde_json::Value)> = sqlx::query_as(
+        type GitDiscoveryExecutionRow = (Uuid, Uuid, String, String, Option<String>, Option<String>, Option<Uuid>, serde_json::Value);
+        let execution: Option<GitDiscoveryExecutionRow> = sqlx::query_as(
             "SELECT repo_id, repository_change_id, status, current_stage_id, git_source_sha, git_change_slug, explore_task_id, definition
                FROM product_process_execution WHERE id = $1 FOR UPDATE",
         ).bind(execution_id).fetch_optional(&mut *tx).await
