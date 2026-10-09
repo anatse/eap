@@ -610,8 +610,8 @@ pub async fn resume_checkpoint(
         .execute(&mut *tx)
         .await
     { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
-    let inserted = sqlx::query("INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'agent', 'continuation', $9, $10)")
-        .bind(new_run_id).bind(repo_id.as_uuid()).bind(old_run.system_id).bind(old_run.spec_change_id).bind(task_id).bind(repository_change_id).bind(old_run_id).bind(&claims.subject).bind(&old_run.provider).bind(&old_run.model_id).execute(&mut *tx).await;
+    let inserted = sqlx::query("INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'agent', 'continuation', $9, $10, $11, $12)")
+        .bind(new_run_id).bind(repo_id.as_uuid()).bind(old_run.system_id).bind(old_run.spec_change_id).bind(task_id).bind(repository_change_id).bind(old_run_id).bind(&claims.subject).bind(&old_run.provider).bind(&old_run.model_id).bind(&old_run.profile_id).bind(old_run.profile_version).execute(&mut *tx).await;
     if let Err(error) = inserted { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
     if let Err(error) = sqlx::query("INSERT INTO agent_run_fence (run_id, task_id, epoch, active) VALUES ($1, $2, $3, true)")
         .bind(new_run_id)
@@ -665,7 +665,7 @@ pub async fn resume_checkpoint(
         return error_response(Error::Other(format!("continuation workspace could not be published: {error}")));
     }
     if let Some(old_grant_id) = old_run.grant_id { let _ = auth::pat::revoke(&state.db_pool, old_grant_id, &old_run.subject).await; }
-    (StatusCode::CREATED, Json(serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": new_run_id, "parent_run_id": old_run_id, "task_id": task_id, "repository_change_id": repository_change_id, "task_prompt": task_prompt, "fencing_epoch": next_epoch, "checkpoint_id": checkpoint_id, "context_pack_id": continuation_pack_id, "grant_id": grant.id, "grant_token": grant.token, "workspace": { "branch": restore_branch, "ref": restore_ref, "base_sha": base_sha, "commit_sha": restored_commit.to_string() } }))).into_response()
+    (StatusCode::CREATED, Json(serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": new_run_id, "parent_run_id": old_run_id, "task_id": task_id, "repository_change_id": repository_change_id, "task_prompt": task_prompt, "profile_id": old_run.profile_id, "profile_version": old_run.profile_version, "fencing_epoch": next_epoch, "checkpoint_id": checkpoint_id, "context_pack_id": continuation_pack_id, "grant_id": grant.id, "grant_token": grant.token, "workspace": { "branch": restore_branch, "ref": restore_ref, "base_sha": base_sha, "commit_sha": restored_commit.to_string() } }))).into_response()
 }
 
 /// Publishes a durable recovery request. The controller consumes this signal

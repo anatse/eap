@@ -17773,6 +17773,43 @@ TWO (unrelated to feature)
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         }
 
+        /// registry-auth-followups 4.1 (FU-D4, REQ-ARI-008): the run that resumes a checkpoint carries the profile of the run it continues, as that run
+        /// pinned it (id and version), so the credentials of the registry of the profile's image can be issued to it like to any run. A run that had
+        /// no profile (made before the catalog of images) resumes as before, with none.
+        #[tokio::test]
+        async fn a_resumed_run_carries_the_profile_its_parent_pinned() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let mut state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "resume-profile-alice").await;
+            let blob_root = tempfile::tempdir().unwrap();
+            state.blob_store = Arc::new(storage::OpenDalBlobStore::new(&storage::BlobStoreConfig::Fs { root: blob_root.path().to_string_lossy().to_string() }).unwrap());
+            let org_id = create_plain_org(&state, "resume-profile-alice").await;
+            let repo_id = create_repo_in_org(&state, org_id, &format!("resume-profile-{}", Uuid::new_v4().simple())).await;
+            seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+            let source_sha = state.git_backend.list_refs(repo_id).await.unwrap().into_iter().find(|reference| reference.name == "refs/heads/main").expect("a real source commit").target.to_string();
+            let repository_change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO repository_change (id, repo_id, status, kind) VALUES ($1, $2, 'IN_PROGRESS', 'operations')")
+                .bind(repository_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+            let app = build_app(state.clone());
+            for (label, profile) in [("with a profile", Some(("coder", 3_i32))), ("without a profile", None)] {
+                let (task_id, run_id) = (Uuid::new_v4(), Uuid::new_v4());
+                sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, repository_change_id) VALUES ($1, $2, 'resume profile', $3, $4)")
+                    .bind(task_id).bind(repo_id.as_uuid()).bind("resume-profile-alice").bind(repository_change_id).execute(&pool).await.unwrap();
+                sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness, profile_id, profile_version) VALUES ($1, $2, $3, $4, $5, 'human', 'resume-profile-test', $6, $7)")
+                    .bind(run_id).bind(repo_id.as_uuid()).bind(task_id).bind(repository_change_id).bind("resume-profile-alice").bind(profile.map(|p| p.0)).bind(profile.map(|p| p.1)).execute(&pool).await.unwrap();
+                let (status, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints"), serde_json::json!({ "task_id": task_id, "schema_version": 1, "manifest": { "next": "verify", "task_prompt": "resume this checkpoint", "repository": { "source_sha": source_sha } }, "artifacts": [{ "path": "bin.dat", "content_base64": base64::engine::general_purpose::STANDARD.encode([0, 255, 1]), "required": true }] })).await;
+                assert_eq!(status, StatusCode::CREATED, "{label}: {created}");
+                let checkpoint_id = created["id"].as_str().unwrap();
+                let (status, resumed) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/resume"), serde_json::json!({})).await;
+                assert_eq!(status, StatusCode::CREATED, "{label}: {resumed}");
+                let child: Uuid = resumed["run_id"].as_str().unwrap().parse().unwrap();
+                let (child_profile, child_version): (Option<String>, Option<i32>) = sqlx::query_as("SELECT profile_id, profile_version FROM agent_run WHERE id = $1").bind(child).fetch_one(&pool).await.unwrap();
+                assert_eq!((child_profile.as_deref(), child_version), (profile.map(|p| p.0), profile.map(|p| p.1)), "the resumed run {label} carries what its parent pinned");
+                assert_eq!((resumed["profile_id"].as_str(), resumed["profile_version"].as_i64()), (profile.map(|p| p.0), profile.map(|p| i64::from(p.1))), "and the answer says so, for the controller");
+            }
+        }
+
         #[tokio::test]
         async fn checkpoint_http_route_enforces_real_acl_and_rejects_traversal() {
             let repo_root = tempfile::tempdir().unwrap();
