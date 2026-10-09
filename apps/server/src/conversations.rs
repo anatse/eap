@@ -47,6 +47,8 @@ pub struct SessionResponse {
     pub subject: String,
     pub title: Option<String>,
     pub mode: String,
+    /// `private` or `public`; every conversation starts private.
+    pub visibility: String,
     pub intent_sha: Option<String>,
     pub spec_sha: Option<String>,
     pub status: String,
@@ -69,7 +71,7 @@ pub struct EventResponse {
 
 impl From<ConversationSession> for SessionResponse {
     fn from(value: ConversationSession) -> Self {
-        Self { id: value.id, repo_id: value.repo_id.as_uuid(), subject: value.subject, title: value.title, mode: value.mode.as_str().to_owned(), intent_sha: value.intent_sha, spec_sha: value.spec_sha, status: value.status, next_sequence: value.next_sequence, created_at: value.created_at, updated_at: value.updated_at }
+        Self { id: value.id, repo_id: value.repo_id.as_uuid(), subject: value.subject, title: value.title, mode: value.mode.as_str().to_owned(), visibility: value.visibility.as_str().to_owned(), intent_sha: value.intent_sha, spec_sha: value.spec_sha, status: value.status, next_sequence: value.next_sequence, created_at: value.created_at, updated_at: value.updated_at }
     }
 }
 
@@ -753,7 +755,7 @@ mod tests {
     fn proposal_is_a_traceable_five_file_openspec_slice() {
         let session = ConversationSession {
             id: Uuid::new_v4(), repo_id: RepoId::generate(), subject: "alice".into(),
-            title: Some("session".into()), mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-sha".into()),
+            title: Some("session".into()), mode: metadata::ConversationMode::Intent, visibility: metadata::ConversationVisibility::Private, intent_sha: Some("intent-sha".into()),
             spec_sha: Some("spec-sha".into()), status: "open".into(), next_sequence: 2,
             created_at: Utc::now(), updated_at: Utc::now(),
         };
@@ -779,7 +781,7 @@ mod tests {
     fn the_platforms_own_template_does_not_pass_the_proposal_check() {
         let session = ConversationSession {
             id: Uuid::new_v4(), repo_id: RepoId::generate(), subject: "alice".into(),
-            title: Some("session".into()), mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-sha".into()),
+            title: Some("session".into()), mode: metadata::ConversationMode::Intent, visibility: metadata::ConversationVisibility::Private, intent_sha: Some("intent-sha".into()),
             spec_sha: Some("spec-sha".into()), status: "open".into(), next_sequence: 2,
             created_at: Utc::now(), updated_at: Utc::now(),
         };

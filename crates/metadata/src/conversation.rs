@@ -37,6 +37,31 @@ impl ConversationMode {
     }
 }
 
+/// Who a conversation is open to besides its owner (public-dialogs, REQ-DLG-016/017). Every conversation starts private.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConversationVisibility {
+    Private,
+    Public,
+}
+
+impl ConversationVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "private" => Ok(Self::Private),
+            "public" => Ok(Self::Public),
+            other => Err(Error::InvalidInput(format!("conversation visibility must be \"private\" or \"public\", got {other:?}"))),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConversationSession {
     pub id: Uuid,
@@ -44,6 +69,7 @@ pub struct ConversationSession {
     pub subject: String,
     pub title: Option<String>,
     pub mode: ConversationMode,
+    pub visibility: ConversationVisibility,
     pub intent_sha: Option<String>,
     pub spec_sha: Option<String>,
     pub status: String,
@@ -482,6 +508,7 @@ struct SessionRow {
     subject: String,
     title: Option<String>,
     mode: String,
+    visibility: String,
     intent_sha: Option<String>,
     spec_sha: Option<String>,
     status: String,
@@ -524,6 +551,8 @@ fn session(row: SessionRow) -> ConversationSession {
         subject: row.subject,
         title: row.title,
         mode: ConversationMode::parse(&row.mode).unwrap_or(ConversationMode::Explore),
+        // The table allows only the two words; a value that is neither is read as the closed one, never as the open one.
+        visibility: ConversationVisibility::parse(&row.visibility).unwrap_or(ConversationVisibility::Private),
         intent_sha: row.intent_sha,
         spec_sha: row.spec_sha,
         status: row.status,
@@ -587,7 +616,7 @@ fn explore(row: ExploreRow) -> ExploreRequest {
 
 const EXPLORE_COLUMNS: &str = "id, session_id, agent_task_id, client_event_id, requested_by, question, created_at";
 
-const SESSION_COLUMNS: &str = "id, repo_id, subject, title, mode, intent_sha, spec_sha, status, next_sequence, created_at, updated_at";
+const SESSION_COLUMNS: &str = "id, repo_id, subject, title, mode, visibility, intent_sha, spec_sha, status, next_sequence, created_at, updated_at";
 const EVENT_COLUMNS: &str = "id, session_id, sequence, client_event_id, kind, actor_subject, payload, created_at";
 
 #[async_trait]
@@ -1113,6 +1142,20 @@ mod tests {
 
         sqlx::query("SET search_path TO public").execute(&mut *conn).await.unwrap();
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&mut *conn).await.unwrap();
+    }
+
+    /// public-dialogs 1.2: a visibility that is neither word (the table refuses one, so only a bug elsewhere could produce it) is read as the closed
+    /// one, never as the open one.
+    #[test]
+    fn a_visibility_that_is_neither_word_is_read_as_private() {
+        let row = |visibility: &str| super::SessionRow {
+            id: Uuid::new_v4(), repo_id: Uuid::new_v4(), subject: "alice".into(), title: None, mode: "intent".into(), visibility: visibility.into(),
+            intent_sha: None, spec_sha: None, status: "open".into(), next_sequence: 1, created_at: chrono::Utc::now(), updated_at: chrono::Utc::now(),
+        };
+        assert_eq!(super::session(row("public")).visibility, crate::ConversationVisibility::Public);
+        assert_eq!(super::session(row("private")).visibility, crate::ConversationVisibility::Private);
+        assert_eq!(super::session(row("PUBLIC ")).visibility, crate::ConversationVisibility::Private);
+        assert_eq!(super::session(row("")).visibility, crate::ConversationVisibility::Private);
     }
 
     #[tokio::test]
