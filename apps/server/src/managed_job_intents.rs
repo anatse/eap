@@ -878,6 +878,54 @@ impl From<RetryRow> for ManagedJobRetryResponse {
 /// The run outcome that ends a coding chain because its task is too large for one attempt.
 const NEEDS_DECOMPOSITION: &str = "needs_decomposition";
 
+async fn provider_attempt_budget(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    intent_id: Uuid,
+    run_id: Uuid,
+    candidate: Option<(&str, i32)>,
+) -> Result<(i64, Option<i32>), Error> {
+    let (candidate_id, candidate_version) = candidate.map_or((None, None), |(id, version)| (Some(id), Some(version)));
+    sqlx::query_as(
+        "WITH RECURSIVE chain(run_id) AS (
+             SELECT $2::uuid
+             UNION
+             SELECT retry.parent_run_id FROM chain
+               JOIN managed_job_retry retry ON retry.child_run_id = chain.run_id AND retry.intent_id = $1
+              WHERE retry.parent_run_id IS NOT NULL
+         ), limits(value) AS (
+             SELECT (version.body->>'max_provider_attempts')::integer
+               FROM chain
+               JOIN agent_run run ON run.id = chain.run_id
+               JOIN repository repo ON repo.id = run.repo_id
+               JOIN catalog_entity profile ON profile.org_id = repo.org_id AND profile.kind = 'profile' AND profile.slug = run.profile_id
+               JOIN catalog_entity_version version ON version.entity_id = profile.id AND version.version = run.profile_version
+              WHERE version.body->>'max_provider_attempts' ~ '^(100|[1-9][0-9]?)$'
+             UNION ALL
+             SELECT (version.body->>'max_provider_attempts')::integer
+               FROM repository repo
+               JOIN managed_job_intent intent ON intent.repo_id = repo.id
+               JOIN catalog_entity profile ON profile.org_id = repo.org_id AND profile.kind = 'profile' AND profile.slug = $3
+               JOIN catalog_entity_version version ON version.entity_id = profile.id AND version.version = $4
+              WHERE intent.id = $1 AND $3 IS NOT NULL
+                AND version.body->>'max_provider_attempts' ~ '^(100|[1-9][0-9]?)$'
+         )
+         SELECT
+             (SELECT count(*) FROM chain
+               JOIN agent_run run ON run.id = chain.run_id
+               JOIN agent_run_failure failure ON failure.run_id = run.id
+              WHERE failure.class = 'provider_unavailable'
+                AND failure.data->>'limit_source' IS DISTINCT FROM 'deployment_budget')::bigint,
+             (SELECT min(value) FROM limits)",
+    )
+    .bind(intent_id)
+    .bind(run_id)
+    .bind(candidate_id)
+    .bind(candidate_version)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| Error::Other(error.to_string()))
+}
+
 /// The outcome a worker reports for an attempt that verified the task was already done.
 const VERIFIED_NOOP: &str = "verified_noop";
 
@@ -1054,13 +1102,22 @@ async fn reserve_retry_paused(
     let waiting_for_provider = provider_failure.is_some() && limit > 0 && remaining > 0;
     let wait_spent = provider_failure.is_some() && limit > 0 && remaining == 0;
     // Two refused plans in a row end this profile's share of the chain without spending the rest.
-    let next = if waiting_for_provider {
+    let mut next = if waiting_for_provider {
         Some((current_profile_id, current_profile_version, profile_attempt, escalation_level))
     } else if plan_invalid_in_a_row || wait_spent {
         escalation
     } else if profile_attempt < max_attempts as i32 {
         Some((current_profile_id, current_profile_version, profile_attempt + 1, escalation_level))
     } else { escalation };
+    let mut provider_limit_exhausted = None;
+    if provider_failure.as_ref().is_some_and(|data| data["limit_source"].as_str() != Some("deployment_budget")) {
+        let candidate = next.as_ref().map(|(profile_id, version, _, _)| (profile_id.as_str(), *version));
+        let (provider_failures, provider_limit) = provider_attempt_budget(&mut tx, intent_id, expected_run_id, candidate).await?;
+        if provider_limit.is_some_and(|limit| provider_failures >= i64::from(limit)) {
+            provider_limit_exhausted = provider_limit.map(|limit| (provider_failures, limit));
+            next = None;
+        }
+    }
     if next.is_none() && plan_invalid_in_a_row {
         // On the last profile the streak says the task, not the model, is the problem: stop the
         // chain, block the task for decomposition and leave the request in the run's summary.
@@ -1079,7 +1136,9 @@ async fn reserve_retry_paused(
         return Ok(ReserveManagedRetryResponse { decision: NEEDS_DECOMPOSITION.into(), retry: None, blocked_task: blocked.then_some(task_id) });
     }
     let Some((next_profile_id, next_profile_version, next_profile_attempt, next_escalation)) = next else {
-        let exhausted = if wait_spent {
+        let exhausted = if let Some((count, limit)) = provider_limit_exhausted {
+            format!("provider attempts exhausted ({count} of {limit})")
+        } else if wait_spent {
             format!("the model limit wait is spent: {waited_seconds} of {limit} seconds waited for the model provider")
         } else if provider_failure.is_some() {
             "the model provider was unavailable on the last attempt and the profile's attempt limits are exhausted".to_owned()
@@ -1501,6 +1560,20 @@ mod managed_retry_tests {
         (repo_id, intent_id, run_id)
     }
 
+    async fn pin_profile_provider_limit(pool: &PgPool, repo_id: RepoId, slug: &str, version: i32, limit: Option<i32>) {
+        let org_id = Uuid::new_v4();
+        let org_slug = format!("retry_{}", &org_id.simple().to_string()[..12]);
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(org_id).bind(&org_slug).bind(&org_slug).execute(pool).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id).execute(pool).await.unwrap();
+        let entity_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'profile', $3, $4, 'test')")
+            .bind(entity_id).bind(org_id).bind(slug).bind(version).execute(pool).await.unwrap();
+        let body = limit.map_or_else(|| serde_json::json!({}), |value| serde_json::json!({"max_provider_attempts": value}));
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, 'test')")
+            .bind(entity_id).bind(version).bind(body).execute(pool).await.unwrap();
+    }
+
     async fn pending_intent_fixture(pool: &PgPool) -> (RepoId, Uuid, Uuid) {
         let repo_id = RepoId::generate();
         sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
@@ -1744,6 +1817,69 @@ mod managed_retry_tests {
         assert_eq!(reservation.retry.as_ref().map(|retry| retry.attempt), Some(2));
         let last = reserve_retry_in_db(&pool, repo_id, intent_id, parent_run_id, 1, 0, None, false).await.unwrap();
         assert_eq!(last.decision, "retry_reserved", "a repeated call keeps the reservation it made");
+    }
+
+    #[tokio::test]
+    async fn provider_attempt_limit_stops_after_fifth_failure_without_spending_coding_attempts() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, mut failed_run) = fixture(&pool).await;
+        pin_profile_provider_limit(&pool, repo_id, "test-profile", 1, Some(5)).await;
+        sqlx::query("UPDATE catalog_entity SET current_version = 2 WHERE org_id = (SELECT org_id FROM repository WHERE id = $1) AND kind = 'profile' AND slug = 'test-profile'")
+            .bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) SELECT id, 2, '{\"max_provider_attempts\":1}'::jsonb, 'test' FROM catalog_entity WHERE org_id = (SELECT org_id FROM repository WHERE id = $1) AND kind = 'profile' AND slug = 'test-profile'")
+            .bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        classify_root(&pool, failed_run, "provider_unavailable").await;
+
+        for count in 1..=5 {
+            let reservation = reserve_retry_paused(&pool, repo_id, intent_id, failed_run, 1, 0, None, false, 1, 172_800).await.unwrap();
+            if count == 5 {
+                assert_eq!(reservation.decision, "exhausted");
+                assert!(reservation.retry.is_none(), "fifth refusal creates no sixth Run or Job");
+                break;
+            }
+            assert_eq!(reservation.decision, "retry_reserved");
+            let retry = reservation.retry.unwrap();
+            assert_eq!(retry.profile_attempt, 1, "provider wait does not spend coding max_attempts");
+            fail_reserved_child(&pool, repo_id, intent_id, &retry, "provider_unavailable").await;
+            failed_run = retry.child_run_id;
+        }
+        let retries: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(retries, 4);
+    }
+
+    #[tokio::test]
+    async fn escalation_profile_with_lower_provider_limit_reserves_no_extra_run() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        pin_profile_provider_limit(&pool, repo_id, "test-profile", 1, Some(5)).await;
+        pin_profile_provider_limit(&pool, repo_id, "profile-b", 7, Some(1)).await;
+        classify_root(&pool, root_run, "provider_unavailable").await;
+        let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 3 };
+
+        let first = reserve_retry_paused(&pool, repo_id, intent_id, root_run, 1, 1, Some(&escalation), false, 1, 2).await.unwrap().retry.unwrap();
+        fail_reserved_child(&pool, repo_id, intent_id, &first, "provider_unavailable").await;
+        sqlx::query("UPDATE managed_job_retry SET not_before = created_at + interval '3 seconds' WHERE id = $1").bind(first.id).execute(&pool).await.unwrap();
+
+        let exhausted = reserve_retry_paused(&pool, repo_id, intent_id, first.child_run_id, 1, 1, Some(&escalation), false, 1, 2).await.unwrap();
+        assert_eq!(exhausted.decision, "exhausted", "the candidate profile's lower pinned limit applies before Job creation");
+        assert!(exhausted.retry.is_none());
+        let retries: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(retries, 1);
+    }
+
+    #[tokio::test]
+    async fn deployment_budget_refusal_does_not_spend_provider_attempt_limit() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        pin_profile_provider_limit(&pool, repo_id, "test-profile", 1, Some(1)).await;
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)")
+            .bind(root_run).bind(serde_json::json!({"limit_source": "deployment_budget", "retry_after_seconds": 60}))
+            .execute(&pool).await.unwrap();
+
+        let reservation = reserve_retry_paused(&pool, repo_id, intent_id, root_run, 1, 0, None, false, 1, 172_800).await.unwrap();
+
+        assert_eq!(reservation.decision, "retry_reserved");
+        assert_eq!(reservation.retry.as_ref().map(|retry| retry.profile_attempt), Some(1));
     }
 
     /// REQ-ACI-011: the retry after a provider failure waits -- the provider's own reset time when the failure
