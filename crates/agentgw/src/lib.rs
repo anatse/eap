@@ -1722,9 +1722,27 @@ impl AgentGateway {
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
         let session = conversations.get_session(session_id).await.map_err(Self::map_conversation_error)?;
         if session.repo_id != repo_id {
-            return Err(McpError::invalid_request("conversation session does not belong to this repository", None));
+            // Answered like a session that is not there: another repository's conversation is not told to exist.
+            return Err(McpError::invalid_request(format!("conversation session {session_id} not found"), None));
         }
         Ok(session)
+    }
+
+    /// A conversation the caller may see (public-dialogs, REQ-DLG-018): the repository's, and either the caller's own, a public one, or -- for a
+    /// run -- the one its task's proposal request names (a reviewer's run writes into the conversation of the person who asked). Anything else is
+    /// answered as not found, so a private conversation's existence is not told. The rule itself is `ConversationSession::is_visible_to`; the
+    /// run is the grant's own run, and the one the tool was given when it validated it.
+    async fn visible_conversation(&self, claims: &Claims, repo_id: RepoId, session_id: Uuid, run_id: Option<Uuid>) -> Result<ConversationSession, McpError> {
+        let session = self.owned_conversation(repo_id, session_id).await?;
+        if session.is_visible_to(&claims.subject) {
+            return Ok(session);
+        }
+        for run in [claims.agent_scope.agent_run_id, run_id].into_iter().flatten() {
+            if self.run_carries_proposal_request(run, session_id).await? {
+                return Ok(session);
+            }
+        }
+        Err(McpError::invalid_request(format!("conversation session {session_id} not found"), None))
     }
 
     /// Park the exact proposal task that asked for clarification. This clears the active claim
@@ -10481,7 +10499,7 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_conversation_events", path: None, resource_ref: "" }).await?;
-        self.owned_conversation(repo_id, params.session_id).await?;
+        self.visible_conversation(&claims, repo_id, params.session_id, None).await?;
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
         let events = conversations
             .list_events(params.session_id, params.after_sequence.unwrap_or(0), params.limit.unwrap_or(100))
@@ -10499,7 +10517,7 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "append_conversation_event", path: None, resource_ref: "" }).await?;
-        self.owned_conversation(repo_id, params.session_id).await?;
+        self.visible_conversation(&claims, repo_id, params.session_id, None).await?;
         if params.client_event_id.trim().is_empty() {
             return Err(McpError::invalid_request("client_event_id must not be empty", None));
         }
@@ -10521,7 +10539,7 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "ask_explorer", path: None, resource_ref: "" }).await?;
-        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        let session = self.visible_conversation(&claims, repo_id, params.session_id, None).await?;
         if session.subject != claims.subject {
             return Err(McpError::invalid_request("conversation session belongs to another subject", None));
         }
@@ -10725,7 +10743,7 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "request_proposal", path: None, resource_ref: "" }).await?;
-        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        let session = self.visible_conversation(&claims, repo_id, params.session_id, None).await?;
         if session.subject != claims.subject {
             return Err(McpError::invalid_request("conversation session belongs to another subject", None));
         }
@@ -10754,7 +10772,7 @@ impl AgentGateway {
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "submit_proposal", path: None, resource_ref: "" }).await?;
         self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
-        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        let session = self.visible_conversation(&claims, repo_id, params.session_id, Some(params.agent_run_id)).await?;
         if session.subject != claims.subject && !self.run_carries_proposal_request(params.agent_run_id, params.session_id).await? {
             return Err(McpError::invalid_request("conversation session belongs to another subject, and this run carries no proposal request for it", None));
         }
@@ -11020,7 +11038,7 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "request_proposal_input", path: None, resource_ref: "" }).await?;
-        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        let session = self.visible_conversation(&claims, repo_id, params.session_id, Some(params.agent_run_id)).await?;
         if session.subject != claims.subject && !self.run_carries_proposal_request(params.agent_run_id, params.session_id).await? {
             return Err(McpError::invalid_request("conversation session belongs to another subject, and this run carries no proposal request for it", None));
         }
@@ -11335,7 +11353,7 @@ impl AgentGateway {
             path: None,
             resource_ref: "",
         }).await?;
-        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        let session = self.visible_conversation(&claims, repo_id, params.session_id, None).await?;
         if params.client_event_id.trim().is_empty() {
             return Err(McpError::invalid_request("client_event_id must not be empty", None));
         }
@@ -11439,7 +11457,7 @@ impl AgentGateway {
         if checkpoint.run_id != run.id || checkpoint.task_id != task_id || checkpoint.state != CheckpointState::Published {
             return Err(McpError::invalid_request("checkpoint must be a published checkpoint of this run and task", None));
         }
-        let session = self.owned_conversation(repo_id, params.session_id).await?;
+        let session = self.visible_conversation(&claims, repo_id, params.session_id, Some(run.id)).await?;
         if session.intent_sha.as_deref() != Some(params.intent_sha.as_str())
             || session.spec_sha.as_deref() != Some(params.spec_sha.as_str())
         {

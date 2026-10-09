@@ -7518,6 +7518,7 @@ rules:
         proposal["client_event_id"] = serde_json::json!("stranger");
         let stranger = call_as_run(&fixture, "submit_proposal", proposal.clone()).await;
         assert!(stranger["error"].is_object() || stranger["result"]["isError"] == serde_json::json!(true), "{stranger}");
+        assert!(stranger.to_string().contains("not found"), "another person's private conversation is not told to exist: {stranger}");
 
         // The person asks; the platform makes one task and links it.
         let (task, _link, created) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal", operations.id).await.unwrap();
@@ -7539,6 +7540,7 @@ rules:
         proposal["client_event_id"] = serde_json::json!("stranger-again");
         let stranger_again = call_as_run(&fixture, "submit_proposal", proposal.clone()).await;
         assert!(stranger_again["error"].is_object() || stranger_again["result"]["isError"] == serde_json::json!(true), "{stranger_again}");
+        assert!(stranger_again.to_string().contains("not found"), "{stranger_again}");
         let read = call("get_file_content", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "path": "seed.txt" })).await;
         assert!(read["result"]["structuredContent"].is_object(), "{read}");
         proposal["agent_run_id"] = serde_json::json!(linked_run_id);
@@ -7549,6 +7551,51 @@ rules:
         assert_eq!(written["outcome"], "created", "the run carrying the request writes the proposal: {written}");
         let (author,): (String,) = sqlx::query_as("SELECT author_subject FROM merge_request WHERE id = $1").bind(Uuid::parse_str(written["merge_request_id"].as_str().unwrap()).unwrap()).fetch_one(&fixture.pool).await.unwrap();
         assert_eq!(author, fixture.subject, "the merge request is the agent's, in the person's conversation");
+    }
+
+    /// public-dialogs 2.1 (REQ-DLG-018), the MCP side: a run (or a token) that is not the owner does not find a private conversation by id in the
+    /// tools that take one, and is answered like an id that is nothing; the owner's own conversation and a public one are found.
+    #[tokio::test]
+    async fn the_mcp_tools_do_not_find_another_persons_private_conversation_by_id() {
+        let fixture = proposal_fixture(false).await;
+        let owner = "human-owner";
+        let session = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: fixture.repo_id, subject: owner.to_string(), title: Some("Private plans".into()), mode: metadata::ConversationMode::Explore, intent_sha: None, spec_sha: None }).await.unwrap();
+        fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({"text": "SECRET-MCP-TEXT"}) }).await.unwrap();
+        let repo = fixture.repo_id.as_uuid();
+        let calls = |session_id: Uuid| -> Vec<(&'static str, serde_json::Value)> {
+            vec![
+                ("list_conversation_events", serde_json::json!({"repo_id": repo, "session_id": session_id})),
+                ("append_conversation_event", serde_json::json!({"repo_id": repo, "session_id": session_id, "client_event_id": "x-1", "kind": "message", "payload": {"text": "from the stranger"}})),
+                ("ask_explorer", serde_json::json!({"repo_id": repo, "session_id": session_id, "client_event_id": "x-2", "question": "Where is it?"})),
+                ("request_proposal", serde_json::json!({"repo_id": repo, "session_id": session_id, "client_event_id": "x-3", "instruction": "Write it"})),
+                ("submit_conversation_action", serde_json::json!({"repo_id": repo, "session_id": session_id, "client_event_id": "x-4", "action": "approval", "intent_sha": "i", "spec_sha": "s", "payload": {}})),
+                ("request_proposal_input", serde_json::json!({"repo_id": repo, "session_id": session_id, "agent_run_id": fixture.run_id, "client_event_id": "x-5", "questions": ["What?"]})),
+            ]
+        };
+        // The agent token: any tool, no run, a subject that is not the owner.
+        async fn as_agent(fixture: &ProposalFixture, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+            let sid = mcp_initialize(&fixture.app).await;
+            mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), tool, arguments).await
+        }
+        let failed = |answer: &serde_json::Value| answer["error"].is_object() || answer["result"]["isError"] == serde_json::json!(true);
+        let nothing = Uuid::new_v4();
+        for ((tool, arguments), (_, absent)) in calls(session.id).into_iter().zip(calls(nothing)) {
+            let answer = as_agent(&fixture, tool, arguments).await;
+            let text = answer.to_string();
+            assert!(failed(&answer) && text.contains("not found"), "{tool} found another person's private conversation: {answer}");
+            assert!(!text.contains("SECRET-MCP-TEXT") && !text.contains("Private plans"), "{tool} told what it holds: {answer}");
+            let gone = as_agent(&fixture, tool, absent).await;
+            assert!(failed(&gone) && gone.to_string().contains("not found"), "{tool} on an id that is nothing: {gone}");
+        }
+        let events: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_event WHERE session_id = $1").bind(session.id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(events, 1, "nothing was written into it");
+
+        // The run's own conversation, and a public one, are found.
+        let own = as_agent(&fixture, "list_conversation_events", serde_json::json!({"repo_id": repo, "session_id": fixture.session_id})).await;
+        assert!(!failed(&own), "the run's own subject reads its conversation: {own}");
+        sqlx::query("UPDATE conversation_session SET visibility = 'public' WHERE id = $1").bind(session.id).execute(&fixture.pool).await.unwrap();
+        let public = as_agent(&fixture, "list_conversation_events", serde_json::json!({"repo_id": repo, "session_id": session.id})).await;
+        assert!(!failed(&public) && public.to_string().contains("SECRET-MCP-TEXT"), "a public conversation is found: {public}");
     }
 
     /// REQ-AAP-001: the grant of the run that carries out a proposal request cannot write git,
@@ -7777,7 +7824,7 @@ rules:
         bind_and_invalidate(&fixture.state, common::OrgId::new(sqlx::query_scalar::<_, Uuid>("SELECT org_id FROM repository WHERE id = $1").bind(repo.as_uuid()).fetch_one(&fixture.pool).await.unwrap()), &other, metadata::Role::Developer, metadata::Effect::Allow).await;
         let stranger = authenticated_as(&fixture.pool, &other).await;
         let (status, _) = patch_json_as(&fixture.app, Some(&stranger), &uri, serde_json::json!({"title": "mine now"})).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::NOT_FOUND, "a private conversation of another person is not found, so not renamed either");
 
         // The kind decides what the conversation may do.
         let ask_explorer = |session: &str| {
@@ -7881,8 +7928,87 @@ rules:
         assert_eq!(stored().await.0, "public");
         patch_json_as(&fixture.app, Some(&human), &uri, serde_json::json!({"visibility": "private"})).await;
         let (status, _) = patch_json_as(&fixture.app, Some(&stranger), &uri, serde_json::json!({"visibility": "public"})).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "nor a private one to open");
+        assert_eq!(status, StatusCode::NOT_FOUND, "a private one is not even found, let alone opened");
         assert_eq!(stored().await.0, "private");
+    }
+
+    /// public-dialogs 2.1 (REQ-DLG-018): another person's private conversation is not found by id -- in every handler that takes one -- and is
+    /// answered exactly like an id that is nothing; the owner still has all of it, and a public conversation is not closed by this rule.
+    #[tokio::test]
+    async fn another_persons_private_conversation_is_not_found_by_id_in_any_handler() {
+        let fixture = proposal_fixture(false).await;
+        let owner = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let repo = fixture.repo_id;
+        let (_, created) = post_json_as(&fixture.app, Some(&owner), &format!("/repos/{repo}/conversations"), serde_json::json!({"title": "Private plans"})).await;
+        let id = created["id"].as_str().unwrap().to_owned();
+        let base = format!("/repos/{repo}/conversations/{id}");
+        let (status, _) = post_json_as(&fixture.app, Some(&owner), &format!("{base}/events"), serde_json::json!({"client_event_id": "m-1", "kind": "message", "payload": {"text": "SECRET-PLAN-TEXT"}})).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let other = format!("other-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&fixture.state, common::OrgId::new(sqlx::query_scalar::<_, Uuid>("SELECT org_id FROM repository WHERE id = $1").bind(repo.as_uuid()).fetch_one(&fixture.pool).await.unwrap()), &other, metadata::Role::Developer, metadata::Effect::Allow).await;
+        let stranger = authenticated_as(&fixture.pool, &other).await;
+        // Every handler that takes a conversation by id: (method, path suffix, body).
+        let calls: Vec<(&str, &str, serde_json::Value)> = vec![
+            ("GET", "", serde_json::Value::Null),
+            ("PATCH", "", serde_json::json!({"title": "mine"})),
+            ("DELETE", "", serde_json::Value::Null),
+            ("GET", "/events", serde_json::Value::Null),
+            ("POST", "/events", serde_json::json!({"client_event_id": "s-1", "kind": "message", "payload": {"text": "from the stranger"}})),
+            ("GET", "/stream", serde_json::Value::Null),
+            ("GET", "/questions", serde_json::Value::Null),
+            ("POST", "/explore", serde_json::json!({"client_event_id": "q-1", "question": "Where is it?"})),
+            ("POST", "/proposal-request", serde_json::json!({"client_event_id": "p-1", "instruction": "Write it"})),
+            ("POST", "/proposal", serde_json::json!({"client_event_id": "c-1", "slug": "private-plans", "title": "Private plans"})),
+            ("POST", "/actions", serde_json::json!({"client_event_id": "a-1", "action": "approval", "intent_sha": "x", "spec_sha": "y", "payload": {}})),
+        ];
+        let send = |auth: String, method: &'static str, uri: String, body: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                match method {
+                    "GET" => get_json_as(&app, Some(&auth), &uri).await,
+                    "PATCH" => patch_json_as(&app, Some(&auth), &uri, body).await,
+                    "DELETE" => delete_as(&app, Some(&auth), &uri).await,
+                    _ => post_json_as(&app, Some(&auth), &uri, body).await,
+                }
+            }
+        };
+        let nothing = Uuid::new_v4();
+        for (method, suffix, body) in &calls {
+            if *suffix == "/stream" {
+                // A stream does not end: only its status is looked at, never its body -- a stream that was wrongly opened must fail this test, not hang it.
+                let status_of = |auth: &str, uri: String| {
+                    let (app, auth) = (fixture.app.clone(), auth.to_owned());
+                    async move { app.oneshot(Request::builder().uri(uri).header("authorization", auth).body(Body::empty()).unwrap()).await.unwrap().status() }
+                };
+                assert_eq!(status_of(&stranger, format!("{base}/stream")).await, StatusCode::NOT_FOUND, "the stranger's stream");
+                assert_eq!(status_of(&stranger, format!("/repos/{repo}/conversations/{nothing}/stream")).await, StatusCode::NOT_FOUND, "a stream of nothing");
+                assert_eq!(status_of(&owner, format!("{base}/stream")).await, StatusCode::OK, "the owner's stream");
+                continue;
+            }
+            let (status, answer) = send(stranger.clone(), method, format!("{base}{suffix}"), body.clone()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {suffix}: {answer}");
+            assert!(!answer.to_string().contains("SECRET-PLAN-TEXT") && !answer.to_string().contains("Private plans"), "{method} {suffix} told what it holds: {answer}");
+            // Not told apart from an id that is nothing.
+            let (gone_status, gone) = send(stranger.clone(), method, format!("/repos/{repo}/conversations/{nothing}{suffix}"), body.clone()).await;
+            assert_eq!((status, answer.to_string().contains(&id)), (gone_status, false), "{method} {suffix}: private {answer} / absent {gone}");
+            // The owner is not shut out: whatever the handler says, it is not "not found". (A delete would take the conversation with it: last.)
+            if *method != "DELETE" {
+                let (owner_status, owner_answer) = send(owner.clone(), method, format!("{base}{suffix}"), body.clone()).await;
+                assert_ne!(owner_status, StatusCode::NOT_FOUND, "the owner's {method} {suffix}: {owner_answer}");
+            }
+        }
+        let (_, intact) = get_json_as(&fixture.app, Some(&owner), &format!("{base}/events")).await;
+        assert!(intact.to_string().contains("SECRET-PLAN-TEXT") && !intact.to_string().contains(&other), "the stranger wrote nothing: {intact}");
+
+        let (status, _) = delete_as(&fixture.app, Some(&owner), &base).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "the owner may delete their own");
+
+        // A public conversation is seen by the stranger: this rule closes private ones.
+        let (_, other_conversation) = post_json_as(&fixture.app, Some(&owner), &format!("/repos/{repo}/conversations"), serde_json::json!({})).await;
+        sqlx::query("UPDATE conversation_session SET visibility = 'public' WHERE id = $1").bind(other_conversation["id"].as_str().unwrap().parse::<Uuid>().unwrap()).execute(&fixture.pool).await.unwrap();
+        let (status, seen) = get_json_as(&fixture.app, Some(&stranger), &format!("/repos/{repo}/conversations/{}", other_conversation["id"].as_str().unwrap())).await;
+        assert_eq!((status, seen["visibility"].as_str()), (StatusCode::OK, Some("public")), "{seen}");
     }
 
     /// A person may delete their conversations. Not while an agent works on one, and not one whose version
@@ -7912,7 +8038,7 @@ rules:
         let org: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1").bind(repo.as_uuid()).fetch_one(&fixture.pool).await.unwrap();
         bind_and_invalidate(&fixture.state, common::OrgId::new(org), &other, metadata::Role::Developer, metadata::Effect::Allow).await;
         let stranger = authenticated_as(&fixture.pool, &other).await;
-        assert_eq!(delete(stranger, uri.clone()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(delete(stranger, uri.clone()).await.0, StatusCode::NOT_FOUND, "a private conversation of another person is not found");
 
         // Not while an agent works on it: a run linked to the queued task is still going.
         sqlx::query("UPDATE agent_run SET agent_task_id = $2, status = 'running' WHERE id = $1").bind(fixture.run_id).bind(task_id).execute(&fixture.pool).await.unwrap();
@@ -8701,7 +8827,8 @@ rules:
 
         // Another repository member, not this session's own subject.
         let (status, wrong_subject) = post_json_as(&app, Some(&carol), &actions_uri, serde_json::json!({ "client_event_id": "a2", "action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "an action from a subject other than the session's own owner must be refused, got {wrong_subject}");
+        // The session is private: another person is not told it exists (public-dialogs, REQ-DLG-018).
+        assert_eq!(status, StatusCode::NOT_FOUND, "an action from a subject other than the session's own owner must be refused, got {wrong_subject}");
 
         // The exact pair, from the session's own subject: a real,
         // ordinary "одобряю" is just a message, but a typed action needs
@@ -14301,6 +14428,13 @@ rules:
         let refused = ask("intent-v9".to_string(), spec.clone()).await;
         assert!(refused["result"]["isError"] == true || refused["error"].is_object(), "a clarification names the exact approved pair: {refused}");
         assert_eq!(state_of().await, ("in_progress".to_string(), None, "running".to_string(), None, 0), "a refused request changes nothing");
+
+        // A run does not put a question into another person's private conversation by naming its id (public-dialogs, REQ-DLG-018).
+        let foreign = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: repo, subject: "human-owner".to_string(), title: Some("Private plans".into()), mode: metadata::ConversationMode::Intent, intent_sha: Some(intent.clone()), spec_sha: Some(spec.clone()) }).await.unwrap();
+        let into_foreign = call(grant.clone(), "request_clarification", serde_json::json!({ "repo_id": repo.as_uuid(), "agent_run_id": run_id, "session_id": foreign.id, "checkpoint_id": checkpoint, "intent_sha": intent, "spec_sha": spec, "question": "Anything?", "proposed_diff": "- a\n+ b" })).await;
+        assert!((into_foreign["result"]["isError"] == true || into_foreign["error"].is_object()) && into_foreign.to_string().contains("not found"), "{into_foreign}");
+        assert_eq!(fixture.state.conversations.list_events(foreign.id, 0, 10).await.unwrap().len(), 0, "nothing was written there");
+        assert_eq!(state_of().await, ("in_progress".to_string(), None, "running".to_string(), None, 0), "and the run was not stopped");
 
         // The approved pair: one typed request, the task blocked, the run waiting, the grant revoked.
         let asked = ask(intent.clone(), spec.clone()).await;

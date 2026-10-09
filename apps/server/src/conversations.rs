@@ -104,10 +104,16 @@ fn error_response(error: Error) -> Response {
 
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
 #[allow(clippy::result_large_err)]
-async fn owned_session(state: &AppState, repo_id: RepoId, session_id: Uuid) -> Result<ConversationSession, Response> {
-    let session = state.conversations.get_session(session_id).await.map_err(error_response)?;
-    if session.repo_id != repo_id {
-        return Err((StatusCode::NOT_FOUND, "conversation session not found").into_response());
+async fn visible_session(state: &AppState, repo_id: RepoId, session_id: Uuid, subject: &str) -> Result<ConversationSession, Response> {
+    let not_found = || (StatusCode::NOT_FOUND, "conversation session not found").into_response();
+    let session = match state.conversations.get_session(session_id).await {
+        Ok(session) => session,
+        Err(common::Error::NotFound(_)) => return Err(not_found()),
+        Err(error) => return Err(error_response(error)),
+    };
+    // Another repository's session and another person's private one are answered alike, and like a session that is not there.
+    if session.repo_id != repo_id || !session.is_visible_to(subject) {
+        return Err(not_found());
     }
     Ok(session)
 }
@@ -144,7 +150,7 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<O
 #[allow(clippy::result_large_err)]
 pub async fn update_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap, Json(request): Json<UpdateSessionRequest>) -> Result<Json<SessionResponse>, Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
-    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let session = visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
     if session.subject != claims.subject {
         return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
     }
@@ -169,7 +175,7 @@ pub async fn update_session(State(state): State<AppState>, Path((repo_id, sessio
 #[allow(clippy::result_large_err)]
 pub async fn delete_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap) -> Result<StatusCode, Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
-    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let session = visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
     if session.subject != claims.subject {
         return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
     }
@@ -195,16 +201,16 @@ pub async fn list_sessions(State(state): State<AppState>, Path(repo_id): Path<Uu
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
 #[allow(clippy::result_large_err)]
 pub async fn get_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap) -> Result<Json<SessionResponse>, Response> {
-    authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
-    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
+    let session = visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
     Ok(Json(session.into()))
 }
 
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
 #[allow(clippy::result_large_err)]
 pub async fn list_events(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, Query(query): Query<EventQuery>, headers: HeaderMap) -> Result<Json<Vec<EventResponse>>, Response> {
-    authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
-    owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
+    visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
     let events = state.conversations.list_events(session_id, query.after_sequence.unwrap_or(0), query.limit.unwrap_or(100)).await.map_err(error_response)?;
     Ok(Json(events.into_iter().map(Into::into).collect()))
 }
@@ -213,7 +219,7 @@ pub async fn list_events(State(state): State<AppState>, Path((repo_id, session_i
 #[allow(clippy::result_large_err)]
 pub async fn append_event(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap, Json(request): Json<AppendEventRequest>) -> Result<(StatusCode, Json<EventResponse>), Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
-    owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
     if request.client_event_id.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "client_event_id must not be empty").into_response());
     }
@@ -271,8 +277,8 @@ pub async fn stream_events(
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
 ) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, Response> {
-    authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
-    owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
+    visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
     // A browser `EventSource` reconnects with the last SSE `id:` it saw
     // (`sse_event` sets that to the event's sequence) in `Last-Event-ID`
     // and cannot add a query parameter; an explicit `after_sequence` wins.
@@ -402,7 +408,7 @@ pub async fn ask_explorer(
     Json(request): Json<ExploreRequestBody>,
 ) -> Result<(StatusCode, Json<ExploreRequestResponse>), Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
-    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let session = visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
     if session.subject != claims.subject {
         return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
     }
@@ -442,7 +448,7 @@ pub async fn request_proposal(
     Json(request): Json<ProposalRequestBody>,
 ) -> Result<(StatusCode, Json<ProposalRequestResponse>), Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
-    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let session = visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
     if session.subject != claims.subject {
         return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
     }
@@ -484,7 +490,7 @@ pub async fn list_questions(
     headers: HeaderMap,
 ) -> Result<Json<Vec<QuestionStatusResponse>>, Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
-    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let session = visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
     if session.subject != claims.subject {
         return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
     }
@@ -520,7 +526,7 @@ pub async fn create_proposal(
     Json(request): Json<CreateProposalRequest>,
 ) -> Result<(StatusCode, Json<CreateProposalResponse>), Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
-    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let session = visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
     if session.subject != claims.subject {
         return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
     }
@@ -572,7 +578,7 @@ pub async fn submit_action(
     Json(request): Json<ConversationActionRequest>,
 ) -> Result<(StatusCode, Json<EventResponse>), Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
-    let session = owned_session(&state, RepoId::new(repo_id), session_id).await?;
+    let session = visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
     if session.subject != claims.subject {
         return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
     }
