@@ -129,3 +129,21 @@ test("a refusal of the server about the fields is shown and the dialog stays ope
   await expect(page.getByTestId("registry-error")).toContainText("set a secret on the registry");
   await expect(page.getByTestId("registry-login-url")).toBeVisible();
 });
+
+test("an OAuth2 login is a choice of the form and its field name hint is access_token", async ({ page }) => {
+  const writes = await setup(page);
+  await page.getByTestId("registry-add").click();
+  await page.getByTestId("registry-slug").fill("corp");
+  await page.getByTestId("registry-name").fill("Corp");
+  await page.getByTestId("registry-url").fill("https://registry.corp");
+  await page.getByTestId("registry-token").check();
+  await expect(page.getByTestId("registry-token-field")).toHaveAttribute("placeholder", "token");
+  await page.getByTestId("registry-login-type").selectOption("oauth2");
+  await expect(page.getByTestId("registry-token-field")).toHaveAttribute("placeholder", "access_token");
+  await page.getByTestId("registry-login-url").fill("https://auth.corp/oauth/token");
+  await page.getByTestId("registry-save").click();
+
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0].body.body).toMatchObject({ login_type: "oauth2", login_url: "https://auth.corp/oauth/token" });
+  expect("token_field" in writes[0].body.body).toBe(false);
+});

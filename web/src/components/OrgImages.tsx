@@ -206,6 +206,7 @@ function RegistryDialog({ orgId, entity, onClose, onSaved }: { orgId: string; en
               <Field label={t("org_images.login_type")} hint={t("org_images.login_type_hint")}>
                 <select className={SELECT_CLASS} value={loginType} onChange={(e) => setLoginType(e.target.value)} data-testid="registry-login-type">
                   <option value="basic">{t("org_images.login_basic")}</option>
+                  <option value="oauth2">{t("org_images.login_oauth2")}</option>
                   <option value="anonymous">{t("org_images.login_anonymous")}</option>
                 </select>
               </Field>
@@ -214,7 +215,7 @@ function RegistryDialog({ orgId, entity, onClose, onSaved }: { orgId: string; en
               </Field>
               {loginUrlHasCredentials && <p className="text-sm text-destructive" data-testid="registry-login-url-credentials">{t("org_images.login_url_credentials")}</p>}
               <Field label={t("org_images.token_field")} hint={t("org_images.token_field_hint")}>
-                <Input value={tokenField} onChange={(e) => setTokenField(e.target.value)} placeholder="token" data-testid="registry-token-field" />
+                <Input value={tokenField} onChange={(e) => setTokenField(e.target.value)} placeholder={loginType === "oauth2" ? "access_token" : "token"} data-testid="registry-token-field" />
               </Field>
             </div>
           )}

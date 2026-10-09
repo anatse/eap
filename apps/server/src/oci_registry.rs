@@ -10,6 +10,9 @@ use std::time::Duration;
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, \
      application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
 
+/// The name the platform gives itself to a token service that asks for one (OAuth2 `client_id`).
+const OAUTH2_CLIENT_ID: &str = "enterprise-git-platform";
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -20,24 +23,35 @@ pub struct Credentials {
 
 /// How the registry hands out a token (`registry-bearer-auth` BA-D1): set by an administrator in the settings of the registry, never learned
 /// from the answer of a registry. `Basic` sends the credentials of the registry to the token service, `Anonymous` sends none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginKind {
+    /// `GET` with the credentials of the registry as Basic.
+    Basic,
+    /// `POST` of a form with `grant_type=password` and the credentials of the registry (`registry-auth-followups` FU-D3).
+    OAuth2,
+    Anonymous,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenLogin {
-    pub basic: bool,
+    pub kind: LoginKind,
     pub url: String,
     pub field: String,
 }
 
 impl TokenLogin {
-    /// The login a `Registry` body names, if it names one (the fields are checked when the registry is saved).
+    /// The login a `Registry` body names, if it names one (the fields are checked when the registry is saved; the type is read in any case).
     pub fn from_registry_body(body: &serde_json::Value) -> Option<TokenLogin> {
-        let basic = match body.get("login_type")?.as_str()? {
-            "basic" => true,
-            "anonymous" => false,
+        let kind = match body.get("login_type")?.as_str()?.to_ascii_lowercase().as_str() {
+            "basic" => LoginKind::Basic,
+            "oauth2" => LoginKind::OAuth2,
+            "anonymous" => LoginKind::Anonymous,
             _ => return None,
         };
         let url = body.get("login_url")?.as_str()?.to_owned();
-        let field = body.get("token_field").and_then(serde_json::Value::as_str).unwrap_or("token").to_owned();
-        Some(TokenLogin { basic, url, field })
+        let default_field = if kind == LoginKind::OAuth2 { "access_token" } else { "token" };
+        let field = body.get("token_field").and_then(serde_json::Value::as_str).unwrap_or(default_field).to_owned();
+        Some(TokenLogin { kind, url, field })
     }
 }
 
@@ -130,15 +144,16 @@ async fn fetch(client: &reqwest::Client, base_url: &str, url: &str, head: bool, 
     if !matches!(response.status().as_u16(), 401 | 403) {
         return Ok(response);
     }
-    let Some(challenge_scope) = bearer_challenge(response.headers()) else {
+    let Some(challenge) = bearer_challenge(response.headers()) else {
         return Ok(response);
     };
+    let challenge_scope = challenge.scope.clone();
     let Some(login) = access.login else {
         return Err(RegistryError::TokenAuthUnsupported(format!(
             "registry {base_url} wants a token from a token service: set login_type and login_url in the settings of the registry"
         )));
     };
-    let token = fetch_token(client, login, access.credentials, challenge_scope.as_deref().unwrap_or(default_scope)).await?;
+    let token = fetch_token(client, login, access.credentials, challenge_scope.as_deref().unwrap_or(default_scope), challenge.service.as_deref()).await?;
     let retried = send(Some(&token)).await?;
     if matches!(retried.status().as_u16(), 401 | 403) {
         return Err(RegistryError::Unauthorized(format!("registry {base_url} did not accept the token of the token service (does it give the scope {}?)", challenge_scope.as_deref().unwrap_or(default_scope))));
@@ -146,39 +161,69 @@ async fn fetch(client: &reqwest::Client, base_url: &str, url: &str, head: bool, 
     Ok(retried)
 }
 
-/// `Some(scope)` if the answer is a `Bearer` challenge (the scope is `None` if the challenge names none), `None` for any other answer. Only the
-/// scope is read: the `realm` of the challenge is where the registry says to go, and the platform goes where its settings say.
-fn bearer_challenge(headers: &reqwest::header::HeaderMap) -> Option<Option<String>> {
+/// What the platform reads from a `Bearer` challenge: the scope asked for and the name of the service. Not the `realm`: that is where the registry
+/// says to go, and the platform goes where its settings say.
+struct Challenge {
+    scope: Option<String>,
+    service: Option<String>,
+}
+
+fn challenge_parameter(challenge: &str, name: &str) -> Option<String> {
+    challenge.split_once(&format!("{name}=\"")).and_then(|(_, rest)| rest.split_once('"')).map(|(value, _)| value.to_owned()).filter(|value| !value.is_empty())
+}
+
+/// `Some` if the answer is a `Bearer` challenge, `None` for any other answer.
+fn bearer_challenge(headers: &reqwest::header::HeaderMap) -> Option<Challenge> {
     let challenge = headers.get(reqwest::header::WWW_AUTHENTICATE)?.to_str().ok()?;
     if !challenge.trim_start().to_ascii_lowercase().starts_with("bearer") {
         return None;
     }
-    let scope = challenge.split_once("scope=\"").and_then(|(_, rest)| rest.split_once('"')).map(|(scope, _)| scope.to_owned()).filter(|scope| !scope.is_empty());
-    Some(scope)
+    Some(Challenge { scope: challenge_parameter(challenge, "scope"), service: challenge_parameter(challenge, "service") })
 }
 
-/// `GET login_url` (with `scope` added if the address has none), with Basic credentials for a `basic` login, and the string in the field
-/// of the JSON answer. The address is the one in the settings of the registry.
-async fn fetch_token(client: &reqwest::Client, login: &TokenLogin, credentials: Option<&Credentials>, scope: &str) -> Result<String, RegistryError> {
+/// The token of one login. `basic` is `GET login_url` (with `scope` added if the address has none) with Basic credentials, `anonymous` the same
+/// with none, `oauth2` is `POST login_url` of a form (`grant_type=password`, the credentials, `service`, `client_id`, `scope`) -- the password goes in
+/// the body, never in the address. The token is the string in the field of the JSON answer. The address is the one in the settings of the registry;
+/// `service` is only a name in the form (the registry's own, else the one in the address).
+async fn fetch_token(client: &reqwest::Client, login: &TokenLogin, credentials: Option<&Credentials>, scope: &str, service_name: Option<&str>) -> Result<String, RegistryError> {
     let mut url = reqwest::Url::parse(&login.url).map_err(|_| RegistryError::Other("login_url of the registry is not an address".to_owned()))?;
     let service = match url.port() {
         Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
         None => url.host_str().unwrap_or_default().to_owned(),
     };
-    if !url.query_pairs().any(|(name, _)| name == "scope") {
-        url.query_pairs_mut().append_pair("scope", scope);
-    }
-    let mut request = client.get(url);
-    if login.basic {
-        let Some(credentials) = credentials else {
-            return Err(RegistryError::Unauthorized(format!("token service {service} needs credentials: set a secret on the registry")));
-        };
-        request = request.basic_auth(&credentials.username, Some(&credentials.password));
-    }
+    let request = match login.kind {
+        LoginKind::OAuth2 => {
+            let Some(credentials) = credentials else {
+                return Err(RegistryError::Unauthorized(format!("token service {service} needs credentials: set a secret on the registry")));
+            };
+            let service_name = service_name.map(str::to_owned).or_else(|| url.query_pairs().find(|(name, _)| name == "service").map(|(_, value)| value.into_owned())).unwrap_or_default();
+            client.post(url).form(&[
+                ("grant_type", "password"),
+                ("username", credentials.username.as_str()),
+                ("password", credentials.password.as_str()),
+                ("service", service_name.as_str()),
+                ("client_id", OAUTH2_CLIENT_ID),
+                ("scope", scope),
+            ])
+        }
+        LoginKind::Basic | LoginKind::Anonymous => {
+            if !url.query_pairs().any(|(name, _)| name == "scope") {
+                url.query_pairs_mut().append_pair("scope", scope);
+            }
+            let mut request = client.get(url);
+            if login.kind == LoginKind::Basic {
+                let Some(credentials) = credentials else {
+                    return Err(RegistryError::Unauthorized(format!("token service {service} needs credentials: set a secret on the registry")));
+                };
+                request = request.basic_auth(&credentials.username, Some(&credentials.password));
+            }
+            request
+        }
+    };
     let response = request.send().await.map_err(|e| RegistryError::Unreachable(format!("token service {service} did not answer: {}", e.without_url())))?;
     match response.status().as_u16() {
         200 => {}
-        401 | 403 if login.basic => return Err(RegistryError::Unauthorized(format!("token service {service} rejected the credentials of the registry"))),
+        401 | 403 if login.kind != LoginKind::Anonymous => return Err(RegistryError::Unauthorized(format!("token service {service} rejected the credentials of the registry"))),
         401 | 403 => return Err(RegistryError::Unauthorized(format!("token service {service} gave no token to an anonymous login: the repository is private, or the registry needs credentials (login_type basic)"))),
         other => return Err(RegistryError::Other(format!("token service {service} answered {other}"))),
     }
@@ -304,7 +349,7 @@ mod tests {
     use super::token_service::{Mode, TokenIssuer, TokenService};
 
     fn login(basic: bool, url: String, field: &str) -> TokenLogin {
-        TokenLogin { basic, url, field: field.to_owned() }
+        TokenLogin { kind: if basic { LoginKind::Basic } else { LoginKind::Anonymous }, url, field: field.to_owned() }
     }
 
     fn credentials(password: &str) -> Credentials {
@@ -490,6 +535,69 @@ mod tests {
         let broken = head(Some(&right), &basic).await.unwrap_err();
         assert!(matches!(broken, RegistryError::Other(_)), "{broken:?}");
         assert!(broken.to_string().contains("answered 500") && !broken.to_string().contains("rejected"), "{broken}");
+    }
+
+    /// registry-auth-followups 2.1 (FU-D3): an OAuth2 login is a `POST` of a form -- the password in the body and not in the address, the service
+    /// named by the registry's own challenge and not by the address -- and reads the manifest, the catalog and the tags like the others.
+    #[tokio::test]
+    async fn an_oauth2_login_posts_a_form_and_reads_the_registry_with_the_token() {
+        let issuer = TokenIssuer::new();
+        let service = TokenService::start(&issuer, Some((USER, PASSWORD)), "access_token").await.oauth2();
+        let registry = TestRegistry::start_with_tokens(&issuer, &service.url()).await;
+        let digest = registry.push_image("agents/node", Some("1.0"), "oauth2", false).await;
+        let client = client();
+        let (right, wrong) = (credentials(PASSWORD), credentials("not-the-password"));
+        // The address names another service, which the registry does not: the form carries the one the registry asked for.
+        let settings = TokenLogin { kind: LoginKind::OAuth2, url: format!("{}?service=somebody-else", service.url()), field: "access_token".to_owned() };
+        let access = Access { credentials: Some(&right), login: Some(&settings) };
+
+        assert_eq!(head_manifest(&client, &registry.url(), "agents/node", &digest, access).await.expect("the manifest through an OAuth2 token"), digest);
+        let (repositories, _) = list_repositories(&client, &registry.url(), access, 50).await.expect("the catalog");
+        assert!(repositories.contains(&"agents/node".to_owned()), "{repositories:?}");
+        let (tags, _) = list_tags(&client, &registry.url(), "agents/node", access, 50).await.expect("the tags");
+        assert_eq!(tags, vec!["1.0".to_owned()]);
+
+        let hits = service.hits();
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert!(hits.iter().all(|hit| hit.method == "POST"), "an OAuth2 login never sends a GET: {hits:?}");
+        let field = |hit: &super::token_service::Hit, name: &str| hit.form.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+        assert_eq!(field(&hits[0], "grant_type").as_deref(), Some("password"));
+        assert_eq!((field(&hits[0], "username").as_deref(), field(&hits[0], "password").as_deref()), (Some(USER), Some(PASSWORD)), "the credentials are in the form");
+        assert_eq!(field(&hits[0], "service").as_deref(), Some(super::token_service::SERVICE), "the service is the registry's own, not the address's");
+        assert_eq!(field(&hits[0], "client_id").as_deref(), Some(OAUTH2_CLIENT_ID));
+        assert_eq!(field(&hits[0], "scope").as_deref(), Some("repository:agents/node:pull"));
+        assert_eq!(field(&hits[1], "scope").as_deref(), Some("registry:catalog:*"));
+        assert!(hits.iter().all(|hit| hit.basic.is_none() && !format!("{:?}", hit.query).contains(PASSWORD)), "the password is neither a header nor in the address: {hits:?}");
+
+        // A wrong password, and a service whose answer lacks the field.
+        let refused = head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: Some(&wrong), login: Some(&settings) }).await.unwrap_err();
+        assert!(matches!(refused, RegistryError::Unauthorized(_)) && refused.to_string().contains("rejected the credentials"), "{refused:?}");
+        assert!(!refused.to_string().contains("not-the-password"), "{refused}");
+        let other_field = TokenLogin { field: "token".to_owned(), ..settings.clone() };
+        let missing = head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: Some(&right), login: Some(&other_field) }).await.unwrap_err();
+        assert!(matches!(missing, RegistryError::Other(_)) && missing.to_string().contains("the field token"), "{missing:?}");
+        // Without a secret the service is not asked.
+        let before = service.hits().len();
+        let none = head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: None, login: Some(&settings) }).await.unwrap_err();
+        assert!(none.to_string().contains("needs credentials"), "{none}");
+        assert_eq!(service.hits().len(), before);
+    }
+
+    /// The type of a login is read in any case, and the default field of an OAuth2 login is `access_token`.
+    #[test]
+    fn a_login_is_read_from_the_body_of_a_registry_in_any_case_with_the_default_field_of_its_type() {
+        let body = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({"url": "https://r.example", "login_url": "https://auth.example/token"});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            body
+        };
+        let kind = |extra: serde_json::Value| TokenLogin::from_registry_body(&body(extra)).map(|login| (login.kind, login.field));
+        assert_eq!(kind(serde_json::json!({"login_type": "Basic"})), Some((LoginKind::Basic, "token".to_owned())));
+        assert_eq!(kind(serde_json::json!({"login_type": "ANONYMOUS"})), Some((LoginKind::Anonymous, "token".to_owned())));
+        assert_eq!(kind(serde_json::json!({"login_type": "OAuth2"})), Some((LoginKind::OAuth2, "access_token".to_owned())));
+        assert_eq!(kind(serde_json::json!({"login_type": "oauth2", "token_field": "jwt"})), Some((LoginKind::OAuth2, "jwt".to_owned())));
+        assert_eq!(kind(serde_json::json!({"login_type": "kerberos"})), None);
+        assert_eq!(TokenLogin::from_registry_body(&serde_json::json!({"url": "https://r.example"})), None);
     }
 
     /// The address of the token service comes from the settings of the registry, never from the answer of the registry: a registry that
@@ -766,6 +874,10 @@ pub(crate) mod token_service {
         pub(crate) basic: Option<String>,
         /// The token it answered with, if it answered with one.
         pub(crate) issued: Option<String>,
+        pub(crate) method: String,
+        /// The query of the request and the form of its body, as received.
+        pub(crate) query: Vec<(String, String)>,
+        pub(crate) form: Vec<(String, String)>,
     }
 
     struct Shared {
@@ -774,6 +886,8 @@ pub(crate) mod token_service {
         required: Option<(String, String)>,
         field: String,
         mode: Mutex<Mode>,
+        /// An OAuth2 service: it takes a `POST` of a form and answers `405` to a `GET`; any other service answers `405` to a `POST`.
+        oauth2: std::sync::atomic::AtomicBool,
         hits: Mutex<Vec<Hit>>,
     }
 
@@ -797,11 +911,12 @@ pub(crate) mod token_service {
                 required: required.map(|(user, password)| (user.to_owned(), password.to_owned())),
                 field: field.to_owned(),
                 mode: Mutex::new(Mode::Issue),
+                oauth2: std::sync::atomic::AtomicBool::new(false),
                 hits: Mutex::new(Vec::new()),
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let app = axum::Router::new().route("/token", axum::routing::get(handle)).with_state(shared.clone());
+            let app = axum::Router::new().route("/token", axum::routing::any(handle)).with_state(shared.clone());
             let task = tokio::spawn(async move {
                 let _ = axum::serve(listener, app).await;
             });
@@ -810,6 +925,12 @@ pub(crate) mod token_service {
 
         pub(crate) fn url(&self) -> String {
             format!("http://127.0.0.1:{}/token", self.port)
+        }
+
+        /// Makes this an OAuth2 service: `POST` of a form only.
+        pub(crate) fn oauth2(self) -> Self {
+            self.shared.oauth2.store(true, std::sync::atomic::Ordering::SeqCst);
+            self
         }
 
         pub(crate) fn set_mode(&self, mode: Mode) {
@@ -823,24 +944,43 @@ pub(crate) mod token_service {
 
     async fn handle(
         axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
-        axum::extract::Query(query): axum::extract::Query<Vec<(String, String)>>,
+        method: axum::http::Method,
+        uri: axum::http::Uri,
         headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
     ) -> axum::response::Response {
         use axum::response::IntoResponse;
-        let scopes: Vec<String> = query.iter().filter(|(name, _)| name == "scope").map(|(_, value)| value.clone()).collect();
+        let pairs = |text: &str| -> Vec<(String, String)> {
+            reqwest::Url::parse(&format!("http://service/?{text}")).map(|url| url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect()).unwrap_or_default()
+        };
+        let query = pairs(uri.query().unwrap_or_default());
+        let form = pairs(&String::from_utf8_lossy(&body));
+        let oauth2 = shared.oauth2.load(std::sync::atomic::Ordering::SeqCst);
+        let scopes: Vec<String> = if oauth2 { &form } else { &query }.iter().filter(|(name, _)| name == "scope").map(|(_, value)| value.clone()).collect();
         let basic = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Basic "))
             .and_then(|encoded| base64::engine::general_purpose::STANDARD.decode(encoded).ok())
             .and_then(|bytes| String::from_utf8(bytes).ok());
-        let mut hit = Hit { scopes: scopes.clone(), basic: basic.clone(), issued: None };
+        let mut hit = Hit { scopes: scopes.clone(), basic: basic.clone(), issued: None, method: method.to_string(), query, form: form.clone() };
+        let given = if oauth2 {
+            let field = |name: &str| form.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+            match (field("grant_type").as_deref(), field("username"), field("password")) {
+                (Some("password"), Some(user), Some(password)) => Some(format!("{user}:{password}")),
+                _ => None,
+            }
+        } else {
+            basic.clone()
+        };
         let allowed = match &shared.required {
-            Some((user, password)) => basic.as_deref() == Some(format!("{user}:{password}").as_str()),
+            Some((user, password)) => given.as_deref() == Some(format!("{user}:{password}").as_str()),
             None => true,
         };
         let mode = *shared.mode.lock().unwrap();
-        let response = if !allowed {
+        let response = if (method == axum::http::Method::POST) != oauth2 {
+            axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response()
+        } else if !allowed {
             axum::http::StatusCode::UNAUTHORIZED.into_response()
         } else if mode == Mode::Refuse {
             axum::http::StatusCode::FORBIDDEN.into_response()
