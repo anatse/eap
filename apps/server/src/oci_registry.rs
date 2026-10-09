@@ -23,7 +23,7 @@ pub struct Credentials {
 
 /// How the registry hands out a token (`registry-bearer-auth` BA-D1): set by an administrator in the settings of the registry, never learned
 /// from the answer of a registry. `Basic` sends the credentials of the registry to the token service, `Anonymous` sends none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LoginKind {
     /// `GET` with the credentials of the registry as Basic.
     Basic,
@@ -127,6 +127,90 @@ pub async fn head_manifest(client: &reqwest::Client, base_url: &str, repository:
     }
 }
 
+/// How long a token of a token service is kept (`registry-auth-followups` FU-D2): the time the service names (60 s if it names none), at most
+/// [`MAX_TOKEN_LIFETIME`], less [`TOKEN_SKEW`] so a token is not used in its last seconds. A token that would live no longer than the skew is not kept.
+const MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(300);
+const DEFAULT_TOKEN_LIFETIME: u64 = 60;
+const TOKEN_SKEW: Duration = Duration::from_secs(10);
+const MAX_CACHED_TOKENS: usize = 256;
+
+fn token_lifetime(expires_in: Option<u64>) -> Option<Duration> {
+    let named = Duration::from_secs(expires_in.unwrap_or(DEFAULT_TOKEN_LIFETIME)).min(MAX_TOKEN_LIFETIME);
+    named.checked_sub(TOKEN_SKEW).filter(|kept| !kept.is_zero())
+}
+
+/// What a token is good for: this registry, this token service and field, this user, THIS password (as a SHA-256, never the password itself) and
+/// this scope. Anything else asks the service again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TokenKey {
+    registry: String,
+    login_url: String,
+    field: String,
+    kind: LoginKind,
+    username: String,
+    password_hash: [u8; 32],
+    scope: String,
+}
+
+impl TokenKey {
+    fn new(base_url: &str, login: &TokenLogin, credentials: Option<&Credentials>, scope: &str) -> TokenKey {
+        use sha2::Digest;
+        // An anonymous login sends no credentials, so they are no part of what its token is good for.
+        let credentials = credentials.filter(|_| login.kind != LoginKind::Anonymous);
+        TokenKey {
+            registry: base_url.trim_end_matches('/').to_owned(),
+            login_url: login.url.clone(),
+            field: login.field.clone(),
+            kind: login.kind,
+            username: credentials.map(|c| c.username.clone()).unwrap_or_default(),
+            password_hash: sha2::Sha256::digest(credentials.map(|c| c.password.as_str()).unwrap_or_default().as_bytes()).into(),
+            scope: scope.to_owned(),
+        }
+    }
+}
+
+struct CachedToken {
+    token: String,
+    stored: std::time::Instant,
+    until: std::time::Instant,
+}
+
+/// Tokens in the memory of this process, nowhere else: not on disk, not in the database, not in a log.
+struct TokenCache {
+    entries: std::sync::Mutex<std::collections::HashMap<TokenKey, CachedToken>>,
+    capacity: usize,
+}
+
+impl TokenCache {
+    fn new(capacity: usize) -> TokenCache {
+        TokenCache { entries: std::sync::Mutex::new(std::collections::HashMap::new()), capacity }
+    }
+
+    fn get(&self, key: &TokenKey) -> Option<String> {
+        let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.get(key).filter(|cached| cached.until > std::time::Instant::now()).map(|cached| cached.token.clone())
+    }
+
+    fn put(&self, key: TokenKey, token: String, lifetime: Duration) {
+        let now = std::time::Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries.len() >= self.capacity && !entries.contains_key(&key) {
+            entries.retain(|_, cached| cached.until > now);
+            while entries.len() >= self.capacity {
+                let Some(oldest) = entries.iter().min_by_key(|(_, cached)| cached.stored).map(|(key, _)| key.clone()) else { break };
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(key, CachedToken { token, stored: now, until: now + lifetime });
+    }
+
+    fn forget(&self, key: &TokenKey) {
+        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(key);
+    }
+}
+
+static TOKENS: std::sync::LazyLock<TokenCache> = std::sync::LazyLock::new(|| TokenCache::new(MAX_CACHED_TOKENS));
+
 /// One request to the registry. It goes out with the Basic credentials of the registry, if there are any; a `401` with a `Bearer` challenge
 /// is answered by one token from the token service the settings of the registry name, and the request is repeated once with that token
 /// (`registry-bearer-auth` BA-D2). `default_scope` is asked for when the challenge names none. The token is dropped when the call returns.
@@ -153,10 +237,25 @@ async fn fetch(client: &reqwest::Client, base_url: &str, url: &str, head: bool, 
             "registry {base_url} wants a token from a token service: set login_type and login_url in the settings of the registry"
         )));
     };
-    let token = fetch_token(client, login, access.credentials, challenge_scope.as_deref().unwrap_or(default_scope), challenge.service.as_deref()).await?;
+    let scope = challenge_scope.as_deref().unwrap_or(default_scope);
+    // A token the service gave a moment ago for exactly this registry, service, user, password and scope. The registry may still refuse it (it can
+    // end earlier than the service said): that token is dropped and one new token is asked for, as if there had been none.
+    let key = TokenKey::new(base_url, login, access.credentials, scope);
+    if let Some(kept) = TOKENS.get(&key) {
+        let retried = send(Some(&kept)).await?;
+        if !matches!(retried.status().as_u16(), 401 | 403) {
+            return Ok(retried);
+        }
+        TOKENS.forget(&key);
+    }
+    let (token, expires_in) = fetch_token(client, login, access.credentials, scope, challenge.service.as_deref()).await?;
     let retried = send(Some(&token)).await?;
     if matches!(retried.status().as_u16(), 401 | 403) {
-        return Err(RegistryError::Unauthorized(format!("registry {base_url} did not accept the token of the token service (does it give the scope {}?)", challenge_scope.as_deref().unwrap_or(default_scope))));
+        return Err(RegistryError::Unauthorized(format!("registry {base_url} did not accept the token of the token service (does it give the scope {scope}?)")));
+    }
+    // Kept only now that the registry has taken it.
+    if let Some(lifetime) = token_lifetime(expires_in) {
+        TOKENS.put(key, token, lifetime);
     }
     Ok(retried)
 }
@@ -185,7 +284,7 @@ fn bearer_challenge(headers: &reqwest::header::HeaderMap) -> Option<Challenge> {
 /// with none, `oauth2` is `POST login_url` of a form (`grant_type=password`, the credentials, `service`, `client_id`, `scope`) -- the password goes in
 /// the body, never in the address. The token is the string in the field of the JSON answer. The address is the one in the settings of the registry;
 /// `service` is only a name in the form (the registry's own, else the one in the address).
-async fn fetch_token(client: &reqwest::Client, login: &TokenLogin, credentials: Option<&Credentials>, scope: &str, service_name: Option<&str>) -> Result<String, RegistryError> {
+async fn fetch_token(client: &reqwest::Client, login: &TokenLogin, credentials: Option<&Credentials>, scope: &str, service_name: Option<&str>) -> Result<(String, Option<u64>), RegistryError> {
     let mut url = reqwest::Url::parse(&login.url).map_err(|_| RegistryError::Other("login_url of the registry is not an address".to_owned()))?;
     let service = match url.port() {
         Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
@@ -229,7 +328,7 @@ async fn fetch_token(client: &reqwest::Client, login: &TokenLogin, credentials: 
     }
     let body: serde_json::Value = response.json().await.map_err(|_| RegistryError::Other(format!("token service {service} did not answer with JSON")))?;
     match body.get(&login.field).and_then(serde_json::Value::as_str).filter(|token| !token.is_empty()) {
-        Some(token) => Ok(token.to_owned()),
+        Some(token) => Ok((token.to_owned(), body.get("expires_in").and_then(serde_json::Value::as_u64))),
         None => Err(RegistryError::Other(format!("token service {service} answered without the field {} (token_field of the registry)", login.field))),
     }
 }
@@ -383,7 +482,7 @@ mod tests {
         assert_eq!(tags, vec!["1.0".to_owned()]);
 
         let hits = service.hits();
-        assert_eq!(hits.len(), 3, "one token per call, none kept between calls: {hits:?}");
+        assert_eq!(hits.len(), 2, "the tags reuse the token of the manifest (same scope); the catalog has its own: {hits:?}");
         assert!(hits.iter().all(|hit| hit.basic.as_deref() == Some(format!("{USER}:{PASSWORD}").as_str())), "a basic login sends the credentials of the registry");
         assert_eq!(hits[0].scopes, vec!["repository:agents/node:pull".to_owned()], "the scope of the challenge is asked for");
         assert_eq!(hits[1].scopes, vec!["registry:catalog:*".to_owned()]);
@@ -558,7 +657,7 @@ mod tests {
         assert_eq!(tags, vec!["1.0".to_owned()]);
 
         let hits = service.hits();
-        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert_eq!(hits.len(), 2, "{hits:?}");
         assert!(hits.iter().all(|hit| hit.method == "POST"), "an OAuth2 login never sends a GET: {hits:?}");
         let field = |hit: &super::token_service::Hit, name: &str| hit.form.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
         assert_eq!(field(&hits[0], "grant_type").as_deref(), Some("password"));
@@ -598,6 +697,142 @@ mod tests {
         assert_eq!(kind(serde_json::json!({"login_type": "oauth2", "token_field": "jwt"})), Some((LoginKind::OAuth2, "jwt".to_owned())));
         assert_eq!(kind(serde_json::json!({"login_type": "kerberos"})), None);
         assert_eq!(TokenLogin::from_registry_body(&serde_json::json!({"url": "https://r.example"})), None);
+    }
+
+    /// registry-auth-followups 3.1 (FU-D2): a token is kept for the time the service names and for nobody else -- not for another scope, another
+    /// service, another user, another password -- and is dropped when the registry will not take it.
+    #[tokio::test]
+    async fn a_token_is_kept_for_the_time_the_service_names_and_for_nobody_else() {
+        let issuer = TokenIssuer::new();
+        let service = TokenService::start(&issuer, Some((USER, PASSWORD)), "token").await;
+        let registry = TestRegistry::start_with_tokens(&issuer, &service.url()).await;
+        let digest = registry.push_image("agents/node", Some("1.0"), "cache", false).await;
+        let client = client();
+        let (right, wrong) = (credentials(PASSWORD), credentials("not-the-password"));
+        let settings = login(true, service.url(), "token");
+        let head = |creds: &Credentials, settings: &TokenLogin| {
+            let (client, base, digest) = (client.clone(), registry.url(), digest.clone());
+            let (creds, settings) = (creds.clone(), settings.clone());
+            async move { head_manifest(&client, &base, "agents/node", &digest, Access { credentials: Some(&creds), login: Some(&settings) }).await }
+        };
+        service.set_expires_in(TOKEN_SKEW.as_secs() + 2);
+
+        // Within its life the token serves the next call of the same scope, and only that scope.
+        head(&right, &settings).await.expect("first call");
+        head(&right, &settings).await.expect("second call");
+        assert_eq!(service.hits().len(), 1, "the second call used the token of the first");
+        list_repositories(&client, &registry.url(), Access { credentials: Some(&right), login: Some(&settings) }, 10).await.expect("the catalog is another scope");
+        assert_eq!(service.hits().len(), 2, "another scope asks the service");
+
+        // Another password is not served from the token of the right one: the service is asked, and refuses.
+        let refused = head(&wrong, &settings).await.unwrap_err();
+        assert!(matches!(refused, RegistryError::Unauthorized(_)) && refused.to_string().contains("rejected the credentials"), "{refused:?}");
+        assert_eq!(service.hits().len(), 3);
+        // Another service (same registry, same user and password) is asked too.
+        let other = TokenService::start(&issuer, Some((USER, PASSWORD)), "token").await;
+        head(&right, &login(true, other.url(), "token")).await.expect("the other service gives its own token");
+        assert_eq!(other.hits().len(), 1);
+
+        // After its life the token is gone.
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        head(&right, &settings).await.expect("after the life of the token");
+        assert_eq!(service.hits().len(), 4, "an expired token is not used");
+
+        // A service that names a life no longer than the skew gets no cache.
+        let brief = TokenService::start(&issuer, Some((USER, PASSWORD)), "token").await;
+        brief.set_expires_in(TOKEN_SKEW.as_secs());
+        let brief_login = login(true, brief.url(), "token");
+        head(&right, &brief_login).await.unwrap();
+        head(&right, &brief_login).await.unwrap();
+        assert_eq!(brief.hits().len(), 2, "a token that would live no longer than the skew is not kept");
+    }
+
+    /// A token the registry refuses -- one that was kept, or one that is new -- is not kept, and costs at most one new token per call.
+    #[tokio::test]
+    async fn a_token_the_registry_refuses_is_replaced_once_and_never_kept() {
+        let issuer = TokenIssuer::new();
+        let service = TokenService::start(&issuer, Some((USER, PASSWORD)), "token").await;
+        let registry = TestRegistry::start_with_tokens(&issuer, &service.url()).await;
+        let digest = registry.push_image("agents/node", Some("1.0"), "replace", false).await;
+        let client = client();
+        let right = credentials(PASSWORD);
+        let settings = login(true, service.url(), "token");
+        let key = TokenKey::new(&registry.url(), &settings, Some(&right), "repository:agents/node:pull");
+        let base = registry.url();
+        let head = || head_manifest(&client, &base, "agents/node", &digest, Access { credentials: Some(&right), login: Some(&settings) });
+
+        // A kept token that the registry will not take: dropped, one new token, the call succeeds.
+        TOKENS.put(key.clone(), "not-a-token".to_owned(), Duration::from_secs(60));
+        head().await.expect("the kept token is replaced");
+        assert_eq!(service.hits().len(), 1, "one new token");
+        assert_ne!(TOKENS.get(&key).as_deref(), Some("not-a-token"), "the refused token is gone");
+
+        // A service that gives tokens the registry refuses: one try, an error, nothing kept -- no loop.
+        TOKENS.forget(&key);
+        service.set_mode(Mode::NoAccess);
+        TOKENS.put(key.clone(), "not-a-token".to_owned(), Duration::from_secs(60));
+        let before = service.hits().len();
+        let refused = head().await.unwrap_err();
+        assert!(matches!(refused, RegistryError::Unauthorized(_)) && refused.to_string().contains("did not accept the token"), "{refused:?}");
+        assert_eq!(service.hits().len() - before, 1, "a refused kept token and a refused new token cost one request to the service");
+        assert_eq!(TOKENS.get(&key), None, "a token the registry refused is not kept");
+        head().await.unwrap_err();
+        assert_eq!(service.hits().len() - before, 2, "and the next call asks again");
+    }
+
+    #[test]
+    fn a_kept_token_is_good_for_one_registry_service_user_password_and_scope_and_the_key_holds_no_password() {
+        let base = TokenKey::new("https://r.example/", &TokenLogin { kind: LoginKind::Basic, url: "https://a.example/token".into(), field: "token".into() }, Some(&credentials("pw-1")), "repository:a:pull");
+        let login = |url: &str, field: &str, kind| TokenLogin { kind, url: url.into(), field: field.into() };
+        let same = TokenKey::new("https://r.example", &login("https://a.example/token", "token", LoginKind::Basic), Some(&credentials("pw-1")), "repository:a:pull");
+        assert_eq!(base, same, "a slash at the end of the address is not another registry");
+        for (what, other) in [
+            ("password", TokenKey::new("https://r.example", &login("https://a.example/token", "token", LoginKind::Basic), Some(&credentials("pw-2")), "repository:a:pull")),
+            ("scope", TokenKey::new("https://r.example", &login("https://a.example/token", "token", LoginKind::Basic), Some(&credentials("pw-1")), "repository:b:pull")),
+            ("service", TokenKey::new("https://r.example", &login("https://b.example/token", "token", LoginKind::Basic), Some(&credentials("pw-1")), "repository:a:pull")),
+            ("field", TokenKey::new("https://r.example", &login("https://a.example/token", "jwt", LoginKind::Basic), Some(&credentials("pw-1")), "repository:a:pull")),
+            ("kind", TokenKey::new("https://r.example", &login("https://a.example/token", "token", LoginKind::OAuth2), Some(&credentials("pw-1")), "repository:a:pull")),
+            ("registry", TokenKey::new("https://s.example", &login("https://a.example/token", "token", LoginKind::Basic), Some(&credentials("pw-1")), "repository:a:pull")),
+            ("user", TokenKey::new("https://r.example", &login("https://a.example/token", "token", LoginKind::Basic), Some(&Credentials { username: "other".into(), password: "pw-1".into() }), "repository:a:pull")),
+        ] {
+            assert_ne!(base, other, "another {what} is another key");
+        }
+        assert!(!format!("{base:?}").contains("pw-1"), "the key holds the password only as a hash: {base:?}");
+        // An anonymous login sends no credentials: they are no part of its key.
+        let anon = login("https://a.example/token", "token", LoginKind::Anonymous);
+        assert_eq!(TokenKey::new("https://r.example", &anon, Some(&credentials("x")), "s"), TokenKey::new("https://r.example", &anon, None, "s"));
+    }
+
+    #[test]
+    fn a_kept_token_lives_as_long_as_the_service_says_up_to_five_minutes_less_a_skew() {
+        assert_eq!(token_lifetime(Some(300)), Some(Duration::from_secs(290)));
+        assert_eq!(token_lifetime(Some(100_000)), Some(Duration::from_secs(290)), "never longer than five minutes");
+        assert_eq!(token_lifetime(None), Some(Duration::from_secs(50)), "sixty seconds if the service says nothing");
+        assert_eq!(token_lifetime(Some(11)), Some(Duration::from_secs(1)));
+        assert_eq!(token_lifetime(Some(10)), None, "no longer than the skew: not kept");
+        assert_eq!(token_lifetime(Some(0)), None);
+    }
+
+    #[test]
+    fn the_cache_holds_at_most_its_capacity_dropping_the_ended_first_and_then_the_oldest() {
+        let cache = TokenCache::new(3);
+        let key = |n: u32| TokenKey::new("https://r.example", &TokenLogin { kind: LoginKind::Anonymous, url: "https://a.example/t".into(), field: "token".into() }, None, &format!("scope-{n}"));
+        let live = Duration::from_secs(60);
+        cache.put(key(1), "t1".into(), live);
+        cache.put(key(2), "t2".into(), Duration::from_millis(1));
+        cache.put(key(3), "t3".into(), live);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(cache.get(&key(2)), None, "an ended token is not served");
+        cache.put(key(4), "t4".into(), live);
+        assert_eq!((cache.get(&key(1)).as_deref(), cache.get(&key(3)).as_deref(), cache.get(&key(4)).as_deref()), (Some("t1"), Some("t3"), Some("t4")), "the ended one made room, though it was not the oldest");
+        cache.put(key(5), "t5".into(), live);
+        assert_eq!(cache.get(&key(1)), None, "then the oldest goes");
+        assert_eq!(cache.entries.lock().unwrap().len(), 3);
+        for n in 10..40 {
+            cache.put(key(n), "t".into(), live);
+        }
+        assert_eq!(cache.entries.lock().unwrap().len(), 3, "never more than the capacity");
+        assert_eq!(MAX_CACHED_TOKENS, 256);
     }
 
     /// The address of the token service comes from the settings of the registry, never from the answer of the registry: a registry that
@@ -888,6 +1123,8 @@ pub(crate) mod token_service {
         mode: Mutex<Mode>,
         /// An OAuth2 service: it takes a `POST` of a form and answers `405` to a `GET`; any other service answers `405` to a `POST`.
         oauth2: std::sync::atomic::AtomicBool,
+        /// What the service says about the life of its tokens (`expires_in`).
+        expires_in: std::sync::atomic::AtomicU64,
         hits: Mutex<Vec<Hit>>,
     }
 
@@ -912,6 +1149,7 @@ pub(crate) mod token_service {
                 field: field.to_owned(),
                 mode: Mutex::new(Mode::Issue),
                 oauth2: std::sync::atomic::AtomicBool::new(false),
+                expires_in: std::sync::atomic::AtomicU64::new(300),
                 hits: Mutex::new(Vec::new()),
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -931,6 +1169,10 @@ pub(crate) mod token_service {
         pub(crate) fn oauth2(self) -> Self {
             self.shared.oauth2.store(true, std::sync::atomic::Ordering::SeqCst);
             self
+        }
+
+        pub(crate) fn set_expires_in(&self, seconds: u64) {
+            self.shared.expires_in.store(seconds, std::sync::atomic::Ordering::SeqCst);
         }
 
         pub(crate) fn set_mode(&self, mode: Mode) {
@@ -1002,7 +1244,7 @@ pub(crate) mod token_service {
             };
             let token = shared.issuer.mint(&access);
             hit.issued = Some(token.clone());
-            axum::Json(serde_json::json!({ shared.field.as_str(): token, "expires_in": 300 })).into_response()
+            axum::Json(serde_json::json!({ shared.field.as_str(): token, "expires_in": shared.expires_in.load(std::sync::atomic::Ordering::SeqCst) })).into_response()
         };
         shared.hits.lock().unwrap().push(hit);
         response

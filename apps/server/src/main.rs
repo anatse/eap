@@ -10805,7 +10805,7 @@ rules:
         };
         let login = serde_json::json!({"login_type": "basic", "login_url": service.url()});
         let good = make_registry("good", format!("good-{s}"), login.clone()).await;
-        let bad = make_registry("bad", format!("bad-{s}"), login).await;
+        let _bad = make_registry("bad", format!("bad-{s}"), login).await;
         let bare = make_registry("bare", format!("good-{s}"), serde_json::json!({})).await;
         // registry-auth-followups 2.1: an OAuth2 service (POST only) beside the first one, the registry saved with the type in capitals and no field.
         let oauth_service = crate::oci_registry::token_service::TokenService::start(&issuer, Some((USER, PASSWORD)), "access_token").await.oauth2();
