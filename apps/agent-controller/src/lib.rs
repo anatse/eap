@@ -380,6 +380,7 @@ trait AgentExecutionAdapter: Send + Sync {
         spec: &agent_controller_core::ManagedJobSpec,
         recovery: &ResumedAgentRun,
         worker_platform_base_url: &str,
+        platform: &PlatformTaskClient,
     ) -> anyhow::Result<()>;
     async fn lookup(
         &self,
@@ -619,10 +620,43 @@ pub struct ResumedAgentRun {
     pub task_id: String,
     pub repository_change_id: String,
     pub task_prompt: String,
+    /// The profile the interrupted run pinned, as the platform copied it to this run (REQ-ARI-008). Both are absent for a run made
+    /// before the catalog of images.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub profile_version: Option<u32>,
     pub checkpoint_id: String,
     pub fencing_epoch: i64,
     pub grant_token: String,
     pub workspace: ResumedWorkspace,
+}
+
+/// REQ-ARI-008: the worker profile of a recovery Job. A run that pinned a profile resumes on that version of it -- not on the current
+/// version and not on any other ready profile, whose image the registry credentials issued for this run would not fit. A profile that
+/// is not in the catalog, or not ready, blocks the recovery with the reason the catalog gives. A run without a profile (made before the
+/// catalog of images) takes any ready profile, as before.
+fn recovery_selection(
+    catalog: &agent_controller_core::DispatchCatalog,
+    recovery: &ResumedAgentRun,
+) -> Result<agent_controller_core::ProfileSelection, String> {
+    let requirements = agent_controller_core::TaskRequirements {
+        required_capabilities: Vec::new(),
+        optional_capabilities: Vec::new(),
+        minimum_isolation: agent_controller_core::IsolationClass::Standard,
+    };
+    let (catalog, pinned) = match (recovery.profile_id.as_deref(), recovery.profile_version) {
+        (None, None) => return catalog.select(&requirements).map_err(|error| format!("no eligible worker profile: {error:?}")),
+        // A profile without a version would resolve to the current one: the platform sends both or neither.
+        (Some(id), Some(version)) => (catalog.for_profile(id, Some(version)), format!("{id}@{version}")),
+        _ => return Err("the resumed run names a profile without its version, or a version without its profile".into()),
+    };
+    catalog.select(&requirements).map_err(|error| match error {
+        agent_controller_core::ProfileError::NoReadyProfile { excluded } if excluded.is_empty() => {
+            format!("the profile {pinned} of the interrupted run is not in the catalog, or has no runtime")
+        }
+        error => format!("the profile {pinned} of the interrupted run cannot run: {error:?}"),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1222,10 +1256,34 @@ impl KubernetesJobClient {
         spec: &agent_controller_core::ManagedJobSpec,
         recovery: &ResumedAgentRun,
         worker_platform_base_url: &str,
+        platform: &PlatformTaskClient,
     ) -> anyhow::Result<()> {
         if worker_platform_base_url.trim().is_empty() {
             anyhow::bail!("worker-visible platform base URL is empty");
         }
+        let mut worker_config = ManagedWorkerConfig::from_env(
+            worker_platform_base_url,
+            Some(&recovery.task_prompt),
+        )?;
+        worker_config.base_ref = recovery.workspace.branch.clone();
+        self.create_recovery_with(spec, recovery, &worker_config, platform).await
+    }
+
+    async fn create_recovery_with(
+        &self,
+        spec: &agent_controller_core::ManagedJobSpec,
+        recovery: &ResumedAgentRun,
+        worker_config: &ManagedWorkerConfig,
+        platform: &PlatformTaskClient,
+    ) -> anyhow::Result<()> {
+        // REQ-ARI-008: asked first, so a refusal of the platform leaves neither a Secret nor a Job. A run without a profile has no image
+        // of the catalog, and the platform answers such a run with a refusal: it is not asked.
+        let pull_secret = if recovery.profile_id.is_some() {
+            self.ensure_pull_secret(platform, &recovery.repo_id, &recovery.run_id).await?
+        } else {
+            None
+        };
+        let created_pull_secret = pull_secret.as_ref().is_some_and(|(_, created)| *created);
         let secret_name = format!("agent-recovery-{}", recovery.run_id);
         let secret = serde_json::json!({
             "apiVersion": "v1",
@@ -1239,21 +1297,25 @@ impl KubernetesJobClient {
             "immutable": true,
             "stringData": {"token": recovery.grant_token},
         });
-        self.secrets
-            .create(&PostParams::default(), &serde_json::from_value(secret)?)
-            .await?;
-        let mut worker_config = ManagedWorkerConfig::from_env(
-            worker_platform_base_url,
-            Some(&recovery.task_prompt),
-        )?;
-        worker_config.base_ref = recovery.workspace.branch.clone();
-        let body = job_manifest_with_recovery(spec, &secret_name, recovery, &worker_config);
+        if let Err(error) = self.secrets.create(&PostParams::default(), &serde_json::from_value(secret)?).await {
+            if created_pull_secret {
+                let _ = self.delete_pull_secret_for_run(&recovery.run_id).await;
+            }
+            return Err(error.into());
+        }
+        let body = with_image_pull_secret(
+            job_manifest_with_recovery(spec, &secret_name, recovery, worker_config),
+            pull_secret.as_ref().map(|(name, _)| name.as_str()),
+        );
         if let Err(error) = self.jobs.create(&PostParams::default(), &body).await {
             if job_create_error_is_definite_rejection(&error) {
                 let _ = self
                     .secrets
                     .delete(&secret_name, &DeleteParams::default())
                     .await;
+                if created_pull_secret {
+                    let _ = self.delete_pull_secret_for_run(&recovery.run_id).await;
+                }
             }
             return Err(error.into());
         }
@@ -1266,6 +1328,7 @@ impl KubernetesJobClient {
     /// invoke it only after the platform has confirmed the Job outcome and
     /// Agent Run transition.
     pub async fn delete_recovery_secret_for_run(&self, run_id: &str) -> anyhow::Result<()> {
+        self.delete_pull_secret_for_run(run_id).await?;
         let selector = format!("platform.example/recovery-run={}", label_value(run_id));
         let secrets = self
             .secrets
@@ -1354,13 +1417,14 @@ impl AgentExecutionAdapter for KubernetesJobClient {
         spec: &agent_controller_core::ManagedJobSpec,
         recovery: &ResumedAgentRun,
         worker_platform_base_url: &str,
+        platform: &PlatformTaskClient,
     ) -> anyhow::Result<()> {
         if let Some(operation) = self.lookup(&spec.operation_key).await?
             && self.observe(&operation).await?.is_some()
         {
             return Ok(());
         }
-        self.create_recovery(spec, recovery, worker_platform_base_url)
+        self.create_recovery(spec, recovery, worker_platform_base_url, platform)
             .await
     }
 
@@ -4075,17 +4139,12 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                 tracing::warn!(run_id = %resumed.run_id, "checkpoint recovery blocked: profile catalog is not configured");
                                 continue;
                             };
-                            let requirements = agent_controller_core::TaskRequirements {
-                                required_capabilities: Vec::new(),
-                                optional_capabilities: Vec::new(),
-                                minimum_isolation: agent_controller_core::IsolationClass::Standard,
-                            };
-                            let selection = match catalog.select(&requirements) {
+                            let selection = match recovery_selection(catalog, &resumed) {
                                 Ok(selection) => selection,
-                                Err(error) => {
+                                Err(reason) => {
                                     metrics.set_state(ControllerState::Waiting);
                                     metrics.blocked();
-                                    tracing::warn!(run_id = %resumed.run_id, ?error, "checkpoint recovery blocked: no eligible worker profile");
+                                    tracing::warn!(run_id = %resumed.run_id, %reason, "checkpoint recovery blocked: no eligible worker profile");
                                     continue;
                                 }
                             };
@@ -4113,6 +4172,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                         &spec,
                                         &resumed,
                                         &worker_platform_base_url,
+                                        client,
                                     )
                                     .await,
                                 (_, Err(_)) => Err(anyhow::anyhow!(
@@ -5940,6 +6000,167 @@ mod tests {
         .is_err());
     }
 
+    fn recovery_catalog() -> agent_controller_core::DispatchCatalog {
+        let profile = |id: &str, version: u32, ready: bool, image: &str| serde_json::json!({
+            "id": id, "version": version, "ready": ready, "unready_reason": if ready { serde_json::Value::Null } else { "image_missing".into() },
+            "capabilities": [], "isolation": "standard", "image_digest": image, "service_account": "s", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60,
+        });
+        let runtime = |id: &str, version: u32| serde_json::json!({"profile_id": id, "profile_version": version, "role": "coding", "deployment_id": "d", "deployment_version": 1, "priority": 1, "max_concurrency": 4});
+        serde_json::from_value(serde_json::json!({
+            // "aaa" sorts first and "coder" 4 is the current version: both are the wrong answer for a run that pinned coder 3.
+            "profiles": [profile("aaa", 1, true, "img-aaa"), profile("coder", 3, true, "img-coder-3"), profile("coder", 4, true, "img-coder-4"), profile("gone-ready", 1, false, "img-unready")],
+            "deployments": [{"id": "d", "version": 1, "provider": "openai-compatible", "model_id": "m", "base_url": "http://x/v1", "compatibility_profile": "ollama-json-content-v1", "credential_ref": {"store": "kubernetes", "name": "k"}, "ready": true, "max_concurrency": 4}],
+            "runtimes": [runtime("aaa", 1), runtime("coder", 3), runtime("coder", 4), runtime("gone-ready", 1)],
+        })).unwrap()
+    }
+
+    fn resumed(profile: Option<(&str, u32)>) -> ResumedAgentRun {
+        serde_json::from_value(serde_json::json!({
+            "repo_id": "r1", "run_id": "run-1", "parent_run_id": "old-run", "task_id": "task", "repository_change_id": "change-1",
+            "task_prompt": "Continue the task", "checkpoint_id": "checkpoint-1", "fencing_epoch": 2, "grant_token": "secret-value",
+            "profile_id": profile.map(|p| p.0), "profile_version": profile.map(|p| p.1),
+            "workspace": {"branch": "agent/continuation/run-1", "ref": "refs/heads/agent/continuation/run-1", "base_sha": "a", "commit_sha": "b"}
+        })).unwrap()
+    }
+
+    /// registry-auth-followups 4.2 (FU-D4, REQ-ARI-008): the recovery Job runs the profile the interrupted run PINNED -- its version, not the
+    /// current one, and not the first ready profile of the catalog. A profile that is not ready, or not in the catalog, blocks the recovery
+    /// with the reason; a run with no profile takes any ready one, as before.
+    #[test]
+    fn a_recovery_runs_the_profile_its_run_pinned_or_is_blocked_with_the_reason() {
+        let catalog = recovery_catalog();
+        let image = |recovery: &ResumedAgentRun| recovery_selection(&catalog, recovery).map(|selection| selection.profile.image_digest);
+        assert_eq!(image(&resumed(Some(("coder", 3)))), Ok("img-coder-3".to_owned()), "the pinned version, not the current 4 and not the first ready profile");
+        assert_eq!(image(&resumed(Some(("coder", 4)))), Ok("img-coder-4".to_owned()));
+        assert_eq!(image(&resumed(None)), Ok("img-aaa".to_owned()), "a run without a profile works as before");
+        let unready = image(&resumed(Some(("gone-ready", 1)))).unwrap_err();
+        assert!(unready.contains("gone-ready@1") && unready.contains("image_missing"), "the reason the catalog gives: {unready}");
+        let absent = image(&resumed(Some(("coder", 2)))).unwrap_err();
+        assert!(absent.contains("coder@2") && absent.contains("not in the catalog"), "{absent}");
+        let mut half = resumed(Some(("coder", 3)));
+        half.profile_version = None;
+        assert!(image(&half).unwrap_err().contains("without its version"), "a profile with no version is never resolved to the current one");
+    }
+
+    /// A Kubernetes API stand-in: Secrets and Jobs of one namespace, kept in memory, every request recorded as (method, path, body).
+    /// A Job is refused with 422 when `reject_jobs` is set.
+    struct FakeCluster {
+        requests: std::sync::Mutex<Vec<(String, String, serde_json::Value)>>,
+        secrets: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+        reject_jobs: bool,
+    }
+
+    async fn fake_cluster(reject_jobs: bool) -> (KubernetesJobClient, std::sync::Arc<FakeCluster>) {
+        use axum::{body::Bytes, http::{Method, Uri}};
+        let cluster = std::sync::Arc::new(FakeCluster { requests: Default::default(), secrets: Default::default(), reject_jobs });
+        async fn handle(State(cluster): State<std::sync::Arc<FakeCluster>>, method: Method, uri: Uri, body: Bytes) -> (StatusCode, axum::Json<serde_json::Value>) {
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            let path = uri.path().to_owned();
+            cluster.requests.lock().unwrap().push((method.to_string(), path.clone(), body.clone()));
+            let status = |code: u16, reason: &str| (StatusCode::from_u16(code).unwrap(), axum::Json(serde_json::json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "message": reason, "reason": reason, "code": code})));
+            let ok = |value: serde_json::Value| (StatusCode::OK, axum::Json(value));
+            if path.ends_with("/secrets") && method == Method::POST {
+                let name = body["metadata"]["name"].as_str().unwrap_or_default().to_owned();
+                cluster.secrets.lock().unwrap().insert(name, body.clone());
+                return (StatusCode::CREATED, axum::Json(body));
+            }
+            if path.ends_with("/secrets") && method == Method::GET {
+                let selector = uri.query().unwrap_or_default().replace("%3D", "=").replace("%2F", "/");
+                let items: Vec<_> = cluster.secrets.lock().unwrap().values().filter(|secret| {
+                    secret["metadata"]["labels"].as_object().is_some_and(|labels| labels.iter().any(|(key, value)| selector.ends_with(&format!("{key}={}", value.as_str().unwrap_or_default()))))
+                }).cloned().collect();
+                return ok(serde_json::json!({"apiVersion": "v1", "kind": "SecretList", "metadata": {}, "items": items}));
+            }
+            if let Some(name) = path.rsplit_once("/secrets/").map(|(_, name)| name.to_owned()) {
+                if method == Method::GET {
+                    return match cluster.secrets.lock().unwrap().get(&name) { Some(secret) => ok(secret.clone()), None => status(404, "NotFound") };
+                }
+                if method == Method::DELETE {
+                    cluster.secrets.lock().unwrap().remove(&name);
+                    return ok(serde_json::json!({"kind": "Status", "apiVersion": "v1", "status": "Success"}));
+                }
+            }
+            if path.ends_with("/jobs") && method == Method::POST {
+                return if cluster.reject_jobs { status(422, "Invalid") } else { (StatusCode::CREATED, axum::Json(body)) };
+            }
+            status(404, "NotFound")
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().fallback(handle).with_state(cluster.clone());
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
+        let api = |group: &str, kind: &str| Api::<DynamicObject>::namespaced_with(client.clone(), "ns", &ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, "v1", kind)));
+        (KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), namespace: "ns".into() }, cluster)
+    }
+
+    const LOCKED_CREDENTIAL_ROUTE: &str = "POST /repos/r1/agent-runs/run-1/registry-pull-credential";
+    const LOCKED_CREDENTIAL: &str = r#"{"registry_host":"registry.corp:5000","username":"puller","password":"pw:with:colons"}"#;
+
+    fn created(cluster: &FakeCluster, kind: &str) -> Vec<serde_json::Value> {
+        cluster.requests.lock().unwrap().iter().filter(|(method, path, _)| method == "POST" && path.ends_with(kind)).map(|(_, _, body)| body.clone()).collect()
+    }
+
+    /// REQ-ARI-008: the recovery Job of a run with a profile names the run's pull Secret in `imagePullSecrets`; the Secret is made from the
+    /// credentials the platform issues for THIS run, before anything else is created; the password is in the Secret and nowhere in the Job
+    /// or the recovery Secret; and the Secret goes away with the run's other Secrets.
+    #[tokio::test]
+    async fn the_recovery_job_pulls_with_the_runs_pull_secret_which_goes_with_the_runs_other_secrets() {
+        let (kubernetes, cluster) = fake_cluster(false).await;
+        let (base, asked) = recording_platform(vec![(LOCKED_CREDENTIAL_ROUTE, "200 OK", LOCKED_CREDENTIAL)]).await;
+        let platform = PlatformTaskClient::new(&base, "pat").unwrap();
+        let spec = test_job_spec();
+        kubernetes.create_recovery_with(&spec, &resumed(Some(("coder", 3))), &recovery_worker_config(&resumed(Some(("coder", 3)))), &platform).await.unwrap();
+
+        assert_eq!(*asked.lock().unwrap(), vec![LOCKED_CREDENTIAL_ROUTE.to_owned()], "the credentials are asked for the resumed run");
+        let secrets = created(&cluster, "/secrets");
+        let names: Vec<_> = secrets.iter().map(|secret| secret["metadata"]["name"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(names, vec![pull_secret_name("run-1"), "agent-recovery-run-1".to_owned()], "the pull Secret first, then the recovery Secret");
+        assert_eq!(secrets[0]["type"], "kubernetes.io/dockerconfigjson");
+        let jobs = created(&cluster, "/jobs");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["spec"]["template"]["spec"]["imagePullSecrets"], serde_json::json!([{"name": pull_secret_name("run-1")}]));
+        let job = jobs[0].to_string();
+        assert!(!job.contains("pw:with:colons") && !job.contains("puller"), "the credentials are in the pull Secret, not in the Job: {job}");
+        assert!(!secrets[1].to_string().contains("pw:with:colons"), "nor in the recovery Secret");
+
+        kubernetes.delete_recovery_secret_for_run("run-1").await.unwrap();
+        assert!(cluster.secrets.lock().unwrap().is_empty(), "both Secrets of the run are gone: {:?}", cluster.secrets.lock().unwrap().keys().collect::<Vec<_>>());
+    }
+
+    /// REQ-ARI-008: a refusal of the platform creates no Job -- and no Secret either; a run without a profile is not asked at all (the
+    /// platform answers such a run with a refusal) and its Job has no `imagePullSecrets`.
+    #[tokio::test]
+    async fn a_refusal_of_the_platform_creates_no_recovery_job_and_a_run_without_a_profile_is_not_asked() {
+        let (kubernetes, cluster) = fake_cluster(false).await;
+        let (base, asked) = recording_platform(vec![(LOCKED_CREDENTIAL_ROUTE, "409 Conflict", r#"{"error":"the registry of the run's image is no longer in the catalog"}"#)]).await;
+        let platform = PlatformTaskClient::new(&base, "pat").unwrap();
+        let spec = test_job_spec();
+        let error = kubernetes.create_recovery_with(&spec, &resumed(Some(("coder", 3))), &recovery_worker_config(&resumed(Some(("coder", 3)))), &platform).await.unwrap_err().to_string();
+        assert!(error.contains("409") && error.contains("run-1"), "{error}");
+        assert!(created(&cluster, "/jobs").is_empty() && created(&cluster, "/secrets").is_empty(), "nothing is created after a refusal");
+
+        kubernetes.create_recovery_with(&spec, &resumed(None), &recovery_worker_config(&resumed(None)), &platform).await.unwrap();
+        assert_eq!(asked.lock().unwrap().len(), 1, "only the first run was asked: a run without a profile takes none");
+        let jobs = created(&cluster, "/jobs");
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0]["spec"]["template"]["spec"].get("imagePullSecrets").is_none(), "{}", jobs[0]);
+        assert_eq!(created(&cluster, "/secrets").len(), 1, "the recovery Secret only");
+    }
+
+    /// REQ-ARI-008: a Job the cluster refuses leaves no pull Secret behind, as it leaves no recovery Secret.
+    #[tokio::test]
+    async fn a_recovery_job_the_cluster_refuses_leaves_no_secret() {
+        let (kubernetes, cluster) = fake_cluster(true).await;
+        let (base, _) = recording_platform(vec![(LOCKED_CREDENTIAL_ROUTE, "200 OK", LOCKED_CREDENTIAL)]).await;
+        let platform = PlatformTaskClient::new(&base, "pat").unwrap();
+        let spec = test_job_spec();
+        assert!(kubernetes.create_recovery_with(&spec, &resumed(Some(("coder", 3))), &recovery_worker_config(&resumed(Some(("coder", 3)))), &platform).await.is_err());
+        assert_eq!(created(&cluster, "/secrets").len(), 2, "both were made before the Job was tried");
+        assert!(cluster.secrets.lock().unwrap().is_empty(), "and both were removed: {:?}", cluster.secrets.lock().unwrap().keys().collect::<Vec<_>>());
+    }
+
     #[derive(Default)]
     struct RecordingExecutionAdapter {
         existing: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -5956,6 +6177,7 @@ mod tests {
             _spec: &agent_controller_core::ManagedJobSpec,
             _recovery: &ResumedAgentRun,
             _worker_platform_base_url: &str,
+            _platform: &PlatformTaskClient,
         ) -> anyhow::Result<()> {
             anyhow::bail!("the test does not submit checkpoint recovery")
         }
