@@ -217,7 +217,12 @@ impl Worker {
             let turn = match self.managed_model_turn("propose", checkpoint.loop_state.messages(), &tools, agent_controller_core::propose::tool_choice(json_content_mode)).await {
                 Ok(turn) => turn,
                 Err(error) => {
-                    self.report_propose_terminal("failed", "the model endpoint failed before a proposal was written", "model_endpoint_failed").await.ok();
+                    let error = with_provider_class(error, self.repo_wait_limit_seconds);
+                    if let Some(failure) = attempt_failure_of(&error).filter(|failure| failure.class == "provider_unavailable") {
+                        self.report_terminal_with("failed", &failure.text, "failed", Some((failure.class, failure.data.clone()))).await.ok();
+                    } else {
+                        self.report_propose_terminal("failed", "the model endpoint failed before a proposal was written", "model_endpoint_failed").await.ok();
+                    }
                     return Err(error);
                 }
             };
@@ -587,6 +592,44 @@ mod tests {
 
     fn terminal(calls: &Calls) -> Option<Value> {
         arguments_of(calls, "transition_agent_run").into_iter().rev().find(|args| args["status"] != "running")
+    }
+
+    #[tokio::test]
+    async fn a_proposal_provider_failure_is_reported_for_the_existing_retry_chain() {
+        for status in ["408 Request Timeout", "429 Too Many Requests", "503 Service Unavailable", "401 Unauthorized", "400 Bad Request"] {
+            let (mcp, calls) = platform(vec![]).await;
+            let model = serve(move |_, _| (
+                "application/json",
+                vec![("X-Test-Status", status.to_owned()), ("Retry-After", "120".into())],
+                json!({"error": {"message": "provider could not answer"}}).to_string(),
+            )).await;
+            let (result, _) = run(config(model, mcp)).await;
+            assert!(result.is_err(), "{status}");
+            let report = terminal(&calls).expect("the worker must report its model failure");
+            assert_eq!(report["status"], "failed", "{status}: {report}");
+            if status.starts_with("4") && !status.starts_with("408") && !status.starts_with("429") {
+                assert_eq!(report["outcome"], "model_endpoint_failed");
+                assert!(report.get("failure").is_none(), "permanent request/auth errors are not retried");
+            } else {
+                assert_eq!(report["outcome"], "failed", "{status}: {report}");
+                assert_eq!(report["failure"]["class"], "provider_unavailable", "{status}: {report}");
+                assert_eq!(report["failure"]["data"]["retry_after_seconds"], 120);
+            }
+            assert_eq!(arguments_of(&calls, "transition_agent_run").iter().filter(|value| value["status"] == "failed").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proposal_model_connection_failure_is_retryable() {
+        let (mcp, calls) = platform(vec![]).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let (result, _) = run(config(address, mcp)).await;
+        assert!(result.is_err());
+        let report = terminal(&calls).expect("the connection failure must be reported");
+        assert_eq!(report["outcome"], "failed", "{report}");
+        assert_eq!(report["failure"]["class"], "provider_unavailable", "{report}");
     }
 
     #[tokio::test]
