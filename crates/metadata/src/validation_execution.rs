@@ -47,6 +47,43 @@ pub struct ValidationExecutionReservation {
     pub created: bool,
 }
 
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidationExecutionLease {
+    pub id: Uuid,
+    pub repo_id: RepoId,
+    pub subject: String,
+    pub agent_run_id: Option<Uuid>,
+    pub implementation_sha: String,
+    pub manifest: Value,
+    pub lease_token: Uuid,
+}
+
+#[derive(sqlx::FromRow)]
+struct LeaseRow {
+    id: Uuid,
+    repo_id: Uuid,
+    subject: String,
+    agent_run_id: Option<Uuid>,
+    implementation_sha: String,
+    manifest: Value,
+    lease_token: Uuid,
+}
+
+impl From<LeaseRow> for ValidationExecutionLease {
+    fn from(row: LeaseRow) -> Self {
+        Self {
+            id: row.id,
+            repo_id: RepoId::new(row.repo_id),
+            subject: row.subject,
+            agent_run_id: row.agent_run_id,
+            implementation_sha: row.implementation_sha,
+            manifest: row.manifest,
+            lease_token: row.lease_token,
+        }
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct ExecutionRow {
     id: Uuid,
@@ -175,6 +212,124 @@ impl PostgresValidationExecutionRepository {
             .await?
             .ok_or_else(|| Error::Other("idempotent validation execution disappeared during reservation".into()))?;
         finish_existing(tx, existing, &input, &manifest_sha256).await
+    }
+
+    /// Atomically lease the oldest queued execution or reclaim an expired dispatcher lease.
+    pub async fn claim_next(&self, lease_seconds: i64) -> Result<Option<ValidationExecutionLease>> {
+        if !(1..=3600).contains(&lease_seconds) {
+            return Err(Error::InvalidInput("validation dispatcher lease must be 1 to 3600 seconds".into()));
+        }
+        let lease_token = Uuid::new_v4();
+        let row = sqlx::query_as::<_, LeaseRow>(
+            "WITH candidate AS ( \
+                 SELECT id FROM validation_execution \
+                 WHERE status = 'queued' OR (status IN ('preparing', 'running', 'cancelling') AND COALESCE(lease_expires_at, '-infinity'::timestamptz) <= now()) \
+                 ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1 \
+             ) \
+             UPDATE validation_execution AS execution SET \
+                 status = CASE WHEN execution.status = 'queued' THEN 'preparing' ELSE execution.status END, \
+                 stage = CASE WHEN execution.status = 'queued' THEN 'checkout' ELSE execution.stage END, \
+                 lease_token = $1, lease_expires_at = now() + ($2 * interval '1 second'), \
+                 started_at = COALESCE(execution.started_at, now()), updated_at = now() \
+             FROM candidate WHERE execution.id = candidate.id \
+             RETURNING execution.id, execution.repo_id, execution.subject, execution.agent_run_id, \
+                 execution.implementation_sha, execution.manifest, execution.lease_token",
+        )
+        .bind(lease_token)
+        .bind(lease_seconds)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(row.map(Into::into))
+    }
+
+    /// Persist the deterministic Kubernetes identity before or after a create response.
+    pub async fn record_job_identity(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        job_name: &str,
+        job_uid: Option<&str>,
+    ) -> Result<bool> {
+        if job_name.is_empty() || job_name.len() > 63 {
+            return Err(Error::InvalidInput("validation Job name must contain 1 to 63 bytes".into()));
+        }
+        sqlx::query(
+            "UPDATE validation_execution SET job_name = $3, job_uid_text = COALESCE($4, job_uid_text), updated_at = now() \
+             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling')",
+        )
+        .bind(id)
+        .bind(lease_token)
+        .bind(job_name)
+        .bind(job_uid)
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(db_error)
+    }
+
+    /// Store bounded diagnostics and renew the lease while a Job is active.
+    pub async fn update_progress(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        status: &str,
+        stage: &str,
+        current_task_id: Option<&str>,
+        diagnostics: &str,
+        lease_seconds: i64,
+    ) -> Result<bool> {
+        if !matches!(status, "preparing" | "running" | "cancelling")
+            || !matches!(stage, "checkout" | "service_preflight" | "running")
+            || diagnostics.len() > 1_048_576
+            || !(1..=3600).contains(&lease_seconds)
+        {
+            return Err(Error::InvalidInput("invalid validation progress update".into()));
+        }
+        sqlx::query(
+            "UPDATE validation_execution SET status = $3, stage = $4, current_task_id = $5, diagnostics = $6, \
+             lease_expires_at = now() + ($7 * interval '1 second'), updated_at = now() \
+             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling')",
+        )
+        .bind(id)
+        .bind(lease_token)
+        .bind(status)
+        .bind(stage)
+        .bind(current_task_id)
+        .bind(diagnostics)
+        .bind(lease_seconds)
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(db_error)
+    }
+
+    /// Commit a terminal outcome once; a terminal record cannot be rewritten.
+    pub async fn finish(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        status: &str,
+        diagnostics: &str,
+    ) -> Result<bool> {
+        if !matches!(status, "succeeded" | "failed" | "cancelled" | "timed_out")
+            || diagnostics.len() > 1_048_576
+        {
+            return Err(Error::InvalidInput("invalid validation terminal update".into()));
+        }
+        sqlx::query(
+            "UPDATE validation_execution SET status = $3, stage = 'terminal', diagnostics = $4, \
+             finished_at = now(), lease_token = NULL, lease_expires_at = NULL, updated_at = now() \
+             WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling')",
+        )
+        .bind(id)
+        .bind(lease_token)
+        .bind(status)
+        .bind(diagnostics)
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(db_error)
     }
 
     pub async fn get(&self, id: Uuid) -> Result<ValidationExecution> {
