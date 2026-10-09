@@ -306,6 +306,7 @@ impl PostgresValidationExecutionRepository {
     }
 
     /// Store bounded diagnostics and renew the lease while a Job is active.
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_progress(
         &self,
         id: Uuid,
