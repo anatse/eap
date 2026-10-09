@@ -268,6 +268,57 @@ struct RegistryBody {
     #[serde(default)]
     discovery: RegistryDiscovery,
     enabled: bool,
+    /// REQ-ARI-009: how to get a token from the registry's token service -- `basic` (the credentials of the registry go to `login_url` as
+    /// Basic) or `anonymous` (no credentials, for public images). Set together with `login_url`.
+    #[serde(default)]
+    login_type: Option<String>,
+    /// The address that gives the token (`https://harbor.corp/service/token?service=...`): written by the administrator, never taken from an
+    /// answer of the registry. No user name or password in it.
+    #[serde(default)]
+    login_url: Option<String>,
+    /// The field of the JSON answer that holds the token; `token` when absent.
+    #[serde(default)]
+    token_field: Option<String>,
+}
+
+/// The token settings of a registry (`registry-bearer-auth` BA-D1): all or none of `login_type` and `login_url`, a known type, an address that
+/// is http(s) with no credentials in it and no less protected than the registry, a secret where the type uses one, a plain field name.
+fn check_registry_login(body: &RegistryBody) -> Result<()> {
+    let (login_type, login_url, token_field) = (body.login_type.as_deref(), body.login_url.as_deref(), body.token_field.as_deref());
+    if login_type.is_none() && login_url.is_none() && token_field.is_none() {
+        return Ok(());
+    }
+    let Some(login_type) = login_type else {
+        return Err(invalid("login_type is required when login_url or token_field is set (basic or anonymous)"));
+    };
+    match login_type.to_ascii_lowercase().as_str() {
+        "basic" if body.secret_ref.is_none() => return Err(invalid("login_type basic sends the credentials of the registry to login_url: set a secret on the registry")),
+        "basic" | "anonymous" => {}
+        other => return Err(invalid(format!("login_type must be basic or anonymous, got {other:?}"))),
+    }
+    let Some(login_url) = login_url else {
+        return Err(invalid("login_url is required with login_type: the address that gives the token"));
+    };
+    let (scheme, rest) = login_url.split_once("://").ok_or_else(|| invalid("login_url must be an http(s) URL"))?;
+    if !matches!(scheme, "http" | "https") || login_url.contains(char::is_whitespace) {
+        return Err(invalid("login_url must be an http(s) URL"));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err(invalid("login_url must not carry a user name or password: the credentials are the secret of the registry"));
+    }
+    if authority.is_empty() || authority.starts_with(':') || rest.contains('#') {
+        return Err(invalid("login_url needs a host and no fragment"));
+    }
+    if scheme == "http" && body.url.starts_with("https://") {
+        return Err(invalid("login_url is http but the registry is https: the token service must not be less protected than the registry"));
+    }
+    if let Some(field) = token_field
+        && (field.is_empty() || !field.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
+    {
+        return Err(invalid("token_field is the name of a field of the answer: letters, digits, '_', '-', '.'"));
+    }
+    Ok(())
 }
 
 /// An agent image: a registry reference pinned by digest, the tags the picker filters by and the roles it may serve
@@ -681,6 +732,7 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             let body: RegistryBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid registry: {e}")))?;
             non_empty("display_name", &body.display_name)?;
             registry_host(&body.url)?;
+            check_registry_login(&body)?;
             if let Some(secret) = &body.secret_ref {
                 non_empty("secret_ref.store", &secret.store)?;
                 non_empty("secret_ref.name", &secret.name)?;
@@ -1965,6 +2017,64 @@ mod image_tests {
         let error = repo.new_version(worker.id, 4, &profile(Some("explore-img"), None), "alice").await.unwrap_err();
         assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
         assert!(error.to_string().contains("worker-coding-ok") && error.to_string().contains("explore-img"), "the refusal names the runtime and the image: {error}");
+        Ok(())
+    }
+
+    /// registry-bearer-auth 1.1 (REQ-ARI-009): a registry that hands out tokens says how to get one -- a type, the address, the field of the
+    /// answer -- and the settings are checked where they are saved: all or none, a known type, an address with no credentials in it that is no
+    /// less protected than the registry, a secret for `basic`. The settings of a registry survive a save as typed; one without them is as before.
+    #[tokio::test]
+    async fn a_registry_that_hands_out_tokens_names_how_to_get_one_and_the_settings_are_checked() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        let harbor = |extra: Value| {
+            let mut body = registry("https://harbor.corp");
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            body
+        };
+        let url = "https://harbor.corp/service/token?service=harbor-registry&client-id=platform&offline_token=true";
+
+        let made = repo.create(org, CatalogKind::Registry, "harbor", &harbor(json!({"login_type": "Basic", "login_url": url, "token_field": "access_token"})), "alice").await?;
+        assert_eq!((made.body["login_type"].clone(), made.body["login_url"].clone(), made.body["token_field"].clone()), (json!("Basic"), json!(url), json!("access_token")));
+        assert_eq!(repo.get(made.id).await?.body, made.body, "kept as typed");
+        // Anonymous needs no secret, and no field means `token`; a registry with none of it is as before.
+        let mut public = registry("https://registry.example");
+        public.as_object_mut().unwrap().remove("secret_ref");
+        public.as_object_mut().unwrap().extend(json!({"login_type": "anonymous", "login_url": "https://auth.example/token?service=registry.example"}).as_object().unwrap().clone());
+        assert!(validate_body(CatalogKind::Registry, &public).is_ok());
+        assert!(validate_body(CatalogKind::Registry, &registry("https://harbor.corp")).is_ok(), "a registry without token settings is valid as it was");
+        // A local registry on http may name an http token address; an https registry may not.
+        let mut local = registry("http://localhost:5001");
+        local.as_object_mut().unwrap().extend(json!({"login_type": "basic", "login_url": "http://localhost:5001/token"}).as_object().unwrap().clone());
+        assert!(validate_body(CatalogKind::Registry, &local).is_ok());
+
+        for (label, extra, needle) in [
+            ("a type without an address", json!({"login_type": "basic"}), "login_url"),
+            ("an address without a type", json!({"login_url": url}), "login_type"),
+            ("a field name without a type", json!({"token_field": "token"}), "login_type"),
+            ("an unknown type", json!({"login_type": "oauth2", "login_url": url}), "basic or anonymous"),
+            ("basic with no secret on the registry", json!({"login_type": "basic", "login_url": url, "secret_ref": null}), "secret"),
+            ("a password in the address", json!({"login_type": "basic", "login_url": "https://puller:secret-pw@harbor.corp/service/token"}), "user name or password"),
+            ("a user name in the address", json!({"login_type": "basic", "login_url": "https://puller@harbor.corp/service/token"}), "user name or password"),
+            ("not an http address", json!({"login_type": "basic", "login_url": "ftp://harbor.corp/token"}), "http(s)"),
+            ("no scheme", json!({"login_type": "basic", "login_url": "harbor.corp/token"}), "http(s)"),
+            ("no host", json!({"login_type": "basic", "login_url": "https:///token"}), "host"),
+            ("a fragment", json!({"login_type": "basic", "login_url": "https://harbor.corp/token#x"}), "fragment"),
+            ("http token address for an https registry", json!({"login_type": "basic", "login_url": "http://harbor.corp/token"}), "less protected"),
+            ("an empty field name", json!({"login_type": "basic", "login_url": url, "token_field": ""}), "token_field"),
+            ("a field name with a space", json!({"login_type": "basic", "login_url": url, "token_field": "access token"}), "token_field"),
+        ] {
+            let mut body = harbor(json!({}));
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            if body["secret_ref"].is_null() {
+                body.as_object_mut().unwrap().remove("secret_ref");
+            }
+            let error = validate_body(CatalogKind::Registry, &body).expect_err(label).to_string();
+            assert!(error.contains(needle), "{label}: the refusal says {needle:?}: {error}");
+        }
         Ok(())
     }
 
