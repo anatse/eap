@@ -28,7 +28,7 @@ pub mod agent_run;
 pub mod agent_run_path_policy;
 pub mod agent_run_action_budget;
 pub mod validation_execution;
-pub use validation_execution::{NewValidationExecution, PostgresValidationExecutionRepository, ValidationExecution, ValidationExecutionLease, ValidationExecutionReservation};
+pub use validation_execution::{validation_job_name, NewValidationExecution, PostgresValidationExecutionRepository, ValidationExecution, ValidationExecutionLease, ValidationExecutionReservation};
 pub mod agent_write_trace_policy;
 pub mod agent_catalog;
 pub mod architecture_conformance;
