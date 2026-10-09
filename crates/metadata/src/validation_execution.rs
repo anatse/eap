@@ -214,6 +214,35 @@ impl PostgresValidationExecutionRepository {
         finish_existing(tx, existing, &input, &manifest_sha256).await
     }
 
+    /// Claim one known execution with compare-and-set semantics.
+    pub async fn claim(
+        &self,
+        id: Uuid,
+        lease_seconds: i64,
+    ) -> Result<Option<ValidationExecutionLease>> {
+        if !(1..=3600).contains(&lease_seconds) {
+            return Err(Error::InvalidInput("validation dispatcher lease must be 1 to 3600 seconds".into()));
+        }
+        let lease_token = Uuid::new_v4();
+        let row = sqlx::query_as::<_, LeaseRow>(
+            "UPDATE validation_execution SET \
+                 status = CASE WHEN status = 'queued' THEN 'preparing' ELSE status END, \
+                 stage = CASE WHEN status = 'queued' THEN 'checkout' ELSE stage END, \
+                 lease_token = $2, lease_expires_at = now() + ($3 * interval '1 second'), \
+                 started_at = COALESCE(started_at, now()), updated_at = now() \
+             WHERE id = $1 AND (status = 'queued' OR (status IN ('preparing', 'running', 'cancelling') \
+                 AND COALESCE(lease_expires_at, '-infinity'::timestamptz) <= now())) \
+             RETURNING id, repo_id, subject, agent_run_id, implementation_sha, manifest, lease_token",
+        )
+        .bind(id)
+        .bind(lease_token)
+        .bind(lease_seconds)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(row.map(Into::into))
+    }
+
     /// Atomically lease the oldest queued execution or reclaim an expired dispatcher lease.
     pub async fn claim_next(&self, lease_seconds: i64) -> Result<Option<ValidationExecutionLease>> {
         if !(1..=3600).contains(&lease_seconds) {
