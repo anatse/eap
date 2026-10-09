@@ -7801,6 +7801,43 @@ rules:
         assert!(status.is_success(), "an exploration asks its explorer: {status} {body}");
     }
 
+    /// public-dialogs 1.2 (REQ-DLG-017): the answer about a conversation says whether it is private or public -- in the answer to its creation, to
+    /// reading it, and in the list -- for a conversation made now and for one that existed before the column. The word is the table's, not a
+    /// constant of the answer: a conversation made public in the table is public in all three.
+    #[tokio::test]
+    async fn the_answer_about_a_conversation_says_whether_it_is_private_or_public() {
+        let fixture = proposal_fixture(false).await;
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let repo = fixture.repo_id;
+        let (status, created) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations"), serde_json::json!({})).await;
+        assert_eq!((status, created["visibility"].as_str()), (StatusCode::OK, Some("private")), "a new conversation is private: {created}");
+        // One written without naming the column: what a conversation that existed before it looks like.
+        let old: Uuid = sqlx::query_scalar("INSERT INTO conversation_session (repo_id, subject) VALUES ($1, $2) RETURNING id")
+            .bind(repo.as_uuid()).bind(&fixture.subject).fetch_one(&fixture.pool).await.unwrap();
+        let read = |id: String| {
+            let (app, human) = (fixture.app.clone(), human.clone());
+            async move { get_json_as(&app, Some(&human), &format!("/repos/{repo}/conversations/{id}")).await }
+        };
+        let listed = || {
+            let (app, human) = (fixture.app.clone(), human.clone());
+            async move {
+                let (_, list) = get_json_as(&app, Some(&human), &format!("/repos/{repo}/conversations")).await;
+                list.as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap().to_owned(), s["visibility"].as_str().map(str::to_owned))).collect::<std::collections::BTreeMap<_, _>>()
+            }
+        };
+        let new_id = created["id"].as_str().unwrap().to_owned();
+        let (_, one) = read(old.to_string()).await;
+        assert_eq!(one["visibility"].as_str(), Some("private"), "an existing conversation reads as private: {one}");
+        let list = listed().await;
+        assert_eq!((list.get(&new_id), list.get(&old.to_string())), (Some(&Some("private".to_owned())), Some(&Some("private".to_owned()))), "{list:?}");
+
+        sqlx::query("UPDATE conversation_session SET visibility = 'public' WHERE id = $1").bind(old).execute(&fixture.pool).await.unwrap();
+        let (_, one) = read(old.to_string()).await;
+        assert_eq!(one["visibility"].as_str(), Some("public"), "read from the table: {one}");
+        let list = listed().await;
+        assert_eq!((list.get(&new_id), list.get(&old.to_string())), (Some(&Some("private".to_owned())), Some(&Some("public".to_owned()))), "{list:?}");
+    }
+
     /// A person may delete their conversations. Not while an agent works on one, and not one whose version
     /// a person approved (that record outlives the dialogue); what it had queued is cancelled.
     #[tokio::test]
