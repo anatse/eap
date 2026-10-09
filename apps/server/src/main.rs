@@ -10807,12 +10807,20 @@ rules:
         let good = make_registry("good", format!("good-{s}"), login.clone()).await;
         let bad = make_registry("bad", format!("bad-{s}"), login).await;
         let bare = make_registry("bare", format!("good-{s}"), serde_json::json!({})).await;
+        // registry-auth-followups 2.1: an OAuth2 service (POST only) beside the first one, the registry saved with the type in capitals and no field.
+        let oauth_service = crate::oci_registry::token_service::TokenService::start(&issuer, Some((USER, PASSWORD)), "access_token").await.oauth2();
+        let oauth = make_registry("oauth", format!("good-{s}"), serde_json::json!({"login_type": "OAuth2", "login_url": oauth_service.url()})).await;
 
         // Search: the catalog and the tags are read through the token.
         let (status, found) = get_json_as(&app, Some(&admin), &format!("/model-catalog/{good}/discover")).await;
         assert_eq!(status, StatusCode::OK, "{found}");
         assert_eq!(found["repositories"][0]["name"], "agents/node", "{found}");
         assert_eq!(found["repositories"][0]["tags"], serde_json::json!(["1.0"]), "{found}");
+
+        let (status, found) = get_json_as(&app, Some(&admin), &format!("/model-catalog/{oauth}/discover")).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["repositories"][0]["tags"], serde_json::json!(["1.0"]), "{found}");
+        assert!(!oauth_service.hits().is_empty() && oauth_service.hits().iter().all(|hit| hit.method == "POST"), "{:?}", oauth_service.hits());
 
         // Register by tag, and save an image by digest: both ask the registry for the manifest through a token.
         let register = format!("/orgs/{}/agent-images/register", org.as_uuid());

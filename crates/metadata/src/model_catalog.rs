@@ -289,12 +289,12 @@ fn check_registry_login(body: &RegistryBody) -> Result<()> {
         return Ok(());
     }
     let Some(login_type) = login_type else {
-        return Err(invalid("login_type is required when login_url or token_field is set (basic or anonymous)"));
+        return Err(invalid("login_type is required when login_url or token_field is set (basic, oauth2 or anonymous)"));
     };
     match login_type.to_ascii_lowercase().as_str() {
-        "basic" if body.secret_ref.is_none() => return Err(invalid("login_type basic sends the credentials of the registry to login_url: set a secret on the registry")),
-        "basic" | "anonymous" => {}
-        other => return Err(invalid(format!("login_type must be basic or anonymous, got {other:?}"))),
+        "basic" | "oauth2" if body.secret_ref.is_none() => return Err(invalid("login_type basic and oauth2 send the credentials of the registry to login_url: set a secret on the registry")),
+        "basic" | "oauth2" | "anonymous" => {}
+        other => return Err(invalid(format!("login_type must be basic, oauth2 or anonymous, got {other:?}"))),
     }
     let Some(login_url) = login_url else {
         return Err(invalid("login_url is required with login_type: the address that gives the token"));
@@ -2045,6 +2045,8 @@ mod image_tests {
         public.as_object_mut().unwrap().remove("secret_ref");
         public.as_object_mut().unwrap().extend(json!({"login_type": "anonymous", "login_url": "https://auth.example/token?service=registry.example"}).as_object().unwrap().clone());
         assert!(validate_body(CatalogKind::Registry, &public).is_ok());
+        let oauth = harbor(json!({"login_type": "OAuth2", "login_url": "https://auth.corp/oauth/token"}));
+        assert!(validate_body(CatalogKind::Registry, &oauth).is_ok(), "oauth2 with a secret, in any case, is valid");
         assert!(validate_body(CatalogKind::Registry, &registry("https://harbor.corp")).is_ok(), "a registry without token settings is valid as it was");
         // A local registry on http may name an http token address; an https registry may not.
         let mut local = registry("http://localhost:5001");
@@ -2055,7 +2057,9 @@ mod image_tests {
             ("a type without an address", json!({"login_type": "basic"}), "login_url"),
             ("an address without a type", json!({"login_url": url}), "login_type"),
             ("a field name without a type", json!({"token_field": "token"}), "login_type"),
-            ("an unknown type", json!({"login_type": "oauth2", "login_url": url}), "basic or anonymous"),
+            ("an unknown type", json!({"login_type": "kerberos", "login_url": url}), "oauth2 or anonymous"),
+            ("oauth2 with no secret on the registry", json!({"login_type": "oauth2", "login_url": url, "secret_ref": null}), "secret"),
+            ("a password in the address of an oauth2 login", json!({"login_type": "oauth2", "login_url": "https://puller:secret-pw@harbor.corp/token"}), "user name or password"),
             ("basic with no secret on the registry", json!({"login_type": "basic", "login_url": url, "secret_ref": null}), "secret"),
             ("a password in the address", json!({"login_type": "basic", "login_url": "https://puller:secret-pw@harbor.corp/service/token"}), "user name or password"),
             ("a user name in the address", json!({"login_type": "basic", "login_url": "https://puller@harbor.corp/service/token"}), "user name or password"),
