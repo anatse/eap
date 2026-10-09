@@ -18,12 +18,43 @@ pub struct Credentials {
     pub password: String,
 }
 
+/// How the registry hands out a token (`registry-bearer-auth` BA-D1): set by an administrator in the settings of the registry, never learned
+/// from the answer of a registry. `Basic` sends the credentials of the registry to the token service, `Anonymous` sends none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenLogin {
+    pub basic: bool,
+    pub url: String,
+    pub field: String,
+}
+
+impl TokenLogin {
+    /// The login a `Registry` body names, if it names one (the fields are checked when the registry is saved).
+    pub fn from_registry_body(body: &serde_json::Value) -> Option<TokenLogin> {
+        let basic = match body.get("login_type")?.as_str()? {
+            "basic" => true,
+            "anonymous" => false,
+            _ => return None,
+        };
+        let url = body.get("login_url")?.as_str()?.to_owned();
+        let field = body.get("token_field").and_then(serde_json::Value::as_str).unwrap_or("token").to_owned();
+        Some(TokenLogin { basic, url, field })
+    }
+}
+
+/// What the platform brings to a registry: the credentials of the registry (a Basic registry, or the token service of a token registry)
+/// and how to get a token if the registry asks for one.
+#[derive(Clone, Copy, Default)]
+pub struct Access<'a> {
+    pub credentials: Option<&'a Credentials>,
+    pub login: Option<&'a TokenLogin>,
+}
+
 /// Why the registry did not confirm a manifest; the text is shown to the person registering the image.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegistryError {
     NotFound(String),
     Unauthorized(String),
-    /// The registry wants a Bearer token from a token service (GHCR, Docker Hub, Harbor). Not supported yet.
+    /// The registry wants a Bearer token from a token service (GHCR, Docker Hub, Harbor) and its settings do not say where to get one.
     TokenAuthUnsupported(String),
     Unreachable(String),
     Other(String),
@@ -62,13 +93,9 @@ pub fn client() -> reqwest::Client {
 
 /// `HEAD /v2/<repository>/manifests/<reference>` -- the digest the registry holds for it. `reference` is a digest or a tag; for a tag the
 /// answer is the digest the tag points at now.
-pub async fn head_manifest(client: &reqwest::Client, base_url: &str, repository: &str, reference: &str, credentials: Option<&Credentials>) -> Result<String, RegistryError> {
+pub async fn head_manifest(client: &reqwest::Client, base_url: &str, repository: &str, reference: &str, access: Access<'_>) -> Result<String, RegistryError> {
     let url = format!("{}/v2/{repository}/manifests/{reference}", base_url.trim_end_matches('/'));
-    let mut request = client.head(&url).header(reqwest::header::ACCEPT, MANIFEST_ACCEPT);
-    if let Some(credentials) = credentials {
-        request = request.basic_auth(&credentials.username, Some(&credentials.password));
-    }
-    let response = request.send().await.map_err(|e| RegistryError::Unreachable(format!("registry {base_url} did not answer: {}", e.without_url())))?;
+    let response = fetch(client, base_url, &url, true, access, &format!("repository:{repository}:pull")).await?;
     let status = response.status();
     match status.as_u16() {
         200 => {
@@ -81,17 +108,89 @@ pub async fn head_manifest(client: &reqwest::Client, base_url: &str, repository:
             }
         }
         404 => Err(RegistryError::NotFound(format!("manifest {reference} of {repository} is not in the registry {base_url}"))),
-        401 | 403 => Err(auth_error(base_url, response.headers(), credentials)),
+        401 | 403 => Err(auth_error(base_url, access.credentials)),
         other => Err(RegistryError::Other(format!("registry {base_url} answered {other} to the manifest request"))),
     }
 }
 
-/// Why a registry refused: a token service it wants (not supported yet), wrong credentials, or none given.
-fn auth_error(base_url: &str, headers: &reqwest::header::HeaderMap, credentials: Option<&Credentials>) -> RegistryError {
-    let challenge = headers.get(reqwest::header::WWW_AUTHENTICATE).and_then(|value| value.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
-    if challenge.starts_with("bearer") {
-        RegistryError::TokenAuthUnsupported(format!("registry {base_url} authenticates with a token service (Bearer), which the platform does not support yet"))
-    } else if credentials.is_some() {
+/// One request to the registry. It goes out with the Basic credentials of the registry, if there are any; a `401` with a `Bearer` challenge
+/// is answered by one token from the token service the settings of the registry name, and the request is repeated once with that token
+/// (`registry-bearer-auth` BA-D2). `default_scope` is asked for when the challenge names none. The token is dropped when the call returns.
+async fn fetch(client: &reqwest::Client, base_url: &str, url: &str, head: bool, access: Access<'_>, default_scope: &str) -> Result<reqwest::Response, RegistryError> {
+    let send = |bearer: Option<&str>| {
+        let mut request = if head { client.head(url).header(reqwest::header::ACCEPT, MANIFEST_ACCEPT) } else { client.get(url) };
+        match (bearer, access.credentials) {
+            (Some(token), _) => request = request.bearer_auth(token),
+            (None, Some(credentials)) => request = request.basic_auth(&credentials.username, Some(&credentials.password)),
+            (None, None) => {}
+        }
+        async move { request.send().await.map_err(|e| RegistryError::Unreachable(format!("registry {base_url} did not answer: {}", e.without_url()))) }
+    };
+    let response = send(None).await?;
+    if !matches!(response.status().as_u16(), 401 | 403) {
+        return Ok(response);
+    }
+    let Some(challenge_scope) = bearer_challenge(response.headers()) else {
+        return Ok(response);
+    };
+    let Some(login) = access.login else {
+        return Err(RegistryError::TokenAuthUnsupported(format!(
+            "registry {base_url} wants a token from a token service: set login_type and login_url in the settings of the registry"
+        )));
+    };
+    let token = fetch_token(client, login, access.credentials, challenge_scope.as_deref().unwrap_or(default_scope)).await?;
+    let retried = send(Some(&token)).await?;
+    if matches!(retried.status().as_u16(), 401 | 403) {
+        return Err(RegistryError::Unauthorized(format!("registry {base_url} did not accept the token of the token service (does it give the scope {}?)", challenge_scope.as_deref().unwrap_or(default_scope))));
+    }
+    Ok(retried)
+}
+
+/// `Some(scope)` if the answer is a `Bearer` challenge (the scope is `None` if the challenge names none), `None` for any other answer. Only the
+/// scope is read: the `realm` of the challenge is where the registry says to go, and the platform goes where its settings say.
+fn bearer_challenge(headers: &reqwest::header::HeaderMap) -> Option<Option<String>> {
+    let challenge = headers.get(reqwest::header::WWW_AUTHENTICATE)?.to_str().ok()?;
+    if !challenge.trim_start().to_ascii_lowercase().starts_with("bearer") {
+        return None;
+    }
+    let scope = challenge.split_once("scope=\"").and_then(|(_, rest)| rest.split_once('"')).map(|(scope, _)| scope.to_owned()).filter(|scope| !scope.is_empty());
+    Some(scope)
+}
+
+/// `GET login_url` (with `scope` added if the address has none), with Basic credentials for a `basic` login, and the string in the field
+/// of the JSON answer. The address is the one in the settings of the registry.
+async fn fetch_token(client: &reqwest::Client, login: &TokenLogin, credentials: Option<&Credentials>, scope: &str) -> Result<String, RegistryError> {
+    let mut url = reqwest::Url::parse(&login.url).map_err(|_| RegistryError::Other("login_url of the registry is not an address".to_owned()))?;
+    let service = match url.port() {
+        Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+        None => url.host_str().unwrap_or_default().to_owned(),
+    };
+    if !url.query_pairs().any(|(name, _)| name == "scope") {
+        url.query_pairs_mut().append_pair("scope", scope);
+    }
+    let mut request = client.get(url);
+    if login.basic {
+        let Some(credentials) = credentials else {
+            return Err(RegistryError::Unauthorized(format!("token service {service} needs credentials: set a secret on the registry")));
+        };
+        request = request.basic_auth(&credentials.username, Some(&credentials.password));
+    }
+    let response = request.send().await.map_err(|e| RegistryError::Unreachable(format!("token service {service} did not answer: {}", e.without_url())))?;
+    match response.status().as_u16() {
+        200 => {}
+        401 | 403 => return Err(RegistryError::Unauthorized(format!("token service {service} rejected the credentials of the registry"))),
+        other => return Err(RegistryError::Other(format!("token service {service} answered {other}"))),
+    }
+    let body: serde_json::Value = response.json().await.map_err(|_| RegistryError::Other(format!("token service {service} did not answer with JSON")))?;
+    match body.get(&login.field).and_then(serde_json::Value::as_str).filter(|token| !token.is_empty()) {
+        Some(token) => Ok(token.to_owned()),
+        None => Err(RegistryError::Other(format!("token service {service} answered without the field {} (token_field of the registry)", login.field))),
+    }
+}
+
+/// Why a registry refused without a token challenge: wrong credentials, or none given.
+fn auth_error(base_url: &str, credentials: Option<&Credentials>) -> RegistryError {
+    if credentials.is_some() {
         RegistryError::Unauthorized(format!("registry {base_url} rejected the credentials"))
     } else {
         RegistryError::Unauthorized(format!("registry {base_url} needs credentials: set a secret on the registry"))
@@ -125,19 +224,15 @@ fn next_page(headers: &reqwest::header::HeaderMap) -> Option<String> {
 
 /// One list of names the registry serves page by page (`/v2/_catalog`, `/v2/<name>/tags/list`): at most `max` of them, and whether there
 /// were more. `field` is the JSON key holding the names.
-async fn list_names(client: &reqwest::Client, base_url: &str, first_path: String, field: &str, max: usize, credentials: Option<&Credentials>, what: &str) -> Result<(Vec<String>, bool), RegistryError> {
+async fn list_names(client: &reqwest::Client, base_url: &str, first_path: String, field: &str, max: usize, access: Access<'_>, scope: &str, what: &str) -> Result<(Vec<String>, bool), RegistryError> {
     let mut names: Vec<String> = Vec::new();
     let mut path = Some(first_path);
     while let Some(current) = path {
-        let mut request = client.get(format!("{}{current}", base_url.trim_end_matches('/')));
-        if let Some(credentials) = credentials {
-            request = request.basic_auth(&credentials.username, Some(&credentials.password));
-        }
-        let response = request.send().await.map_err(|e| RegistryError::Unreachable(format!("registry {base_url} did not answer: {}", e.without_url())))?;
+        let response = fetch(client, base_url, &format!("{}{current}", base_url.trim_end_matches('/')), false, access, scope).await?;
         match response.status().as_u16() {
             200 => {}
             404 => return Err(RegistryError::NotFound(format!("registry {base_url} does not serve {what}"))),
-            401 | 403 => return Err(auth_error(base_url, response.headers(), credentials)),
+            401 | 403 => return Err(auth_error(base_url, access.credentials)),
             other => return Err(RegistryError::Other(format!("registry {base_url} answered {other} to the request for {what}"))),
         }
         let next = next_page(response.headers());
@@ -154,13 +249,13 @@ async fn list_names(client: &reqwest::Client, base_url: &str, first_path: String
 
 /// The repositories of a registry through its catalog API (`GET /v2/_catalog`), paged. A registry that does not serve it (GHCR, Docker Hub,
 /// part of Harbor/ECR) answers 404 or refuses: the message then says to list repository names by hand instead.
-pub async fn list_repositories(client: &reqwest::Client, base_url: &str, credentials: Option<&Credentials>, max: usize) -> Result<(Vec<String>, bool), RegistryError> {
-    list_names(client, base_url, "/v2/_catalog?n=100".to_owned(), "repositories", max, credentials, "its repository catalog (set use_catalog_api to false and list repository names)").await
+pub async fn list_repositories(client: &reqwest::Client, base_url: &str, access: Access<'_>, max: usize) -> Result<(Vec<String>, bool), RegistryError> {
+    list_names(client, base_url, "/v2/_catalog?n=100".to_owned(), "repositories", max, access, "registry:catalog:*", "its repository catalog (set use_catalog_api to false and list repository names)").await
 }
 
 /// The tags of one repository (`GET /v2/<name>/tags/list`), paged.
-pub async fn list_tags(client: &reqwest::Client, base_url: &str, repository: &str, credentials: Option<&Credentials>, max: usize) -> Result<(Vec<String>, bool), RegistryError> {
-    list_names(client, base_url, format!("/v2/{repository}/tags/list?n=100"), "tags", max, credentials, &format!("the tags of {repository}")).await
+pub async fn list_tags(client: &reqwest::Client, base_url: &str, repository: &str, access: Access<'_>, max: usize) -> Result<(Vec<String>, bool), RegistryError> {
+    list_names(client, base_url, format!("/v2/{repository}/tags/list?n=100"), "tags", max, access, &format!("repository:{repository}:pull"), &format!("the tags of {repository}")).await
 }
 
 /// `agents/*`-style names: `*` is any part of the name, everything else is itself.
@@ -203,6 +298,149 @@ mod tests {
         assert_eq!(parse_reference("harbor.corp/agents/rust:1.98"), None, "no digest");
         assert_eq!(parse_reference(&format!("rust@{digest}")), None, "no host");
     }
+
+    use super::test_registry::{TestRegistry, PASSWORD, USER};
+    use super::token_service::{Mode, TokenIssuer, TokenService};
+
+    fn login(basic: bool, url: String, field: &str) -> TokenLogin {
+        TokenLogin { basic, url, field: field.to_owned() }
+    }
+
+    fn credentials(password: &str) -> Credentials {
+        Credentials { username: USER.to_owned(), password: password.to_owned() }
+    }
+
+    /// A registry that asks for tokens, with its token service beside it (the registry names that service as its realm too).
+    async fn token_registry(required: Option<(&str, &str)>, field: &str) -> (TestRegistry, TokenService, String) {
+        let issuer = TokenIssuer::new();
+        let service = TokenService::start(&issuer, required, field).await;
+        let registry = TestRegistry::start_with_tokens(&issuer, &service.url()).await;
+        let digest = registry.push_image("agents/node", Some("1.0"), "payload", false).await;
+        (registry, service, digest)
+    }
+
+    /// REQ-ARI-009: a registry that asks for a token is read with the token of the service its settings name -- the manifest, the catalog and
+    /// the tags -- and the token is asked for again on every call.
+    #[tokio::test]
+    async fn a_registry_that_asks_for_a_token_is_read_with_a_token_from_the_service_in_its_settings() {
+        let (registry, service, digest) = token_registry(Some((USER, PASSWORD)), "token").await;
+        let client = client();
+        let creds = credentials(PASSWORD);
+        let login = login(true, service.url(), "token");
+        let access = Access { credentials: Some(&creds), login: Some(&login) };
+
+        let held = head_manifest(&client, &registry.url(), "agents/node", &digest, access).await.expect("the manifest is read with a token");
+        assert_eq!(held, digest);
+        let (repositories, _) = list_repositories(&client, &registry.url(), access, 50).await.expect("the catalog is read with a token");
+        assert!(repositories.contains(&"agents/node".to_owned()), "{repositories:?}");
+        let (tags, _) = list_tags(&client, &registry.url(), "agents/node", access, 50).await.expect("the tags are read with a token");
+        assert_eq!(tags, vec!["1.0".to_owned()]);
+
+        let hits = service.hits();
+        assert_eq!(hits.len(), 3, "one token per call, none kept between calls: {hits:?}");
+        assert!(hits.iter().all(|hit| hit.basic.as_deref() == Some(format!("{USER}:{PASSWORD}").as_str())), "a basic login sends the credentials of the registry");
+        assert_eq!(hits[0].scopes, vec!["repository:agents/node:pull".to_owned()], "the scope of the challenge is asked for");
+        assert_eq!(hits[1].scopes, vec!["registry:catalog:*".to_owned()]);
+    }
+
+    /// An anonymous login sends no credentials, and a scope already in the address is the one asked for (not asked twice).
+    #[tokio::test]
+    async fn an_anonymous_login_sends_no_credentials_and_keeps_the_scope_of_the_address() {
+        let (registry, service, digest) = token_registry(None, "access_token").await;
+        let client = client();
+        let creds = credentials(PASSWORD);
+
+        let plain = login(false, service.url(), "access_token");
+        let access = Access { credentials: Some(&creds), login: Some(&plain) };
+        head_manifest(&client, &registry.url(), "agents/node", &digest, access).await.expect("an anonymous token reads a public repository");
+        let hits = service.hits();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].basic, None, "anonymous means no Authorization header, even when the registry has a secret");
+
+        let with_scope = login(false, format!("{}?service=test-registry&scope=repository:agents/node:pull", service.url()), "access_token");
+        head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: None, login: Some(&with_scope) }).await.unwrap();
+        assert_eq!(service.hits()[1].scopes, vec!["repository:agents/node:pull".to_owned()], "the scope of the address is not added a second time");
+    }
+
+    /// Each way the token path fails says its own reason, and none of them says a password or a token.
+    #[tokio::test]
+    async fn each_failure_of_the_token_path_has_its_own_reason_and_leaks_no_secret() {
+        let (registry, service, digest) = token_registry(Some((USER, PASSWORD)), "token").await;
+        let client = client();
+        let wrong = credentials("not-the-password");
+        let right = credentials(PASSWORD);
+        let good = login(true, service.url(), "token");
+        let base = registry.url();
+        let run = |creds: &Credentials, login: &TokenLogin| {
+            let (client, base, digest) = (client.clone(), base.clone(), digest.clone());
+            let (creds, login) = (creds.clone(), login.clone());
+            async move { head_manifest(&client, &base, "agents/node", &digest, Access { credentials: Some(&creds), login: Some(&login) }).await }
+        };
+
+        // The token service refuses the password.
+        let refused = run(&wrong, &good).await.unwrap_err();
+        assert!(matches!(refused, RegistryError::Unauthorized(_)), "{refused:?}");
+        assert!(refused.to_string().contains("token service") && refused.to_string().contains("rejected the credentials"), "{refused}");
+
+        // The token service is not there.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = format!("http://127.0.0.1:{}/token", closed.local_addr().unwrap().port());
+        drop(closed);
+        let unreachable = run(&right, &login(true, gone, "token")).await.unwrap_err();
+        assert!(matches!(unreachable, RegistryError::Unreachable(_)), "{unreachable:?}");
+        assert!(unreachable.to_string().contains("token service 127.0.0.1"), "{unreachable}");
+
+        // The answer has no such field.
+        let no_field = run(&right, &login(true, service.url(), "access_token")).await.unwrap_err();
+        assert!(matches!(no_field, RegistryError::Other(_)), "{no_field:?}");
+        assert!(no_field.to_string().contains("access_token"), "the message names the field that is missing: {no_field}");
+
+        // The service forbids it outright.
+        service.set_mode(Mode::Refuse);
+        let forbidden = run(&right, &good).await.unwrap_err();
+        assert!(matches!(forbidden, RegistryError::Unauthorized(_)) && forbidden.to_string().contains("token service"), "{forbidden:?}");
+
+        // A token without the scope: the registry refuses it, and the platform asks for a token once, not again.
+        service.set_mode(Mode::NoAccess);
+        let before = service.hits().len();
+        let no_scope = run(&right, &good).await.unwrap_err();
+        assert!(matches!(no_scope, RegistryError::Unauthorized(_)), "{no_scope:?}");
+        assert!(no_scope.to_string().contains("did not accept the token"), "{no_scope}");
+        assert_eq!(service.hits().len() - before, 1, "one try to get a token per request, no loop");
+
+        // A registry that asks for a token and has no address for it in its settings: the message says what to set, and no service is called.
+        service.set_mode(Mode::Issue);
+        let before = service.hits().len();
+        let none = head_manifest(&client, &base, "agents/node", &digest, Access { credentials: Some(&right), login: None }).await.unwrap_err();
+        assert!(matches!(none, RegistryError::TokenAuthUnsupported(_)), "{none:?}");
+        assert!(none.to_string().contains("set login_type and login_url"), "{none}");
+        assert_eq!(service.hits().len(), before);
+
+        let issued: Vec<String> = service.hits().into_iter().filter_map(|hit| hit.issued).collect();
+        assert!(!issued.is_empty());
+        for text in [&refused, &unreachable, &no_field, &forbidden, &no_scope, &none].map(ToString::to_string) {
+            assert!(!text.contains(PASSWORD) && !text.contains("not-the-password"), "a password in an error: {text}");
+            assert!(issued.iter().all(|token| !text.contains(token.as_str())), "a token in an error: {text}");
+        }
+    }
+
+    /// The address of the token service comes from the settings of the registry, never from the answer of the registry: a registry that
+    /// names another service in its challenge does not get the password sent there.
+    #[tokio::test]
+    async fn the_token_service_named_by_the_registry_is_never_called() {
+        let issuer = TokenIssuer::new();
+        let decoy = TokenService::start(&issuer, None, "token").await;
+        let real = TokenService::start(&issuer, Some((USER, PASSWORD)), "token").await;
+        let registry = TestRegistry::start_with_tokens(&issuer, &decoy.url()).await;
+        let digest = registry.push_image("agents/node", None, "payload", false).await;
+        let creds = credentials(PASSWORD);
+        let settings = login(true, real.url(), "token");
+        let before = decoy.hits().len();
+
+        head_manifest(&client(), &registry.url(), "agents/node", &digest, Access { credentials: Some(&creds), login: Some(&settings) }).await.expect("the service in the settings gives the token");
+        assert_eq!(real.hits().len(), 1);
+        assert_eq!(decoy.hits().len(), before, "the service the registry named got no request: {:?}", decoy.hits());
+    }
 }
 
 /// A real `distribution` registry in a container, for tests that must not talk to a stub that answers 200 to everything
@@ -223,6 +461,8 @@ pub(crate) mod test_registry {
         name: String,
         pub(crate) port: u16,
         _auth_dir: Option<tempfile::TempDir>,
+        /// Set for a registry that asks for tokens: pushing goes through a token minted here.
+        issuer: Option<std::sync::Arc<super::token_service::TokenIssuer>>,
     }
 
     impl Drop for TestRegistry {
@@ -234,23 +474,50 @@ pub(crate) mod test_registry {
     impl TestRegistry {
         /// Starts a registry on a free local port; with `password` it asks for [`USER`]/[`PASSWORD`].
         pub(crate) async fn start(password: bool) -> Self {
-            let name = format!("egp-test-registry-{}", uuid::Uuid::new_v4().simple());
             let auth_dir = password.then(|| {
                 let dir = tempfile::tempdir().unwrap();
                 std::fs::write(dir.path().join("htpasswd"), HTPASSWD).unwrap();
                 dir
             });
+            let auth_args: Vec<String> = if auth_dir.is_some() {
+                ["-e", "REGISTRY_AUTH=htpasswd", "-e", "REGISTRY_AUTH_HTPASSWD_REALM=test", "-e", "REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd"].map(str::to_owned).to_vec()
+            } else {
+                Vec::new()
+            };
+            Self::launch(auth_dir, auth_args, None).await
+        }
+
+        /// Starts a registry that asks for a token signed by `issuer` and names `realm` as the place to get it. `realm` is only what the
+        /// registry says in its challenge: the tests point it at a service the platform must not call.
+        pub(crate) async fn start_with_tokens(issuer: &std::sync::Arc<super::token_service::TokenIssuer>, realm: &str) -> Self {
+            let args = [
+                "-e", "REGISTRY_AUTH=token",
+                "-e", &format!("REGISTRY_AUTH_TOKEN_REALM={realm}"),
+                "-e", &format!("REGISTRY_AUTH_TOKEN_SERVICE={}", super::token_service::SERVICE),
+                "-e", &format!("REGISTRY_AUTH_TOKEN_ISSUER={}", super::token_service::ISSUER),
+                "-e", "REGISTRY_AUTH_TOKEN_ROOTCERTBUNDLE=/auth/cert.pem",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            Self::launch(None, args, Some(issuer.clone())).await
+        }
+
+        async fn launch(auth_dir: Option<tempfile::TempDir>, auth_args: Vec<String>, issuer: Option<std::sync::Arc<super::token_service::TokenIssuer>>) -> Self {
+            let name = format!("egp-test-registry-{}", uuid::Uuid::new_v4().simple());
             let mut run = Command::new("podman");
             run.args(["run", "-d", "--rm", "--name", &name, "-p", "127.0.0.1::5000", "-e", "REGISTRY_STORAGE_DELETE_ENABLED=true"]);
             if let Some(dir) = &auth_dir {
-                run.args(["-v", &format!("{}:/auth:Z", dir.path().display())])
-                    .args(["-e", "REGISTRY_AUTH=htpasswd", "-e", "REGISTRY_AUTH_HTPASSWD_REALM=test", "-e", "REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd"]);
+                run.args(["-v", &format!("{}:/auth:Z", dir.path().display())]);
             }
+            if let Some(issuer) = &issuer {
+                run.args(["-v", &format!("{}:/auth:Z", issuer.dir().display())]);
+            }
+            run.args(&auth_args);
             let started = run.arg("docker.io/library/registry:2").output().expect("podman is needed for registry tests");
             assert!(started.status.success(), "podman run registry:2 failed: {}", String::from_utf8_lossy(&started.stderr));
             let mapped = Command::new("podman").args(["port", &name, "5000"]).output().unwrap();
             let port: u16 = String::from_utf8_lossy(&mapped.stdout).lines().next().and_then(|line| line.rsplit(':').next()).and_then(|port| port.trim().parse().ok()).expect("the registry's mapped port");
-            let registry = Self { name, port, _auth_dir: auth_dir };
+            let registry = Self { name, port, _auth_dir: auth_dir, issuer };
             let client = reqwest::Client::new();
             for _ in 0..50 {
                 if client.get(format!("{}/v2/", registry.url())).send().await.is_ok() {
@@ -274,7 +541,12 @@ pub(crate) mod test_registry {
         /// returns the manifest's digest. Different payloads make different digests.
         pub(crate) async fn push_image(&self, repository: &str, tag: Option<&str>, payload: &str, password: bool) -> String {
             let client = reqwest::Client::new();
-            let auth = |request: reqwest::RequestBuilder| if password { request.basic_auth(USER, Some(PASSWORD)) } else { request };
+            let bearer = self.issuer.as_ref().map(|issuer| issuer.mint(&[serde_json::json!({"type": "repository", "name": repository, "actions": ["pull", "push"]})]));
+            let auth = |request: reqwest::RequestBuilder| match &bearer {
+                Some(token) => request.bearer_auth(token),
+                None if password => request.basic_auth(USER, Some(PASSWORD)),
+                None => request,
+            };
             let config = b"{}".to_vec();
             let layer = payload.as_bytes().to_vec();
             for blob in [&config, &layer] {
@@ -316,5 +588,211 @@ pub(crate) mod test_registry {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+/// A token service for the tests: the real thing a `distribution` registry with `REGISTRY_AUTH=token` trusts (a JWT signed with a key whose
+/// certificate the registry holds), and a strict one -- it answers `401` to a wrong password, and keeps a record of every request so a test
+/// can say who was asked and who was not.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub(crate) mod token_service {
+    use base64::Engine;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) const SERVICE: &str = "test-registry";
+    pub(crate) const ISSUER: &str = "test-issuer";
+
+    /// The key and certificate the registry trusts, made with `openssl`.
+    pub(crate) struct TokenIssuer {
+        dir: tempfile::TempDir,
+        kid: String,
+    }
+
+    impl TokenIssuer {
+        pub(crate) fn new() -> Arc<Self> {
+            let dir = tempfile::tempdir().unwrap();
+            let (key, cert) = (dir.path().join("key.pem"), dir.path().join("cert.pem"));
+            let made = Command::new("openssl")
+                .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=test-issuer", "-keyout"])
+                .arg(&key)
+                .arg("-out")
+                .arg(&cert)
+                .output()
+                .expect("openssl is needed for token registry tests");
+            assert!(made.status.success(), "openssl req: {}", String::from_utf8_lossy(&made.stderr));
+            // The key id `distribution` looks the certificate up by (libtrust): the first 30 bytes of the SHA-256 of the DER public key, in base32,
+            // in groups of four joined by colons.
+            let public = Command::new("sh")
+                .arg("-c")
+                .arg(format!("openssl x509 -in {} -pubkey -noout | openssl pkey -pubin -outform DER", cert.display()))
+                .output()
+                .unwrap();
+            assert!(public.status.success(), "openssl pkey: {}", String::from_utf8_lossy(&public.stderr));
+            let hash = <sha2::Sha256 as sha2::Digest>::digest(&public.stdout);
+            let kid = base32(&hash[..30]).as_bytes().chunks(4).map(|group| std::str::from_utf8(group).unwrap()).collect::<Vec<_>>().join(":");
+            Arc::new(Self { dir, kid })
+        }
+
+        pub(crate) fn dir(&self) -> &std::path::Path {
+            self.dir.path()
+        }
+
+        /// A token for `access` (`{"type","name","actions"}` entries), valid for an hour.
+        pub(crate) fn mint(&self, access: &[serde_json::Value]) -> String {
+            let url = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+            let now = chrono::Utc::now().timestamp();
+            let header = serde_json::json!({"typ": "JWT", "alg": "RS256", "kid": self.kid});
+            let claims = serde_json::json!({"iss": ISSUER, "sub": "", "aud": SERVICE, "exp": now + 3600, "nbf": now - 60, "iat": now - 60, "jti": uuid::Uuid::new_v4().to_string(), "access": access});
+            let signing_input = format!("{}.{}", url(header.to_string().as_bytes()), url(claims.to_string().as_bytes()));
+            let mut child = Command::new("openssl")
+                .args(["dgst", "-sha256", "-sign"])
+                .arg(self.dir.path().join("key.pem"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(signing_input.as_bytes()).unwrap();
+            let signature = child.wait_with_output().unwrap();
+            assert!(signature.status.success(), "openssl dgst failed");
+            format!("{signing_input}.{}", url(&signature.stdout))
+        }
+    }
+
+    fn base32(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let (mut out, mut buffer, mut bits) = (String::new(), 0u32, 0u32);
+        for byte in bytes {
+            buffer = (buffer << 8) | u32::from(*byte);
+            bits += 8;
+            while bits >= 5 {
+                out.push(char::from(ALPHABET[((buffer >> (bits - 5)) & 31) as usize]));
+                bits -= 5;
+            }
+        }
+        if bits > 0 {
+            out.push(char::from(ALPHABET[((buffer << (5 - bits)) & 31) as usize]));
+        }
+        out
+    }
+
+    /// What the service does with a request that passed the password check.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Mode {
+        /// A token for the scope asked.
+        Issue,
+        /// A token that grants nothing (the registry refuses it).
+        NoAccess,
+        /// `403`, as for a user with no right to the repository.
+        Refuse,
+    }
+
+    /// One request the service received.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Hit {
+        pub(crate) scopes: Vec<String>,
+        pub(crate) basic: Option<String>,
+        /// The token it answered with, if it answered with one.
+        pub(crate) issued: Option<String>,
+    }
+
+    struct Shared {
+        issuer: Arc<TokenIssuer>,
+        /// `Some((user, password))`: a request without them is `401`.
+        required: Option<(String, String)>,
+        field: String,
+        mode: Mutex<Mode>,
+        hits: Mutex<Vec<Hit>>,
+    }
+
+    pub(crate) struct TokenService {
+        port: u16,
+        shared: Arc<Shared>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TokenService {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl TokenService {
+        /// Starts the service on a free port; with `required` it wants that user and password, and puts the token in `field` of its answer.
+        pub(crate) async fn start(issuer: &Arc<TokenIssuer>, required: Option<(&str, &str)>, field: &str) -> Self {
+            let shared = Arc::new(Shared {
+                issuer: issuer.clone(),
+                required: required.map(|(user, password)| (user.to_owned(), password.to_owned())),
+                field: field.to_owned(),
+                mode: Mutex::new(Mode::Issue),
+                hits: Mutex::new(Vec::new()),
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let app = axum::Router::new().route("/token", axum::routing::get(handle)).with_state(shared.clone());
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self { port, shared, task }
+        }
+
+        pub(crate) fn url(&self) -> String {
+            format!("http://127.0.0.1:{}/token", self.port)
+        }
+
+        pub(crate) fn set_mode(&self, mode: Mode) {
+            *self.shared.mode.lock().unwrap() = mode;
+        }
+
+        pub(crate) fn hits(&self) -> Vec<Hit> {
+            self.shared.hits.lock().unwrap().clone()
+        }
+    }
+
+    async fn handle(
+        axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
+        axum::extract::Query(query): axum::extract::Query<Vec<(String, String)>>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let scopes: Vec<String> = query.iter().filter(|(name, _)| name == "scope").map(|(_, value)| value.clone()).collect();
+        let basic = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Basic "))
+            .and_then(|encoded| base64::engine::general_purpose::STANDARD.decode(encoded).ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let mut hit = Hit { scopes: scopes.clone(), basic: basic.clone(), issued: None };
+        let allowed = match &shared.required {
+            Some((user, password)) => basic.as_deref() == Some(format!("{user}:{password}").as_str()),
+            None => true,
+        };
+        let mode = *shared.mode.lock().unwrap();
+        let response = if !allowed {
+            axum::http::StatusCode::UNAUTHORIZED.into_response()
+        } else if mode == Mode::Refuse {
+            axum::http::StatusCode::FORBIDDEN.into_response()
+        } else {
+            let access: Vec<serde_json::Value> = if mode == Mode::NoAccess {
+                Vec::new()
+            } else {
+                scopes
+                    .iter()
+                    .flat_map(|scope| scope.split(' '))
+                    .filter_map(|scope| {
+                        let mut parts = scope.splitn(3, ':');
+                        let (kind, name, actions) = (parts.next()?, parts.next()?, parts.next()?);
+                        Some(serde_json::json!({"type": kind, "name": name, "actions": actions.split(',').collect::<Vec<_>>()}))
+                    })
+                    .collect()
+            };
+            let token = shared.issuer.mint(&access);
+            hit.issued = Some(token.clone());
+            axum::Json(serde_json::json!({ shared.field.as_str(): token, "expires_in": 300 })).into_response()
+        };
+        shared.hits.lock().unwrap().push(hit);
+        response
     }
 }

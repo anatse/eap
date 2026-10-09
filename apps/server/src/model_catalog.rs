@@ -982,8 +982,10 @@ pub(crate) async fn verified_image_body(state: &AppState, org_id: Uuid, body: &V
     let reference = body.get("reference").and_then(Value::as_str).unwrap_or_default();
     let parsed = crate::oci_registry::parse_reference(reference).ok_or_else(|| error_response(Error::InvalidInput(format!("image reference {reference:?} is not <host>/<repository>@sha256:<digest>"))))?;
     let credentials = registry_credentials(state, org_id, slug, &registry.body).await?;
+    let login = crate::oci_registry::TokenLogin::from_registry_body(&registry.body);
+    let access = crate::oci_registry::Access { credentials: credentials.as_ref(), login: login.as_ref() };
     let base_url = registry.body.get("url").and_then(Value::as_str).unwrap_or_default();
-    let held = crate::oci_registry::head_manifest(&crate::oci_registry::client(), base_url, &parsed.repository, &parsed.digest, credentials.as_ref())
+    let held = crate::oci_registry::head_manifest(&crate::oci_registry::client(), base_url, &parsed.repository, &parsed.digest, access)
         .await
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response())?;
     let mut verified = body.clone();
@@ -1042,6 +1044,8 @@ pub async fn discover_images(State(state): State<AppState>, headers: HeaderMap, 
     let body = &registry.body;
     let base_url = body.get("url").and_then(Value::as_str).unwrap_or_default();
     let credentials = registry_credentials(&state, registry.org_id, &registry.slug, body).await?;
+    let login = crate::oci_registry::TokenLogin::from_registry_body(body);
+    let access = crate::oci_registry::Access { credentials: credentials.as_ref(), login: login.as_ref() };
     let discovery = body.get("discovery").cloned().unwrap_or(Value::Null);
     let patterns: Vec<String> = discovery.get("repositories").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     let use_catalog = discovery.get("use_catalog_api").and_then(Value::as_bool).unwrap_or(true);
@@ -1055,7 +1059,7 @@ pub async fn discover_images(State(state): State<AppState>, headers: HeaderMap, 
 
     let mut truncated = false;
     let (source, mut names) = if use_catalog {
-        let (scanned, scan_cut) = crate::oci_registry::list_repositories(&client, base_url, credentials.as_ref(), CATALOG_SCAN_LIMIT).await.map_err(unprocessable)?;
+        let (scanned, scan_cut) = crate::oci_registry::list_repositories(&client, base_url, access, CATALOG_SCAN_LIMIT).await.map_err(unprocessable)?;
         truncated |= scan_cut;
         let wanted: Vec<String> = scanned.into_iter().filter(|name| patterns.is_empty() || patterns.iter().any(|pattern| crate::oci_registry::repository_matches(pattern, name))).collect();
         ("catalog", wanted)
@@ -1071,7 +1075,7 @@ pub async fn discover_images(State(state): State<AppState>, headers: HeaderMap, 
     }
     let mut repositories = Vec::new();
     for name in names {
-        match crate::oci_registry::list_tags(&client, base_url, &name, credentials.as_ref(), limits.max_tags_per_repository).await {
+        match crate::oci_registry::list_tags(&client, base_url, &name, access, limits.max_tags_per_repository).await {
             Ok((tags, tags_cut)) => {
                 let tags: Vec<String> = tags.into_iter().filter(|tag| tag_filter.as_ref().is_none_or(|filter| filter.is_match(tag))).collect();
                 truncated |= tags_cut;
@@ -1119,7 +1123,9 @@ pub async fn register_image(State(state): State<AppState>, headers: HeaderMap, P
     let base_url = registry.body.get("url").and_then(Value::as_str).unwrap_or_default();
     let host = metadata::model_catalog::registry_host(base_url).map_err(error_response)?;
     let credentials = registry_credentials(&state, org_id, &registry.slug, &registry.body).await?;
-    let digest = crate::oci_registry::head_manifest(&crate::oci_registry::client(), base_url, &request.repository, &request.tag, credentials.as_ref())
+    let login = crate::oci_registry::TokenLogin::from_registry_body(&registry.body);
+    let access = crate::oci_registry::Access { credentials: credentials.as_ref(), login: login.as_ref() };
+    let digest = crate::oci_registry::head_manifest(&crate::oci_registry::client(), base_url, &request.repository, &request.tag, access)
         .await
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response())?;
     let body = serde_json::json!({
