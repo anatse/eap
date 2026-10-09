@@ -30,7 +30,7 @@
 
 use super::{
     worker_mode_for, AgentExecutionAdapter, AgentExecutionCancellation, AgentExecutionReference,
-    ManagedCreateRequest, ManagedWorkerConfig, ResumedAgentRun,
+    ManagedCreateRequest, ManagedWorkerConfig, PlatformTaskClient, ResumedAgentRun,
 };
 use agent_controller_core::{JobPhase, ManagedJobSpec, ModelDeployment, ObservedJob};
 use reqwest::{Client, StatusCode, Url};
@@ -379,6 +379,8 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
         spec: &ManagedJobSpec,
         recovery: &ResumedAgentRun,
         worker_platform_base_url: &str,
+        // A Jenkins build runs no image of the catalog, so there is no registry to pull from.
+        _platform: &PlatformTaskClient,
     ) -> anyhow::Result<()> {
         if worker_platform_base_url.trim().is_empty() {
             anyhow::bail!("worker-visible platform base URL is empty");
@@ -739,6 +741,10 @@ pipeline {
         }
     }
 
+    fn unused_platform() -> PlatformTaskClient {
+        PlatformTaskClient::new("http://platform.invalid", "unused").unwrap()
+    }
+
     fn recovery(operation_key_suffix: &str, grant_token: &str) -> (ManagedJobSpec, ResumedAgentRun) {
         // The operation key must be unique per test invocation, not just per test case: it is also the
         // seed of the Jenkins credential id, and a leftover credential from an earlier (e.g. failed) run
@@ -761,6 +767,8 @@ pipeline {
             task_id: "task-live".into(),
             repository_change_id: "change-live".into(),
             task_prompt: "n/a".into(),
+            profile_id: None,
+            profile_version: None,
             checkpoint_id: "checkpoint-live".into(),
             fencing_epoch: 1,
             grant_token: grant_token.into(),
@@ -786,18 +794,18 @@ pipeline {
         let (spec, recovery) = recovery("dedup", "secret-grant-value-dedup");
 
         // First call: nothing exists yet, so this is a real first submit.
-        adapter.submit_recovery(&spec, &recovery, &base_url).await.expect("first submit_recovery");
+        adapter.submit_recovery(&spec, &recovery, &base_url, &unused_platform()).await.expect("first submit_recovery");
         assert_eq!(count_matching(&adapter, &spec.operation_key).await, 1, "exactly one queue/build entry after the first submit");
 
         // Simulates the lost-response case: the caller never learned the first call succeeded and
         // retries with the same durable spec/recovery before the build has left the queue.
-        adapter.submit_recovery(&spec, &recovery, &base_url).await.expect("submit_recovery retried after a lost response");
+        adapter.submit_recovery(&spec, &recovery, &base_url, &unused_platform()).await.expect("submit_recovery retried after a lost response");
         assert_eq!(count_matching(&adapter, &spec.operation_key).await, 1, "a lost-response retry must not create a second build");
 
         // Simulates a controller restart reconciling the same recovery once more, after the build has
         // had time to actually start.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        adapter.submit_recovery(&spec, &recovery, &base_url).await.expect("submit_recovery after simulated restart");
+        adapter.submit_recovery(&spec, &recovery, &base_url, &unused_platform()).await.expect("submit_recovery after simulated restart");
         assert_eq!(count_matching(&adapter, &spec.operation_key).await, 1, "a restart reconciliation must not create a second build");
 
         let observed = wait_until_terminal(&adapter, &spec.operation_key, 60).await;
@@ -815,7 +823,7 @@ pipeline {
         let adapter = JenkinsAgentExecutionAdapter::new(reqwest::Client::new(), base_url.clone(), job, None).unwrap();
         let (spec, recovery) = recovery("cancel", "secret-grant-value-cancel");
 
-        adapter.submit_recovery(&spec, &recovery, &base_url).await.expect("submit_recovery for cancel test");
+        adapter.submit_recovery(&spec, &recovery, &base_url, &unused_platform()).await.expect("submit_recovery for cancel test");
 
         // Cancelling a still-queued item is a legitimately immediate Confirmed (there is no running
         // process to wait for); the property under test -- "cancel waits for the stop" -- only shows up

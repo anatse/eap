@@ -31,3 +31,5 @@ uuid = { version = "1", features = ["v4", "serde"] }
 [dev-dependencies]
 # The worker's failure classes are checked against the list the platform accepts, not a copy of it.
 metadata = { path = "../../crates/metadata" }
+# The in-memory Kubernetes API of the recovery tests is reached by a kube client, which needs a process-level TLS provider even for http.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
