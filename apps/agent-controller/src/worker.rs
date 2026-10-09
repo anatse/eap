@@ -624,10 +624,31 @@ impl std::fmt::Display for ModelHttpError {
 
 impl std::error::Error for ModelHttpError {}
 
+/// Marks a connection failure at the model boundary, without treating a failed platform call as a provider outage.
+#[derive(Debug)]
+struct ModelConnectionError(reqwest::Error);
+
+impl std::fmt::Display for ModelConnectionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "model request connection failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for ModelConnectionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
+}
+
 /// The attempt could not get an answer from its provider: no credits (`402`), a timeout or a rate limit (`408`,
 /// `429`), a server error (`5xx`), or a request that went silent twice. Not `400` (the request was the worker's:
 /// too long, malformed) and not `401`/`403` (the key or the deployment is misconfigured; waiting does not mend it).
 fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
+    if error.chain().any(|cause| cause.is::<ModelConnectionError>()) {
+        return Some(AttemptFailure::new(
+            "provider_unavailable",
+            "provider_unavailable: the model connection failed".to_owned(),
+            json!({ "status": null, "message": "connection failed" }),
+        ));
+    }
     if let Some(budget) = error.chain().find_map(|cause| cause.downcast_ref::<DeploymentBudgetUnavailable>()) {
         let retry_after_seconds = budget.retry_at.as_deref()
             .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
@@ -716,6 +737,11 @@ impl OpenAiCompatibleAdapter {
             .json(&request)
             .send()
             .await
+            .map_err(|error| if error.is_connect() {
+                anyhow::Error::new(ModelConnectionError(error))
+            } else {
+                anyhow::Error::new(error)
+            })
             .context("send OpenAI-compatible chat request")?;
         let status = response.status();
         if !status.is_success() {

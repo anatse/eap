@@ -12377,7 +12377,12 @@ impl AgentGateway {
         }
         // A proposal run that ends without a proposal says so in the conversation it wrote for: a person
         // who saw "the agent started" must not be left with silence (`agent-authored-proposal`).
+        // A temporary provider failure leaves the task and its claim for the existing managed retry chain.
+        let waits_for_provider = next == AgentRunStatus::Failed
+            && params.outcome.as_deref() == Some("failed")
+            && params.failure.as_ref().is_some_and(|failure| failure.class == "provider_unavailable");
         if matches!(next, AgentRunStatus::Failed | AgentRunStatus::TimedOut)
+            && !waits_for_provider
             && let Some(task_id) = run.agent_task_id
         {
             match sqlx::query_scalar::<_, Uuid>("SELECT session_id FROM conversation_proposal_request WHERE agent_task_id = $1").bind(task_id).fetch_optional(&self.db_pool).await {

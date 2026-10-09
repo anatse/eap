@@ -7175,6 +7175,56 @@ rules:
         mcp_call_tool(&fixture.app, &session_id, Some(&fixture.grant), tool, arguments).await
     }
 
+    #[tokio::test]
+    async fn a_proposal_provider_failure_keeps_its_task_for_one_delayed_retry() {
+        let fixture = with_a_run_carrying_the_proposal_request(proposal_fixture(true).await).await;
+        let task_id: Uuid = sqlx::query_scalar("SELECT agent_task_id FROM agent_run WHERE id = $1")
+            .bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
+        let started = call_as_run(&fixture, "transition_agent_run", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "run_id": fixture.run_id, "status": "running"
+        })).await;
+        assert_eq!(output(&started)["status"], "running");
+        let failed = call_as_run(&fixture, "transition_agent_run", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "run_id": fixture.run_id, "status": "failed", "outcome": "failed",
+            "summary": "provider temporarily unavailable", "failure": {"class": "provider_unavailable", "data": {"status": 503, "retry_after_seconds": 120, "limit_source": "provider_header"}}
+        })).await;
+        assert_eq!(output(&failed)["status"], "failed");
+        let status: String = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1")
+            .bind(task_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(status, "in_progress", "a temporary provider error must not cancel the proposal request");
+        let failed_events: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_event WHERE session_id = $1 AND payload->>'action' = 'proposal_failed'")
+            .bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(failed_events, 0, "a waiting attempt is not a permanently failed proposal");
+
+        let intent_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO managed_job_intent (id, repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, attempt, run_id, state, selection_explanation) VALUES ($1, $2, $3, $4, $4, 'propose-test', 1, 1, $5, 'job_created', '{}')")
+            .bind(intent_id).bind(fixture.repo_id.as_uuid()).bind(task_id).bind(format!("propose-retry-{intent_id}"))
+            .bind(fixture.run_id).execute(&fixture.pool).await.unwrap();
+        let controller_auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(
+            format!("git:{}", fixture.agent_bearer.strip_prefix("Bearer ").unwrap()),
+        ));
+        let reserve = || {
+            let app = fixture.app.clone();
+            let uri = format!("/repos/{}/managed-job-intents/{intent_id}/retry", fixture.repo_id);
+            let bearer = controller_auth.clone();
+            let body = serde_json::json!({"expected_run_id": fixture.run_id, "max_attempts": 1, "escalation_depth": 0, "provider_retry_delay_seconds": 30, "max_model_limit_wait_seconds": 3600}).to_string();
+            async move {
+                let response = app.oneshot(Request::post(uri).header("Authorization", bearer).header("Content-Type", "application/json").body(Body::from(body)).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let first = reserve().await;
+        let second = reserve().await;
+        assert_eq!(first["decision"], "retry_reserved", "{first}");
+        assert_eq!(first["retry"]["id"], second["retry"]["id"], "one parent reserves one child");
+        assert_eq!(first["retry"]["profile_attempt"], 1, "provider waiting does not spend an attempt");
+        let waiting: bool = sqlx::query_scalar("SELECT not_before > now() FROM managed_job_retry WHERE parent_run_id = $1")
+            .bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
+        assert!(waiting, "the retry waits instead of making an immediate model request");
+    }
+
     async fn the_run_reads_seed_txt(fixture: &ProposalFixture) {
         let read = call_as_run(fixture, "get_file_content", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "path": "seed.txt" })).await;
         assert!(read["result"]["structuredContent"].is_object(), "{read}");
