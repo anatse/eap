@@ -9643,14 +9643,14 @@ impl AgentGateway {
             .ok_or_else(|| McpError::invalid_request("validation execution is already active or terminal; no duplicate Job was started", None))?;
         let lease_token = lease.lease_token;
         let target_url = validation_target_url(repo_id, &sha);
-        if reservation.created {
-            if let Err(error) = self.check_runs.upsert_check_run(
+        if reservation.created
+            && let Err(error) = self.check_runs.upsert_check_run(
                 repo_id, &sha, check_context, CheckStatus::Queued, None,
                 serde_json::json!({"execution_id": execution_id, "stage": "queued"}),
                 Some(&target_url), &[],
-            ).await {
-                tracing::warn!(%error, %execution_id, "failed to persist queued validation Check Run");
-            }
+            ).await
+        {
+            tracing::warn!(%error, %execution_id, "failed to persist queued validation Check Run");
         }
         if let Err(error) = self.check_runs.upsert_check_run(
             repo_id, &sha, check_context, CheckStatus::InProgress, None,
