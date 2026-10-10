@@ -3370,22 +3370,11 @@ impl AgentGateway {
                         None,
                     )
                 })?;
-                let execution_label = execution_id.simple().to_string();
-                let matches_execution = existing.as_ref().is_some_and(|existing| {
-                    existing.metadata.labels.as_ref()
-                        .and_then(|labels| labels.get("enterprisegitplatform.io/validation-execution"))
-                        .is_some_and(|value| value == &execution_label)
-                        && existing.metadata.annotations.as_ref()
-                            .and_then(|annotations| annotations.get("enterprisegitplatform.io/implementation-sha"))
-                            .is_some_and(|value| value == sha)
-                });
-                if !matches_execution {
-                    return Err(McpError::internal_error(
+                recover_validation_job_after_create_error(existing, execution_id, sha)
+                    .ok_or_else(|| McpError::internal_error(
                         format!("failed to create validation Job and no matching execution Job exists: {create_error}"),
                         None,
-                    ));
-                }
-                existing.expect("matching execution Job was checked above")
+                    ))?
             }
         };
         let job_uid = job_record.metadata.uid;
@@ -4118,6 +4107,22 @@ fn try_acquire_validation_slot(in_flight: &Arc<Mutex<HashMap<String, ()>>>, subj
     }
 }
 
+fn recover_validation_job_after_create_error(
+    existing: Option<k8s_openapi::api::batch::v1::Job>,
+    execution_id: Uuid,
+    sha: &str,
+) -> Option<k8s_openapi::api::batch::v1::Job> {
+    let execution_label = execution_id.simple().to_string();
+    existing.filter(|job| {
+        job.metadata.labels.as_ref()
+            .and_then(|labels| labels.get("enterprisegitplatform.io/validation-execution"))
+            .is_some_and(|value| value == &execution_label)
+            && job.metadata.annotations.as_ref()
+                .and_then(|annotations| annotations.get("enterprisegitplatform.io/implementation-sha"))
+                .is_some_and(|value| value == sha)
+    })
+}
+
 /// NF-6 (`tasks/new_features_plan.md`): a real, pure mapping from
 /// `validate_proposed_change`'s own outcome string (`ValidateProposedChangeOutput::outcome`,
 /// or `"error: {e}"` when the tool call itself failed before a Job could
@@ -4134,6 +4139,32 @@ fn validation_outcome_to_check(outcome: &str) -> (CheckStatus, CheckConclusion) 
         // look, the same real, honest catch-all the tool's own doc
         // already uses for an unrecognized case.
         _ => (CheckStatus::Completed, CheckConclusion::ActionRequired),
+    }
+}
+
+#[cfg(test)]
+mod validation_job_recovery_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn lost_create_response_reuses_matching_job() {
+        let execution_id = Uuid::new_v4();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut existing = k8s_openapi::api::batch::v1::Job::default();
+        existing.metadata.uid = Some("job-uid".into());
+        existing.metadata.labels = Some(BTreeMap::from([(
+            "enterprisegitplatform.io/validation-execution".into(),
+            execution_id.simple().to_string(),
+        )]));
+        existing.metadata.annotations = Some(BTreeMap::from([(
+            "enterprisegitplatform.io/implementation-sha".into(),
+            sha.into(),
+        )]));
+
+        let recovered = recover_validation_job_after_create_error(Some(existing), execution_id, sha)
+            .expect("lost create response should recover the already-created Job");
+        assert_eq!(recovered.metadata.uid.as_deref(), Some("job-uid"));
     }
 }
 
