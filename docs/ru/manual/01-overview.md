@@ -2,7 +2,7 @@
 
 ## Что это
 
-Enterprise Git Platform — платформа хостинга git-репозиториев и совместной
+Agentic Engineering Platform (AEP) — платформа хостинга git-репозиториев и совместной
 разработки, написанная на Rust. Основной API и web-приложение обслуживаются
 сервером `apps/server`; отдельно могут запускаться agent controller/worker,
 инфраструктурные сервисы и временные Kubernetes Jobs:
