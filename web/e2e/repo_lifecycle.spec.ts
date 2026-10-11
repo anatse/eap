@@ -35,7 +35,7 @@ test("creating a repository through the real UI lands on the new repo's tree", a
   await expect(page.getByText(orgName)).toBeVisible();
 
   // --- Populated path: the org now shows up in the picker (action=admin) ---
-  await page.getByRole("link", { name: "Enterprise Git Platform" }).click();
+  await page.getByRole("link", { name: "Agentic Engineering Platform (AEP)" }).click();
   await expect(page).toHaveURL(/\/$/);
   await page.getByRole("button", { name: "New repository" }).click();
   await page.getByPlaceholder("my-project").fill(repoName);
@@ -65,7 +65,7 @@ test("creating a repository through the real UI lands on the new repo's tree", a
   await expect(page.getByTestId("agent-run-budget-high-source")).toContainText("deployment default");
 
   // --- The new repo is now real and shows up back on the repo list ---
-  await page.getByRole("link", { name: "Enterprise Git Platform" }).click();
+  await page.getByRole("link", { name: "Agentic Engineering Platform (AEP)" }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByText(repoName).first()).toBeVisible();
 });
