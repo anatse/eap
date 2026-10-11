@@ -76,7 +76,7 @@ test("importing a repository through the real UI pulls real content and can be d
   }
 
   // --- The real import, driven entirely through the real UI. ---
-  await page.getByRole("link", { name: "Enterprise Git Platform" }).click();
+  await page.getByRole("link", { name: "Agentic Engineering Platform (AEP)" }).click();
   await expect(page).toHaveURL(/\/$/);
   await page.getByRole("button", { name: "Import repository" }).click();
   await page.getByPlaceholder("my-imported-project").fill(importedPath);

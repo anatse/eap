@@ -83,7 +83,7 @@ function App() {
             <div className="mb-2 flex size-12 items-center justify-center rounded-xl bg-primary text-primary-foreground">
               <GitBranch className="size-6" />
             </div>
-            <CardTitle className="text-xl">Enterprise Git Platform</CardTitle>
+            <CardTitle className="text-xl">Agentic Engineering Platform (AEP)</CardTitle>
             <CardDescription>Sign in with your platform account to continue.</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
