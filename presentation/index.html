@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Entegit — среда автономной разработки</title>
+<style>
+  :root {
+    --ink: #14181f;
+    --ink-2: #4a5260;
+    --ink-3: #7b8494;
+    --paper: #ffffff;
+    --wash: #f3f5f8;
+    --line: #dde2ea;
+    --night: #10151d;
+    --night-2: #1b2330;
+    --human: #d9622b;      /* человек */
+    --human-soft: #fbe9df;
+    --agent: #1f7a8c;      /* агент */
+    --agent-soft: #dcf0f3;
+    --platform: #3d4a5c;   /* платформа */
+    --platform-soft: #e6e9ee;
+    --ok: #2f7d4f;
+    --wip: #b07a12;
+    --font: "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b0f15; font-family: var(--font); color: var(--ink); }
+
+  .deck { position: relative; width: 100vw; height: 100vh; overflow: hidden; }
+  .slide {
+    position: absolute; left: 50%; top: 50%;
+    width: 1280px; height: 720px;
+    transform-origin: center center;
+    background: var(--paper);
+    padding: 56px 72px;
+    display: none;
+    flex-direction: column;
+  }
+  .slide.active { display: flex; }
+  .slide.dark { background: var(--night); color: #eef1f5; }
+
+  .kicker { font-size: 14px; letter-spacing: .12em; text-transform: uppercase; color: var(--ink-3); font-weight: 600; margin: 0 0 14px; }
+  .dark .kicker { color: #8e99ab; }
+  h1 { font-size: 54px; line-height: 1.08; margin: 0; font-weight: 700; letter-spacing: -.01em; }
+  h2 { font-size: 38px; line-height: 1.15; margin: 0 0 28px; font-weight: 700; letter-spacing: -.01em; }
+  p { margin: 0; }
+  .lead { font-size: 21px; line-height: 1.45; color: var(--ink-2); max-width: 900px; }
+  .dark .lead { color: #b9c2d0; }
+  .foot { margin-top: auto; font-size: 12px; color: var(--ink-3); display: flex; justify-content: space-between; }
+  .dark .foot { color: #6d788a; }
+
+  /* роль-метки — сквозной мотив */
+  .role { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; padding: 5px 12px 5px 8px; border-radius: 999px; white-space: nowrap; }
+  .role::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: currentColor; }
+  .role.h { color: var(--human); background: var(--human-soft); }
+  .role.a { color: var(--agent); background: var(--agent-soft); }
+  .role.p { color: var(--platform); background: var(--platform-soft); }
+  .dark .role.h { background: rgba(217,98,43,.16); color: #f08a57; }
+  .dark .role.a { background: rgba(31,122,140,.22); color: #5fc0d2; }
+  .dark .role.p { background: rgba(255,255,255,.08); color: #c3cad6; }
+
+  /* 1. Титул */
+  .title-wrap { display: grid; grid-template-columns: 1.25fr 1fr; gap: 56px; align-items: center; flex: 1; }
+  .title-wrap h1 { font-size: 58px; }
+  .title-wrap .lead { margin-top: 26px; }
+  .trio { display: flex; flex-direction: column; gap: 14px; }
+  .trio-card { background: var(--night-2); border-radius: 14px; padding: 20px 22px; }
+  .trio-card .role { margin-bottom: 10px; }
+  .trio-card p { font-size: 16px; line-height: 1.45; color: #c8d0dc; }
+
+  /* 2. Проблема */
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; flex: 1; }
+  .col-title { font-size: 15px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; margin-bottom: 18px; }
+  .col-title.bad { color: var(--ink-3); }
+  .col-title.good { color: var(--agent); }
+  .pairs { display: grid; grid-template-columns: 1fr 1fr; gap: 0; border-radius: 14px; overflow: hidden; border: 1px solid var(--line); }
+  .pairs > div { padding: 18px 22px; font-size: 17px; line-height: 1.4; border-bottom: 1px solid var(--line); }
+  .pairs > div:nth-child(odd) { background: var(--wash); color: var(--ink-2); }
+  .pairs > div:nth-child(even) { background: #fff; }
+  .pairs > div:nth-last-child(-n+2) { border-bottom: 0; }
+  .pairs .hd { font-size: 13px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; padding: 14px 22px; }
+  .pairs .hd.bad { color: var(--ink-3); }
+  .pairs .hd.good { color: var(--agent); }
+  .pairs b { color: var(--ink); }
+
+  /* 3. Цикл */
+  .lanes { display: grid; grid-template-columns: 128px repeat(6, 1fr); gap: 6px; flex: 1; align-content: start; }
+  .lanes .stage { font-size: 13px; font-weight: 700; color: var(--ink); padding: 0 10px 8px; }
+  .lanes .stage span { display: block; font-size: 12px; color: var(--ink-3); font-weight: 600; margin-bottom: 3px; }
+  .lanes .lane { display: flex; align-items: center; }
+  .lanes .cell { border-radius: 10px; padding: 12px 12px; font-size: 14px; line-height: 1.35; min-height: 104px; }
+  .lanes .cell.h { background: var(--human-soft); }
+  .lanes .cell.a { background: var(--agent-soft); }
+  .lanes .cell.p { background: var(--platform-soft); }
+  .lanes .cell.empty { background: transparent; border: 1px dashed var(--line); }
+  .note { margin-top: 18px; font-size: 16px; color: var(--ink-2); line-height: 1.45; }
+  .note b { color: var(--ink); }
+
+  /* 4. Возможности */
+  .grid6 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .cap { background: var(--wash); border-radius: 14px; padding: 22px 24px; display: flex; flex-direction: column; }
+  .cap-hd { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+  .ico { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; flex: none; }
+  .ico svg { width: 20px; height: 20px; stroke: #fff; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .ico.h { background: var(--human); } .ico.a { background: var(--agent); } .ico.p { background: var(--platform); }
+  .cap h3 { margin: 0; font-size: 19px; line-height: 1.2; }
+  .cap ul { margin: 0; padding-left: 18px; font-size: 14.5px; line-height: 1.45; color: var(--ink-2); }
+  .cap li + li { margin-top: 4px; }
+
+  /* 5. Контроль */
+  .ctrl { display: grid; grid-template-columns: 1fr 1fr; gap: 22px 40px; flex: 1; align-content: start; }
+  .rule { display: grid; grid-template-columns: 48px 1fr; gap: 16px; align-items: start; }
+  .rule .num { font-size: 30px; font-weight: 700; color: var(--agent); line-height: 1; padding-top: 2px; }
+  .rule h3 { margin: 0 0 6px; font-size: 19px; }
+  .rule p { font-size: 15.5px; line-height: 1.45; color: var(--ink-2); }
+  .human-line { margin-top: 26px; background: var(--human-soft); border-radius: 14px; padding: 18px 24px; font-size: 18px; line-height: 1.4; display: flex; gap: 16px; align-items: center; }
+  .human-line b { color: var(--human); }
+
+  /* 6. Доказательства */
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }
+  .stat { background: var(--night-2); border-radius: 14px; padding: 22px 22px 20px; }
+  .stat .big { font-size: 52px; font-weight: 700; line-height: 1; color: #fff; }
+  .stat .big small { font-size: 22px; color: #8e99ab; font-weight: 600; }
+  .stat p { margin-top: 12px; font-size: 14.5px; line-height: 1.4; color: #b9c2d0; }
+  .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 18px; }
+  .fact { border: 1px solid #2a3443; border-radius: 14px; padding: 18px 22px; }
+  .fact h3 { margin: 0 0 8px; font-size: 17px; color: #fff; }
+  .fact p { font-size: 14.5px; line-height: 1.45; color: #b9c2d0; }
+  .verdict { margin-top: 18px; display: grid; grid-template-columns: 220px 1fr; gap: 24px; align-items: center; background: rgba(31,122,140,.14); border-radius: 14px; padding: 18px 24px; }
+  .verdict .v { font-size: 22px; font-weight: 700; color: #5fc0d2; }
+  .verdict p { font-size: 15.5px; line-height: 1.45; color: #c8d0dc; }
+
+  /* 7. Статус */
+  .status { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 20px; align-items: start; }
+  .st { border-radius: 14px; padding: 22px 24px; background: var(--wash); }
+  .st h3 { margin: 0 0 14px; font-size: 15px; letter-spacing: .08em; text-transform: uppercase; display: flex; align-items: center; gap: 10px; }
+  .st h3::before { content: ""; width: 12px; height: 12px; border-radius: 50%; }
+  .st.done h3 { color: var(--ok); } .st.done h3::before { background: var(--ok); }
+  .st.wip h3 { color: var(--wip); } .st.wip h3::before { background: var(--wip); }
+  .st.next h3 { color: var(--human); } .st.next h3::before { background: var(--human); }
+  .st ul { margin: 0; padding-left: 18px; font-size: 15px; line-height: 1.5; color: var(--ink-2); }
+  .st li + li { margin-top: 5px; }
+  .st li b { color: var(--ink); font-weight: 600; }
+  .ask { margin-top: 28px; font-size: 18px; line-height: 1.45; }
+  .ask b { color: var(--human); }
+
+  /* навигация */
+  .nav { position: fixed; bottom: 14px; right: 18px; display: flex; gap: 8px; align-items: center; z-index: 10; font: 13px var(--font); color: #9aa5b6; }
+  .nav button { background: #1b2330; color: #dfe5ee; border: 1px solid #2c3646; border-radius: 8px; width: 34px; height: 30px; cursor: pointer; font-size: 15px; }
+  .nav button:hover { background: #263142; }
+  .dots { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; z-index: 10; }
+  .dots i { width: 8px; height: 8px; border-radius: 50%; background: #3a4557; cursor: pointer; }
+  .dots i.on { background: #e8ecf2; }
+
+  @media print {
+    @page { size: 1280px 720px; margin: 0; }
+    html, body { background: #fff; height: auto; }
+    .deck { width: auto; height: auto; overflow: visible; }
+    .slide { position: relative; left: 0; top: 0; transform: none !important; display: flex !important; page-break-after: always; break-after: page; }
+    .nav, .dots { display: none; }
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  }
+</style>
+</head>
+<body>
+<div class="deck" id="deck">
+
+  <!-- 1. Титул -->
+  <section class="slide dark">
+    <p class="kicker">Entegit · продуктовый one-pager · октябрь 2026</p>
+    <div class="title-wrap">
+      <div>
+        <h1>Среда автономной разработки, где люди и управляемые ИИ-агенты работают над общими задачами</h1>
+        <p class="lead">Агенты берут задачи из той же очереди, что и команда, работают в ограниченных правах и бюджетах, а результат возвращают на проверку. Решение о том, что попадёт в продукт, остаётся за человеком.</p>
+      </div>
+      <div class="trio">
+        <div class="trio-card"><span class="role h">Человек</span><p>Ставит цель, согласует спецификацию, одобряет рискованные запуски, принимает результат.</p></div>
+        <div class="trio-card"><span class="role a">Агент</span><p>Пишет постановку и код, запускает тесты, исправляет замечания, ревьюит работу других агентов.</p></div>
+        <div class="trio-card"><span class="role p">Платформа</span><p>Распределяет работу, выдаёт права и бюджет, проверяет, ведёт журнал каждого действия.</p></div>
+      </div>
+    </div>
+    <div class="foot"><span>Работает целиком в контуре компании</span><span>1 / 7</span></div>
+  </section>
+
+  <!-- 2. Проблема -->
+  <section class="slide">
+    <p class="kicker">Зачем</p>
+    <h2>Агенты уже пишут код. Управлять этим пока нечем</h2>
+    <div class="pairs">
+      <div class="hd bad">Сегодня: агент как личный инструмент</div>
+      <div class="hd good">С Entegit: агент как участник процесса</div>
+      <div>Агент работает в IDE отдельного разработчика, вне общего плана</div>
+      <div><b>Общая очередь задач</b> для людей и агентов, с приоритетами, зависимостями и запуском по расписанию</div>
+      <div>Права агента равны правам человека, который его запустил</div>
+      <div><b>Ограниченный доступ на одну задачу</b>, по путям и сроку; он отзывается сам по завершении</div>
+      <div>Расход на модели виден по счёту в конце месяца</div>
+      <div><b>Квота токенов</b> на каждую модель; работа ставится на паузу, а не обрывается</div>
+      <div>Нельзя восстановить, почему агент сделал именно так</div>
+      <div><b>Сквозной след</b>: требование → задача → запуск агента → изменение → проверка → решение человека</div>
+      <div>Качество зависит от дисциплины конкретного человека</div>
+      <div><b>Обязательные проверки</b> на точной версии кода; без них слияние невозможно</div>
+    </div>
+    <div class="foot"><span></span><span>2 / 7</span></div>
+  </section>
+
+  <!-- 3. Цикл -->
+  <section class="slide">
+    <p class="kicker">Как это работает</p>
+    <h2>Один цикл работы и три участника</h2>
+    <div class="lanes">
+      <div></div>
+      <div class="stage"><span>1</span>Намерение</div>
+      <div class="stage"><span>2</span>Постановка</div>
+      <div class="stage"><span>3</span>Задачи</div>
+      <div class="stage"><span>4</span>Исполнение</div>
+      <div class="stage"><span>5</span>Проверка и ревью</div>
+      <div class="stage"><span>6</span>Приёмка</div>
+
+      <div class="lane"><span class="role h">Человек</span></div>
+      <div class="cell h">Формулирует запрос в диалоге с платформой</div>
+      <div class="cell h">Согласует спецификацию; в работу идёт только согласованная версия</div>
+      <div class="cell empty"></div>
+      <div class="cell h">Одобряет запуски высокого риска</div>
+      <div class="cell h">Оставляет замечания; блокирующее замечание держит слияние</div>
+      <div class="cell h">Принимает результат и сливает изменение</div>
+
+      <div class="lane"><span class="role a">Агент</span></div>
+      <div class="cell a">Отвечает на вопросы по коду, требованиям и прошлым решениям</div>
+      <div class="cell a">Пишет предложение, требования, сценарии приёмки и план задач</div>
+      <div class="cell a">Сам берёт свободную задачу из очереди</div>
+      <div class="cell a">Пишет тест и код, при ошибке повторяет попытку с учётом урока</div>
+      <div class="cell a">Исправляет замечания в том же запуске, ревьюит чужие изменения</div>
+      <div class="cell empty"></div>
+
+      <div class="lane"><span class="role p">Платформа</span></div>
+      <div class="cell p">Хранит историю диалога и источники ответа</div>
+      <div class="cell p">Выдаёт номера требований, связывает их с задачами</div>
+      <div class="cell p">Превращает план в задачи, разрешает гонку за задачу</div>
+      <div class="cell p">Запускает агента в изоляции, выдаёт права и бюджет</div>
+      <div class="cell p">Прогоняет сборку, тесты и сценарии на точной версии</div>
+      <div class="cell p">Не даёт слить без проверок и одобрения человека</div>
+    </div>
+    <p class="note"><b>Граница автономии зафиксирована в продукте, а не в регламенте:</b> слить изменение или принять работу агент не может, ревью одного агента не заменяет решение человека.</p>
+    <div class="foot"><span></span><span>3 / 7</span></div>
+  </section>
+
+  <!-- 4. Возможности -->
+  <section class="slide">
+    <p class="kicker">Возможности системы</p>
+    <h2>Что нужно, чтобы доверить агенту задачу</h2>
+    <div class="grid6">
+      <div class="cap">
+        <div class="cap-hd"><div class="ico h"><svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg></div><h3>Общая очередь задач</h3></div>
+        <ul>
+          <li>Одни задачи для людей и агентов в интерфейсе и API</li>
+          <li>Приоритеты, зависимости, ночной запуск</li>
+          <li>Видно, почему задача ждёт: нет слота, лимит, бюджет</li>
+        </ul>
+      </div>
+      <div class="cap">
+        <div class="cap-hd"><div class="ico a"><svg viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4M9 13h.01M15 13h.01"/></svg></div><h3>Управляемые агенты</h3></div>
+        <ul>
+          <li>Каталог моделей и профилей агентов: роль, ресурсы, число попыток</li>
+          <li>Каждый запуск — отдельная изолированная среда</li>
+          <li>Подключаются и внешние агенты: Claude Code, Codex, GigaCode</li>
+        </ul>
+      </div>
+      <div class="cap">
+        <div class="cap-hd"><div class="ico p"><svg viewBox="0 0 24 24"><path d="M6 4h9l3 3v13H6z"/><path d="M9 11h6M9 15h6"/></svg></div><h3>Спецификация как маршрут</h3></div>
+        <ul>
+          <li>Требования и сценарии приёмки хранятся рядом с кодом</li>
+          <li>План превращается в задачи очереди</li>
+          <li>По каждому требованию видны задачи, изменения и решения</li>
+        </ul>
+      </div>
+      <div class="cap">
+        <div class="cap-hd"><div class="ico a"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg></div><h3>Контекст для агента</h3></div>
+        <ul>
+          <li>Смысловой поиск по коду, требованиям, архитектуре и прошлым решениям</li>
+          <li>Карта связей кода: где определено и где используется</li>
+          <li>Правила работы проекта отдаются агенту одним вызовом</li>
+        </ul>
+      </div>
+      <div class="cap">
+        <div class="cap-hd"><div class="ico p"><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10"/></svg></div><h3>Проверки и приёмка</h3></div>
+        <ul>
+          <li>Сборка, тесты и сценарии требований на точной версии</li>
+          <li>Замечания ревью отслеживаются до закрытия</li>
+          <li>Слияние только при зелёных проверках и одобрении человека</li>
+        </ul>
+      </div>
+      <div class="cap">
+        <div class="cap-hd"><div class="ico h"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/></svg></div><h3>Управление и аудит</h3></div>
+        <ul>
+          <li>Единый вход, роли и права, закрытые по умолчанию</li>
+          <li>Журнал каждого действия агента: кто, какая модель, что сделал</li>
+          <li>Локальные модели, работа без выхода в интернет</li>
+        </ul>
+      </div>
+    </div>
+    <div class="foot"><span></span><span>4 / 7</span></div>
+  </section>
+
+  <!-- 5. Контроль -->
+  <section class="slide">
+    <p class="kicker">Контроль и экономика</p>
+    <h2>Автономия в заданных границах</h2>
+    <div class="ctrl">
+      <div class="rule"><div class="num">01</div><div><h3>Права на одну задачу</h3><p>Запуск получает доступ только к нужным путям и только на время работы, затем доступ отзывается автоматически. Действие без привязки к задаче отклоняется.</p></div></div>
+      <div class="rule"><div class="num">02</div><div><h3>Класс риска</h3><p>Риск запуска вычисляется по правилам, модель не может его занизить. Для высокого риска нужно одобрение человека. Лимит действий на запуск — 100, 50 или 10 в зависимости от риска.</p></div></div>
+      <div class="rule"><div class="num">03</div><div><h3>Квота токенов</h3><p>У каждой модели свой лимит токенов в скользящем окне, общий для всех ролей и проектов. Перед запросом токены резервируются, поэтому параллельные агенты не превысят квоту вдвоём.</p></div></div>
+      <div class="rule"><div class="num">04</div><div><h3>Пауза вместо потерь</h3><p>Упёрлись в лимит провайдера — работа встаёт на паузу до сброса и продолжается с последнего этапа. Уже сделанное не повторяется, попытка не сгорает.</p></div></div>
+      <div class="rule"><div class="num">05</div><div><h3>Ограниченное число попыток</h3><p>Агент повторяет задачу ограниченное число раз и учитывает предыдущие ошибки. Когда лимит попыток исчерпан, работа останавливается и видна человеку, а не крутится бесконечно.</p></div></div>
+      <div class="rule"><div class="num">06</div><div><h3>Прозрачность</h3><p>По каждому запуску сохраняются модель, контекст, действия, расход токенов и результат проверок. Эти данные — основа для расчёта стоимости и эффекта.</p></div></div>
+    </div>
+    <div class="human-line"><span class="role h">Человек</span><span>Слияние, приёмка, отмена чужих задач и их возврат в очередь, одобрение рискованных запусков — <b>только человек</b>. Токен агента получает отказ.</span></div>
+    <div class="foot"><span></span><span>5 / 7</span></div>
+  </section>
+
+  <!-- 6. Доказательства -->
+  <section class="slide dark">
+    <p class="kicker">Проверено на стенде</p>
+    <h2>Результаты пилотного прогона, сентябрь 2026</h2>
+    <div class="stats">
+      <div class="stat"><div class="big">42<small>/42</small></div><p>проверок сценария «три проекта, ошибка, исправление по обратной связи»</p></div>
+      <div class="stat"><div class="big">31<small>/31</small></div><p>проверок параллельной работы трёх агентов над связанными изменениями</p></div>
+      <div class="stat"><div class="big">34<small>/34</small></div><p>проверок безопасности: утечка через права, подмена политики, отзыв доступа</p></div>
+      <div class="stat"><div class="big">14<small>/14</small></div><p>случаев, когда обязательная проверка блокирует слияние. Самоодобрение агентом отклонено</p></div>
+    </div>
+    <div class="facts">
+      <div class="fact"><h3>Лимит модели не обрывает работу</h3><p>Живой прогон в октябре: лимит на этапе правки кода, пауза 90 с, продолжение без повтора пройденных этапов, изменение готово к ревью.</p></div>
+      <div class="fact"><h3>Полностью в контуре</h3><p>Поиск работает на локальной модели, агенты могут использовать локальные LLM. Сервер не обращается во внешнюю сеть за моделью.</p></div>
+      <div class="fact"><h3>Лёгкая эксплуатация</h3><p>Один сервис, горизонтальное масштабирование одинаковыми копиями. В простое около 60 МБ памяти и около 9% одного ядра.</p></div>
+    </div>
+    <div class="verdict"><div class="v">Решение: GO с условиями</div><p>Функциональные проверки и проверки безопасности пройдены полностью. До безусловного выпуска нужно уложить полный регрессионный прогон в лимит времени сборки.</p></div>
+    <div class="foot"><span>Источник: отчёты пилота и приёмки, сентябрь–октябрь 2026</span><span>6 / 7</span></div>
+  </section>
+
+  <!-- 7. Статус -->
+  <section class="slide">
+    <p class="kicker">Статус и следующий шаг</p>
+    <h2>Где продукт сейчас</h2>
+    <div class="status">
+      <div class="st done">
+        <h3>Работает</h3>
+        <ul>
+          <li>Общая очередь задач, атомарный захват, запуск по расписанию</li>
+          <li>Каталог моделей и агентов, запуск в изоляции</li>
+          <li>Права на задачу, классы риска, одобрение человеком</li>
+          <li>Спецификации, номера требований, сквозной след</li>
+          <li>Проверки на точной версии, контроль слияния</li>
+          <li>Пауза и продолжение при лимите модели</li>
+        </ul>
+      </div>
+      <div class="st wip">
+        <h3>В работе</h3>
+        <ul>
+          <li><b>Сквозной путь</b> от запроса до приёмки без ручных переходов</li>
+          <li><b>Квота токенов</b>: основа готова, осталась проверка на параллельных исполнителях</li>
+          <li><b>Граф задач</b> и автономное распределение работы между агентами</li>
+          <li><b>Промышленная поставка</b>: штатный агент-исполнитель, установка в Kubernetes, резервное копирование</li>
+        </ul>
+      </div>
+      <div class="st next">
+        <h3>Следующий шаг</h3>
+        <ul>
+          <li>Пилот на реальной продуктовой команде</li>
+          <li>Метрика успеха: срок поставки и доля ручного труда при полном следе действий</li>
+          <li>Сравнение с контрольной командой без платформы на тех же задачах</li>
+        </ul>
+      </div>
+    </div>
+    <p class="ask">Нужно решение: <b>выбрать пилотную команду и набор задач</b>, на которых будем измерять эффект.</p>
+    <div class="foot"><span></span><span>7 / 7</span></div>
+  </section>
+
+</div>
+
+<div class="dots" id="dots"></div>
+<div class="nav"><button id="prev" aria-label="Назад">‹</button><button id="next" aria-label="Вперёд">›</button></div>
+
+<script>
+  const slides = [...document.querySelectorAll('.slide')];
+  const dots = document.getElementById('dots');
+  let cur = 0;
+  slides.forEach((_, i) => { const d = document.createElement('i'); d.onclick = () => go(i); dots.appendChild(d); });
+  function fit() {
+    const s = Math.min(window.innerWidth / 1280, (window.innerHeight - 40) / 720);
+    slides.forEach(el => el.style.transform = `translate(-50%, -50%) scale(${s})`);
+  }
+  function go(i) {
+    cur = Math.max(0, Math.min(slides.length - 1, i));
+    slides.forEach((el, k) => el.classList.toggle('active', k === cur));
+    [...dots.children].forEach((d, k) => d.classList.toggle('on', k === cur));
+    history.replaceState(null, '', '#' + (cur + 1));
+  }
+  document.getElementById('prev').onclick = () => go(cur - 1);
+  document.getElementById('next').onclick = () => go(cur + 1);
+  document.addEventListener('keydown', e => {
+    if (['ArrowRight', 'PageDown', ' '].includes(e.key)) { e.preventDefault(); go(cur + 1); }
+    if (['ArrowLeft', 'PageUp'].includes(e.key)) { e.preventDefault(); go(cur - 1); }
+    if (e.key === 'Home') go(0);
+    if (e.key === 'End') go(slides.length - 1);
+  });
+  window.addEventListener('resize', fit);
+  fit();
+  go((parseInt(location.hash.slice(1), 10) || 1) - 1);
+</script>
+</body>
+</html>
