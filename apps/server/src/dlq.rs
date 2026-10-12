@@ -58,9 +58,22 @@ pub enum HandlerOutcome {
 /// outside. A handler can compare `attempt` against its own known
 /// `max_retries` (the same value it passed to this function) to tell.
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
-pub async fn run_with_dlq<F, Fut>(
+pub async fn run_with_dlq<F, Fut>(consumer: StreamConsumer, brokers: &str, dlq_topic: String, max_retries: u32, handler: F)
+where
+    F: FnMut(String, Vec<u8>, u32) -> Fut,
+    Fut: Future<Output = HandlerOutcome>,
+{
+    run_with_dlq_on(consumer, brokers, None, dlq_topic, max_retries, handler).await
+}
+
+/// [`run_with_dlq`] with the publisher of the dead letters chosen by the caller. `None` is the
+/// production choice: the process publisher. A test passes a publisher of its own so that nothing
+/// outlives it (see [`EventProducer::standalone`]).
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites
+pub(crate) async fn run_with_dlq_on<F, Fut>(
     consumer: StreamConsumer,
     brokers: &str,
+    publisher: Option<EventProducer>,
     dlq_topic: String,
     max_retries: u32,
     mut handler: F,
@@ -71,9 +84,12 @@ pub async fn run_with_dlq<F, Fut>(
     ensure_topic_exists(brokers, &dlq_topic)
         .await
         .unwrap_or_else(|e| panic!("failed to provision DLQ topic {dlq_topic}: {e}"));
-    let publisher = EventProducer::process_publisher(brokers)
-        .await
-        .unwrap_or_else(|e| panic!("failed to acquire process-lifetime DLQ publisher for {brokers}: {e}"));
+    let publisher = match publisher {
+        Some(publisher) => publisher,
+        None => EventProducer::process_publisher(brokers)
+            .await
+            .unwrap_or_else(|e| panic!("failed to acquire process-lifetime DLQ publisher for {brokers}: {e}")),
+    };
 
     loop {
         let message = match consumer.recv().await {
@@ -215,11 +231,30 @@ mod tests {
     /// FD-derived partition ceiling — redpanda then rejects every further
     /// `create_topics` with `topic_invalid_partitions_fd_limit`, surfaced
     /// to the client as `InvalidPartitions`.
-    struct TopicCleanup(Vec<String>);
+    struct TopicCleanup {
+        topics: Vec<String>,
+        tasks: Vec<tokio::task::AbortHandle>,
+    }
+
+    impl TopicCleanup {
+        fn new(topics: Vec<String>) -> Self {
+            Self { topics, tasks: Vec::new() }
+        }
+
+        /// Remembers a consumer task the test spawned, so that the cleanup stops it before it
+        /// deletes anything: a task that is still running dead-letters or provisions
+        /// `<topic>.dlq` again right after the delete, and the broker creates the topic anew.
+        fn track(&mut self, task: tokio::task::JoinHandle<()>) {
+            self.tasks.push(task.abort_handle());
+        }
+    }
 
     impl Drop for TopicCleanup {
         fn drop(&mut self) {
-            let topics = std::mem::take(&mut self.0);
+            for task in &self.tasks {
+                task.abort();
+            }
+            let topics = std::mem::take(&mut self.topics);
             // A fresh thread + current-thread runtime: `drop` is sync and
             // may run inside the `#[tokio::test]` runtime, where a nested
             // `block_on` would panic.
@@ -231,7 +266,21 @@ mod tests {
                     return;
                 };
                 let names: Vec<&str> = topics.iter().map(String::as_str).collect();
-                let _ = rt.block_on(admin.delete_topics(&names, &AdminOptions::new()));
+                // The aborted tasks need a moment to stop. Delete, then look at the broker: a topic
+                // that came back is deleted again, until none is left (at most four rounds).
+                for _ in 0..4 {
+                    std::thread::sleep(Duration::from_millis(400));
+                    let _ = rt.block_on(admin.delete_topics(&names, &AdminOptions::new()));
+                    std::thread::sleep(Duration::from_millis(400));
+                    let present = admin
+                        .inner()
+                        .fetch_metadata(None, Duration::from_secs(5))
+                        .map(|md| md.topics().iter().any(|t| names.contains(&t.name())))
+                        .unwrap_or(false);
+                    if !present {
+                        break;
+                    }
+                }
             })
             .join();
         }
@@ -248,7 +297,7 @@ mod tests {
     async fn a_malformed_message_is_dead_lettered_and_the_consumer_keeps_advancing() {
         let topic = format!("dlq-test-{}", Uuid::new_v4());
         let dlq_topic = format!("{topic}.dlq");
-        let _cleanup = TopicCleanup(vec![topic.clone(), dlq_topic.clone()]);
+        let mut cleanup = TopicCleanup::new(vec![topic.clone(), dlq_topic.clone()]);
         let group_id = format!("dlq-test-group-{}", Uuid::new_v4());
         ensure_topic_exists(BROKERS, &topic).await.unwrap();
         let producer = test_producer();
@@ -256,8 +305,8 @@ mod tests {
         let consumer = test_consumer(&topic, &group_id);
         let handled: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let handled_clone = handled.clone();
-        tokio::spawn(async move {
-            run_with_dlq(consumer, BROKERS, dlq_topic.clone(), 2, move |_topic, payload, _attempt| {
+        cleanup.track(tokio::spawn(async move {
+            run_with_dlq_on(consumer, BROKERS, Some(EventProducer::standalone(BROKERS).unwrap()), dlq_topic.clone(), 2, move |_topic, payload, _attempt| {
                 let handled = handled_clone.clone();
                 async move {
                     match std::str::from_utf8(&payload).ok().and_then(|s| s.parse::<u32>().ok()) {
@@ -270,7 +319,7 @@ mod tests {
                 }
             })
             .await;
-        });
+        }));
 
         // Give the consumer group a moment to actually join before
         // publishing -- same reasoning `test_kafka_consumer`'s own
@@ -369,7 +418,7 @@ mod tests {
     async fn two_independent_consumers_use_separate_dlqs_and_advance_offsets() {
         let topic_a = format!("dlq-independent-a-{}", Uuid::new_v4());
         let topic_b = format!("dlq-independent-b-{}", Uuid::new_v4());
-        let _cleanup = TopicCleanup(vec![topic_a.clone(), topic_b.clone(), format!("{topic_a}.dlq"), format!("{topic_b}.dlq")]);
+        let mut cleanup = TopicCleanup::new(vec![topic_a.clone(), topic_b.clone(), format!("{topic_a}.dlq"), format!("{topic_b}.dlq")]);
         let dlq_a = format!("{topic_a}.dlq");
         let dlq_b = format!("{topic_b}.dlq");
         let group_a = format!("dlq-independent-group-a-{}", Uuid::new_v4());
@@ -379,24 +428,24 @@ mod tests {
 
         let consumer_a = test_consumer(&topic_a, &group_a);
         let consumer_b = test_consumer(&topic_b, &group_b);
-        tokio::spawn({
+        cleanup.track(tokio::spawn({
             let dlq_a = dlq_a.clone();
             async move {
-                run_with_dlq(consumer_a, BROKERS, dlq_a, 0, |_topic, _payload, _attempt| async {
+                run_with_dlq_on(consumer_a, BROKERS, Some(EventProducer::standalone(BROKERS).unwrap()), dlq_a, 0, |_topic, _payload, _attempt| async {
                     HandlerOutcome::Poison("consumer A poison".to_string())
                 })
                 .await;
             }
-        });
-        tokio::spawn({
+        }));
+        cleanup.track(tokio::spawn({
             let dlq_b = dlq_b.clone();
             async move {
-                run_with_dlq(consumer_b, BROKERS, dlq_b, 0, |_topic, _payload, _attempt| async {
+                run_with_dlq_on(consumer_b, BROKERS, Some(EventProducer::standalone(BROKERS).unwrap()), dlq_b, 0, |_topic, _payload, _attempt| async {
                     HandlerOutcome::Poison("consumer B poison".to_string())
                 })
                 .await;
             }
-        });
+        }));
 
         tokio::time::sleep(Duration::from_millis(500)).await;
         let producer = test_producer();
@@ -437,7 +486,7 @@ mod tests {
     async fn a_persistently_failing_handler_is_retried_then_dead_lettered() {
         let topic = format!("dlq-retry-test-{}", Uuid::new_v4());
         let dlq_topic = format!("{topic}.dlq");
-        let _cleanup = TopicCleanup(vec![topic.clone(), dlq_topic.clone()]);
+        let mut cleanup = TopicCleanup::new(vec![topic.clone(), dlq_topic.clone()]);
         ensure_topic_exists(BROKERS, &topic).await.unwrap();
         let producer = test_producer();
 
@@ -445,13 +494,13 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let attempts_clone = attempts.clone();
         let max_retries = 2u32;
-        tokio::spawn(async move {
-            run_with_dlq(consumer, BROKERS, dlq_topic, max_retries, move |_topic, _payload, _attempt| {
+        cleanup.track(tokio::spawn(async move {
+            run_with_dlq_on(consumer, BROKERS, Some(EventProducer::standalone(BROKERS).unwrap()), dlq_topic, max_retries, move |_topic, _payload, _attempt| {
                 attempts_clone.fetch_add(1, Ordering::SeqCst);
                 async move { HandlerOutcome::Retry("always fails".to_string()) }
             })
             .await;
-        });
+        }));
 
         tokio::time::sleep(Duration::from_millis(500)).await;
         publish(&producer, &topic, b"anything").await;
