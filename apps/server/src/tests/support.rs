@@ -419,3 +419,31 @@ use super::*;
         let org_path = state.organizations.get_organization(org_id).await.unwrap().path;
         state.authorizer.invalidate(&org_path).await.unwrap();
     }
+
+    /// Builds an `AppState` backed by a real (ephemeral) Postgres pool and
+    /// an identity provider whose Keycloak half is empty but whose **PAT
+    /// half is real** (it shares that pool). Since P1-5 every REST route
+    /// authenticates, and these tests authenticate with a real PAT minted
+    /// straight into the ephemeral database (`authenticated_as` below) —
+    /// which keeps the org/authorization tests independent of a live
+    /// Keycloak while still exercising the real credential path end to end,
+    /// rather than a bypass that only tests suites use.
+    /// The tests of the server share one database per process, and a sweep of the managed-job intents (`GET /managed-job-intents/due`,
+    /// `list_due_intents`) takes every due intent in it, whoever made it. A test that sweeps the whole database, and a test that
+    /// needs its fresh intent not to be taken between its reservation and its lease, hold this lock for their whole run.
+    pub(crate) static GLOBAL_INTENT_SWEEP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Seeds a bare repo with one commit over git's *local* transport —
+    /// deliberately not through our HTTP route, so the fixture never
+    /// depends on the thing under test.
+    pub(crate) async fn seed_bare_repo(bare_repo_path: &std::path::Path) {
+        let work_dir = tempfile::tempdir().unwrap();
+        let dir = work_dir.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], dir).await;
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        std::fs::write(work_dir.path().join("seed.txt"), b"seed\n").unwrap();
+        run_git(&["add", "seed.txt"], dir).await;
+        run_git(&["commit", "-m", "seed"], dir).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], dir).await;
+    }
