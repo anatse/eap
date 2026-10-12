@@ -172,6 +172,8 @@ pub mod edit_scope;
 pub mod validation_services;
 mod jenkins_runner;
 pub mod tool_skills;
+#[cfg(test)]
+mod tool_surface_golden;
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
 use base64::Engine;
