@@ -1,0 +1,80 @@
+{
+  "measurements": [
+    {
+      "slide": "slide-1",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    },
+    {
+      "slide": "slide-2",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    },
+    {
+      "slide": "slide-3",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    },
+    {
+      "slide": "slide-4",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    },
+    {
+      "slide": "slide-5",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    },
+    {
+      "slide": "slide-6",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    },
+    {
+      "slide": "slide-7",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    },
+    {
+      "slide": "slide-8",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    },
+    {
+      "slide": "slide-9",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    },
+    {
+      "slide": "slide-10",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    },
+    {
+      "slide": "slide-11",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    },
+    {
+      "slide": "slide-12",
+      "overflow": [],
+      "overlaps": [],
+      "linkCollisions": []
+    }
+  ],
+  "notesVisible": true,
+  "drawingLink": "figures/slide-02.svg",
+  "printSlides": 12,
+  "errors": []
+}
