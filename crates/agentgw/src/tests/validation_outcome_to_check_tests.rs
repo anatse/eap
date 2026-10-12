@@ -1,0 +1,205 @@
+    use super::*;
+
+    #[test]
+    fn checkout_fetches_only_the_requested_sha_with_parent_and_uses_fetch_head() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let command = vec!["git".to_string(), "diff".to_string(), "--check".to_string(), "HEAD^".to_string(), "HEAD".to_string()];
+        let script = validation_checkout_script("https://git:token@example.test/repo.git", sha);
+
+        assert!(script.contains("git init --quiet"));
+        assert!(script.contains(&format!("git -c http.sslVerify=false fetch --quiet --depth=2 origin '{sha}'")));
+        assert!(script.contains("git checkout --quiet --detach FETCH_HEAD"));
+        assert!(script.contains(&format!("test \"$(git rev-parse HEAD)\" = '{sha}'")));
+        assert!(!script.contains("git clone"));
+        assert!(!script.contains("--all"));
+        let command_script = validation_command_script(&command);
+        assert!(command_script.contains("cd /tmp/workspace"));
+        assert!(command_script.contains("'git' 'diff' '--check' 'HEAD^' 'HEAD'"));
+        let login_command = validation_command_script(&["sh".to_string(), "-lc".to_string(), "cargo check".to_string()]);
+        assert!(login_command.contains("'export PATH=/usr/local/cargo/bin:$PATH; cargo check'"));
+    }
+
+    #[test]
+    fn repository_task_graph_is_topologically_ordered_and_emits_task_identity() {
+        let yaml = br#"
+tasks:
+  - id: test
+    type: test
+    depends_on: [build]
+    command: ["make", "test-ci"]
+  - id: build
+    type: build
+    command: ["make", "build-ci"]
+"#;
+        let commands = parse_validation_task_graph(yaml).expect("valid graph");
+        assert_eq!(commands.iter().map(|task| task.id.as_str()).collect::<Vec<_>>(), vec!["build", "test"]);
+        let script = validation_commands_script(&commands);
+        assert!(script.contains("TASK_RESULT id=%s type=%s status=started"));
+        assert!(script.contains("'build' 'build'"));
+        assert!(script.contains("'test' 'test'"));
+    }
+
+    #[test]
+    fn repository_task_graph_rejects_duplicate_unknown_and_cyclic_tasks() {
+        let duplicate = br#"tasks:
+  - id: build
+    type: build
+    command: ["make"]
+  - id: build
+    type: test
+    command: ["make"]
+"#;
+        assert!(parse_validation_task_graph(duplicate).is_err());
+
+        let unknown = br#"tasks:
+  - id: test
+    type: test
+    depends_on: [missing]
+    command: ["make"]
+"#;
+        assert!(parse_validation_task_graph(unknown).unwrap_err().contains("unknown task"));
+
+        let cyclic = br#"tasks:
+  - id: a
+    type: build
+    depends_on: [b]
+    command: ["make"]
+  - id: b
+    type: test
+    depends_on: [a]
+    command: ["make"]
+"#;
+        assert!(parse_validation_task_graph(cyclic).unwrap_err().contains("cycle"));
+    }
+
+    #[test]
+    fn task_result_markers_parse_the_fields_the_script_actually_emits() {
+        let logs = "noise before\nTASK_RESULT id=build type=build status=started ts=1000\nbuild output\nTASK_RESULT id=build type=build status=success ts=1001\nTASK_RESULT id=test type=test status=failure exit_code=7 ts=1002\nnot a marker line\n";
+        let markers = parse_task_result_markers(logs);
+        assert_eq!(
+            markers,
+            vec![
+                TaskResultMarker { id: "build".into(), status: TaskMarkerStatus::Started, exit_code: None, timestamp: Some(1000) },
+                TaskResultMarker { id: "build".into(), status: TaskMarkerStatus::Success, exit_code: None, timestamp: Some(1001) },
+                TaskResultMarker { id: "test".into(), status: TaskMarkerStatus::Failure, exit_code: Some(7), timestamp: Some(1002) },
+            ]
+        );
+    }
+
+    #[test]
+    fn task_logs_slice_keeps_only_the_one_tasks_own_output() {
+        let logs = "TASK_RESULT id=build type=build status=started ts=1000\nbuild line one\nbuild line two\nTASK_RESULT id=build type=build status=success ts=1001\nTASK_RESULT id=test type=test status=started ts=1002\ntest line\nTASK_RESULT id=test type=test status=failure exit_code=1 ts=1003\n";
+        assert_eq!(task_logs_slice(logs, "build"), "build line one\nbuild line two");
+        assert_eq!(task_logs_slice(logs, "test"), "test line");
+    }
+
+    #[tokio::test]
+    async fn persist_validation_task_results_writes_canonical_and_declared_contexts_and_marks_unreached_tasks_skipped() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("repo-{repo_id}"))
+            .bind(format!("/tmp/repo-{repo_id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let check_runs: Arc<dyn CheckRunRepository> = Arc::new(metadata::PostgresCheckRunRepository::new(pool));
+        let sha = common::Oid::new("a".repeat(40)).unwrap();
+        let commands = vec![
+            ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: vec!["ci/scenario/build".into()], runner: None, services: Vec::new() },
+            ValidationCommand { id: "test".into(), task_type: "test".into(), command: vec!["false".into()], contexts: Vec::new(), runner: None, services: Vec::new() },
+            ValidationCommand { id: "package".into(), task_type: "package".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: Vec::new() },
+        ];
+        // The script (`validation_commands_script`) exits after the first failing task, so
+        // `package` is declared but never actually runs -- no marker for it at all.
+        let logs = "TASK_RESULT id=build type=build status=started ts=1000\nbuild output\nTASK_RESULT id=build type=build status=success ts=1001\nTASK_RESULT id=test type=test status=started ts=1002\ntest failing output\nTASK_RESULT id=test type=test status=failure exit_code=1 ts=1003\n";
+        let job_started_at = chrono::DateTime::from_timestamp(1000, 0).unwrap();
+        let job_finished_at = chrono::DateTime::from_timestamp(1003, 0).unwrap();
+
+        persist_validation_task_results(check_runs.as_ref(), repo_id, &sha, "acme/widgets", &commands, logs, job_started_at, job_finished_at).await;
+
+        let build_canonical = check_runs.list_check_runs_by_context_prefix(repo_id, "build-task/build").await.unwrap();
+        assert_eq!(build_canonical.len(), 1);
+        assert_eq!(build_canonical[0].conclusion, Some(CheckConclusion::Success));
+        let build_scenario = check_runs.list_check_runs_by_context_prefix(repo_id, "ci/scenario/build").await.unwrap();
+        assert_eq!(build_scenario.len(), 1);
+        assert_eq!(build_scenario[0].details, build_canonical[0].details, "the declared scenario context must carry the exact same result");
+
+        let test_run = check_runs.list_check_runs_by_context_prefix(repo_id, "build-task/test").await.unwrap();
+        assert_eq!(test_run[0].conclusion, Some(CheckConclusion::Failure));
+        assert!(test_run[0].details["logs"].as_str().unwrap().contains("test failing output"));
+
+        let package_run = check_runs.list_check_runs_by_context_prefix(repo_id, "build-task/package").await.unwrap();
+        assert_eq!(package_run.len(), 1, "a never-reached task must still be persisted, not silently dropped");
+        assert_eq!(package_run[0].conclusion, Some(CheckConclusion::Cancelled));
+        assert!(package_run[0].details["logs"].as_str().unwrap().contains("skipped"));
+    }
+
+    /// `repository-native-build-tasks` 3.1/REQ-RBT-006: a repository with
+    /// only `.platform/verify.yaml` gets the exact same structured,
+    /// persisted result a declared task would -- not a second,
+    /// legacy-only code path, and not silently skipped.
+    #[tokio::test]
+    async fn persist_validation_task_results_persists_the_synthetic_legacy_verify_task_like_any_other() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("repo-{repo_id}"))
+            .bind(format!("/tmp/repo-{repo_id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let check_runs: Arc<dyn CheckRunRepository> = Arc::new(metadata::PostgresCheckRunRepository::new(pool));
+        let sha = common::Oid::new("a".repeat(40)).unwrap();
+        let commands = vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: Vec::new() }];
+        let logs = "TASK_RESULT id=legacy-verify type=legacy status=started ts=1000\nverify output\nTASK_RESULT id=legacy-verify type=legacy status=success ts=1001\n";
+        let job_started_at = chrono::DateTime::from_timestamp(1000, 0).unwrap();
+        let job_finished_at = chrono::DateTime::from_timestamp(1001, 0).unwrap();
+
+        persist_validation_task_results(check_runs.as_ref(), repo_id, &sha, "acme/widgets", &commands, logs, job_started_at, job_finished_at).await;
+
+        let legacy_run = check_runs.list_check_runs_by_context_prefix(repo_id, "build-task/legacy-verify").await.unwrap();
+        assert_eq!(legacy_run.len(), 1, "a verify.yaml-only repository must still get a durable, structured result");
+        assert_eq!(legacy_run[0].conclusion, Some(CheckConclusion::Success));
+        assert!(legacy_run[0].details["logs"].as_str().unwrap().contains("verify output"));
+    }
+
+    #[test]
+    fn validation_log_truncation_preserves_the_failure_tail() {
+        let logs = format!("head\n{}\ntail-error: OOMKilled", "x".repeat(256));
+        let truncated = truncate_validation_logs(logs, 96);
+
+        assert!(truncated.len() <= 96);
+        assert!(truncated.starts_with("head"));
+        assert!(truncated.contains("tail-error: OOMKilled"));
+        assert!(truncated.contains("middle truncated"));
+    }
+
+    #[test]
+    fn validation_result_uses_the_stable_commit_route() {
+        let repo_id = RepoId::new(Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
+        let sha = common::Oid::new("0123456789abcdef0123456789abcdef01234567").unwrap();
+        assert_eq!(
+            validation_target_url(repo_id, &sha),
+            "/repos/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/commits/0123456789abcdef0123456789abcdef01234567"
+        );
+    }
+
+    #[test]
+    fn validation_outcomes_map_onto_check_conclusions_exhaustively() {
+        assert_eq!(validation_outcome_to_check("completed"), (CheckStatus::Completed, CheckConclusion::Success));
+        assert_eq!(validation_outcome_to_check("job failed"), (CheckStatus::Completed, CheckConclusion::Failure));
+        assert_eq!(validation_outcome_to_check("timed out"), (CheckStatus::Completed, CheckConclusion::TimedOut));
+        assert_eq!(
+            validation_outcome_to_check("error: no reachable Kubernetes cluster"),
+            (CheckStatus::Completed, CheckConclusion::ActionRequired),
+            "a tool-level failure (never reached a real Job) must still resolve to a real, human-actionable conclusion, not be silently dropped"
+        );
+        assert_eq!(
+            validation_outcome_to_check("some future outcome string this function doesn't know about yet"),
+            (CheckStatus::Completed, CheckConclusion::ActionRequired),
+            "an unrecognized outcome must fail toward 'a human needs to look', never toward a silent Success"
+        );
+    }
