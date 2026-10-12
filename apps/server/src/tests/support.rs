@@ -447,3 +447,106 @@ use super::*;
         run_git(&["commit", "-m", "seed"], dir).await;
         run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], dir).await;
     }
+
+    /// `agent-authored-proposal` (REQ-AAP-001/002/004/006/007): a conversation whose
+    /// exact intent/spec version a person approved, in a repository that is a System's
+    /// spec repository with three requirement ids allocated through the platform, and
+    /// an agent run that may submit a proposal for it.
+    /// Since D17 a profile names an image of the catalog. A registry and an image written straight to the repository (the check against a
+    /// real registry belongs to the image routes' own tests) let tests of other things make profiles; the slug is returned.
+    pub(crate) async fn seed_image(model_catalog: &std::sync::Arc<dyn metadata::ModelCatalogRepository>, org: Uuid) -> String {
+        let slug = format!("img-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let registry = format!("reg-{}", &slug[4..]);
+        model_catalog.create(org, metadata::CatalogKind::Registry, &registry, &serde_json::json!({"display_name": "R", "url": "http://127.0.0.1:9", "discovery": {}, "enabled": true}), "test").await.unwrap();
+        model_catalog.create(org, metadata::CatalogKind::Image, &slug, &serde_json::json!({
+            "display_name": "I", "registry": registry, "reference": format!("127.0.0.1:9/agents/{slug}@sha256:{}", "ab".repeat(32)),
+            "roles": ["explore", "propose", "coding"], "stack_tags": [], "tags": []
+        }), "test").await.unwrap();
+        slug
+    }
+
+    pub(crate) struct ProposalFixture {
+        pub(crate) app: Router,
+        pub(crate) grant: String,
+        pub(crate) agent_bearer: String,
+        pub(crate) run_id: Uuid,
+        pub(crate) repo_id: RepoId,
+        pub(crate) session_id: Uuid,
+        pub(crate) ids: Vec<String>,
+        pub(crate) pool: sqlx::PgPool,
+        pub(crate) git_backend: std::sync::Arc<dyn git::GitBackend>,
+        pub(crate) state: AppState,
+        pub(crate) subject: String,
+        pub(crate) _guard: tempfile::TempDir,
+    }
+
+    pub(crate) async fn proposal_fixture(approve: bool) -> ProposalFixture {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        let suffix = Uuid::new_v4().simple().to_string();
+        state.organizations.create_organization(org_id, None, "Proposal Org", common::OrgSlug::new(format!("proposal_{suffix}")).unwrap()).await.unwrap();
+        let subject = format!("proposal-agent-{suffix}");
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Owner, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("proposal-{suffix}")).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let agent_token = auth::pat::create_agent(&pool, &subject, "proposal agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let git_backend = state.git_backend.clone();
+        let conversations = state.conversations.clone();
+        let kept_state = state.clone();
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let system = mcp_call_tool(&app, &session_id, Some(&bearer), "ensure_system_for_repository", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let system_id = system["result"]["structuredContent"]["system_id"].as_str().unwrap_or_else(|| panic!("the repository must become a System: {system}")).to_owned();
+        let session_id = mcp_initialize(&app).await;
+        let allocated = mcp_call_tool(&app, &session_id, Some(&bearer), "allocate_requirement_ids", serde_json::json!({ "system_id": system_id, "prefix": "TST", "count": 3 })).await;
+        let ids: Vec<String> = allocated["result"]["structuredContent"]["ids"].as_array().unwrap_or_else(|| panic!("ids must be allocated: {allocated}")).iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+
+        let session = conversations
+            .create_session(metadata::NewConversationSession {
+                repo_id, subject: subject.clone(), title: Some("Show the model".to_string()), mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()),
+            })
+            .await
+            .unwrap();
+        conversations
+            .append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: subject.clone(), payload: serde_json::json!({ "text": "Show the model under an answer" }) })
+            .await
+            .unwrap();
+        if approve {
+            conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-1", None, &serde_json::json!({}), &[]).await.unwrap();
+        }
+        let sid = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &sid, Some(&bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "propose-test" })).await;
+        let run = created["result"]["structuredContent"].clone();
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("run must be created: {created}")));
+        ProposalFixture { state: kept_state, subject: subject.clone(), app, grant, agent_bearer: bearer.clone(), run_id: Uuid::parse_str(run["id"].as_str().unwrap()).unwrap(), repo_id, session_id: session.id, ids, pool, git_backend, _guard: repo_root }
+    }
+
+    pub(crate) fn app_of(fixture: &ProposalFixture) -> Router {
+        fixture.app.clone()
+    }
+
+    pub(crate) async fn submit(fixture: &ProposalFixture, client_event_id: &str, mut proposal: serde_json::Value) -> serde_json::Value {
+        proposal["repo_id"] = serde_json::json!(fixture.repo_id.as_uuid());
+        proposal["session_id"] = serde_json::json!(fixture.session_id);
+        proposal["agent_run_id"] = serde_json::json!(fixture.run_id);
+        proposal["client_event_id"] = serde_json::json!(client_event_id);
+        let session_id = mcp_initialize(&fixture.app).await;
+        mcp_call_tool(&fixture.app, &session_id, Some(&fixture.grant), "submit_proposal", proposal).await
+    }
+
+    pub(crate) fn output(answer: &serde_json::Value) -> serde_json::Value {
+        assert!(answer["result"]["structuredContent"].is_object(), "the tool answered no structured result: {answer}");
+        answer["result"]["structuredContent"].clone()
+    }
+
+    pub(crate) async fn state_operations_change(state: &AppState, repo: RepoId) -> Uuid {
+        state.spec.ensure_operations_change(repo).await.unwrap().id
+    }
