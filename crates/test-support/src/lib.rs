@@ -103,6 +103,12 @@ pub async fn ephemeral_db_pool() -> PgPool {
         .unwrap_or_else(|e| panic!("test-support: failed to connect to ephemeral database at {db_url}: {e}"))
 }
 
+/// The connection URL of this process's ephemeral, migrated database, for a test that boots
+/// a whole server and hands it a `database_url` instead of a pool.
+pub async fn ephemeral_db_url() -> String {
+    DB_URL.get_or_init(create_and_migrate).await.clone()
+}
+
 /// PgBouncer's own frontend (`docker-compose.yml`'s `pgbouncer` service,
 /// transaction-pooling mode). Overridable via `TEST_PGBOUNCER_URL` for the
 /// same reason [`maintenance_url`] is.

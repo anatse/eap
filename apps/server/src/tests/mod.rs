@@ -14,6 +14,7 @@ mod support;
 pub(crate) use support::*;
 
 mod access_tests;
+mod boot_tests;
 mod agent_runs_tests;
 mod agent_task_lifecycle;
 mod agent_tasks_tests;

@@ -43,6 +43,7 @@ mod model_verify;
 mod oci_registry;
 mod agent_catalog;
 mod config;
+mod boot;
 mod config_overrides;
 mod dlq;
 mod events;
@@ -117,6 +118,7 @@ mod users;
 mod webhooks;
 mod routes;
 mod state_builder;
+use boot::{BootInfo, BootOptions};
 use state_builder::{blob_store_config_from, build_state, shared_embedder_with_options, LazyEmbedder};
 
 use auth::{KeycloakJwtVerifier, PlatformIdentityProvider};
@@ -191,6 +193,13 @@ fn main() {
 /// `tasks/impove_05_09.md`) rather than silenced project-wide.
 #[allow(clippy::panic, clippy::unwrap_used)]
 async fn async_main(cfg: AppConfig) {
+    serve(cfg, BootOptions::production()).await
+}
+
+/// The whole boot and the serving loop. `async_main` is the production call; a test passes
+/// [`BootOptions`] to learn the bound addresses and to leave the global tracing subscriber alone.
+#[allow(clippy::panic, clippy::unwrap_used)]
+async fn serve(cfg: AppConfig, options: BootOptions) {
     // Phase 7, 7F: `kube`'s own `rustls-tls` transport (used by
     // `validate_proposed_change`) panics ("Could not automatically
     // determine the process-level CryptoProvider") unless a process-wide
@@ -207,7 +216,7 @@ async fn async_main(cfg: AppConfig) {
     // the process exits, so this is exactly the right lifetime. Dropping
     // it early would tear down the tracer/logger providers and silently
     // stop OTLP export.
-    let _tracing_guards = init_tracing(&cfg);
+    let _tracing_guards = options.install_tracing.then(|| init_tracing(&cfg));
     let repo_root = PathBuf::from(&cfg.repo_root);
     std::fs::create_dir_all(&repo_root)
         .unwrap_or_else(|e| panic!("failed to create repo root {}: {e}", repo_root.display()));
@@ -756,6 +765,10 @@ async fn async_main(cfg: AppConfig) {
             tracing::error!(error = %e, "SSH server error");
         }
     });
+
+    if let Some(ready) = options.ready {
+        let _ = ready.send(BootInfo { http: bound_addr, internal: internal_addr, ssh: ssh_addr });
+    }
 
     if cfg.tls_enabled {
         let tls_config = server_tls::load_or_generate(Path::new(&cfg.tls_cert_path), Path::new(&cfg.tls_key_path));
