@@ -478,6 +478,20 @@ impl EventProducer {
         Ok(publisher.clone())
     }
 
+    /// A publisher of its own, not the process one, for a test that must leave nothing on the
+    /// broker. The process publisher lives to the end of the process and remembers every topic it
+    /// produced to; at each metadata refresh (librdkafka's default is five minutes) the broker
+    /// auto-creates again the ones a test has deleted. A standalone publisher dies with its test.
+    #[cfg(test)]
+    pub(crate) fn standalone(brokers: &str) -> Result<Self, String> {
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", brokers)
+            .set("message.timeout.ms", "5000")
+            .create()
+            .map_err(|e| format!("failed to construct Kafka producer: {e}"))?;
+        Ok(Self { producer })
+    }
+
     /// Returns the process publisher used by consumers' DLQ paths. The
     /// normal boot path has already called [`Self::new`]; the lazy fallback
     /// keeps isolated consumer tests honest without creating a second
