@@ -1,0 +1,446 @@
+//! The bodies of the tools about proposals and requests for input, and their helpers. The tool
+//! methods in `lib.rs` keep their attributes and signatures and call these.
+
+use crate::*;
+
+impl AgentGateway {
+    pub(crate) async fn get_proposal_context_impl(&self, params: GetProposalContextParams, parts: http::request::Parts) -> Result<Json<GetProposalContextOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_proposal_context", path: None, resource_ref: "" }).await?;
+        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
+        let run = self.agent_runs.get(params.agent_run_id).await.map_err(Self::map_agent_run_error)?;
+        let Some(task_id) = run.agent_task_id else {
+            return Err(McpError::invalid_request("this run has no task, so no proposal request", None));
+        };
+        let Some(request) = metadata::conversation::proposal_request_for_task(&self.db_pool, task_id).await.map_err(Self::map_conversation_error)? else {
+            return Err(McpError::invalid_request("this run's task carries no proposal request", None));
+        };
+        let session = self.owned_conversation(repo_id, request.session_id).await?;
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let events = conversations.list_events(session.id, 0, 500).await.map_err(Self::map_conversation_error)?;
+        let messages = events
+            .iter()
+            .filter(|event| event.kind == "message")
+            .filter_map(|event| {
+                let text = event.payload.get("text").and_then(serde_json::Value::as_str)?;
+                Some(ProposalContextMessage { sequence: event.sequence, actor_subject: event.actor_subject.clone(), text: text.chars().take(4000).collect() })
+            })
+            .collect();
+        let published_payload: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT event.payload FROM conversation_event event
+             WHERE event.session_id = $1
+               AND event.kind = 'provenance'
+               AND event.payload->>'action' IN ('proposal_created', 'proposal_updated')
+               AND EXISTS (
+                   SELECT 1 FROM agent_run run
+                    WHERE run.agent_task_id = $2
+                      AND run.id::TEXT = event.payload->>'agent_run_id'
+               )
+             ORDER BY event.sequence DESC LIMIT 1",
+        )
+            .bind(session.id)
+            .bind(task_id)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to read published proposal state: {error}"), None))?;
+        let published_proposal = published_payload
+            .as_ref()
+            .map(|event| serde_json::json!({
+                "outcome": "created",
+                "branch": event.get("branch"),
+                "commit": event.get("commit"),
+                "merge_request_id": event.get("merge_request_id"),
+                "intent_sha": event.get("intent_sha"),
+                "spec_sha": event.get("spec_sha"),
+            }));
+        let checkpoint_id: Option<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE lineage AS (
+                 SELECT id, parent_run_id FROM agent_run WHERE id = $1
+                 UNION ALL
+                 SELECT parent.id, parent.parent_run_id FROM agent_run parent JOIN lineage child ON child.parent_run_id = parent.id
+             )
+             SELECT checkpoint.id FROM agent_checkpoint checkpoint
+             JOIN lineage ON lineage.id = checkpoint.run_id
+             WHERE checkpoint.task_id = $2 AND checkpoint.state = 'PUBLISHED'
+               AND checkpoint.expires_at > now() AND checkpoint.manifest->>'kind' = 'propose-loop'
+             ORDER BY checkpoint.created_at DESC LIMIT 1",
+        )
+        .bind(params.agent_run_id)
+        .bind(task_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to find this proposal run's recovery checkpoint: {error}"), None))?;
+        let resume_checkpoint = if let Some(checkpoint_id) = checkpoint_id {
+            let checkpoint = self.checkpoints.get(checkpoint_id).await.map_err(Self::map_agent_run_error)?;
+            if checkpoint_digest(metadata::canonical_json_bytes(&checkpoint.manifest)) != checkpoint.manifest_hash {
+                return Err(McpError::internal_error("proposal checkpoint manifest hash mismatch", None));
+            }
+            Some(self.checkpoint_output(checkpoint).await?)
+        } else {
+            None
+        };
+        conversations
+            .append_event(metadata::NewConversationEvent {
+                session_id: session.id,
+                client_event_id: format!("propose:{}:started", params.agent_run_id),
+                kind: "provenance".to_string(),
+                actor_subject: claims.subject.clone(),
+                payload: serde_json::json!({ "action": "proposal_started", "agent_run_id": params.agent_run_id.to_string(), "task_id": task_id.to_string() }),
+            })
+            .await
+            .map_err(Self::map_conversation_error)?;
+        Ok(Json(GetProposalContextOutput { session_id: session.id, task_id, instruction: request.instruction, intent_sha: session.intent_sha, spec_sha: session.spec_sha, messages, resume_checkpoint, published_proposal }))
+    }
+
+    pub(crate) async fn request_proposal_impl(&self, params: RequestProposalParams, parts: http::request::Parts) -> Result<Json<RequestProposalOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "request_proposal", path: None, resource_ref: "" }).await?;
+        let session = self.visible_conversation(&claims, repo_id, params.session_id, None).await?;
+        if session.subject != claims.subject {
+            return Err(McpError::invalid_request("conversation session belongs to another subject", None));
+        }
+        let operations = self.spec.ensure_operations_change(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to ensure operations change: {e}"), None))?;
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let (task, _link, created) = metadata::conversation::request_proposal(
+            &self.db_pool, &conversations, self.agent_tasks.as_ref(), repo_id, params.session_id, &params.client_event_id, &claims.subject, &params.instruction, operations.id,
+        )
+        .await
+        .map_err(Self::map_conversation_error)?;
+        Ok(Json(RequestProposalOutput { task_id: task.id, created }))
+    }
+
+    pub(crate) async fn submit_proposal_impl(&self, params: SubmitProposalParams, parts: http::request::Parts) -> Result<Json<SubmitProposalOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "submit_proposal", path: None, resource_ref: "" }).await?;
+        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
+        let session = self.visible_conversation(&claims, repo_id, params.session_id, Some(params.agent_run_id)).await?;
+        if session.subject != claims.subject && !self.run_carries_proposal_request(params.agent_run_id, params.session_id).await? {
+            return Err(McpError::invalid_request("conversation session belongs to another subject, and this run carries no proposal request for it", None));
+        }
+        if params.client_event_id.trim().is_empty() || params.title.trim().is_empty() {
+            return Err(McpError::invalid_request("client_event_id and title must not be empty", None));
+        }
+        if !spec::is_valid_slug(params.slug.trim()) || params.slug.trim().len() > 64 {
+            return Err(McpError::invalid_request("slug must be a safe change name of 1..64 characters", None));
+        }
+        let slug = params.slug.trim().to_owned();
+        for file in &params.specs {
+            if !spec::is_valid_slug(&file.capability) {
+                return Err(McpError::invalid_request(format!("capability {:?} is not a safe path segment", file.capability), None));
+            }
+        }
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        // The version this proposal puts forward: hashes of what the agent wrote. A person approves
+        // exactly this pair afterwards; adoption accepts nothing else.
+        let (intent_sha, spec_sha) = {
+            use sha2::{Digest, Sha256};
+            let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let intent_sha = hex(&Sha256::digest(params.intent.as_bytes()));
+            let mut specs: Vec<&ProposalSpecFileParam> = params.specs.iter().collect();
+            specs.sort_by(|a, b| a.capability.cmp(&b.capability));
+            let mut hasher = Sha256::new();
+            for file in specs {
+                hasher.update(file.capability.as_bytes());
+                hasher.update([0]);
+                hasher.update(file.content.as_bytes());
+                hasher.update([0]);
+            }
+            (intent_sha, hex(&hasher.finalize()))
+        };
+        let events = conversations.list_events(params.session_id, 0, 500).await.map_err(Self::map_conversation_error)?;
+        let run = params.agent_run_id.to_string();
+        let action_of = |event: &metadata::ConversationEvent| event.payload.get("action").and_then(serde_json::Value::as_str).map(str::to_owned);
+        if let Some(existing) = events.iter().find(|event| event.client_event_id == params.client_event_id) {
+            let action = action_of(existing);
+            if matches!(action.as_deref(), Some("proposal_created") | Some("proposal_updated")) {
+                let text = |key: &str| existing.payload.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+                return Ok(Json(SubmitProposalOutput {
+                    outcome: if action.as_deref() == Some("proposal_updated") { "updated".into() } else { "created".into() },
+                    attempt: 0,
+                    problems: Vec::new(),
+                    branch: text("branch"),
+                    commit: text("commit"),
+                    merge_request_id: text("merge_request_id").and_then(|v| v.parse().ok()),
+                }));
+            }
+            return Err(McpError::invalid_request("client_event_id was already used for another event", None));
+        }
+        let of_this_run = |event: &&metadata::ConversationEvent| event.kind == "provenance" && event.payload.get("agent_run_id").and_then(serde_json::Value::as_str) == Some(run.as_str());
+        if events.iter().filter(of_this_run).any(|event| matches!(action_of(event).as_deref(), Some("proposal_invalid" | "proposal_input_needed"))) {
+            return Err(McpError::invalid_request("this run already ended (proposal_invalid, or it asked for input); a new run must write the proposal", None));
+        }
+        let attempt = events.iter().filter(of_this_run).filter(|event| action_of(event).as_deref() == Some("proposal_attempt")).count() as i64 + 1;
+
+        // Ids the platform stands behind, looked up before the synchronous check.
+        let specs: Vec<(&str, &str)> = params.specs.iter().map(|file| (file.capability.as_str(), file.content.as_str())).collect();
+        let everything = [params.intent.as_str(), params.proposal.as_str(), params.design.as_str(), params.tasks.as_str()].into_iter().chain(specs.iter().map(|(_, content)| *content)).collect::<Vec<_>>().join("\n");
+        let system_id = self
+            .system_repositories
+            .list_for_repo(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve the repository's System: {e}"), None))?
+            .into_iter()
+            .next()
+            .map(|membership| membership.system_id.as_uuid());
+        let mut issued: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if let Some(system_id) = system_id {
+            let candidates = spec::requirement_ids_in(&everything);
+            for candidate in candidates.iter().take(200) {
+                if self.spec.requirement_id_issued(system_id, candidate).await.map_err(|e| McpError::internal_error(format!("failed to check requirement id {candidate}: {e}"), None))? {
+                    issued.insert(candidate.clone());
+                }
+            }
+        }
+        // What this run was actually given: the conversation's messages and what its read tools returned.
+        let seen_rows: Vec<(String, String)> = sqlx::query_as("SELECT kind, reference FROM agent_run_source WHERE agent_run_id = $1")
+            .bind(params.agent_run_id)
+            .fetch_all(&self.db_pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read the run's sources: {e}"), None))?;
+        let ledger = spec::SourceLedger {
+            message_sequences: events.iter().filter(|event| event.kind == "message").map(|event| event.sequence).collect(),
+            seen: seen_rows.into_iter().map(|(kind, reference)| format!("{kind}:{reference}")).collect(),
+        };
+        let proposal_files = spec::ProposalFiles { intent: &params.intent, proposal: &params.proposal, design: &params.design, tasks: &params.tasks, specs: &specs };
+        let mut problems = spec::check_proposal(&proposal_files, &|id| issued.contains(id));
+        problems.extend(spec::check_sources(&proposal_files, &ledger));
+
+        let actor = claims.subject.clone();
+        let record = |client_event_id: String, payload: serde_json::Value| {
+            let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+            let actor = actor.clone();
+            let session_id = params.session_id;
+            async move {
+                conversations
+                    .append_event(metadata::NewConversationEvent { session_id, client_event_id, kind: "provenance".to_string(), actor_subject: actor, payload })
+                    .await
+                    .map_err(Self::map_conversation_error)
+            }
+        };
+        if !problems.is_empty() {
+            let listed: Vec<serde_json::Value> = problems.iter().map(|p| serde_json::json!({ "code": p.code, "subject": p.subject, "detail": p.detail })).collect();
+            record(
+                format!("propose:{run}:attempt:{attempt}"),
+                serde_json::json!({ "action": "proposal_attempt", "agent_run_id": run, "attempt": attempt, "problems": listed }),
+            )
+            .await?;
+            let out = |outcome: &str| SubmitProposalOutput {
+                outcome: outcome.to_owned(),
+                attempt,
+                problems: problems.iter().map(|p| ProposalProblemOutput { code: p.code.to_owned(), subject: p.subject.clone(), detail: p.detail.clone() }).collect(),
+                branch: None,
+                commit: None,
+                merge_request_id: None,
+            };
+            if attempt < 2 {
+                return Ok(Json(out("repair")));
+            }
+            record(
+                format!("propose:{run}:invalid"),
+                serde_json::json!({ "action": "proposal_invalid", "agent_run_id": run, "attempts": attempt, "problems": listed, "summary": "no proposal was written: the repaired result still failed the platform's check" }),
+            )
+            .await?;
+            if let Err(error) = self
+                .agent_runs
+                .transition(params.agent_run_id, &claims.subject, AgentRunStatus::Failed, Some("the repaired proposal still failed the platform's check"), Some("proposal_invalid"), &metadata::AgentRunUsageReport::default())
+                .await
+            {
+                tracing::warn!(%error, run_id = %params.agent_run_id, "could not end the run that submitted an invalid proposal");
+            }
+            return Ok(Json(out("proposal_invalid")));
+        }
+
+        // Valid: the platform, not the agent, writes the branch and opens (or, REQ-AAP-017,
+        // revises) the draft MR.
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let trace = format!("\n\n## Трассировка\nsession: {}\nintent_version: {intent_sha}\nspec_version: {spec_sha}\nauthored: agent-authored\nagent_run: {run}\n", params.session_id);
+        files.push((format!("openspec/changes/{slug}/intent.md"), format!("{}{trace}", params.intent.trim_end()).into_bytes()));
+        files.push((format!("openspec/changes/{slug}/proposal.md"), params.proposal.clone().into_bytes()));
+        files.push((format!("openspec/changes/{slug}/design.md"), params.design.clone().into_bytes()));
+        files.push((format!("openspec/changes/{slug}/tasks.md"), params.tasks.clone().into_bytes()));
+        for file in &params.specs {
+            files.push((format!("openspec/changes/{slug}/specs/{}/spec.md", file.capability), file.content.clone().into_bytes()));
+        }
+        files.push((format!("openspec/changes/{slug}/scope.yaml"), change_scope_file(repo_id).into_bytes()));
+        let operations: Vec<git::FileOp> = files.iter().map(|(path, content)| git::FileOp::Write { path: path.clone(), mode: git::FileMode::Regular, content: content.clone() }).collect();
+        let branch = format!("agent/proposal/{}/{slug}", params.session_id);
+        let branch_ref = format!("refs/heads/{branch}");
+
+        // REQ-AAP-017: the branch name is deterministic in (session_id, slug), so its current
+        // tip (if any) is this exact proposal's own prior revision, never another one's.
+        let existing_tip = self
+            .git_backend
+            .list_refs(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?
+            .into_iter()
+            .find(|r| r.name == branch_ref)
+            .map(|r| r.target);
+
+        let (parent, existing_merge_request_id) = match &existing_tip {
+            None => (self.resolve_ref(repo_id, "").await?, None),
+            Some(tip) => {
+                // The deterministic branch ties every revision to the one merge request its
+                // first successful submission opened -- found in this same conversation's own
+                // history, never guessed from the branch name alone.
+                let prior_mr_id = events
+                    .iter()
+                    .rev()
+                    .find_map(|event| {
+                        if !matches!(action_of(event).as_deref(), Some("proposal_created") | Some("proposal_updated")) {
+                            return None;
+                        }
+                        if event.payload.get("branch").and_then(serde_json::Value::as_str) != Some(branch.as_str()) {
+                            return None;
+                        }
+                        event.payload.get("merge_request_id").and_then(serde_json::Value::as_str).and_then(|v| v.parse::<Uuid>().ok())
+                    })
+                    .ok_or_else(|| McpError::internal_error("the proposal branch already exists, but its merge request could not be found in this conversation's own history", None))?;
+                let mr = self
+                    .merge_requests
+                    .get(prior_mr_id)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to read the existing proposal's merge request: {e}"), None))?;
+                if mr.status != MergeRequestStatus::Open {
+                    return Err(McpError::invalid_request(
+                        format!("the existing proposal's merge request is {:?}, not open; a revision cannot land on it", mr.status),
+                        None,
+                    ));
+                }
+                (tip.clone(), Some(prior_mr_id))
+            }
+        };
+        let tree = self.git_backend.write_tree_with_files(repo_id, parent.clone(), &operations).await.map_err(|e| McpError::invalid_request(format!("failed to build the proposal tree: {e}"), None))?;
+        let signature = git::Signature { name: claims.subject.clone(), email: format!("{}@platform.invalid", claims.subject) };
+        let message = if existing_merge_request_id.is_some() { format!("proposal revision: {}", params.title.trim()) } else { format!("proposal: {}", params.title.trim()) };
+        let commit = self.git_backend.create_commit(repo_id, tree, std::slice::from_ref(&parent), signature, &message).await.map_err(|e| McpError::internal_error(format!("failed to create the proposal commit: {e}"), None))?;
+        let ref_old = existing_tip.clone().unwrap_or_else(|| common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex"));
+        self.git_backend.update_ref(repo_id, &branch_ref, ref_old, commit.clone()).await.map_err(|e| {
+            McpError::invalid_request(
+                format!("failed to {} branch {branch:?}: {e}", if existing_merge_request_id.is_some() { "update" } else { "create" }),
+                None,
+            )
+        })?;
+
+        let mr_id = match existing_merge_request_id {
+            Some(mr_id) => mr_id,
+            None => {
+                let description = format!("Written by agent run {run} from conversation session {}.\n\nIntent SHA: {intent_sha}\nSpec SHA: {spec_sha}", params.session_id);
+                let meta = ProvenanceMeta {
+                    session_id: Self::session_id_header(&parts),
+                    repository_change_id: params.repository_change_id,
+                    agent_task_id: params.agent_task_id,
+                    agent_run_id: Some(params.agent_run_id),
+                    commit_sha: Some(commit.to_string()),
+                    ..Default::default()
+                };
+                let mr = self
+                    .open_one_merge_request(
+                        &claims,
+                        kind,
+                        "submit_proposal",
+                        OpenMergeRequestSpec { repo_id, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: params.title.trim(), description: &description, is_draft: true },
+                        meta,
+                    )
+                    .await?;
+                mr.id
+            }
+        };
+        // The session now names the version this proposal put forward, unapproved -- a
+        // revision's different content hashes to a different (intent_sha, spec_sha) pair, so
+        // REQ-AAP-006's approval invalidation falls out of this alone: the prior approval row
+        // stays keyed to the old pair and simply does not cover the new one.
+        conversations.propose_version(params.session_id, &intent_sha, &spec_sha).await.map_err(Self::map_conversation_error)?;
+        let action = if existing_merge_request_id.is_some() { "proposal_updated" } else { "proposal_created" };
+        record(
+            params.client_event_id.clone(),
+            serde_json::json!({
+                "action": action, "authored": "agent-authored", "agent_run_id": run, "session_id": params.session_id,
+                "branch": branch, "commit": commit.to_string(), "merge_request_id": mr_id, "intent_sha": intent_sha, "spec_sha": spec_sha,
+                "artifact_paths": files.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+                "sources": ledger.seen.iter().collect::<Vec<_>>(),
+            }),
+        )
+        .await?;
+        let outcome = if existing_merge_request_id.is_some() { "updated" } else { "created" };
+        Ok(Json(SubmitProposalOutput { outcome: outcome.into(), attempt, problems: Vec::new(), branch: Some(branch), commit: Some(commit.to_string()), merge_request_id: Some(mr_id) }))
+    }
+
+    pub(crate) async fn request_proposal_input_impl(&self, params: RequestProposalInputParams, parts: http::request::Parts) -> Result<Json<RequestProposalInputOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "request_proposal_input", path: None, resource_ref: "" }).await?;
+        let session = self.visible_conversation(&claims, repo_id, params.session_id, Some(params.agent_run_id)).await?;
+        if session.subject != claims.subject && !self.run_carries_proposal_request(params.agent_run_id, params.session_id).await? {
+            return Err(McpError::invalid_request("conversation session belongs to another subject, and this run carries no proposal request for it", None));
+        }
+        let questions: Vec<String> = params.questions.iter().map(|q| q.trim().to_owned()).filter(|q| !q.is_empty()).collect();
+        if params.client_event_id.trim().is_empty() || questions.is_empty() || questions.len() > 5 || questions.iter().any(|q| q.chars().count() > 500) {
+            return Err(McpError::invalid_request("client_event_id and 1..5 questions of at most 500 characters each are required", None));
+        }
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let events = conversations.list_events(params.session_id, 0, 500).await.map_err(Self::map_conversation_error)?;
+        let run = params.agent_run_id.to_string();
+        let action_of = |event: &metadata::ConversationEvent| event.payload.get("action").and_then(serde_json::Value::as_str).map(str::to_owned);
+        if let Some(existing) = events.iter().find(|event| event.client_event_id == params.client_event_id) {
+            if action_of(existing).as_deref() == Some("proposal_input_needed") && existing.payload.get("agent_run_id").and_then(serde_json::Value::as_str) == Some(run.as_str()) {
+                self.block_proposal_task_for_input(repo_id, params.session_id, params.agent_run_id, &claims.subject).await?;
+                return Ok(Json(RequestProposalInputOutput { event_id: existing.id, run_outcome: "needs_input".into() }));
+            }
+            return Err(McpError::invalid_request("client_event_id was already used for another event", None));
+        }
+        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
+        let ended_or_done = events.iter().any(|event| {
+            event.kind == "provenance"
+                && event.payload.get("agent_run_id").and_then(serde_json::Value::as_str) == Some(run.as_str())
+                && matches!(action_of(event).as_deref(), Some("proposal_invalid" | "proposal_input_needed" | "proposal_created"))
+        });
+        if ended_or_done {
+            return Err(McpError::invalid_request("this run has already ended or written its proposal", None));
+        }
+        let (event, _) = conversations
+            .append_event(metadata::NewConversationEvent {
+                session_id: params.session_id,
+                client_event_id: params.client_event_id.clone(),
+                kind: "request".to_string(),
+                actor_subject: claims.subject.clone(),
+                payload: serde_json::json!({ "action": "proposal_input_needed", "agent_run_id": run, "questions": questions }),
+            })
+            .await
+            .map_err(Self::map_conversation_error)?;
+        // The run's own mark, so a run that asked cannot go on to submit a proposal.
+        conversations
+            .append_event(metadata::NewConversationEvent {
+                session_id: params.session_id,
+                client_event_id: format!("propose:{run}:input-needed"),
+                kind: "provenance".to_string(),
+                actor_subject: claims.subject.clone(),
+                payload: serde_json::json!({ "action": "proposal_input_needed", "agent_run_id": run, "request_event_id": event.id }),
+            })
+            .await
+            .map_err(Self::map_conversation_error)?;
+        // Release the proposal task's active claim as a blocked task while a person supplies
+        // the missing scope. The event is durable first; a retry repairs this transition
+        // through the idempotent branch above if this write fails.
+        self.block_proposal_task_for_input(repo_id, params.session_id, params.agent_run_id, &claims.subject).await?;
+        // A run that never reported `running` (the worker did, a test may not) goes through it:
+        // `created` cannot complete.
+        if let Ok(run) = self.agent_runs.get(params.agent_run_id).await
+            && run.status == AgentRunStatus::Created
+            && let Err(error) = self.agent_runs.transition(params.agent_run_id, &claims.subject, AgentRunStatus::Running, None, None, &metadata::AgentRunUsageReport::default()).await
+        {
+            tracing::warn!(%error, run_id = %params.agent_run_id, "could not start the run that asked for input");
+        }
+        if let Err(error) = self
+            .agent_runs
+            .transition(params.agent_run_id, &claims.subject, AgentRunStatus::Completed, Some("the conversation does not say enough to write a proposal; the questions are in it"), Some("needs_input"), &metadata::AgentRunUsageReport::default())
+            .await
+        {
+            tracing::warn!(%error, run_id = %params.agent_run_id, "could not end the run that asked for input");
+        }
+        Ok(Json(RequestProposalInputOutput { event_id: event.id, run_outcome: "needs_input".into() }))
+    }
+}
