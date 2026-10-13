@@ -10,6 +10,7 @@ import { splitRequirementText } from "./scenario";
 import { RequirementStatusBadge } from "./StatusBadges";
 import { TaskList } from "./TaskList";
 import { getChangeTaskProgress } from "./taskProgress";
+import type { VerdictState } from "./useSpecData";
 
 /// Sections of one change, each a block of its own so the navigator can open a
 /// single artifact (proposal, tasks, one capability's deltas) and the history
@@ -129,9 +130,9 @@ export function ChangeDeltas({ detail, capability }: { detail: SpecChangeInfo; c
   );
 }
 
-export function ChangeTasks({ detail, adoptedTasks }: { detail: SpecChangeInfo; adoptedTasks: SpecChangeTasks | null }) {
+export function ChangeTasks({ detail, adoptedTasks, verdicts }: { detail: SpecChangeInfo; adoptedTasks: SpecChangeTasks | null; verdicts?: VerdictState }) {
   if (detail.tasks.length === 0) return null;
-  return <TaskList detail={detail} adoptedTasks={adoptedTasks} />;
+  return <TaskList detail={detail} adoptedTasks={adoptedTasks} verdicts={verdicts} />;
 }
 
 export function ChangeWorkspaces({ detail }: { detail: SpecChangeInfo }) {

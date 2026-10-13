@@ -11,6 +11,7 @@ import { ChangeCard } from "./ChangeCard";
 import { ChangeDeltas, ChangeProposal, ChangeTasks } from "./ChangeSections";
 import { relatedAgentActions } from "./taskProgress";
 import { type SpecItem, designFileHref, designFilePath } from "./specNav";
+import { useTaskVerdicts } from "./useSpecData";
 
 /// The content pane for one change selected in the navigator: the change itself
 /// or one of its artifacts (proposal, tasks, one capability's deltas).
@@ -32,6 +33,7 @@ export function ChangeView({
   const { t } = useTranslation();
   const [adoptedTasks, setAdoptedTasks] = useState<SpecChangeTasks | null>(null);
   const wantsTasks = item.kind === "change_artifact" && item.artifact === "tasks";
+  const verdicts = useTaskVerdicts(systemId, change.slug, wantsTasks);
 
   useEffect(() => {
     if (!wantsTasks) return;
@@ -70,7 +72,7 @@ export function ChangeView({
           )}
           {item.kind === "change_artifact" && item.artifact === "design" && <DesignDoc change={change} />}
           {item.kind === "change_artifact" && item.artifact === "proposal" && (detail.proposal ? <ChangeProposal detail={detail} /> : <Missing />)}
-          {item.kind === "change_artifact" && item.artifact === "tasks" && (detail.tasks.length > 0 ? <ChangeTasks detail={detail} adoptedTasks={adoptedTasks} /> : <Missing />)}
+          {item.kind === "change_artifact" && item.artifact === "tasks" && (detail.tasks.length > 0 ? <ChangeTasks detail={detail} adoptedTasks={adoptedTasks} verdicts={verdicts} /> : <Missing />)}
           {item.kind === "change_delta" &&
             (detail.deltas.some((d) => d.capability_key === item.capability) ? <ChangeDeltas detail={detail} capability={item.capability} /> : <Missing />)}
         </div>

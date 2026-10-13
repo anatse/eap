@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type AgentActivityEntry, type SpecChangeInfo, type SpecChangeSummaryInfo, getSpecChange, getSpecChanges, listAgentActivity } from "@/api";
+import { type AgentActivityEntry, type SpecChangeInfo, type SpecChangeSummaryInfo, getSpecChange, getSpecChangeVerdicts, getSpecChanges, listAgentActivity } from "@/api";
 
 export interface SpecChanges {
   /// `null` while loading.
@@ -77,4 +77,34 @@ export function useChangeDetails(systemId: string | null): ChangeDetails {
   );
 
   return { details, load, errors };
+}
+
+export type VerdictState =
+  | { state: "loading" }
+  /// The server could not answer (an older server without the batch answer, a rights refusal): red and green are not guessed.
+  | { state: "unavailable" }
+  | { state: "ready"; byNumber: ReadonlyMap<string, "green" | "red" | "none"> };
+
+/// The verdict of every task of one change, read once from the platform's check records (design D6).
+export function useTaskVerdicts(systemId: string | null, slug: string, enabled: boolean): VerdictState {
+  const [state, setState] = useState<VerdictState>({ state: "loading" });
+  useEffect(() => {
+    if (!enabled || !systemId) return;
+    let cancelled = false;
+    setState({ state: "loading" });
+    void getSpecChangeVerdicts(systemId, slug)
+      .then((result) => {
+        if (cancelled) return;
+        const byNumber = new Map<string, "green" | "red" | "none">();
+        for (const task of result.tasks) if (task.number) byNumber.set(task.number, task.verdict);
+        setState({ state: "ready", byNumber });
+      })
+      .catch(() => {
+        if (!cancelled) setState({ state: "unavailable" });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [systemId, slug, enabled]);
+  return state;
 }

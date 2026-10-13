@@ -3273,6 +3273,27 @@ export interface SpecChangeTasks {
   repositories: SpecChangeRepositoryTasks[];
 }
 
+/// One verdict per `tasks.md` line (design D6): green = every check of the head commit of the task's newest
+/// open Merge Request succeeded, red = at least one failed, none = no checks (or no Merge Request).
+export interface SpecTaskVerdictInfo {
+  number: string | null;
+  verdict: "green" | "red" | "none";
+}
+
+export interface SpecChangeVerdicts {
+  kind: "change";
+  change: { slug: string; title: string | null; archived: boolean };
+  tasks: SpecTaskVerdictInfo[];
+}
+
+/// `GET /systems/{id}/spec/trace?change=<slug>`: the red/green verdict of every task in one answer. An
+/// older server answers 400 (it knows only `&task=`); the caller treats a throw as "verdicts unavailable".
+export async function getSpecChangeVerdicts(systemId: string, slug: string): Promise<SpecChangeVerdicts> {
+  const res = await apiFetch(`/systems/${systemId}/spec/trace?change=${encodeURIComponent(slug)}`);
+  await expectOk(res, "GET spec change verdicts");
+  return (await res.json()) as SpecChangeVerdicts;
+}
+
 /// `GET /systems/{id}/spec/changes/{slug}/tasks`.
 export async function getSpecChangeTasks(systemId: string, slug: string): Promise<SpecChangeTasks> {
   const res = await apiFetch(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}/tasks`);
