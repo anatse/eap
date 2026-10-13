@@ -32,6 +32,63 @@ pub struct SkillsProfile {
     pub notes: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct StageSkillsetPin {
+    pub skillset: String,
+    pub version: u32,
+    #[serde(default)]
+    pub content: serde_json::Value,
+}
+
+pub fn parse_stage_skillsets(raw: &str) -> Result<Vec<StageSkillsetPin>> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let pins: Vec<StageSkillsetPin> = serde_json::from_str(raw).context("AGENT_WORKER_STAGE_SKILLSETS is not a pinned skillset list")?;
+    if pins.iter().any(|pin| pin.skillset.trim().is_empty() || pin.version == 0) {
+        bail!("AGENT_WORKER_STAGE_SKILLSETS contains an invalid skillset pin");
+    }
+    Ok(pins)
+}
+
+pub fn stage_skillset_notes(pins: &[StageSkillsetPin]) -> Vec<String> {
+    pins.iter().filter_map(|pin| {
+        pin.content.get("notes").and_then(serde_json::Value::as_str)
+            .map(str::trim).filter(|notes| !notes.is_empty())
+            .map(|notes| format!("{}@{}:\n{}", pin.skillset, pin.version, notes))
+    }).collect()
+}
+
+pub fn combined_notes(deployment_notes: Option<&str>, pins: &[StageSkillsetPin]) -> Option<String> {
+    let mut sections = deployment_notes.map(str::trim).filter(|notes| !notes.is_empty()).map(str::to_owned).into_iter().collect::<Vec<_>>();
+    sections.extend(stage_skillset_notes(pins));
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+pub fn stage_skillsets_section(pins: &[StageSkillsetPin], offered: &[String]) -> Option<String> {
+    let notes = stage_skillset_notes(pins);
+    let tools = stage_skillset_tools(pins, offered);
+    if notes.is_empty() && tools.is_empty() { return None; }
+    let mut parts = Vec::new();
+    if !tools.is_empty() {
+        parts.push(format!("Skillset tools already available in this run: {}.", tools.join(", ")));
+    }
+    if !notes.is_empty() {
+        parts.push(format!("Notes from the selected stage skillsets:\n{}", notes.join("\n\n")));
+    }
+    Some(parts.join("\n\n"))
+}
+
+pub fn stage_skillset_tools(pins: &[StageSkillsetPin], offered: &[String]) -> Vec<String> {
+    let mut tools = Vec::new();
+    for name in pins.iter().flat_map(|pin| pin.content.get("tools").and_then(serde_json::Value::as_array).into_iter().flatten())
+        .filter_map(serde_json::Value::as_str).filter(|name| offered.iter().any(|tool| tool == name))
+    {
+        if !tools.iter().any(|tool| tool == name) { tools.push(name.to_owned()); }
+    }
+    tools
+}
+
 /// Empty means "this deployment declares no skills". Anything else must parse:
 /// a profile that is silently ignored is a profile applied only on paper.
 pub fn parse_skills_profile(raw: &str) -> Result<Option<SkillsProfile>> {
@@ -149,7 +206,11 @@ impl Worker {
     /// something this run does not have. Failure never stops the run: the model
     /// still has the tool definitions themselves.
     pub(super) async fn skills_section(&mut self, offered: &[String]) -> Option<String> {
-        let profile = self.config.skills.clone()?;
+        let profile = self.config.skills.clone();
+        if profile.is_none() {
+            return stage_skillsets_section(&self.config.stage_skillsets, offered);
+        }
+        let profile = profile?;
         let wanted: Vec<String> = match &profile.tools {
             Some(chosen) => chosen.iter().filter(|name| offered.contains(name)).cloned().collect(),
             None => offered.to_vec(),
@@ -182,7 +243,10 @@ impl Worker {
             chars: rendered.text.chars().count(),
             notes_chars: rendered.notes_chars,
         });
-        Some(rendered.text)
+        let stage = stage_skillsets_section(&self.config.stage_skillsets, offered)
+            .map(|section| format!("\n\n{section}"))
+            .unwrap_or_default();
+        Some(format!("{}{stage}", rendered.text))
     }
 }
 
@@ -192,6 +256,18 @@ mod tests {
 
     fn card(tool: &str) -> SkillCard {
         SkillCard { tool: tool.into(), summary: format!("Does {tool}."), use_when: None, not_for: None, required: vec!["query".into()], optional: vec!["limit".into()], example_arguments: json!({"query": "<query>"}) }
+    }
+
+    #[test]
+    fn stage_skillset_notes_keep_yaml_order_and_tools_stay_inside_the_offered_set() {
+        let pins = parse_stage_skillsets(r#"[
+            {"skillset":"first","version":1,"content":{"notes":"first notes","tools":["mcp__safe","mcp__admin"]}},
+            {"skillset":"second","version":3,"content":{"notes":"second notes"}}
+        ]"#).unwrap();
+        let text = stage_skillsets_section(&pins, &["mcp__safe".into()]).unwrap();
+        assert!(text.find("first notes").unwrap() < text.find("second notes").unwrap(), "{text}");
+        assert!(text.contains("mcp__safe") && !text.contains("mcp__admin"), "{text}");
+        assert!(parse_stage_skillsets(r#"[{"skillset":"first","version":0}]"#).is_err());
     }
 
     /// REQ-EAQ-004: the model reads when to call a tool and when not, from the

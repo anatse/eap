@@ -73,6 +73,8 @@ pub struct ProductProcessAgentBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_version: Option<u32>,
     pub backend: ProductProcessExecutionBackend,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skillsets: Vec<ProductProcessSkillsetBinding>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,13 +310,15 @@ pub fn validate_product_process(
                 )));
             }
         }
+        let main_skillsets = stage.agent.as_ref().map(|agent| agent.skillsets.as_slice()).unwrap_or(&[]);
         for (field, bindings) in [
-            ("before_skills", &stage.before_skills),
-            ("after_skills", &stage.after_skills),
+            ("agent.skillsets", main_skillsets),
+            ("before_skills", stage.before_skills.as_slice()),
+            ("after_skills", stage.after_skills.as_slice()),
         ] {
             let mut seen = HashSet::with_capacity(bindings.len());
             for binding in bindings {
-                if !crate::is_valid_slug(&binding.skillset) || binding.version == 0 {
+                if !crate::is_valid_slug(&binding.skillset) || binding.version == 0 || binding.version > i32::MAX as u32 {
                     return Err(ProductProcessError(format!(
                         "stage {:?} has invalid {field} skill-set reference {:?} version {}",
                         stage.id, binding.skillset, binding.version
@@ -488,8 +492,8 @@ mod tests {
                 1,
             )
             .replacen(
-                "    role: reader\n    inputs: []",
-                "    role: reader\n    agent:\n      profile_id: discovery-worker\n      profile_version: 3\n      backend: kubernetes_job\n    before_skills:\n      - skillset: discovery-brief\n        version: 2\n    after_skills:\n      - skillset: verify-discovery\n        version: 1\n    inputs: []",
+                "      profile_id: openai-compatible-explore-worker\n      backend: kubernetes_job",
+                "      profile_id: discovery-worker\n      profile_version: 3\n      backend: kubernetes_job\n    before_skills:\n      - skillset: discovery-brief\n        version: 2\n    after_skills:\n      - skillset: verify-discovery\n        version: 1",
                 1,
             );
 
@@ -507,6 +511,25 @@ mod tests {
         assert_eq!(stage["before_skills"][0]["version"], 2);
         assert_eq!(stage["after_skills"][0]["skillset"], "verify-discovery");
         assert_eq!(stage["after_skills"][0]["version"], 1);
+    }
+
+    #[test]
+    fn imports_main_phase_skillsets_as_distinct_ordered_catalog_bindings() {
+        let controller_document = REAL_DOCUMENT.replacen(
+            "      backend: kubernetes_job\n    inputs: []",
+            "      backend: kubernetes_job\n      skillsets:\n        - skillset: existing-one\n          version: 2\n        - skillset: existing-two\n          version: 1\n    before_skills:\n      - skillset: setup-hook\n        version: 1\n    after_skills:\n      - skillset: cleanup-hook\n        version: 3\n    inputs: []",
+            1,
+        );
+
+        let parsed = parse_product_process("ai-product-lifecycle", &controller_document)
+            .expect("main phase skillsets are valid schema bindings");
+        let stage = serde_json::to_value(&parsed.definition).unwrap();
+        let stage = &stage["stages"][0];
+        assert_eq!(stage["agent"]["skillsets"][0]["skillset"], "existing-one");
+        assert_eq!(stage["agent"]["skillsets"][0]["version"], 2);
+        assert_eq!(stage["agent"]["skillsets"][1]["skillset"], "existing-two");
+        assert_eq!(stage["before_skills"][0]["skillset"], "setup-hook");
+        assert_eq!(stage["after_skills"][0]["skillset"], "cleanup-hook");
     }
 
     #[test]
@@ -547,19 +570,16 @@ mod tests {
 
     #[test]
     fn schema_v2_requires_controller_mode_and_rejects_unknown_execution_backends() {
-        let missing_mode = REAL_DOCUMENT.replacen("schema_version: 1", "schema_version: 2", 1);
+        let missing_mode = REAL_DOCUMENT.replace("execution_mode: controller_driven\n", "");
         assert!(parse_product_process("ai-product-lifecycle", &missing_mode)
             .unwrap_err()
             .to_string()
             .contains("requires execution_mode controller_driven"));
 
-        let controller_document = REAL_DOCUMENT
-            .replacen("schema_version: 1", "schema_version: 2\nexecution_mode: controller_driven", 1)
-            .replacen(
-                "    role: reader\n    inputs: []",
-                "    role: reader\n    agent:\n      profile_id: discovery-worker\n      profile_version: 1\n      backend: unsupported_executor\n    inputs: []",
-                1,
-            );
+        let controller_document = REAL_DOCUMENT.replace(
+            "backend: kubernetes_job",
+            "backend: unsupported_executor",
+        );
         assert!(parse_product_process("ai-product-lifecycle", &controller_document)
             .unwrap_err()
             .to_string()

@@ -181,6 +181,9 @@ pub struct AgentTaskResponse {
     /// task 2.1: free-text labels a harness interprets on its own.
     /// `[]` when untagged, always present (not `Option`).
     pub skill_tags: Vec<String>,
+    /// Immutable stage skillsets pinned to the task's product-process execution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_skillsets: Option<serde_json::Value>,
     /// Why a `blocked` task waits: `dependencies`, `clarification` or
     /// `decomposition` (REQ-ACI-017). Absent for any other status.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -262,6 +265,24 @@ async fn attach_model_limit_wait(pool: &sqlx::PgPool, mut responses: Vec<AgentTa
     responses
 }
 
+async fn attach_process_skillsets(pool: &sqlx::PgPool, mut responses: Vec<AgentTaskResponse>) -> Result<Vec<AgentTaskResponse>, sqlx::Error> {
+    let ids: Vec<Uuid> = responses.iter().map(|response| response.id).collect();
+    if ids.is_empty() {
+        return Ok(responses);
+    }
+    let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
+        "SELECT task.id, execution.resolved_skillsets
+           FROM agent_task task
+           JOIN product_process_execution execution ON execution.id = task.product_process_execution_id
+          WHERE task.id = ANY($1) AND jsonb_array_length(execution.resolved_skillsets) > 0",
+    ).bind(&ids).fetch_all(pool).await?;
+    let by_id: std::collections::HashMap<Uuid, serde_json::Value> = rows.into_iter().collect();
+    for response in &mut responses {
+        response.resolved_skillsets = by_id.get(&response.id).cloned();
+    }
+    Ok(responses)
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct TaskOpenSpecLinkage {
     pub change_slug: String,
@@ -290,6 +311,7 @@ impl From<AgentTask> for AgentTaskResponse {
             skill_tags: t.skill_tags,
             blocked_reason: t.blocked_reason.map(|reason| reason.as_str()),
             openspec: None,
+            resolved_skillsets: None,
             model_limit_wait: None,
             start_not_before: t.start_not_before,
             dispatch_wait: None,
@@ -482,12 +504,20 @@ pub async fn list_tasks(State(state): State<AppState>, headers: HeaderMap, Path(
         // stay that way even if that invariant is ever violated.
         let tasks: Vec<_> = tasks.into_iter().filter(|t| t.repo_id == repo_id && status.is_none_or(|s| t.status == s)).collect();
         let responses = attach_openspec_linkage(&state.db_pool, tasks.into_iter().map(AgentTaskResponse::from).collect()).await;
+        let responses = match attach_process_skillsets(&state.db_pool, responses).await {
+            Ok(responses) => responses,
+            Err(error) => return error_response(Error::Other(format!("failed to load pinned product-process skillsets: {error}"))),
+        };
         let responses = attach_dispatch_wait(&state.db_pool, attach_model_limit_wait(&state.db_pool, responses).await).await;
         return Json(responses).into_response();
     }
     match state.agent_tasks.list_for_repo(repo_id, status).await {
         Ok(tasks) => {
             let responses = attach_openspec_linkage(&state.db_pool, tasks.into_iter().map(AgentTaskResponse::from).collect()).await;
+            let responses = match attach_process_skillsets(&state.db_pool, responses).await {
+                Ok(responses) => responses,
+                Err(error) => return error_response(Error::Other(format!("failed to load pinned product-process skillsets: {error}"))),
+            };
             let responses = attach_dispatch_wait(&state.db_pool, attach_model_limit_wait(&state.db_pool, responses).await).await;
             Json(responses).into_response()
         }
@@ -503,6 +533,10 @@ pub async fn get_task(State(state): State<AppState>, headers: HeaderMap, Path((i
     match get_owned(&state, repo_id, task_id).await {
         Ok(task) => {
             let responses = attach_openspec_linkage(&state.db_pool, vec![AgentTaskResponse::from(task)]).await;
+            let responses = match attach_process_skillsets(&state.db_pool, responses).await {
+                Ok(responses) => responses,
+                Err(error) => return error_response(Error::Other(format!("failed to load pinned product-process skillsets: {error}"))),
+            };
             let mut responses = attach_dispatch_wait(&state.db_pool, attach_model_limit_wait(&state.db_pool, responses).await).await;
             Json(responses.remove(0)).into_response()
         }
@@ -578,7 +612,11 @@ pub async fn claim_task(State(state): State<AppState>, headers: HeaderMap, Path(
     match state.agent_tasks.claim(task_id, &claims.subject).await {
         Ok(task) => {
             publish_task_status_changed(&state, &task, existing.status.as_str()).await;
-            Json(AgentTaskResponse::from(task)).into_response()
+            let mut responses = match attach_process_skillsets(&state.db_pool, vec![AgentTaskResponse::from(task)]).await {
+                Ok(responses) => responses,
+                Err(error) => return error_response(Error::Other(format!("failed to load pinned product-process skillsets: {error}"))),
+            };
+            Json(responses.remove(0)).into_response()
         }
         Err(e) => error_response(e),
     }

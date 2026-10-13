@@ -1132,6 +1132,7 @@ pub(super) mod tests {
             max_command_seconds: 60,
             tls_insecure: false,
             skills: None,
+            stage_skillsets: Vec::new(),
             history_max_chars: None, process: None, advisor: None,
         }
     }
