@@ -1829,16 +1829,19 @@ impl SpecStore {
             .bind(main_result).execute(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to record the human main phase: {error}")))?;
 
-        let tags = vec!["explore".to_string(), format!("product-process-profile:{}@{}", profile_id, profile_version)];
+        let tags = vec!["explore".to_string(), format!("product-process-profile:{profile_id}@{profile_version}")];
         let mut previous_task = None;
         let mut first_task = None;
+        let stage_id = &stage.id;
         for (index, (binding, pins)) in stage.after_skills.iter().zip(pins_by_order.iter()).enumerate() {
             let task_id = Uuid::new_v4();
             let phase_order = i32::try_from(index + 1).map_err(|_| Error::Other("too many review after hooks".into()))?;
             let task_status = if index == 0 { "open" } else { "blocked" };
             let blocked_reason = if index == 0 { None } else { Some("dependencies") };
-            let title = format!("After hook for product-process review: {}", stage.id);
-            let description = format!("Run pinned skill set {}@{} after approved review {} for merge request {}.", binding.skillset, binding.version, review_id, mr_id);
+            let skillset = &binding.skillset;
+            let skillset_version = binding.version;
+            let title = format!("After hook for product-process review: {stage_id}");
+            let description = format!("Run pinned skill set {skillset}@{skillset_version} after approved review {review_id} for merge request {mr_id}.");
             sqlx::query(
                 "INSERT INTO agent_task (id, repo_id, title, description, status, blocked_reason, priority,
                      author_subject, repository_change_id, product_process_execution_id, skill_tags)
