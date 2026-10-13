@@ -1084,9 +1084,11 @@ use super::*;
         };
         let (status, etag, bytes) = feed(None).await;
         assert_eq!(status, StatusCode::OK);
+        // The feed names a deployment by its catalog identity (the UUID), not by its slug.
+        let dep_id = made["id"].as_str().expect("the created deployment has its id").to_owned();
         let read = |bytes: &[u8]| {
             let catalog = DispatchCatalog::from_json(bytes).expect("the controller's own parser must accept the feed");
-            catalog.deployments.into_iter().find(|d| d.id == dep_slug).expect("the deployment is in the feed")
+            catalog.deployments.into_iter().find(|d| d.id == dep_id).expect("the deployment is in the feed")
         };
         let before = read(&bytes);
         let skills = before.skills.as_ref().expect("the deployment has a skills profile");
