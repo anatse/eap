@@ -413,6 +413,15 @@ pub struct StoredChange {
     pub tasks: Vec<ChangeTask>,
 }
 
+impl StoredChange {
+    /// The checklist line an adopted `agent_task` points at through its
+    /// `spec_change_task_id` -- the one join REST and MCP both use to give an
+    /// adopted task the fields of its `tasks.md` line (REQ-SVW-001).
+    pub fn task(&self, spec_change_task_id: Uuid) -> Option<&ChangeTask> {
+        self.tasks.iter().find(|task| task.id == Some(spec_change_task_id))
+    }
+}
+
 /// The current Git projection of one product-process document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoredProcessDefinition {

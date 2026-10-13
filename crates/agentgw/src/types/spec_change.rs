@@ -85,6 +85,28 @@ pub struct SpecChangeTaskOutput {
     pub number: Option<String>,
     pub text: String,
     pub done: bool,
+    /// Read from `text` by `spec::parse_task_line` -- the same fields the REST
+    /// `GET /systems/{id}/spec/changes/{slug}` carries (REQ-SVW-001).
+    #[serde(flatten)]
+    pub fields: spec::TaskFields,
+}
+
+impl From<spec::ChangeTask> for SpecChangeTaskOutput {
+    fn from(task: spec::ChangeTask) -> Self {
+        Self { section: task.section, number: task.number, text: task.text, done: task.done, fields: task.fields }
+    }
+}
+
+/// An adopted agent task together with the fields of the `tasks.md` line it
+/// was adopted from (absent for a task not adopted from the change's own list).
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ChangeTaskOutput {
+    #[serde(flatten)]
+    pub task: AgentTaskOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<spec::TaskFields>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -164,7 +186,7 @@ pub struct ChangeRepositoryTasksOutput {
     pub repo_id: Uuid,
     pub repository_change_id: Uuid,
     pub repository_change_status: String,
-    pub tasks: Vec<AgentTaskOutput>,
+    pub tasks: Vec<ChangeTaskOutput>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]

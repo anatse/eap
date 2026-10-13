@@ -397,7 +397,7 @@ impl AgentGateway {
             tasks: change
                 .tasks
                 .into_iter()
-                .map(|task| SpecChangeTaskOutput { section: task.section, number: task.number, text: task.text, done: task.done })
+                .map(SpecChangeTaskOutput::from)
                 .collect(),
             scope: lifecycle.iter().map(|progress| progress.repository_change.repo_id.as_uuid()).collect(),
             repository_changes: lifecycle
@@ -594,6 +594,11 @@ impl AgentGateway {
             .list_repository_changes(params.system_id, &params.slug)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let change = self
+            .spec
+            .get_change(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?;
         let mut repositories = Vec::new();
         for repository_change in repository_changes {
             if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
@@ -606,7 +611,11 @@ impl AgentGateway {
                 .map_err(Self::map_task_error)?
                 .into_iter()
                 .filter(|task| task.repository_change_id == Some(repository_change.id))
-                .map(Into::into)
+                .map(|task| {
+                    let line = task.spec_change_task_id.and_then(|id| change.as_ref()?.task(id));
+                    let (number, fields) = (line.and_then(|l| l.number.clone()), line.map(|l| l.fields.clone()));
+                    ChangeTaskOutput { task: task.into(), number, fields }
+                })
                 .collect();
             repositories.push(ChangeRepositoryTasksOutput {
                 repo_id: repository_change.repo_id.as_uuid(),

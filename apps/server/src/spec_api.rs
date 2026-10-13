@@ -1297,6 +1297,10 @@ pub async fn get_spec_change_tasks(State(state): State<AppState>, headers: Heade
         Err(e) => return error_response(e),
     };
 
+    let change = match state.spec.get_change(system_id.as_uuid(), &slug).await {
+        Ok(change) => change,
+        Err(e) => return error_response(e),
+    };
     let mut repositories = Vec::with_capacity(repository_changes.len());
     for repository_change in repository_changes {
         if state.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
@@ -1309,13 +1313,19 @@ pub async fn get_spec_change_tasks(State(state): State<AppState>, headers: Heade
         let tasks = tasks
             .into_iter()
             .filter(|task| task.repository_change_id == Some(repository_change.id))
-            .map(|task| SpecChangeAdoptedTaskResponse {
-                id: task.id,
-                title: task.title,
-                status: task.status.as_str(),
-                claimed_by: task.claimed_by,
-                completed_at: task.completed_at,
-                spec_change_task_id: task.spec_change_task_id,
+            .map(|task| {
+                let line = task.spec_change_task_id.and_then(|id| change.as_ref()?.task(id));
+                let (number, fields) = (line.and_then(|l| l.number.clone()), line.map(|l| l.fields.clone()));
+                SpecChangeAdoptedTaskResponse {
+                    id: task.id,
+                    title: task.title,
+                    status: task.status.as_str(),
+                    claimed_by: task.claimed_by,
+                    completed_at: task.completed_at,
+                    spec_change_task_id: task.spec_change_task_id,
+                    number,
+                    fields,
+                }
             })
             .collect();
         repositories.push(SpecChangeRepositoryTasksResponse {
@@ -1341,6 +1351,12 @@ pub struct SpecChangeAdoptedTaskResponse {
     /// `repository_change` -- never invented, since a manual task has no
     /// real spec-document counterpart to point at.
     pub spec_change_task_id: Option<Uuid>,
+    /// Number and structured fields of that `tasks.md` line (REQ-SVW-001);
+    /// absent exactly when `spec_change_task_id` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<spec::TaskFields>,
 }
 
 #[derive(Debug, Serialize)]

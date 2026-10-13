@@ -26,7 +26,7 @@ static EVIDENCE_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:п
 
 /// The fields read from one task line. `description` is the line with every
 /// recognised part removed; everything else is what was removed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct TaskFields {
     pub description: String,
     /// The model the line *declares* — a claim in text, not the model that ran.
