@@ -666,6 +666,8 @@ D13–D15, статусы 4.4/4.42/4.41 и незавершённая 5.1 не �
 
 ### D16. Отдельный provider-лимит закреплённого профиля
 
+Принято пользователем 2026-10-13.
+
 Поле `max_provider_attempts` профиля: целое 1…100 либо отсутствие/null.
 Отсутствие/null означает прежнюю политику: отдельного числового ограничения нет,
 суммарный `max_model_limit_wait_seconds` продолжает ограничивать ожидание.
@@ -695,6 +697,8 @@ REQ-ACI-025; общий mutable счётчик по задаче без chain/pi
 работы; автоматически менять старые версии — нарушает совместимость.
 
 ### D17. Breaker deployment через существующий model admission
+
+Принято пользователем 2026-10-13. Реализация 4.48 по-прежнему начинается после ревью D17 уровня Opus.
 
 Не по строке имени модели и не по профилю: scope — catalog entity deployment
 и его закреплённая версия, общие для обращающихся к ним задач/ролей.
@@ -760,7 +764,9 @@ shared breaker/admission/probe и UI; 4.49 — живое controller-driven
 
 ## D20 — дефекты diagnostic response limits и budget admission (проект исправления 2026-10-12)
 
-Основание: пользователь попросил записать дефекты в этот change после диагностики deepseek-v4-flash. Требования REQ-PLW-019, REQ-PLW-020, REQ-PLW-021 предложены для merge/adoption; исправления ещё не выполнены.
+Принято пользователем 2026-10-13: направление исправления ниже разрешено к реализации в 4.50–4.52.
+
+Основание: пользователь попросил записать дефекты в этот change после диагностики deepseek-v4-flash. Требования REQ-PLW-019, REQ-PLW-020, REQ-PLW-021 приняты вместе с D20 2026-10-13; исправления ещё не выполнены.
 
 Зафиксированные наблюдения на backend SHA f3f9989dcfc7cde126d19f3d28ade1cd047c53fb:
 - Deployment version 2 не имел token_limit/window/max_output_tokens. В apps/server/src/model_catalog.rs::verify_propose отсутствие max_output_tokens заменяется 200; model_verify::probe_proposal_with_budget передаёт это число в max_tokens. Последний propose admission 2026-10-12 17:58:26 UTC: refused, passed 0 из required 3, invalid_model_stream — неполный/невалидный JSON аргументов tool call. Наличие скрытого ограничения доказано чтением кода; его причинная связь с этим конкретным обрывом ещё требует capture/finish_reason и повторного прогона.
