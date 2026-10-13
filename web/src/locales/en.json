@@ -1217,6 +1217,9 @@
       "opens_file": "Open the file in the repository",
       "design_missing": "design.md not found for this change.",
       "resize": "Resize the navigator",
+      "search_placeholder": "Code or title",
+      "clear_search": "Clear search",
+      "delta": "Requirements: {{capability}}",
       "artifact_missing": "This artifact is not in the projection.",
       "unknown_item": "Not found in the projection: {{item}}",
       "execution_hint": "Product process execution bound to this change"

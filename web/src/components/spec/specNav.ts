@@ -3,6 +3,8 @@
 // and the breadcrumb trail. No React here, so `specNav.test.ts` runs the real
 // code under `node --test`.
 
+import { getChangeTaskProgress } from "./taskProgress.ts";
+
 export type ChangeArtifact = "proposal" | "design" | "tasks";
 
 export type SpecItem =
@@ -70,6 +72,8 @@ export interface NavChangeSummary {
   slug: string;
   title: string | null;
   archived_at: string | null;
+  task_count: number;
+  completed_task_count?: number;
 }
 export interface NavChangeDetail {
   proposal: string | null;
@@ -82,13 +86,76 @@ export type NavNodeKind = "group" | "capability" | "change" | "artifact" | "delt
 export interface NavNode {
   id: string;
   kind: NavNodeKind;
+  /// A group's or artifact's name (translated by the caller); for a capability
+  /// or a change, its code.
   label: string;
+  /// Capability and change rows: the human title under the code, when it says
+  /// more than the code itself.
+  title?: string | null;
+  /// Groups: how many of their entries the filter left, out of how many.
+  count?: { shown: number; total: number };
   /// The `item` this node selects. `null` for a pure group.
   item: SpecItem | null;
   /// A change node's children are known only once its detail is loaded.
   children?: NavNode[];
   loadSlug?: string;
 }
+
+export const STATUS_FILTERS = ["active", "all", "archived"] as const;
+export type StatusFilter = (typeof STATUS_FILTERS)[number];
+export const TASK_STATUS_FILTERS = ["all", "not_started", "in_progress", "completed"] as const;
+export type TaskStatusFilter = (typeof TASK_STATUS_FILTERS)[number];
+
+/// One filter for the navigator and the overview alike, read from the URL:
+/// `q` (code or title), `status` (absent = active changes), `task_status`.
+export interface SpecFilter {
+  query: string;
+  status: StatusFilter;
+  taskStatus: TaskStatusFilter;
+}
+
+export function parseFilter(params: URLSearchParams): SpecFilter {
+  const status = params.get("status");
+  const taskStatus = params.get("task_status");
+  return {
+    query: (params.get("q") ?? "").trim().toLowerCase(),
+    status: (STATUS_FILTERS as readonly string[]).includes(status ?? "") ? (status as StatusFilter) : "active",
+    taskStatus: (TASK_STATUS_FILTERS as readonly string[]).includes(taskStatus ?? "") ? (taskStatus as TaskStatusFilter) : "all",
+  };
+}
+
+/// The URL form of a filter value: defaults are left out, so a plain link is the default view.
+export function filterParam(name: "status" | "task_status", value: string): string | null {
+  if (name === "status") return value === "active" ? null : value;
+  return value === "all" ? null : value;
+}
+
+function textMatches(query: string, ...texts: (string | null | undefined)[]): boolean {
+  return query === "" || texts.some((text) => (text ?? "").toLowerCase().includes(query));
+}
+
+export function changeMatches(change: NavChangeSummary, filter: SpecFilter): boolean {
+  if (filter.status === "active" && change.archived_at) return false;
+  if (filter.status === "archived" && !change.archived_at) return false;
+  if (filter.taskStatus !== "all" && getChangeTaskProgress(change).kind !== filter.taskStatus) return false;
+  return textMatches(filter.query, change.slug, change.title);
+}
+
+/// Matches what the row shows -- the key and the title under it -- so a hit
+/// in a hidden "… Specification" suffix never lists a row without a highlight.
+export function capabilityMatches(capability: NavCapability, query: string): boolean {
+  return textMatches(query, capability.key, capabilityTitle(capability));
+}
+
+/// A spec title often just repeats its key ("agent-run-journal Specification"):
+/// show it under the code only when it adds words.
+export function capabilityTitle(capability: NavCapability): string | null {
+  const title = (capability.title ?? "").replace(/\s+Specification$/i, "").trim();
+  const words = (text: string) => text.toLowerCase().replace(/[-_\s]+/g, " ");
+  return title === "" || words(title) === words(capability.key) ? null : title;
+}
+
+export const DEFAULT_FILTER: SpecFilter = { query: "", status: "all", taskStatus: "all" };
 
 export const GROUP_SPECS = "group:specs";
 export const GROUP_CHANGES = "group:changes";
@@ -138,18 +205,25 @@ function changeNode(change: NavChangeSummary, details: ReadonlyMap<string, NavCh
   return {
     id: `changes/${change.slug}`,
     kind: "change",
-    label: change.title ?? change.slug,
+    label: change.slug,
+    title: change.title && change.title !== change.slug ? change.title : null,
     item: { kind: "change", slug: change.slug },
     children: detail ? changeChildren(change, detail) : undefined,
     loadSlug: change.slug,
   };
 }
 
+/// The navigator tree under `filter`. A group the filter empties is still
+/// listed with its count, so "nothing here" stays visible; the archive group
+/// exists only when the status filter lets archived changes in.
 export function buildSpecTree(input: {
   capabilities: readonly NavCapability[];
   changes: readonly NavChangeSummary[];
   details: ReadonlyMap<string, NavChangeDetail>;
+  filter?: SpecFilter;
 }): NavNode[] {
+  const filter = input.filter ?? DEFAULT_FILTER;
+  const capabilities = input.capabilities.filter((c) => capabilityMatches(c, filter.query));
   const active = input.changes.filter((c) => !c.archived_at);
   const archived = input.changes.filter((c) => c.archived_at);
   const groups: NavNode[] = [
@@ -158,19 +232,30 @@ export function buildSpecTree(input: {
       kind: "group",
       label: "specs",
       item: null,
-      children: input.capabilities.map((c) => ({
+      count: { shown: capabilities.length, total: input.capabilities.length },
+      children: capabilities.map((c) => ({
         id: `specs/${c.key}`,
         kind: "capability" as const,
-        label: c.title ?? c.key,
+        label: c.key,
+        title: capabilityTitle(c),
         item: { kind: "capability" as const, key: c.key },
       })),
     },
-    { id: GROUP_CHANGES, kind: "group", label: "changes", item: null, children: active.map((c) => changeNode(c, input.details)) },
   ];
-  if (archived.length > 0) {
-    groups.push({ id: GROUP_ARCHIVE, kind: "group", label: "archive", item: null, children: archived.map((c) => changeNode(c, input.details)) });
+  if (filter.status !== "archived") {
+    const shown = active.filter((c) => changeMatches(c, filter));
+    groups.push({ id: GROUP_CHANGES, kind: "group", label: "changes", item: null, count: { shown: shown.length, total: active.length }, children: shown.map((c) => changeNode(c, input.details)) });
+  }
+  if (filter.status !== "active" && archived.length > 0) {
+    const shown = archived.filter((c) => changeMatches(c, filter));
+    groups.push({ id: GROUP_ARCHIVE, kind: "group", label: "archive", item: null, count: { shown: shown.length, total: archived.length }, children: shown.map((c) => changeNode(c, input.details)) });
   }
   return groups;
+}
+
+/// Groups to open while a search is typed: every group with a match.
+export function groupsWithMatches(tree: readonly NavNode[]): string[] {
+  return tree.filter((n) => n.kind === "group" && (n.children?.length ?? 0) > 0).map((n) => n.id);
 }
 
 /// Ids of the nodes that must be open for `item` to be visible.

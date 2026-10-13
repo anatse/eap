@@ -17,6 +17,11 @@ import {
   parseStoredNavWidth,
   formatItem,
   parseItem,
+  parseFilter,
+  filterParam,
+  capabilityTitle,
+  groupsWithMatches,
+  type SpecFilter,
   searchWithItem,
   type NavChangeDetail,
   type NavChangeSummary,
@@ -24,8 +29,8 @@ import {
 } from "./specNav.ts";
 
 const REPO = "b55623ed-10b1-414b-8985-3f8da06df039";
-const active: NavChangeSummary = { source_repo_id: REPO, slug: "ai-product-lifecycle-workbench", title: "Workbench", archived_at: null };
-const archived: NavChangeSummary = { source_repo_id: REPO, slug: "old-one", title: null, archived_at: "2026-09-01T00:00:00Z" };
+const active: NavChangeSummary = { source_repo_id: REPO, slug: "ai-product-lifecycle-workbench", title: "Workbench", archived_at: null, task_count: 39, completed_task_count: 6 };
+const archived: NavChangeSummary = { source_repo_id: REPO, slug: "old-one", title: null, archived_at: "2026-09-01T00:00:00Z", task_count: 3, completed_task_count: 3 };
 const capabilities = [{ key: "spec-reading-view", title: "Reading view" }, { key: "no-title", title: null }];
 
 test("item round-trips through the URL form", () => {
@@ -83,7 +88,8 @@ test("empty artifacts are not listed; unloaded change has no children yet", () =
 test("capabilities, active and archived changes land in their groups", () => {
   const tree = buildSpecTree({ capabilities, changes: [active, archived], details: new Map() });
   assert.deepEqual(tree.map((n) => n.id), [GROUP_SPECS, GROUP_CHANGES, GROUP_ARCHIVE]);
-  assert.deepEqual(tree[0]?.children?.map((n) => n.label), ["Reading view", "no-title"]);
+  assert.deepEqual(tree[0]?.children?.map((n) => n.label), ["spec-reading-view", "no-title"]);
+  assert.deepEqual(tree[0]?.children?.map((n) => n.title), ["Reading view", null]);
   const noArchive = buildSpecTree({ capabilities, changes: [active], details: new Map() });
   assert.deepEqual(noArchive.map((n) => n.id), [GROUP_SPECS, GROUP_CHANGES]);
 });
@@ -128,4 +134,54 @@ test("crumbs for tasks of a change", () => {
   assert.deepEqual(buildCrumbs({ kind: "overview" }, { capabilities, changes: [] }), []);
   // Unknown slug (changes not loaded yet): the slug itself, never blank.
   assert.equal(buildCrumbs({ kind: "change", slug: "zzz" }, { capabilities, changes: [] })[0]?.label, "zzz");
+});
+
+const filterOf = (search: string): SpecFilter => parseFilter(new URLSearchParams(search));
+const codes = (tree: ReturnType<typeof buildSpecTree>, group: string) => tree.find((n) => n.id === group)?.children?.map((n) => n.label);
+
+test("filter from the URL: active changes by default, junk falls back", () => {
+  assert.deepEqual(filterOf(""), { query: "", status: "active", taskStatus: "all" });
+  assert.deepEqual(filterOf("q=%20Spec-Reading%20&status=archived&task_status=completed"), { query: "spec-reading", status: "archived", taskStatus: "completed" });
+  assert.deepEqual(filterOf("status=nope&task_status=nope"), { query: "", status: "active", taskStatus: "all" });
+  assert.equal(filterParam("status", "active"), null);
+  assert.equal(filterParam("status", "all"), "all");
+  assert.equal(filterParam("task_status", "all"), null);
+});
+
+test("one filter drives the tree: code, title, status, task progress", () => {
+  const changes = [active, archived, { ...active, slug: "spec-reading-view", title: "Слои чтения спецификации", task_count: 9, completed_task_count: 0 }];
+  const tree = (search: string) => buildSpecTree({ capabilities, changes, details: new Map(), filter: filterOf(search) });
+
+  // Default: active only, no archive group at all.
+  assert.deepEqual(tree("").map((n) => n.id), [GROUP_SPECS, GROUP_CHANGES]);
+  assert.deepEqual(codes(tree(""), GROUP_CHANGES), ["ai-product-lifecycle-workbench", "spec-reading-view"]);
+  // By code, case-insensitive, in both capabilities and changes.
+  const byCode = tree("q=SPEC-READING");
+  assert.deepEqual(codes(byCode, GROUP_SPECS), ["spec-reading-view"]);
+  assert.deepEqual(codes(byCode, GROUP_CHANGES), ["spec-reading-view"]);
+  assert.deepEqual(byCode.find((n) => n.id === GROUP_CHANGES)?.count, { shown: 1, total: 2 });
+  // By the Russian title.
+  assert.deepEqual(codes(tree("q=слои"), GROUP_CHANGES), ["spec-reading-view"]);
+  // Archive only / everything.
+  assert.deepEqual(tree("status=archived").map((n) => n.id), [GROUP_SPECS, GROUP_ARCHIVE]);
+  assert.deepEqual(tree("status=all").map((n) => n.id), [GROUP_SPECS, GROUP_CHANGES, GROUP_ARCHIVE]);
+  // Task progress.
+  assert.deepEqual(codes(tree("task_status=not_started"), GROUP_CHANGES), ["spec-reading-view"]);
+  assert.deepEqual(codes(tree("status=all&task_status=completed"), GROUP_ARCHIVE), ["old-one"]);
+  // Groups to open while searching: only those with a match.
+  assert.deepEqual(groupsWithMatches(tree("q=old&status=all")), [GROUP_ARCHIVE]);
+});
+
+test("search matches what a capability row shows, not its hidden suffix", () => {
+  const caps = [{ key: "agent-run-journal", title: "agent-run-journal Specification" }, { key: "agent-native-sdd", title: "Agent-native specification development" }];
+  const tree = buildSpecTree({ capabilities: caps, changes: [], details: new Map(), filter: filterOf("q=spec") });
+  assert.deepEqual(codes(tree, GROUP_SPECS), ["agent-native-sdd"]);
+});
+
+test("a capability title is shown only when it says more than the key", () => {
+  assert.equal(capabilityTitle({ key: "agent-run-journal", title: "agent-run-journal Specification" }), null);
+  assert.equal(capabilityTitle({ key: "code-review", title: "Code review" }), null);
+  assert.equal(capabilityTitle({ key: "agent-observability", title: "Agent observability" }), null);
+  assert.equal(capabilityTitle({ key: "agent-native-sdd", title: "Agent-native specification development" }), "Agent-native specification development");
+  assert.equal(capabilityTitle({ key: "x", title: null }), null);
 });

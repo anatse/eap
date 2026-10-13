@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { Layers, Search as SearchIcon } from "lucide-react";
+import { Layers } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router";
 import { type SpecInfo, listProductProcessExecutions } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import { CapabilityCard } from "./CapabilityCard";
 import { SpecChangeHistory, NoSearchMatches } from "./ChangeHistory";
 import { ChangeView } from "./ChangeView";
@@ -13,41 +12,25 @@ import { FindingsSection, HealthBanner } from "./SpecHealth";
 import { SpecBreadcrumbs, type ExecutionCrumb } from "./SpecBreadcrumbs";
 import { SpecNavigator } from "./SpecNavigator";
 import { SpecShell } from "./SpecShell";
-import { buildCrumbs, buildSpecTree, parseItem } from "./specNav";
+import { type SpecFilter, buildCrumbs, buildSpecTree, parseFilter, parseItem } from "./specNav";
 import { useChangeDetails, useSpecChanges } from "./useSpecData";
 
 /// The loaded projection: navigator, breadcrumbs and the content pane for the
 /// element named by the `item` query parameter (the overview when absent).
-/// Search and the history filters live in the same URL, so a link carries the
-/// whole view and the browser's Back walks through it.
+/// One filter (navigator bar: code or title, active/archived, task progress)
+/// narrows the tree and the overview together; it and the selection live in
+/// the URL, so a link carries the whole view and Back walks through it.
 export function SpecProjection({ repoId, repoName, spec }: { repoId: string; repoName: string; spec: SpecInfo }) {
   const { t } = useTranslation();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams] = useSearchParams();
   const item = useMemo(() => parseItem(searchParams.get("item")), [searchParams]);
-  const query = searchParams.get("q") ?? "";
-  const normalizedQuery = query.trim().toLowerCase();
+  const filter = useMemo(() => parseFilter(searchParams), [searchParams]);
 
   const { changes, agentActivity, error: changesError } = useSpecChanges(spec.system_id);
   const { details, errors, load } = useChangeDetails(spec.system_id);
 
-  function setQuery(next: string) {
-    setSearchParams(
-      (prev) => {
-        const params = new URLSearchParams(prev);
-        if (next.trim()) {
-          params.set("q", next);
-          // The results are the overview's lists: leave a selected item so a
-          // search is never typed into a page that cannot show it.
-          params.delete("item");
-        } else params.delete("q");
-        return params;
-      },
-      { replace: true }
-    );
-  }
-
   const changeList = useMemo(() => changes ?? [], [changes]);
-  const tree = useMemo(() => buildSpecTree({ capabilities: spec.capabilities, changes: changeList, details }), [spec.capabilities, changeList, details]);
+  const tree = useMemo(() => buildSpecTree({ capabilities: spec.capabilities, changes: changeList, details, filter }), [spec.capabilities, changeList, details, filter]);
   const crumbs = useMemo(() => buildCrumbs(item, { capabilities: spec.capabilities, changes: changeList }), [item, spec.capabilities, changeList]);
 
   const selectedChangeSlug = item.kind === "change" || item.kind === "change_artifact" || item.kind === "change_delta" ? item.slug : null;
@@ -57,19 +40,13 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
   return (
     <SpecShell
       breadcrumbs={<SpecBreadcrumbs repoId={repoId} repoName={repoName} crumbs={crumbs} execution={execution} />}
-      navigator={(closeDrawer) => <SpecNavigator tree={tree} selected={item} changes={changeList} loadDetail={load} onNavigate={closeDrawer} />}
+      navigator={(closeDrawer) => <SpecNavigator tree={tree} filter={filter} selected={item} changes={changeList} loadDetail={load} onNavigate={closeDrawer} />}
     >
-      <div className="relative mb-4">
-        <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-        <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("repo_spec_page.search_placeholder")} className="pl-8" />
-      </div>
-
       {item.kind === "overview" && (
         <Overview
           repoId={repoId}
           spec={spec}
-          query={query}
-          normalizedQuery={normalizedQuery}
+          filter={filter}
           changes={changes}
           changesError={changesError}
           agentActivity={agentActivity}
@@ -158,8 +135,7 @@ function useChangeExecution(repositoryChanges: { id: string; repo_id: string }[]
 function Overview({
   repoId,
   spec,
-  query,
-  normalizedQuery,
+  filter,
   changes,
   changesError,
   agentActivity,
@@ -169,8 +145,7 @@ function Overview({
 }: {
   repoId: string;
   spec: SpecInfo;
-  query: string;
-  normalizedQuery: string;
+  filter: SpecFilter;
   changes: ReturnType<typeof useSpecChanges>["changes"];
   changesError: string | null;
   agentActivity: ReturnType<typeof useSpecChanges>["agentActivity"];
@@ -179,6 +154,7 @@ function Overview({
   loadDetail: (slug: string) => void;
 }) {
   const { t } = useTranslation();
+  const normalizedQuery = filter.query;
 
   // Each `CapabilityCard` decides for itself whether it matches `query`
   // (its own summary fields instantly, its lazily-fetched requirement/
@@ -202,7 +178,7 @@ function Overview({
         changes={changes}
         agentActivity={agentActivity}
         error={changesError}
-        query={normalizedQuery}
+        filter={filter}
         details={details}
         detailErrors={detailErrors}
         loadDetail={loadDetail}
@@ -228,7 +204,7 @@ function Overview({
                 onMatchChange={(key, matches) => setCapabilityMatch((prev) => (prev[key] === matches ? prev : { ...prev, [key]: matches }))}
               />
             ))}
-            {noCapabilityMatches && <NoSearchMatches query={query} />}
+            {noCapabilityMatches && <NoSearchMatches query={normalizedQuery} />}
           </div>
         )}
       </div>
