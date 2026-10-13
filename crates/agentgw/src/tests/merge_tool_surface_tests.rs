@@ -1,4 +1,4 @@
-    use super::{pilot_agent_run_scope, pilot_proposal_scope, process_tool_union, run_scope_for_chain, run_scope_for_task, AgentGateway};
+    use super::{pilot_agent_run_scope, pilot_continuation_scope, pilot_proposal_scope, process_tool_union, run_scope_for_chain, run_scope_for_task, AgentGateway};
     use auth::pat::AgentScope;
     use common::RepoId;
 
@@ -32,6 +32,40 @@
         assert!(both.is_empty(), "a tool cannot be both granted and withheld: {both:?}");
         let stale: Vec<&&str> = AGENT_RUN_TOOLS.iter().chain(AGENT_RUN_WITHHELD_TOOLS.iter()).filter(|name| !registered.iter().any(|r| r == **name)).collect();
         assert!(stale.is_empty(), "listed but no longer registered: {stale:?}");
+    }
+
+    /// Pausing, resuming or cancelling a product-process execution, and tying a task to one, is a
+    /// decision of a person: an Agent Run must not stop or cancel the process it runs in. Both tools
+    /// were once in the run scope and in the withheld list at the same time; the grants that the
+    /// code builds are what is checked here, not the two lists.
+    #[test]
+    fn no_grant_of_an_agent_run_reaches_the_product_process_execution_command_and_link_tools() {
+        let repo = RepoId::generate();
+        let tools = ["command_product_process_execution", "link_task_to_product_process_execution"];
+        let asks = AgentScope { tool_allowlist: Some(tools.iter().map(|t| t.to_string()).chain(["get_file_content".to_string()]).collect()), ..AgentScope::default() };
+        let profile: Vec<String> = tools.iter().map(|t| t.to_string()).chain(["get_file_content".to_string()]).collect();
+        let union: Vec<String> = tools.iter().map(|t| t.to_string()).collect();
+
+        let grants: Vec<(&str, Vec<String>)> = vec![
+            ("the default run scope", pilot_agent_run_scope(repo, &AgentScope::default()).tool_allowlist.unwrap()),
+            ("a run scope whose caller asks for the tools", pilot_agent_run_scope(repo, &asks).tool_allowlist.unwrap()),
+            ("a continuation scope", pilot_continuation_scope(repo, &AgentScope::default()).tool_allowlist.unwrap()),
+            ("a proposal scope", pilot_proposal_scope(repo, &AgentScope::default()).tool_allowlist.unwrap()),
+            ("a task scope", run_scope_for_task(repo, &AgentScope::default(), &["explore".to_string()], None).tool_allowlist.unwrap()),
+            ("a chain scope whose profile and process name the tools", run_scope_for_chain(repo, &AgentScope::default(), &[], Some(&profile), Some(&union)).tool_allowlist.unwrap()),
+        ];
+        for (name, granted) in grants {
+            for tool in tools {
+                assert!(!granted.iter().any(|t| t == tool), "{tool} must not be granted by {name}");
+            }
+        }
+        // They stay registered tools, and a plain token carries no allowlist (`check_tool_allowed` lets every
+        // registered tool through then): a person with a plain token still calls them.
+        assert!(AgentScope::default().tool_allowlist.is_none(), "a plain token has no tool allowlist");
+        let registered: Vec<String> = AgentGateway::registered_tool_names().into_iter().map(|t| t.name).collect();
+        for tool in tools {
+            assert!(registered.iter().any(|t| t == tool), "{tool} must still be a registered tool");
+        }
     }
 
     #[test]
