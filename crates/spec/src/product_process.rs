@@ -533,6 +533,18 @@ mod tests {
     }
 
     #[test]
+    fn human_stage_after_hooks_require_a_stage_agent_profile() {
+        let document = REAL_DOCUMENT.replacen(
+            "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n    inputs: [dev_evidence]\n    outputs: [review_decision]\n    join: all\n    gate: review_resolved",
+            "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n    after_skills:\n      - skillset: review-summary\n        version: 1\n    inputs: [dev_evidence]\n    outputs: [review_decision]\n    join: all\n    gate: review_resolved",
+            1,
+        );
+        let error = parse_product_process("ai-product-lifecycle", &document)
+            .expect_err("a human-stage hook needs its own pinned execution profile");
+        assert!(error.to_string().contains("after_skills require an agent profile"), "{error}");
+    }
+
+    #[test]
     fn profile_binding_without_version_remains_an_unpinned_reference() {
         let controller_document = REAL_DOCUMENT.replace("      profile_version: 45\n", "");
         let parsed = parse_product_process("ai-product-lifecycle", &controller_document).unwrap();
