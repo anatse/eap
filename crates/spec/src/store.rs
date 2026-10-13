@@ -452,9 +452,34 @@ pub struct StoredProductProcessExecution {
     pub resolved_profile_version: Option<i32>,
     /// Immutable catalog entity/version/hash and full content selected by the active stage.
     pub resolved_skillsets: serde_json::Value,
+    /// Durable per-phase invocation state; empty for legacy executions.
+    pub phase_invocations: Vec<StoredProductProcessPhaseInvocation>,
     pub discovery_results: Vec<ProductProcessDiscoveryResult>,
     pub delivery_stages: Vec<StoredProductProcessDeliveryStage>,
     pub history: Vec<ProductProcessExecutionHistoryEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct StoredProductProcessPhaseInvocation {
+    pub id: Uuid,
+    pub stage_id: String,
+    pub visit_number: i32,
+    pub phase: String,
+    pub phase_order: i32,
+    pub attempt_number: i32,
+    pub status: String,
+    pub resolved_profile_id: Option<String>,
+    pub resolved_profile_version: Option<i32>,
+    pub resolved_skillsets: serde_json::Value,
+    pub input: serde_json::Value,
+    pub result: Option<serde_json::Value>,
+    pub agent_task_id: Option<Uuid>,
+    pub agent_run_id: Option<Uuid>,
+    pub reason: String,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -641,6 +666,7 @@ impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
             resolved_profile_id: row.resolved_profile_id,
             resolved_profile_version: row.resolved_profile_version,
             resolved_skillsets: row.resolved_skillsets,
+            phase_invocations: Vec::new(),
             discovery_results: Vec::new(),
             delivery_stages: Vec::new(),
             history: Vec::new(),
@@ -894,8 +920,7 @@ impl SpecStore {
         let agent = stage.agent.as_ref().ok_or_else(|| Error::Conflict("Discovery stage has no agent binding".into()))?;
         if schema_version != 2 || parsed.execution_mode != ProductProcessExecutionMode::ControllerDriven ||
             stage.track != ProductProcessTrack::Discovery || stage.adapter != ProductProcessAdapter::DiscussionIntent ||
-            agent.backend != ProductProcessExecutionBackend::KubernetesJob ||
-            !stage.before_skills.is_empty() || !stage.after_skills.is_empty() {
+            agent.backend != ProductProcessExecutionBackend::KubernetesJob {
             return Err(Error::Conflict("entry stage is not a runnable Kubernetes Discovery stage".into()));
         }
         let (organization_id, catalog) = metadata::agent_catalog::current_dispatch_catalog(&self.db_pool, repo_id).await?;
@@ -911,6 +936,25 @@ impl SpecStore {
             &stage.id,
             &agent.skillsets,
         ).await?;
+        let mut phase_plan: Vec<(String, i32, Uuid, serde_json::Value)> = Vec::new();
+        let mut phase_order = 0_i32;
+        for (phase, bindings) in [("before", stage.before_skills.as_slice()), ("after", stage.after_skills.as_slice())] {
+            for binding in bindings {
+                let pins = pin_process_skillsets(
+                    &mut tx,
+                    organization_id,
+                    process_slug,
+                    &stage.id,
+                    std::slice::from_ref(binding),
+                ).await?;
+                phase_plan.push((phase.to_string(), phase_order, Uuid::new_v4(), pins));
+                phase_order += 1;
+            }
+            if phase == "before" {
+                phase_plan.push(("main".into(), phase_order, Uuid::new_v4(), resolved_skillsets.clone()));
+                phase_order += 1;
+            }
+        }
         let working_session_id = if let Some(session_id) = session_id {
             let session: Option<GitDiscoverySessionRow> = sqlx::query_as(
                 "SELECT repo_id, subject, mode, intent_sha, spec_sha, client_key, status FROM conversation_session WHERE id = $1 FOR SHARE",
@@ -941,7 +985,18 @@ impl SpecStore {
             session_id
         };
         let execution_id = Uuid::new_v4();
-        let task_id = Uuid::new_v4();
+        let task_id = phase_plan.iter().find(|(phase, _, _, _)| phase == "main").map(|(_, _, task_id, _)| *task_id)
+            .ok_or_else(|| Error::Other("Git Discovery phase plan has no main invocation".into()))?;
+        sqlx::query(
+            "INSERT INTO repository_change (id, repo_id, kind, status)
+             VALUES (gen_random_uuid(), $1, 'operations', 'IN_PROGRESS')
+             ON CONFLICT (repo_id) WHERE kind = 'operations' DO NOTHING",
+        ).bind(repo_id.as_uuid()).execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to ensure operations trace for pre-DAG invocation: {error}")))?;
+        let operations_change_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM repository_change WHERE repo_id = $1 AND kind = 'operations'",
+        ).bind(repo_id.as_uuid()).fetch_one(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to read operations trace for pre-DAG invocation: {error}")))?;
         let question = format!(
             "Explore the imported Git specification at commit {source_sha} under openspec/changes/{change_slug}/ for stage {}. Instruction: {instruction}",
             stage.id,
@@ -959,13 +1014,44 @@ impl SpecStore {
             .bind(session_id.is_some()).bind(&resolved_skillsets)
             .execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to persist Git Discovery execution: {error}")))?;
         let tags = vec!["explore".to_string(), format!("product-process-profile:{}@{}", resolved_profile_id, resolved_profile_version)];
-        sqlx::query(
-            "INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject, repository_change_id,
-                 product_process_execution_id, skill_tags)
-             VALUES ($1,$2,$3,$4,'normal',$5,$6,$7,$8)",
-        ).bind(task_id).bind(repo_id.as_uuid()).bind(format!("Explore Git Discovery: {}", stage.id))
-            .bind(&question).bind(started_by).bind(repository_change_id).bind(execution_id).bind(&tags)
-            .execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to create linked Explore task: {error}")))?;
+        let mut previous_task = None;
+        for (index, (phase, order, phase_task_id, phase_skillsets)) in phase_plan.iter().enumerate() {
+            let phase_status = if index == 0 { "open" } else { "blocked" };
+            let phase_reason = if index == 0 { None } else { Some("dependencies") };
+            let title = match phase.as_str() {
+                "before" => format!("Before hook for Git Discovery: {}", stage.id),
+                "after" => format!("After hook for Git Discovery: {}", stage.id),
+                _ => format!("Explore Git Discovery: {}", stage.id),
+            };
+            let description = match phase.as_str() {
+                "before" => format!("Prepare the inputs for stage {} from Git commit {}. Request: {}", stage.id, source_sha, instruction),
+                "after" => format!("Verify and prepare the result for stage {} from Git commit {}. Request: {}", stage.id, source_sha, instruction),
+                _ => question.clone(),
+            };
+            sqlx::query(
+                "INSERT INTO agent_task (id, repo_id, title, description, status, blocked_reason, priority, author_subject, repository_change_id,
+                     product_process_execution_id, skill_tags)
+                 VALUES ($1,$2,$3,$4,$5,$6,'normal',$7,$8,$9,$10)",
+            ).bind(phase_task_id).bind(repo_id.as_uuid()).bind(&title).bind(&description).bind(phase_status).bind(phase_reason)
+                .bind(started_by).bind(operations_change_id).bind(execution_id).bind(&tags)
+                .execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to create product-process phase task: {error}")))?;
+            if let Some(blocking_task_id) = previous_task {
+                sqlx::query("INSERT INTO agent_task_dependency (blocked_task_id, blocking_task_id, created_by) VALUES ($1,$2,$3)")
+                    .bind(phase_task_id).bind(blocking_task_id).bind(started_by)
+                    .execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to order product-process phase tasks: {error}")))?;
+            }
+            sqlx::query(
+                "INSERT INTO product_process_phase_invocation
+                    (id, execution_id, stage_id, visit_number, phase, phase_order, status, resolved_profile_id,
+                     resolved_profile_version, resolved_skillsets, input, agent_task_id, reason)
+                 VALUES ($1,$2,$3,1,$4,$5,'pending',$6,$7,$8,$9,$10,'queued behind the previous phase')",
+            ).bind(Uuid::new_v4()).bind(execution_id).bind(&stage.id).bind(phase).bind(order)
+                .bind(&resolved_profile_id).bind(resolved_profile_version).bind(phase_skillsets)
+                .bind(serde_json::json!({"definition_sha": definition_sha, "source_sha": source_sha, "instruction": instruction, "stage_id": stage.id}))
+                .bind(phase_task_id)
+                .execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to persist product-process phase invocation: {error}")))?;
+            previous_task = Some(*phase_task_id);
+        }
         let sequence: i64 = sqlx::query_scalar(
             "UPDATE conversation_session SET next_sequence = next_sequence + 1, updated_at = now()
               WHERE id = $1 RETURNING next_sequence - 1",
@@ -990,7 +1076,7 @@ impl SpecStore {
                       'old_status', 'created', 'new_status', status, 'claimed_by', claimed_by,
                       'skill_tags', to_jsonb(skill_tags), 'occurred_at', updated_at::text, 'openspec', NULL)
                FROM agent_task WHERE id = $1",
-        ).bind(task_id).execute(&mut *tx).await
+        ).bind(phase_plan[0].2).execute(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to enqueue Explore dispatch: {error}")))?;
         sqlx::query("SELECT record_product_process_stage_visit($1,$2,'running','Explore task queued','git_specification',$3)")
             .bind(execution_id).bind(&stage.id).bind(source_sha).execute(&mut *tx).await
@@ -1012,6 +1098,7 @@ impl SpecStore {
         .map_err(|error| Error::Other(format!("failed to list product-process executions: {error}")))?;
         let mut executions: Vec<StoredProductProcessExecution> = rows.into_iter().map(Into::into).collect();
         for execution in &mut executions {
+            execution.phase_invocations = self.list_product_process_phase_invocations(execution.id).await?;
             execution.discovery_results = self.list_product_process_discovery_results(execution.id).await?;
             execution.delivery_stages = self.list_product_process_delivery_stages(execution).await?;
             execution.history = self.list_product_process_execution_history(execution.id).await?;
@@ -1215,10 +1302,26 @@ impl SpecStore {
             .filter(|row| row.repo_id == repo_id.as_uuid() && row.repository_change_id == repository_change_id)
             .ok_or_else(|| Error::NotFound("product-process execution not found".into()))?;
         let mut execution = StoredProductProcessExecution::from(row);
+        execution.phase_invocations = self.list_product_process_phase_invocations(execution.id).await?;
         execution.discovery_results = self.list_product_process_discovery_results(execution.id).await?;
         execution.delivery_stages = self.list_product_process_delivery_stages(&execution).await?;
         execution.history = self.list_product_process_execution_history(execution.id).await?;
         Ok(execution)
+    }
+
+    async fn list_product_process_phase_invocations(&self, execution_id: Uuid) -> Result<Vec<StoredProductProcessPhaseInvocation>> {
+        sqlx::query_as::<_, StoredProductProcessPhaseInvocation>(
+            "SELECT id, stage_id, visit_number, phase, phase_order, attempt_number, status,
+                    resolved_profile_id, resolved_profile_version, resolved_skillsets, input, result,
+                    agent_task_id, agent_run_id, reason, started_at, finished_at, created_at, updated_at
+               FROM product_process_phase_invocation
+              WHERE execution_id = $1
+              ORDER BY stage_id, visit_number, phase_order, attempt_number, id",
+        )
+        .bind(execution_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read product-process phase invocations: {error}")))
     }
 
     async fn list_product_process_execution_history(&self, execution_id: Uuid) -> Result<Vec<ProductProcessExecutionHistoryEvent>> {
@@ -1581,6 +1684,11 @@ impl SpecStore {
             .and_then(|transition| process.stages.iter().find(|candidate| candidate.id == transition.to))
             .filter(|candidate| candidate.inputs.iter().all(|input| input == &output || available_outputs.contains(input)))
             .ok_or_else(|| Error::Conflict("no forward stage is ready from the verified Discovery output".into()))?;
+        let has_after_phases: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM product_process_phase_invocation
+              WHERE execution_id = $1 AND stage_id = $2 AND visit_number = $3 AND phase = 'after')",
+        ).bind(execution_id).bind(&stage_id).bind(visit_number).fetch_one(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to inspect Git Discovery after phases: {error}")))?;
 
         let sources_json = serde_json::to_value(sources).map_err(|error| Error::Other(format!("failed to encode Git Discovery sources: {error}")))?;
         let result_id = Uuid::new_v4();
@@ -1591,10 +1699,89 @@ impl SpecStore {
         ).bind(result_id).bind(execution_id).bind(&stage_id).bind(&output).bind(summary).bind(&source_sha)
             .bind(&sources_json).bind(recorded_by).bind(run_id).bind(visit_number).execute(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to persist Git Discovery Run result: {error}")))?;
-        sqlx::query("SELECT record_product_process_stage_visit($1,$2,'succeeded','verified Explore Run result','explore_run',$3)")
-            .bind(execution_id).bind(&stage_id).bind(run_id.to_string()).execute(&mut *tx).await
-            .map_err(|error| Error::Other(format!("failed to complete Git Discovery visit: {error}")))?;
-        if next.track == crate::ProductProcessTrack::Delivery && next.gate != crate::ProductProcessGate::None {
+        if !has_after_phases {
+            sqlx::query("SELECT record_product_process_stage_visit($1,$2,'succeeded','verified Explore Run result','explore_run',$3)")
+                .bind(execution_id).bind(&stage_id).bind(run_id.to_string()).execute(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to complete Git Discovery visit: {error}")))?;
+            if next.track == crate::ProductProcessTrack::Delivery && next.gate != crate::ProductProcessGate::None {
+                let gate = serde_json::to_value(next.gate).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_else(|| "human approval".into());
+                sqlx::query("SELECT record_product_process_stage_visit($1,$2,'waiting',$3,'human_gate',$4)")
+                    .bind(execution_id).bind(&next.id).bind(format!("waiting for required gate: {gate}"))
+                    .bind(gate).execute(&mut *tx).await
+                    .map_err(|error| Error::Other(format!("failed to record the next-stage human gate: {error}")))?;
+            }
+            sqlx::query("UPDATE product_process_execution SET current_stage_id = $2, revision = revision + 1 WHERE id = $1")
+                .bind(execution_id).bind(&next.id).execute(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to advance Git Discovery stage projection: {error}")))?;
+        }
+        tx.commit().await.map_err(|error| Error::Other(format!("failed to commit Git Discovery Run result: {error}")))?;
+        self.list_product_process_discovery_results(execution_id).await?
+            .into_iter().find(|result| result.id == result_id)
+            .ok_or_else(|| Error::Other("saved Git Discovery result disappeared".into()))
+    }
+
+    /// Completes a Discovery visit only after its durable after invocations
+    /// have completed. Task status and phase status are synchronized by the
+    /// product-process phase trigger in the same database transaction.
+    pub async fn complete_product_process_phase_task(&self, task_id: Uuid) -> Result<bool> {
+        let mut tx = self.db_pool.begin().await.map_err(|error| Error::Other(format!("failed to begin product-process phase completion: {error}")))?;
+        let invocation: Option<(Uuid, String, i32, String, String)> = sqlx::query_as(
+            "SELECT execution_id, stage_id, visit_number, phase, status
+               FROM product_process_phase_invocation WHERE agent_task_id = $1 FOR UPDATE",
+        ).bind(task_id).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to read completed product-process phase: {error}")))?;
+        let Some((execution_id, stage_id, visit_number, phase, phase_status)) = invocation else {
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to finish unrelated task completion: {error}")))?;
+            return Ok(false);
+        };
+        if phase != "after" || phase_status != "succeeded" {
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to finish product-process phase checkpoint: {error}")))?;
+            return Ok(true);
+        }
+        let remaining_after: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM product_process_phase_invocation
+              WHERE execution_id = $1 AND stage_id = $2 AND visit_number = $3
+                AND phase = 'after' AND status <> 'succeeded')",
+        ).bind(execution_id).bind(&stage_id).bind(visit_number).fetch_one(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to inspect remaining after phases: {error}")))?;
+        if remaining_after {
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to persist after-phase checkpoint: {error}")))?;
+            return Ok(true);
+        }
+        let execution: Option<(String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT status, current_stage_id, definition FROM product_process_execution WHERE id = $1 FOR UPDATE",
+        ).bind(execution_id).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to lock product-process execution after hooks: {error}")))?;
+        let Some((status, current_stage_id, definition)) = execution else {
+            return Err(Error::NotFound("product-process execution not found for completed phase".into()));
+        };
+        if status != "active" || current_stage_id != stage_id {
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to finish stale product-process hook: {error}")))?;
+            return Ok(true);
+        }
+        let result: Option<String> = sqlx::query_scalar(
+            "SELECT output FROM product_process_discovery_result
+              WHERE execution_id = $1 AND stage_id = $2 AND visit_number = $3",
+        ).bind(execution_id).bind(&stage_id).bind(visit_number).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to read Discovery result after hooks: {error}")))?;
+        let Some(output) = result else {
+            return Err(Error::Conflict("after phase completed without a durable Discovery result".into()));
+        };
+        let process: ProductProcessDefinition = serde_json::from_value(definition)
+            .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
+        let available_outputs: Vec<String> = sqlx::query_scalar(
+            "SELECT output FROM product_process_discovery_result WHERE execution_id = $1",
+        ).bind(execution_id).fetch_all(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to inspect Discovery outputs after hooks: {error}")))?;
+        let next = process.transitions.iter()
+            .find(|transition| transition.from == stage_id && transition.kind == crate::ProductProcessTransitionKind::Forward && transition.condition == crate::ProductProcessCondition::Always)
+            .and_then(|transition| process.stages.iter().find(|candidate| candidate.id == transition.to))
+            .filter(|candidate| candidate.inputs.iter().all(|input| input == &output || available_outputs.contains(input)))
+            .ok_or_else(|| Error::Conflict("no forward stage is ready from the verified Discovery output".into()))?;
+        sqlx::query("SELECT record_product_process_stage_visit($1,$2,'succeeded','after phases completed','product_process_phase',$3)")
+            .bind(execution_id).bind(&stage_id).bind(task_id.to_string()).execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to complete Discovery visit after hooks: {error}")))?;
+        if next.track == ProductProcessTrack::Delivery && next.gate != crate::ProductProcessGate::None {
             let gate = serde_json::to_value(next.gate).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_else(|| "human approval".into());
             sqlx::query("SELECT record_product_process_stage_visit($1,$2,'waiting',$3,'human_gate',$4)")
                 .bind(execution_id).bind(&next.id).bind(format!("waiting for required gate: {gate}"))
@@ -1603,11 +1790,9 @@ impl SpecStore {
         }
         sqlx::query("UPDATE product_process_execution SET current_stage_id = $2, revision = revision + 1 WHERE id = $1")
             .bind(execution_id).bind(&next.id).execute(&mut *tx).await
-            .map_err(|error| Error::Other(format!("failed to advance Git Discovery stage projection: {error}")))?;
-        tx.commit().await.map_err(|error| Error::Other(format!("failed to commit Git Discovery Run result: {error}")))?;
-        self.list_product_process_discovery_results(execution_id).await?
-            .into_iter().find(|result| result.id == result_id)
-            .ok_or_else(|| Error::Other("saved Git Discovery result disappeared".into()))
+            .map_err(|error| Error::Other(format!("failed to advance Discovery after hooks: {error}")))?;
+        tx.commit().await.map_err(|error| Error::Other(format!("failed to commit Discovery phase completion: {error}")))?;
+        Ok(true)
     }
 
     /// Reconciles the current product-process projection from one Git tree.

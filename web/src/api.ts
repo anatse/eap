@@ -3021,9 +3021,41 @@ export interface ProductProcessExecution {
   explore_task_id: string | null;
   resolved_profile_id: string | null;
   resolved_profile_version: number | null;
+  resolved_skillsets: ProductProcessPinnedSkillset[];
+  phase_invocations: ProductProcessPhaseInvocation[];
   discovery_results: ProductProcessDiscoveryResult[];
   delivery_stages: ProductProcessDeliveryStage[];
   history: { event_type: string; from_status: string; to_status: string; reason: string; actor_subject: string; created_at: string }[];
+}
+
+export interface ProductProcessPinnedSkillset {
+  entity_id: string;
+  skillset: string;
+  version: number;
+  content_hash: string;
+  content: Record<string, unknown>;
+}
+
+export interface ProductProcessPhaseInvocation {
+  id: string;
+  stage_id: string;
+  visit_number: number;
+  phase: "before" | "main" | "after";
+  phase_order: number;
+  attempt_number: number;
+  status: string;
+  resolved_profile_id: string | null;
+  resolved_profile_version: number | null;
+  resolved_skillsets: ProductProcessPinnedSkillset[];
+  input: Record<string, unknown>;
+  result: Record<string, unknown> | null;
+  agent_task_id: string | null;
+  agent_run_id: string | null;
+  reason: string;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface ProductProcessStageVisit {

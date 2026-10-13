@@ -187,6 +187,14 @@ export function RepoChangeViewPage() {
           {execution.resolved_profile_id && execution.resolved_profile_version !== null && <p className="text-xs text-muted-foreground">Agent profile: {execution.resolved_profile_id}@{execution.resolved_profile_version}</p>}
           <p className="break-all text-xs text-muted-foreground">{t("product_processes.pinned_version")}: {execution.definition_sha} · {execution.content_sha}</p>
           <p className="text-xs text-muted-foreground">{t("product_processes.execution_mode")}: {t(`product_processes.execution_modes.${execution.execution_mode}`)}</p>
+          {execution.phase_invocations.map((phase) => <section key={phase.id} className="mt-2 rounded border p-2" aria-label={`${phase.phase} invocation ${phase.stage_id} visit ${phase.visit_number}`}>
+            <div className="flex flex-wrap items-center gap-2"><Badge variant={phase.status === "failed" || phase.status === "cancelled" ? "destructive" : "outline"}>{phase.status}</Badge><span>{phase.phase} · {phase.stage_id} · visit {phase.visit_number} · attempt {phase.attempt_number}</span>
+              {phase.resolved_profile_id && phase.resolved_profile_version !== null && <span className="text-xs text-muted-foreground">{phase.resolved_profile_id}@{phase.resolved_profile_version}</span>}
+            </div>
+            {phase.resolved_skillsets.length > 0 && <ul className="mt-1 list-disc pl-5 text-xs">{phase.resolved_skillsets.map((skillset) => <li key={`${skillset.entity_id}-${skillset.version}`}>{skillset.skillset}@{skillset.version} · sha256:{skillset.content_hash}</li>)}</ul>}
+            <p className="mt-1 break-all text-xs text-muted-foreground">{phase.agent_task_id && <>task <Link className="underline" to={`/repos/${repoId}/agent-activity?task=${encodeURIComponent(phase.agent_task_id)}`}>{phase.agent_task_id}</Link></>}{phase.agent_run_id && <> · Run <Link className="underline" to={`/repos/${repoId}/agent-activity?run=${encodeURIComponent(phase.agent_run_id)}`}>{phase.agent_run_id}</Link></>}</p>
+            {phase.reason && <p className="text-xs text-muted-foreground">{phase.reason}</p>}
+          </section>)}
           {execution.discovery_results.map((result) => <section key={result.id} className="mt-3 rounded border p-3" aria-label={`Discovery ${result.output}`}>
             <div className="flex flex-wrap items-center gap-2"><Badge variant={result.outcome === "negative" ? "destructive" : "secondary"}>Discovery · {result.outcome}</Badge><span>{result.stage_id} · {result.output}</span></div>
             <p className="mt-2">{result.summary}</p>

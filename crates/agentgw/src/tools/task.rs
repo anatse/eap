@@ -130,7 +130,12 @@ impl AgentGateway {
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "complete_task", path: None, resource_ref: "" }).await?;
         let existing = self.owned_task(repo_id, params.task_id).await?;
 
-        let task = self.agent_tasks.complete(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
+        let task_result = self.agent_tasks.complete(params.task_id, &claims.subject).await;
+        if let Err(error) = spec::SpecStore::new(self.db_pool.clone()).complete_product_process_phase_task(params.task_id).await {
+            tracing::error!(%error, task_id = %params.task_id, "failed to advance completed product-process phase via MCP");
+            return Err(McpError::internal_error(format!("failed to reconcile completed product-process phase: {error}"), None));
+        }
+        let task = task_result.map_err(Self::map_task_error)?;
         self.publish_task_status_changed(&task, existing.status.as_str()).await;
         self.announce_unblocked_dependents(task.id).await;
         Ok(Json(task.into()))

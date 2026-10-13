@@ -218,4 +218,6 @@
     <include file="0200-validation-execution.sql" relativeToChangelogFile="true"/>
     <include file="0201-validation-dispatch-lease.sql" relativeToChangelogFile="true"/>
     <include file="0202-product-process-skillset-pins.sql" relativeToChangelogFile="true"/>
+    <include file="0203-product-process-phase-invocation.sql" relativeToChangelogFile="true"/>
+    <include file="0204-product-process-phase-attempts.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

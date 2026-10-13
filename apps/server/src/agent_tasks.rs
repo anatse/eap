@@ -271,10 +271,13 @@ async fn attach_process_skillsets(pool: &sqlx::PgPool, mut responses: Vec<AgentT
         return Ok(responses);
     }
     let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
-        "SELECT task.id, execution.resolved_skillsets
+        "SELECT task.id,
+                CASE WHEN phase.id IS NOT NULL THEN phase.resolved_skillsets ELSE execution.resolved_skillsets END
            FROM agent_task task
            JOIN product_process_execution execution ON execution.id = task.product_process_execution_id
-          WHERE task.id = ANY($1) AND jsonb_array_length(execution.resolved_skillsets) > 0",
+           LEFT JOIN product_process_phase_invocation phase ON phase.agent_task_id = task.id
+          WHERE task.id = ANY($1)
+            AND jsonb_array_length(CASE WHEN phase.id IS NOT NULL THEN phase.resolved_skillsets ELSE execution.resolved_skillsets END) > 0",
     ).bind(&ids).fetch_all(pool).await?;
     let by_id: std::collections::HashMap<Uuid, serde_json::Value> = rows.into_iter().collect();
     for response in &mut responses {
@@ -657,11 +660,21 @@ pub async fn complete_task(State(state): State<AppState>, headers: HeaderMap, Pa
     };
     match state.agent_tasks.complete(task_id, &claims.subject).await {
         Ok(task) => {
+            if let Err(error) = spec::SpecStore::new(state.db_pool.clone()).complete_product_process_phase_task(task_id).await {
+                tracing::error!(%error, %task_id, "failed to advance completed product-process phase");
+            }
             publish_task_status_changed(&state, &task, existing.status.as_str()).await;
             announce_unblocked_dependents(&state, task.id).await;
             Json(AgentTaskResponse::from(task)).into_response()
         }
-        Err(e) => error_response(e),
+        Err(e) => {
+            // A retry also reconciles the durable phase checkpoint if the
+            // task completion committed before a prior phase-finalization error.
+            if let Err(error) = spec::SpecStore::new(state.db_pool.clone()).complete_product_process_phase_task(task_id).await {
+                tracing::error!(%error, %task_id, "failed to reconcile completed product-process phase");
+            }
+            error_response(e)
+        },
     }
 }
 
