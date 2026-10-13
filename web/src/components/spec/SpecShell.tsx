@@ -20,9 +20,12 @@ function storedNavWidth(): number {
 export function SpecShell({
   breadcrumbs,
   navigator,
+  inspector = null,
   children,
 }: {
   breadcrumbs: ReactNode;
+  /// The relations inspector (REQ-SVW-003): a column on the right from 1024 px, the whole screen below it.
+  inspector?: ReactNode;
   /// Receives the callback that closes the drawer after a link was followed.
   navigator: (closeDrawer: () => void) => ReactNode;
   children: ReactNode;
@@ -87,7 +90,7 @@ export function SpecShell({
 
       {drawerOpen && <div className="fixed inset-0 z-30 bg-black/40 lg:hidden" onClick={() => setDrawerOpen(false)} aria-hidden="true" />}
 
-      <div ref={gridRef} className="lg:grid lg:grid-cols-[var(--spec-nav-w)_1rem_minmax(0,1fr)]" style={{ "--spec-nav-w": `${navWidth}px` } as React.CSSProperties}>
+      <div ref={gridRef} className={`lg:grid ${inspector ? "lg:grid-cols-[var(--spec-nav-w)_1rem_minmax(0,1fr)_minmax(20rem,26rem)]" : "lg:grid-cols-[var(--spec-nav-w)_1rem_minmax(0,1fr)]"}`} style={{ "--spec-nav-w": `${navWidth}px` } as React.CSSProperties}>
         <aside
           id="spec-navigator"
           className={`${
@@ -129,6 +132,9 @@ export function SpecShell({
           <span className={`my-1 w-px rounded-full ${resizing ? "bg-foreground" : "bg-border"}`} />
         </div>
         <div className="min-w-0">{children}</div>
+        {inspector && (
+          <aside className="fixed inset-0 z-50 overflow-y-auto bg-background p-4 lg:static lg:z-auto lg:ml-4 lg:max-h-[calc(100vh-6rem)] lg:self-start lg:rounded-lg lg:border lg:sticky lg:top-4">{inspector}</aside>
+        )}
       </div>
     </div>
   );

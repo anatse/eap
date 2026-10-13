@@ -3294,6 +3294,82 @@ export async function getSpecChangeVerdicts(systemId: string, slug: string): Pro
   return (await res.json()) as SpecChangeVerdicts;
 }
 
+/// `GET /systems/{id}/spec/trace` (spec-reading-view 2.3): what the platform holds about one task line or one
+/// requirement. Every block is a record of the platform, never read out of a task's text.
+export interface TraceCheckInfo {
+  context: string;
+  status: string;
+  conclusion: string | null;
+  target_url: string | null;
+}
+
+export interface TraceMergeRequestInfo {
+  id: string;
+  title: string;
+  status: string;
+  source_branch: string;
+  head_sha: string | null;
+  /// `branch_tip` or `recorded` (the branch is gone; the last commit the platform saw an agent push).
+  head_sha_source: string | null;
+  checks: TraceCheckInfo[];
+  verdict: "green" | "red" | "none";
+}
+
+export interface TraceRunInfo {
+  id: string;
+  status: string;
+  harness: string;
+  /// The model that actually ran, from the run record -- not the model the task line declares.
+  model_id: string | null;
+  outcome: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface TraceRepositoryInfo {
+  repo_id: string;
+  repository_change_id: string;
+  status: string;
+  accepted_task: { id: string; status: string; claimed_by: string | null; completed_at: string | null } | null;
+  runs: TraceRunInfo[];
+  merge_requests: TraceMergeRequestInfo[];
+  verdict: "green" | "red" | "none";
+}
+
+export interface TraceSourceInfo {
+  repo_id: string;
+  path: string;
+  commit: string;
+}
+
+export interface TaskTraceInfo {
+  kind: "task";
+  change: { slug: string; title: string | null; archived: boolean };
+  task: SpecChangeTaskInfo;
+  source: TraceSourceInfo;
+  repositories: TraceRepositoryInfo[];
+  verdict: "green" | "red" | "none";
+}
+
+export interface RequirementTraceInfo {
+  kind: "requirement";
+  requirement: { id: string; name: string; capability_key: string; is_stable: boolean };
+  source: TraceSourceInfo;
+  changes: { slug: string; title: string | null; archived: boolean; operations: string[]; tasks: { number: string | null; done: boolean; description: string }[] }[];
+}
+
+export async function getTaskTrace(systemId: string, slug: string, number: string): Promise<TaskTraceInfo> {
+  const res = await apiFetch(`/systems/${systemId}/spec/trace?change=${encodeURIComponent(slug)}&task=${encodeURIComponent(number)}`);
+  await expectOk(res, "GET spec task trace");
+  return (await res.json()) as TaskTraceInfo;
+}
+
+export async function getRequirementTrace(systemId: string, id: string): Promise<RequirementTraceInfo> {
+  const res = await apiFetch(`/systems/${systemId}/spec/trace?requirement=${encodeURIComponent(id)}`);
+  await expectOk(res, "GET spec requirement trace");
+  return (await res.json()) as RequirementTraceInfo;
+}
+
 /// `GET /systems/{id}/spec/changes/{slug}/tasks`.
 export async function getSpecChangeTasks(systemId: string, slug: string): Promise<SpecChangeTasks> {
   const res = await apiFetch(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}/tasks`);

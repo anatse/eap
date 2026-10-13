@@ -7,7 +7,9 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { highlightMatches } from "./format";
+import { RefTrigger } from "./RefTrigger";
 import { ScenarioPlaque } from "./ScenarioPlaque";
+import { requirementCard } from "./inspector";
 import { RequirementStatusBadge } from "./StatusBadges";
 
 /// `query` is the parent's already-lowercased search string ("" when no
@@ -127,7 +129,7 @@ export function CapabilityCard({
             (detail.requirements.length === 0 ? (
               <p className="text-xs text-muted-foreground">{t("repo_spec_page.no_requirements_declared")}</p>
             ) : (
-              detail.requirements.map((requirement) => <RequirementRow key={requirement.id} requirement={requirement} query={query} />)
+              detail.requirements.map((requirement) => <RequirementRow key={requirement.id} requirement={requirement} capability={summary.key} query={query} />)
             ))}
         </div>
       )}
@@ -140,14 +142,14 @@ export function CapabilityCard({
 /// brief §3) -- rendered with a visibly distinct badge/border rather than
 /// as though it were an ordinary `REQ-...` id, so nobody mistakes a
 /// provisional key for a stable one worth referencing elsewhere.
-function RequirementRow({ requirement, query = "" }: { requirement: SpecRequirementInfo; query?: string }) {
+function RequirementRow({ requirement, capability, query = "" }: { requirement: SpecRequirementInfo; capability: string; query?: string }) {
   const { t } = useTranslation();
   return (
     <div className={`rounded-lg border p-3 ${requirement.is_stable ? "" : "border-dashed border-amber-500/60 bg-amber-500/5"}`}>
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-mono text-xs" title={requirement.id}>
+        <RefTrigger target={{ kind: "requirement", id: requirement.id }} card={requirementCard({ id: requirement.id, isStable: requirement.is_stable, capability })} className="text-xs">
           {highlightMatches(requirement.id, query)}
-        </span>
+        </RefTrigger>
         <RequirementStatusBadge status={requirement.is_stable ? "accepted" : "provisional"} />
         <span className="font-medium">{highlightMatches(requirement.name, query)}</span>
       </div>

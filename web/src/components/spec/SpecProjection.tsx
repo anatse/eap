@@ -10,7 +10,9 @@ import { ChangeView } from "./ChangeView";
 import { FindingsSection, HealthBanner } from "./SpecHealth";
 import { SpecBreadcrumbs, type ExecutionCrumb } from "./SpecBreadcrumbs";
 import { SpecNavigator } from "./SpecNavigator";
+import { Inspector } from "./Inspector";
 import { SpecShell } from "./SpecShell";
+import { parseInspect } from "./inspector";
 import { type SpecFilter, buildCrumbs, buildSpecTree, parseFilter, parseItem, searchWithItem } from "./specNav";
 import { useChangeDetails, useSpecChanges } from "./useSpecData";
 
@@ -24,6 +26,7 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
   const [searchParams] = useSearchParams();
   const item = useMemo(() => parseItem(searchParams.get("item")), [searchParams]);
   const filter = useMemo(() => parseFilter(searchParams), [searchParams]);
+  const inspectTarget = useMemo(() => parseInspect(searchParams.get("inspect")), [searchParams]);
 
   const { changes, agentActivity, error: changesError } = useSpecChanges(spec.system_id);
   const { details, errors, load } = useChangeDetails(spec.system_id);
@@ -39,6 +42,7 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
   return (
     <SpecShell
       breadcrumbs={<SpecBreadcrumbs repoId={repoId} repoName={repoName} crumbs={crumbs} execution={execution} />}
+      inspector={inspectTarget && spec.system_id ? <Inspector systemId={spec.system_id} target={inspectTarget} /> : null}
       navigator={(closeDrawer) => <SpecNavigator tree={tree} filter={filter} selected={item} changes={changeList} loadDetail={load} onNavigate={closeDrawer} />}
     >
       {item.kind === "overview" && (
