@@ -304,6 +304,10 @@ use super::*;
             .replace(
                 "    adapter: discussion_intent\n    role: reader\n",
                 "    adapter: discussion_intent\n    role: reader\n    before_skills:\n      - skillset: git-discovery-notes\n        version: 1\n    after_skills:\n      - skillset: git-discovery-notes\n        version: 1\n",
+            )
+            .replace(
+                "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n",
+                "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n    after_skills:\n      - skillset: git-discovery-notes\n        version: 1\n    agent:\n      profile_id: openai-compatible-explore-worker\n      profile_version: 45\n      backend: kubernetes_job\n",
             );
         let pinned_process = process.replace(
             "      profile_id: openai-compatible-explore-worker\n",
@@ -526,6 +530,19 @@ use super::*;
             assert!(completed["result"]["structuredContent"]["id"].is_string(), "{phase_name} phase task completes through the normal task lifecycle: {completed}");
             phase_run_ids.push(run_id);
         }
+        let review_mr_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1,$2,$2,'main','agent/human-review-hook','Human review hook','alice','open')")
+            .bind(review_mr_id).bind(repo_id.as_uuid()).execute(&state.db_pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1")
+            .bind(phase_tasks[1].1).bind(review_mr_id).execute(&state.db_pool).await.unwrap();
+        let review_endpoint = format!("/repos/{}/merge-requests/{review_mr_id}/reviews", repo_id.as_uuid());
+        let (review_status, review) = post_json_as(&app, Some(&auth), &review_endpoint, serde_json::json!({"state":"approved"})).await;
+        assert_eq!(review_status, StatusCode::OK, "the real human decision must be accepted: {review}");
+        let hook_outbox_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM outbox WHERE repo_id = $1 AND topic = 'product-process-human-gate' AND payload->>'review_id' = $2",
+        ).bind(repo_id.as_uuid()).bind(review["id"].as_str().unwrap()).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(hook_outbox_count, 1, "a positive durable human gate must atomically enqueue after-hook dispatch");
+
         let completed_phases = state.spec.list_product_process_executions(repo_id, change_id).await.unwrap().into_iter().find(|item| item.id == pinned_execution_id).unwrap();
         assert_eq!(completed_phases.current_stage_id, "hypothesis", "only successful completion of the pinned after phase advances Discovery");
         assert!(completed_phases.phase_invocations.iter().all(|phase| phase.status == "succeeded" && phase.agent_run_id.is_some()),
