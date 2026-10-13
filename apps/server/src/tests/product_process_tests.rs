@@ -577,10 +577,11 @@ use super::*;
         assert_eq!(human_phases[1].7[0]["content"]["notes"], "PINNED-DISCOVERY-NOTE-ONE");
         let review_hook_task = human_phases[1].3.unwrap();
         let hook_task: (Uuid, Vec<String>, serde_json::Value) = sqlx::query_as(
-            "SELECT task.repository_change_id, task.skill_tags, task.resolved_skillsets
-               FROM agent_task task WHERE task.id = $1",
+            "SELECT task.repository_change_id, task.skill_tags, phase.resolved_skillsets
+               FROM agent_task task JOIN product_process_phase_invocation phase ON phase.agent_task_id = task.id
+              WHERE task.id = $1",
         ).bind(review_hook_task).fetch_one(&state.db_pool).await.unwrap();
-        assert_eq!(hook_task.1, vec!["product-process-profile:openai-compatible-explore-worker@44".to_owned()]);
+        assert_eq!(hook_task.1, vec!["explore".to_owned(), "product-process-profile:openai-compatible-explore-worker@44".to_owned()]);
         assert_eq!(hook_task.2[0]["content"]["notes"], "PINNED-DISCOVERY-NOTE-ONE");
         let claimed_hook = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "claim_task", serde_json::json!({
             "repo_id": repo_id.as_uuid(), "task_id": review_hook_task,

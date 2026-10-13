@@ -1828,7 +1828,7 @@ impl SpecStore {
             .bind(main_result).execute(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to record the human main phase: {error}")))?;
 
-        let tags = vec![format!("product-process-profile:{}@{}", profile_id, profile_version)];
+        let tags = vec!["explore".to_string(), format!("product-process-profile:{}@{}", profile_id, profile_version)];
         let mut previous_task = None;
         let mut first_task = None;
         for (index, (binding, pins)) in stage.after_skills.iter().zip(pins_by_order.iter()).enumerate() {
