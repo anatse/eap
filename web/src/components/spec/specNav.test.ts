@@ -9,6 +9,12 @@ import {
   buildCrumbs,
   buildSpecTree,
   designFileHref,
+  designFilePath,
+  NAV_WIDTH_DEFAULT,
+  NAV_WIDTH_MAX,
+  NAV_WIDTH_MIN,
+  clampNavWidth,
+  parseStoredNavWidth,
   formatItem,
   parseItem,
   searchWithItem,
@@ -82,14 +88,27 @@ test("capabilities, active and archived changes land in their groups", () => {
   assert.deepEqual(noArchive.map((n) => n.id), [GROUP_SPECS, GROUP_CHANGES]);
 });
 
-test("design.md leaves the projection: a file link, archived path differs", () => {
-  assert.equal(designFileHref(active), `/repos/${REPO}/blob/openspec/changes/ai-product-lifecycle-workbench/design.md`);
+test("design.md is a tree node of the page, its file path follows the archive layout", () => {
+  assert.equal(designFilePath(active), "openspec/changes/ai-product-lifecycle-workbench/design.md");
+  assert.equal(designFilePath(archived), "openspec/changes/archive/2026-09-01-old-one/design.md");
   assert.equal(designFileHref(archived), `/repos/${REPO}/blob/openspec/changes/archive/2026-09-01-old-one/design.md`);
   const detail: NavChangeDetail = { proposal: null, tasks: [], deltas: [] };
   const tree = buildSpecTree({ capabilities, changes: [active], details: new Map([[active.slug, detail]]) });
   const design = tree[1]?.children?.[0]?.children?.[0];
-  assert.equal(design?.item, null);
-  assert.equal(design?.href, designFileHref(active));
+  // Selecting it keeps the navigator on screen instead of leaving the page.
+  assert.deepEqual(design?.item, { kind: "change_artifact", slug: active.slug, artifact: "design" });
+  assert.equal("href" in (design ?? {}), false);
+});
+
+test("navigator width: clamped, default for junk", () => {
+  assert.equal(clampNavWidth(10), NAV_WIDTH_MIN);
+  assert.equal(clampNavWidth(5000), NAV_WIDTH_MAX);
+  assert.equal(clampNavWidth(333.4), 333);
+  assert.equal(parseStoredNavWidth(null), NAV_WIDTH_DEFAULT);
+  assert.equal(parseStoredNavWidth("abc"), NAV_WIDTH_DEFAULT);
+  assert.equal(parseStoredNavWidth(""), NAV_WIDTH_DEFAULT);
+  assert.equal(parseStoredNavWidth("400"), 400);
+  assert.equal(parseStoredNavWidth("99999"), NAV_WIDTH_MAX);
 });
 
 test("ancestors open exactly the path to the selected item", () => {

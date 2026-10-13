@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, FileText } from "lucide-react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { type NavNode, type SpecItem, ancestorIds, formatItem, searchWithItem, type NavChangeSummary } from "./specNav";
@@ -50,7 +50,7 @@ export function SpecNavigator({
 
   function labelOf(node: NavNode): string {
     if (node.kind === "group") return t(`repo_spec_page.nav.group_${node.label}`);
-    if (node.kind === "artifact" || node.kind === "file") return t(`repo_spec_page.nav.artifact_${node.label}`);
+    if (node.kind === "artifact") return t(`repo_spec_page.nav.artifact_${node.label}`);
     return node.label;
   }
 
@@ -76,12 +76,7 @@ export function SpecNavigator({
           ) : (
             <span className="size-6 shrink-0" />
           )}
-          {node.href ? (
-            <Link to={node.href} onClick={onNavigate} className={row} title={t("repo_spec_page.nav.opens_file")}>
-              <FileText className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="truncate">{text}</span>
-            </Link>
-          ) : node.item ? (
+          {node.item ? (
             <Link
               to={{ search: searchWithItem(searchParams, node.item) }}
               onClick={onNavigate}
