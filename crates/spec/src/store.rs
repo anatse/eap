@@ -1740,12 +1740,12 @@ impl SpecStore {
     ) -> Result<bool> {
         let mut tx = self.db_pool.begin().await
             .map_err(|error| Error::Other(format!("failed to begin human review hook dispatch: {error}")))?;
-        let execution: Option<(Uuid, Uuid, String, String, serde_json::Value, String)> = sqlx::query_as(
-            "SELECT repo_id, repository_change_id, status, current_stage_id, definition, started_by
+        let execution: Option<(Uuid, Uuid, String, String, String, serde_json::Value, String)> = sqlx::query_as(
+            "SELECT repo_id, repository_change_id, status, current_stage_id, definition_sha, definition, started_by
                FROM product_process_execution WHERE id = $1 FOR UPDATE",
         ).bind(execution_id).fetch_optional(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to lock execution for human review hooks: {error}")))?;
-        let Some((repo_id, repository_change_id, status, _current_stage_id, definition, started_by)) = execution else {
+        let Some((repo_id, repository_change_id, status, _current_stage_id, definition_sha, definition, started_by)) = execution else {
             return Err(Error::NotFound("product-process execution for human review not found".into()));
         };
         if status != "active" {
@@ -1793,10 +1793,6 @@ impl SpecStore {
             return Ok(true);
         }
 
-        let organization_id: Option<Uuid> = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1")
-            .bind(repo_id).fetch_optional(&mut *tx).await
-            .map_err(|error| Error::Other(format!("failed to read review repository organization: {error}")))?
-            .flatten();
         let (organization_id, catalog) = metadata::agent_catalog::current_dispatch_catalog(&self.db_pool, RepoId::new(repo_id)).await?;
         let selection = metadata::agent_catalog::resolve_current_profile(
             &catalog, &agent.profile_id, agent.profile_version, RepoId::new(repo_id), organization_id,
@@ -1862,7 +1858,7 @@ impl SpecStore {
                  VALUES ($1,'review',$2,'after',$3,'pending',$4,$5,$6,$7,$8,'queued behind the previous phase')",
             ).bind(execution_id).bind(visit_number).bind(phase_order).bind(&profile_id).bind(profile_version)
                 .bind(pins).bind(serde_json::json!({
-                    "definition_sha": process.slug,
+                    "definition_sha": definition_sha,
                     "review_id": review_id,
                     "mr_id": mr_id,
                     "skillset": binding.skillset,
