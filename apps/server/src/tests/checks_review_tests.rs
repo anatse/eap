@@ -163,7 +163,7 @@ use super::*;
         let prove = |grant: String, run_id: String, image: Option<&'static str>| call(grant, "prove_task_evidence", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "ref": "main", "image": image}));
 
         // 1.1: the declared check fails on the base -- red, recorded on that exact SHA.
-        let (_, run_id, grant) = attempt("1.1").await;
+        let (task_1_1, run_id, grant) = attempt("1.1").await;
         let missing_image = prove(grant.clone(), run_id.clone(), None).await;
         assert!(missing_image["error"]["message"].as_str().is_some_and(|message| message.contains("needs a validation image")), "a declared check cannot run without an image: {missing_image}");
         let red_reply = prove(grant.clone(), run_id.clone(), Some("validation:latest")).await;
@@ -184,6 +184,12 @@ use super::*;
 
         // The same check passing on the base: green (a legitimate no-op for the worker).
         *answer_log.lock().unwrap() = (true, "test answer_is_exact ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out\n");
+        // A run proves a task on a commit once (one validation execution per run, check and SHA, so a repeated
+        // call never starts a second Job): the retry that finds the base green is a new run of the same task.
+        let retry = call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "decl-test", "repository_change_id": repository_change_id, "agent_task_id": task_1_1})).await;
+        let retry_run = retry["result"]["structuredContent"].clone();
+        let grant = format!("Bearer {}", retry_run["grant_token"].as_str().unwrap_or_else(|| panic!("the retry run must be created: {retry}")));
+        let run_id = retry_run["id"].as_str().unwrap().to_owned();
         let green = prove(grant, run_id.clone(), Some("validation:latest")).await;
         assert_eq!(green["result"]["structuredContent"]["checks"][0]["verdict"], "green", "{green}");
         assert!(legitimate(&run_id).await, "the platform recorded the declared check green on the attempt's base: the no-op is legitimate");
