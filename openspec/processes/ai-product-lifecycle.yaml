@@ -28,9 +28,6 @@ stages:
     track: delivery
     adapter: approved_specification
     role: maintainer
-    before_skills:
-      - skillset: propose
-        version: 1
     inputs: [validated_hypothesis]
     outputs: [approved_specification]
     join: all
