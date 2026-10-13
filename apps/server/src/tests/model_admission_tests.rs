@@ -171,9 +171,11 @@ use super::*;
             (1, 1),
             "independent runs share an atomic reservation: first={first_body}, second={second_body}"
         );
-        // The refusal names when the budget may be re-estimated, from the window (ACI 5.1): a timestamp, not a guess.
+        // The budget is held by a reservation that is not yet reported: it has no expiry in the window, so the
+        // refusal gives no retry time (a timestamp is given only when a window expiry frees the budget).
         let refused = if first_status == StatusCode::TOO_MANY_REQUESTS { first_body.clone() } else { second_body.clone() };
-        assert!(refused["retry_at"].as_str().is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok()), "{refused}");
+        assert_eq!(refused["code"], "token_budget", "{refused}");
+        assert!(refused["retry_at"].is_null(), "{refused}");
         let (winner_owner, winner_path, winner_run_id, winner_repo_id, winner_key, admitted) =
             if first_status == StatusCode::CREATED {
                 (owner.clone(), path, run_id, repo_id, "explore:turn-1", first_body)
@@ -851,9 +853,11 @@ use super::*;
         assert_eq!((status, edited_deployment["id"].as_str(), edited_deployment["version"].as_i64()), (StatusCode::OK, Some(deployment_entity.as_str()), Some(2)), "deployment versions retain their catalog identity");
 
         let issue = |auth: String, repo: RepoId, run: String, dep: String| {
-            let app = app.clone();
+            let (app, pool) = (app.clone(), pool.clone());
             async move {
-                let request = Request::builder().method("POST").uri(format!("/repos/{}/agent-runs/{run}/model-credential", repo.as_uuid())).header("authorization", auth).header("content-type", "application/json").body(Body::from(serde_json::json!({"deployment_id": dep, "deployment_version": 1}).to_string())).unwrap();
+                // the key is asked for the version the run is bound to (a run made after a deployment edit holds 2)
+                let (version,): (i32,) = sqlx::query_as("SELECT deployment_version FROM agent_run WHERE id = $1").bind(Uuid::parse_str(&run).unwrap()).fetch_one(&pool).await.unwrap();
+                let request = Request::builder().method("POST").uri(format!("/repos/{}/agent-runs/{run}/model-credential", repo.as_uuid())).header("authorization", auth).header("content-type", "application/json").body(Body::from(serde_json::json!({"deployment_id": dep, "deployment_version": version}).to_string())).unwrap();
                 let response = app.oneshot(request).await.unwrap();
                 let status = response.status();
                 let cache = response.headers().get("cache-control").map(|v| v.to_str().unwrap().to_owned());
@@ -901,7 +905,7 @@ use super::*;
         let (status, after_edit) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs", repos[0].as_uuid()), serde_json::json!({
             "harness": "managed", "provider": "openai-compatible", "model_id": "m",
             "profile_id": second_profile, "profile_version": 2,
-            "deployment_id": format!("dep-held-{s}"), "deployment_version": 1,
+            "deployment_id": format!("dep-held-{s}"), "deployment_version": 2,
             "model_secret_store": "platform", "model_secret_name": format!("key-{s}"), "model_secret_version": 1
         })).await;
         assert_eq!(status, StatusCode::CREATED, "a run of the edited profile version must be created: {after_edit}");
