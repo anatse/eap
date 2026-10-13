@@ -1217,6 +1217,25 @@
     "readiness": "Готовность",
     "open_change_view": "Открыть Change View",
     "open_in_navigator": "Открыть",
+    "task": {
+      "status_done": "Выполнено",
+      "status_cancelled": "Отменено",
+      "show_more": "Показать полностью",
+      "show_less": "Свернуть",
+      "service_data": "Служебные данные",
+      "model_declared": "Модель (как написано)",
+      "requirements": "Требования",
+      "depends_on": "Зависит от",
+      "evidence": "Доказательства",
+      "proof": "Проверка",
+      "trap": "Ловушка",
+      "source_line": "Исходная строка"
+    },
+    "requirement": {
+      "status_accepted": "Принято",
+      "status_in_change": "В change'е",
+      "status_provisional": "Предварительный id"
+    },
     "nav": {
       "title": "Навигатор спецификации",
       "menu": "Меню",

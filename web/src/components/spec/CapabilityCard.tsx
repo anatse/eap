@@ -7,6 +7,8 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { highlightMatches } from "./format";
+import { ScenarioPlaque } from "./ScenarioPlaque";
+import { RequirementStatusBadge } from "./StatusBadges";
 
 /// `query` is the parent's already-lowercased search string ("" when no
 /// search is active). A capability matches on its own summary fields
@@ -146,29 +148,20 @@ function RequirementRow({ requirement, query = "" }: { requirement: SpecRequirem
         <span className="font-mono text-xs" title={requirement.id}>
           {highlightMatches(requirement.id, query)}
         </span>
-        {!requirement.is_stable && (
-          <Badge variant="secondary" className="border-amber-500/40 bg-amber-500/15 text-[10px] text-amber-700 dark:text-amber-400">
-            {t("repo_spec_page.provisional_id")}
-          </Badge>
-        )}
+        <RequirementStatusBadge status={requirement.is_stable ? "accepted" : "provisional"} />
         <span className="font-medium">{highlightMatches(requirement.name, query)}</span>
       </div>
-      <p className="mt-1 text-xs text-muted-foreground">{highlightMatches(requirement.text, query)}</p>
+      <p className="mt-2 text-sm">{highlightMatches(requirement.text, query)}</p>
 
       {requirement.scenarios.length > 0 && (
-        <div className="mt-2 flex flex-col gap-1.5 border-t pt-2">
-          <div className="flex items-center gap-1 text-[10px] font-medium text-muted-foreground">
+        <div className="mt-3 flex flex-col gap-2">
+          <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground">
             <ListChecks className="size-3" />
             {t("repo_spec_page.scenarios", { count: requirement.scenarios.length })}
           </div>
-          <ul className="flex flex-col gap-1.5">
-            {requirement.scenarios.map((scenario, i) => (
-              <li key={i} className="text-xs">
-                <span className="font-medium">{highlightMatches(scenario.name, query)}</span>
-                <pre className="mt-0.5 overflow-x-auto whitespace-pre-wrap rounded bg-muted/50 p-1.5 font-mono text-[11px]">{highlightMatches(scenario.text, query)}</pre>
-              </li>
-            ))}
-          </ul>
+          {requirement.scenarios.map((scenario, i) => (
+            <ScenarioPlaque key={i} name={scenario.name} text={scenario.text} query={query} />
+          ))}
         </div>
       )}
     </div>

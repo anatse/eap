@@ -1,10 +1,14 @@
-import { Bot, CheckCircle2, GitCommit } from "lucide-react";
+import { Bot, CheckCircle2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
-import type { AgentActivityEntry, SpecChangeAdoptedTask, SpecChangeInfo, SpecChangeTasks } from "@/api";
+import type { AgentActivityEntry, SpecChangeInfo, SpecChangeTasks } from "@/api";
 import { Markdown } from "@/components/Markdown";
 import { Badge } from "@/components/ui/badge";
-import { AdoptedTaskStatusIcon, ChangeTaskProgressIcon } from "./ChangeProgress";
+import { ChangeTaskProgressIcon } from "./ChangeProgress";
+import { ScenarioPlaque } from "./ScenarioPlaque";
+import { splitRequirementText } from "./scenario";
+import { RequirementStatusBadge } from "./StatusBadges";
+import { TaskList } from "./TaskList";
 import { getChangeTaskProgress } from "./taskProgress";
 
 /// Sections of one change, each a block of its own so the navigator can open a
@@ -81,7 +85,9 @@ export function ChangeProposal({ detail }: { detail: SpecChangeInfo }) {
 }
 
 /// `capability` limits the list to one capability's deltas (the navigator's
-/// `changes/<slug>/specs/<capability>` node); without it all deltas show.
+/// `changes/<slug>/specs/<capability>` node); without it all deltas show. A delta's text is the
+/// requirement's prose followed by its scenario blocks: the prose reads as prose, each scenario
+/// is a plaque.
 export function ChangeDeltas({ detail, capability }: { detail: SpecChangeInfo; capability?: string }) {
   const { t } = useTranslation();
   const { progress } = taskProgressOf(detail);
@@ -91,82 +97,41 @@ export function ChangeDeltas({ detail, capability }: { detail: SpecChangeInfo; c
     <div>
       <div className="mb-1 font-medium">{t("repo_spec_page.deltas")}</div>
       <p className="mb-2 text-muted-foreground">{t("repo_spec_page.requirement_progress_note")}</p>
-      <div className="flex flex-col gap-1.5">
-        {deltas.map((delta, index) => (
-          <div key={`${delta.requirement_key}-${index}`} className="rounded border p-2">
-            <div className="flex flex-wrap items-center gap-2">
-              {progress.kind !== "unknown" && progress.kind !== "no_tasks" && (
-                <span className="inline-flex items-center gap-1" title={progress.kind === "completed" ? t("repo_spec_page.requirement_completed_title") : t("repo_spec_page.requirement_in_progress_title")}>
-                  <ChangeTaskProgressIcon progress={progress} />
-                </span>
+      <div className="flex flex-col gap-3">
+        {deltas.map((delta, index) => {
+          const { body, scenarios } = splitRequirementText(delta.text);
+          return (
+            <div key={`${delta.requirement_key}-${index}`} className="rounded-lg border p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {progress.kind !== "unknown" && progress.kind !== "no_tasks" && (
+                  <span className="inline-flex items-center gap-1" title={progress.kind === "completed" ? t("repo_spec_page.requirement_completed_title") : t("repo_spec_page.requirement_in_progress_title")}>
+                    <ChangeTaskProgressIcon progress={progress} />
+                  </span>
+                )}
+                <Badge variant="outline" className="text-[10px]">{delta.operation}</Badge>
+                <code className="font-mono text-xs">{delta.requirement_key}</code>
+                <RequirementStatusBadge status="in_change" />
+                <span className="font-medium">{delta.name}</span>
+              </div>
+              {body && <p className="mt-2 whitespace-pre-wrap text-sm">{body}</p>}
+              {scenarios.length > 0 && (
+                <div className="mt-3 flex flex-col gap-2">
+                  {scenarios.map((scenario, i) => (
+                    <ScenarioPlaque key={i} name={scenario.name} text={scenario.text} />
+                  ))}
+                </div>
               )}
-              <Badge variant="outline" className="text-[10px]">{delta.operation}</Badge>
-              <code className="font-mono text-[11px]">{delta.requirement_key}</code>
-              <span className="font-medium">{delta.name}</span>
             </div>
-            {delta.text && <p className="mt-1 whitespace-pre-wrap text-muted-foreground">{delta.text}</p>}
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
 }
 
 export function ChangeTasks({ detail, adoptedTasks }: { detail: SpecChangeInfo; adoptedTasks: SpecChangeTasks | null }) {
-  const { t } = useTranslation();
   if (detail.tasks.length === 0) return null;
-  // User-reported: "restore the history from a spec task -- agent actions,
-  // the list of MRs" -- but a separate "Adopted tasks" box next to this
-  // same checklist went unnoticed ("не понял где находится adopted
-  // tasks? Задачи реализации в спеке - это просто список"). Fold the real
-  // per-repository queue (`adoptedTasks`, real `agent_task` rows) straight
-  // into the "Задачи реализации" list itself instead, joined by the real
-  // `spec_change_task` id both sides carry.
-  const adoptedByTaskId = new Map<string, { repoId: string; repositoryChangeId: string; task: SpecChangeAdoptedTask }[]>();
-  for (const repo of adoptedTasks?.repositories ?? []) {
-    for (const task of repo.tasks) {
-      if (!task.spec_change_task_id) continue;
-      const existing = adoptedByTaskId.get(task.spec_change_task_id);
-      const entry = { repoId: repo.repo_id, repositoryChangeId: repo.repository_change_id, task };
-      if (existing) existing.push(entry);
-      else adoptedByTaskId.set(task.spec_change_task_id, [entry]);
-    }
-  }
-  return (
-    <div>
-      <div className="mb-1 font-medium">{t("repo_spec_page.implementation_tasks")}</div>
-      <p className="mb-2 text-muted-foreground">{t("repo_spec_page.implementation_tasks_note")}</p>
-      <ul className="flex flex-col gap-1.5">
-        {detail.tasks.map((task, index) => {
-          const adopted = task.id ? adoptedByTaskId.get(task.id) : undefined;
-          return (
-            <li key={`${task.number ?? "task"}-${index}`} className="flex flex-col gap-1">
-              <div className="flex items-start gap-1.5">
-                {task.done ? <CheckCircle2 className="mt-0.5 size-3.5 text-emerald-600" /> : <GitCommit className="mt-0.5 size-3.5 text-muted-foreground" />}
-                <span className={task.done ? "text-muted-foreground line-through" : ""}>{task.number && `${task.number} `}{task.text}</span>
-              </div>
-              {adopted && adopted.length > 0 && (
-                <ul className="ml-5 flex flex-col gap-1">
-                  {adopted.map(({ repoId, repositoryChangeId, task: adoptedTask }) => (
-                    <li key={adoptedTask.id} className="flex flex-wrap items-center gap-2 text-muted-foreground">
-                      <AdoptedTaskStatusIcon status={adoptedTask.status} />
-                      <Badge variant="outline" className="text-[10px]">{adoptedTask.status}</Badge>
-                      <Link to={`/repos/${repoId}/agent-activity?task=${encodeURIComponent(adoptedTask.id)}`} className="text-primary hover:underline">
-                        {t("repo_spec_page.open_in_agent_activity")}
-                      </Link>
-                      <Link to={`/repos/${repoId}/changes/${repositoryChangeId}/view`} className="text-primary hover:underline">
-                        {t("repo_spec_page.open_change_view")}
-                      </Link>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </li>
-          );
-        })}
-      </ul>
-    </div>
-  );
+  return <TaskList detail={detail} adoptedTasks={adoptedTasks} />;
 }
 
 export function ChangeWorkspaces({ detail }: { detail: SpecChangeInfo }) {

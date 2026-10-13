@@ -1,10 +1,10 @@
-import { CheckCircle2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import type { AgentActivityEntry, SpecChangeInfo } from "@/api";
 import { Markdown } from "@/components/Markdown";
 import { ChangeWorkspaces, AgentActions } from "./ChangeSections";
 import { proposalSummary } from "./proposalSummary";
+import { TaskProgressBar } from "./StatusBadges";
 import { changeChildren, searchWithItem, type NavNode } from "./specNav";
 
 /// The card a change opens on: where it stands (progress), what it is for (the
@@ -29,24 +29,7 @@ export function ChangeCard({ detail, agentActivity }: { detail: SpecChangeInfo; 
 
   return (
     <div className="flex flex-col gap-5 text-sm">
-      {total > 0 && (
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center gap-1.5 text-muted-foreground">
-            {done === total && <CheckCircle2 className="size-4 text-emerald-600" aria-hidden="true" />}
-            {t("repo_spec_page.tasks_progress", { done, total })}
-          </div>
-          <div
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={total}
-            aria-valuenow={done}
-            aria-label={t("repo_spec_page.tasks_progress", { done, total })}
-            className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
-          >
-            <div className="h-full rounded-full bg-emerald-600" style={{ width: `${(done / total) * 100}%` }} />
-          </div>
-        </div>
-      )}
+      <TaskProgressBar done={done} total={total} />
 
       {summary && (
         <div>

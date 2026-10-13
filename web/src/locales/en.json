@@ -1203,6 +1203,25 @@
     "readiness": "Readiness",
     "open_change_view": "Open Change View",
     "open_in_navigator": "Open",
+    "task": {
+      "status_done": "Done",
+      "status_cancelled": "Cancelled",
+      "show_more": "Show in full",
+      "show_less": "Collapse",
+      "service_data": "Service data",
+      "model_declared": "Model (as written)",
+      "requirements": "Requirements",
+      "depends_on": "Depends on",
+      "evidence": "Evidence",
+      "proof": "Proof",
+      "trap": "Trap",
+      "source_line": "Source line"
+    },
+    "requirement": {
+      "status_accepted": "Accepted",
+      "status_in_change": "In a change",
+      "status_provisional": "Provisional id"
+    },
     "nav": {
       "title": "Specification navigator",
       "menu": "Menu",
