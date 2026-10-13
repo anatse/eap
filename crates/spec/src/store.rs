@@ -1729,8 +1729,162 @@ impl SpecStore {
             .ok_or_else(|| Error::Other("saved Git Discovery result disappeared".into()))
     }
 
-    /// Completes a Discovery visit only after its durable after invocations
-    /// have completed. Task status and phase status are synchronized by the
+    /// Queues after hooks for an approved human review. The review row and this
+    /// dispatch are independently durable; duplicate outbox delivery returns the
+    /// original pinned invocations without resolving the catalogue again.
+    pub async fn queue_product_process_human_review_hooks(
+        &self,
+        execution_id: Uuid,
+        review_id: Uuid,
+        mr_id: Uuid,
+    ) -> Result<bool> {
+        let mut tx = self.db_pool.begin().await
+            .map_err(|error| Error::Other(format!("failed to begin human review hook dispatch: {error}")))?;
+        let execution: Option<(Uuid, Uuid, String, String, String, serde_json::Value, String)> = sqlx::query_as(
+            "SELECT repo_id, repository_change_id, status, current_stage_id, definition_sha, definition, started_by
+               FROM product_process_execution WHERE id = $1 FOR UPDATE",
+        ).bind(execution_id).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to lock execution for human review hooks: {error}")))?;
+        let Some((repo_id, repository_change_id, status, _current_stage_id, definition_sha, definition, started_by)) = execution else {
+            return Err(Error::NotFound("product-process execution for human review not found".into()));
+        };
+        if status != "active" {
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to finish stale human review hook: {error}")))?;
+            return Ok(false);
+        }
+        let review: Option<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT mr_id, state, author_kind FROM mr_review WHERE id = $1 FOR SHARE",
+        ).bind(review_id).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to verify durable human review: {error}")))?;
+        if review != Some((mr_id, "approved".to_owned(), "human".to_owned())) {
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to finish obsolete human review event: {error}")))?;
+            return Ok(false);
+        }
+        let process: ProductProcessDefinition = serde_json::from_value(definition.clone())
+            .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
+        let stage = process.stages.iter().find(|stage| stage.id == "review" && stage.adapter == ProductProcessAdapter::Review)
+            .ok_or_else(|| Error::Conflict("pinned process has no review stage".into()))?;
+        if stage.after_skills.is_empty() {
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to finish review without after hooks: {error}")))?;
+            return Ok(false);
+        }
+        let agent = stage.agent.as_ref().ok_or_else(|| Error::Conflict("review after hooks have no agent profile".into()))?;
+        if agent.backend != ProductProcessExecutionBackend::KubernetesJob {
+            return Err(Error::Conflict("review after hooks require the Kubernetes Job backend".into()));
+        }
+        let visit_number: Option<i32> = sqlx::query_scalar(
+            "SELECT visit_number FROM product_process_stage_visit
+              WHERE execution_id = $1 AND stage_id = 'review' AND source_kind = 'mr_review'
+                AND source_ref = $2 AND state = 'waiting'
+              ORDER BY visit_number DESC, event_number DESC LIMIT 1",
+        ).bind(execution_id).bind(mr_id.to_string()).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to find the waiting human review visit: {error}")))?;
+        let Some(visit_number) = visit_number else {
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to finish review without a waiting visit: {error}")))?;
+            return Ok(false);
+        };
+        let already_queued: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM product_process_phase_invocation
+              WHERE execution_id = $1 AND stage_id = 'review' AND visit_number = $2 AND phase = 'main')",
+        ).bind(execution_id).bind(visit_number).fetch_one(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to check human review hook idempotency: {error}")))?;
+        if already_queued {
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to finish duplicate human review event: {error}")))?;
+            return Ok(true);
+        }
+
+        let (organization_id, catalog) = metadata::agent_catalog::current_dispatch_catalog(&self.db_pool, RepoId::new(repo_id)).await?;
+        let selection = metadata::agent_catalog::resolve_current_profile(
+            &catalog, &agent.profile_id, agent.profile_version, RepoId::new(repo_id), organization_id,
+        ).map_err(|error| Error::Conflict(format!("review hook profile {} is unavailable: {error:?}", agent.profile_id)))?;
+        let profile_id = selection.profile.id.clone();
+        let profile_version = i32::try_from(selection.profile.version)
+            .map_err(|_| Error::Conflict("review hook profile version exceeds the database range".into()))?;
+        let mut pins_by_order = Vec::with_capacity(stage.after_skills.len());
+        for binding in &stage.after_skills {
+            pins_by_order.push(pin_process_skillsets(
+                &mut tx, organization_id, &process.slug, &stage.id, std::slice::from_ref(binding),
+            ).await?);
+        }
+        sqlx::query(
+            "INSERT INTO repository_change (id, repo_id, kind, status)
+             VALUES (gen_random_uuid(), $1, 'operations', 'IN_PROGRESS')
+             ON CONFLICT (repo_id) WHERE kind = 'operations' DO NOTHING",
+        ).bind(repo_id).execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to ensure operations trace for review hooks: {error}")))?;
+        let operations_change_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM repository_change WHERE repo_id = $1 AND kind = 'operations'",
+        ).bind(repo_id).fetch_one(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to read operations trace for review hooks: {error}")))?;
+        let main_result = serde_json::json!({"review_id": review_id, "mr_id": mr_id, "state": "approved"});
+        sqlx::query(
+            "INSERT INTO product_process_phase_invocation
+                (execution_id, stage_id, visit_number, phase, phase_order, status, resolved_skillsets,
+                 input, result, reason, finished_at)
+             VALUES ($1,'review',$2,'main',0,'succeeded','[]'::jsonb,$3,$4,
+                     'durable human review decision',now())",
+        ).bind(execution_id).bind(visit_number)
+            .bind(serde_json::json!({"review_id": review_id, "mr_id": mr_id}))
+            .bind(main_result).execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to record the human main phase: {error}")))?;
+
+        let tags = vec!["explore".to_string(), format!("product-process-profile:{}@{}", profile_id, profile_version)];
+        let mut previous_task = None;
+        let mut first_task = None;
+        for (index, (binding, pins)) in stage.after_skills.iter().zip(pins_by_order.iter()).enumerate() {
+            let task_id = Uuid::new_v4();
+            let phase_order = i32::try_from(index + 1).map_err(|_| Error::Other("too many review after hooks".into()))?;
+            let task_status = if index == 0 { "open" } else { "blocked" };
+            let blocked_reason = if index == 0 { None } else { Some("dependencies") };
+            let title = format!("After hook for product-process review: {}", stage.id);
+            let description = format!("Run pinned skill set {}@{} after approved review {} for merge request {}.", binding.skillset, binding.version, review_id, mr_id);
+            sqlx::query(
+                "INSERT INTO agent_task (id, repo_id, title, description, status, blocked_reason, priority,
+                     author_subject, repository_change_id, product_process_execution_id, skill_tags)
+                 VALUES ($1,$2,$3,$4,$5,$6,'normal',$7,$8,$9,$10)",
+            ).bind(task_id).bind(repo_id).bind(&title).bind(description).bind(task_status).bind(blocked_reason)
+                .bind(&started_by).bind(operations_change_id).bind(execution_id).bind(&tags)
+                .execute(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to create human review hook task: {error}")))?;
+            if let Some(blocking_task_id) = previous_task {
+                sqlx::query("INSERT INTO agent_task_dependency (blocked_task_id, blocking_task_id, created_by) VALUES ($1,$2,$3)")
+                    .bind(task_id).bind(blocking_task_id).bind(&started_by).execute(&mut *tx).await
+                    .map_err(|error| Error::Other(format!("failed to order human review hooks: {error}")))?;
+            }
+            sqlx::query(
+                "INSERT INTO product_process_phase_invocation
+                    (execution_id, stage_id, visit_number, phase, phase_order, status, resolved_profile_id,
+                     resolved_profile_version, resolved_skillsets, input, agent_task_id, reason)
+                 VALUES ($1,'review',$2,'after',$3,'pending',$4,$5,$6,$7,$8,'queued behind the previous phase')",
+            ).bind(execution_id).bind(visit_number).bind(phase_order).bind(&profile_id).bind(profile_version)
+                .bind(pins).bind(serde_json::json!({
+                    "definition_sha": definition_sha,
+                    "review_id": review_id,
+                    "mr_id": mr_id,
+                    "skillset": binding.skillset,
+                    "version": binding.version
+                })).bind(task_id).execute(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to persist human review hook invocation: {error}")))?;
+            first_task.get_or_insert(task_id);
+            previous_task = Some(task_id);
+        }
+        if let Some(task_id) = first_task {
+            sqlx::query(
+                "INSERT INTO outbox (repo_id, topic, event_key, payload)
+                 SELECT repo_id, 'task-status-changed', id::text,
+                        jsonb_build_object('task_id', id::text, 'repo_id', repo_id::text, 'title', title,
+                          'old_status', 'created', 'new_status', status, 'claimed_by', claimed_by,
+                          'skill_tags', to_jsonb(skill_tags), 'occurred_at', updated_at::text, 'openspec', NULL)
+                   FROM agent_task WHERE id = $1",
+            ).bind(task_id).execute(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to enqueue human review hook task: {error}")))?;
+        }
+        tx.commit().await.map_err(|error| Error::Other(format!("failed to commit human review hook dispatch: {error}")))?;
+        Ok(true)
+    }
+
+    /// Completes a process stage only after its durable after invocations
+    /// have succeeded. Task status and phase status are synchronized by the
     /// product-process phase trigger in the same database transaction.
     pub async fn complete_product_process_phase_task(&self, task_id: Uuid) -> Result<bool> {
         let mut tx = self.db_pool.begin().await.map_err(|error| Error::Other(format!("failed to begin product-process phase completion: {error}")))?;
@@ -1768,6 +1922,51 @@ impl SpecStore {
             tx.commit().await.map_err(|error| Error::Other(format!("failed to finish stale product-process hook: {error}")))?;
             return Ok(true);
         }
+        let process: ProductProcessDefinition = serde_json::from_value(definition)
+            .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
+        if stage_id == "review" && process.stages.iter().any(|stage| stage.id == "review" && stage.adapter == ProductProcessAdapter::Review) {
+            let review_input: Option<serde_json::Value> = sqlx::query_scalar(
+                "SELECT input FROM product_process_phase_invocation
+                  WHERE execution_id = $1 AND stage_id = 'review' AND visit_number = $2 AND phase = 'main'",
+            ).bind(execution_id).bind(visit_number).fetch_optional(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to read durable human review phase: {error}")))?;
+            let review_input = review_input.ok_or_else(|| Error::Conflict("review after phase has no durable human main phase".into()))?;
+            let review_id = review_input.get("review_id").and_then(serde_json::Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or_else(|| Error::Conflict("human main phase has no review id".into()))?;
+            let review_mr_id = review_input.get("mr_id").and_then(serde_json::Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or_else(|| Error::Conflict("human main phase has no merge request id".into()))?;
+            let durable_decision: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM mr_review WHERE id = $1 AND mr_id = $2 AND state = 'approved' AND author_kind = 'human')",
+            ).bind(review_id).bind(review_mr_id).fetch_one(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to verify completed human review: {error}")))?;
+            if !durable_decision {
+                return Err(Error::Conflict("review after phase requires a durable human approval".into()));
+            }
+            let next = process.transitions.iter()
+                .find(|transition| transition.from == "review"
+                    && transition.kind == crate::ProductProcessTransitionKind::Forward
+                    && transition.condition == crate::ProductProcessCondition::ReviewResolved)
+                .and_then(|transition| process.stages.iter().find(|candidate| candidate.id == transition.to))
+                .ok_or_else(|| Error::Conflict("no forward stage is ready after the human review hooks".into()))?;
+            sqlx::query("SELECT record_product_process_stage_visit($1,'review','succeeded','human review and after phases completed','product_process_phase',$2)")
+                .bind(execution_id).bind(task_id.to_string()).execute(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to complete review after hooks: {error}")))?;
+            if next.gate != crate::ProductProcessGate::None {
+                let gate = serde_json::to_value(next.gate).ok().and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "human gate".into());
+                sqlx::query("SELECT record_product_process_stage_visit($1,$2,'waiting',$3,'human_gate',$4)")
+                    .bind(execution_id).bind(&next.id).bind(format!("waiting for required gate: {gate}")).bind(gate)
+                    .execute(&mut *tx).await
+                    .map_err(|error| Error::Other(format!("failed to record the post-review human gate: {error}")))?;
+            }
+            sqlx::query("UPDATE product_process_execution SET current_stage_id = $2, revision = revision + 1 WHERE id = $1")
+                .bind(execution_id).bind(&next.id).execute(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to advance after human review hooks: {error}")))?;
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to commit human review phase completion: {error}")))?;
+            return Ok(true);
+        }
         let result: Option<String> = sqlx::query_scalar(
             "SELECT output FROM product_process_discovery_result
               WHERE execution_id = $1 AND stage_id = $2 AND visit_number = $3",
@@ -1776,8 +1975,6 @@ impl SpecStore {
         let Some(output) = result else {
             return Err(Error::Conflict("after phase completed without a durable Discovery result".into()));
         };
-        let process: ProductProcessDefinition = serde_json::from_value(definition)
-            .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
         let available_outputs: Vec<String> = sqlx::query_scalar(
             "SELECT output FROM product_process_discovery_result WHERE execution_id = $1",
         ).bind(execution_id).fetch_all(&mut *tx).await
