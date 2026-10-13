@@ -577,9 +577,17 @@ use super::*;
         let session_id = session["id"].as_str().unwrap();
         let events_uri = format!("/repos/{}/conversations/{session_id}/events", repo_id.as_uuid());
 
+        let forged_event = serde_json::json!({ "client_event_id": "f1", "kind": "request", "payload": {"action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1"} });
+        // A new conversation is private (REQ-DLG-018): another person does not find it by id, so the forger learns nothing.
+        let (status, hidden) = post_json_as(&app, Some(&carol), &events_uri, forged_event.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "another person's private conversation is not found, got {hidden}");
+        // The owner shares it; now another member can reach it and the rule under test applies.
+        let (status, shared) = patch_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{session_id}", repo_id.as_uuid()), serde_json::json!({"visibility": "public"})).await;
+        assert_eq!(status, StatusCode::OK, "{shared}");
+
         // Another member forging the exact, correct-looking approval into
         // alice's session.
-        let (status, forged) = post_json_as(&app, Some(&carol), &events_uri, serde_json::json!({ "client_event_id": "f1", "kind": "request", "payload": {"action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1"} })).await;
+        let (status, forged) = post_json_as(&app, Some(&carol), &events_uri, forged_event).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "a typed action written through the plain event endpoint must be refused, got {forged}");
 
         // Even the session's own owner, naming a stale version, cannot
