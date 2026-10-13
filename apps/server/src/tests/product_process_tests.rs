@@ -532,19 +532,6 @@ use super::*;
             phase_run_ids.push(run_id);
         }
         let review_mr_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1,$2,$2,'main','agent/human-review-hook','Human review hook','alice','open')")
-            .bind(review_mr_id).bind(repo_id.as_uuid()).execute(&state.db_pool).await.unwrap();
-        sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1")
-            .bind(phase_tasks[1].1).bind(review_mr_id).execute(&state.db_pool).await.unwrap();
-        let review_endpoint = format!("/repos/{}/merge-requests/{review_mr_id}/reviews", repo_id.as_uuid());
-        let (review_status, review) = post_json_as(&app, Some(&auth), &review_endpoint, serde_json::json!({"state":"approved"})).await;
-        assert_eq!(review_status, StatusCode::OK, "the real human decision must be accepted: {review}");
-        let hook_outbox_count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM outbox WHERE repo_id = $1 AND topic = 'product-process-human-gate' AND payload->>'review_id' = $2",
-        ).bind(repo_id.as_uuid()).bind(review["id"].as_str().unwrap()).fetch_one(&state.db_pool).await.unwrap();
-        assert_eq!(hook_outbox_count, 1, "a positive durable human gate must atomically enqueue after-hook dispatch");
-
-        let review_mr_id = Uuid::new_v4();
         sqlx::query("UPDATE product_process_execution SET current_stage_id = 'review' WHERE id = $1")
             .bind(pinned_execution_id).execute(&state.db_pool).await.unwrap();
         sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1,$2,$2,'main','agent/human-review-hook','Human review hook','alice','open')")
@@ -615,13 +602,14 @@ use super::*;
             Some(review_hook_run_id));
 
         let completed_phases = state.spec.list_product_process_executions(repo_id, change_id).await.unwrap().into_iter().find(|item| item.id == pinned_execution_id).unwrap();
-        assert_eq!(completed_phases.current_stage_id, "hypothesis", "only successful completion of the pinned after phase advances Discovery");
-        assert!(completed_phases.phase_invocations.iter().all(|phase| phase.status == "succeeded" && phase.agent_run_id.is_some()),
-            "every completed phase keeps its invocation and Run link");
-        assert_eq!(completed_phases.phase_invocations.iter().filter_map(|phase| phase.agent_run_id).collect::<Vec<_>>(), phase_run_ids);
-        assert!(completed_phases.phase_invocations.iter().all(|phase|
+        assert_eq!(completed_phases.current_stage_id, "acceptance", "review advances only after its pinned after phase completes");
+        let discovery_phases = completed_phases.phase_invocations.iter().filter(|phase| phase.stage_id == "problem").collect::<Vec<_>>();
+        assert!(discovery_phases.iter().all(|phase| phase.status == "succeeded" && phase.agent_run_id.is_some()),
+            "every agent-driven Discovery phase keeps its invocation and Run link");
+        assert_eq!(discovery_phases.iter().filter_map(|phase| phase.agent_run_id).collect::<Vec<_>>(), phase_run_ids);
+        assert!(discovery_phases.iter().all(|phase|
             phase.result.as_ref().is_some_and(|result| result["outcome"] == "verified")),
-            "each phase exposes the actual terminal Agent Run result");
+            "each Discovery phase exposes the actual terminal Agent Run result");
 
         let next_start = mcp_call_tool(&app, &mcp_session, Some(&mcp_bearer), "start_product_process_execution", serde_json::json!({
             "repo_id": repo_id.as_uuid(), "repository_change_id": change_id, "process_slug": "ai-product-lifecycle",
