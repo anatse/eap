@@ -60,6 +60,27 @@ test("starts a product process from a change and shows its pinned execution", as
         revision: 0,
         started_by: "alice",
         created_at: "2026-10-04T16:00:00Z",
+        phase_invocations: [{
+          id: "phase-main",
+          stage_id: "problem",
+          visit_number: 1,
+          phase: "main",
+          phase_order: 1,
+          attempt_number: 1,
+          status: "succeeded",
+          resolved_profile_id: "explore-worker",
+          resolved_profile_version: 4,
+          resolved_skillsets: [],
+          input: { task: "Investigate the process" },
+          result: { outcome: "verified", summary: "phase-result-sentinel", checkpoint: "checkpoint-sha-sentinel" },
+          agent_task_id: "phase-task-1",
+          agent_run_id: "phase-run-1",
+          reason: "phase completed",
+          started_at: "2026-10-04T16:00:01Z",
+          finished_at: "2026-10-04T16:01:00Z",
+          created_at: "2026-10-04T16:00:00Z",
+          updated_at: "2026-10-04T16:01:00Z",
+        }],
         discovery_results: [],
         delivery_stages: [{
           stage_id: "coding",
@@ -96,6 +117,8 @@ test("starts a product process from a change and shows its pinned execution", as
   await expect(page.getByText("Execution ID:")).toBeVisible();
   await expect(page.getByText("c3b2df18-9811-4e90-9e4d-65c5361973db")).toBeVisible();
   await expect(page.getByText(`Pinned definition: ${sourceSha} · ${contentSha}`)).toBeVisible();
+  await expect(page.getByRole("region", { name: "main invocation problem visit 1" })).toContainText("phase-result-sentinel");
+  await expect(page.getByRole("region", { name: "main invocation problem visit 1" })).toContainText("checkpoint-sha-sentinel");
   await expect(page.getByRole("region", { name: "Delivery coding" })).toContainText("unknown");
   await expect(page.getByRole("link", { name: /run-child/ })).toHaveAttribute("href", `/repos/${repoId}/agent-activity?run=run-child`);
   await expect(page.getByText("manifest-sha")).toBeVisible();
