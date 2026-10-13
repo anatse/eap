@@ -1740,12 +1740,12 @@ impl SpecStore {
     ) -> Result<bool> {
         let mut tx = self.db_pool.begin().await
             .map_err(|error| Error::Other(format!("failed to begin human review hook dispatch: {error}")))?;
-        let execution: Option<(Uuid, Uuid, String, String, String, serde_json::Value, String)> = sqlx::query_as(
-            "SELECT repo_id, repository_change_id, status, current_stage_id, definition_sha, definition, started_by
+        let execution: Option<(Uuid, String, String, String, serde_json::Value, String)> = sqlx::query_as(
+            "SELECT repo_id, status, current_stage_id, definition_sha, definition, started_by
                FROM product_process_execution WHERE id = $1 FOR UPDATE",
         ).bind(execution_id).fetch_optional(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to lock execution for human review hooks: {error}")))?;
-        let Some((repo_id, _repository_change_id, status, _current_stage_id, definition_sha, definition, started_by)) = execution else {
+        let Some((repo_id, status, _current_stage_id, definition_sha, definition, started_by)) = execution else {
             return Err(Error::NotFound("product-process execution for human review not found".into()));
         };
         if status != "active" {
