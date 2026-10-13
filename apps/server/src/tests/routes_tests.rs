@@ -344,9 +344,10 @@ use super::*;
     /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
     /// in a `RouteSpec::path`, so the sweep hits a syntactically real URI.
     fn instantiate_route(path: &str, id: Uuid) -> String {
-        path.replace("{id}", &id.to_string())
+        let known = path.replace("{id}", &id.to_string())
             .replace("{binding_id}", &id.to_string())
             .replace("{rule_id}", &id.to_string())
+            .replace("{change_id}", &id.to_string())
             .replace("{webhook_id}", &id.to_string())
             .replace("{mr_id}", &id.to_string())
             .replace("{pattern_id}", &id.to_string())
@@ -375,6 +376,13 @@ use super::*;
             // reasoning as `{sha}` above, a placeholder value is fine
             // since this sweep never reaches the handler body.
             .replace("{name}", "main")
+            // A sequence number, not an id.
+            .replace("{seq}", "1");
+        // Any other path parameter (a route added after this list was written) gets an id too: a
+        // placeholder left as it is makes the router answer 400 before it ever reaches the
+        // authentication this sweep checks, which is how `{change_id}` and `{execution_id}` made the
+        // sweep red.
+        regex::Regex::new(r"\{[a-z_]+\}").unwrap().replace_all(&known, id.to_string().as_str()).into_owned()
     }
 
     #[tokio::test]
