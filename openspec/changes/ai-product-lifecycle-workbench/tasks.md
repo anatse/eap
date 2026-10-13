@@ -113,3 +113,21 @@ Post-merge прогон 2026-10-05: новый Run `c42c1b6a-a074-4586-b5b8-f404
 ролей и условий того же документа, сравнение версий, общий валидатор, draft MR,
 публикация человеком и доказательство сохранения версии текущего execution.
 Задачи редактора не адоптируются этой постановкой.
+
+
+## 4. Дополнение propose в процессе (решение 2026-10-13)
+
+Пользователь выбрал отдельный propose перед specification (D21).
+Следующие срезы разрешены после merge/adoption REQ-PLW-022, REQ-PLW-023, REQ-PLW-024.
+Модель реализации — Sonnet; архитектурный выбор A/B уже принят.
+Новый код не включает named skill в Rust prompt. Каждый срез заканчивается
+работающим приращением; рабочий YAML меняется только в последнем срезе с
+зарегистрированными и прочитанными обратно каталоговыми ссылками.
+
+- [ ] 4.53 Поддержать привязку agent.skillsets основной фазы в схеме, importer и общей pinned invocation (Sonnet; REQ-PLW-023; зависит от 4.45 и merge/adoption D21; доказательство: настоящий Git importer принимает существующую точную версию, отклоняет unknown/foreign/version и сохраняет last-good projection, существующий Start атомарно фиксирует entity/version/hash, retry/replay сохраняют pin, реальные REST/MCP/UI показывают поля; старые определения/executions и пустой список совместимы; ловушка: notes последней mutable версии или task skill_tags подменяют каталог. До 4.54 новый propose адаптер не включается в рабочем YAML).
+- [ ] 4.54 Провести отдельный propose adapter через controller, worker и подтверждённый publication result (Sonnet; REQ-PLW-022, REQ-PLW-023; зависит от 4.53 и 4.5; доказательство: реальная stage invocation создаёт traced propose Run, captured первый POST содержит уникальные notes каталога, worker проходит настоящий proposal validator и возвращает publication/MR/commit текущего visit, restart/retry сохраняют checkpoint/pins, before/after отказ блокирует переход, чужой/поздний callback не завершает новый visit, specification human gate сохраняется; ловушка: добавить enum/YAML без dispatch или объявить завершённый Job опубликованным proposal. Версия/контент named skill не вшиваются в код).
+- [ ] 4.55 Подключить UI/REST/MCP propose из диалога к выбранному процессу и опубликовать рабочую конфигурацию (Sonnet; REQ-PLW-022, REQ-PLW-023, REQ-PLW-024; зависит от 4.54 и 4.41; доказательство: настоящий conversation command сохраняет исходную сессию, проверяет inputs/revision/права, идемпотентно связывает operations execution/visit/session/task/run и publication/product change, сохраняет старый standalone путь только без выбранного процесса; зарегистрированный skillset прочитан обратно, openspec/processes/ai-product-lifecycle.yaml содержит отдельный propose с agent.skillsets и переходами, misplaced specification.before_skills удалён атомарно с валидной заменой, live projection SHA совпадает с новым Git SHA; captured POST и browser на Kubernetes + текущем Dev показывают загрузку skill, human gate и post-MR follow-up; ловушка: YAML-only успех, fictional catalogue slug, silent legacy fallback или ручной claim/result. Проверить propose-post-mr-dispatch-test-case.md на целевом стенде; не исполнять его на чужом стенде).
+
+Срезы 4.53–4.55 не завершают 4.5, 4.6 или 5.1 документированием.
+Приёмка следует strategy/roadmap.html: один репозиторий, Kubernetes + Dev;
+координация агентов и остальные backend не добавляются к этому исправлению.
