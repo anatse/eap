@@ -5,7 +5,9 @@ import type { AgentActivityEntry, SpecChangeInfo, SpecChangeTasks } from "@/api"
 import { Markdown } from "@/components/Markdown";
 import { Badge } from "@/components/ui/badge";
 import { ChangeTaskProgressIcon } from "./ChangeProgress";
+import { RefTrigger } from "./RefTrigger";
 import { ScenarioPlaque } from "./ScenarioPlaque";
+import { requirementCard } from "./inspector";
 import { splitRequirementText } from "./scenario";
 import { RequirementStatusBadge } from "./StatusBadges";
 import { TaskList } from "./TaskList";
@@ -110,7 +112,9 @@ export function ChangeDeltas({ detail, capability }: { detail: SpecChangeInfo; c
                   </span>
                 )}
                 <Badge variant="outline" className="text-[10px]">{delta.operation}</Badge>
-                <code className="font-mono text-xs">{delta.requirement_key}</code>
+                <RefTrigger target={{ kind: "requirement", id: delta.requirement_key }} card={requirementCard({ id: delta.requirement_key, change: detail.slug })} className="text-xs">
+                  {delta.requirement_key}
+                </RefTrigger>
                 <RequirementStatusBadge status="in_change" />
                 <span className="font-medium">{delta.name}</span>
               </div>

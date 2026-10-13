@@ -6,7 +6,9 @@ import type { SpecChangeAdoptedTask, SpecChangeInfo, SpecChangeTasks } from "@/a
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { RefTrigger } from "./RefTrigger";
 import { TaskProgressBar, TaskStatusBadge } from "./StatusBadges";
+import { requirementCard, taskCard } from "./inspector";
 import { type ShowFilter, SHOW_FILTERS, type TaskView, type Verdict, dependencyIsRow, parseTaskView, searchWithTaskView, taskDomId, visibleRows } from "./taskTable";
 import { isLongDescription, taskDescription, taskStatus } from "./taskView";
 import type { VerdictState } from "./useSpecData";
@@ -118,6 +120,7 @@ export function TaskList({ detail, adoptedTasks, verdicts }: { detail: SpecChang
                   focused={view.focus !== null && row.number === view.focus}
                   outsideFilter={row.outsideFilter}
                   allRows={rows}
+                  accepted={adoptedTasks ? row.adopted.length > 0 : undefined}
                   dependencyTo={(number) => ({ search: searchWithTaskView(searchParams, { ...view, focus: number }) })}
                 />
               ))}
@@ -138,6 +141,7 @@ function TaskRow({
   focused,
   outsideFilter,
   allRows,
+  accepted,
   dependencyTo,
 }: {
   detail: SpecChangeInfo;
@@ -148,6 +152,8 @@ function TaskRow({
   focused: boolean;
   outsideFilter: boolean;
   allRows: readonly { number: string | null }[];
+  /// Whether the task is in a repository's queue; `undefined` while the queue has not been read.
+  accepted: boolean | undefined;
   dependencyTo: (number: string) => { search: string };
 }) {
   const { t } = useTranslation();
@@ -163,7 +169,13 @@ function TaskRow({
       aria-current={focused ? "true" : undefined}
       className={`align-top ${focused ? "bg-amber-50 outline outline-1 -outline-offset-1 outline-amber-400" : ""}`}
     >
-      <td className="px-3 py-2.5 font-mono text-xs tabular-nums text-muted-foreground">{task.number ?? ""}</td>
+      <td className="px-3 py-2.5 text-xs tabular-nums">
+        {task.number ? (
+          <RefTrigger target={{ kind: "task", slug: detail.slug, number: task.number }} card={taskCard({ number: task.number, status, accepted, verdict })} className="text-muted-foreground">
+            {task.number}
+          </RefTrigger>
+        ) : null}
+      </td>
       <td className="px-3 py-2.5">
         <p className={`whitespace-pre-wrap ${long && !expanded ? "line-clamp-3" : ""}`}>{description}</p>
         {long && (
@@ -176,7 +188,7 @@ function TaskRow({
             {t("repo_spec_page.task.outside_filter")}
           </Badge>
         )}
-        <ServiceData task={task} adopted={adopted} />
+        <ServiceData detail={detail} task={task} adopted={adopted} />
       </td>
       <td className="px-3 py-2.5 text-xs">
         {dependencies.length === 0 ? (
@@ -231,7 +243,7 @@ function TaskRow({
   );
 }
 
-function ServiceData({ task, adopted }: { task: Task; adopted: Adopted[] }) {
+function ServiceData({ detail, task, adopted }: { detail: SpecChangeInfo; task: Task; adopted: Adopted[] }) {
   const { t } = useTranslation();
   return (
     <details className="mt-1 text-xs text-muted-foreground">
@@ -265,7 +277,13 @@ function ServiceData({ task, adopted }: { task: Task; adopted: Adopted[] }) {
         {task.requirements?.length ? (
           <>
             <dt>{t("repo_spec_page.task.requirements")}</dt>
-            <dd className="font-mono text-foreground">{task.requirements.join(", ")}</dd>
+            <dd className="flex flex-wrap gap-x-2 text-foreground">
+              {task.requirements.map((id) => (
+                <RefTrigger key={id} target={{ kind: "requirement", id }} card={requirementCard({ id, change: detail.deltas.some((d) => d.requirement_key === id) ? detail.slug : undefined })}>
+                  {id}
+                </RefTrigger>
+              ))}
+            </dd>
           </>
         ) : null}
         {task.proof && (
