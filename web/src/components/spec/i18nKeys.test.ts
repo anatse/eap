@@ -56,7 +56,7 @@ test("keys the navigator and breadcrumbs build from node labels exist", () => {
   const walk = (nodes: typeof tree) => {
     for (const node of nodes) {
       if (node.kind === "group") keys.add(`repo_spec_page.nav.group_${node.label}`);
-      if (node.kind === "artifact" || node.kind === "file") keys.add(`repo_spec_page.nav.artifact_${node.label}`);
+      if (node.kind === "artifact") keys.add(`repo_spec_page.nav.artifact_${node.label}`);
       walk(node.children ?? []);
     }
   };

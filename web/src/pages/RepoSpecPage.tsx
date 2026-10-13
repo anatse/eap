@@ -72,7 +72,7 @@ export function RepoSpecPage() {
   const projection = spec && spec !== "not-found" && spec !== "pending" ? spec : null;
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-8">
+    <div className="w-full px-4 py-8 lg:px-6">
       {projection ? (
         <SpecProjection key={projection.system_id ?? repoId} repoId={repoId} repoName={repoName} spec={projection} />
       ) : (

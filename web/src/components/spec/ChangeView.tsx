@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { type AgentActivityEntry, type SpecChangeInfo, type SpecChangeSummaryInfo, type SpecChangeTasks, getSpecChangeTasks } from "@/api";
+import { type AgentActivityEntry, type SpecChangeInfo, type SpecChangeSummaryInfo, type SpecChangeTasks, getBlob, getSpecChangeTasks, isNotFound } from "@/api";
+import { Link } from "react-router";
+import { Markdown } from "@/components/Markdown";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ChangeDeltas, ChangeProposal, ChangeSummary, ChangeTasks, ChangeWorkspaces } from "./ChangeSections";
 import { relatedAgentActions } from "./taskProgress";
-import type { SpecItem } from "./specNav";
+import { type SpecItem, designFileHref, designFilePath } from "./specNav";
 
 /// The content pane for one change selected in the navigator: the change itself
 /// or one of its artifacts (proposal, tasks, one capability's deltas).
@@ -68,6 +70,7 @@ export function ChangeView({
               <ChangeWorkspaces detail={detail} />
             </>
           )}
+          {item.kind === "change_artifact" && item.artifact === "design" && <DesignDoc change={change} />}
           {item.kind === "change_artifact" && item.artifact === "proposal" && (detail.proposal ? <ChangeProposal detail={detail} /> : <Missing />)}
           {item.kind === "change_artifact" && item.artifact === "tasks" && (detail.tasks.length > 0 ? <ChangeTasks detail={detail} adoptedTasks={adoptedTasks} /> : <Missing />)}
           {item.kind === "change_delta" &&
@@ -83,4 +86,52 @@ export function ChangeView({
 function Missing() {
   const { t } = useTranslation();
   return <p className="text-sm text-muted-foreground">{t("repo_spec_page.nav.artifact_missing")}</p>;
+}
+
+/// `design.md` is not part of the projection (design.md D5), so the page reads
+/// the file itself and renders it in place: the navigator never leaves the screen.
+function DesignDoc({ change }: { change: SpecChangeSummaryInfo }) {
+  const { t } = useTranslation();
+  const path = designFilePath(change);
+  const [state, setState] = useState<{ kind: "loading" } | { kind: "missing" } | { kind: "error"; message: string } | { kind: "text"; text: string }>({ kind: "loading" });
+
+  useEffect(() => {
+    let cancelled = false;
+    setState({ kind: "loading" });
+    void getBlob(change.source_repo_id, path)
+      .then((result) => {
+        if (cancelled) return;
+        if (isNotFound(result) || result.is_binary || result.content === undefined) setState({ kind: "missing" });
+        else setState({ kind: "text", text: result.content });
+      })
+      .catch((e) => {
+        if (!cancelled) setState({ kind: "error", message: String(e) });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [change.source_repo_id, path]);
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <code className="font-mono text-[11px] text-muted-foreground">{path}</code>
+        <Link to={designFileHref(change)} className="ml-auto text-primary hover:underline">
+          {t("repo_spec_page.nav.opens_file")}
+        </Link>
+      </div>
+      {state.kind === "loading" && <Skeleton className="h-40 w-full rounded-lg" />}
+      {state.kind === "missing" && <p className="text-sm text-muted-foreground">{t("repo_spec_page.nav.design_missing")}</p>}
+      {state.kind === "error" && (
+        <Alert variant="destructive">
+          <AlertDescription>{state.message}</AlertDescription>
+        </Alert>
+      )}
+      {state.kind === "text" && (
+        <Markdown className="text-sm" repoId={change.source_repo_id} basePath={path.slice(0, path.lastIndexOf("/"))}>
+          {state.text}
+        </Markdown>
+      )}
+    </div>
+  );
 }

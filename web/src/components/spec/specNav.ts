@@ -77,17 +77,14 @@ export interface NavChangeDetail {
   tasks: unknown[];
 }
 
-export type NavNodeKind = "group" | "capability" | "change" | "artifact" | "delta" | "file";
+export type NavNodeKind = "group" | "capability" | "change" | "artifact" | "delta";
 
 export interface NavNode {
   id: string;
   kind: NavNodeKind;
   label: string;
-  /// The `item` this node selects. `null` for a pure group and for a node that
-  /// leaves the page (`href`).
+  /// The `item` this node selects. `null` for a pure group.
   item: SpecItem | null;
-  /// A node outside the projection: opens the file view of the repository.
-  href?: string;
   /// A change node's children are known only once its detail is loaded.
   children?: NavNode[];
   loadSlug?: string;
@@ -97,8 +94,8 @@ export const GROUP_SPECS = "group:specs";
 export const GROUP_CHANGES = "group:changes";
 export const GROUP_ARCHIVE = "group:archive";
 
-/// Path of `design.md`: the projection does not carry it (design.md D5-A), so
-/// the tree links to the file in the repository. An archived change lives under
+/// Path of `design.md`: the projection does not carry it, so the page reads the
+/// file itself and shows it in the main pane. An archived change lives under
 /// `openspec/changes/archive/<YYYY-MM-DD>-<slug>/`.
 export function designFilePath(change: NavChangeSummary): string {
   if (change.archived_at) {
@@ -116,7 +113,7 @@ function changeChildren(change: NavChangeSummary, detail: NavChangeDetail): NavN
   if (detail.proposal) {
     children.push({ id: `changes/${change.slug}/proposal`, kind: "artifact", label: "proposal", item: { kind: "change_artifact", slug: change.slug, artifact: "proposal" } });
   }
-  children.push({ id: `changes/${change.slug}/design`, kind: "file", label: "design", item: null, href: designFileHref(change) });
+  children.push({ id: `changes/${change.slug}/design`, kind: "artifact", label: "design", item: { kind: "change_artifact", slug: change.slug, artifact: "design" } });
   if (detail.tasks.length > 0) {
     children.push({ id: `changes/${change.slug}/tasks`, kind: "artifact", label: "tasks", item: { kind: "change_artifact", slug: change.slug, artifact: "tasks" } });
   }
@@ -220,4 +217,20 @@ export function buildCrumbs(item: SpecItem, input: { capabilities: readonly NavC
       return [root, { label: item.capability, item }];
     }
   }
+}
+
+export const NAV_WIDTH_DEFAULT = 288;
+export const NAV_WIDTH_MIN = 200;
+export const NAV_WIDTH_MAX = 640;
+
+export function clampNavWidth(width: number): number {
+  return Math.min(NAV_WIDTH_MAX, Math.max(NAV_WIDTH_MIN, Math.round(width)));
+}
+
+/// The stored navigator width, or the default when nothing usable is stored
+/// (absent, not a number, storage blocked).
+export function parseStoredNavWidth(raw: string | null): number {
+  if (raw === null || raw.trim() === "") return NAV_WIDTH_DEFAULT;
+  const value = Number(raw);
+  return Number.isFinite(value) ? clampNavWidth(value) : NAV_WIDTH_DEFAULT;
 }

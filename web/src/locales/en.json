@@ -1212,9 +1212,11 @@
       "group_changes": "Changes",
       "group_archive": "Archive",
       "artifact_proposal": "Proposal",
-      "artifact_design": "Design (file)",
+      "artifact_design": "Design",
       "artifact_tasks": "Tasks",
-      "opens_file": "Opens the file in the repository",
+      "opens_file": "Open the file in the repository",
+      "design_missing": "design.md not found for this change.",
+      "resize": "Resize the navigator",
       "artifact_missing": "This artifact is not in the projection.",
       "unknown_item": "Not found in the projection: {{item}}",
       "execution_hint": "Product process execution bound to this change"

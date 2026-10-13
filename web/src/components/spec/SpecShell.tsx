@@ -1,10 +1,21 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Menu, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import { NAV_WIDTH_DEFAULT, NAV_WIDTH_MAX, NAV_WIDTH_MIN, clampNavWidth, parseStoredNavWidth } from "./specNav";
 
-/// Two columns from 1024 px: the navigator pinned on the left, the content on
-/// the right. Narrower, the navigator is a drawer opened from the menu button
+const NAV_WIDTH_KEY = "repo-spec-nav-width";
+
+function storedNavWidth(): number {
+  try {
+    return parseStoredNavWidth(window.localStorage.getItem(NAV_WIDTH_KEY));
+  } catch {
+    return NAV_WIDTH_DEFAULT;
+  }
+}
+
+/// Two columns from 1024 px: the navigator pinned on the left (its width is
+/// dragged or moved with the arrow keys and remembered), the content on the right. Narrower, the navigator is a drawer opened from the menu button
 /// (one `<nav>` in the DOM, only its presentation changes).
 export function SpecShell({
   breadcrumbs,
@@ -18,6 +29,34 @@ export function SpecShell({
 }) {
   const { t } = useTranslation();
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [navWidth, setNavWidth] = useState(storedNavWidth);
+  const [resizing, setResizing] = useState(false);
+  const gridRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(NAV_WIDTH_KEY, String(navWidth));
+    } catch {
+      // The width is a convenience; the page works without storage.
+    }
+  }, [navWidth]);
+
+  useEffect(() => {
+    if (!resizing) return;
+    function onMove(event: PointerEvent) {
+      const bounds = gridRef.current?.getBoundingClientRect();
+      if (bounds) setNavWidth(clampNavWidth(event.clientX - bounds.left));
+    }
+    function onUp() {
+      setResizing(false);
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [resizing]);
 
   useEffect(() => {
     if (!drawerOpen) return;
@@ -48,7 +87,7 @@ export function SpecShell({
 
       {drawerOpen && <div className="fixed inset-0 z-30 bg-black/40 lg:hidden" onClick={() => setDrawerOpen(false)} aria-hidden="true" />}
 
-      <div className="lg:grid lg:grid-cols-[18rem_minmax(0,1fr)] lg:gap-6">
+      <div ref={gridRef} className="lg:grid lg:grid-cols-[var(--spec-nav-w)_1rem_minmax(0,1fr)]" style={{ "--spec-nav-w": `${navWidth}px` } as React.CSSProperties}>
         <aside
           id="spec-navigator"
           className={`${
@@ -64,6 +103,31 @@ export function SpecShell({
           )}
           {navigator(() => setDrawerOpen(false))}
         </aside>
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t("repo_spec_page.nav.resize")}
+          aria-valuemin={NAV_WIDTH_MIN}
+          aria-valuemax={NAV_WIDTH_MAX}
+          aria-valuenow={navWidth}
+          tabIndex={0}
+          className="hidden cursor-col-resize touch-none items-stretch justify-center lg:flex"
+          onPointerDown={(event) => {
+            event.preventDefault();
+            setResizing(true);
+          }}
+          onKeyDown={(event) => {
+            const step = event.shiftKey ? 64 : 16;
+            if (event.key === "ArrowLeft") setNavWidth((w) => clampNavWidth(w - step));
+            else if (event.key === "ArrowRight") setNavWidth((w) => clampNavWidth(w + step));
+            else if (event.key === "Home") setNavWidth(NAV_WIDTH_MIN);
+            else if (event.key === "End") setNavWidth(NAV_WIDTH_MAX);
+            else return;
+            event.preventDefault();
+          }}
+        >
+          <span className={`my-1 w-px rounded-full ${resizing ? "bg-foreground" : "bg-border"}`} />
+        </div>
         <div className="min-w-0">{children}</div>
       </div>
     </div>

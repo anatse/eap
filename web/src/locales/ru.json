@@ -1226,9 +1226,11 @@
       "group_changes": "Изменения",
       "group_archive": "Архив",
       "artifact_proposal": "Предложение",
-      "artifact_design": "Дизайн (файл)",
+      "artifact_design": "Дизайн",
       "artifact_tasks": "Задачи",
-      "opens_file": "Открывает файл в репозитории",
+      "opens_file": "Открыть файл в репозитории",
+      "design_missing": "design.md у этого change'а нет.",
+      "resize": "Ширина навигатора",
       "artifact_missing": "Этого артефакта нет в проекции.",
       "unknown_item": "Нет в проекции: {{item}}",
       "execution_hint": "Execution продуктового процесса, связанный с этим change'ем"

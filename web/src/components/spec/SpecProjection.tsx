@@ -34,8 +34,12 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
     setSearchParams(
       (prev) => {
         const params = new URLSearchParams(prev);
-        if (next.trim()) params.set("q", next);
-        else params.delete("q");
+        if (next.trim()) {
+          params.set("q", next);
+          // The results are the overview's lists: leave a selected item so a
+          // search is never typed into a page that cannot show it.
+          params.delete("item");
+        } else params.delete("q");
         return params;
       },
       { replace: true }
@@ -55,13 +59,17 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
       breadcrumbs={<SpecBreadcrumbs repoId={repoId} repoName={repoName} crumbs={crumbs} execution={execution} />}
       navigator={(closeDrawer) => <SpecNavigator tree={tree} selected={item} changes={changeList} loadDetail={load} onNavigate={closeDrawer} />}
     >
+      <div className="relative mb-4">
+        <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+        <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("repo_spec_page.search_placeholder")} className="pl-8" />
+      </div>
+
       {item.kind === "overview" && (
         <Overview
           repoId={repoId}
           spec={spec}
           query={query}
           normalizedQuery={normalizedQuery}
-          setQuery={setQuery}
           changes={changes}
           changesError={changesError}
           agentActivity={agentActivity}
@@ -152,7 +160,6 @@ function Overview({
   spec,
   query,
   normalizedQuery,
-  setQuery,
   changes,
   changesError,
   agentActivity,
@@ -164,7 +171,6 @@ function Overview({
   spec: SpecInfo;
   query: string;
   normalizedQuery: string;
-  setQuery: (next: string) => void;
   changes: ReturnType<typeof useSpecChanges>["changes"];
   changesError: string | null;
   agentActivity: ReturnType<typeof useSpecChanges>["agentActivity"];
@@ -190,11 +196,6 @@ function Overview({
       <HealthBanner spec={spec} />
 
       <FindingsSection findings={spec.findings} />
-
-      <div className="relative">
-        <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-        <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("repo_spec_page.search_placeholder")} className="pl-8" />
-      </div>
 
       <SpecChangeHistory
         systemId={spec.system_id}
