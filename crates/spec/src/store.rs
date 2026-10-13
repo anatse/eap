@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 50559)
-Total output lines: 3600
-
 //! The Postgres projection of a System's parsed OpenSpec tree (task 9a-4,
 //! `db/changelogs/0065-spec-projection.sql`). Owns `spec_source`/
 //! `spec_capability`/`spec_requirement`/`spec_scenario`/`spec_finding`
@@ -1688,7 +1685,47 @@ impl SpecStore {
     /// ordering guarantee across a delete+insert cycle, and the order
     /// requirements/scenarios appear in the file is meaningful to a human
     /// or agent reading them back.
-    pub async fn replace_specs(&self, repo_id: RepoId, system_id: Option<Uuid>, scope: SpecScope, source_sha: &str, capabilities: &[…559 tokens truncated…ility.id)))?;
+    pub async fn replace_specs(&self, repo_id: RepoId, system_id: Option<Uuid>, scope: SpecScope, source_sha: &str, capabilities: &[Capability]) -> Result<()> {
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO spec_source (repo_id, system_id, scope, source_sha, last_good_sha, parse_error, imported_at) \
+             VALUES ($1, $2, $3, $4, $4, NULL, now()) \
+             ON CONFLICT (repo_id) DO UPDATE SET \
+                 system_id = EXCLUDED.system_id, scope = EXCLUDED.scope, source_sha = EXCLUDED.source_sha, \
+                 last_good_sha = EXCLUDED.last_good_sha, parse_error = NULL, imported_at = now()",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(system_id)
+        .bind(scope.as_db_str())
+        .bind(source_sha)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to upsert spec_source: {e}")))?;
+
+        // Pure projection: wholesale delete-then-insert, no reconciliation
+        // needed (contrast the planned `repository_change`, D19).
+        // `spec_capability`'s `ON DELETE CASCADE` chain takes
+        // `spec_requirement`/`spec_scenario` with it.
+        sqlx::query("DELETE FROM spec_capability WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| {
+            Error::Other(format!("failed to clear the previous capabilities: {e}"))
+        })?;
+        sqlx::query("DELETE FROM spec_finding WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| {
+            Error::Other(format!("failed to clear the previous findings: {e}"))
+        })?;
+
+        for (cap_position, capability) in capabilities.iter().enumerate() {
+            let capability_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_capability (id, repo_id, capability_key, title, purpose, position) VALUES ($1, $2, $3, $4, $5, $6)")
+                .bind(capability_id)
+                .bind(repo_id.as_uuid())
+                .bind(&capability.id)
+                .bind(&capability.title)
+                .bind(&capability.purpose)
+                .bind(cap_position as i32)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to insert capability {}: {e}", capability.id)))?;
 
             for (req_position, requirement) in capability.requirements.iter().enumerate() {
                 let requirement_id = Uuid::new_v4();
