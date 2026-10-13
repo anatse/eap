@@ -1,0 +1,661 @@
+//! The bodies of the tools about validating, proposing and deleting changes, and their helpers. The tool
+//! methods in `lib.rs` keep their attributes and signatures and call these.
+
+use crate::*;
+
+impl AgentGateway {
+    pub(crate) async fn run_required_acceptance_impl(&self, params: RunRequiredAcceptanceParams, parts: http::request::Parts) -> Result<Json<ValidateProposedChangeOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(
+            &claims,
+            repo_id,
+            Action::Write,
+            "run_required_acceptance",
+            None,
+        )
+        .await?;
+        self.validate_agent_run(
+            repo_id,
+            params.agent_run_id,
+            &claims.subject,
+            claims.agent_scope.agent_run_id,
+        )
+        .await?;
+        if let Some(agent_run_id) = params.agent_run_id {
+            self.enforce_run_policy(
+                agent_run_id,
+                &claims.subject,
+                "run_required_acceptance",
+                &[],
+                false,
+                false,
+                false,
+            )
+            .await?;
+        }
+        let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let (commands, evidence) = self.resolve_required_acceptance_commands(
+            repo_id,
+            &sha,
+            &params.spec_path,
+            &params.capability_id,
+            &params.requirement_id,
+            &params.scenario_key,
+            &params.verification_context,
+        )
+        .await?;
+        let check_context = format!(
+            "acceptance/{}/{}",
+            evidence.scenario_key, evidence.verification_context
+        );
+        let meta = ProvenanceMeta {
+            model_id: params.model_id.clone(),
+            session_id: Self::session_id_header(&parts),
+            prompt_hash: params.prompt_hash.clone(),
+            agent_run_id: params.agent_run_id,
+            ..Default::default()
+        };
+        self.run_validation_with_commands(
+            repo_id,
+            sha,
+            &params.image,
+            &[],
+            None,
+            &claims.subject,
+            kind,
+            "run_required_acceptance",
+            &meta,
+            Some(commands),
+            &check_context,
+            Some(evidence),
+        )
+        .await
+        .map(Json)
+    }
+
+    pub(crate) async fn validate_proposed_change_impl(&self, params: ValidateProposedChangeParams, parts: http::request::Parts) -> Result<Json<ValidateProposedChangeOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        // NF-1 (`tasks/new_features_plan.md`): this ran an arbitrary
+        // caller-supplied container image and command behind a bare
+        // `Action::Read` check — bumped to `Action::Write`, the same
+        // standing `git push` itself needs. Named honestly: on an
+        // org-less repository this bump alone changes nothing today
+        // (`Authorizer::enforce` returns `Decision::AllowedUnscoped` for
+        // `Write` too) — the image allowlist and per-principal quota
+        // below are what actually close the hole until a strict-mode
+        // authorization flag (a later task) lands.
+        // `agent-call-observability` REQ-AOBS-001: deliberately NOT
+        // wrapped in `authorize_and_record` like its siblings -- this tool
+        // already records its own real, synchronous outcome
+        // ("completed"/"timed out"/"job failed") once the validation Job
+        // actually finishes, later in this same function. Logging the
+        // bare authorization success here too would leave two rows for
+        // one call: an empty-outcome one from this line, and the real
+        // one below -- worse, not more complete, information.
+        self.authorize_tool(&claims, repo_id, Action::Write, "validate_proposed_change", None).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
+        if let Some(agent_run_id) = params.agent_run_id {
+            self.enforce_run_policy(agent_run_id, &claims.subject, "validate_proposed_change", &[], false, false, false).await?;
+        }
+
+        let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
+        self.run_validation(repo_id, sha, &params.image, &params.command, params.timeout_seconds, &claims.subject, kind, "validate_proposed_change", &meta).await.map(Json)
+    }
+
+    pub(crate) async fn resolve_validation_commands(
+        &self,
+        repo_id: RepoId,
+        sha: &common::Oid,
+        legacy_command: &[String],
+    ) -> Result<Vec<ValidationCommand>, McpError> {
+        let tasks_path = ".platform/tasks.yaml";
+        let declared = self
+            .git_backend
+            .read_blob_at_path(repo_id, sha.clone(), tasks_path)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read {tasks_path}: {e}"), None))?;
+        match declared {
+            Some(bytes) => parse_validation_task_graph(&bytes)
+                .map_err(|e| McpError::invalid_request(format!("invalid {tasks_path}: {e}"), None)),
+            None if legacy_command.is_empty() => Err(McpError::invalid_request("command must not be empty", None)),
+            None => Ok(vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: legacy_command.to_vec(), contexts: Vec::new(), runner: None, services: Vec::new() }]),
+        }
+    }
+
+    // Existing transaction composition keeps scope, version and actor parameters explicit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resolve_required_acceptance_commands(
+        &self,
+        repo_id: RepoId,
+        sha: &common::Oid,
+        spec_path: &str,
+        capability_id: &str,
+        requirement_id: &str,
+        scenario_key: &str,
+        verification_context: &str,
+    ) -> Result<(Vec<ValidationCommand>, AcceptanceEvidence), McpError> {
+        if !spec::is_valid_slug(capability_id)
+            || !valid_acceptance_spec_path(spec_path, capability_id)
+        {
+            return Err(McpError::invalid_request(
+                "spec_path must identify this capability's canonical spec or a change spec",
+                None,
+            ));
+        }
+        let spec_bytes = self
+            .git_backend
+            .read_blob_at_path(repo_id, sha.clone(), spec_path)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to read {spec_path}: {error}"), None)
+            })?
+            .ok_or_else(|| {
+                McpError::invalid_request(
+                    format!("specification {spec_path} does not exist at the requested commit"),
+                    None,
+                )
+            })?;
+        let spec_text = String::from_utf8(spec_bytes).map_err(|error| {
+            McpError::invalid_request(format!("{spec_path} is not UTF-8: {error}"), None)
+        })?;
+        let capability = spec::parse(capability_id, &spec_text)
+            .map_err(|error| McpError::invalid_request(format!("invalid {spec_path}: {error}"), None))?;
+        let tasks_path = ".platform/tasks.yaml";
+        let task_graph = self
+            .git_backend
+            .read_blob_at_path(repo_id, sha.clone(), tasks_path)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to read {tasks_path}: {error}"), None)
+            })?
+            .ok_or_else(|| {
+                McpError::invalid_request(
+                    format!("{tasks_path} does not exist at the requested commit"),
+                    None,
+                )
+            })?;
+        let execution = spec::select_scenario_tasks(
+            &capability,
+            &task_graph,
+            sha.as_str(),
+            requirement_id,
+            scenario_key,
+            verification_context,
+        )
+        .map_err(|error| McpError::invalid_request(error.to_string(), None))?;
+        let task_id = execution
+            .binding
+            .task_id
+            .clone()
+            .ok_or_else(|| McpError::invalid_request("scenario has no resolved task", None))?;
+        let commands = execution
+            .tasks
+            .into_iter()
+            .map(|task| ValidationCommand {
+                id: task.id,
+                task_type: task.task_type,
+                command: task.command,
+                contexts: task.contexts,
+                runner: task.runner,
+                services: task.services,
+            })
+            .collect();
+        Ok((
+            commands,
+            AcceptanceEvidence {
+                requirement_id: requirement_id.to_string(),
+                scenario_key: scenario_key.to_string(),
+                verification_context: verification_context.to_string(),
+                task_id,
+            },
+        ))
+    }
+
+    /// NF-24: the real allowlist-enforcement + job-running +
+    /// outcome-recording logic `validate_proposed_change` itself uses,
+    /// factored out so `apps/server`'s own automatic-trigger consumer
+    /// (a real `merge-request-opened`/`merge-request-updated` event,
+    /// wired to a repo-supplied `.platform/verify.yaml`) shares the
+    /// *exact* same image-allowlist enforcement — never a second,
+    /// hand-copied check that could drift from NF-1's own fail-closed
+    /// one. `subject`/`kind`/`action` are explicit params rather than
+    /// pulled from `Claims` — an automatically-triggered run has no
+    /// caller to authenticate; `apps/server`'s own consumer decides
+    /// whose (attenuated) standing the ephemeral sandbox credential
+    /// should carry (its own doc names the real choice made there).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_validation(
+        &self,
+        repo_id: RepoId,
+        sha: common::Oid,
+        image: &str,
+        command: &[String],
+        _timeout_seconds: Option<u64>,
+        subject: &str,
+        kind: auth::pat::TokenKind,
+        action: &str,
+        meta: &ProvenanceMeta,
+    ) -> Result<ValidateProposedChangeOutput, McpError> {
+        self.run_validation_with_commands(
+            repo_id,
+            sha,
+            image,
+            command,
+            _timeout_seconds,
+            subject,
+            kind,
+            action,
+            meta,
+            None,
+            "agent/validate",
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_validation_with_commands(
+        &self,
+        repo_id: RepoId,
+        sha: common::Oid,
+        image: &str,
+        command: &[String],
+        _timeout_seconds: Option<u64>,
+        subject: &str,
+        kind: auth::pat::TokenKind,
+        action: &str,
+        meta: &ProvenanceMeta,
+        selected_commands: Option<Vec<ValidationCommand>>,
+        check_context: &str,
+        acceptance: Option<AcceptanceEvidence>,
+    ) -> Result<ValidateProposedChangeOutput, McpError> {
+        if !image_is_allowed(image, &self.image_allowlist) {
+            return Err(McpError::invalid_request(format!("image {image:?} is not on the configured validation image allowlist"), None));
+        }
+        let sandbox_profile = if let Some(agent_run_id) = meta.agent_run_id {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT decision->>'sandbox_profile' FROM agent_run_policy_decision WHERE agent_run_id = $1",
+            )
+            .bind(agent_run_id)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to load Agent Run sandbox profile: {e}"), None))?
+            .flatten()
+            .ok_or_else(|| McpError::internal_error("Agent Run has no persisted sandbox profile", None))?
+        } else {
+            "isolated".to_string()
+        };
+        // NF-1: refuse a second concurrent validation for this same
+        // principal before doing any real work (minting a credential) —
+        // held for the rest of this call via RAII, so it releases on
+        // every exit path, including an early `?` below.
+        let _validation_slot = try_acquire_validation_slot(&self.validation_in_flight, subject)
+            .ok_or_else(|| McpError::invalid_request("a validation is already running for this principal; wait for it to finish before starting another", None))?;
+        let clone_url = self.git_clone_url(repo_id).await?;
+        let commands = match selected_commands {
+            Some(commands) => commands,
+            None => self.resolve_validation_commands(repo_id, &sha, command).await?,
+        };
+
+        // Resolve runner and service policy before any external side effect,
+        // including minting an ephemeral clone credential (REQ-VAL-003/005).
+        let runner = jenkins_runner::resolved_runner(&commands)?;
+        let service_profiles = if commands.iter().any(|command| !command.services.is_empty()) {
+            validation_services::ValidationServiceProfiles::from_env()
+                .map_err(|error| McpError::invalid_request(error, None))?
+        } else {
+            validation_services::ValidationServiceProfiles::default()
+        };
+        let supported_local_profiles: &[&str] = if self.validation_job_runner.is_none() { &["postgres-vector"] } else { &[] };
+        let services = validation_services::admit_service_profiles(&commands, &service_profiles, runner, supported_local_profiles)
+            .map_err(|error| McpError::invalid_request(error, None))?;
+
+        let candidate_execution_id = Uuid::new_v4();
+        let scope_key = meta.agent_run_id
+            .map(|run_id| format!("run:{run_id}"))
+            .or_else(|| meta.session_id.as_ref().map(|session_id| format!("session:{session_id}")))
+            .unwrap_or_else(|| format!("attempt:{candidate_execution_id}"));
+        let idempotency_material = format!("{scope_key}:{check_context}:{}", sha.as_str());
+        let idempotency_digest = Sha256::digest(idempotency_material.as_bytes());
+        let idempotency_key = format!(
+            "validation-{}",
+            idempotency_digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+        );
+        let manifest = serde_json::json!({
+            "clone_url": clone_url,
+            "image": image,
+            "sandbox_profile": sandbox_profile,
+            "runner": match runner { jenkins_runner::Runner::Local => "local", jenkins_runner::Runner::Jenkins => "jenkins" },
+            "check_context": check_context,
+            "commands": commands.iter().map(|command| serde_json::json!({
+                "id": command.id,
+                "task_type": command.task_type,
+                "command": command.command,
+                "contexts": command.contexts,
+                "services": command.services,
+                "runner": command.runner,
+            })).collect::<Vec<_>>(),
+            "services": services.iter().map(|service| serde_json::json!({
+                "name": service.name,
+                "image": service.image,
+            })).collect::<Vec<_>>(),
+            "acceptance": acceptance.as_ref().map(|evidence| serde_json::json!({
+                "requirement_id": evidence.requirement_id,
+                "scenario_key": evidence.scenario_key,
+                "verification_context": evidence.verification_context,
+                "task_id": evidence.task_id,
+            })),
+        });
+        let execution_repository = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone());
+        let reservation = execution_repository.reserve(
+            metadata::NewValidationExecution {
+                id: candidate_execution_id,
+                repo_id,
+                subject: subject.to_owned(),
+                agent_run_id: meta.agent_run_id,
+                implementation_sha: sha.to_string(),
+                manifest,
+                idempotency_key,
+                runner: match runner { jenkins_runner::Runner::Local => "local".into(), jenkins_runner::Runner::Jenkins => "jenkins".into() },
+                deadline_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            },
+            1,
+        ).await.map_err(|error| McpError::internal_error(format!("failed to reserve validation execution: {error}"), None))?;
+        let execution_id = reservation.execution.id;
+        let lease = execution_repository.claim(execution_id, 90).await
+            .map_err(|error| McpError::internal_error(format!("failed to claim validation execution: {error}"), None))?
+            .ok_or_else(|| McpError::invalid_request("validation execution is already active or terminal; no duplicate Job was started", None))?;
+        let lease_token = lease.lease_token;
+        let target_url = validation_target_url(repo_id, &sha);
+        if reservation.created
+            && let Err(error) = self.check_runs.upsert_check_run(
+                repo_id, &sha, check_context, CheckStatus::Queued, None,
+                serde_json::json!({"execution_id": execution_id, "stage": "queued"}),
+                Some(&target_url), &[],
+            ).await
+        {
+            tracing::warn!(%error, %execution_id, "failed to persist queued validation Check Run");
+        }
+        if let Err(error) = self.check_runs.upsert_check_run(
+            repo_id, &sha, check_context, CheckStatus::InProgress, None,
+            serde_json::json!({"execution_id": execution_id, "stage": "checkout"}),
+            Some(&target_url), &[],
+        ).await {
+            tracing::warn!(%error, %execution_id, "failed to persist in-progress validation Check Run");
+        }
+
+        // A fresh, minutes-lived credential for this one job -- never
+        // the caller's own longer-lived PAT, which would otherwise sit
+        // readable in the Job's own spec/env for as long as the cluster
+        // keeps the finished object around. NF-20: scoped to exactly
+        // `repo_id` -- closes the over-grant a plain `create_agent` call
+        // had here before (an unscoped agent PAT `verify`s to the same
+        // subject as the caller's own real token, so it could reach
+        // every repo that subject can reach, not just the one this job
+        // is actually validating).
+        let job_pat = auth::pat::create_agent_scoped(
+            &self.db_pool,
+            subject,
+            "validate_proposed_change (ephemeral)",
+            None,
+            auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: None },
+        )
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
+
+        let job_started_at = chrono::Utc::now();
+        let mut result = match &self.validation_job_runner {
+            Some(runner) => runner(sha.to_string(), image.to_owned(), commands.clone()).await,
+            None => match runner {
+                jenkins_runner::Runner::Local => {
+                    self.run_validation_job(
+                        execution_id,
+                        lease_token,
+                        &clone_url,
+                        &job_pat.token,
+                        sha.as_str(),
+                        image,
+                        &commands,
+                        &sandbox_profile,
+                        &services,
+                    )
+                    .await
+                }
+                jenkins_runner::Runner::Jenkins => {
+                    let Some(config) = jenkins_runner::jenkins_runner_config_from_env() else {
+                        return Err(McpError::invalid_request(
+                            "task declares runner: jenkins, but APP_BUILD_TASK_JENKINS_BASE_URL/APP_BUILD_TASK_JENKINS_JOB are not configured",
+                            None,
+                        ));
+                    };
+                    jenkins_runner::run_validation_job_jenkins(&config, &reqwest::Client::new(), &clone_url, &job_pat.token, sha.as_str(), image, &commands).await
+                }
+            },
+        };
+        let job_finished_at = chrono::Utc::now();
+        if runner == jenkins_runner::Runner::Jenkins || self.validation_job_runner.is_some() {
+            let terminal_status = match &result {
+                Ok(output) if output.succeeded => "succeeded",
+                Ok(output) if output.outcome.contains("timed out") => "timed_out",
+                Ok(_) | Err(_) => "failed",
+            };
+            let diagnostics = match &result {
+                Ok(output) => output.logs.clone(),
+                Err(error) => error.to_string(),
+            };
+            let diagnostics = truncate_validation_logs(diagnostics, Self::LOG_BYTE_LIMIT);
+            if let Err(error) = execution_repository.finish(execution_id, lease_token, terminal_status, &diagnostics).await {
+                tracing::error!(%error, %execution_id, "failed to persist non-Kubernetes validation terminal state");
+            }
+        }
+        let target_url = validation_target_url(repo_id, &sha);
+        if let Ok(output) = &mut result {
+            output.implementation_sha = Some(sha.to_string());
+            output.check_context = Some(check_context.to_string());
+            output.evidence_url = Some(target_url.clone());
+            output.task_id = acceptance.as_ref().map(|evidence| evidence.task_id.clone());
+        }
+
+        if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id, subject).await {
+            tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
+        }
+
+        // Unlike the other three write-shaped tools, this one already
+        // knows its own real outcome by the time it returns — recorded
+        // directly, not left for a deferred update like theirs (see
+        // `record_provenance`'s own doc for why that split is correct,
+        // not an inconsistency).
+        let outcome = match &result {
+            Ok(output) => output.outcome.clone(),
+            Err(e) => format!("error: {e}"),
+        };
+        self.record_provenance(repo_id, subject, kind, action, sha.as_str(), Some(&outcome), meta).await;
+
+        // NF-6 (`tasks/new_features_plan.md`): the same `mr_status_check`
+        // row `apps/server::check_runs::report_check_run`'s own inbound
+        // REST route writes -- so branch protection and the Merge Gate
+        // (`apps/server::merge_gate::aggregate_check_state`, a pure
+        // function over whatever rows already exist) see this sandbox
+        // result with zero changes to either. Best-effort, same
+        // "the real action already happened" reasoning `record_provenance`
+        // itself follows -- a write failure here doesn't undo a real
+        // validation Job that already ran.
+        let (check_status, check_conclusion) = validation_outcome_to_check(&outcome);
+        let details = match &result {
+            Ok(output) => {
+                let mut details = serde_json::json!({
+                    "outcome": outcome,
+                    "sandbox_profile": output.sandbox_profile,
+                    "logs": output.logs,
+                    "implementation_sha": sha.to_string()
+                });
+                if let Some(evidence) = &acceptance {
+                    details["requirement_id"] = serde_json::json!(evidence.requirement_id);
+                    details["scenario_key"] = serde_json::json!(evidence.scenario_key);
+                    details["verification_context"] = serde_json::json!(evidence.verification_context);
+                    details["task_id"] = serde_json::json!(evidence.task_id);
+                }
+                details
+            }
+            Err(_) => serde_json::json!({
+                "outcome": outcome,
+                "implementation_sha": sha.to_string()
+            }),
+        };
+        if let Err(e) = self.check_runs.upsert_check_run(repo_id, &sha, check_context, check_status, Some(check_conclusion), details, Some(&target_url), &[]).await {
+            tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, context = check_context, "failed to record the validation Check Run");
+        }
+
+        // REQ-RBT-002/REQ-RBT-005 (`repository-native-build-tasks` 2.1):
+        // additive, per-task evidence alongside the one aggregate Check
+        // Run above -- never in place of it.
+        if let Ok(output) = &result {
+            persist_validation_task_results(self.check_runs.as_ref(), repo_id, &sha, &clone_url, &commands, &output.logs, job_started_at, job_finished_at).await;
+        }
+
+        result
+    }
+
+    pub(crate) async fn propose_file_change_impl(&self, params: ProposeFileChangeParams, parts: http::request::Parts) -> Result<Json<ProposeFileChangeOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        if params.files.is_empty() {
+            return Err(McpError::invalid_request("files must not be empty", None));
+        }
+        for file in &params.files {
+        self.authorize_tool(&claims, repo_id, Action::Write, "propose_file_change", Some(&file.path)).await?;
+        }
+
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
+
+        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
+
+        let trace_policy_source = self
+            .enforce_agent_write_trace(repo_id, kind, params.agent_run_id, params.repository_change_id, params.agent_task_id)
+            .await?;
+
+        if let Some(agent_run_id) = params.agent_run_id {
+            let (paths, contains_deletion, contains_binary, changes_permission_mode) = policy_file_facts(&params.files);
+            let target_ref = (!params.new_branch.is_empty()).then(|| format!("refs/heads/{}", params.new_branch));
+            self.enforce_run_policy_for_ref(
+                agent_run_id,
+                &claims.subject,
+                "propose_file_change",
+                &paths,
+                contains_deletion,
+                contains_binary,
+                changes_permission_mode,
+                target_ref.as_deref(),
+            )
+            .await?;
+        }
+
+        if params.new_branch.is_empty() {
+            return Err(McpError::invalid_request("new_branch must not be empty", None));
+        }
+
+        let ops = file_ops(&params.files)?;
+
+        let base_oid = self.resolve_ref(repo_id, &params.base_ref).await?;
+        let new_tree = self
+            .git_backend
+            .write_tree_with_files(repo_id, base_oid.clone(), &ops)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to build the proposed tree: {e}"), None))?;
+        let signature = git::Signature { name: params.author_name, email: params.author_email };
+        let commit = self
+            .git_backend
+            .create_commit(repo_id, new_tree, &[base_oid], signature, &params.message)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to create the proposed commit: {e}"), None))?;
+
+        let zero = common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex");
+        let ref_name = format!("refs/heads/{}", params.new_branch);
+        self.git_backend.update_ref(repo_id, &ref_name, zero, commit.clone()).await.map_err(|e| {
+            McpError::invalid_request(format!("failed to create branch {:?} (it may already exist): {e}", params.new_branch), None)
+        })?;
+
+        let meta = ProvenanceMeta {
+            model_id: params.model_id.clone(),
+            session_id: Self::session_id_header(&parts),
+            prompt_hash: params.prompt_hash.clone(),
+            repository_change_id: params.repository_change_id,
+            agent_task_id: params.agent_task_id,
+            agent_run_id: params.agent_run_id,
+            commit_sha: Some(commit.to_string()),
+            trace_policy_source,
+            ..Default::default()
+        };
+        self.record_provenance(repo_id, &claims.subject, kind, "propose_file_change", &params.new_branch, None, &meta).await;
+
+        Ok(Json(ProposeFileChangeOutput { commit: commit.to_string(), branch: params.new_branch }))
+    }
+
+    pub(crate) async fn delete_branch_impl(&self, params: DeleteBranchParams, parts: http::request::Parts) -> Result<Json<DeleteBranchOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "delete_branch", None).await?;
+
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
+        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
+        let trace_policy_source = self
+            .enforce_agent_write_trace(repo_id, kind, params.agent_run_id, params.repository_change_id, params.agent_task_id)
+            .await?;
+
+        if params.branch.is_empty() {
+            return Err(McpError::invalid_request("branch must not be empty", None));
+        }
+        let ref_name = format!("refs/heads/{}", params.branch);
+        let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
+        let Some(current) = refs.iter().find(|r| r.name == ref_name) else {
+            return Err(McpError::invalid_request(format!("branch {:?} not found", params.branch), None));
+        };
+        let current_target = current.target.clone();
+
+        let update = auth::branch_protection::RefUpdate { old: current_target.to_string(), new: "0".repeat(40), refname: ref_name.clone() };
+        match auth::branch_protection::evaluate_ref_updates(
+            self.branch_protection.as_ref(),
+            self.git_backend.as_ref(),
+            self.authorizer.as_ref(),
+            &self.keycloak,
+            repo_id,
+            &claims.subject,
+            std::slice::from_ref(&update),
+            None,
+        )
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to evaluate branch protection: {e}"), None))?
+        {
+            auth::branch_protection::RefUpdateDecision::Allowed => {}
+            auth::branch_protection::RefUpdateDecision::Denied(rejection) => {
+                return Err(McpError::invalid_request(
+                    format!("branch protection: {} matches protected pattern {:?}; admin required", rejection.refname, rejection.pattern),
+                    None,
+                ));
+            }
+        }
+
+        let zero = common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex");
+        self.git_backend
+            .update_ref(repo_id, &ref_name, current_target.clone(), zero)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to delete branch {:?} (it may have moved): {e}", params.branch), None))?;
+
+        let meta = ProvenanceMeta {
+            model_id: params.model_id.clone(),
+            session_id: Self::session_id_header(&parts),
+            prompt_hash: params.prompt_hash.clone(),
+            repository_change_id: params.repository_change_id,
+            agent_task_id: params.agent_task_id,
+            agent_run_id: params.agent_run_id,
+            trace_policy_source,
+            ..Default::default()
+        };
+        self.record_provenance(repo_id, &claims.subject, kind, "delete_branch", &params.branch, None, &meta).await;
+
+        Ok(Json(DeleteBranchOutput { branch: params.branch, deleted_commit: current_target.to_string() }))
+    }
+}
