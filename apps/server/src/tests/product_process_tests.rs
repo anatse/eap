@@ -288,7 +288,17 @@ use super::*;
             "profile_id": profile_id.slug, "profile_version": 1, "role": "explore", "deployment": deployment.slug,
             "priority": 1, "max_concurrency": 1, "enabled": true,
         }), "alice").await.unwrap();
-        let process = include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml").to_owned();
+        let skillset_body = serde_json::json!({
+            "display_name": "Git Discovery instructions",
+            "notes": "PINNED-DISCOVERY-NOTE-ONE",
+            "tools": ["mcp__semantic_search_specifications"],
+        });
+        let skillset = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Skillset, "git-discovery-notes", &skillset_body, "alice").await.unwrap();
+        let process = include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml")
+            .replace(
+                "      profile_id: openai-compatible-explore-worker\n",
+                "      profile_id: openai-compatible-explore-worker\n      skillsets:\n        - skillset: git-discovery-notes\n          version: 1\n",
+            );
         let pinned_process = process.replace(
             "      profile_id: openai-compatible-explore-worker\n",
             "      profile_id: openai-compatible-explore-worker\n      profile_version: 45\n",
@@ -330,6 +340,7 @@ use super::*;
         assert!(definition.document["stages"][0]["agent"].get("profile_version").is_none(),
             "Git's unversioned profile reference must remain absent in the imported REST projection");
         assert_eq!(definition.document["stages"][0]["agent"]["backend"], "kubernetes_job");
+        assert_eq!(definition.document["stages"][0]["agent"]["skillsets"][0]["skillset"], "git-discovery-notes");
         let change_id: Uuid = sqlx::query_scalar("SELECT rc.id FROM repository_change rc JOIN spec_change c ON c.id = rc.spec_change_id WHERE c.repo_id = $1 AND c.slug = 'git-discovery'")
             .bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
 
@@ -372,6 +383,16 @@ use super::*;
         assert_eq!(unresolved_status, StatusCode::CREATED, "a current-profile Git binding must resolve on a new Start: {unresolved_body}");
         assert_eq!(unresolved_body["resolved_profile_id"], "openai-compatible-explore-worker");
         assert_eq!(unresolved_body["resolved_profile_version"], 44, "Start must pin the current catalog version separately from the Git definition hash");
+        assert_eq!(unresolved_body["resolved_skillsets"][0]["entity_id"], skillset.id.to_string());
+        assert_eq!(unresolved_body["resolved_skillsets"][0]["skillset"], "git-discovery-notes");
+        assert_eq!(unresolved_body["resolved_skillsets"][0]["version"], 1);
+        assert_eq!(unresolved_body["resolved_skillsets"][0]["content"]["notes"], "PINNED-DISCOVERY-NOTE-ONE");
+        assert_eq!(unresolved_body["resolved_skillsets"][0]["content_hash"].as_str().unwrap().len(), 64);
+        let linked_task_id: Uuid = sqlx::query_scalar("SELECT id FROM agent_task WHERE product_process_execution_id = $1")
+            .bind(Uuid::parse_str(unresolved_body["id"].as_str().unwrap()).unwrap())
+            .fetch_one(&state.db_pool).await.unwrap();
+        let (_, linked_task) = get_json_as(&app, Some(&auth), &format!("/repos/{}/tasks/{linked_task_id}", repo_id.as_uuid())).await;
+        assert_eq!(linked_task["resolved_skillsets"], unresolved_body["resolved_skillsets"], "the managed task REST read exposes the immutable stage pin used for dispatch");
         assert_eq!(unresolved_body["source_conversation_session_id"], source_session["id"]);
         assert_ne!(unresolved_body["conversation_session_id"], source_session["id"], "Discovery must run in a separate Explore session");
         let (source_session_events, source_mode): (i64, String) = sqlx::query_as(
@@ -394,6 +415,7 @@ use super::*;
         let (retry_status, retry_body) = post_json_as(&app, Some(&auth), &endpoint, retry_request.clone()).await;
         assert_eq!(retry_status, StatusCode::OK);
         assert_eq!(retry_body["id"], unresolved_body["id"]);
+        assert_eq!(retry_body["resolved_skillsets"], unresolved_body["resolved_skillsets"], "idempotent Start returns the original immutable skill content");
         let mut different_source_request = retry_request.clone();
         different_source_request["source_conversation_session_id"] = serde_json::json!(Uuid::new_v4());
         let (different_source_status, _) = post_json_as(&app, Some(&auth), &endpoint, different_source_request).await;
@@ -410,6 +432,13 @@ use super::*;
         })).await;
         assert_eq!(mcp_retry["result"]["structuredContent"]["execution"]["id"], unresolved_body["id"], "MCP retry must return the same REST-created execution");
         assert_eq!(mcp_retry["result"]["structuredContent"]["execution"]["resolved_profile_version"], 44);
+        assert_eq!(mcp_retry["result"]["structuredContent"]["execution"]["resolved_skillsets"], unresolved_body["resolved_skillsets"]);
+        state.model_catalog.new_version(skillset.id, 1, &serde_json::json!({
+            "display_name": "Git Discovery instructions", "notes": "PINNED-DISCOVERY-NOTE-TWO", "tools": []
+        }), "alice").await.unwrap();
+        let (after_skill_update_status, after_skill_update_retry) = post_json_as(&app, Some(&auth), &endpoint, retry_request.clone()).await;
+        assert_eq!(after_skill_update_status, StatusCode::OK);
+        assert_eq!(after_skill_update_retry["resolved_skillsets"], unresolved_body["resolved_skillsets"], "catalog edits do not retarget an existing invocation");
         state.model_catalog.new_version(profile_id.id, 44, &serde_json::json!({
             "ready": true, "capabilities": ["explore"], "isolation": "standard",
             "image": image, "service_account": "agent",

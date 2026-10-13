@@ -133,6 +133,7 @@ function DefinitionViewer({ definition, repoId }: { definition: ProductProcessDe
                   <dl className="mt-3 grid grid-cols-2 gap-2 text-sm">
                     <VersionField label={t("product_processes.role")} value={stage.role} />
                     <VersionField label={t("product_processes.agent")} value={stage.agent ? `${stage.agent.profile_id}${stage.agent.profile_version === undefined ? ` · ${t("product_processes.current_profile")}` : `@${stage.agent.profile_version}`} · ${t(`product_processes.backends.${stage.agent.backend}`)}` : "—"} />
+                    <VersionField label={t("product_processes.main_skillsets")} value={stage.agent?.skillsets?.map((skill) => `${skill.skillset}@${skill.version}`).join(" → ") || "—"} />
                     <VersionField label={t("product_processes.gate")} value={t(`product_processes.gates.${stage.gate}`)} />
                     <VersionField label={t("product_processes.join")} value={stage.join} />
                     <VersionField label={t("product_processes.inputs")} value={stage.inputs.join(", ") || "—"} />

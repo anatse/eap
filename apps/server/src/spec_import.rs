@@ -426,7 +426,8 @@ async fn validate_process_catalog_bindings(
 ) -> Result<(), ChangesReadError> {
     let has_bindings = processes.iter().any(|process| {
         process.definition.stages.iter().any(|stage| {
-            stage.agent.is_some() || !stage.before_skills.is_empty() || !stage.after_skills.is_empty()
+            stage.agent.is_some()
+                || !stage.before_skills.is_empty() || !stage.after_skills.is_empty()
         })
     });
     if !has_bindings {
@@ -446,6 +447,9 @@ async fn validate_process_catalog_bindings(
     })?;
     let skillsets = deps.model_catalog.list(Some(org_id), Some(CatalogKind::Skillset)).await.map_err(|error| {
         ChangesReadError::Retry(format!("failed to read skill sets for repository {repo_id}: {error}"))
+    })?;
+    let all_skillsets = deps.model_catalog.list(None, Some(CatalogKind::Skillset)).await.map_err(|error| {
+        ChangesReadError::Retry(format!("failed to read skill-set scope for repository {repo_id}: {error}"))
     })?;
 
     for process in processes {
@@ -467,6 +471,24 @@ async fn validate_process_catalog_bindings(
                         &stage.id,
                     )
                     .await?;
+                }
+                for binding in &agent.skillsets {
+                    let Some(skillset) = skillsets.iter().find(|entity| entity.slug == binding.skillset) else {
+                        let foreign = all_skillsets.iter().any(|entity| entity.slug == binding.skillset && entity.org_id != org_id);
+                        let reason = if foreign { "belongs to another organization" } else { "is unknown" };
+                        return Err(ChangesReadError::ParseFailed(format!(
+                            "product-process {:?} stage {:?} references skill set {:?} that {reason}",
+                            process.definition.slug, stage.id, binding.skillset
+                        )));
+                    };
+                    require_catalog_version(
+                        deps,
+                        skillset,
+                        binding.version as i32,
+                        "skill set",
+                        &process.definition.slug,
+                        &stage.id,
+                    ).await?;
                 }
             }
             for binding in stage.before_skills.iter().chain(&stage.after_skills) {
@@ -980,6 +1002,7 @@ mod tests {
             profile_id: "discovery-worker".into(),
             profile_version: Some(1),
             backend: spec::ProductProcessExecutionBackend::KubernetesJob,
+            skillsets: vec![spec::ProductProcessSkillsetBinding { skillset: "discovery-brief".into(), version: 1 }],
         });
         entry.before_skills = vec![spec::ProductProcessSkillsetBinding { skillset: "discovery-brief".into(), version: 1 }];
         entry.after_skills = vec![spec::ProductProcessSkillsetBinding { skillset: "verify-discovery".into(), version: 1 }];
@@ -1024,6 +1047,8 @@ mod tests {
         assert_eq!(document.document["execution_mode"], "controller_driven");
         assert_eq!(document.document["stages"][0]["role"], "reader");
         assert_eq!(document.document["stages"][0]["agent"]["profile_version"], 1);
+        assert_eq!(document.document["stages"][0]["agent"]["skillsets"][0]["skillset"], "discovery-brief");
+        assert_eq!(document.document["stages"][0]["agent"]["skillsets"][0]["version"], 1);
         assert_eq!(document.document["stages"][0]["before_skills"][0]["skillset"], "discovery-brief");
         assert_eq!(document.document["stages"][0]["after_skills"][0]["skillset"], "verify-discovery");
         let pinned = deps.store.list_product_process_executions(repo_id, change.id).await.unwrap();
@@ -1068,7 +1093,30 @@ mod tests {
         let retained = deps.store.get_process_definitions(repo_id).await.unwrap();
         assert_eq!(retained[0].source_sha, valid_sha, "an invalid skill set must preserve the last good projection");
         let source = deps.store.get_specs(repo_id).await.unwrap().unwrap();
-        assert!(source.parse_error.unwrap().contains("unknown skill set"));
+        let error = source.parse_error.unwrap();
+        assert!(error.contains("missing-skillset") && error.contains("unknown"), "unexpected importer error: {error}");
+
+        let another_org = common::OrgId::generate();
+        PostgresOrganizationRepository::new(pool.clone()).create_organization(
+            another_org, None, "Foreign Skillset Test",
+            common::OrgSlug::new(format!("foreign_skillset_{}", Uuid::new_v4().simple())).unwrap(),
+        ).await.unwrap();
+        let foreign_body = serde_json::json!({"display_name":"Foreign brief","notes":"foreign"});
+        let foreign_skillset = deps.model_catalog.create(another_org.as_uuid(), CatalogKind::Skillset, "foreign-brief", &foreign_body, "test").await.unwrap();
+        deps.model_catalog.new_version(foreign_skillset.id, 1, &foreign_body, "test").await.unwrap();
+        let foreign_skill = controller_document.replace("skillset: discovery-brief", "skillset: foreign-brief");
+        let foreign_skill_sha = commit_and_push_files(
+            &work, &bare_path, "main", &[("openspec/processes/ai-product-lifecycle.yaml", Some(&foreign_skill))],
+            "reject a foreign organization skill set",
+        ).await;
+        assert!(matches!(
+            import(&deps, &event(repo_id, "refs/heads/main", &unknown_skill_sha, &foreign_skill_sha)).await,
+            HandlerOutcome::Handled
+        ));
+        let retained = deps.store.get_process_definitions(repo_id).await.unwrap();
+        assert_eq!(retained[0].source_sha, valid_sha, "a foreign skill set must preserve the last good projection");
+        let source = deps.store.get_specs(repo_id).await.unwrap().unwrap();
+        assert!(source.parse_error.unwrap().contains("belongs to another organization"));
 
         let unknown_version = controller_document.replace("profile_version: 1", "profile_version: 99");
         let unknown_version_sha = commit_and_push_files(
@@ -1079,13 +1127,31 @@ mod tests {
             "reject an unpublished profile version",
         ).await;
         assert!(matches!(
-            import(&deps, &event(repo_id, "refs/heads/main", &unknown_skill_sha, &unknown_version_sha)).await,
+            import(&deps, &event(repo_id, "refs/heads/main", &foreign_skill_sha, &unknown_version_sha)).await,
             HandlerOutcome::Handled
         ));
         let retained = deps.store.get_process_definitions(repo_id).await.unwrap();
         assert_eq!(retained[0].source_sha, valid_sha, "an unpublished catalog version must preserve the last good projection");
         let source = deps.store.get_specs(repo_id).await.unwrap().unwrap();
         assert!(source.parse_error.unwrap().contains("version 99"));
+
+        let mut unknown_skill_version_definition: spec::ProductProcessDefinition = serde_yaml::from_str(&controller_document).unwrap();
+        unknown_skill_version_definition.stages.iter_mut().find(|stage| stage.id == unknown_skill_version_definition.entry_stage).unwrap()
+            .agent.as_mut().unwrap().skillsets[0].version = 99;
+        let unknown_skill_version = serde_yaml::to_string(&unknown_skill_version_definition).unwrap();
+        let unknown_skill_version_sha = commit_and_push_files(
+            &work, &bare_path, "main", &[("openspec/processes/ai-product-lifecycle.yaml", Some(&unknown_skill_version))],
+            "reject an unpublished main-phase skill set version",
+        ).await;
+        assert!(matches!(
+            import(&deps, &event(repo_id, "refs/heads/main", &unknown_version_sha, &unknown_skill_version_sha)).await,
+            HandlerOutcome::Handled
+        ));
+        let retained = deps.store.get_process_definitions(repo_id).await.unwrap();
+        assert_eq!(retained[0].source_sha, valid_sha, "an unpublished main-phase skill set version must preserve the last good projection");
+        let source = deps.store.get_specs(repo_id).await.unwrap().unwrap();
+        let error = source.parse_error.unwrap();
+        assert!(error.contains("skill set") && error.contains("version 99"), "{error}");
     }
 
     #[tokio::test]

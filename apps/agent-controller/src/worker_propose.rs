@@ -196,11 +196,17 @@ impl Worker {
         }
 
         let json_content_mode = self.config.model_tool_call_mode == ModelToolCallMode::OllamaJsonContent;
+        let combined_notes = skills::combined_notes(self.config.skills.as_ref().and_then(|profile| profile.notes.as_deref()), &self.config.stage_skillsets);
+        let selected_tools = skills::stage_skillset_tools(&self.config.stage_skillsets, &offered);
+        let mut system_prompt = system_prompt_with_notes(combined_notes.as_deref(), json_content_mode);
+        if !selected_tools.is_empty() {
+            system_prompt.push_str(&format!("\n\nTools selected by the pinned stage skillsets and already available for this phase: {}.", selected_tools.join(", ")));
+        }
         let mut checkpoint = match restore_propose_checkpoint(&context)? {
             Some(checkpoint) => checkpoint,
             None => new_propose_checkpoint(
                 &context,
-                system_prompt_with_notes(self.config.skills.as_ref().and_then(|profile| profile.notes.as_deref()), json_content_mode),
+                system_prompt,
                 propose_user_prompt(&context),
             )?,
         };
@@ -565,6 +571,7 @@ mod tests {
             max_command_seconds: 60,
             tls_insecure: false,
             skills: None,
+            stage_skillsets: Vec::new(),
             history_max_chars: None, process: None, advisor: None,
         }
     }
@@ -928,10 +935,15 @@ mod tests {
         let (model, requests) = scripted_model(vec![Err(("mcp__request_proposal_input", json!({"questions": ["Which?"]})))], None).await;
         let mut config = config(model, mcp);
         config.skills = super::super::skills::parse_skills_profile(r#"{"max_chars":4000,"form":"native","notes":"NOTE-FROM-SETTINGS"}"#).unwrap();
+        config.stage_skillsets = vec![super::super::skills::StageSkillsetPin {
+            skillset: "stage-brief".into(), version: 2,
+            content: json!({"notes": "NOTE-FROM-STAGE-SKILLSET", "tools": ["mcp__submit_proposal", "mcp__admin"]}),
+        }];
         let (result, _) = run(config).await;
         result.unwrap();
         let system = requests.lock().unwrap()[0]["messages"][0]["content"].as_str().unwrap().to_owned();
-        assert!(system.ends_with("Notes for this model from its administrator:\nNOTE-FROM-SETTINGS"), "{system}");
+        assert!(system.contains("Notes for this model from its administrator:\nNOTE-FROM-SETTINGS\n\nstage-brief@2:\nNOTE-FROM-STAGE-SKILLSET"), "{system}");
+        assert!(system.contains("mcp__submit_proposal") && !system.contains("mcp__admin"), "only phase tools actually offered to the run can be recommended: {system}");
     }
 
     /// Live stand 2026-09-25 (a 1.5B model): a call failed on a wrong argument, the model answered in

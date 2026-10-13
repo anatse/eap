@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 50559)
+Total output lines: 3600
+
 //! The Postgres projection of a System's parsed OpenSpec tree (task 9a-4,
 //! `db/changelogs/0065-spec-projection.sql`). Owns `spec_source`/
 //! `spec_capability`/`spec_requirement`/`spec_scenario`/`spec_finding`
@@ -28,7 +31,7 @@
 //! commit sha against [`SpecStore::current_source_sha`] and acts on any
 //! divergence; this module does not try to reconstruct history itself.
 
-use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, ParsedProductProcess, ProductProcessAdapter, ProductProcessDefinition, ProductProcessDiscoveryOutcome, ProductProcessDiscoveryResult, ProductProcessDiscoverySource, ProductProcessExecutionBackend, ProductProcessExecutionMode, ProductProcessTrack, Requirement, RequirementId, Scenario};
+use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, ParsedProductProcess, ProductProcessAdapter, ProductProcessDefinition, ProductProcessDiscoveryOutcome, ProductProcessDiscoveryResult, ProductProcessDiscoverySource, ProductProcessExecutionBackend, ProductProcessExecutionMode, ProductProcessSkillsetBinding, ProductProcessTrack, Requirement, RequirementId, Scenario};
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
 use regex::Regex;
@@ -37,6 +40,55 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use uuid::Uuid;
+
+async fn pin_process_skillsets(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization_id: Option<Uuid>,
+    process_slug: &str,
+    stage_id: &str,
+    bindings: &[ProductProcessSkillsetBinding],
+) -> Result<serde_json::Value> {
+    let Some(organization_id) = organization_id else {
+        if bindings.is_empty() {
+            return Ok(serde_json::json!([]));
+        }
+        return Err(Error::Conflict(format!("product-process {process_slug:?} stage {stage_id:?} has skillsets but repository has no organization catalog")));
+    };
+    let mut pins = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        let version = i32::try_from(binding.version)
+            .map_err(|_| Error::InvalidInput(format!("skill set {:?} version exceeds the catalog range", binding.skillset)))?;
+        let row: Option<(Uuid, String, i32, serde_json::Value)> = sqlx::query_as(
+            "SELECT entity.id, entity.slug, selected.version, selected.body
+               FROM catalog_entity entity
+               JOIN catalog_entity_version selected ON selected.entity_id = entity.id AND selected.version = $3
+               JOIN catalog_entity_version current ON current.entity_id = entity.id AND current.version = entity.current_version
+              WHERE entity.org_id = $1 AND entity.kind = 'skillset' AND entity.slug = $2
+                AND COALESCE((current.body->>'deleted')::boolean, false) = false
+              FOR SHARE OF entity",
+        )
+        .bind(organization_id)
+        .bind(&binding.skillset)
+        .bind(version)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to pin skill set {:?} version {}: {error}", binding.skillset, binding.version)))?;
+        let Some((entity_id, slug, version, content)) = row else {
+            return Err(Error::Conflict(format!("product-process {process_slug:?} stage {stage_id:?} cannot pin skill set {:?} version {} in the repository organization", binding.skillset, binding.version)));
+        };
+        let bytes = serde_json::to_vec(&content).map_err(|error| Error::Other(format!("failed to hash skill set content: {error}")))?;
+        use sha2::{Digest, Sha256};
+        let content_hash: String = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+        pins.push(serde_json::json!({
+            "entity_id": entity_id,
+            "skillset": slug,
+            "version": version,
+            "content_hash": content_hash,
+            "content": content,
+        }));
+    }
+    Ok(serde_json::Value::Array(pins))
+}
 
 #[derive(sqlx::FromRow)]
 struct ProductProcessExecutionRow {
@@ -60,6 +112,7 @@ struct ProductProcessExecutionRow {
     explore_task_id: Option<Uuid>,
     resolved_profile_id: Option<String>,
     resolved_profile_version: Option<i32>,
+    resolved_skillsets: serde_json::Value,
 }
 type ProductProcessVisitRow = (String, i32, i32, String, Option<String>, String, String, String, Option<String>, DateTime<Utc>);
 type ProductProcessDiscoveryRow = (Uuid, Uuid, String, String, String, String, Option<String>, Option<String>, String, serde_json::Value, String, Option<Uuid>, Option<i32>, DateTime<Utc>);
@@ -400,6 +453,8 @@ pub struct StoredProductProcessExecution {
     /// Immutable controller binding selected for this execution, separate from the Git definition hashes.
     pub resolved_profile_id: Option<String>,
     pub resolved_profile_version: Option<i32>,
+    /// Immutable catalog entity/version/hash and full content selected by the active stage.
+    pub resolved_skillsets: serde_json::Value,
     pub discovery_results: Vec<ProductProcessDiscoveryResult>,
     pub delivery_stages: Vec<StoredProductProcessDeliveryStage>,
     pub history: Vec<ProductProcessExecutionHistoryEvent>,
@@ -588,6 +643,7 @@ impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
             explore_task_id: row.explore_task_id,
             resolved_profile_id: row.resolved_profile_id,
             resolved_profile_version: row.resolved_profile_version,
+            resolved_skillsets: row.resolved_skillsets,
             discovery_results: Vec::new(),
             delivery_stages: Vec::new(),
             history: Vec::new(),
@@ -595,8 +651,8 @@ impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
     }
 }
 
-const PRODUCT_PROCESS_EXECUTION_BY_KEY_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, source_conversation_session_id, git_source_sha, git_change_slug, explore_task_id, resolved_profile_id, resolved_profile_version FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 AND idempotency_key = $3";
-const PRODUCT_PROCESS_EXECUTION_BY_ID_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, source_conversation_session_id, git_source_sha, git_change_slug, explore_task_id, resolved_profile_id, resolved_profile_version FROM product_process_execution WHERE id = $1";
+const PRODUCT_PROCESS_EXECUTION_BY_KEY_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, source_conversation_session_id, git_source_sha, git_change_slug, explore_task_id, resolved_profile_id, resolved_profile_version, resolved_skillsets FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 AND idempotency_key = $3";
+const PRODUCT_PROCESS_EXECUTION_BY_ID_QUERY: &str = "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, source_conversation_session_id, git_source_sha, git_change_slug, explore_task_id, resolved_profile_id, resolved_profile_version, resolved_skillsets FROM product_process_execution WHERE id = $1";
 
 async fn load_product_process_execution(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -851,6 +907,13 @@ impl SpecStore {
         ).map_err(|error| Error::Conflict(format!("Discovery profile {} is unavailable in the current agent catalog: {error:?}", agent.profile_id)))?;
         let resolved_profile_id = selection.profile.id.clone();
         let resolved_profile_version = selection.profile.version as i32;
+        let resolved_skillsets = pin_process_skillsets(
+            &mut tx,
+            organization_id,
+            process_slug,
+            &stage.id,
+            &agent.skillsets,
+        ).await?;
         let working_session_id = if let Some(session_id) = session_id {
             let session: Option<GitDiscoverySessionRow> = sqlx::query_as(
                 "SELECT repo_id, subject, mode, intent_sha, spec_sha, client_key, status FROM conversation_session WHERE id = $1 FOR SHARE",
@@ -890,13 +953,13 @@ impl SpecStore {
             "INSERT INTO product_process_execution
                 (id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition,
                  current_stage_id, idempotency_key, started_by, conversation_session_id, source_conversation_session_id, git_source_sha, git_change_slug,
-                 explore_task_id, launch_instruction, resolved_profile_id, resolved_profile_version, working_session_prepared)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
+                 explore_task_id, launch_instruction, resolved_profile_id, resolved_profile_version, working_session_prepared, resolved_skillsets)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)",
         ).bind(execution_id).bind(repo_id.as_uuid()).bind(repository_change_id).bind(process_slug)
             .bind(&definition_sha).bind(&content_sha).bind(schema_version).bind(&document)
             .bind(&stage.id).bind(idempotency_key).bind(started_by).bind(working_session_id).bind(source_conversation_session_id)
             .bind(source_sha).bind(&change_slug).bind(task_id).bind(instruction).bind(&resolved_profile_id).bind(resolved_profile_version)
-            .bind(session_id.is_some())
+            .bind(session_id.is_some()).bind(&resolved_skillsets)
             .execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to persist Git Discovery execution: {error}")))?;
         let tags = vec!["explore".to_string(), format!("product-process-profile:{}@{}", resolved_profile_id, resolved_profile_version)];
         sqlx::query(
@@ -942,7 +1005,7 @@ impl SpecStore {
     /// Lists launches for exactly one repository change.
     pub async fn list_product_process_executions(&self, repo_id: RepoId, repository_change_id: Uuid) -> Result<Vec<StoredProductProcessExecution>> {
         let rows = sqlx::query_as::<_, ProductProcessExecutionRow>(
-            "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, source_conversation_session_id, git_source_sha, git_change_slug, explore_task_id, resolved_profile_id, resolved_profile_version
+            "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, source_conversation_session_id, git_source_sha, git_change_slug, explore_task_id, resolved_profile_id, resolved_profile_version, resolved_skillsets
              FROM product_process_execution WHERE repo_id = $1 AND repository_change_id = $2 ORDER BY created_at, id",
         )
         .bind(repo_id.as_uuid())
@@ -1625,47 +1688,7 @@ impl SpecStore {
     /// ordering guarantee across a delete+insert cycle, and the order
     /// requirements/scenarios appear in the file is meaningful to a human
     /// or agent reading them back.
-    pub async fn replace_specs(&self, repo_id: RepoId, system_id: Option<Uuid>, scope: SpecScope, source_sha: &str, capabilities: &[Capability]) -> Result<()> {
-        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
-
-        sqlx::query(
-            "INSERT INTO spec_source (repo_id, system_id, scope, source_sha, last_good_sha, parse_error, imported_at) \
-             VALUES ($1, $2, $3, $4, $4, NULL, now()) \
-             ON CONFLICT (repo_id) DO UPDATE SET \
-                 system_id = EXCLUDED.system_id, scope = EXCLUDED.scope, source_sha = EXCLUDED.source_sha, \
-                 last_good_sha = EXCLUDED.last_good_sha, parse_error = NULL, imported_at = now()",
-        )
-        .bind(repo_id.as_uuid())
-        .bind(system_id)
-        .bind(scope.as_db_str())
-        .bind(source_sha)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| Error::Other(format!("failed to upsert spec_source: {e}")))?;
-
-        // Pure projection: wholesale delete-then-insert, no reconciliation
-        // needed (contrast the planned `repository_change`, D19).
-        // `spec_capability`'s `ON DELETE CASCADE` chain takes
-        // `spec_requirement`/`spec_scenario` with it.
-        sqlx::query("DELETE FROM spec_capability WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| {
-            Error::Other(format!("failed to clear the previous capabilities: {e}"))
-        })?;
-        sqlx::query("DELETE FROM spec_finding WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| {
-            Error::Other(format!("failed to clear the previous findings: {e}"))
-        })?;
-
-        for (cap_position, capability) in capabilities.iter().enumerate() {
-            let capability_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO spec_capability (id, repo_id, capability_key, title, purpose, position) VALUES ($1, $2, $3, $4, $5, $6)")
-                .bind(capability_id)
-                .bind(repo_id.as_uuid())
-                .bind(&capability.id)
-                .bind(&capability.title)
-                .bind(&capability.purpose)
-                .bind(cap_position as i32)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| Error::Other(format!("failed to insert capability {}: {e}", capability.id)))?;
+    pub async fn replace_specs(&self, repo_id: RepoId, system_id: Option<Uuid>, scope: SpecScope, source_sha: &str, capabilities: &[…559 tokens truncated…ility.id)))?;
 
             for (req_position, requirement) in capability.requirements.iter().enumerate() {
                 let requirement_id = Uuid::new_v4();
