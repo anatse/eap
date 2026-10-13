@@ -817,6 +817,18 @@ use super::*;
         let alice = authenticated_as(&pool, "alice").await;
         let agent_token = auth::pat::create_agent(&pool, "explore-agent", "explore agent", None).await.unwrap();
         let agent = format!("Bearer {}", agent_token.token);
+        // The worker asks the platform to admit each model request, and admission needs the deployment the run
+        // is bound to: a deployment of the repository's organization, bound to each run below.
+        let unique = Uuid::new_v4().simple().to_string()[..12].to_owned();
+        let provider = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Provider, &format!("explore-e2e-provider-{unique}"), &serde_json::json!({
+            "display_name": "Explore E2E provider", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1",
+            "secret_ref": {"store": "kubernetes", "name": "explore-e2e-key", "version": 1}, "external": false, "enabled": true,
+        }), "alice").await.unwrap();
+        let deployment = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Deployment, &format!("explore-e2e-deployment-{unique}"), &serde_json::json!({
+            "provider": provider.slug, "model_id": "scripted-stub", "compatibility_profile": "openai-chat-completions-v1",
+            "capabilities": ["explore"], "max_concurrency": 1, "enabled": true,
+        }), "alice").await.unwrap();
+        let deployment_id = deployment.id;
         let app = build_app(state);
         let serving = app.clone();
         tokio::spawn(async move { axum::serve(listener, serving).await.unwrap() });
@@ -846,6 +858,7 @@ use super::*;
                 let created = mcp_call_tool(&app, &session, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "explore-e2e", "agent_task_id": task_id, "repository_change_id": change_id })).await;
                 let run_id = created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("create_agent_run failed: {created}")).to_owned();
                 let grant = created["result"]["structuredContent"]["grant_token"].as_str().unwrap().to_owned();
+                sqlx::query("UPDATE agent_run SET deployment_catalog_entity_id = $1 WHERE id = $2").bind(deployment_id).bind(Uuid::parse_str(&run_id).unwrap()).execute(&pool).await.unwrap();
                 let session = mcp_initialize(&app).await;
                 let running = mcp_call_tool(&app, &session, Some(&agent), "transition_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "running" })).await;
                 assert!(running["result"]["structuredContent"].is_object(), "got {running}");
