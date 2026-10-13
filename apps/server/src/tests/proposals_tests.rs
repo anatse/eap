@@ -862,10 +862,7 @@ use super::*;
             archived_at: None,
             repository_ids: repositories,
             deltas: vec![],
-            tasks: vec![spec::ChangeTask {
-                section: Some("Implementation".to_string()), number: Some("1.1".to_string()),
-                text: "Implement the accepted behavior".to_string(), done: false, id: None,
-            }],
+            tasks: vec![spec::ChangeTask::new(Some("Implementation".to_string()), Some("1.1".to_string()), "Implement the accepted behavior".to_string(), false, None)],
         };
         let initial_scope = if delete_branch_after_merge && !edit_after_approval { Vec::new() } else { vec![repo_id.as_uuid()] };
         state.spec.replace_changes(repo_id, system_id.as_uuid(), &[change(initial_scope)]).await.unwrap();

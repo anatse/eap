@@ -53,6 +53,7 @@
 //! ever treating an archive subdirectory's raw basename as a slug.
 
 use crate::parser::{self, Finding, ParseError, Requirement};
+use crate::task_line::{parse_task_line, TaskFields};
 use regex::Regex;
 use serde::Serialize;
 use std::sync::LazyLock;
@@ -137,8 +138,13 @@ pub struct ChangeTask {
     pub section: Option<String>,
     /// The leading ordinal (`"1.1"`), when the line carries one.
     pub number: Option<String>,
+    /// The line exactly as stored (after the checkbox and the number) --
+    /// the source `fields` is computed from, never altered by it.
     pub text: String,
     pub done: bool,
+    /// Computed from `text` at construction (REQ-SVW-001); not stored.
+    #[serde(flatten)]
+    pub fields: TaskFields,
     /// User-reported: the checklist a human reads (this type) and the
     /// real, adopted `agent_task` queue an implementation repository
     /// runs against were two disconnected views of the same fact, with
@@ -152,6 +158,15 @@ pub struct ChangeTask {
     /// against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<uuid::Uuid>,
+}
+
+impl ChangeTask {
+    /// The one place a task is built, so the structured fields always come
+    /// from the same reading of `text` -- REST and MCP cannot diverge.
+    pub fn new(section: Option<String>, number: Option<String>, text: String, done: bool, id: Option<uuid::Uuid>) -> Self {
+        let fields = parse_task_line(&text);
+        Self { section, number, text, done, fields, id }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,21 +296,44 @@ fn render_delta_text(requirement: &Requirement) -> String {
 /// only `## ` headings and `- [ ]`/`- [x]` lines are recognised, and
 /// anything else (blank lines, prose, a stray comment) is silently
 /// ignored rather than rejected. A checkbox line with no text after it is
-/// dropped too — there is nothing to project.
+/// dropped too — there is nothing to project. An indented line directly
+/// under a checkbox continues that item (joined with a space): the
+/// `rules.tasks` convention wraps the long metadata group, and cutting the
+/// text at the first physical line lost its dependencies and trap.
 pub fn parse_tasks(content: &str) -> Result<Vec<ChangeTask>, ChangeParseError> {
     check_size(content, MAX_TASKS_BYTES)?;
+    // (section, number, text, done) -- a task is only built once its end is known.
+    type Pending = (Option<String>, Option<String>, String, bool);
+    fn flush(pending: &mut Option<Pending>, tasks: &mut Vec<ChangeTask>) -> Result<(), ChangeParseError> {
+        let Some((section, number, text, done)) = pending.take() else { return Ok(()) };
+        if tasks.len() >= MAX_TASKS {
+            return Err(ChangeParseError::TooManyTasks { limit: MAX_TASKS, actual: tasks.len() + 1 });
+        }
+        tasks.push(ChangeTask::new(section, number, text, done, None));
+        Ok(())
+    }
     let mut tasks = Vec::new();
+    let mut pending: Option<Pending> = None;
     let mut section: Option<String> = None;
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
         if let Some(rest) = trimmed.strip_prefix("## ") {
+            flush(&mut pending, &mut tasks)?;
             let text = rest.trim();
             section = (!text.is_empty()).then(|| text.to_string());
             continue;
         }
         let Some(caps) = TASK_LINE.captures(trimmed) else {
+            match pending.as_mut() {
+                Some(p) if raw_line.starts_with(char::is_whitespace) && !trimmed.is_empty() => {
+                    p.2.push(' ');
+                    p.2.push_str(trimmed);
+                }
+                _ => flush(&mut pending, &mut tasks)?,
+            }
             continue;
         };
+        flush(&mut pending, &mut tasks)?;
         let done = caps[1].eq_ignore_ascii_case("x");
         let rest = caps[2].trim();
         let (number, text) = match TASK_NUMBER_PREFIX.captures(rest) {
@@ -305,10 +343,8 @@ pub fn parse_tasks(content: &str) -> Result<Vec<ChangeTask>, ChangeParseError> {
         if text.is_empty() {
             continue;
         }
-        if tasks.len() >= MAX_TASKS {
-            return Err(ChangeParseError::TooManyTasks { limit: MAX_TASKS, actual: tasks.len() + 1 });
-        }
-        tasks.push(ChangeTask { section: section.clone(), number, text, done, id: None });
+        pending = Some((section.clone(), number, text, done));
     }
+    flush(&mut pending, &mut tasks)?;
     Ok(tasks)
 }
