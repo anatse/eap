@@ -167,6 +167,7 @@
 //! `tasks/phase-7-context.md`, not claimed done here.
 
 pub mod journal_read;
+pub mod change_trace;
 pub mod task_history;
 pub mod edit_scope;
 pub mod validation_services;

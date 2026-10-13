@@ -668,7 +668,7 @@ fn change_response(
 /// write` below gets no such fallback.
 // Deliberate: same response shape as the sibling authorization helpers.
 #[allow(clippy::result_large_err)]
-async fn authorize_system_read(state: &AppState, headers: &HeaderMap, system_id: OrgId) -> Result<Claims, Response> {
+pub(crate) async fn authorize_system_read(state: &AppState, headers: &HeaderMap, system_id: OrgId) -> Result<Claims, Response> {
     let claims = authn::authenticate(state, headers).await?;
     let org = state.organizations.get_organization(system_id).await.map_err(error_response)?;
     if org.kind != metadata::OrgKind::System {

@@ -69,6 +69,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/systems/{id}/spec/changes", get(spec_api::get_spec_changes))
         .route("/systems/{id}/spec/changes/{slug}", get(spec_api::get_spec_change))
         .route("/systems/{id}/spec/changes/{slug}/tasks", get(spec_api::get_spec_change_tasks))
+        .route("/systems/{id}/spec/trace", get(crate::spec_trace::get_spec_trace))
         .route("/systems/{id}/spec/changes/{slug}/snapshot", post(spec_api::create_spec_change_snapshot))
         .route("/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", post(spec_api::adopt_spec_change))
         // Backlog item 6 (tasks/impove_05_09.md): task 1.7's own

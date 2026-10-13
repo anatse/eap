@@ -109,6 +109,7 @@ mod secrets_audit;
 mod server_tls;
 mod ssh_keys;
 mod spec_api;
+mod spec_trace;
 mod proposal_adoption;
 mod spec_import;
 mod ssh_server;
