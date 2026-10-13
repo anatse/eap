@@ -678,8 +678,8 @@ use super::*;
                     (SELECT count(*) FROM conversation_session WHERE repo_id = $1 AND client_key = $2)",
         ).bind(repo_id.as_uuid()).bind(format!("{change_id}:ai-product-lifecycle:git-discovery-unresolved"))
             .fetch_one(&state.db_pool).await.unwrap();
-        assert_eq!((after_execution, after_task, after_outbox), (before_execution + 1, before_task + 2, before_outbox + 12),
-            "two new-key starts create three phase tasks each; claim, cancel and unblocked phase events are durable");
+        assert_eq!((after_execution, after_task, after_outbox), (before_execution + 1, before_task + 2, before_outbox + 13),
+            "two new-key starts and the review after hook persist their task and lifecycle events");
         assert_eq!(working_sessions, 1, "REST and MCP retries must reuse the one transactionally prepared Explore session");
 
         std::fs::write(work.path().join("openspec/processes/ai-product-lifecycle.yaml"), &pinned_process).unwrap();
