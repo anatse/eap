@@ -180,6 +180,8 @@ pub struct WorkerConfig {
     /// The model deployment's skills profile (`AGENT_WORKER_SKILLS`); `None`
     /// means the deployment declares none.
     pub skills: Option<skills::SkillsProfile>,
+    /// Exact stage skillset content resolved and pinned by the platform Start transaction.
+    pub stage_skillsets: Vec<skills::StageSkillsetPin>,
     /// The deployment's history budget in characters
     /// (`AGENT_WORKER_HISTORY_MAX_CHARS`); `None` means it declares none.
     pub history_max_chars: Option<usize>,
@@ -271,6 +273,7 @@ impl WorkerConfig {
                 .context("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")?,
             tls_insecure: env::var("AGENT_WORKER_TLS_INSECURE").is_ok_and(|value| value == "true"),
             skills: skills::parse_skills_profile(&env::var("AGENT_WORKER_SKILLS").unwrap_or_default())?,
+            stage_skillsets: skills::parse_stage_skillsets(&env::var("AGENT_WORKER_STAGE_SKILLSETS").unwrap_or_default())?,
             history_max_chars: history::parse_history_budget(&env::var("AGENT_WORKER_HISTORY_MAX_CHARS").unwrap_or_default())?,
             process: parse_process(&env::var("AGENT_WORKER_PROCESS").unwrap_or_default())?,
             advisor: advisor::advisor_from_env()?,
@@ -3076,6 +3079,17 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
         self.current_stage = Some(stage.name.clone());
         self.put_skill_variant(stage);
         self.stage_tools = stage.tools.clone();
+        let offered_names: Vec<String> = if skill == "plan" { Vec::new() } else {
+            self.offered_tools().iter()
+                .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned)).collect()
+        };
+        let selected_tools = skills::stage_skillset_tools(&self.worker.config.stage_skillsets, &offered_names);
+        if !selected_tools.is_empty() {
+            self.messages.push(json!({
+                "role": "user",
+                "content": format!("Tools selected by the pinned stage skillsets and already available for this phase: {}.", selected_tools.join(", "))
+            }));
+        }
         self.consult_for_stage(&skill).await;
         if skill != "plan" {
             // The plan stage offers no tools; the stages that do are told how to look for code.
@@ -3501,6 +3515,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
+            stage_skillsets: Vec::new(),
             history_max_chars: None, process: None, advisor: None,
         };
         assert!(!config.model_url.contains("openai.com"));
@@ -3530,6 +3545,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
+            stage_skillsets: Vec::new(),
             history_max_chars: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
@@ -3611,6 +3627,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
+            stage_skillsets: Vec::new(),
             history_max_chars: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
@@ -5970,6 +5987,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
+            stage_skillsets: Vec::new(),
             history_max_chars: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
@@ -6000,7 +6018,7 @@ mod tests {
             repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
-            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, history_max_chars: None, process: None, advisor: None,
+            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, process: None, advisor: None,
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
         assert_eq!(turn.tool_calls.len(), 1);
@@ -6048,6 +6066,7 @@ mod tests {
             max_command_seconds: 300,
             tls_insecure: false,
             skills: None,
+            stage_skillsets: Vec::new(),
             history_max_chars: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();

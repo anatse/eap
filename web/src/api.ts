@@ -2947,6 +2947,7 @@ export interface ProductProcessAgentBinding {
   profile_id: string;
   profile_version?: number;
   backend: ProductProcessExecutionBackend;
+  skillsets?: ProductProcessSkillsetBinding[];
 }
 export type ProductProcessJoin = "all" | "any";
 export type ProductProcessGate = "none" | "specification_approved" | "checks_passed" | "dev_verified" | "review_resolved" | "human_acceptance" | "archived";

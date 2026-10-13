@@ -258,6 +258,8 @@ pub struct ClaimedTask {
     pub description: String,
     #[serde(default)]
     pub skill_tags: Vec<String>,
+    #[serde(default)]
+    pub resolved_skillsets: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +283,8 @@ struct ManagedWorkerConfig {
     /// Serialized profile selected from the immutable ModelDeployment entry.
     /// None deliberately means that the worker receives no skills variable.
     skills: Option<String>,
+    /// Immutable catalog content selected by the active product-process stage.
+    stage_skillsets: Option<String>,
     /// Character budget for conversation history, from the deployment's
     /// `history` profile. None: the worker receives no history variable.
     history_max_chars: Option<usize>,
@@ -341,6 +345,7 @@ struct ManagedCreateRequest<'a> {
     repository_change_id: &'a str,
     grant_token: Option<&'a str>,
     task_prompt: Option<&'a str>,
+    resolved_skillsets: Option<&'a serde_json::Value>,
     worker_platform_base_url: &'a str,
     role: agent_controller_core::ProfileRole,
     /// The stage list a coding run walks (REQ-ACI-018), serialized: what the profile's `process_ref`
@@ -555,6 +560,7 @@ impl ManagedWorkerConfig {
             tls_insecure: env("APP_WORKER_TLS_INSECURE").unwrap_or_else(|| "false".into()),
             worker_mode: "coding".into(),
             skills: None,
+            stage_skillsets: None,
             history_max_chars: None,
             validation_image: env("APP_WORKER_VALIDATION_IMAGE").filter(|image| !image.trim().is_empty()),
             evidence_test_command: env("APP_WORKER_EVIDENCE_TEST_COMMAND").filter(|command| !command.trim().is_empty()),
@@ -1004,6 +1010,7 @@ impl KubernetesJobClient {
             repository_change_id,
             grant_token,
             task_prompt,
+            resolved_skillsets,
             worker_platform_base_url,
             role,
             process,
@@ -1024,6 +1031,9 @@ impl KubernetesJobClient {
             task_prompt,
             deployment,
         )?;
+        worker_config.stage_skillsets = resolved_skillsets
+            .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
+            .map(serde_json::Value::to_string);
         worker_config.worker_mode = worker_mode_for(role).into();
         worker_config.process = process;
         // The repository of this task, found before anything is created: a repository the platform cannot tell stops the
@@ -1265,6 +1275,10 @@ impl KubernetesJobClient {
             worker_platform_base_url,
             Some(&recovery.task_prompt),
         )?;
+        let task = PlatformTaskClient::task_details(platform, &recovery.repo_id, &recovery.task_id).await?;
+        worker_config.stage_skillsets = task.resolved_skillsets
+            .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
+            .map(|pins| pins.to_string());
         worker_config.base_ref = recovery.workspace.branch.clone();
         self.create_recovery_with(spec, recovery, &worker_config, platform).await
     }
@@ -1706,6 +1720,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_MODEL_TOOL_CALL_MODE", "value": worker_config.model_tool_call_mode},
             {"name": "AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS", "value": worker_config.model_request_timeout_seconds.to_string()},
             {"name": "AGENT_WORKER_SKILLS", "value": worker_config.skills},
+            {"name": "AGENT_WORKER_STAGE_SKILLSETS", "value": worker_config.stage_skillsets},
             {"name": "AGENT_WORKER_HISTORY_MAX_CHARS", "value": worker_config.history_max_chars.map(|n| n.to_string())},
             {"name": "AGENT_WORKER_VALIDATION_IMAGE", "value": worker_config.validation_image},
             {"name": "AGENT_WORKER_EVIDENCE_TEST_COMMAND", "value": worker_config.evidence_test_command},
@@ -1747,6 +1762,12 @@ fn job_manifest_for_run(
             .as_array_mut()
             .expect("managed Job environment is an array");
         env.retain(|entry| entry["name"] != "AGENT_WORKER_SKILLS");
+    }
+    if worker_config.stage_skillsets.is_none() {
+        let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array");
+        env.retain(|entry| entry["name"] != "AGENT_WORKER_STAGE_SKILLSETS");
     }
     if worker_config.history_max_chars.is_none() {
         let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -3163,7 +3184,7 @@ async fn reconcile_managed_intents(
             }
         }
 
-        let (run_id, grant_token, task_id, repository_change_id, task_prompt) =
+        let (run_id, grant_token, task_id, repository_change_id, task_prompt, resolved_skillsets) =
             if let Some(run_id) = intent.run_id.clone() {
             match end_intent_whose_run_cannot_start(client, &intent, &run_id, None).await {
                 Ok(true) => {
@@ -3198,6 +3219,7 @@ async fn reconcile_managed_intents(
                 task.id,
                 task.repository_change_id,
                 Some(task.description),
+                task.resolved_skillsets,
             )
         } else {
             let (run, task) = match client
@@ -3263,6 +3285,7 @@ async fn reconcile_managed_intents(
                 task.id,
                 task.repository_change_id,
                 Some(task.description),
+                task.resolved_skillsets,
             )
         };
 
@@ -3306,6 +3329,7 @@ async fn reconcile_managed_intents(
                     repository_change_id: &repository_change_id,
                     grant_token: grant_token.as_deref(),
                     task_prompt: task_prompt.as_deref(),
+                    resolved_skillsets: resolved_skillsets.as_ref(),
                     worker_platform_base_url,
                     role: selection.runtime.role,
                     process,
@@ -3565,6 +3589,7 @@ async fn reconcile_managed_retries(
                 repository_change_id,
                 grant_token: run.grant_token.as_deref(),
                 task_prompt: Some(&task.description),
+                resolved_skillsets: task.resolved_skillsets.as_ref(),
                 worker_platform_base_url,
                 role: selection.runtime.role,
                 process,
@@ -3784,6 +3809,7 @@ async fn dispatch_managed_plan(
             task_id,
             repository_change_id,
             task_prompt,
+            resolved_skillsets,
         ) = if let Some(run_id) = intent.run_id.clone() {
             let task = match client.task_details(&plan.repo_id, &plan.task_id).await {
                 Ok(task) => task,
@@ -3802,6 +3828,7 @@ async fn dispatch_managed_plan(
                 task.id,
                 task.repository_change_id,
                 Some(task.description),
+                task.resolved_skillsets,
             )
         } else {
             let (run, task) = match client
@@ -3848,6 +3875,7 @@ async fn dispatch_managed_plan(
                 task.id,
                 task.repository_change_id,
                 Some(task.description),
+                task.resolved_skillsets,
             )
         };
         let Some(repository_change_id) = repository_change_id else {
@@ -3905,6 +3933,7 @@ async fn dispatch_managed_plan(
                         repository_change_id: &repository_change_id,
                         grant_token: grant_token.as_deref(),
                         task_prompt: task_prompt.as_deref(),
+                        resolved_skillsets: resolved_skillsets.as_ref(),
                         worker_platform_base_url: &worker_url,
                         role,
                         process,
@@ -4953,6 +4982,7 @@ mod tests {
             model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
             worker_mode: "coding".into(),
             skills: None,
+            stage_skillsets: None,
             history_max_chars: None,
             process: None, advisor: None,
             validation_image: None,
@@ -5008,6 +5038,7 @@ mod tests {
             model_secret_name: "model-credentials".into(), model_secret_key: "api_key".into(), task_prompt: "Implement the task".into(),
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, worker_mode: "coding".into(), skills: None,
+            stage_skillsets: None,
             history_max_chars: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None,
         }
     }
@@ -5414,6 +5445,10 @@ mod tests {
             model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
             worker_mode: "coding".into(),
             skills: None,
+            stage_skillsets: Some(serde_json::json!([{
+                "entity_id": "skillset-1", "skillset": "stage-brief", "version": 2,
+                "content_hash": "sha256", "content": {"notes": "pinned notes"}
+            }]).to_string()),
             history_max_chars: None,
             process: None, advisor: None,
             validation_image: None,
@@ -5459,6 +5494,7 @@ mod tests {
             entry["name"] == "AGENT_WORKER_REPOSITORY_CHANGE_ID"
                 && entry["value"] == "change-1"
         }));
+        assert!(env.iter().any(|entry| entry["name"] == "AGENT_WORKER_STAGE_SKILLSETS" && entry["value"].as_str().unwrap().contains("pinned notes")));
         assert!(env.iter().any(|entry| {
             entry["name"] == "AGENT_WORKER_PLATFORM_TOKEN"
                 && entry["valueFrom"]["secretKeyRef"]["name"] == "agent-managed-run-1"
@@ -5511,6 +5547,7 @@ mod tests {
             model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
             worker_mode: "explore".into(),
             skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
+            stage_skillsets: None,
             history_max_chars: None,
             process: None, advisor: None,
             validation_image: Some("registry.internal/validation:1".into()),

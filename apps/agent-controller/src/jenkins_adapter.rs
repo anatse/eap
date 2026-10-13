@@ -295,6 +295,7 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
             repository_change_id,
             grant_token,
             task_prompt,
+            resolved_skillsets,
             worker_platform_base_url,
             role,
             process,
@@ -319,6 +320,9 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
         }
 
         let mut worker_config = ManagedWorkerConfig::from_env_for_deployment(worker_platform_base_url, task_prompt, deployment)?;
+        worker_config.stage_skillsets = resolved_skillsets
+            .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
+            .map(serde_json::Value::to_string);
         worker_config.worker_mode = worker_mode_for(role).into();
         worker_config.process = process;
         let checkout = platform
