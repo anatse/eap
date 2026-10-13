@@ -1,13 +1,16 @@
 //! The bodies of the MCP tools, one file per group of tools.
 
+mod agent_run;
 mod change_write;
 mod code;
 mod conversation;
 mod explore;
+mod knowledge;
 mod merge_request;
 mod platform;
 mod proposal;
 mod review;
 mod semantic;
 mod spec_change;
+mod task;
 mod workspace;

@@ -2663,62 +2663,7 @@ impl AgentGateway {
         Parameters(params): Parameters<ProveTaskEvidenceParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ProveTaskEvidenceOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Write, "prove_task_evidence", None).await?;
-        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
-        self.enforce_run_policy(params.agent_run_id, &claims.subject, "prove_task_evidence", &[], false, false, false).await?;
-        let run = self.agent_runs.get(params.agent_run_id).await.map_err(Self::map_agent_run_error)?;
-        let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
-        let mut output = ProveTaskEvidenceOutput { sha: sha.to_string(), checks: Vec::new(), invalid: None };
-        let Some(task_id) = run.agent_task_id else { return Ok(Json(output)) };
-        let declared = match declared_task_checks_at(self.git_backend.as_ref(), &self.db_pool, repo_id, task_id, &sha).await? {
-            DeclaredTaskChecks::Declared(checks) => checks,
-            DeclaredTaskChecks::Nothing => return Ok(Json(output)),
-            DeclaredTaskChecks::Invalid(reason) => {
-                output.invalid = Some(reason);
-                return Ok(Json(output));
-            }
-        };
-        if declared.is_empty() {
-            return Ok(Json(output));
-        }
-        let Some(image) = params.image.as_deref().filter(|image| !image.is_empty()) else {
-            return Err(McpError::invalid_request("the task declares checks, and running them needs a validation image", None));
-        };
-        let meta = ProvenanceMeta { agent_run_id: Some(run.id), ..Default::default() };
-        for execution in declared {
-            let binding = execution.binding;
-            let verification_context = binding.context.clone().unwrap_or_default();
-            let check_context = format!("acceptance/{}/{}", binding.scenario_key, verification_context);
-            let commands: Vec<ValidationCommand> = execution
-                .tasks
-                .into_iter()
-                .map(|task| ValidationCommand { id: task.id, task_type: task.task_type, command: task.command, contexts: task.contexts, runner: task.runner, services: task.services })
-                .collect();
-            let evidence = AcceptanceEvidence {
-                requirement_id: binding.requirement_id.clone(),
-                scenario_key: binding.scenario_key.clone(),
-                verification_context: verification_context.clone(),
-                task_id: binding.task_id.clone().unwrap_or_default(),
-            };
-            let ran = self
-                .run_validation_with_commands(repo_id, sha.clone(), image, &[], None, &claims.subject, kind, "prove_task_evidence", &meta, Some(commands.clone()), &check_context, Some(evidence))
-                .await?;
-            let verdict = agent_controller_core::evidence::evidence_verdict(if ran.succeeded { 0 } else { 1 }, &ran.logs);
-            let tail_start = ran.logs.char_indices().rev().nth(3_999).map_or(0, |(index, _)| index);
-            output.checks.push(DeclaredCheckOutput {
-                requirement_id: binding.requirement_id,
-                scenario_key: binding.scenario_key,
-                verification_context,
-                check_context,
-                commands: commands.into_iter().map(|command| command.command).collect(),
-                verdict: verdict.name().to_owned(),
-                tests_run: verdict.tests_run(),
-                logs_tail: ran.logs[tail_start..].to_owned(),
-            });
-        }
-        Ok(Json(output))
+        self.prove_task_evidence_impl(params, parts).await
     }
 
     /// Run one required OpenSpec scenario's repository-declared task at the
@@ -2764,114 +2709,7 @@ impl AgentGateway {
 
 
 
-    /// Start the process-wide durable dispatcher once per server process.
-    pub fn start_validation_dispatcher(&self) {
-        static STARTED: AtomicBool = AtomicBool::new(false);
-        if STARTED.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let gateway = self.clone();
-        tokio::spawn(async move {
-            let repository = metadata::PostgresValidationExecutionRepository::new(gateway.db_pool.clone());
-            loop {
-                match repository.claim_next(90).await {
-                    Ok(Some(lease)) => {
-                        if let Err(error) = gateway.dispatch_validation_execution(lease).await {
-                            tracing::error!(%error, "durable validation dispatcher attempt failed; lease expiry permits reconciliation");
-                        }
-                    }
-                    Ok(None) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
-                    Err(error) => {
-                        tracing::error!(%error, "durable validation dispatcher could not claim work");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    }
-                }
-            }
-        });
-    }
 
-    async fn dispatch_validation_execution(
-        &self,
-        lease: metadata::ValidationExecutionLease,
-    ) -> Result<(), McpError> {
-        let manifest = lease.manifest;
-        let get_string = |key: &str| manifest.get(key).and_then(serde_json::Value::as_str)
-            .ok_or_else(|| McpError::internal_error(format!("validation execution manifest has no {key}"), None));
-        let clone_url = get_string("clone_url")?.to_owned();
-        let image = get_string("image")?.to_owned();
-        let sandbox_profile = get_string("sandbox_profile")?.to_owned();
-        let check_context = get_string("check_context")?.to_owned();
-        let runner_name = get_string("runner")?;
-        let commands: Vec<ValidationCommand> = serde_json::from_value(
-            manifest.get("commands").cloned().ok_or_else(|| McpError::internal_error("validation execution manifest has no commands", None))?
-        ).map_err(|error| McpError::internal_error(format!("invalid persisted validation commands: {error}"), None))?;
-        let services: Vec<validation_services::ResolvedValidationService> = serde_json::from_value(
-            manifest.get("services").cloned().ok_or_else(|| McpError::internal_error("validation execution manifest has no services", None))?
-        ).map_err(|error| McpError::internal_error(format!("invalid persisted validation services: {error}"), None))?;
-        let sha = common::Oid::new(lease.implementation_sha.clone())
-            .map_err(|error| McpError::internal_error(format!("invalid persisted validation SHA: {error}"), None))?;
-        let job_pat = auth::pat::create_agent_scoped(
-            &self.db_pool,
-            &lease.subject,
-            "validation dispatcher (ephemeral)",
-            None,
-            auth::pat::AgentScope { repo_ids: Some(vec![lease.repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: None },
-        ).await.map_err(|error| McpError::internal_error(format!("failed to mint dispatcher clone credential: {error}"), None))?;
-        let started_at = chrono::Utc::now();
-        let result = match runner_name {
-            "local" => self.run_validation_job(
-                lease.id, lease.lease_token, &clone_url, &job_pat.token, sha.as_str(), &image, &commands,
-                &sandbox_profile, &services,
-            ).await,
-            "jenkins" => {
-                let Some(config) = jenkins_runner::jenkins_runner_config_from_env() else {
-                    let _ = auth::pat::revoke(&self.db_pool, job_pat.id, &lease.subject).await;
-                    return Err(McpError::internal_error("persisted Jenkins validation has no configured runner", None));
-                };
-                jenkins_runner::run_validation_job_jenkins(
-                    &config, &reqwest::Client::new(), &clone_url, &job_pat.token, sha.as_str(), &image, &commands,
-                ).await
-            }
-            other => {
-                let _ = auth::pat::revoke(&self.db_pool, job_pat.id, &lease.subject).await;
-                return Err(McpError::internal_error(format!("unsupported persisted validation runner {other:?}"), None));
-            }
-        };
-        if let Err(error) = auth::pat::revoke(&self.db_pool, job_pat.id, &lease.subject).await {
-            tracing::warn!(%error, pat_id = %job_pat.id, "failed to revoke dispatcher clone credential");
-        }
-        let output = result.map_err(|error| {
-            tracing::error!(%error, execution_id = %lease.id, "validation execution remains leased for reconciliation");
-            error
-        })?;
-        if runner_name == "jenkins" {
-            let status = if output.succeeded { "succeeded" } else { "failed" };
-            let _ = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone())
-                .finish(lease.id, lease.lease_token, status, &output.logs)
-                .await;
-        }
-        let target_url = validation_target_url(lease.repo_id, &sha);
-        let (status, conclusion) = validation_outcome_to_check(&output.outcome);
-        let mut details = serde_json::json!({
-            "execution_id": lease.id,
-            "outcome": output.outcome,
-            "sandbox_profile": output.sandbox_profile,
-            "logs": output.logs,
-            "implementation_sha": sha.to_string(),
-        });
-        if let Some(acceptance) = manifest.get("acceptance") {
-            details["acceptance"] = acceptance.clone();
-        }
-        if let Err(error) = self.check_runs.upsert_check_run(
-            lease.repo_id, &sha, &check_context, status, Some(conclusion), details, Some(&target_url), &[],
-        ).await {
-            tracing::error!(%error, execution_id = %lease.id, "failed to persist terminal validation Check Run");
-        }
-        persist_validation_task_results(
-            self.check_runs.as_ref(), lease.repo_id, &sha, &clone_url, &commands, &output.logs, started_at, chrono::Utc::now(),
-        ).await;
-        Ok(())
-    }
 
 
     /// The Agent Gateway's first write-capable tool — "propose a change"
@@ -3280,36 +3118,7 @@ impl AgentGateway {
         Parameters(params): Parameters<CreateContextPackParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ContextPackOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "create_context_pack", path: None, resource_ref: "" }).await?;
-        Self::validate_bound_run(claims.agent_scope.agent_run_id, params.run_id)?;
-        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
-        if run.repo_id != repo_id || run.subject != claims.subject {
-            return Err(McpError::invalid_request("run is not owned by this subject in this repository", None));
-        }
-        if run.status.is_terminal() {
-            return Err(McpError::invalid_request("cannot create context for a terminal run", None));
-        }
-        let explicit_scope = params.system_id.is_some() || params.spec_change_id.is_some() || params.workspace_id.is_some();
-        let adopted = if explicit_scope { None } else { self.adopted_change_scope(&run).await? };
-        let new_pack = if let Some((system_id, spec_change_id)) = adopted {
-            self.build_multi_context_pack(repo_id, run.id, system_id, spec_change_id, None, run.agent_task_id, &claims, &params.retrieval_results).await?
-        } else if explicit_scope {
-            if params.workspace_id.is_some() && (params.system_id.is_some() || params.spec_change_id.is_some()) { return Err(McpError::invalid_request("workspace_id is mutually exclusive with system_id/spec_change_id", None)); }
-            let (system_id, spec_change_id) = if let Some(workspace_id) = params.workspace_id {
-                let scope: Option<(Uuid, Uuid)> = sqlx::query_as("SELECT system_id, spec_change_id FROM agent_workspace WHERE id = $1").bind(workspace_id).fetch_optional(&self.db_pool).await.map_err(|e| McpError::internal_error(format!("failed to resolve workspace scope: {e}"), None))?;
-                scope.ok_or_else(|| McpError::invalid_request("workspace was not found", None))?
-            } else { match (params.system_id, params.spec_change_id) { (Some(system_id), Some(spec_change_id)) => (system_id, spec_change_id), _ => return Err(McpError::invalid_request("system_id and spec_change_id must be provided together", None)) } };
-            if run.system_id != Some(system_id) || run.spec_change_id != Some(spec_change_id) { return Err(McpError::invalid_request("explicit context scope does not match the Agent Run linkage", None)); }
-            self.build_multi_context_pack(repo_id, run.id, system_id, spec_change_id, params.workspace_id, None, &claims, &params.retrieval_results).await?
-        } else {
-            let source_sha = self.resolve_ref(repo_id, &params.r#ref).await?;
-            self.build_context_pack(repo_id, run.id, run.system_id, source_sha.as_str(), &params.r#ref, &claims, &params.retrieval_results).await?
-        };
-        let pack = self.context_packs.create(new_pack).await.map_err(Self::map_agent_run_error)?;
-        self.agent_runs.set_context_pack_id(run.id, &claims.subject, pack.id).await.map_err(Self::map_agent_run_error)?;
-        Ok(Json(self.context_pack_output(pack).await))
+        self.create_context_pack_impl(params, parts).await
     }
 
     /// Reads an immutable pack by id after checking the repository boundary.
@@ -3319,20 +3128,7 @@ impl AgentGateway {
         Parameters(params): Parameters<GetContextPackParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ContextPackOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_context_pack", path: None, resource_ref: "" }).await?;
-        let pack = self.context_packs.get(params.pack_id).await.map_err(Self::map_agent_run_error)?;
-        if pack.repo_id != repo_id {
-            return Err(McpError::invalid_request("context pack is not in this repository", None));
-        }
-        Self::validate_bound_run(claims.agent_scope.agent_run_id, pack.run_id)?;
-        let expected_hash = Self::context_manifest_hash(&pack.manifest)?;
-        if expected_hash != pack.manifest_hash {
-            return Err(McpError::internal_error("context pack manifest hash mismatch", None));
-        }
-        Self::validate_authoritative_entries(&pack.manifest, repo_id, &pack.source_sha)?;
-        Ok(Json(self.context_pack_output(pack).await))
+        self.get_context_pack_impl(params, parts).await
     }
 
     #[tool(name = "create_checkpoint", description = "Persist an immutable Agent Run checkpoint and its binary artifacts in BlobStore")]
@@ -3341,111 +3137,16 @@ impl AgentGateway {
         Parameters(params): Parameters<CreateCheckpointParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<serde_json::Value>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "create_checkpoint", path: None, resource_ref: "" }).await?;
-        Self::validate_bound_run(claims.agent_scope.agent_run_id, params.run_id)?;
-        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
-        if run.repo_id != repo_id || run.subject != claims.subject { return Err(McpError::invalid_request("run is not owned by this subject in this repository", None)); }
-        self.validate_agent_run(repo_id, Some(params.run_id), &claims.subject, claims.agent_scope.agent_run_id).await?;
-        if run.status.is_terminal() { return Err(McpError::invalid_request("cannot create a checkpoint for a terminal run", None)); }
-        if run.agent_task_id != Some(params.task_id) { return Err(McpError::invalid_request("task_id must match the Agent Run task", None)); }
-        if params.artifacts.len() > 256 { return Err(McpError::invalid_request("checkpoint has more than 256 artifacts", None)); }
-        let checkpoint_id = Uuid::new_v4();
-        let mut artifacts = Vec::with_capacity(params.artifacts.len());
-        let mut uploaded: Vec<String> = Vec::new();
-        let mut paths = HashSet::new();
-        let mut total_bytes = 0_usize;
-        for item in params.artifacts {
-            if !valid_checkpoint_path(&item.path) || !paths.insert(item.path.clone()) { return Err(McpError::invalid_request(format!("invalid or duplicate checkpoint path: {}", item.path), None)); }
-            let bytes = if item.is_deleted { Vec::new() } else {
-                let encoded = item.content_base64.ok_or_else(|| McpError::invalid_request(format!("artifact {} has no content", item.path), None))?;
-                let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|_| McpError::invalid_request(format!("artifact {} has invalid base64", item.path), None))?;
-                if bytes.len() > 8 * 1024 * 1024 { return Err(McpError::invalid_request(format!("artifact {} exceeds the size limit", item.path), None)); }
-                bytes
-            };
-            let artifact_size = bytes.len() as u64;
-            total_bytes = total_bytes.saturating_add(artifact_size as usize);
-            if total_bytes > 64 * 1024 * 1024 { for key in uploaded { let _ = self.blob_store.delete(&key).await; } return Err(McpError::invalid_request("checkpoint exceeds the total size limit of 67108864 bytes", None)); }
-            let digest = checkpoint_digest(&bytes);
-            let blob_key = format!("agent-checkpoints/{checkpoint_id}/{digest}");
-            if !item.is_deleted {
-                let body = Box::pin(stream::once(async move { Ok::<Bytes, std::io::Error>(Bytes::from(bytes)) })) as storage::ByteStream;
-                if let Err(error) = self.blob_store.put_stream(&blob_key, body).await { for key in uploaded { let _ = self.blob_store.delete(&key).await; } return Err(McpError::internal_error(format!("failed to store checkpoint artifact: {error}"), None)); }
-                let meta = match self.blob_store.stat(&blob_key).await { Ok(meta) => meta, Err(error) => { for key in uploaded { let _ = self.blob_store.delete(&key).await; } return Err(McpError::internal_error(format!("failed to verify checkpoint artifact: {error}"), None)); } };
-                if meta.size != artifact_size { let _ = self.blob_store.delete(&blob_key).await; for key in uploaded { let _ = self.blob_store.delete(&key).await; } return Err(McpError::invalid_request("checkpoint artifact size changed during upload", None)); }
-                uploaded.push(blob_key.clone());
-            }
-            artifacts.push(CheckpointArtifact { path: item.path, blob_key, sha256: digest, size_bytes: artifact_size as i64, file_mode: item.file_mode, is_deleted: item.is_deleted, required: item.required, content_type: item.content_type });
-        }
-        for artifact in &mut artifacts { if !artifact.is_deleted { artifact.size_bytes = self.blob_store.stat(&artifact.blob_key).await.map_err(|error| McpError::internal_error(format!("failed to read checkpoint size: {error}"), None))?.size as i64; } }
-        let manifest_hash = checkpoint_digest(metadata::canonical_json_bytes(&params.manifest));
-        let checkpoint = match self.checkpoints.create(metadata::NewCheckpoint { id: checkpoint_id, run_id: params.run_id, task_id: params.task_id, workspace_id: params.workspace_id, context_pack_id: params.context_pack_id, schema_version: params.schema_version, state: CheckpointState::Published, manifest: params.manifest, manifest_hash, expires_at: chrono::Utc::now() + chrono::Duration::days(30), artifacts }).await { Ok(checkpoint) => checkpoint, Err(error) => { for key in uploaded { let _ = self.blob_store.delete(&key).await; } return Err(Self::map_agent_run_error(error)); } };
-        Ok(Json(serde_json::json!({ "id": checkpoint.id, "run_id": checkpoint.run_id, "task_id": checkpoint.task_id, "state": "PUBLISHED", "manifest": checkpoint.manifest, "manifest_hash": checkpoint.manifest_hash, "artifacts": checkpoint.artifacts.iter().map(|artifact| serde_json::json!({"path": artifact.path, "sha256": artifact.sha256, "size_bytes": artifact.size_bytes, "is_deleted": artifact.is_deleted})).collect::<Vec<_>>() })))
+        self.create_checkpoint_impl(params, parts).await
     }
 
     #[tool(name = "get_checkpoint", description = "Read an Agent Run checkpoint and verify every stored artifact")]
     async fn get_checkpoint(&self, Parameters(params): Parameters<GetCheckpointParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<serde_json::Value>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_checkpoint", path: None, resource_ref: "" }).await?;
-        let checkpoint = self.checkpoints.get(params.checkpoint_id).await.map_err(Self::map_agent_run_error)?;
-        let run = self.agent_runs.get(checkpoint.run_id).await.map_err(Self::map_agent_run_error)?;
-        if run.repo_id != repo_id { return Err(McpError::invalid_request("checkpoint is not in this repository", None)); }
-        checkpoint_run_access(&self.db_pool, claims.agent_scope.agent_run_id, checkpoint.run_id).await?;
-        if checkpoint.expires_at <= chrono::Utc::now() {
-            return Err(McpError::invalid_request("checkpoint retention period has expired", None));
-        }
-        if checkpoint_digest(metadata::canonical_json_bytes(&checkpoint.manifest)) != checkpoint.manifest_hash {
-            return Err(McpError::internal_error("checkpoint manifest hash mismatch", None));
-        }
-        self.checkpoint_output(checkpoint).await.map(Json)
+        self.get_checkpoint_impl(params, parts).await
     }
 
-    /// The published form of a checkpoint with every artifact read back and verified against its digest.
-    /// The checkpoint's output, once its manifest is checked against the hash the platform stored (REQ-ACI-014).
-    async fn verified_checkpoint_output(&self, checkpoint: metadata::Checkpoint) -> Result<serde_json::Value, McpError> {
-        if checkpoint_digest(metadata::canonical_json_bytes(&checkpoint.manifest)) != checkpoint.manifest_hash {
-            return Err(McpError::internal_error("checkpoint manifest hash mismatch", None));
-        }
-        self.checkpoint_output(checkpoint).await
-    }
 
-    /// REQ-ACI-027 (task 3.2): the last unexpired checkpoint of the nearest ancestor that has one, walking up only through
-    /// runs that ended with `provider_unavailable`. `None` when the parent did not end that way, or when no ancestor on
-    /// that way has a checkpoint; the caller then takes the best by rung as before.
-    async fn continuation_checkpoint(&self, parent: Option<Uuid>) -> Result<Option<metadata::Checkpoint>, McpError> {
-        let mut current = parent;
-        while let Some(run_id) = current {
-            let for_provider: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM agent_run_failure WHERE run_id = $1 AND class = 'provider_unavailable')")
-                .bind(run_id).fetch_one(&self.db_pool).await
-                .map_err(|error| McpError::internal_error(format!("failed to read the failure of the run: {error}"), None))?;
-            if !for_provider { return Ok(None); }
-            let latest = self.checkpoints.list_for_run(run_id).await.map_err(Self::map_agent_run_error)?
-                .into_iter()
-                .filter(|checkpoint| checkpoint.expires_at > chrono::Utc::now())
-                .max_by_key(|checkpoint| checkpoint.created_at);
-            if latest.is_some() { return Ok(latest); }
-            current = sqlx::query_scalar::<_, Option<Uuid>>("SELECT parent_run_id FROM agent_run WHERE id = $1")
-                .bind(run_id).fetch_one(&self.db_pool).await
-                .map_err(|error| McpError::internal_error(format!("failed to read the parent of the run: {error}"), None))?;
-        }
-        Ok(None)
-    }
 
-    async fn checkpoint_output(&self, checkpoint: metadata::Checkpoint) -> Result<serde_json::Value, McpError> {
-        let mut output = Vec::new();
-        for artifact in checkpoint.artifacts {
-            let content = if artifact.is_deleted { None } else {
-                let bytes = storage::read_verified(&*self.blob_store, &artifact.blob_key, &artifact.sha256, artifact.size_bytes as u64, 8 * 1024 * 1024)
-                    .await
-                    .map_err(|error| McpError::internal_error(format!("checkpoint artifact {} failed integrity check: {error}", artifact.path), None))?;
-                Some(base64::engine::general_purpose::STANDARD.encode(bytes))
-            };
-            output.push(serde_json::json!({"path": artifact.path, "sha256": artifact.sha256, "size_bytes": artifact.size_bytes, "is_deleted": artifact.is_deleted, "content_base64": content}));
-        }
-        Ok(serde_json::json!({"id": checkpoint.id, "run_id": checkpoint.run_id, "task_id": checkpoint.task_id, "state": "PUBLISHED", "manifest": checkpoint.manifest, "manifest_hash": checkpoint.manifest_hash, "artifacts": output}))
-    }
 
     /// REQ-ACI-014: the checkpoint a chain's next attempt starts from -- the one of its earlier attempts
     /// that passed the highest rung of verification, the latest among equals -- chosen by the platform from
@@ -3454,52 +3155,12 @@ impl AgentGateway {
     /// the next attempt then starts from the base, as the first one did.
     #[tool(name = "get_best_checkpoint", description = "The checkpoint of the earlier attempts of this run's chain that passed the highest verification rung, with its artifacts; null when none beats the base. After a model provider's limit, the parent's last checkpoint with continuation true")]
     async fn get_best_checkpoint(&self, Parameters(params): Parameters<GetAgentRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<serde_json::Value>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_best_checkpoint", path: None, resource_ref: "" }).await?;
-        Self::validate_bound_run(claims.agent_scope.agent_run_id, params.run_id)?;
-        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
-        if run.repo_id != repo_id { return Err(McpError::invalid_request("run is not in this repository", None)); }
-        // REQ-ACI-027 (task 3.2): the parent ended for its model provider's limit, so the attempt continues from the
-        // parent's last checkpoint whatever its rung was. The rung it had is the rung of that checkpoint.
-        if let Some(checkpoint) = self.continuation_checkpoint(run.parent_run_id).await? {
-            let rank = checkpoint.manifest["verification"]["rank"].as_u64().unwrap_or(0);
-            return Ok(Json(serde_json::json!({"checkpoint": self.verified_checkpoint_output(checkpoint).await?, "rank": rank, "continuation": true})));
-        }
-        let ancestors: Vec<Uuid> = sqlx::query_scalar(
-            "WITH RECURSIVE lineage AS (
-                 SELECT id, parent_run_id FROM agent_run WHERE id = $1
-                 UNION ALL
-                 SELECT parent.id, parent.parent_run_id FROM agent_run parent JOIN lineage child ON child.parent_run_id = parent.id
-             ) SELECT id FROM lineage WHERE id <> $1",
-        ).bind(params.run_id).fetch_all(&self.db_pool).await
-            .map_err(|error| McpError::internal_error(format!("failed to read the chain of the run: {error}"), None))?;
-        let mut best: Option<(u64, metadata::Checkpoint)> = None;
-        for ancestor in ancestors {
-            for checkpoint in self.checkpoints.list_for_run(ancestor).await.map_err(Self::map_agent_run_error)? {
-                if checkpoint.expires_at <= chrono::Utc::now() { continue; }
-                let rank = checkpoint.manifest["verification"]["rank"].as_u64().unwrap_or(0);
-                if best.as_ref().is_none_or(|(held, current)| (rank, checkpoint.created_at) > (*held, current.created_at)) {
-                    best = Some((rank, checkpoint));
-                }
-            }
-        }
-        let Some((rank, checkpoint)) = best.filter(|(rank, _)| *rank > 0) else {
-            return Ok(Json(serde_json::json!({"checkpoint": null, "rank": 0, "continuation": false})));
-        };
-        Ok(Json(serde_json::json!({"checkpoint": self.verified_checkpoint_output(checkpoint).await?, "rank": rank, "continuation": false})))
+        self.get_best_checkpoint_impl(params, parts).await
     }
 
     #[tool(name = "list_checkpoints", description = "List immutable checkpoints for an Agent Run")]
     async fn list_checkpoints(&self, Parameters(params): Parameters<ListCheckpointsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<Vec<serde_json::Value>>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_checkpoints", path: None, resource_ref: "" }).await?;
-        Self::validate_bound_run(claims.agent_scope.agent_run_id, params.run_id)?;
-        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
-        if run.repo_id != repo_id { return Err(McpError::invalid_request("run is not in this repository", None)); }
-        let checkpoints = self.checkpoints.list_for_run(params.run_id).await.map_err(Self::map_agent_run_error)?;
-        Ok(Json(checkpoints.into_iter().map(|checkpoint| serde_json::json!({"id": checkpoint.id, "run_id": checkpoint.run_id, "task_id": checkpoint.task_id, "state": "PUBLISHED", "manifest_hash": checkpoint.manifest_hash, "created_at": checkpoint.created_at})).collect()))
+        self.list_checkpoints_impl(params, parts).await
     }
 
     /// Creates a durable execution and a one-hour, repository-scoped child
@@ -3517,152 +3178,7 @@ impl AgentGateway {
         Parameters(params): Parameters<CreateAgentRunParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<AgentRunOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "create_agent_run", path: None, resource_ref: "" }).await?;
-        if params.harness.trim().is_empty() {
-            return Err(McpError::invalid_request("harness must not be empty", None));
-        }
-        if params.profile_id.is_some() != params.profile_version.is_some() {
-            return Err(McpError::invalid_request("profile_id and profile_version must be provided together", None));
-        }
-        let profile_allowed_tools = if let (Some(profile_id), Some(profile_version)) = (&params.profile_id, params.profile_version) {
-            if profile_id.trim().is_empty() || profile_version <= 0 {
-                return Err(McpError::invalid_request("profile_id must not be empty and profile_version must be positive", None));
-            }
-            match profile_allowed_tools_for_run(&self.db_pool, repo_id, profile_id, profile_version)
-                .await
-                .map_err(|error| McpError::internal_error(format!("failed to load Agent Run profile grant: {error}"), None))?
-            {
-                Some(tools) => Some(tools),
-                None => return Err(McpError::invalid_request("profile does not exist at the requested version in the repository organization", None)),
-            }
-        } else {
-            None
-        };
-        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
-        if let Some(parent_id) = params.parent_run_id {
-            let parent = self.agent_runs.get(parent_id).await.map_err(Self::map_agent_run_error)?;
-            if parent.repo_id != repo_id || parent.subject != claims.subject {
-                return Err(McpError::invalid_request("parent_run_id is not owned by this subject in this repository", None));
-            }
-        }
-        // PT-6: establish the minimum risk before minting the child grant.
-        // The inputs below come from platform state, not an LLM or a caller
-        // supplied score. File-level facts are added when a concrete commit
-        // is evaluated; run creation already knows the System scope and the
-        // target repository's effective branch protection.
-        let repository_count = if let Some(system_id) = params.system_id {
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM system_repository WHERE system_id = $1")
-                .bind(system_id)
-                .fetch_one(&self.db_pool)
-                .await
-                .map_err(|error| McpError::internal_error(format!("failed to inspect Agent Run repository scope: {error}"), None))?
-                .max(1) as u32
-        } else {
-            1
-        };
-        let default_branch = self.git_backend.resolve_head(repo_id).await
-            .map_err(|error| McpError::internal_error(format!("failed to inspect target branch for risk policy: {error}"), None))?;
-        let effective_rules = self
-            .branch_protection
-            .list_effective_rules(repo_id)
-            .await
-            .map_err(|error| McpError::internal_error(format!("failed to inspect branch policy for risk evaluation: {error}"), None))?;
-        let target_ref = default_branch.as_deref().map(|branch| format!("refs/heads/{branch}"));
-        let matched_rule = target_ref.as_deref().and_then(|ref_name| metadata::matching_rule(&effective_rules, ref_name));
-        let risk_facts = RiskFacts {
-            repository_count,
-            // Not a fact about the run: whether an action writes a protected ref is
-            // known only when the action is evaluated (`enforce_run_policy_for_ref`).
-            protected_branch: false,
-            required_check_count: matched_rule.map(|rule| rule.required_check_contexts.len() as u32).unwrap_or(0),
-            required_check_contexts: matched_rule.map(|rule| rule.required_check_contexts.clone()).unwrap_or_default(),
-            ..RiskFacts::default()
-        };
-        let risk_decision = self.apply_agent_run_path_policy(metadata::evaluate_risk(&risk_facts), repo_id).await;
-        let task_tags = match params.agent_task_id {
-            Some(task_id) => self.agent_tasks.get(task_id).await
-                .map_err(|error| McpError::internal_error(format!("failed to load Agent Run task scope: {error}"), None))?
-                .skill_tags,
-            None => Vec::new(),
-        };
-        let process_tools = match params.agent_task_id {
-            Some(task_id) => pinned_process_tools_for_task(&self.db_pool, task_id).await
-                .map_err(|error| McpError::internal_error(format!("failed to read the chain's process for the run scope: {error}"), None))?,
-            None => None,
-        };
-        let grant_scope = run_scope_for_chain(
-            repo_id,
-            &claims.agent_scope,
-            &task_tags,
-            profile_allowed_tools.as_deref(),
-            process_tools.as_deref(),
-        );
-        if grant_scope.repo_ids.as_ref().is_some_and(Vec::is_empty)
-            || grant_scope.tool_allowlist.as_ref().is_some_and(Vec::is_empty)
-        {
-            return Err(McpError::invalid_request("the profile, task, and caller scopes have no permitted tools or repository in common", None));
-        }
-        let run_id = Uuid::new_v4();
-        let new_run = metadata::NewAgentRun {
-            id: run_id, repo_id, system_id: params.system_id,
-            spec_change_id: params.spec_change_id, agent_task_id: params.agent_task_id,
-            repository_change_id: params.repository_change_id, parent_run_id: params.parent_run_id,
-            subject: claims.subject.clone(), token_kind: match kind { auth::pat::TokenKind::Human => "human", auth::pat::TokenKind::Agent => "agent" }.to_string(), harness: params.harness.clone(),
-            provider: params.provider, model_id: params.model_id,
-            profile_id: params.profile_id, profile_version: params.profile_version,
-            deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
-            model_secret_store: None, model_secret_name: None, model_secret_version: None,
-        };
-        let run = match self.agent_runs.create(new_run).await {
-            Ok(run) => run,
-            Err(error) => return Err(Self::map_agent_run_error(error)),
-        };
-        let grant = match auth::pat::create_agent_scoped_for_run(
-            &self.db_pool,
-            &claims.subject,
-            &format!("agent-run-{}", params.harness),
-            Some(chrono::Utc::now() + chrono::Duration::seconds(AGENT_RUN_GRANT_TTL_SECONDS)),
-            grant_scope,
-            run.id,
-        ).await {
-            Ok(grant) => grant,
-            Err(error) => {
-                let _ = self.agent_runs.transition(run.id, &claims.subject, AgentRunStatus::Failed, Some("failed to mint the run-scoped grant"), Some("grant_creation_failed"), &metadata::AgentRunUsageReport::default()).await;
-                return Err(McpError::internal_error(format!("failed to mint agent run grant: {error}"), None));
-            }
-        };
-        let policy_decision_id = Uuid::new_v4();
-        let facts_json = serde_json::to_value(&risk_facts)
-            .map_err(|error| McpError::internal_error(format!("failed to serialize risk facts: {error}"), None))?;
-        let decision_json = serde_json::to_value(&risk_decision)
-            .map_err(|error| McpError::internal_error(format!("failed to serialize risk decision: {error}"), None))?;
-        if let Err(error) = sqlx::query(
-            "INSERT INTO agent_run_policy_decision (id, agent_run_id, policy_version, risk_class, facts, decision) VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(policy_decision_id)
-        .bind(run.id)
-        .bind(&risk_decision.policy_version)
-        .bind(risk_decision.risk_class.as_str())
-        .bind(facts_json)
-        .bind(decision_json)
-        .execute(&self.db_pool)
-        .await
-        {
-            let _ = auth::pat::revoke(&self.db_pool, grant.id, &claims.subject).await;
-            return Err(McpError::internal_error(format!("failed to persist Agent Run risk policy decision: {error}"), None));
-        }
-        let run = match self.agent_runs.set_grant_id(run.id, &claims.subject, grant.id).await {
-            Ok(run) => run,
-            Err(error) => {
-                let _ = auth::pat::revoke(&self.db_pool, grant.id, &claims.subject).await;
-                return Err(Self::map_agent_run_error(error));
-            }
-        };
-        let mut output = self.agent_run_output(run).await?;
-        output.grant_token = Some(grant.token);
-        Ok(Json(output))
+        self.create_agent_run_impl(params, parts).await
     }
 
     #[tool(name = "list_agent_runs", description = "List durable agent executions for a repository, newest first")]
@@ -3671,21 +3187,7 @@ impl AgentGateway {
         Parameters(params): Parameters<ListAgentRunsParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListAgentRunsOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_agent_runs", path: None, resource_ref: "" }).await?;
-        let limit = params.limit.unwrap_or(50).clamp(1, 200);
-        let runs = self.agent_runs.list_for_repo(repo_id, limit).await.map_err(Self::map_agent_run_error)?;
-        let runs = if let Some(bound_run_id) = claims.agent_scope.agent_run_id {
-            runs.into_iter().filter(|run| run.id == bound_run_id).collect()
-        } else {
-            runs
-        };
-        let mut outputs = Vec::with_capacity(runs.len());
-        for run in runs {
-            outputs.push(self.agent_run_output(run).await?);
-        }
-        Ok(Json(ListAgentRunsOutput { runs: outputs }))
+        self.list_agent_runs_impl(params, parts).await
     }
 
     #[tool(name = "get_agent_run", description = "Read one durable agent execution")]
@@ -3694,15 +3196,7 @@ impl AgentGateway {
         Parameters(params): Parameters<GetAgentRunParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<AgentRunOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_agent_run", path: None, resource_ref: "" }).await?;
-        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
-        if run.repo_id != repo_id {
-            return Err(McpError::invalid_request("agent run is not in this repository", None));
-        }
-        Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
-        Ok(Json(self.agent_run_output(run).await?))
+        self.get_agent_run_impl(params, parts).await
     }
 
     #[tool(name = "get_task_history", description = "Read the history of a task page by page: dispatch decisions and waits (with the reason), claims, every run with its outcome, retries, escalations, cancellations. Each run event says whether a detailed journal was written; the journal itself is read with get_agent_run_journal, which needs the rights to read the run")]
@@ -3711,15 +3205,7 @@ impl AgentGateway {
         Parameters(params): Parameters<GetTaskHistoryParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<task_history::TaskHistoryPage>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_task_history", path: None, resource_ref: "" }).await?;
-        let task = self.agent_tasks.get(params.task_id).await.map_err(Self::map_task_error)?;
-        if task.repo_id != repo_id {
-            return Err(McpError::invalid_request("task is not in this repository", None));
-        }
-        let page = task_history::read_page(self.agent_tasks.as_ref(), params.task_id, params.after_seq, params.limit).await.map_err(Self::map_task_error)?;
-        Ok(Json(page))
+        self.get_task_history_impl(params, parts).await
     }
 
     #[tool(name = "get_agent_run_journal", description = "Read the detailed journal of one managed run page by page: the messages sent to the model, its answers, and each tool call with its arguments and result, secrets masked. Readable with the rights to read the run")]
@@ -3728,20 +3214,7 @@ impl AgentGateway {
         Parameters(params): Parameters<GetAgentRunJournalParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<journal_read::JournalPage>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        // The same checks as reading the run itself (`get_agent_run` above): read access to the repository, the run in that repository,
-        // and a grant bound to one run reads only that run.
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_agent_run_journal", path: None, resource_ref: "" }).await?;
-        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
-        if run.repo_id != repo_id {
-            return Err(McpError::invalid_request("agent run is not in this repository", None));
-        }
-        Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
-        let page = journal_read::read_page(&self.agent_runs, &self.blob_store, &run, params.after_seq, params.limit)
-            .await
-            .map_err(Self::map_agent_run_error)?;
-        Ok(Json(page))
+        self.get_agent_run_journal_impl(params, parts).await
     }
 
     #[tool(name = "transition_agent_run", description = "Advance an agent execution lifecycle and revoke its child grant when it finishes")]
@@ -3750,137 +3223,7 @@ impl AgentGateway {
         Parameters(params): Parameters<TransitionAgentRunParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<AgentRunOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "transition_agent_run", path: None, resource_ref: &params.status }).await?;
-        let current = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
-        if current.repo_id != repo_id || current.subject != claims.subject {
-            return Err(McpError::invalid_request("agent run is not owned by this subject in this repository", None));
-        }
-        Self::validate_bound_run(claims.agent_scope.agent_run_id, current.id)?;
-        let next = AgentRunStatus::parse(&params.status).map_err(Self::map_agent_run_error)?;
-        // Refused before the run is touched: a bad report must not end the run without its reason.
-        if let Some(failure) = &params.failure {
-            if next != AgentRunStatus::Failed {
-                return Err(McpError::invalid_request("a failure can only be reported with status failed", None));
-            }
-            metadata::validate_failure(&failure.class, &failure.data).map_err(Self::map_agent_run_error)?;
-        }
-        // REQ-ACI-017: a run stops its chain for decomposition only on a verified plan too long for
-        // one attempt, never on a bare word: the outcome blocks the task, so it must carry the class
-        // that justifies it. Two `plan_invalid` in a row are the platform's call when it reserves the
-        // next attempt (it knows whether escalation remains), not the run's.
-        let stops_for_decomposition = params.outcome.as_deref() == Some(NEEDS_DECOMPOSITION);
-        // ACI28: a chain stops for clarification only when a person must answer: declared evidence that
-        // proves nothing, or a task whose proof is not a test.
-        let stops_for_clarification = params.outcome.as_deref() == Some(NEEDS_CLARIFICATION);
-        if stops_for_clarification
-            && (next != AgentRunStatus::Failed || !params.failure.as_ref().is_some_and(|failure| matches!(failure.class.as_str(), "evidence_invalid" | "unclear_task")))
-        {
-            return Err(McpError::invalid_request("outcome needs_clarification requires status failed and a failure of class evidence_invalid or unclear_task", None));
-        }
-        if stops_for_decomposition
-            && (next != AgentRunStatus::Failed || !params.failure.as_ref().is_some_and(|failure| failure.class == "task_too_large"))
-        {
-            return Err(McpError::invalid_request("outcome needs_decomposition requires status failed and a failure of class task_too_large", None));
-        }
-        let usage = metadata::AgentRunUsageReport {
-            input_tokens: params.input_tokens,
-            output_tokens: params.output_tokens,
-            reported_cost_micros: params.reported_cost_micros,
-            usage_source: params.usage_source.clone(),
-        };
-        let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref(), &usage).await.map_err(Self::map_agent_run_error)?;
-        if run.status.is_terminal()
-            && let Err(error) = self.agent_runs.mark_unreported_model_requests_unknown(run.id).await
-        {
-            tracing::warn!(%error, run_id = %run.id, "terminal run retained unresolved model request reservations conservatively");
-        }
-        if let Some(failure) = &params.failure {
-            self.agent_runs.record_failure(run.id, &claims.subject, &failure.class, &failure.data).await.map_err(Self::map_agent_run_error)?;
-        }
-        // The stopped task leaves dispatch until a person reopens or cancels it; the run's summary
-        // carries the request to split it (ACI27).
-        if stops_for_decomposition
-            && let Some(task_id) = run.agent_task_id
-        {
-            // The run is already terminal, so a task that cannot be blocked (a person cancelled it
-            // meanwhile) is logged, not turned into a failed call the worker cannot repeat.
-            match self.agent_tasks.get(task_id).await {
-                Ok(before) if before.status == AgentTaskStatus::InProgress => match self.agent_tasks.block_for_decomposition(task_id).await {
-                    Ok(blocked) => self.publish_task_status_changed(&blocked, before.status.as_str()).await,
-                    Err(error) => tracing::warn!(%error, run_id = %run.id, %task_id, "a chain stopped for decomposition but its task could not be blocked"),
-                },
-                Ok(before) => tracing::warn!(run_id = %run.id, %task_id, status = before.status.as_str(), "a chain stopped for decomposition on a task that is not in progress"),
-                Err(error) => tracing::warn!(%error, run_id = %run.id, %task_id, "a chain stopped for decomposition but its task could not be read"),
-            }
-        }
-        if stops_for_clarification
-            && let Some(task_id) = run.agent_task_id
-        {
-            match self.agent_tasks.get(task_id).await {
-                Ok(before) if before.status == AgentTaskStatus::InProgress => match self.agent_tasks.block_for_clarification(task_id).await {
-                    Ok(blocked) => self.publish_task_status_changed(&blocked, before.status.as_str()).await,
-                    Err(error) => tracing::warn!(%error, run_id = %run.id, %task_id, "a chain stopped for clarification but its task could not be blocked"),
-                },
-                Ok(before) => tracing::warn!(run_id = %run.id, %task_id, status = before.status.as_str(), "a chain stopped for clarification on a task that is not in progress"),
-                Err(error) => tracing::warn!(%error, run_id = %run.id, %task_id, "a chain stopped for clarification but its task could not be read"),
-            }
-        }
-        if next.is_terminal()
-            && let Some(grant_id) = run.grant_id
-        {
-            match auth::pat::revoke(&self.db_pool, grant_id, &claims.subject).await {
-                Ok(()) => self.record_provenance(
-                    repo_id,
-                    &claims.subject,
-                    kind,
-                    "revoke_agent_run_grant",
-                    &grant_id.to_string(),
-                    None,
-                    &ProvenanceMeta { agent_run_id: Some(run.id), ..Default::default() },
-                ).await,
-                Err(error) => tracing::warn!(%error, %grant_id, "agent run finished but its child grant could not be revoked"),
-            }
-        }
-        // A proposal run that ends without a proposal says so in the conversation it wrote for: a person
-        // who saw "the agent started" must not be left with silence (`agent-authored-proposal`).
-        // A temporary provider failure leaves the task and its claim for the existing managed retry chain.
-        let waits_for_provider = next == AgentRunStatus::Failed
-            && params.outcome.as_deref() == Some("failed")
-            && params.failure.as_ref().is_some_and(|failure| failure.class == "provider_unavailable");
-        if matches!(next, AgentRunStatus::Failed | AgentRunStatus::TimedOut)
-            && !waits_for_provider
-            && let Some(task_id) = run.agent_task_id
-        {
-            match sqlx::query_scalar::<_, Uuid>("SELECT session_id FROM conversation_proposal_request WHERE agent_task_id = $1").bind(task_id).fetch_optional(&self.db_pool).await {
-                Ok(Some(session_id)) => {
-                    // This proposal attempt has ended permanently. Close its queue item so the
-                    // conversation can accept a new request instead of treating the failed run as active.
-                    match self.agent_tasks.get(task_id).await {
-                        Ok(task) if task.repo_id == repo_id && matches!(task.status, AgentTaskStatus::Open | AgentTaskStatus::InProgress) => {
-                            match self.agent_tasks.cancel(task_id).await {
-                                Ok(cancelled) => self.publish_task_status_changed(&cancelled, task.status.as_str()).await,
-                                Err(error) => tracing::warn!(%error, %task_id, run_id = %run.id, "failed proposal left its conversation task open"),
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(error) => tracing::warn!(%error, %task_id, run_id = %run.id, "failed proposal task could not be read"),
-                    }
-                    let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
-                    let payload = serde_json::json!({ "action": "proposal_failed", "agent_run_id": run.id.to_string(), "task_id": task_id.to_string(), "outcome": params.outcome, "summary": params.summary });
-                    if let Err(error) = conversations
-                        .append_event(metadata::NewConversationEvent { session_id, client_event_id: format!("propose:{}:failed", run.id), kind: "provenance".to_string(), actor_subject: claims.subject.clone(), payload })
-                        .await
-                    {
-                        tracing::warn!(%error, run_id = %run.id, "a proposal run failed but the conversation could not be told");
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => tracing::warn!(%error, run_id = %run.id, "a proposal run failed but its conversation could not be looked up"),
-            }
-        }
-        Ok(Json(self.agent_run_output(run).await?))
+        self.transition_agent_run_impl(params, parts).await
     }
 
     #[tool(name = "record_agent_run_usage", description = "Record one managed model request's actual token usage idempotently")]
@@ -3889,31 +3232,7 @@ impl AgentGateway {
         Parameters(params): Parameters<RecordAgentRunUsageParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<RecordAgentRunUsageOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall {
-            repo_id, action: Action::Write, tool: "record_agent_run_usage", path: None,
-            resource_ref: &params.request_key,
-        }).await?;
-        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
-        if run.repo_id != repo_id || run.subject != claims.subject {
-            return Err(McpError::invalid_request("agent run is not owned by this subject in this repository", None));
-        }
-        Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
-        let deployment_catalog_entity_id = params.deployment_catalog_entity_id.or(run.deployment_catalog_entity_id).ok_or_else(||
-            McpError::invalid_request("agent run has no managed model deployment", None))?;
-        let (event, created) = self.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
-            deployment_catalog_entity_id, repo_id, agent_run_id: run.id, subject: claims.subject,
-            request_key: params.request_key, origin: params.origin,
-            input_tokens: params.input_tokens, output_tokens: params.output_tokens,
-        }).await.map_err(Self::map_agent_run_error)?;
-        Ok(Json(RecordAgentRunUsageOutput {
-            id: event.id, deployment_catalog_entity_id: event.deployment_catalog_entity_id,
-            repo_id: event.repo_id.as_uuid(), agent_run_id: event.agent_run_id,
-            request_key: event.request_key, origin: event.origin, input_tokens: event.input_tokens,
-            output_tokens: event.output_tokens, is_unknown: event.is_unknown,
-            server_recorded_at: event.server_recorded_at, created,
-        }))
+        self.record_agent_run_usage_impl(params, parts).await
     }
 
     /// PT-6.2/PT-6.3: a human may approve one concrete gated evaluation.
@@ -3926,91 +3245,7 @@ impl AgentGateway {
         Parameters(params): Parameters<ApproveAgentRunPolicyParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<AgentRunPolicyApprovalOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        if kind != auth::pat::TokenKind::Human {
-            return Err(McpError::invalid_request("only a human credential may approve an Agent Run policy gate", None));
-        }
-        let repo_id = RepoId::new(params.repo_id);
-        // `agent-call-observability` REQ-AOBS-001: deliberately NOT
-        // wrapped in `authorize_and_record` -- this tool already records
-        // its own `agent_provenance` row (same action name) once the
-        // approval is actually persisted, further down this function.
-        // Logging the bare authorization success here too would leave two
-        // rows for one call under the same action name.
-        self.authorize_tool(&claims, repo_id, Action::Write, "approve_agent_run_policy", None).await?;
-        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
-        if run.repo_id != repo_id {
-            return Err(McpError::invalid_request("agent run is not in this repository", None));
-        }
-        if run.status.is_terminal() {
-            return Err(McpError::invalid_request("cannot approve a terminal Agent Run", None));
-        }
-        let evaluation: Option<(Uuid, String, String, String, String)> = sqlx::query_as(
-            "SELECT id, action, verdict, risk_class, facts_hash
-             FROM agent_run_policy_evaluation
-             WHERE id = $1 AND agent_run_id = $2",
-        )
-        .bind(params.policy_evaluation_id)
-        .bind(params.run_id)
-        .fetch_optional(&self.db_pool)
-        .await
-        .map_err(|error| McpError::internal_error(format!("failed to load policy evaluation: {error}"), None))?;
-        let Some((evaluation_id, action, verdict, risk_class, facts_hash)) = evaluation else {
-            return Err(McpError::invalid_request("policy evaluation is not attached to this Agent Run", None));
-        };
-        if !matches!(verdict.as_str(), "human_gate" | "escalate") {
-            return Err(McpError::invalid_request("only a human_gate or escalate evaluation can be approved", None));
-        }
-        if facts_hash.is_empty() {
-            return Err(McpError::invalid_request("policy evaluation predates approval hashing and cannot be approved safely", None));
-        }
-        sqlx::query(
-            "INSERT INTO agent_run_policy_approval
-                 (agent_run_id, policy_evaluation_id, action, risk_class, facts_hash, approved_by, approver_kind, reason)
-             VALUES ($1, $2, $3, $4, $5, $6, 'human', $7)
-             ON CONFLICT (agent_run_id, policy_evaluation_id) DO NOTHING",
-        )
-        .bind(params.run_id)
-        .bind(evaluation_id)
-        .bind(&action)
-        .bind(&risk_class)
-        .bind(&facts_hash)
-        .bind(&claims.subject)
-        .bind(&params.reason)
-        .execute(&self.db_pool)
-        .await
-        .map_err(|error| McpError::internal_error(format!("failed to persist policy approval: {error}"), None))?;
-        let approved: (Uuid, String, String, String, String, Option<String>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
-            "SELECT id, action, risk_class, approved_by, approver_kind, reason, created_at
-             FROM agent_run_policy_approval
-             WHERE agent_run_id = $1 AND policy_evaluation_id = $2",
-        )
-        .bind(params.run_id)
-        .bind(evaluation_id)
-        .fetch_one(&self.db_pool)
-        .await
-        .map_err(|error| McpError::internal_error(format!("failed to read persisted policy approval: {error}"), None))?;
-        self.record_provenance(
-            repo_id,
-            &claims.subject,
-            kind,
-            "approve_agent_run_policy",
-            &evaluation_id.to_string(),
-            None,
-            &ProvenanceMeta { agent_run_id: Some(params.run_id), ..Default::default() },
-        ).await;
-        Ok(Json(AgentRunPolicyApprovalOutput {
-            approval_id: approved.0,
-            repo_id: params.repo_id,
-            run_id: params.run_id,
-            policy_evaluation_id: evaluation_id,
-            action: approved.1,
-            risk_class: approved.2,
-            approved_by: approved.3,
-            approver_kind: approved.4,
-            reason: approved.5,
-            created_at: approved.6,
-        }))
+        self.approve_agent_run_policy_impl(params, parts).await
     }
 
     /// 7E's own read side — every `agent_provenance` row recorded for a
@@ -4022,34 +3257,7 @@ impl AgentGateway {
         Parameters(params): Parameters<ListAgentActivityParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListAgentActivityOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        // `agent-call-observability` REQ-AOBS-001: deliberately NOT
-        // instrumented, unlike its siblings -- this tool reads the very
-        // log this feature writes to. Logging a call to it would insert a
-        // new row for "looked at the log" on every read, inflating the
-        // log with self-referential noise and making its own result
-        // count grow across repeated calls within one session.
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_agent_activity", None).await?;
-
-        let limit = params.limit.unwrap_or(AGENT_ACTIVITY_DEFAULT_LIMIT).clamp(1, AGENT_ACTIVITY_MAX_LIMIT);
-        let entries: Vec<AgentActivityEntry> = sqlx::query_as(
-            "SELECT p.subject, p.token_kind, p.action, p.resource_ref, p.created_at, p.outcome, \
-                    d.title AS decision_title, d.body AS decision_body, \
-                    d.commit_sha AS decision_commit_sha, d.mr_id AS decision_mr_id, \
-                    p.model_id, p.session_id, p.agent_run_id, p.repository_change_id, p.agent_task_id, p.commit_sha, p.merge_request_id \
-             FROM agent_provenance p \
-             LEFT JOIN decision_record d \
-               ON p.action = 'record_decision' AND d.id::text = p.resource_ref \
-             WHERE p.repo_id = $1 ORDER BY p.created_at DESC LIMIT $2",
-        )
-        .bind(repo_id.as_uuid())
-        .bind(limit)
-        .fetch_all(&self.db_pool)
-        .await
-        .map_err(|e| McpError::internal_error(format!("failed to list agent activity: {e}"), None))?;
-
-        Ok(Json(ListAgentActivityOutput { entries }))
+        self.list_agent_activity_impl(params, parts).await
     }
 
     /// Runs a real `rust-analyzer scip` index over a repository at a
@@ -4108,23 +3316,7 @@ impl AgentGateway {
         Parameters(params): Parameters<ExplainCommitParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ExplainCommitOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "explain_commit", path: None, resource_ref: "" }).await?;
-
-        let sha = self.resolve_ref(repo_id, &params.commit).await?;
-        let bundle = self.rationale_graph.rationale_for_commit(repo_id, &sha).await.map_err(|e| McpError::internal_error(format!("failed to resolve rationale: {e}"), None))?;
-
-        Ok(Json(ExplainCommitOutput {
-            commit_sha: sha.to_string(),
-            commit_message: bundle.commit.as_ref().map(|c| c.message.clone()),
-            commit_author: bundle.commit.as_ref().map(|c| c.author_name.clone()),
-            decision_records: bundle.decision_records.into_iter().map(DecisionRecordSummary::from).collect(),
-            merge_request: bundle.merge_request.map(MergeRequestSummary::from),
-            mr_reviews: bundle.mr_reviews.into_iter().map(MrReviewSummary::from).collect(),
-            mr_decision_records: bundle.mr_decision_records.into_iter().map(DecisionRecordSummary::from).collect(),
-            task_references: bundle.task_references.into_iter().map(TaskReferenceSummary::from).collect(),
-        }))
+        self.explain_commit_impl(params, parts).await
     }
 
     /// UI-8d: lets an agent verify a proposed/actual change against what
@@ -4148,44 +3340,7 @@ impl AgentGateway {
         Parameters(params): Parameters<ResolveTaskReferencesParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ResolveTaskReferencesOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "resolve_task_references", path: None, resource_ref: "" }).await?;
-
-        let sha = self.resolve_ref(repo_id, &params.commit).await?;
-        let refs = self
-            .task_references
-            .list_references(repo_id, &sha)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to list task references: {e}"), None))?;
-
-        // Same org-pattern url_template lookup `apps/server::task_references::list_references`
-        // does over REST (UI-8b), kept in step deliberately -- a small,
-        // real duplication, the same shape `resolve_ref` above already
-        // accepts for this crate rather than exposing new public surface
-        // on `MetadataRepository`/`TaskReferenceRepository` for one caller.
-        let url_templates: std::collections::HashMap<String, String> = match self.metadata.get_repository(repo_id).await {
-            Ok(repo) => match repo.org_id {
-                Some(org_id) => match self.task_references.list_patterns(org_id).await {
-                    Ok(patterns) => patterns.into_iter().filter_map(|p| p.url_template.map(|t| (p.tracker_name, t))).collect(),
-                    Err(e) => return Err(McpError::internal_error(format!("failed to list task reference patterns: {e}"), None)),
-                },
-                None => Default::default(),
-            },
-            Err(e) => return Err(McpError::internal_error(format!("failed to resolve the repository: {e}"), None)),
-        };
-
-        let mut references = Vec::with_capacity(refs.len());
-        for r in refs {
-            let url = url_templates.get(&r.tracker_name).map(|template| metadata::resolve_reference_url(template, &r.reference_text));
-            // Best-effort: an unreachable/erroring tracker never fails
-            // this whole call, the identical contract `indexer.rs`'s own
-            // best-effort `resolve()` call already has at index time.
-            let live_title = self.task_tracker.resolve(&r.reference_text).await.unwrap_or(None);
-            references.push(ResolvedTaskReference { reference_text: r.reference_text, tracker_name: r.tracker_name, cached_title: r.resolved_title, live_title, url });
-        }
-
-        Ok(Json(ResolveTaskReferencesOutput { commit_sha: sha.to_string(), references }))
+        self.resolve_task_references_impl(params, parts).await
     }
 
     /// "Наброски" idea #4 (`tasks/impr_and_errors.md`): the reverse of
@@ -4206,45 +3361,7 @@ impl AgentGateway {
         Parameters(params): Parameters<FindTaskReferencesParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<FindTaskReferencesOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "find_task_references", path: None, resource_ref: "" }).await?;
-
-        if params.reference_text.trim().is_empty() {
-            return Err(McpError::invalid_request("reference_text must not be empty", None));
-        }
-
-        let refs = self
-            .task_references
-            .list_references_by_text(repo_id, &params.reference_text)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to search task references: {e}"), None))?;
-
-        // Same org-pattern url_template lookup `resolve_task_references`
-        // above (and `apps/server::task_references`'s own REST routes)
-        // already duplicate -- kept in step deliberately, the same real,
-        // small duplication this crate already accepted for the identical
-        // reason there.
-        let url_templates: std::collections::HashMap<String, String> = match self.metadata.get_repository(repo_id).await {
-            Ok(repo) => match repo.org_id {
-                Some(org_id) => match self.task_references.list_patterns(org_id).await {
-                    Ok(patterns) => patterns.into_iter().filter_map(|p| p.url_template.map(|t| (p.tracker_name, t))).collect(),
-                    Err(e) => return Err(McpError::internal_error(format!("failed to list task reference patterns: {e}"), None)),
-                },
-                None => Default::default(),
-            },
-            Err(e) => return Err(McpError::internal_error(format!("failed to resolve the repository: {e}"), None)),
-        };
-
-        let matches = refs
-            .into_iter()
-            .map(|r| {
-                let url = url_templates.get(&r.tracker_name).map(|template| metadata::resolve_reference_url(template, &r.reference_text));
-                TaskReferenceMatch { sha: r.sha.to_string(), tracker_name: r.tracker_name, resolved_title: r.resolved_title, url, created_at: r.created_at }
-            })
-            .collect();
-
-        Ok(Json(FindTaskReferencesOutput { reference_text: params.reference_text, matches }))
+        self.find_task_references_impl(params, parts).await
     }
 
     /// Records one `decision_record` row (`intelligence::RationaleGraph::create_decision_record`)
@@ -4259,75 +3376,7 @@ impl AgentGateway {
         Parameters(params): Parameters<RecordDecisionParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<RecordDecisionOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "record_decision", None).await?;
-        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
-
-        if params.title.is_empty() {
-            return Err(McpError::invalid_request("title must not be empty", None));
-        }
-        if params.commit.is_none() && params.mr_id.is_none() {
-            return Err(McpError::invalid_request("at least one of commit/mr_id must be given", None));
-        }
-        let sha = match &params.commit {
-            Some(rref) if !rref.is_empty() => Some(self.resolve_ref(repo_id, rref).await?),
-            _ => None,
-        };
-        if let Some(confidence) = params.confidence
-            && !(0.0..=1.0).contains(&confidence)
-        {
-            return Err(McpError::invalid_request(format!("confidence must be between 0.0 and 1.0, got {confidence}"), None));
-        }
-
-        // NF-4: `author_kind` derives from the real `TokenKind` this call
-        // authenticated with, never from anything the caller could
-        // assert directly -- the same reasoning `record_provenance`'s
-        // own `token_kind` column already follows.
-        let author_kind = match kind {
-            auth::pat::TokenKind::Human => "human",
-            auth::pat::TokenKind::Agent => "agent",
-        };
-        let record = self
-            .rationale_graph
-            .create_decision_record(Uuid::new_v4(), repo_id, &params.title, &params.body, &claims.subject, sha.as_ref(), params.mr_id, author_kind, params.confidence)
-            .await
-            .map_err(|e| McpError::invalid_request(format!("failed to record the decision: {e}"), None))?;
-
-        // The rationale row is the source of truth. Embedding is an auxiliary
-        // read model: a transient model/database failure must not turn a
-        // successfully recorded decision into a false negative; startup
-        // backfill will repair it.
-        let decision_passage = format!("passage: decision record {}\n{}", record.title, record.body);
-        match self.embedder.embed(&[decision_passage]).await {
-            Ok(mut embeddings) if !embeddings.is_empty() => {
-                if let Err(error) = self
-                    .vector_index
-                    .upsert_decision_record_embedding(
-                        record.id,
-                        repo_id,
-                        &record.title,
-                        &record.body,
-                        record.commit_sha.as_ref().map(|sha| sha.as_str()),
-                        record.mr_id,
-                        &record.author_kind,
-                        record.created_at,
-                        self.embedder.model_id(),
-                        &embeddings.remove(0),
-                    )
-                    .await
-                {
-                    tracing::warn!(%error, decision_id = %record.id, "decision recorded but semantic indexing failed");
-                }
-            }
-            Ok(_) => tracing::warn!(decision_id = %record.id, "decision recorded but embedder returned no vector"),
-            Err(error) => tracing::warn!(%error, decision_id = %record.id, "decision recorded but semantic embedding failed"),
-        }
-
-        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
-        self.record_provenance(repo_id, &claims.subject, kind, "record_decision", &record.id.to_string(), None, &meta).await;
-
-        Ok(Json(RecordDecisionOutput { id: record.id }))
+        self.record_decision_impl(params, parts).await
     }
 
     /// Adds a task to a repository's queue -- `Action::Read` is enough,
@@ -4352,107 +3401,22 @@ impl AgentGateway {
         description = "Add a plain, ad-hoc task to a repository's agent task queue -- NOT linked to any System change or tasks.md checklist (no field here can set that link). To work through a change's own already-pushed tasks.md as a claimable queue instead, call adopt_spec_change, which creates the properly linked tasks in one call."
     )]
     async fn create_task(&self, Parameters(params): Parameters<CreateTaskParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "create_task", path: None, resource_ref: "" }).await?;
-
-        if params.title.is_empty() {
-            return Err(McpError::invalid_request("title must not be empty", None));
-        }
-        let priority = AgentTaskPriority::parse(&params.priority).map_err(|_| {
-            McpError::invalid_request(format!("priority must be one of low/normal/high/urgent, got {:?}", params.priority), None)
-        })?;
-        if let Some(mr_id) = params.merge_request_id {
-            self.owned_mr(repo_id, mr_id).await?;
-        }
-        if let Some(rc_id) = params.repository_change_id {
-            let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM repository_change WHERE id = $1 AND repo_id = $2")
-                .bind(rc_id)
-                .bind(repo_id.as_uuid())
-                .fetch_optional(&self.db_pool)
-                .await
-                .map_err(|e| McpError::internal_error(format!("failed to check the repository change: {e}"), None))?;
-            match kind.as_deref() {
-                Some("operations") => {}
-                Some(_) => return Err(McpError::invalid_request("repository_change_id must be this repository's operations change -- adopted spec-change tasks come from adopt_spec_change", None)),
-                None => return Err(McpError::invalid_request("repository_change_id is not a change in this repository", None)),
-            }
-        }
-        Self::validate_skill_tags(&params.skill_tags)?;
-
-        let task = self
-            .agent_tasks
-            .create_with_start(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject, params.merge_request_id, params.repository_change_id, &params.skill_tags, params.start_not_before)
-            .await
-            .map_err(Self::map_task_error)?;
-        self.publish_task_status_changed(&task, "created").await;
-        Ok(Json(task.into()))
+        self.create_task_impl(params, parts).await
     }
 
     /// The queue's own primary read: every `open` task on a repository,
     /// newest first -- what an idle agent polls before picking up work.
     #[tool(name = "list_open_tasks", description = "List a repository's open (unclaimed) agent tasks, newest first")]
     async fn list_open_tasks(&self, Parameters(params): Parameters<ListOpenTasksParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListTasksOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_open_tasks", path: None, resource_ref: "" }).await?;
-
-        let tasks = self.agent_tasks.list_for_repo(repo_id, Some(AgentTaskStatus::Open)).await.map_err(Self::map_task_error)?;
-        Ok(Json(ListTasksOutput { tasks: self.with_dispatch_waits(tasks).await? }))
+        self.list_open_tasks_impl(params, parts).await
     }
 
     /// List tasks using the same repository, merge-request, and status selectors as REST.
     #[tool(name = "list_tasks", description = "List agent tasks with optional merge-request and status filters")]
     async fn list_tasks(&self, Parameters(params): Parameters<ListTasksParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListTasksOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_tasks", path: None, resource_ref: "" }).await?;
-
-        let status = match params.status.as_deref().map(AgentTaskStatus::parse) {
-            Some(Ok(value)) => Some(value),
-            Some(Err(_)) => return Err(McpError::invalid_request("status must be one of open/in_progress/blocked/done/cancelled", None)),
-            None => None,
-        };
-
-        let tasks = if let Some(mr_id) = params.merge_request_id {
-            self.owned_mr(repo_id, mr_id).await?;
-            let tasks = self.agent_tasks.list_for_merge_request(mr_id).await.map_err(Self::map_task_error)?;
-            tasks
-                .into_iter()
-                .filter(|task| task.repo_id == repo_id && status.as_ref().is_none_or(|expected| &task.status == expected))
-                .collect()
-        } else {
-            self.agent_tasks.list_for_repo(repo_id, status).await.map_err(Self::map_task_error)?
-        };
-
-        let waiting: Vec<Uuid> = tasks.iter().filter(|task| task.status == AgentTaskStatus::InProgress).map(|task| task.id).collect();
-        let mut waits = metadata::model_limit_wait::for_tasks(&self.db_pool, &waiting).await.map_err(|e| McpError::internal_error(format!("failed to read model limit waits: {e}"), None))?;
-        let open: Vec<Uuid> = tasks.iter().filter(|task| task.status == AgentTaskStatus::Open).map(|task| task.id).collect();
-        let mut dispatch_waits = metadata::dispatch_wait::for_tasks(&self.db_pool, &open).await.map_err(|e| McpError::internal_error(format!("failed to read dispatch waits: {e}"), None))?;
-        let tasks = tasks.into_iter().map(|task| {
-            let id = task.id;
-            let mut output = AgentTaskOutput::from(task);
-            output.dispatch_wait = dispatch_waits.remove(&id).map(|wait| DispatchWaitOutput { kind: wait.kind.to_owned(), reason: wait.reason.to_owned(), until: wait.until });
-            output.model_limit_wait = waits.remove(&id).map(|wait| ModelLimitWaitOutput {
-                deployment: wait.deployment, deployment_id: wait.deployment_id, limit_source: wait.limit_source,
-                resumes_at: wait.resumes_at, waited_seconds: wait.waited_seconds, limit_seconds: wait.limit_seconds,
-            });
-            output
-        }).collect();
-        Ok(Json(ListTasksOutput { tasks }))
+        self.list_tasks_impl(params, parts).await
     }
 
-    /// The tasks as output, `open` ones with what they wait for (REQ-STS-005).
-    async fn with_dispatch_waits(&self, tasks: Vec<AgentTask>) -> Result<Vec<AgentTaskOutput>, McpError> {
-        let open: Vec<Uuid> = tasks.iter().filter(|task| task.status == AgentTaskStatus::Open).map(|task| task.id).collect();
-        let mut waits = metadata::dispatch_wait::for_tasks(&self.db_pool, &open).await.map_err(|e| McpError::internal_error(format!("failed to read dispatch waits: {e}"), None))?;
-        Ok(tasks.into_iter().map(|task| {
-            let id = task.id;
-            let mut output = AgentTaskOutput::from(task);
-            output.dispatch_wait = waits.remove(&id).map(|wait| DispatchWaitOutput { kind: wait.kind.to_owned(), reason: wait.reason.to_owned(), until: wait.until });
-            output
-        }).collect())
-    }
 
     /// Atomically moves a task `open -> in_progress`, recording the
     /// calling identity as `claimed_by` -- the entire point of this
@@ -4462,14 +3426,7 @@ impl AgentGateway {
     /// "already claimed" error instead of silently duplicating work.
     #[tool(name = "claim_task", description = "Atomically claim an open task -- fails if it's already claimed or no longer open")]
     async fn claim_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "claim_task", path: None, resource_ref: "" }).await?;
-        let existing = self.owned_task(repo_id, params.task_id).await?;
-
-        let task = self.agent_tasks.claim(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
-        self.publish_task_status_changed(&task, existing.status.as_str()).await;
-        Ok(Json(task.into()))
+        self.claim_task_impl(params, parts).await
     }
 
     /// `in_progress -> open`, for an agent that claimed a task and can't
@@ -4477,14 +3434,7 @@ impl AgentGateway {
     /// release it (`AgentTaskRepository::release`'s own doc).
     #[tool(name = "release_task", description = "Give up a claimed task, returning it to the open queue for another agent")]
     async fn release_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "release_task", path: None, resource_ref: "" }).await?;
-        let existing = self.owned_task(repo_id, params.task_id).await?;
-
-        let task = self.agent_tasks.release(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
-        self.publish_task_status_changed(&task, existing.status.as_str()).await;
-        Ok(Json(task.into()))
+        self.release_task_impl(params, parts).await
     }
 
     /// `in_progress -> done`. Same claimant restriction as
@@ -4494,15 +3444,7 @@ impl AgentGateway {
     /// review path exactly as it would without a task queue at all.
     #[tool(name = "complete_task", description = "Mark a claimed task done")]
     async fn complete_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "complete_task", path: None, resource_ref: "" }).await?;
-        let existing = self.owned_task(repo_id, params.task_id).await?;
-
-        let task = self.agent_tasks.complete(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
-        self.publish_task_status_changed(&task, existing.status.as_str()).await;
-        self.announce_unblocked_dependents(task.id).await;
-        Ok(Json(task.into()))
+        self.complete_task_impl(params, parts).await
     }
 
     /// A person takes a task out of the queue: an open or in-progress task is cancelled, so no agent
@@ -4510,16 +3452,7 @@ impl AgentGateway {
     /// about what the queue should hold, and a done or already cancelled task stays as it is.
     #[tool(name = "cancel_task", description = "Cancel an open or in-progress task so no agent picks it up (a person's action; refused for a task that is done or already cancelled)")]
     async fn cancel_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        if kind != auth::pat::TokenKind::Human {
-            return Err(McpError::invalid_request("only a person may cancel a task", None));
-        }
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "cancel_task", path: None, resource_ref: "" }).await?;
-        let existing = self.owned_task(repo_id, params.task_id).await?;
-        let task = self.agent_tasks.cancel(params.task_id).await.map_err(Self::map_task_error)?;
-        self.publish_task_status_changed(&task, existing.status.as_str()).await;
-        Ok(Json(task.into()))
+        self.cancel_task_impl(params, parts).await
     }
 
     /// `agent-task-orchestration` task 1.3 (REQ-AEP-004). Declares that
@@ -4529,14 +3462,7 @@ impl AgentGateway {
     /// `repo_id` this call was authorized against.
     #[tool(name = "add_task_dependency", description = "Declare that this task cannot start until another task is done -- the blocking task may be in a different repository")]
     async fn add_task_dependency(&self, Parameters(params): Parameters<TaskDependencyParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "add_task_dependency", path: None, resource_ref: "" }).await?;
-        self.owned_task(repo_id, params.task_id).await?;
-        self.authorize_cross_repo_task(&claims, params.blocking_task_id).await?;
-
-        let task = self.agent_tasks.add_dependency(params.task_id, params.blocking_task_id, &claims.subject).await.map_err(Self::map_task_error)?;
-        Ok(Json(task.into()))
+        self.add_task_dependency_impl(params, parts).await
     }
 
     /// Drops one dependency edge. If that was the last unfinished
@@ -4547,17 +3473,7 @@ impl AgentGateway {
     /// it happens rather than only reporting the new state silently.
     #[tool(name = "remove_task_dependency", description = "Drop one dependency edge -- if that was the last unfinished blocker, this unblocks the task")]
     async fn remove_task_dependency(&self, Parameters(params): Parameters<TaskDependencyParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "remove_task_dependency", path: None, resource_ref: "" }).await?;
-        let existing = self.owned_task(repo_id, params.task_id).await?;
-        self.authorize_cross_repo_task(&claims, params.blocking_task_id).await?;
-
-        let task = self.agent_tasks.remove_dependency(params.task_id, params.blocking_task_id).await.map_err(Self::map_task_error)?;
-        if existing.status == metadata::AgentTaskStatus::Blocked && task.status == metadata::AgentTaskStatus::Open {
-            self.publish_task_status_changed(&task, metadata::AgentTaskStatus::Blocked.as_str()).await;
-        }
-        Ok(Json(task.into()))
+        self.remove_task_dependency_impl(params, parts).await
     }
 
     /// What must finish before `task_id` can start. A blocker in a
@@ -4565,13 +3481,7 @@ impl AgentGateway {
     /// redacted.
     #[tool(name = "list_task_blockers", description = "List what must finish before this task can start")]
     async fn list_task_blockers(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListDependencyTasksOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_task_blockers", path: None, resource_ref: "" }).await?;
-        self.owned_task(repo_id, params.task_id).await?;
-
-        let blockers = self.agent_tasks.list_blockers(params.task_id).await.map_err(Self::map_task_error)?;
-        Ok(Json(ListDependencyTasksOutput { tasks: self.filter_readable_tasks(&claims, repo_id, blockers).await }))
+        self.list_task_blockers_impl(params, parts).await
     }
 
     /// What `task_id` is holding up -- the reverse direction, so a
@@ -4579,13 +3489,7 @@ impl AgentGateway {
     /// that declared it (task 1.3's own DoD).
     #[tool(name = "list_task_blocked", description = "List what this task is holding up -- the reverse of list_task_blockers")]
     async fn list_task_blocked(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListDependencyTasksOutput>, McpError> {
-        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
-        let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_task_blocked", path: None, resource_ref: "" }).await?;
-        self.owned_task(repo_id, params.task_id).await?;
-
-        let blocked = self.agent_tasks.list_blocked_by(params.task_id).await.map_err(Self::map_task_error)?;
-        Ok(Json(ListDependencyTasksOutput { tasks: self.filter_readable_tasks(&claims, repo_id, blocked).await }))
+        self.list_task_blocked_impl(params, parts).await
     }
 
     /// Lists every repository the calling identity may read — the exact
