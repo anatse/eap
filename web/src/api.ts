@@ -2837,7 +2837,21 @@ export interface SpecChangeDeltaInfo {
   text: string;
 }
 
-export interface SpecChangeTaskInfo {
+/// Fields read from a `tasks.md` line by the server (REQ-SVW-001). All optional:
+/// an older server does not send them, and the page falls back to `text`.
+export interface SpecTaskFields {
+  description?: string;
+  /// The model the line declares -- a claim in text, not the model that ran.
+  model?: string;
+  model_note?: string;
+  requirements?: string[];
+  depends_on?: string[];
+  evidence?: string[];
+  proof?: string;
+  trap?: string;
+}
+
+export interface SpecChangeTaskInfo extends SpecTaskFields {
   section: string | null;
   number: string | null;
   text: string;
@@ -3242,6 +3256,9 @@ export interface SpecChangeAdoptedTask {
   claimed_by?: string;
   completed_at?: string;
   spec_change_task_id?: string;
+  /// Number and fields of the `tasks.md` line (absent on an older server).
+  number?: string;
+  fields?: SpecTaskFields;
 }
 
 export interface SpecChangeRepositoryTasks {

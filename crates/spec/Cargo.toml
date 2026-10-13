@@ -10,6 +10,7 @@ chrono = { version = "0.4", default-features = false, features = ["std", "serde"
 common = { workspace = true }
 metadata = { workspace = true }
 regex = "1"
+schemars = { version = "1", features = ["uuid1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"

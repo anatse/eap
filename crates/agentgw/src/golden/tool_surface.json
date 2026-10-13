@@ -6266,15 +6266,59 @@
           "type": "object"
         },
         "SpecChangeTaskOutput": {
+          "description": "The fields read from one task line. `description` is the line with every\nrecognised part removed; everything else is what was removed.",
           "properties": {
+            "depends_on": {
+              "description": "Task numbers of the same change.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "description": {
+              "type": "string"
+            },
             "done": {
               "type": "boolean"
+            },
+            "evidence": {
+              "description": "`evidence/…` paths, in order of appearance.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "model": {
+              "description": "The model the line *declares* — a claim in text, not the model that ran.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model_note": {
+              "description": "What follows the model name in its segment (\"явный выбор пользователя …\").",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "number": {
               "type": [
                 "string",
                 "null"
               ]
+            },
+            "proof": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "requirements": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "section": {
               "type": [
@@ -6284,11 +6328,21 @@
             },
             "text": {
               "type": "string"
+            },
+            "trap": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
             "text",
-            "done"
+            "done",
+            "description",
+            "requirements",
+            "depends_on",
+            "evidence"
           ],
           "type": "object"
         }
@@ -8170,8 +8224,36 @@
     "name": "list_change_tasks",
     "outputSchema": {
       "$defs": {
-        "AgentTaskOutput": {
-          "description": "Backlog item 9: a flat, repo-scoped task queue -- see\n`metadata::agent_task`'s own module doc for the full state-machine\ncontract (`open -> in_progress -> {done, cancelled}`, plus\n`in_progress -> open`). Shared by every tool below that returns or\naccepts a task; `priority`/`status` are plain strings (not a\nschemars-mapped Rust enum) so the JSON schema a client sees spells\nout the allowed values in its own doc text rather than an opaque\n`$ref`, matching how [`RecordDecisionParams::confidence`] validates\nits own range at the call site instead of leaning on the type system.",
+        "ChangeRepositoryTasksOutput": {
+          "properties": {
+            "repo_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "repository_change_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "repository_change_status": {
+              "type": "string"
+            },
+            "tasks": {
+              "items": {
+                "$ref": "#/$defs/ChangeTaskOutput"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "repo_id",
+            "repository_change_id",
+            "repository_change_status",
+            "tasks"
+          ],
+          "type": "object"
+        },
+        "ChangeTaskOutput": {
+          "description": "An adopted agent task together with the fields of the `tasks.md` line it\nwas adopted from (absent for a task not adopted from the change's own list).",
           "properties": {
             "author_subject": {
               "type": "string"
@@ -8222,6 +8304,16 @@
               ],
               "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
             },
+            "fields": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskFields"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "id": {
               "format": "uuid",
               "type": "string"
@@ -8244,6 +8336,12 @@
                 }
               ],
               "description": "REQ-ACI-029: present only while the task's chain waits for its model provider's limit (`list_tasks`); absent, not\nzero or empty, for a task that does not wait."
+            },
+            "number": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "priority": {
               "description": "One of `low`, `normal`, `high`, `urgent`.",
@@ -8300,34 +8398,6 @@
             "author_subject",
             "created_at",
             "skill_tags"
-          ],
-          "type": "object"
-        },
-        "ChangeRepositoryTasksOutput": {
-          "properties": {
-            "repo_id": {
-              "format": "uuid",
-              "type": "string"
-            },
-            "repository_change_id": {
-              "format": "uuid",
-              "type": "string"
-            },
-            "repository_change_status": {
-              "type": "string"
-            },
-            "tasks": {
-              "items": {
-                "$ref": "#/$defs/AgentTaskOutput"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "repo_id",
-            "repository_change_id",
-            "repository_change_status",
-            "tasks"
           ],
           "type": "object"
         },
@@ -8396,6 +8466,67 @@
             "resumes_at",
             "waited_seconds",
             "limit_seconds"
+          ],
+          "type": "object"
+        },
+        "TaskFields": {
+          "description": "The fields read from one task line. `description` is the line with every\nrecognised part removed; everything else is what was removed.",
+          "properties": {
+            "depends_on": {
+              "description": "Task numbers of the same change.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "description": {
+              "type": "string"
+            },
+            "evidence": {
+              "description": "`evidence/…` paths, in order of appearance.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "model": {
+              "description": "The model the line *declares* — a claim in text, not the model that ran.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model_note": {
+              "description": "What follows the model name in its segment (\"явный выбор пользователя …\").",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "proof": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "requirements": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "trap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "description",
+            "requirements",
+            "depends_on",
+            "evidence"
           ],
           "type": "object"
         }
