@@ -296,6 +296,14 @@ pub fn validate_product_process(
                 stage.id, stage.role
             ))
         })?;
+        if stage.agent.is_none()
+            && (!stage.before_skills.is_empty() || !stage.after_skills.is_empty())
+        {
+            return Err(ProductProcessError(format!(
+                "stage {:?} before_skills and after_skills require an agent profile",
+                stage.id
+            )));
+        }
         if let Some(agent) = &stage.agent {
             if !crate::is_valid_slug(&agent.profile_id) {
                 return Err(ProductProcessError(format!(
