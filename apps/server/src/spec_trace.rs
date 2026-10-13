@@ -1,10 +1,14 @@
 //! `GET /systems/{id}/spec/trace` -- the read-model behind the spec page's
 //! relation inspector (spec-reading-view 2.3, REQ-SVW-003/005, D3-A).
 //!
-//! Two questions, one endpoint:
+//! Three questions, one endpoint:
 //! - `?change=<slug>&task=<number>`: the trace of one `tasks.md` line -- its
 //!   source, the repositories it was adopted into, the runs that worked on
 //!   it (the model that actually ran), its Merge Requests and their checks;
+//! - `?change=<slug>`: the verdict of every task of the change in one answer
+//!   (design D6) -- the table's red/green filter, without one call, and one
+//!   rebuild of the change trace, per row. Same function as the per-task
+//!   answer, so the two cannot disagree;
 //! - `?requirement=REQ-...`: where one requirement is written and which
 //!   changes and tasks touch it.
 //!
@@ -144,6 +148,20 @@ struct TaskTrace {
 }
 
 #[derive(Debug, Serialize)]
+struct TaskVerdict {
+    number: Option<String>,
+    verdict: Verdict,
+}
+
+#[derive(Debug, Serialize)]
+struct ChangeVerdicts {
+    kind: &'static str,
+    change: ChangeRef,
+    /// One entry per line of `tasks.md`, in file order; a line that was never adopted is `none`.
+    tasks: Vec<TaskVerdict>,
+}
+
+#[derive(Debug, Serialize)]
 struct RequirementView {
     id: String,
     name: String,
@@ -184,7 +202,8 @@ pub async fn get_spec_trace(State(state): State<AppState>, headers: HeaderMap, P
     let answer = match (query.requirement, query.change, query.task) {
         (Some(requirement), None, None) => requirement_trace(&state, system_id, &requirement).await.map(|t| Json(t).into_response()),
         (None, Some(change), Some(task)) => task_trace(&state, &claims, system_id, &change, &task).await.map(|t| Json(t).into_response()),
-        _ => Err(Error::InvalidInput("ask for either ?requirement=REQ-… or ?change=<slug>&task=<number>".into())),
+        (None, Some(change), None) => change_verdicts(&state, &claims, system_id, &change).await.map(|t| Json(t).into_response()),
+        _ => Err(Error::InvalidInput("ask for ?requirement=REQ-…, ?change=<slug>&task=<number> or ?change=<slug>".into())),
     };
     match answer {
         Ok(response) => response,
@@ -194,18 +213,52 @@ pub async fn get_spec_trace(State(state): State<AppState>, headers: HeaderMap, P
 }
 
 async fn task_trace(state: &AppState, claims: &auth::Claims, system_id: OrgId, slug: &str, number: &str) -> Result<TaskTrace, Error> {
-    let source = agentgw::change_trace::ChangeTraceSource { spec: &state.spec, agent_tasks: state.agent_tasks.as_ref(), authorizer: state.authorizer.as_ref(), db_pool: &state.db_pool };
-    let trace = agentgw::change_trace::read_change_trace(&source, claims, system_id.as_uuid(), slug).await?.ok_or_else(|| Error::NotFound(format!("spec change {slug:?}")))?;
+    let trace = read_trace(state, claims, system_id, slug).await?;
     let change = state.spec.get_change(system_id.as_uuid(), slug).await?.ok_or_else(|| Error::NotFound(format!("spec change {slug:?}")))?;
     let line = change.tasks.iter().find(|t| t.number.as_deref() == Some(number)).cloned().ok_or_else(|| Error::NotFound(format!("task {number:?} in change {slug:?}")))?;
 
+    let repositories = task_repositories(state, &trace, &line, true).await?;
+    let verdict = task_verdict(&repositories);
+    Ok(TaskTrace {
+        kind: "task",
+        change: ChangeRef { slug: change.slug.clone(), title: change.title.clone(), archived: change.archived_at.is_some() },
+        task: line,
+        source: SourceRef { repo_id: change.source_repo_id.as_uuid(), path: format!("openspec/changes/{}/tasks.md", change.slug), commit: change.created_from_sha.clone() },
+        repositories,
+        verdict,
+    })
+}
+
+/// The verdict of every task line of a change (design D6). The change trace is read once; each task goes
+/// through the same [`task_repositories`] and [`task_verdict`] as the per-task answer, without its runs.
+async fn change_verdicts(state: &AppState, claims: &auth::Claims, system_id: OrgId, slug: &str) -> Result<ChangeVerdicts, Error> {
+    let trace = read_trace(state, claims, system_id, slug).await?;
+    let change = state.spec.get_change(system_id.as_uuid(), slug).await?.ok_or_else(|| Error::NotFound(format!("spec change {slug:?}")))?;
+    let mut tasks = Vec::with_capacity(change.tasks.len());
+    for line in &change.tasks {
+        let repositories = task_repositories(state, &trace, line, false).await?;
+        tasks.push(TaskVerdict { number: line.number.clone(), verdict: task_verdict(&repositories) });
+    }
+    Ok(ChangeVerdicts { kind: "change", change: ChangeRef { slug: change.slug.clone(), title: change.title.clone(), archived: change.archived_at.is_some() }, tasks })
+}
+
+async fn read_trace(state: &AppState, claims: &auth::Claims, system_id: OrgId, slug: &str) -> Result<agentgw::GetChangeTraceOutput, Error> {
+    let source = agentgw::change_trace::ChangeTraceSource { spec: &state.spec, agent_tasks: state.agent_tasks.as_ref(), authorizer: state.authorizer.as_ref(), db_pool: &state.db_pool };
+    agentgw::change_trace::read_change_trace(&source, claims, system_id.as_uuid(), slug).await?.ok_or_else(|| Error::NotFound(format!("spec change {slug:?}")))
+}
+
+/// What the platform holds about one task line in every repository of the change. `with_runs` is off for the
+/// batch answer, which only needs verdicts.
+async fn task_repositories(state: &AppState, trace: &agentgw::GetChangeTraceOutput, line: &spec::ChangeTask, with_runs: bool) -> Result<Vec<TaskRepositoryTrace>, Error> {
     let mut repositories = Vec::new();
     for repository in &trace.repositories {
         let accepted = repository.tasks.iter().find(|t| t.spec_change_task_id.is_some() && t.spec_change_task_id == line.id);
         let mut runs = Vec::new();
         let mut merge_requests = Vec::new();
         if let Some(task) = accepted {
-            runs = task_runs(state, task.id).await?;
+            if with_runs {
+                runs = task_runs(state, task.id).await?;
+            }
             let mut mr_ids: Vec<Uuid> = Vec::new();
             for artifact in repository.artifacts.iter().filter(|a| a.agent_task_id == Some(task.id)) {
                 if let Some(mr) = artifact.merge_request_id.filter(|mr| !mr_ids.contains(mr)) {
@@ -228,21 +281,17 @@ async fn task_trace(state: &AppState, claims: &auth::Claims, system_id: OrgId, s
             verdict,
         });
     }
-    let verdict = if repositories.iter().any(|r| r.verdict == Verdict::Red) {
+    Ok(repositories)
+}
+
+fn task_verdict(repositories: &[TaskRepositoryTrace]) -> Verdict {
+    if repositories.iter().any(|r| r.verdict == Verdict::Red) {
         Verdict::Red
     } else if repositories.iter().any(|r| r.accepted_task.is_some()) && repositories.iter().filter(|r| r.accepted_task.is_some()).all(|r| r.verdict == Verdict::Green) {
         Verdict::Green
     } else {
         Verdict::None
-    };
-    Ok(TaskTrace {
-        kind: "task",
-        change: ChangeRef { slug: change.slug.clone(), title: change.title.clone(), archived: change.archived_at.is_some() },
-        task: line,
-        source: SourceRef { repo_id: change.source_repo_id.as_uuid(), path: format!("openspec/changes/{}/tasks.md", change.slug), commit: change.created_from_sha.clone() },
-        repositories,
-        verdict,
-    })
+    }
 }
 
 async fn task_runs(state: &AppState, task_id: Uuid) -> Result<Vec<RunView>, Error> {

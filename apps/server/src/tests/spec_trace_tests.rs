@@ -170,13 +170,30 @@ use super::*;
         let mcp_task_ids: Vec<&str> = mcp_trace["repositories"][0]["tasks"].as_array().unwrap().iter().filter_map(|t| t["id"].as_str()).collect();
         assert!(mcp_task_ids.contains(&task_ids["1.1"].to_string().as_str()), "{mcp_trace}");
 
+        // Design D6: one answer holds the verdict of every task line, from the same function as the per-task answers.
+        // The branch of 1.2 got an unfinished check just above, so its verdict is `none` here too.
+        let (status, batch) = get_json_as(&app, Some(&person_auth), &uri(&format!("change={slug}"))).await;
+        assert_eq!(status, StatusCode::OK, "{batch}");
+        assert_eq!(batch["kind"], "change");
+        assert_eq!(batch["change"]["slug"], slug.as_str());
+        let verdicts: Vec<(&str, &str)> = batch["tasks"].as_array().unwrap().iter().map(|t| (t["number"].as_str().unwrap(), t["verdict"].as_str().unwrap())).collect();
+        let expected: [(&'static str, &'static str); 4] = [("1.1", "red"), ("1.2", "none"), ("1.3", "none"), ("1.4", "green")];
+        assert_eq!(verdicts, expected, "file order, one verdict per line: {batch}");
+        for (number, verdict) in expected {
+            assert_eq!(trace(number).await["verdict"], verdict, "the batch and the per-task answer must agree for {number}");
+        }
+        let (status, _) = get_json_as(&app, Some(&stranger_auth), &uri(&format!("change={slug}"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "the batch answer is as private as the per-task one");
+        let (status, _) = get_json_as(&app, Some(&person_auth), &uri("change=no-such-change")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
         // Refusals: a stranger to the System, an unknown task, a malformed question.
         let (status, _) = get_json_as(&app, Some(&stranger_auth), &uri(&format!("change={slug}&task=1.1"))).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "a person without a grant on the System reads no trace");
         let (status, _) = get_json_as(&app, Some(&person_auth), &uri(&format!("change={slug}&task=9.9"))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) = get_json_as(&app, Some(&person_auth), &uri("change=only-a-change")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = get_json_as(&app, Some(&person_auth), &uri("task=1.1")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a task number without its change is no question");
         let (status, _) = get_json_as(&app, None, &uri("requirement=REQ-TRC-001")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
