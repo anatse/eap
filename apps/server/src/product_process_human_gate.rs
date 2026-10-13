@@ -13,7 +13,7 @@ pub fn spawn_consumer(brokers: &str, pool: PgPool) -> tokio::task::JoinHandle<()
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("group.id", "product-process-human-gate")
-        .set("auto.offset.reset", "latest")
+        .set("auto.offset.reset", "earliest")
         .set("enable.auto.commit", "false")
         .create()
         .unwrap_or_else(|error| panic!("failed to create the product-process human gate consumer: {error}"));

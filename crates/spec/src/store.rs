@@ -1883,8 +1883,8 @@ impl SpecStore {
         Ok(true)
     }
 
-    /// Completes a Discovery visit only after its durable after invocations
-    /// have completed. Task status and phase status are synchronized by the
+    /// Completes a process stage only after its durable after invocations
+    /// have succeeded. Task status and phase status are synchronized by the
     /// product-process phase trigger in the same database transaction.
     pub async fn complete_product_process_phase_task(&self, task_id: Uuid) -> Result<bool> {
         let mut tx = self.db_pool.begin().await.map_err(|error| Error::Other(format!("failed to begin product-process phase completion: {error}")))?;
