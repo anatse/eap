@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
+import { ChangeTaskProgressBadge } from "./ChangeProgress";
 import { highlightMatches } from "./format";
 import { SpecFilterBar } from "./SpecFilterBar";
 import { type NavChangeSummary, type NavNode, type SpecFilter, type SpecItem, ancestorIds, formatItem, groupsWithMatches, searchWithItem } from "./specNav";
@@ -101,6 +102,11 @@ export function SpecNavigator({
                 <span className="flex min-w-0 flex-col leading-tight">
                   <span className="truncate font-mono text-[13px]">{highlightMatches(text, filter.query)}</span>
                   {node.title && <span className="truncate text-xs text-muted-foreground">{highlightMatches(node.title, filter.query)}</span>}
+                  {node.progress && node.progress.kind !== "unknown" && (
+                    <span className="mt-1 flex">
+                      <ChangeTaskProgressBadge progress={node.progress} />
+                    </span>
+                  )}
                 </span>
               ) : (
                 <span className="truncate">{text}</span>

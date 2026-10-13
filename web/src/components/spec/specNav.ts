@@ -3,7 +3,7 @@
 // and the breadcrumb trail. No React here, so `specNav.test.ts` runs the real
 // code under `node --test`.
 
-import { getChangeTaskProgress } from "./taskProgress.ts";
+import { type ChangeTaskProgress, getChangeTaskProgress } from "./taskProgress.ts";
 
 export type ChangeArtifact = "proposal" | "design" | "tasks";
 
@@ -92,6 +92,9 @@ export interface NavNode {
   /// Capability and change rows: the human title under the code, when it says
   /// more than the code itself.
   title?: string | null;
+  /// Change rows: where its tasks stand (done / total / "in progress"), the same
+  /// reading the overview list shows.
+  progress?: ChangeTaskProgress;
   /// Groups: how many of their entries the filter left, out of how many.
   count?: { shown: number; total: number };
   /// The `item` this node selects. `null` for a pure group.
@@ -208,6 +211,7 @@ function changeNode(change: NavChangeSummary, details: ReadonlyMap<string, NavCh
     kind: "change",
     label: change.slug,
     title: change.title && change.title !== change.slug ? change.title : null,
+    progress: getChangeTaskProgress(change),
     item: { kind: "change", slug: change.slug },
     children: detail ? changeChildren(change, detail) : undefined,
     loadSlug: change.slug,
