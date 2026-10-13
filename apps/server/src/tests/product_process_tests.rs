@@ -300,6 +300,10 @@ use super::*;
             .replace(
                 "      profile_id: openai-compatible-explore-worker\n",
                 "      profile_id: openai-compatible-explore-worker\n      skillsets:\n        - skillset: git-discovery-notes\n          version: 1\n",
+            )
+            .replace(
+                "    adapter: discussion_intent\n    role: reader\n",
+                "    adapter: discussion_intent\n    role: reader\n    before_skills:\n      - skillset: git-discovery-notes\n        version: 1\n    after_skills:\n      - skillset: git-discovery-notes\n        version: 1\n",
             );
         let pinned_process = process.replace(
             "      profile_id: openai-compatible-explore-worker\n",
@@ -379,7 +383,8 @@ use super::*;
             "SELECT (SELECT count(*) FROM product_process_execution WHERE repo_id = $1 AND idempotency_key = 'git-discovery-unresolved'), \
                     (SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'), \
                     (SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND payload->>'task_id' IN \
-                       (SELECT id::text FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'))",
+                       (SELECT task.id::text FROM agent_task task JOIN product_process_execution execution ON execution.id = task.product_process_execution_id \
+                         WHERE task.repo_id = $1 AND execution.idempotency_key LIKE 'git-discovery-%'))",
         ).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
         let (unresolved_status, unresolved_body) = post_json_as(&app, Some(&auth), &endpoint, unresolved_request).await;
         assert_eq!(unresolved_status, StatusCode::CREATED, "a current-profile Git binding must resolve on a new Start: {unresolved_body}");
@@ -390,7 +395,10 @@ use super::*;
         assert_eq!(unresolved_body["resolved_skillsets"][0]["version"], 1);
         assert_eq!(unresolved_body["resolved_skillsets"][0]["content"]["notes"], "PINNED-DISCOVERY-NOTE-ONE");
         assert_eq!(unresolved_body["resolved_skillsets"][0]["content_hash"].as_str().unwrap().len(), 64);
-        let linked_task_id: Uuid = sqlx::query_scalar("SELECT id FROM agent_task WHERE product_process_execution_id = $1")
+        let linked_task_id: Uuid = sqlx::query_scalar(
+            "SELECT phase.agent_task_id FROM product_process_phase_invocation phase
+              WHERE phase.execution_id = $1 AND phase.phase = 'main' ORDER BY phase.attempt_number LIMIT 1",
+        )
             .bind(Uuid::parse_str(unresolved_body["id"].as_str().unwrap()).unwrap())
             .fetch_one(&state.db_pool).await.unwrap();
         let (_, linked_task) = get_json_as(&app, Some(&auth), &format!("/repos/{}/tasks/{linked_task_id}", repo_id.as_uuid())).await;
@@ -402,7 +410,11 @@ use super::*;
         )
             .bind(Uuid::parse_str(source_session["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
         assert_eq!((source_session_events, source_mode.as_str()), (1, "intent"), "starting Discovery must preserve the original dialogue and its mode");
-        let task_description: String = sqlx::query_scalar("SELECT description FROM agent_task WHERE product_process_execution_id = $1")
+        let task_description: String = sqlx::query_scalar(
+            "SELECT task.description FROM agent_task task
+               JOIN product_process_phase_invocation phase ON phase.agent_task_id = task.id
+              WHERE phase.execution_id = $1 AND phase.phase = 'main' ORDER BY phase.attempt_number LIMIT 1",
+        )
             .bind(Uuid::parse_str(unresolved_body["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
         assert!(task_description.contains("Investigate the pinned Git specification"));
         assert!(!task_description.contains("Unselected latest message"), "a source message is context, never an implicit task");
@@ -418,6 +430,7 @@ use super::*;
         assert_eq!(retry_status, StatusCode::OK);
         assert_eq!(retry_body["id"], unresolved_body["id"]);
         assert_eq!(retry_body["resolved_skillsets"], unresolved_body["resolved_skillsets"], "idempotent Start returns the original immutable skill content");
+        assert_eq!(retry_body["phase_invocations"], unresolved_body["phase_invocations"], "idempotent Start returns the same durable phase attempts and task links");
         let mut different_source_request = retry_request.clone();
         different_source_request["source_conversation_session_id"] = serde_json::json!(Uuid::new_v4());
         let (different_source_status, _) = post_json_as(&app, Some(&auth), &endpoint, different_source_request).await;
@@ -450,6 +463,78 @@ use super::*;
         assert_eq!(after_update_status, StatusCode::OK);
         assert_eq!(after_update_retry["id"], unresolved_body["id"]);
         assert_eq!(after_update_retry["resolved_profile_version"], 44, "retry must return the original pin without resolving against the newer catalog");
+        let pinned_execution_id = Uuid::parse_str(unresolved_body["id"].as_str().unwrap()).unwrap();
+        let phase_tasks: Vec<(String, Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT phase.phase, phase.agent_task_id, task.repository_change_id, change.kind
+               FROM product_process_phase_invocation phase
+               JOIN agent_task task ON task.id = phase.agent_task_id
+               JOIN repository_change change ON change.id = task.repository_change_id
+              WHERE phase.execution_id = $1 ORDER BY phase.phase_order",
+        ).bind(pinned_execution_id).fetch_all(&state.db_pool).await.unwrap();
+        assert_eq!(phase_tasks.len(), 3, "all pinned phases survive catalogue updates");
+        assert!(phase_tasks.iter().all(|(_, task_id, _, kind)| *task_id != Uuid::nil() && kind == "operations"),
+            "pre-DAG phases use the standing operations trace so the real gateway accepts their Run: {phase_tasks:?}");
+        assert_eq!(unresolved_body["phase_invocations"][2]["resolved_skillsets"][0]["content"]["notes"], "PINNED-DISCOVERY-NOTE-ONE",
+            "after hook retains its immutable exact-version skillset content after the catalogue advances");
+
+        let agent_pat = auth::pat::create_agent(&state.db_pool, "alice", "product-process phase test", None).await.unwrap();
+        let agent_bearer = format!("Bearer {}", agent_pat.token);
+        let mut phase_run_ids = Vec::new();
+        for (phase_name, phase_task_id, phase_change_id, _) in &phase_tasks {
+            let claimed = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "claim_task", serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "task_id": phase_task_id,
+            })).await;
+            assert!(claimed["result"]["structuredContent"]["id"].is_string(), "{phase_name} task should open only after its predecessor: {claimed}");
+            let created = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "create_agent_run", serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "harness": format!("phase-{phase_name}-test"),
+                "agent_task_id": phase_task_id, "repository_change_id": phase_change_id,
+            })).await;
+            let run_id = Uuid::parse_str(created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("create {phase_name} Run failed: {created}"))).unwrap();
+            let running = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "transition_agent_run", serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "running", "summary": format!("{phase_name} phase started"),
+            })).await;
+            assert_eq!(running["result"]["structuredContent"]["status"], "running", "phase Run follows the real lifecycle: {running}");
+            if phase_name == "before" {
+                let premature = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "complete_task", serde_json::json!({
+                    "repo_id": repo_id.as_uuid(), "task_id": phase_task_id,
+                })).await;
+                assert!(premature["error"]["message"].as_str().is_some_and(|message| message.contains("requires a completed Agent Run")),
+                    "a phase task cannot finish while its real Agent Run is still running: {premature}");
+                let still_running: String = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1")
+                    .bind(phase_task_id).fetch_one(&state.db_pool).await.unwrap();
+                assert_eq!(still_running, "in_progress", "rejected completion leaves the phase task claimed");
+            }
+            if phase_name == "main" {
+                let published = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "publish_explore_result", serde_json::json!({
+                    "repo_id": repo_id.as_uuid(), "agent_run_id": run_id,
+                    "answer": "The imported proposal contains the investigated problem statement.", "grounded": true,
+                    "sources": [{"tool":"mcp__semantic_search_files", "kind":"file", "reference":"openspec/changes/git-discovery/proposal.md", "revision":source_sha}],
+                    "tool_calls": [{"round":1, "name":"mcp__semantic_search_files", "arguments":{"query":"problem statement"}, "ok":true, "sources":1}],
+                })).await;
+                assert!(published["result"]["structuredContent"].is_object(), "main phase publishes a real typed Discovery result: {published}");
+                let before_after_completion = state.spec.list_product_process_executions(repo_id, change_id).await.unwrap().into_iter().find(|item| item.id == pinned_execution_id).unwrap();
+                assert_eq!(before_after_completion.current_stage_id, "problem", "main result cannot advance past an unfinished after phase");
+            }
+            let finished = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "transition_agent_run", serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "completed",
+                "summary": format!("{phase_name} phase finished"), "outcome": "verified",
+            })).await;
+            assert_eq!(finished["result"]["structuredContent"]["status"], "completed", "phase Run must finish before its task: {finished}");
+            let completed = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "complete_task", serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "task_id": phase_task_id,
+            })).await;
+            assert!(completed["result"]["structuredContent"]["id"].is_string(), "{phase_name} phase task completes through the normal task lifecycle: {completed}");
+            phase_run_ids.push(run_id);
+        }
+        let completed_phases = state.spec.list_product_process_executions(repo_id, change_id).await.unwrap().into_iter().find(|item| item.id == pinned_execution_id).unwrap();
+        assert_eq!(completed_phases.current_stage_id, "hypothesis", "only successful completion of the pinned after phase advances Discovery");
+        assert!(completed_phases.phase_invocations.iter().all(|phase| phase.status == "succeeded" && phase.agent_run_id.is_some()),
+            "every completed phase keeps its invocation and Run link");
+        assert_eq!(completed_phases.phase_invocations.iter().filter_map(|phase| phase.agent_run_id).collect::<Vec<_>>(), phase_run_ids);
+        assert!(completed_phases.phase_invocations.iter().all(|phase|
+            phase.result.as_ref().is_some_and(|result| result["outcome"] == "verified")),
+            "each phase exposes the actual terminal Agent Run result");
+
         let next_start = mcp_call_tool(&app, &mcp_session, Some(&mcp_bearer), "start_product_process_execution", serde_json::json!({
             "repo_id": repo_id.as_uuid(), "repository_change_id": change_id, "process_slug": "ai-product-lifecycle",
             "idempotency_key": "git-discovery-next-version",
@@ -457,16 +542,58 @@ use super::*;
         })).await;
         assert_eq!(next_start["result"]["structuredContent"]["created"], true, "a new MCP key resolves the catalog again");
         assert_eq!(next_start["result"]["structuredContent"]["execution"]["resolved_profile_version"], 45);
+        let failed_execution_id = Uuid::parse_str(next_start["result"]["structuredContent"]["execution"]["id"].as_str().unwrap()).unwrap();
+        let before_task_id: Uuid = sqlx::query_scalar(
+            "SELECT task.id FROM agent_task task JOIN product_process_phase_invocation phase ON phase.agent_task_id = task.id
+              WHERE phase.execution_id = $1 AND phase.phase = 'before'",
+        ).bind(failed_execution_id).fetch_one(&state.db_pool).await.unwrap();
+        let (claim_status, _) = post_json_as(&app, Some(&auth), &format!("/repos/{}/tasks/{before_task_id}/claim", repo_id.as_uuid()), serde_json::json!({})).await;
+        assert_eq!(claim_status, StatusCode::OK, "the first phase task can be claimed by the normal task lifecycle");
+        let operations_trace: Uuid = sqlx::query_scalar("SELECT repository_change_id FROM agent_task WHERE id = $1")
+            .bind(before_task_id).fetch_one(&state.db_pool).await.unwrap();
+        let failed_run = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "create_agent_run", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "harness": "phase-before-failure-test",
+            "agent_task_id": before_task_id, "repository_change_id": operations_trace,
+        })).await;
+        let failed_run_id = failed_run["result"]["structuredContent"]["id"].as_str()
+            .unwrap_or_else(|| panic!("create failing before Run failed: {failed_run}"));
+        let _ = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "transition_agent_run", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "run_id": failed_run_id, "status": "running", "summary": "before started",
+        })).await;
+        let failed = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "transition_agent_run", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "run_id": failed_run_id, "status": "failed",
+            "summary": "before failed", "outcome": "phase_failed",
+        })).await;
+        assert_eq!(failed["result"]["structuredContent"]["status"], "failed", "a failing hook records the actual Run terminal state: {failed}");
+        let failed_phase: (String, Option<serde_json::Value>) = sqlx::query_as(
+            "SELECT status, result FROM product_process_phase_invocation WHERE agent_run_id = $1",
+        ).bind(Uuid::parse_str(failed_run_id).unwrap()).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(failed_phase.0, "failed", "a failed Agent Run blocks the hook");
+        assert_eq!(failed_phase.1.as_ref().unwrap()["outcome"], "phase_failed", "the failure result remains visible");
+        let running_phase: String = sqlx::query_scalar("SELECT status FROM product_process_phase_invocation WHERE agent_task_id = $1")
+            .bind(before_task_id).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(running_phase, "failed", "phase checkpoint follows the real Agent Run failure");
+        let (cancel_status, _) = post_json_as(&app, Some(&auth), &format!("/repos/{}/tasks/{before_task_id}/cancel", repo_id.as_uuid()), serde_json::json!({})).await;
+        assert_eq!(cancel_status, StatusCode::OK, "a failed before hook is represented by the existing task cancellation path");
+        let (phase_status, blocked_count, current_stage): (String, i64, String) = sqlx::query_as(
+            "SELECT (SELECT status FROM product_process_phase_invocation WHERE agent_task_id = $1),
+                    (SELECT count(*) FROM agent_task WHERE product_process_execution_id = $2 AND status = 'blocked'),
+                    current_stage_id FROM product_process_execution WHERE id = $2",
+        ).bind(before_task_id).bind(failed_execution_id).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(phase_status, "cancelled", "failed before phase checkpoint survives restart");
+        assert_eq!(blocked_count, 2, "main and after phases stay blocked when before fails");
+        assert_eq!(current_stage, "problem", "failed before phase cannot advance the stage");
         let (after_execution, after_task, after_outbox, working_sessions): (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM product_process_execution WHERE repo_id = $1 AND idempotency_key = 'git-discovery-unresolved'), \
                     (SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem'), \
                     (SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND payload->>'task_id' IN \
-                       (SELECT id::text FROM agent_task WHERE repo_id = $1 AND title = 'Explore Git Discovery: problem')), \
+                       (SELECT task.id::text FROM agent_task task JOIN product_process_execution execution ON execution.id = task.product_process_execution_id \
+                         WHERE task.repo_id = $1 AND execution.idempotency_key LIKE 'git-discovery-%')), \
                     (SELECT count(*) FROM conversation_session WHERE repo_id = $1 AND client_key = $2)",
         ).bind(repo_id.as_uuid()).bind(format!("{change_id}:ai-product-lifecycle:git-discovery-unresolved"))
             .fetch_one(&state.db_pool).await.unwrap();
-        assert_eq!((after_execution, after_task, after_outbox), (before_execution + 1, before_task + 2, before_outbox + 2),
-            "the first Start and the later new-key Start must each create one execution, Explore task, and outbox event");
+        assert_eq!((after_execution, after_task, after_outbox), (before_execution + 1, before_task + 2, before_outbox + 12),
+            "two new-key starts create three phase tasks each; claim, cancel and unblocked phase events are durable");
         assert_eq!(working_sessions, 1, "REST and MCP retries must reuse the one transactionally prepared Explore session");
 
         std::fs::write(work.path().join("openspec/processes/ai-product-lifecycle.yaml"), &pinned_process).unwrap();
@@ -499,8 +626,14 @@ use super::*;
         assert_eq!(retried["id"], started["id"]);
         let task_count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE product_process_execution_id = $1 AND 'explore' = ANY(skill_tags)")
             .bind(Uuid::parse_str(started["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
-        assert_eq!(task_count, 1, "Start retries must dispatch one linked Explore task");
-        let tags: Vec<String> = sqlx::query_scalar("SELECT skill_tags FROM agent_task WHERE product_process_execution_id = $1")
+        assert_eq!(task_count, 3, "Start retries must preserve the ordered before/main/after task chain");
+        let phases: Vec<(String, i32, String)> = sqlx::query_as(
+            "SELECT phase, phase_order, status FROM product_process_phase_invocation
+              WHERE execution_id = $1 ORDER BY phase_order",
+        ).bind(Uuid::parse_str(started["id"].as_str().unwrap()).unwrap()).fetch_all(&state.db_pool).await.unwrap();
+        assert_eq!(phases, vec![("before".into(), 0, "pending".into()), ("main".into(), 1, "pending".into()), ("after".into(), 2, "pending".into())]);
+        assert_eq!(started["phase_invocations"].as_array().unwrap().len(), 3, "REST execution read exposes durable phase pins");
+        let tags: Vec<String> = sqlx::query_scalar("SELECT skill_tags FROM agent_task WHERE product_process_execution_id = $1 AND title = 'Explore Git Discovery: problem'")
             .bind(Uuid::parse_str(started["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
         assert!(tags.contains(&"product-process-profile:openai-compatible-explore-worker@45".to_owned()), "the durable Explore task must carry the resolved current profile pin");
         let outbox_count: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND payload->>'task_id' IN (SELECT id::text FROM agent_task WHERE product_process_execution_id = $1)")
