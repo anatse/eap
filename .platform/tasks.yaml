@@ -3,6 +3,10 @@ tasks:
     type: test
     contexts: [ci/ase/identity]
     command: ["cargo", "test", "--locked", "-p", "spec", "--test", "acceptance_execution_artifacts"]
+  - id: web-product-process-phase-result
+    type: test
+    contexts: [ci/product-process-phase-result]
+    command: ["sh", "-lc", "cd web && npm ci && npx playwright install chromium && npx playwright test e2e/product_process_executions.spec.ts --project=chromium"]
   - id: metadata-test-build
     type: test
     contexts: [ci/review-follow-up]
