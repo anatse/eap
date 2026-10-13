@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Layers } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { useSearchParams } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { type SpecInfo, listProductProcessExecutions } from "@/api";
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
 import { CapabilityCard } from "./CapabilityCard";
 import { SpecChangeHistory, NoSearchMatches } from "./ChangeHistory";
@@ -12,7 +11,7 @@ import { FindingsSection, HealthBanner } from "./SpecHealth";
 import { SpecBreadcrumbs, type ExecutionCrumb } from "./SpecBreadcrumbs";
 import { SpecNavigator } from "./SpecNavigator";
 import { SpecShell } from "./SpecShell";
-import { type SpecFilter, buildCrumbs, buildSpecTree, parseFilter, parseItem } from "./specNav";
+import { type SpecFilter, buildCrumbs, buildSpecTree, parseFilter, parseItem, searchWithItem } from "./specNav";
 import { useChangeDetails, useSpecChanges } from "./useSpecData";
 
 /// The loaded projection: navigator, breadcrumbs and the content pane for the
@@ -60,11 +59,7 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
         (() => {
           const summary = spec.capabilities.find((c) => c.key === item.key);
           if (!summary) {
-            return (
-              <Alert variant="destructive">
-                <AlertDescription>{t("repo_spec_page.nav.unknown_item", { item: item.key })}</AlertDescription>
-              </Alert>
-            );
+            return <NotInProjection text={t("repo_spec_page.nav.unknown_capability", { item: item.key })} />;
           }
           return <CapabilityCard key={summary.key} repoId={repoId} summary={summary} query="" startExpanded />;
         })()}
@@ -73,11 +68,7 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
         if (changes === null && !changesError) return null;
         const change = changeList.find((c) => c.slug === selectedChangeSlug);
         if (!change) {
-          return (
-            <Alert variant="destructive">
-              <AlertDescription>{t("repo_spec_page.nav.unknown_item", { item: selectedChangeSlug })}</AlertDescription>
-            </Alert>
-          );
+          return <NotInProjection text={t("repo_spec_page.nav.unknown_change", { item: selectedChangeSlug })} />;
         }
         if (item.kind === "overview" || item.kind === "capability") return null;
         return (
@@ -93,6 +84,21 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
         );
       })()}
     </SpecShell>
+  );
+}
+
+/// A URL names something the projection does not have (yet): say so plainly and
+/// offer the way back, it is not a failure.
+function NotInProjection({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const [searchParams] = useSearchParams();
+  return (
+    <Card className="flex flex-col gap-2 p-4 text-sm">
+      <p>{text}</p>
+      <Link to={{ search: searchWithItem(searchParams, { kind: "overview" }) }} className="text-primary hover:underline">
+        {t("repo_spec_page.nav.back_to_overview")}
+      </Link>
+    </Card>
   );
 }
 

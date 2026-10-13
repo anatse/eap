@@ -1235,7 +1235,11 @@
       "clear_search": "Очистить поиск",
       "delta": "Требования: {{capability}}",
       "artifact_missing": "Этого артефакта нет в проекции.",
-      "unknown_item": "Нет в проекции: {{item}}",
+      "unknown_capability": "Возможности «{{item}}» пока нет в принятой спецификации.",
+      "unknown_change": "Изменения «{{item}}» нет в истории спецификации.",
+      "back_to_overview": "К обзору",
+      "sections": "Разделы",
+      "read_proposal": "Читать предложение целиком",
       "execution_hint": "Execution продуктового процесса, связанный с этим change'ем"
     }
   },

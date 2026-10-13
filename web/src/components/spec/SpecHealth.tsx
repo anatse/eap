@@ -116,42 +116,46 @@ export function HealthBanner({ spec }: { spec: SpecInfo }) {
         </Alert>
       )}
 
-      <Card className="p-4">
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 px-1 text-xs text-muted-foreground">
+        <div className="flex items-center gap-1.5">
+          <span>{t("repo_spec_page.source_sha")}</span>
+          <span className="font-mono text-foreground" title={spec.source_sha}>
+            {shortSha(spec.source_sha)}
+          </span>
+          {sourceIsGood ? (
+            <Badge variant="outline" className="text-[10px]">
+              {t("repo_spec_page.up_to_date")}
+            </Badge>
+          ) : (
+            <Badge variant="destructive" className="text-[10px]">
+              {t("repo_spec_page.failed_to_parse")}
+            </Badge>
+          )}
+        </div>
+        {!sourceIsGood && (
           <div className="flex items-center gap-1.5">
-            <span className="text-muted-foreground">{t("repo_spec_page.source_sha")}</span>
-            <span className="font-mono" title={spec.source_sha}>
-              {shortSha(spec.source_sha)}
-            </span>
-            {!sourceIsGood && (
-              <Badge variant="destructive" className="text-[10px]">
-                {t("repo_spec_page.failed_to_parse")}
-              </Badge>
-            )}
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-muted-foreground">{t("repo_spec_page.last_good_sha")}</span>
+            <span>{t("repo_spec_page.last_good_sha")}</span>
             {spec.last_good_sha ? (
               <>
-                <span className="font-mono" title={spec.last_good_sha}>
+                <span className="font-mono text-foreground" title={spec.last_good_sha}>
                   {shortSha(spec.last_good_sha)}
                 </span>
-                <Badge variant={sourceIsGood ? "outline" : "secondary"} className="text-[10px]">
-                  {sourceIsGood ? t("repo_spec_page.up_to_date") : t("repo_spec_page.currently_displayed")}
+                <Badge variant="secondary" className="text-[10px]">
+                  {t("repo_spec_page.currently_displayed")}
                 </Badge>
               </>
             ) : (
-              <span className="italic text-muted-foreground">{t("repo_spec_page.never_parsed")}</span>
+              <span className="italic">{t("repo_spec_page.never_parsed")}</span>
             )}
           </div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-muted-foreground">{t("repo_spec_page.scope")}</span>
-            <Badge variant="outline" className="text-[10px]">
-              {spec.scope === "SYSTEM" ? t("repo_spec_page.scope_system") : t("repo_spec_page.scope_repository")}
-            </Badge>
-          </div>
+        )}
+        <div className="flex items-center gap-1.5">
+          <span>{t("repo_spec_page.scope")}</span>
+          <Badge variant="outline" className="text-[10px]">
+            {spec.scope === "SYSTEM" ? t("repo_spec_page.scope_system") : t("repo_spec_page.scope_repository")}
+          </Badge>
         </div>
-      </Card>
+      </div>
     </div>
   );
 }

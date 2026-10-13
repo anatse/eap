@@ -16,6 +16,39 @@ function taskProgressOf(detail: SpecChangeInfo) {
   return { done, progress: getChangeTaskProgress({ task_count: detail.tasks.length, completed_task_count: done }) };
 }
 
+/// What the platform recorded for the change's source commit: shown only when
+/// there is something, an empty "0 actions" box is noise.
+export function AgentActions({ detail, agentActivity }: { detail: SpecChangeInfo; agentActivity: AgentActivityEntry[] }) {
+  const { t } = useTranslation();
+  if (agentActivity.length === 0) return null;
+  return (
+    <div className="rounded-lg border bg-muted/20 p-3">
+      <div className="flex flex-wrap items-center gap-2 font-medium">
+        <Bot className="size-4 text-muted-foreground" />
+        {t("repo_spec_page.agent_traceability")}
+        <Badge variant="outline" className="text-[10px]">{agentActivity.length}</Badge>
+      </div>
+      <p className="mt-1 text-muted-foreground">{t("repo_spec_page.agent_traceability_note")}</p>
+      <ul className="mt-2 flex flex-col gap-1.5">
+        {agentActivity.map((entry) => (
+          <li key={`${entry.action}-${entry.resource_ref}`} className="flex flex-wrap items-center gap-2">
+            <CheckCircle2 className="size-3.5 text-green-700" />
+            <span>{t(`agent_activity_page.actions.${entry.action}.title`, { defaultValue: entry.action })}</span>
+            {entry.outcome && <Badge variant="outline" className="text-[10px]">{entry.outcome}</Badge>}
+            {entry.decision_title && <span className="text-muted-foreground">— {entry.decision_title}</span>}
+            <Link
+              to={`/repos/${detail.source_repo_id}/agent-activity?action=${encodeURIComponent(entry.action)}&resource_ref=${encodeURIComponent(entry.resource_ref)}`}
+              className="text-primary hover:underline"
+            >
+              {t("repo_spec_page.open_in_agent_activity")}
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 export function ChangeSummary({ detail, agentActivity }: { detail: SpecChangeInfo; agentActivity: AgentActivityEntry[] }) {
   const { t } = useTranslation();
   const { done, progress } = taskProgressOf(detail);
@@ -29,33 +62,7 @@ export function ChangeSummary({ detail, agentActivity }: { detail: SpecChangeInf
           {t("repo_spec_page.tasks_progress", { done, total: detail.tasks.length })}
         </span>
       </div>
-
-      <div className="rounded-lg border bg-muted/20 p-3">
-        <div className="flex flex-wrap items-center gap-2 font-medium">
-          <Bot className="size-4 text-muted-foreground" />
-          {t("repo_spec_page.agent_traceability")}
-          <Badge variant="outline" className="text-[10px]">{agentActivity.length}</Badge>
-        </div>
-        <p className="mt-1 text-muted-foreground">{t("repo_spec_page.agent_traceability_note")}</p>
-        {agentActivity.length > 0 ? (
-          <ul className="mt-2 flex flex-col gap-1.5">
-            {agentActivity.map((entry) => (
-              <li key={`${entry.action}-${entry.resource_ref}`} className="flex flex-wrap items-center gap-2">
-                <CheckCircle2 className="size-3.5 text-green-700" />
-                <span>{t(`agent_activity_page.actions.${entry.action}.title`, { defaultValue: entry.action })}</span>
-                {entry.outcome && <Badge variant="outline" className="text-[10px]">{entry.outcome}</Badge>}
-                {entry.decision_title && <span className="text-muted-foreground">— {entry.decision_title}</span>}
-                <Link
-                  to={`/repos/${detail.source_repo_id}/agent-activity?action=${encodeURIComponent(entry.action)}&resource_ref=${encodeURIComponent(entry.resource_ref)}`}
-                  className="text-primary hover:underline"
-                >
-                  {t("repo_spec_page.open_in_agent_activity")}
-                </Link>
-              </li>
-            ))}
-          </ul>
-        ) : <p className="mt-2 text-muted-foreground">{t("repo_spec_page.no_agent_actions")}</p>}
-      </div>
+      <AgentActions detail={detail} agentActivity={agentActivity} />
     </>
   );
 }
