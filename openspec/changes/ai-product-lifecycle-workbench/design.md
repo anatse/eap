@@ -868,7 +868,9 @@ Unknown не запускает новую попытку вслепую. Retry 
 
 Ошибка before блокирует main; ошибка after блокирует succeeded и переход.
 Для human-stage main — durable решение человека, без фиктивного Agent Run;
-after не начинается до принятия решения. Pause/cancel проверяются перед
+main считается успешной только после положительного durable gate decision.
+Поле `stage.agent` задаёт профиль только для before/after hooks; оно не
+создаёт Agent Run для human main. After не начинается до принятия решения. Pause/cancel проверяются перед
 каждым новым dispatch. Stage result не публикуется как успешный до обязательных
 after и проверки выхода. UI/REST/MCP показывают порядок, task/Run, pins,
 попытки, результат и причину остановки каждой фазы.
