@@ -1221,7 +1221,11 @@
       "clear_search": "Clear search",
       "delta": "Requirements: {{capability}}",
       "artifact_missing": "This artifact is not in the projection.",
-      "unknown_item": "Not found in the projection: {{item}}",
+      "unknown_capability": "Not in the accepted specification yet: capability “{{item}}”.",
+      "unknown_change": "Change “{{item}}” is not in the specification history.",
+      "back_to_overview": "Back to overview",
+      "sections": "Sections",
+      "read_proposal": "Read the full proposal",
       "execution_hint": "Product process execution bound to this change"
     }
   },

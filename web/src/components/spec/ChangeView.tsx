@@ -7,7 +7,8 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ChangeDeltas, ChangeProposal, ChangeSummary, ChangeTasks, ChangeWorkspaces } from "./ChangeSections";
+import { ChangeCard } from "./ChangeCard";
+import { ChangeDeltas, ChangeProposal, ChangeTasks } from "./ChangeSections";
 import { relatedAgentActions } from "./taskProgress";
 import { type SpecItem, designFileHref, designFilePath } from "./specNav";
 
@@ -65,10 +66,7 @@ export function ChangeView({
       {detail && (
         <div className="flex flex-col gap-3 text-xs">
           {item.kind === "change" && (
-            <>
-              <ChangeSummary detail={detail} agentActivity={relatedAgentActions(agentActivity, change)} />
-              <ChangeWorkspaces detail={detail} />
-            </>
+            <ChangeCard detail={detail} agentActivity={relatedAgentActions(agentActivity, change)} />
           )}
           {item.kind === "change_artifact" && item.artifact === "design" && <DesignDoc change={change} />}
           {item.kind === "change_artifact" && item.artifact === "proposal" && (detail.proposal ? <ChangeProposal detail={detail} /> : <Missing />)}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, GitCommit, History } from "lucide-react";
+import { ChevronDown, ChevronRight, History } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { type AgentActivityEntry, type SpecChangeInfo, type SpecChangeSummaryInfo, type SpecChangeTasks, getSpecChangeTasks } from "@/api";
@@ -10,7 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ChangeTaskProgressBadge, ChangeTaskProgressIcon } from "./ChangeProgress";
 import { getChangeTaskProgress, relatedAgentActions } from "./taskProgress";
 import { SpecChangeDetail } from "./ChangeSections";
-import { highlightMatches, shortSha } from "./format";
+import { highlightMatches } from "./format";
 import { type SpecFilter, changeMatches, searchWithItem } from "./specNav";
 
 export function NoSearchMatches({ query }: { query: string }) {
@@ -152,28 +152,17 @@ function SpecChangeRow({
 
   return (
     <Card className="p-4">
-      <button type="button" onClick={() => setExpanded((value) => !value)} className="flex w-full flex-wrap items-center gap-2 text-left">
-        {expanded ? <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />}
-        <ChangeTaskProgressIcon progress={taskProgress} />
-        <span className="font-mono text-xs text-muted-foreground">{highlightMatches(change.slug, query)}</span>
-        <span className="font-medium">{highlightMatches(change.title ?? change.slug, query)}</span>
-        <Badge variant={change.archived_at ? "secondary" : "outline"} className="ml-auto text-[10px]">{statusLabel}</Badge>
-        <ChangeTaskProgressBadge progress={taskProgress} />
-        <span className="text-xs text-muted-foreground">{t("repo_spec_page.change_counts", { deltas: change.delta_count, tasks: change.task_count })}</span>
-      </button>
-
-      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 border-t pt-2 text-xs text-muted-foreground">
-        <GitCommit className="size-3.5" />
-        <span>{t("repo_spec_page.source_commit")}</span>
-        <Link to={`/repos/${change.source_repo_id}/commits/${change.created_from_sha}`} className="font-mono text-primary hover:underline">
-          {shortSha(change.created_from_sha)}
-        </Link>
-        <span>·</span>
-        <span>{t("repo_spec_page.agent_actions_count", { count: related.length })}</span>
-        <Link
-          to={{ search: searchWithItem(searchParams, { kind: "change", slug: change.slug }) }}
-          className="ml-auto text-primary hover:underline"
-        >
+      <div className="flex items-center gap-3">
+        <button type="button" onClick={() => setExpanded((value) => !value)} aria-expanded={expanded} className="flex w-full min-w-0 flex-1 flex-wrap items-center gap-2 text-left">
+          {expanded ? <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />}
+          <ChangeTaskProgressIcon progress={taskProgress} />
+          <span className="font-mono text-xs text-muted-foreground">{highlightMatches(change.slug, query)}</span>
+          <span className="font-medium">{highlightMatches(change.title ?? change.slug, query)}</span>
+          <Badge variant={change.archived_at ? "secondary" : "outline"} className="ml-auto text-[10px]">{statusLabel}</Badge>
+          <ChangeTaskProgressBadge progress={taskProgress} />
+          <span className="text-xs text-muted-foreground">{t("repo_spec_page.change_counts", { deltas: change.delta_count, tasks: change.task_count })}</span>
+        </button>
+        <Link to={{ search: searchWithItem(searchParams, { kind: "change", slug: change.slug }) }} className="shrink-0 text-xs text-primary hover:underline">
           {t("repo_spec_page.open_in_navigator")}
         </Link>
       </div>

@@ -175,7 +175,8 @@ export function designFileHref(change: NavChangeSummary): string {
   return `/repos/${change.source_repo_id}/blob/${designFilePath(change)}`;
 }
 
-function changeChildren(change: NavChangeSummary, detail: NavChangeDetail): NavNode[] {
+/// The artifacts of a change that the projection has, as tree nodes: the navigator and the change card list the same ones.
+export function changeChildren(change: Pick<NavChangeSummary, "slug" | "source_repo_id" | "archived_at">, detail: NavChangeDetail): NavNode[] {
   const children: NavNode[] = [];
   if (detail.proposal) {
     children.push({ id: `changes/${change.slug}/proposal`, kind: "artifact", label: "proposal", item: { kind: "change_artifact", slug: change.slug, artifact: "proposal" } });
