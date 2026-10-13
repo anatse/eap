@@ -1,0 +1,223 @@
+// Pure navigation model of the specification page (REQ-SVW-008): which element
+// is selected (the `item` query parameter), the tree built from the projection
+// and the breadcrumb trail. No React here, so `specNav.test.ts` runs the real
+// code under `node --test`.
+
+export type ChangeArtifact = "proposal" | "design" | "tasks";
+
+export type SpecItem =
+  | { kind: "overview" }
+  | { kind: "capability"; key: string }
+  | { kind: "change"; slug: string }
+  | { kind: "change_artifact"; slug: string; artifact: ChangeArtifact }
+  | { kind: "change_delta"; slug: string; capability: string };
+
+/// Parses the `item` query parameter. Anything unrecognised is the overview:
+/// a stale or hand-edited URL must never produce an empty page.
+export function parseItem(raw: string | null): SpecItem {
+  if (!raw) return { kind: "overview" };
+  const parts = raw.split("/");
+  if (parts[0] === "specs" && parts.length === 2 && parts[1]) {
+    return { kind: "capability", key: parts[1] };
+  }
+  if (parts[0] === "changes" && parts[1]) {
+    const slug = parts[1];
+    if (parts.length === 2) return { kind: "change", slug };
+    if (parts.length === 3 && (parts[2] === "proposal" || parts[2] === "design" || parts[2] === "tasks")) {
+      return { kind: "change_artifact", slug, artifact: parts[2] };
+    }
+    if (parts.length === 4 && parts[2] === "specs" && parts[3]) {
+      return { kind: "change_delta", slug, capability: parts[3] };
+    }
+  }
+  return { kind: "overview" };
+}
+
+export function formatItem(item: SpecItem): string | null {
+  switch (item.kind) {
+    case "overview":
+      return null;
+    case "capability":
+      return `specs/${item.key}`;
+    case "change":
+      return `changes/${item.slug}`;
+    case "change_artifact":
+      return `changes/${item.slug}/${item.artifact}`;
+    case "change_delta":
+      return `changes/${item.slug}/specs/${item.capability}`;
+  }
+}
+
+/// The `?…` string for a link to `item`, keeping every other parameter (search,
+/// filters) as it is.
+export function searchWithItem(current: URLSearchParams, item: SpecItem): string {
+  const params = new URLSearchParams(current);
+  const formatted = formatItem(item);
+  if (formatted) params.set("item", formatted);
+  else params.delete("item");
+  const text = params.toString();
+  return text ? `?${text}` : "";
+}
+
+// The slice of the API types the model needs. Structural, so the real
+// `SpecInfo`/`SpecChangeSummaryInfo`/`SpecChangeInfo` satisfy it without a copy.
+export interface NavCapability {
+  key: string;
+  title: string | null;
+}
+export interface NavChangeSummary {
+  source_repo_id: string;
+  slug: string;
+  title: string | null;
+  archived_at: string | null;
+}
+export interface NavChangeDetail {
+  proposal: string | null;
+  deltas: { capability_key: string }[];
+  tasks: unknown[];
+}
+
+export type NavNodeKind = "group" | "capability" | "change" | "artifact" | "delta" | "file";
+
+export interface NavNode {
+  id: string;
+  kind: NavNodeKind;
+  label: string;
+  /// The `item` this node selects. `null` for a pure group and for a node that
+  /// leaves the page (`href`).
+  item: SpecItem | null;
+  /// A node outside the projection: opens the file view of the repository.
+  href?: string;
+  /// A change node's children are known only once its detail is loaded.
+  children?: NavNode[];
+  loadSlug?: string;
+}
+
+export const GROUP_SPECS = "group:specs";
+export const GROUP_CHANGES = "group:changes";
+export const GROUP_ARCHIVE = "group:archive";
+
+/// Path of `design.md`: the projection does not carry it (design.md D5-A), so
+/// the tree links to the file in the repository. An archived change lives under
+/// `openspec/changes/archive/<YYYY-MM-DD>-<slug>/`.
+export function designFilePath(change: NavChangeSummary): string {
+  if (change.archived_at) {
+    return `openspec/changes/archive/${change.archived_at.slice(0, 10)}-${change.slug}/design.md`;
+  }
+  return `openspec/changes/${change.slug}/design.md`;
+}
+
+export function designFileHref(change: NavChangeSummary): string {
+  return `/repos/${change.source_repo_id}/blob/${designFilePath(change)}`;
+}
+
+function changeChildren(change: NavChangeSummary, detail: NavChangeDetail): NavNode[] {
+  const children: NavNode[] = [];
+  if (detail.proposal) {
+    children.push({ id: `changes/${change.slug}/proposal`, kind: "artifact", label: "proposal", item: { kind: "change_artifact", slug: change.slug, artifact: "proposal" } });
+  }
+  children.push({ id: `changes/${change.slug}/design`, kind: "file", label: "design", item: null, href: designFileHref(change) });
+  if (detail.tasks.length > 0) {
+    children.push({ id: `changes/${change.slug}/tasks`, kind: "artifact", label: "tasks", item: { kind: "change_artifact", slug: change.slug, artifact: "tasks" } });
+  }
+  // One node per capability the change's deltas actually touch -- whatever
+  // appears in the projection, not a fixed list.
+  const seen = new Set<string>();
+  for (const delta of detail.deltas) {
+    if (seen.has(delta.capability_key)) continue;
+    seen.add(delta.capability_key);
+    children.push({
+      id: `changes/${change.slug}/specs/${delta.capability_key}`,
+      kind: "delta",
+      label: delta.capability_key,
+      item: { kind: "change_delta", slug: change.slug, capability: delta.capability_key },
+    });
+  }
+  return children;
+}
+
+function changeNode(change: NavChangeSummary, details: ReadonlyMap<string, NavChangeDetail>): NavNode {
+  const detail = details.get(change.slug);
+  return {
+    id: `changes/${change.slug}`,
+    kind: "change",
+    label: change.title ?? change.slug,
+    item: { kind: "change", slug: change.slug },
+    children: detail ? changeChildren(change, detail) : undefined,
+    loadSlug: change.slug,
+  };
+}
+
+export function buildSpecTree(input: {
+  capabilities: readonly NavCapability[];
+  changes: readonly NavChangeSummary[];
+  details: ReadonlyMap<string, NavChangeDetail>;
+}): NavNode[] {
+  const active = input.changes.filter((c) => !c.archived_at);
+  const archived = input.changes.filter((c) => c.archived_at);
+  const groups: NavNode[] = [
+    {
+      id: GROUP_SPECS,
+      kind: "group",
+      label: "specs",
+      item: null,
+      children: input.capabilities.map((c) => ({
+        id: `specs/${c.key}`,
+        kind: "capability" as const,
+        label: c.title ?? c.key,
+        item: { kind: "capability" as const, key: c.key },
+      })),
+    },
+    { id: GROUP_CHANGES, kind: "group", label: "changes", item: null, children: active.map((c) => changeNode(c, input.details)) },
+  ];
+  if (archived.length > 0) {
+    groups.push({ id: GROUP_ARCHIVE, kind: "group", label: "archive", item: null, children: archived.map((c) => changeNode(c, input.details)) });
+  }
+  return groups;
+}
+
+/// Ids of the nodes that must be open for `item` to be visible.
+export function ancestorIds(item: SpecItem, changes: readonly NavChangeSummary[]): string[] {
+  switch (item.kind) {
+    case "overview":
+      return [];
+    case "capability":
+      return [GROUP_SPECS];
+    case "change":
+    case "change_artifact":
+    case "change_delta": {
+      const change = changes.find((c) => c.slug === item.slug);
+      const group = change?.archived_at ? GROUP_ARCHIVE : GROUP_CHANGES;
+      return item.kind === "change" ? [group] : [group, `changes/${item.slug}`];
+    }
+  }
+}
+
+/// A breadcrumb segment: `label` is either a literal (a title, a key) or the
+/// name of a translation key chosen by the caller via `labelKey`.
+export interface Crumb {
+  label?: string;
+  labelKey?: "overview" | "proposal" | "design" | "tasks";
+  item?: SpecItem;
+}
+
+/// The trail below `Репозитории / <repo> / Спецификация`.
+export function buildCrumbs(item: SpecItem, input: { capabilities: readonly NavCapability[]; changes: readonly NavChangeSummary[] }): Crumb[] {
+  switch (item.kind) {
+    case "overview":
+      return [];
+    case "capability": {
+      const cap = input.capabilities.find((c) => c.key === item.key);
+      return [{ label: cap?.title ?? item.key, item }];
+    }
+    case "change":
+    case "change_artifact":
+    case "change_delta": {
+      const change = input.changes.find((c) => c.slug === item.slug);
+      const root: Crumb = { label: change?.title ?? item.slug, item: { kind: "change", slug: item.slug } };
+      if (item.kind === "change") return [root];
+      if (item.kind === "change_artifact") return [root, { labelKey: item.artifact, item }];
+      return [root, { label: item.capability, item }];
+    }
+  }
+}
