@@ -194,6 +194,7 @@ export function RepoChangeViewPage() {
             {phase.resolved_skillsets.length > 0 && <ul className="mt-1 list-disc pl-5 text-xs">{phase.resolved_skillsets.map((skillset) => <li key={`${skillset.entity_id}-${skillset.version}`}>{skillset.skillset}@{skillset.version} · sha256:{skillset.content_hash}</li>)}</ul>}
             <p className="mt-1 break-all text-xs text-muted-foreground">{phase.agent_task_id && <>task <Link className="underline" to={`/repos/${repoId}/agent-activity?task=${encodeURIComponent(phase.agent_task_id)}`}>{phase.agent_task_id}</Link></>}{phase.agent_run_id && <> · Run <Link className="underline" to={`/repos/${repoId}/agent-activity?run=${encodeURIComponent(phase.agent_run_id)}`}>{phase.agent_run_id}</Link></>}</p>
             {phase.reason && <p className="text-xs text-muted-foreground">{phase.reason}</p>}
+            {phase.result !== null && <details className="mt-1"><summary className="cursor-pointer text-xs">Результат фазы</summary><pre className="overflow-x-auto text-xs">{JSON.stringify(phase.result, null, 2)}</pre></details>}
           </section>)}
           {execution.discovery_results.map((result) => <section key={result.id} className="mt-3 rounded border p-3" aria-label={`Discovery ${result.output}`}>
             <div className="flex flex-wrap items-center gap-2"><Badge variant={result.outcome === "negative" ? "destructive" : "secondary"}>Discovery · {result.outcome}</Badge><span>{result.stage_id} · {result.output}</span></div>
