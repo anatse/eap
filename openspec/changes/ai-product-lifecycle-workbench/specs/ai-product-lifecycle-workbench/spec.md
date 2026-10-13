@@ -451,6 +451,8 @@ before/main/after invocation: порядок, попытку, pins, Run/operatio
 незавершённую обязательную фазу.
 
 #### Scenario: Ответственная task и её фазы наблюдаются отдельно
+<!-- acceptance: required -->
+<!-- verify: context=ci/product-process-phase-result; command=playwright-e2e -->
 - **WHEN** before завершён, а after заблокирован ошибкой либо ожиданием решения
 - **THEN** UI/REST/MCP показывают результаты и Run каждой запущенной фазы и причину остановки
 - **AND** состояние общей task не выдаётся за успех посещения
