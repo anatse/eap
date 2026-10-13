@@ -309,9 +309,10 @@ use super::*;
                 "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n",
                 "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n    after_skills:\n      - skillset: git-discovery-notes\n        version: 1\n    agent:\n      profile_id: openai-compatible-explore-worker\n      profile_version: 44\n      backend: kubernetes_job\n",
             );
-        let pinned_process = process.replace(
+        let pinned_process = process.replacen(
             "      profile_id: openai-compatible-explore-worker\n",
             "      profile_id: openai-compatible-explore-worker\n      profile_version: 45\n",
+            1,
         );
         let work = tempfile::tempdir().unwrap();
         let work_path = work.path().to_string_lossy().to_string();
