@@ -988,8 +988,11 @@ use super::*;
 
     #[test]
     fn product_process_review_migration_is_registered() {
-        assert!(test_support::registered_changelog_filenames().iter().any(|name| name == "0181-product-process-review-history.sql"),
+        let migrations = test_support::registered_changelog_filenames();
+        assert!(migrations.iter().any(|name| name == "0181-product-process-review-history.sql"),
             "the production migration path must include review/rework history");
+        assert!(migrations.iter().any(|name| name == "0205-product-process-human-hook-outbox.sql"),
+            "the production migration path must include durable human hook dispatch");
     }
 
     #[tokio::test]
