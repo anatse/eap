@@ -274,6 +274,20 @@ tasks/runs, checks, Dev evidence, человеческие решения и н�
 сохранять предусмотренную семантику завершения без Delivery. Новая схема MUST
 явно отличать исполняемый режим от legacy observation; существующие pinned
 executions MUST NOT получать новый dispatch задним числом.
+Каждый агентский invocation MUST иметь проверенную связь с ответственной
+task и собственным Run. После adoption Delivery MUST использовать существующие
+adopted tasks без изменения identities и лимитов coding DAG. До появления DAG
+Discovery/Propose MUST использовать существующий operations task путь с
+durable связью repo/operations change/execution/visit/task/run и исходной
+сессией, если она есть. Повтор reservation MUST возвращать прежнюю task.
+Произвольная non-adopted task под spec change MUST NOT допускаться к Run или
+записи реализации; phase metadata MUST NOT отменять trace/grant проверку.
+
+#### Scenario: Discovery начинается до продуктового task DAG
+- **WHEN** допустимая Discovery/Propose стадия запускается до появления adopted coding tasks
+- **THEN** controller сохраняет ответственную operations task и проверяемое владение invocation до dispatch
+- **AND** повтор reservation сохраняет task, pins и Run текущей попытки
+- **AND** публикация proposal добавляет связь с продуктовым change без подмены прежнего trace и без прохождения human gate
 
 #### Scenario: Запуск выполняет Discovery агентом контроллера
 - **WHEN** человек запускает валидное определение с агентской входной стадией
@@ -311,6 +325,25 @@ MUST NOT менять закреплённый профиль при replay, res
 пропускаться. Hooks MUST NOT выдавать полномочия либо принимать решение человека.
 У человеческой стадии before готовит материалы, after запускается после
 durable решения человека; само решение не делегируется агенту.
+Порядком фаз MUST владеть существующий controller через существующий
+AgentExecutionAdapter. Платформа MUST хранить отдельные durable invocation
+фазы в `product_process_phase_invocation`: execution/visit, порядок и попытку,
+pins с раскрытым содержимым, ответственную task, собственный Run/operation,
+статус, результат и checkpoint. Start MUST атомарно сохранить план фаз и pins
+до dispatch. Human/deterministic main MUST NOT получать фиктивный Agent Run.
+Task lifecycle MUST отличаться от phase lifecycle: успешный hook MUST NOT
+сам по себе закрывать ответственную task или создавать независимый coding DAG.
+Завершение task MUST проверяться по полному контракту работы и обязательным фазам.
+
+#### Scenario: Завершён before при незавершённой работе
+- **WHEN** before Run успешно завершён, а main и обязательный after ещё не выполнены
+- **THEN** сохраняется результат только before invocation и controller допускает следующую фазу по действующим gates
+- **AND** ответственная task не становится done по одному hook и coding DAG не дублируется
+
+#### Scenario: After человеческой стадии
+- **WHEN** before завершён, но durable решение человека ещё не принято
+- **THEN** main остаётся в ожидании решения и after не отправляется
+- **AND** принятое решение разрешает after, а успешный переход требует его результата и проверки выхода
 
 #### Scenario: Скил после шага выявил неполный результат
 - **WHEN** основной агент вернул результат, но обязательный after скил не подтвердил контракт выхода
@@ -374,6 +407,15 @@ MUST NOT считаться остановкой. Paused/cancelled MUST треб
 поддерживаемой границы/остановки. Неподдерживаемая пауза MUST явно сообщаться;
 новый dispatch блокируется, пока текущий шаг доходит до безопасной границы.
 Execution MUST сохранять результаты и версии после восстановления.
+Recovery/retry MUST опираться на durable checkpoint конкретной фазы:
+completed hooks MUST NOT исполняться снова, pins MUST NOT разрешаться заново,
+а budget и model-limit ожидание MUST сохраняться. Pause/cancel MUST запрещать
+dispatch каждой новой фазы, включая after, по существующим правилам остановки.
+
+#### Scenario: Восстановление между before и main
+- **WHEN** completed before сохранён и controller перезапущен до main
+- **THEN** controller восстанавливает следующую допустимую фазу без нового before Run
+- **AND** обновлённый каталог не меняет pins, retry не сбрасывает budget или model-limit ожидание
 
 #### Scenario: Jenkins принял задание, но ответ потерян
 - **WHEN** controller потерял ответ внешнего запуска и затем восстановился
@@ -403,6 +445,15 @@ review/rework и acceptance; отдельно MUST быть доказаны pau
 интерфейсный запуск из Git без предыдущего диалога, выбор не-entry этапа,
 намеренный повтор этапа с выбранными версиями входов и проверку зависимости
 последующих результатов по REQ-PLW-014 и REQ-PLW-015.
+UI/REST/MCP MUST показывать отдельно состояние ответственной task и каждой
+before/main/after invocation: порядок, попытку, pins, Run/operation, собственный
+результат, checkpoint и blocker. Done task или зелёный hook MUST NOT скрывать
+незавершённую обязательную фазу.
+
+#### Scenario: Ответственная task и её фазы наблюдаются отдельно
+- **WHEN** before завершён, а after заблокирован ошибкой либо ожиданием решения
+- **THEN** UI/REST/MCP показывают результаты и Run каждой запущенной фазы и причину остановки
+- **AND** состояние общей task не выдаётся за успех посещения
 
 #### Scenario: Job завершён успешно без обязательного evidence
 - **WHEN** Kubernetes или Jenkins сообщает успех, но агент не предоставил проверенный обязательный выход
@@ -710,6 +761,10 @@ MUST возвращать ту же связанную работу до пов�
 До публикации продуктового change execution MAY относиться к существующему
 operations change; после публикации MUST сохранять разрешимую связь с proposal
 и его change без перезаписи immutable pins и истории.
+Pre-DAG task/Run MUST использовать проверенный operations trace по
+REQ-PLW-009; существующий proposal validator MUST сохраняться.
+Каждый hook MUST сохранять самостоятельный invocation/Run по REQ-PLW-010
+без закрытия ответственной task по одному результату фазы.
 Настроенный запуск через процесс MUST NOT молча откатываться к standalone
 propose при ошибке схемы, skill или dispatch. Прежний standalone путь для
 репозитория без выбранного процесса MUST оставаться совместимым.
