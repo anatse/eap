@@ -6,4 +6,5 @@
         assert_eq!(info.service, "server");
         assert!(!info.version.is_empty());
         assert!(!info.schema_head.is_empty());
+        assert_eq!(info.schema_head, "0204");
     }
