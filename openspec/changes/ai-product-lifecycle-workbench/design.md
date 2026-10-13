@@ -241,10 +241,31 @@ Focused проверка обязана читать реальный докум
 команды человека по D14, не из GET. Входное посещение может быть выбранным
 человеком этапом при выполненных условиях; entry_stage остаётся обычным стартом.
 Reservation сериализуется с pause/cancel и человеческими gates.
-Каждый invocation принадлежит конкретному stage visit и фазе; агентский
-invocation связан с существующей adopted task и Agent Run. Задачи основного
-coding DAG сохраняют свои identities и лимиты; hooks не создают второй
-независимый coding orchestration.
+Каждый invocation принадлежит конкретному stage visit и фазе и связан с
+ответственной task и Agent Run. В Delivery после adoption это существующая
+adopted task; задачи основного coding DAG сохраняют свои identities и лимиты.
+До появления этого DAG Discovery/Propose используют существующую рабочую task
+в operations change, связанную с execution/visit и исходной сессией, если она
+есть. Такая task не изображает adopted coding task: продуктовый change и его
+adoption могут ещё отсутствовать. После публикации связь с proposal/product
+change добавляется без перепривязки прежних Run и immutable входов.
+
+Controller остаётся единственным владельцем порядка before → main → after.
+Каждая агентская фаза имеет собственные invocation, попытки, Run, pins,
+результат и durable checkpoint. Отдельная task на каждый hook не требуется;
+phase status не выводится из статуса общей task. Успех hook сам по себе не
+вызывает complete_task и не завершает ответственную task; её завершение
+проверяется по полному контракту работы после обязательных фаз и выхода.
+D8 не устанавливает одну task на весь процесс и не объединяет coding DAG.
+Hooks не создают второй независимый coding orchestration.
+
+Trace проверяется существующими gateway/controller/grant механизмами.
+Operations-путь допускается только для реально принадлежащей процессу
+pre-DAG работы с подтверждёнными repo/change/execution/visit/task/run;
+произвольная task под spec change не становится допустимой от наличия phase.
+Обычные записи реализации сохраняют требование adopted task. Propose
+публикуется существующим validator; публикация не означает adoption,
+specification_approved или разрешение coding.
 
 Готовность вычисляется по подтверждённым входам закреплённого графа. Успех
 исторического MR, привязанного к change, не завершает новое посещение.
@@ -818,3 +839,36 @@ d6b00c8513ca653d2f7d477ce508a2d2f0401b40 и parse_error:
 не вшивается в Rust. Рабочая привязка отдельного propose публикуется в 4.55.
 После merge необходимо проверить отсутствие parse_error, актуальный last_good_sha
 и повторить штатный adoption. Старые executions сохраняют свои pins.
+
+
+## D23 — durable invocation-фазы (решение пользователя 2026-10-13)
+
+Пользователь выбрал отдельную таблицу с названием без русских букв:
+`product_process_phase_invocation`. После обсуждения D8 принято уточнение
+его границы: сохраняются существующие controller, каталог/resolver,
+AgentExecutionAdapter, tasks, grants и Run; phase lifecycle хранится отдельно
+от task lifecycle. Вариант с независимой очередью coding-задач для hooks
+отклонён: он дублирует orchestration и смешивает завершение hook с работой task.
+
+Строка связывает execution, stage visit, упорядоченную фазу и попытку;
+содержит immutable profile/skillset entity/version/hash и раскрытое содержимое,
+ответственную task, собственный Run/operation, статус, результат и checkpoint.
+Start атомарно сохраняет запланированные фазы и pins до dispatch; task/run/
+operation добавляются до соответствующего submit по D8/D10/D11.
+`product_process_stage_visit` остаётся агрегированной историей стадии.
+Recovery сверяет checkpoint и ту же operation; completed фазы не повторяются.
+Unknown не запускает новую попытку вслепую. Retry создаёт новую попытку только
+по действующим правилам, сохраняя pins, бюджеты и model-limit ожидание.
+
+Ошибка before блокирует main; ошибка after блокирует succeeded и переход.
+Для human-stage main — durable решение человека, без фиктивного Agent Run;
+after не начинается до принятия решения. Pause/cancel проверяются перед
+каждым новым dispatch. Stage result не публикуется как успешный до обязательных
+after и проверки выхода. UI/REST/MCP показывают порядок, task/Run, pins,
+попытки, результат и причину остановки каждой фазы.
+
+Старые schema v1/observation и executions сохраняют историю и прежнюю
+семантику; миграция не создаёт dispatch задним числом. Это поправка постановки
+REQ-PLW-009/010/012/013/024 перед 4.5, не доказательство реализации.
+4.54/4.55/4.56 сохраняют свои границы и зависимости; рабочий propose YAML
+здесь не включается.
