@@ -67,6 +67,10 @@ pub struct FileHit {
     pub score: f32,
 }
 
+/// How many times the window of candidates may grow, relative to the requested page, while copies of
+/// one (repo, path, blob) are dropped from it. Bounds the cost of a query on an index full of copies.
+const MAX_COPY_FACTOR: usize = 64;
+
 struct Fields {
     repo_id: Field,
     path: Field,
@@ -188,7 +192,43 @@ impl FileContentIndex {
     /// them a second time on top of whatever the caller already holds (a
     /// real, measured contributor to the client-reported OOM blocker
     /// investigated in `tasks/impr_and_errors.md`).
-    pub fn index_files(&self, files: Vec<IndexedFile>) -> Result<()> {
+pub fn index_files(&self, files: Vec<IndexedFile>) -> Result<()> {
+        // The same blob of the same path is one document. Every push that touches a file indexes it
+        // again (a new branch is diffed against nothing and indexes the whole tree), and each time
+        // used to add another copy, so a search listed one place of one file many times. A *new*
+        // blob of a path is still a new document: the index keeps historical revisions on purpose.
+        let mut seen = std::collections::HashSet::new();
+        let mut fresh = Vec::with_capacity(files.len());
+        for file in files {
+            if !seen.insert((file.repo_id, file.path.clone(), file.blob_oid.clone())) {
+                continue; // repeated inside this batch
+            }
+            if self.has_blob(file.repo_id, &file.path, &file.blob_oid)? {
+                continue; // already indexed by an earlier call
+            }
+            fresh.push(file);
+        }
+        // Nothing new: no commit and no reader reload either, so a repeated push costs a few lookups.
+        self.add_and_commit(fresh)
+    }
+
+    /// Whether the committed index holds a document for exactly this (repository, path, blob).
+    fn has_blob(&self, repo_id: RepoId, path: &str, blob_oid: &str) -> Result<bool> {
+        let term = |field: Field, value: &str| -> Box<dyn Query> { Box::new(TermQuery::new(Term::from_field_text(field, value), IndexRecordOption::Basic)) };
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, term(self.fields.repo_id, &repo_id.to_string())),
+            (Occur::Must, term(self.fields.path, path)),
+            (Occur::Must, term(self.fields.blob_oid, blob_oid)),
+        ]);
+        let count = self
+            .reader
+            .searcher()
+            .search(&query, &tantivy::collector::Count)
+            .map_err(|e| Error::Other(format!("failed to check whether a blob is already indexed: {e}")))?;
+        Ok(count > 0)
+    }
+
+        fn add_and_commit(&self, files: Vec<IndexedFile>) -> Result<()> {
         if files.is_empty() {
             return Ok(());
         }
@@ -211,6 +251,14 @@ impl FileContentIndex {
         // on disk this avoids the watch's own latency.
         self.reader.reload().map_err(|e| Error::Other(format!("failed to reload the file-content search index reader: {e}")))?;
         Ok(())
+    }
+
+
+    /// What `index_files` did before copies were skipped: used by a test to put copies, as an
+    /// older build left them, into an index.
+    #[cfg(test)]
+    fn add_files_without_check(&self, files: Vec<IndexedFile>) -> Result<()> {
+        self.add_and_commit(files)
     }
 
     /// NF-37: `CommitSearchIndex::delete_repo`'s sibling -- see that
@@ -248,17 +296,35 @@ impl FileContentIndex {
             .map_err(|e| Error::Other(format!("failed to build a snippet generator: {e}")))?;
         snippet_generator.set_max_num_chars(SNIPPET_MAX_CHARS);
 
-        let top_docs = searcher
-            .search(&query, &TopDocs::with_limit(limit).order_by_score())
-            .map_err(|e| Error::Other(format!("search failed: {e}")))?;
+        // An index written by an older build can hold several copies of one (repo, path, blob). They
+        // are listed once, the best-scoring copy first, and they must not eat the page: when copies
+        // are dropped and the index has more documents, a larger window is read until `limit`
+        // distinct files are found or the window reaches its cap.
+        let mut fetch = limit;
+        loop {
+            let top_docs = searcher
+                .search(&query, &TopDocs::with_limit(fetch).order_by_score())
+                .map_err(|e| Error::Other(format!("search failed: {e}")))?;
+            let window_was_full = top_docs.len() == fetch;
 
-        let mut hits = Vec::with_capacity(top_docs.len());
-        for (score, addr) in top_docs {
-            let doc: TantivyDocument = searcher.doc(addr).map_err(|e| Error::Other(format!("failed to fetch a search result document: {e}")))?;
-            let snippet = snippet_generator.snippet_from_doc(&doc);
-            hits.push(self.doc_to_hit(&doc, score, snippet)?);
+            let mut seen = std::collections::HashSet::new();
+            let mut hits = Vec::with_capacity(limit.min(top_docs.len()));
+            for (score, addr) in top_docs {
+                let doc: TantivyDocument = searcher.doc(addr).map_err(|e| Error::Other(format!("failed to fetch a search result document: {e}")))?;
+                let snippet = snippet_generator.snippet_from_doc(&doc);
+                let hit = self.doc_to_hit(&doc, score, snippet)?;
+                if seen.insert((hit.repo_id, hit.path.clone(), hit.blob_oid.clone())) {
+                    hits.push(hit);
+                    if hits.len() == limit {
+                        break;
+                    }
+                }
+            }
+            if hits.len() == limit || !window_was_full || fetch >= limit.saturating_mul(MAX_COPY_FACTOR) {
+                return Ok(hits);
+            }
+            fetch = fetch.saturating_mul(2);
         }
-        Ok(hits)
     }
 
     fn doc_to_hit(&self, doc: &TantivyDocument, score: f32, snippet: tantivy::snippet::Snippet) -> Result<FileHit> {
@@ -458,5 +524,64 @@ mod tests {
                 hit.snippet
             );
         }
+    }
+
+    fn doc_count(index: &FileContentIndex) -> u64 {
+        index.reader.searcher().num_docs()
+    }
+
+    /// Every push that touches a file indexes it again; the same blob of the same path must
+    /// still be one document, or a search lists the same place of the same file many times.
+    #[test]
+    fn the_same_blob_of_a_path_is_indexed_once() {
+        let repo = RepoId::generate();
+        let index = FileContentIndex::create_in_ram();
+        let again = || vec![file(repo, "src/lib.rs", "b1", "fn lifecycle() {}")];
+        index.index_files(again()).unwrap();
+        index.index_files(again()).unwrap();
+        index.index_files(again()).unwrap();
+        assert_eq!(doc_count(&index), 1, "three pushes of one blob make one document");
+        let hits = index.search("lifecycle", None, 10).unwrap();
+        assert_eq!(hits.len(), 1, "one place of one file is listed once, got {hits:?}");
+    }
+
+    #[test]
+    fn the_same_blob_repeated_inside_one_batch_is_indexed_once() {
+        let repo = RepoId::generate();
+        let index = FileContentIndex::create_in_ram();
+        index.index_files(vec![file(repo, "a.rs", "b1", "fn lifecycle() {}"), file(repo, "a.rs", "b1", "fn lifecycle() {}")]).unwrap();
+        assert_eq!(doc_count(&index), 1);
+    }
+
+    /// The index keeps historical revisions on purpose: a new blob of a path is a new document.
+    /// Removing duplicates must not turn into "one document per path".
+    #[test]
+    fn a_new_revision_of_a_path_is_kept_next_to_the_old_one() {
+        let repo = RepoId::generate();
+        let index = FileContentIndex::create_in_ram();
+        index.index_files(vec![file(repo, "a.rs", "old", "fn lifecycle() {}")]).unwrap();
+        index.index_files(vec![file(repo, "a.rs", "new", "fn lifecycle() { changed(); }")]).unwrap();
+        assert_eq!(doc_count(&index), 2);
+        let hits = index.search("lifecycle", None, 10).unwrap();
+        let blobs: std::collections::BTreeSet<_> = hits.iter().map(|h| h.blob_oid.clone()).collect();
+        assert_eq!(blobs, ["new", "old"].map(String::from).into_iter().collect());
+    }
+
+    /// Copies that an earlier build already wrote stay in an existing on-disk index. A search
+    /// must list each (repo, path, blob) once, and the copies must not eat the page: a distinct
+    /// file still shows up within `limit`.
+    #[test]
+    fn copies_already_in_the_index_are_listed_once_and_do_not_push_other_files_out() {
+        let repo = RepoId::generate();
+        let index = FileContentIndex::create_in_ram();
+        let copies: Vec<IndexedFile> = (0..30).map(|_| file(repo, "evidence/manifest.json", "m1", "lifecycle lifecycle lifecycle lifecycle")).collect();
+        index.add_files_without_check(copies).unwrap();
+        index.add_files_without_check(vec![file(repo, "src/other.rs", "o1", "fn lifecycle() {}")]).unwrap();
+        assert_eq!(doc_count(&index), 31, "the fixture holds 30 copies and one other file");
+
+        let hits = index.search("lifecycle", None, 2).unwrap();
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(paths.len(), 2, "two distinct files fit in a page of two, got {paths:?}");
+        assert!(paths.contains(&"evidence/manifest.json") && paths.contains(&"src/other.rs"), "got {paths:?}");
     }
 }
