@@ -4,6 +4,7 @@ CREATE FUNCTION product_process_human_gate_outbox() RETURNS trigger LANGUAGE plp
 DECLARE
     v_execution RECORD;
     v_repo UUID;
+    v_visit_number INTEGER;
 BEGIN
     IF TG_OP = 'UPDATE' AND NEW.state IS NOT DISTINCT FROM OLD.state THEN
         RETURN NEW;
@@ -30,27 +31,36 @@ BEGIN
                   AND stage ? 'agent'
            )
     LOOP
-        UPDATE product_process_stage_visit
-           SET state = 'waiting',
-               reason = reason || '; waiting for pinned after hooks'
-         WHERE id = (
-             SELECT id FROM product_process_stage_visit
-              WHERE execution_id = v_execution.id AND stage_id = 'review'
-                AND source_kind = 'mr_review' AND source_ref = NEW.mr_id::text
-              ORDER BY visit_number DESC, event_number DESC LIMIT 1
-         );
-        INSERT INTO outbox (repo_id, topic, event_key, payload)
-        VALUES (v_repo, 'product-process-human-gate', NEW.id::text,
-                jsonb_build_object('repo_id', v_repo, 'execution_id', v_execution.id,
-                                   'mr_id', NEW.mr_id, 'review_id', NEW.id, 'state', NEW.state));
+        SELECT visit_number INTO v_visit_number FROM product_process_stage_visit
+         WHERE execution_id = v_execution.id AND stage_id = 'review'
+           AND source_kind = 'mr_review' AND source_ref = NEW.mr_id::text
+         ORDER BY visit_number DESC, event_number DESC LIMIT 1;
+        IF v_visit_number IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM product_process_phase_invocation phase
+             WHERE phase.execution_id = v_execution.id AND phase.stage_id = 'review'
+               AND phase.visit_number = v_visit_number AND phase.phase = 'main'
+               AND phase.input->>'review_id' = NEW.id::text
+        ) THEN
+            UPDATE product_process_stage_visit
+               SET state = 'waiting',
+                   reason = reason || '; waiting for pinned after hooks'
+             WHERE execution_id = v_execution.id AND stage_id = 'review'
+               AND visit_number = v_visit_number AND source_kind = 'mr_review'
+               AND source_ref = NEW.mr_id::text;
+            INSERT INTO outbox (repo_id, topic, event_key, payload)
+            VALUES (v_repo, 'product-process-human-gate', NEW.id::text,
+                    jsonb_build_object('repo_id', v_repo, 'execution_id', v_execution.id,
+                                       'mr_id', NEW.mr_id, 'review_id', NEW.id, 'state', NEW.state));
+            PERFORM pg_notify('platform_outbox', v_repo::text);
+        END IF;
     END LOOP;
     RETURN NEW;
 END;
 $$;
 
-CREATE TRIGGER product_process_human_gate_outbox
+CREATE TRIGGER zz_product_process_human_gate_outbox
 AFTER INSERT OR UPDATE OF state ON mr_review
 FOR EACH ROW EXECUTE FUNCTION product_process_human_gate_outbox();
 
---rollback DROP TRIGGER product_process_human_gate_outbox ON mr_review;
+--rollback DROP TRIGGER zz_product_process_human_gate_outbox ON mr_review;
 --rollback DROP FUNCTION product_process_human_gate_outbox();
