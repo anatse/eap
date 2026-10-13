@@ -785,3 +785,36 @@ durable публикация связывает execution с proposal/product ch
 REQ-PLW-022, REQ-PLW-023, REQ-PLW-024 и задачи 4.53–4.55 предъявлены этим дополнением
 для merge/adoption. Решение архитектуры принято; runtime ещё не реализован.
 По стратегии ближайшая приёмка ограничена этим репозиторием и Kubernetes + Dev.
+
+
+## D22 — Explore как часть процесса и продолжение в Propose (указание пользователя 2026-10-13)
+
+Исследовательский Explore может быть рабочей частью Discovery, а по явному
+действию пользователя продолжаться в отдельном propose этапе D21.
+Сохраняется один разрешимый путь execution/visit/session/task/run/result.
+Для standalone Explore человек выбирает процесс и допустимые подтверждённые
+входы; ни последняя реплика, ни successful Run не заменяют validated_hypothesis.
+
+По уже принятому D13/D14 исходная Explore-сессия не перезаписывается:
+Propose получает связанную рабочую сессию и проверяемый контекст исследования.
+Интерфейс показывает это как продолжение одного исследования без ручного
+копирования сообщений или служебных UUID. Смена фазы использует skills/grants
+нового этапа, проверяет revision, gates, pause/cancel и активную работу.
+Точный контракт — REQ-PLW-025; реализация — 4.56 после 4.55.
+
+### Устранение блокера import/adoption
+
+На master c91bc1ec794e9000dbf787566f441f37197b24bc инструмент list_capabilities
+вернул source_sha этого merge, last_good_sha
+d6b00c8513ca653d2f7d477ce508a2d2f0401b40 и parse_error:
+`product-process "ai-product-lifecycle" stage "specification" references unknown skill set "propose"`.
+Это подтверждает ранее названную гипотезу: invented propose@1 из task tag
+не является существующим каталоговым skillset. Parse-all-before-write importer
+сохраняет прежние projections, поэтому adoption не увидел 4.53–4.55.
+
+Невалидная specification.before_skills ссылка удаляется до регистрации настоящей
+каталоговой сущности и реализации agent.skillsets. Это возвращение к валидной
+конфигурации; оно не включает runtime skill и не отменяет D21. Текст skill
+не вшивается в Rust. Рабочая привязка отдельного propose публикуется в 4.55.
+После merge необходимо проверить отсутствие parse_error, актуальный last_good_sha
+и повторить штатный adoption. Старые executions сохраняют свои pins.
