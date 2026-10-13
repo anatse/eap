@@ -172,6 +172,17 @@ test("one filter drives the tree: code, title, status, task progress", () => {
   assert.deepEqual(groupsWithMatches(tree("q=old&status=all")), [GROUP_ARCHIVE]);
 });
 
+test("a change row carries its task progress, as the overview list reads it", () => {
+  const changes = [active, archived, { ...active, slug: "fresh", task_count: 11, completed_task_count: 0 }, { ...active, slug: "bare", task_count: 0, completed_task_count: undefined }, { ...active, slug: "old-server", task_count: 5, completed_task_count: undefined }];
+  const tree = buildSpecTree({ capabilities, changes, details: new Map(), filter: filterOf("status=all") });
+  const progress = (slug: string) => [...(tree.find((n) => n.id === GROUP_CHANGES)?.children ?? []), ...(tree.find((n) => n.id === GROUP_ARCHIVE)?.children ?? [])].find((n) => n.label === slug)?.progress;
+  assert.deepEqual(progress("ai-product-lifecycle-workbench"), { kind: "in_progress", done: 6, total: 39 });
+  assert.deepEqual(progress("old-one"), { kind: "completed", done: 3, total: 3 });
+  assert.deepEqual(progress("fresh"), { kind: "not_started", done: 0, total: 11 });
+  assert.deepEqual(progress("bare"), { kind: "no_tasks", done: 0, total: 0 });
+  assert.equal(progress("old-server")?.kind, "unknown");
+});
+
 test("search matches what a capability row shows, not its hidden suffix", () => {
   const caps = [{ key: "agent-run-journal", title: "agent-run-journal Specification" }, { key: "agent-native-sdd", title: "Agent-native specification development" }];
   const tree = buildSpecTree({ capabilities: caps, changes: [], details: new Map(), filter: filterOf("q=spec") });
