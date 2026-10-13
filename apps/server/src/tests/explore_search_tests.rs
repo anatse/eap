@@ -107,6 +107,12 @@ use super::*;
         let tasks: (i64,) = sqlx::query_as("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title LIKE 'Explore:%'").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
         assert_eq!(tasks.0, 1, "a retried question must not create a second task");
 
+        // A private conversation is not found by another person (REQ-DLG-018); the owner shares it, and then the owner-only rule applies.
+        let (status, hidden) = post_json_as(&app, Some(&carol), &explore_uri, serde_json::json!({ "client_event_id": "q2", "question": "x" })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "another person's private conversation is not found, got {hidden}");
+        let (status, shared) = patch_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{session_id}", repo_id.as_uuid()), serde_json::json!({"visibility": "public"})).await;
+        assert_eq!(status, StatusCode::OK, "{shared}");
+
         // Only the session's own owner may put a task on the queue in its name.
         let (status, denied) = post_json_as(&app, Some(&carol), &explore_uri, serde_json::json!({ "client_event_id": "q2", "question": "x" })).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "a repository member who does not own the conversation must be refused, got {denied}");
@@ -1467,6 +1473,14 @@ use super::*;
         sqlx::query("UPDATE agent_run SET status = 'failed' WHERE id = $1").bind(failed_run).execute(&pool).await.unwrap();
         let (_, list) = get_json_as(&app, Some(&alice), &questions_uri).await;
         assert_eq!(status_of(&list, "q-failed"), "failed", "{list}");
+
+        // A private conversation is not found by another person (REQ-DLG-018) and reveals nothing either.
+        let (code, hidden) = get_json_as(&app, Some(&bob), &questions_uri).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{hidden}");
+        assert!(!hidden.to_string().contains("Where is it?"), "the answer must not carry a question: {hidden}");
+        // The owner shares it; the status is still the owner's.
+        let (code, shared) = patch_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{session_id}", repo_id.as_uuid()), serde_json::json!({"visibility": "public"})).await;
+        assert_eq!(code, StatusCode::OK, "{shared}");
 
         // The status is the owner's: another member of the repository is refused, and it
         // reveals nothing about the session's questions.
