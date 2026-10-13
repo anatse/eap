@@ -436,65 +436,12 @@ impl AgentGateway {
         let claims = self.authenticate(&parts).await?;
         self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_change_trace").await?;
 
-        let change = self
-            .spec
-            .get_change(params.system_id, &params.slug)
+        let source = crate::change_trace::ChangeTraceSource { spec: &self.spec, agent_tasks: self.agent_tasks.as_ref(), authorizer: self.authorizer.as_ref(), db_pool: &self.db_pool };
+        crate::change_trace::read_change_trace(&source, &claims, params.system_id, &params.slug)
             .await
-            .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
-            .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))?;
-        let repository_changes = self
-            .spec
-            .list_repository_changes(params.system_id, &params.slug)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
-
-        let mut repositories = Vec::new();
-        for repository_change in repository_changes {
-            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
-                continue;
-            }
-            let tasks = self
-                .agent_tasks
-                .list_for_repo(repository_change.repo_id, None)
-                .await
-                .map_err(|e| McpError::internal_error(format!("failed to read agent tasks: {e}"), None))?
-                .into_iter()
-                .filter(|task| task.repository_change_id == Some(repository_change.id))
-                .map(AgentTaskOutput::from)
-                .collect();
-            let artifacts: Vec<ChangeTraceArtifactOutput> = sqlx::query_as(
-                "SELECT action, resource_ref, subject, token_kind, created_at, repository_change_id, agent_task_id, commit_sha, merge_request_id \
-                 FROM agent_provenance WHERE repository_change_id = $1 ORDER BY created_at",
-            )
-            .bind(repository_change.id)
-            .fetch_all(&self.db_pool)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to read agent trace artifacts: {e}"), None))?;
-            repositories.push(ChangeTraceRepositoryOutput {
-                repo_id: repository_change.repo_id.as_uuid(),
-                repository_change_id: repository_change.id,
-                status: repository_change.status.as_str().to_string(),
-                tasks,
-                artifacts,
-            });
-        }
-
-        Ok(Json(GetChangeTraceOutput {
-            system_id: params.system_id,
-            slug: change.slug,
-            requirements: change
-                .deltas
-                .into_iter()
-                .map(|delta| SpecChangeDeltaOutput {
-                    capability_key: delta.capability_key,
-                    requirement_key: delta.requirement_key,
-                    operation: format!("{:?}", delta.operation).to_uppercase(),
-                    name: delta.name,
-                    text: delta.text,
-                })
-                .collect(),
-            repositories,
-        }))
+            .map_err(|e| McpError::internal_error(format!("failed to read the change trace: {e}"), None))?
+            .map(Json)
+            .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))
     }
 
     pub(crate) async fn adopt_spec_change_impl(&self, params: AdoptSpecChangeParams, parts: http::request::Parts) -> Result<Json<AdoptSpecChangeOutput>, McpError> {

@@ -146,6 +146,7 @@ GET /ssh-keys -> 401 [text/plain; charset=utf-8] missing Bearer token
 GET /systems/{id}/spec/changes -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /systems/{id}/spec/changes/{slug} -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /systems/{id}/spec/changes/{slug}/tasks -> 404 [text/plain; charset=utf-8] organization <uuid>
+GET /systems/{id}/spec/trace -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /users -> 200 [application/json] {
 PATCH /orgs/{id} -> 404 [text/plain; charset=utf-8] organization <uuid>
 PATCH /repos/{id} -> 404 [text/plain; charset=utf-8] repository <uuid>

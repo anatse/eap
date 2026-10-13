@@ -34,4 +34,5 @@ mod rest_browse_tests;
 mod route_golden_tests;
 mod routes_tests;
 mod spec_task_fields_tests;
+mod spec_trace_tests;
 mod system_repositories_tests;
