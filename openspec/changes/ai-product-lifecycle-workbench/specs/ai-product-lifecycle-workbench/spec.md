@@ -616,3 +616,124 @@ Budget отказ MUST NOT записываться как доказанный 
 - **WHEN** человек меняет параметры deployment и получает другой configuration hash
 - **THEN** новая версия требует нового допуска; прежний успешный результат хранится в истории
 - **AND** отказ бюджета новой проверки не подменяет неполученный результат модели отрицательной оценкой её способностей
+
+
+## ADDED Requirements
+
+Следующие REQ-PLW-022, REQ-PLW-023, REQ-PLW-024 оформляют решение пользователя
+2026-10-13: отдельный propose перед specification. Реализация разрешена после
+merge/adoption дополнения; текст требований не является evidence готовности.
+
+### Requirement: Propose выполняется отдельным этапом процесса
+<!-- id: REQ-PLW-022 -->
+Источник: file:openspec/changes/ai-product-lifecycle-workbench/design.md
+Платформа MUST поддерживать конечный адаптер `propose` для отдельной
+агентской стадии Delivery. Процесс MUST связывать hypothesis, propose,
+specification и task_plan; основной результат propose — `proposal_merge_request`,
+опубликованный существующим proposal validator/harness и связанный с конкретными
+execution/visit/phase/task/run. Успех MUST подтверждаться durable записью публикации
+и разрешимыми MR/commit/proposal ссылками, а не текстом модели или статусом Job.
+Стандартная specification стадия MUST принимать этот результат и сохранять
+существующий `specification_approved` human gate. Публикация MR MUST NOT
+означать утверждение требований, adoption задач или разрешение coding.
+Повтор callback MUST быть идемпотентным; foreign, stale и cancelled callback
+MUST NOT продвигать текущий visit. Before/main/after MUST сохранять D9.
+
+#### Scenario: Публикация предложения ещё не утверждает спецификацию
+- **WHEN** main-фаза propose публикует валидный proposal MR
+- **THEN** результат сохраняет publication/MR/commit и принадлежность текущему visit
+- **AND** specification ожидает durable человеческого согласования
+- **AND** task_plan и coding не запускаются до прохождения этого gate
+
+#### Scenario: Завершённый Job без опубликованного предложения
+- **WHEN** propose Run или Job завершён, но validator не сохранил публикацию
+- **THEN** этап не считается успешным и следующий этап не запускается
+- **AND** пользователь видит конкретную причину отсутствующего результата
+
+#### Scenario: Поздний ответ старого посещения
+- **WHEN** новый visit уже заменил старый или execution отменён
+- **THEN** старый callback сохраняет историю своего Run, но не завершает новый visit
+
+### Requirement: Skill основной фазы выбирается и закрепляется процессом
+<!-- id: REQ-PLW-023 -->
+Источник: file:openspec/changes/ai-product-lifecycle-workbench/design.md
+Привязка `agent.skillsets` стадии MUST содержать упорядоченный список
+существующих каталоговых skillsets с явными положительными версиями.
+Она MUST отличаться от самостоятельных `before_skills`/`after_skills`.
+Importer MUST проверять область организации, сущность и доступность указанной
+версии; неизвестная ссылка MUST отклонять новое определение с конкретной
+ошибкой и сохранять последнюю удачную проекцию.
+Основная фаза MUST получить notes/tools раскрытых закреплённых skillsets.
+Invocation MUST сохранять entity/version/hash skillsets вместе с process SHA,
+profile/deployment pins и visit/phase. Созданный Run, recovery и retry MUST
+использовать прежнее содержимое; последняя mutable версия каталога MUST NOT
+подменять pins. Notes MUST попасть в фактический первый model POST.
+Порядок notes MUST быть: deployment notes, затем notes skillsets стадии
+в порядке YAML. Tools MUST ограничиваться grants, профилем и allowlist фазы;
+skillset MUST NOT выдавать новые полномочия.
+Текст named skill MUST храниться в существующем каталоге; его выбор MUST
+работать без пересборки worker. Пустая привязка MUST сохранять прежнее
+поведение. Task skill_tags MUST NOT считаться каталоговыми сущностями.
+
+#### Scenario: Skill этапа доходит до модели
+- **WHEN** процесс выбирает существующий skillset с уникальными notes и запускает propose
+- **THEN** реальный worker отправляет эти notes в первом запросе модели
+- **AND** журнал и invocation показывают process SHA и закреплённую версию skillset
+- **AND** Rust prompt не содержит встроенного текста этого named skill
+
+#### Scenario: Изменение каталога не меняет начатый Run
+- **WHEN** после Start опубликована новая версия skillset, затем Run возобновлён или повторён
+- **THEN** восстановленная цепочка сохраняет прежние notes/version/hash
+- **AND** новое определение с новым явным номером влияет только на новый Start
+
+#### Scenario: Каталоговая ссылка неизвестна
+- **WHEN** YAML ссылается на отсутствующий slug/version или чужую организацию
+- **THEN** importer отказывает и показывает конкретную ссылку
+- **AND** старая проекция и текущие executions не изменяются
+
+#### Scenario: Конфигурация skill не расширяет доступ
+- **WHEN** skillset содержит tools вне grants/profile/phase allowlist
+- **THEN** эти tools не предлагаются модели и их вызов не получает разрешения
+
+### Requirement: Команда propose из диалога использует выбранный процесс
+<!-- id: REQ-PLW-024 -->
+Источник: file:openspec/changes/ai-product-lifecycle-workbench/design.md
+При явном запуске propose через процесс платформа MUST связать исходный
+диалог, выбранное определение, допустимый propose visit, рабочую сессию,
+задачу и Run до dispatch. Исходный диалог MUST сохраняться по D13/D14.
+Обязательные входы, права, expected_revision и gates MUST проверяться;
+последняя реплика MUST NOT автоматически считаться validated_hypothesis.
+При единственном доступном выбранном определении MAY использоваться
+подтверждённый выбор текущего UI; несколько вариантов MUST требовать выбора,
+а не произвольного первого процесса. Duplicate client_event_id/idempotency key
+MUST возвращать ту же связанную работу до повторного разрешения каталога.
+До публикации продуктового change execution MAY относиться к существующему
+operations change; после публикации MUST сохранять разрешимую связь с proposal
+и его change без перезаписи immutable pins и истории.
+Настроенный запуск через процесс MUST NOT молча откатываться к standalone
+propose при ошибке схемы, skill или dispatch. Прежний standalone путь для
+репозитория без выбранного процесса MUST оставаться совместимым.
+Позднейшие ответы человека и MR follow-up MUST адресовать ту же связанную
+сессию и актуальный visit согласно существующему контракту; новая команда
+MUST NOT обходить cancellation, gates, budget или model admission.
+
+#### Scenario: Propose запускается из диалога
+- **WHEN** пользователь выбирает процесс и propose с допустимыми подтверждёнными входами
+- **THEN** команда создаёт execution/visit и связанную рабочую сессию без изменения исходной
+- **AND** существующий controller запускает traced propose Run с skills выбранной стадии
+- **AND** UI/REST/MCP показывают один и тот же след без ручного ввода UUID
+
+#### Scenario: Повтор команды и restart
+- **WHEN** команда повторена после потери ответа либо controller перезапущен
+- **THEN** возвращаются прежние execution/session/task и pins
+- **AND** не создаётся второе invocation или публикация MR
+
+#### Scenario: Недостаточные входы или сломанная конфигурация
+- **WHEN** отсутствует обязательный вход либо настроенный skill/profile недоступен
+- **THEN** команда сообщает блокер до dispatch
+- **AND** не создаёт несвязанную standalone задачу в обход процесса
+
+#### Scenario: Ответ после proposal MR
+- **WHEN** пользователь отвечает в связанной сессии после публикации proposal MR
+- **THEN** существующий механизм follow-up получает ответ с корректной актуальной связью
+- **AND** queued/paused/budget/profile-slot ожидание объясняется штатным статусом

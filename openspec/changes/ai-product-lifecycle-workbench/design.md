@@ -754,6 +754,34 @@ shared breaker/admission/probe и UI; 4.49 — живое controller-driven
 Доказательство: focused red/green на настоящем handler/adapter и capture отправленного запроса; для budget denied — доказанное отсутствие provider POST. Причина невалидного JSON подтверждается отдельно, а не выводится только из малого cap.
 
 
-## D21 — propose в процессе: открытая развилка
+## D21 — отдельный propose перед specification (решение пользователя 2026-10-13)
 
-Пользователь требует выбирать skill для propose в процессе, включая запуск из диалога. Текущие before_skills не доставляют notes основной фазе, а request_proposal не выбирает execution/stage. Подробные наблюдения, варианты A/B, схема подключения и приёмка: [проект подключения propose](propose-process-integration.md). Решение о топологии ожидается по REQ-AWA-005; этот раздел не объявляет новый контракт принятым или задачу 4.5 выполненной.
+Пользователь ответил «1» на варианты MR 148f6128-d7f8-48cc-955a-bccd53064972:
+принят A — hypothesis → propose → specification → task_plan.
+Вариант B (агентская main-фаза внутри specification) отклонён:
+отдельный этап явно различает подготовку предложения и человеческое согласование.
+
+Propose — конечный семантический adapter существующего controller; не отдельный
+dispatcher. Результат proposal_merge_request проверяется по durable публикации
+существующего validator. Specification принимает этот результат, сохраняет
+specification_approved gate и не запускает task_plan/coding по одному MR.
+
+Основной skill выбирается в agent.skillsets: упорядоченные точные версии
+существующего каталога. Before/after сохраняют семантику самостоятельных hooks D9.
+Общий resolver фиксирует содержимое и entity/version/hash в invocation; первый
+POST worker получает deployment notes, затем stage notes в порядке YAML.
+Grants/profile/phase ограничивают tools. Restart/retry сохраняют pins/checkpoint.
+Named skill не вшивается в Rust; обновление выбора не требует нового образа.
+
+Запуск из диалога использует выбранный процесс и проверенные входы D13/D14.
+До появления продуктового change допускается существующий operations change;
+durable публикация связывает execution с proposal/product change, сохраняя историю.
+Невалидные inputs/configuration не вызывают silent standalone fallback.
+Рабочий YAML обновляется после исполнения и регистрации настоящих каталоговых
+ссылок, включая read-back версии. Старые executions не получают новую стадию.
+
+Подробные основания, схема и условия проверки:
+[подключение propose](propose-process-integration.md).
+REQ-PLW-022, REQ-PLW-023, REQ-PLW-024 и задачи 4.53–4.55 предъявлены этим дополнением
+для merge/adoption. Решение архитектуры принято; runtime ещё не реализован.
+По стратегии ближайшая приёмка ограничена этим репозиторием и Kubernetes + Dev.
