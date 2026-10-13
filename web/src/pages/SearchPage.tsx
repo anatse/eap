@@ -51,9 +51,11 @@ function HighlightedSnippet({ snippet, ranges }: { snippet: string; ranges: [num
 /// but only ever searched commit *messages* (`GET /search/commits`) --
 /// real file-content search (`GET /search/code`) is what actually
 /// closes that gap. Both share one page, one query box, one query
-/// param (`q`), switched by a `type=commits|code` tab (default
-/// `commits`, matching this page's pre-existing behavior for anyone
-/// with an old link/bookmark still around).
+/// param (`q`), switched by a `type=commits|code` tab. The default is
+/// `code`: the page is titled "Code search" and the header link opens it
+/// without a `type`, so a query typed there used to search commit messages
+/// and the file results showed only after a click on the other tab. An old
+/// link with `type=commits` still opens the commits tab.
 /// A real user request ("all long outputs need paging, page by page or a
 /// button"): a plain "Load more" button is the simpler, more correct fit
 /// here specifically -- these results are already sorted by relevance,
@@ -66,7 +68,7 @@ export function SearchPage() {
   const { t, i18n } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
   const q = searchParams.get("q") ?? "";
-  const mode: Mode = searchParams.get("type") === "code" ? "code" : "commits";
+  const mode: Mode = searchParams.get("type") === "commits" ? "commits" : "code";
   const [input, setInput] = useState(q);
   const [commitHits, setCommitHits] = useState<CommitHit[] | null>(null);
   const [fileHits, setFileHits] = useState<FileHit[] | null>(null);
