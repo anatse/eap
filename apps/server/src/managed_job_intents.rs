@@ -1517,6 +1517,17 @@ mod managed_retry_tests {
     use sqlx::PgPool;
 
     async fn fixture(pool: &PgPool) -> (RepoId, Uuid, Uuid) {
+        fixture_for_profile(pool, "test-profile").await
+    }
+
+    /// A profile slug is unique platform-wide in the catalog, so a test that puts its profile into the
+    /// catalog (`pin_profile_provider_limit`) needs a slug of its own, and the runs and the intent of
+    /// its fixture must carry that slug.
+    fn unique_slug(prefix: &str) -> String {
+        format!("{prefix}-{}", &Uuid::new_v4().simple().to_string()[..12])
+    }
+
+    async fn fixture_for_profile(pool: &PgPool, profile: &str) -> (RepoId, Uuid, Uuid) {
         let repo_id = RepoId::generate();
         sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
             .bind(repo_id.as_uuid())
@@ -1539,7 +1550,7 @@ mod managed_retry_tests {
             id: run_id, repo_id, system_id: None, spec_change_id: None,
             agent_task_id: Some(task.id), repository_change_id: None, parent_run_id: None,
             subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(),
-            provider: None, model_id: None, profile_id: Some("test-profile".into()),
+            provider: None, model_id: None, profile_id: Some(profile.to_string()),
             profile_version: Some(1), deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
             model_secret_store: None, model_secret_name: None, model_secret_version: None,
         }).await.unwrap();
@@ -1552,11 +1563,11 @@ mod managed_retry_tests {
             "INSERT INTO managed_job_intent
                 (id, repo_id, task_id, dedup_key, operation_key, profile_id,
                  profile_version, attempt, run_id, state, selection_explanation)
-             VALUES ($1, $2, $3, $4, $5, 'test-profile', 1, 1, $6, 'job_created', '{}')",
+             VALUES ($1, $2, $3, $4, $5, $7, 1, 1, $6, 'job_created', '{}')",
         )
         .bind(intent_id).bind(repo_id.as_uuid()).bind(task.id)
         .bind(format!("retry-dedup-{intent_id}")).bind(format!("retry-op-{intent_id}"))
-        .bind(run_id).execute(pool).await.unwrap();
+        .bind(run_id).bind(profile).execute(pool).await.unwrap();
         (repo_id, intent_id, run_id)
     }
 
@@ -1822,12 +1833,13 @@ mod managed_retry_tests {
     #[tokio::test]
     async fn provider_attempt_limit_stops_after_fifth_failure_without_spending_coding_attempts() {
         let pool = test_support::ephemeral_db_pool().await;
-        let (repo_id, intent_id, mut failed_run) = fixture(&pool).await;
-        pin_profile_provider_limit(&pool, repo_id, "test-profile", 1, Some(5)).await;
-        sqlx::query("UPDATE catalog_entity SET current_version = 2 WHERE org_id = (SELECT org_id FROM repository WHERE id = $1) AND kind = 'profile' AND slug = 'test-profile'")
-            .bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) SELECT id, 2, '{\"max_provider_attempts\":1}'::jsonb, 'test' FROM catalog_entity WHERE org_id = (SELECT org_id FROM repository WHERE id = $1) AND kind = 'profile' AND slug = 'test-profile'")
-            .bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let profile = unique_slug("test-profile");
+        let (repo_id, intent_id, mut failed_run) = fixture_for_profile(&pool, &profile).await;
+        pin_profile_provider_limit(&pool, repo_id, &profile, 1, Some(5)).await;
+        sqlx::query("UPDATE catalog_entity SET current_version = 2 WHERE org_id = (SELECT org_id FROM repository WHERE id = $1) AND kind = 'profile' AND slug = $2")
+            .bind(repo_id.as_uuid()).bind(&profile).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) SELECT id, 2, '{\"max_provider_attempts\":1}'::jsonb, 'test' FROM catalog_entity WHERE org_id = (SELECT org_id FROM repository WHERE id = $1) AND kind = 'profile' AND slug = $2")
+            .bind(repo_id.as_uuid()).bind(&profile).execute(&pool).await.unwrap();
         classify_root(&pool, failed_run, "provider_unavailable").await;
 
         for count in 1..=5 {
@@ -1850,11 +1862,13 @@ mod managed_retry_tests {
     #[tokio::test]
     async fn escalation_profile_with_lower_provider_limit_reserves_no_extra_run() {
         let pool = test_support::ephemeral_db_pool().await;
-        let (repo_id, intent_id, root_run) = fixture(&pool).await;
-        pin_profile_provider_limit(&pool, repo_id, "test-profile", 1, Some(5)).await;
-        pin_profile_provider_limit(&pool, repo_id, "profile-b", 7, Some(1)).await;
+        let profile = unique_slug("test-profile");
+        let escalation_profile = unique_slug("profile-b");
+        let (repo_id, intent_id, root_run) = fixture_for_profile(&pool, &profile).await;
+        pin_profile_provider_limit(&pool, repo_id, &profile, 1, Some(5)).await;
+        pin_profile_provider_limit(&pool, repo_id, &escalation_profile, 7, Some(1)).await;
         classify_root(&pool, root_run, "provider_unavailable").await;
-        let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 3 };
+        let escalation = RetryEscalationProfile { profile_id: escalation_profile.clone(), profile_version: 7, max_attempts: 3 };
 
         let first = reserve_retry_paused(&pool, repo_id, intent_id, root_run, 1, 1, Some(&escalation), false, 1, 2).await.unwrap().retry.unwrap();
         fail_reserved_child(&pool, repo_id, intent_id, &first, "provider_unavailable").await;
@@ -1870,8 +1884,9 @@ mod managed_retry_tests {
     #[tokio::test]
     async fn deployment_budget_refusal_does_not_spend_provider_attempt_limit() {
         let pool = test_support::ephemeral_db_pool().await;
-        let (repo_id, intent_id, root_run) = fixture(&pool).await;
-        pin_profile_provider_limit(&pool, repo_id, "test-profile", 1, Some(1)).await;
+        let profile = unique_slug("test-profile");
+        let (repo_id, intent_id, root_run) = fixture_for_profile(&pool, &profile).await;
+        pin_profile_provider_limit(&pool, repo_id, &profile, 1, Some(1)).await;
         sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)")
             .bind(root_run).bind(serde_json::json!({"limit_source": "deployment_budget", "retry_after_seconds": 60}))
             .execute(&pool).await.unwrap();
