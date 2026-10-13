@@ -882,7 +882,7 @@ mod tests {
         let state = mvp_test_state(repo_root.path()).await;
         let pool = state.db_pool.clone();
         let repo_id = create_test_repo(&state, &format!("acceptance-gate-{}", Uuid::new_v4().simple())).await;
-        let seed = push_files(&state, repo_id, &[("README.md", "seed\n"), ("openspec/processes/ai-product-lifecycle.yaml", include_str!("../../../openspec/processes/ai-product-lifecycle.yaml"))]).await;
+        let seed = push_files(&state, repo_id, &[("README.md", "seed\n"), ("openspec/processes/ai-product-lifecycle.yaml", &crate::tests::observation_variant_of(include_str!("../../../openspec/processes/ai-product-lifecycle.yaml")))]).await;
         let sha = seed.to_string();
 
         let tree = state.git_backend.write_tree_with_files(repo_id, seed.clone(), &[FileOp::Write { path: "src/lib.rs".to_string(), mode: FileMode::Regular, content: b"pub fn done() {}\n".to_vec() }]).await.unwrap();

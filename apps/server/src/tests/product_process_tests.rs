@@ -6,7 +6,9 @@ use super::*;
         let state = test_state_real_db(repo_root.path()).await;
         let (repo_id, _) = create_test_repo(&state, &format!("product-process-{}", Uuid::new_v4())).await;
         let source_sha = "6371cb19c4c030de2963cd2098f14262b5e67923";
-        let process = include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml");
+        // The tests below build their own bindings on the schema-1 text of the document; the checked-in one is schema 2 now.
+        let process_text = observation_variant_of(include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml"));
+        let process = process_text.as_str();
         let process_v2 = process
             .replacen("schema_version: 1", "schema_version: 2\nexecution_mode: controller_driven", 1)
             .replacen(
@@ -546,7 +548,9 @@ use super::*;
         let repo_root = tempfile::tempdir().unwrap();
         let state = test_state_real_db(repo_root.path()).await;
         let (repo_id, bare_path) = create_test_repo(&state, &format!("product-process-start-{}", Uuid::new_v4())).await;
-        let process = include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml");
+        // The tests below build their own bindings on the schema-1 text of the document; the checked-in one is schema 2 now.
+        let process_text = observation_variant_of(include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml"));
+        let process = process_text.as_str();
         let work = tempfile::tempdir().unwrap();
         let work_path = work.path().to_string_lossy().to_string();
         run_git(&["init", "--initial-branch=main"], &work_path).await;
@@ -772,7 +776,9 @@ use super::*;
         let repo_root = tempfile::tempdir().unwrap();
         let state = test_state_real_db(repo_root.path()).await;
         let (repo_id, bare_path) = create_test_repo(&state, &format!("product-process-delivery-{}", Uuid::new_v4())).await;
-        let process = include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml");
+        // The tests below build their own bindings on the schema-1 text of the document; the checked-in one is schema 2 now.
+        let process_text = observation_variant_of(include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml"));
+        let process = process_text.as_str();
         let work = tempfile::tempdir().unwrap();
         let work_path = work.path().to_string_lossy().to_string();
         run_git(&["init", "--initial-branch=main"], &work_path).await;
@@ -1095,7 +1101,9 @@ use super::*;
         let repo_root = tempfile::tempdir().unwrap();
         let state = test_state_real_db(repo_root.path()).await;
         let (repo_id, bare_path) = create_test_repo(&state, &format!("product-process-discovery-{}", Uuid::new_v4())).await;
-        let process = include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml");
+        // The tests below build their own bindings on the schema-1 text of the document; the checked-in one is schema 2 now.
+        let process_text = observation_variant_of(include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml"));
+        let process = process_text.as_str();
         let work = tempfile::tempdir().unwrap();
         let work_path = work.path().to_string_lossy().to_string();
         run_git(&["init", "--initial-branch=main"], &work_path).await;

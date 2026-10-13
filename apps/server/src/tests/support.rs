@@ -550,3 +550,121 @@ use super::*;
     pub(crate) async fn state_operations_change(state: &AppState, repo: RepoId) -> Uuid {
         state.spec.ensure_operations_change(repo).await.unwrap().id
     }
+
+    /// Puts `repo_id` into a new organization whose agent catalog holds what a product-process document
+    /// names (every `agent.profile_id` of its stages with the versions it pins, every skill set it binds),
+    /// and returns that document with those names made unique to this call. The importer refuses a
+    /// document with agent bindings for a repository without such a catalog, so a test that imports the
+    /// checked-in process needs this. The names come from the document itself, so the helper follows it.
+    ///
+    /// Why the names are renamed: a profile, image or skill set slug is unique platform-wide
+    /// (migration 0161), and the checked-in process names its profile by a fixed slug that other tests
+    /// create themselves. Each test gets its own copy of the document that names its own entities.
+    pub(crate) async fn seed_agent_catalog_for_process(
+        model_catalog: &std::sync::Arc<dyn metadata::ModelCatalogRepository>,
+        pool: &sqlx::PgPool,
+        repo_id: RepoId,
+        process_yaml: &str,
+    ) -> String {
+        use metadata::{CatalogKind, OrganizationRepository as _};
+        let definition: spec::ProductProcessDefinition = serde_yaml::from_str(process_yaml).expect("the process document must parse");
+        // Short: a catalog slug is at most 63 characters and the profile names are long.
+        let suffix = Uuid::new_v4().simple().to_string()[..12].to_string();
+        let org_id = common::OrgId::generate();
+        metadata::PostgresOrganizationRepository::new(pool.clone())
+            .create_organization(org_id, None, "Process catalog", common::OrgSlug::new(format!("process_catalog_{suffix}")).unwrap())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(pool).await.unwrap();
+        let org = org_id.as_uuid();
+
+        // name -> highest version some stage pins
+        let mut profiles: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        let mut skillsets: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        for stage in &definition.stages {
+            if let Some(agent) = &stage.agent {
+                let pinned = profiles.entry(agent.profile_id.clone()).or_insert(1);
+                *pinned = (*pinned).max(agent.profile_version.unwrap_or(1));
+                for binding in &agent.skillsets {
+                    let pinned = skillsets.entry(binding.skillset.clone()).or_insert(1);
+                    *pinned = (*pinned).max(binding.version);
+                }
+            }
+            for binding in stage.before_skills.iter().chain(&stage.after_skills) {
+                let pinned = skillsets.entry(binding.skillset.clone()).or_insert(1);
+                *pinned = (*pinned).max(binding.version);
+            }
+        }
+
+        model_catalog
+            .create(org, CatalogKind::Registry, &format!("process-reg-{suffix}"), &serde_json::json!({"display_name": "R", "url": "http://127.0.0.1:9", "discovery": {}, "enabled": true}), "test")
+            .await
+            .unwrap();
+        model_catalog
+            .create(
+                org,
+                CatalogKind::Image,
+                &format!("process-image-{suffix}"),
+                &serde_json::json!({"display_name": "I", "registry": format!("process-reg-{suffix}"), "reference": format!("127.0.0.1:9/agents/agent@sha256:{}", "ab".repeat(32)), "roles": ["explore"], "stack_tags": [], "tags": []}),
+                "test",
+            )
+            .await
+            .unwrap();
+        let profile_body = serde_json::json!({
+            "ready": true, "capabilities": [], "allowed_tools": [], "isolation": "standard",
+            "image": format!("process-image-{suffix}"), "service_account": "agent", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600
+        });
+        let skillset_body = serde_json::json!({"display_name": "Skill set", "notes": "Notes."});
+
+        let mut document = process_yaml.to_string();
+        for (kind, wanted, body, key) in [(CatalogKind::Profile, profiles, &profile_body, "profile_id: "), (CatalogKind::Skillset, skillsets, &skillset_body, "skillset: ")] {
+            for (name, versions) in wanted {
+                let unique = format!("{name}-{suffix}");
+                let entity = model_catalog.create(org, kind, &unique, body, "test").await.unwrap();
+                for current in 1..versions {
+                    model_catalog.new_version(entity.id, current as i32, body, "test").await.unwrap();
+                }
+                document = document.replace(&format!("{key}{name}\n"), &format!("{key}{unique}\n"));
+            }
+        }
+        // The names in the returned document are the ones that now exist: parse it so a name the
+        // rename did not reach (another spelling in the document) fails here, not as an unknown profile.
+        let renamed: spec::ProductProcessDefinition = serde_yaml::from_str(&document).expect("the renamed document must parse");
+        for stage in &renamed.stages {
+            if let Some(agent) = &stage.agent {
+                assert!(agent.profile_id.ends_with(&suffix), "the profile {:?} of stage {:?} was not renamed", agent.profile_id, stage.id);
+            }
+        }
+        document
+    }
+
+    /// The checked-in product process as the first schema knew it: observation mode, no agent
+    /// binding. A test of what an execution projects (acceptance, delivery stages, a task link)
+    /// needs an execution that can simply be started; the controller-driven schema-2 document starts
+    /// only with a prepared working session and a Git source, which other tests cover. The variant is
+    /// the document itself with those lines taken out (the text and its indentation stay, so a test
+    /// can still add its own bindings by text), and it is parsed here, so a change of the document
+    /// that the filter does not understand fails loudly instead of silently producing another one.
+    pub(crate) fn observation_variant_of(process_yaml: &str) -> String {
+        assert!(process_yaml.contains("schema_version: 2\nexecution_mode: controller_driven\n"), "the checked-in process is no longer a controller-driven schema 2 document: update this helper");
+        let mut kept: Vec<&str> = Vec::new();
+        let mut in_agent = false;
+        for line in process_yaml.lines() {
+            if line == "    agent:" {
+                in_agent = true;
+                continue;
+            }
+            if in_agent && line.starts_with("      ") {
+                continue;
+            }
+            in_agent = false;
+            if line == "execution_mode: controller_driven" {
+                continue;
+            }
+            kept.push(if line == "schema_version: 2" { "schema_version: 1" } else { line });
+        }
+        let text = kept.join("\n") + "\n";
+        let parsed = spec::parse_product_process("ai-product-lifecycle", &text).expect("the observation variant must validate");
+        assert!(parsed.definition.stages.iter().all(|stage| stage.agent.is_none()), "the variant keeps no agent binding");
+        text
+    }
