@@ -1794,9 +1794,10 @@ impl SpecStore {
         }
 
         let (organization_id, catalog) = metadata::agent_catalog::current_dispatch_catalog(&self.db_pool, RepoId::new(repo_id)).await?;
+        let profile_name = &agent.profile_id;
         let selection = metadata::agent_catalog::resolve_current_profile(
-            &catalog, &agent.profile_id, agent.profile_version, RepoId::new(repo_id), organization_id,
-        ).map_err(|error| Error::Conflict(format!("review hook profile {} is unavailable: {error:?}", agent.profile_id)))?;
+            &catalog, profile_name, agent.profile_version, RepoId::new(repo_id), organization_id,
+        ).map_err(|error| Error::Conflict(format!("review hook profile {profile_name} is unavailable: {error:?}")))?;
         let profile_id = selection.profile.id.clone();
         let profile_version = i32::try_from(selection.profile.version)
             .map_err(|_| Error::Conflict("review hook profile version exceeds the database range".into()))?;
