@@ -6,20 +6,12 @@ import { type AgentActivityEntry, type SpecChangeInfo, type SpecChangeSummaryInf
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ChangeTaskProgressBadge, ChangeTaskProgressIcon } from "./ChangeProgress";
 import { getChangeTaskProgress, relatedAgentActions } from "./taskProgress";
 import { SpecChangeDetail } from "./ChangeSections";
 import { highlightMatches, shortSha } from "./format";
-import { searchWithItem } from "./specNav";
-
-const ARCHIVED_FILTERS = ["all", "active", "archived"] as const;
-type ArchivedFilter = (typeof ARCHIVED_FILTERS)[number];
-
-const TASK_STATUS_FILTERS = ["all", "not_started", "in_progress", "completed"] as const;
-type TaskStatusFilter = (typeof TASK_STATUS_FILTERS)[number];
+import { type SpecFilter, changeMatches, searchWithItem } from "./specNav";
 
 export function NoSearchMatches({ query }: { query: string }) {
   const { t } = useTranslation();
@@ -35,18 +27,14 @@ export function NoSearchMatches({ query }: { query: string }) {
 /// of `system_id` is an explicit repository-scoped state rather than a failed
 /// request.
 ///
-/// `query` comes from the page's single search box (already lowercased) and
-/// matches against slug/title only -- the summary fields this list already has
-/// loaded, not a change's full proposal/tasks/deltas text (those load lazily
-/// per row on expand). The two status filters (archived vs. active, task
-/// progress) are plain client-side filters since the whole history arrives in
-/// one call; both live in the URL.
+/// `filter` is the page's one filter (the navigator's bar): the list shows the
+/// same changes the tree does -- code or title, active/archived, task progress.
 export function SpecChangeHistory({
   systemId,
   changes,
   agentActivity,
   error,
-  query,
+  filter,
   details,
   detailErrors,
   loadDetail,
@@ -55,42 +43,15 @@ export function SpecChangeHistory({
   changes: SpecChangeSummaryInfo[] | null;
   agentActivity: AgentActivityEntry[];
   error: string | null;
-  query: string;
+  filter: SpecFilter;
   details: ReadonlyMap<string, SpecChangeInfo>;
   detailErrors: ReadonlyMap<string, string>;
   loadDetail: (slug: string) => void;
 }) {
   const { t } = useTranslation();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const archivedParam = searchParams.get("status");
-  const archivedFilter: ArchivedFilter = (ARCHIVED_FILTERS as readonly string[]).includes(archivedParam ?? "") ? (archivedParam as ArchivedFilter) : "all";
-  const taskStatusParam = searchParams.get("task_status");
-  const taskStatusFilter: TaskStatusFilter = (TASK_STATUS_FILTERS as readonly string[]).includes(taskStatusParam ?? "") ? (taskStatusParam as TaskStatusFilter) : "all";
-
-  function setFilter(name: "status" | "task_status", next: string) {
-    setSearchParams(
-      (prev) => {
-        const params = new URLSearchParams(prev);
-        if (next === "all") params.delete(name);
-        else params.set(name, next);
-        return params;
-      },
-      { replace: true }
-    );
-  }
-
-  const filteredChanges = useMemo(() => {
-    if (!changes) return null;
-    return changes.filter((change) => {
-      if (archivedFilter === "active" && change.archived_at) return false;
-      if (archivedFilter === "archived" && !change.archived_at) return false;
-      if (taskStatusFilter !== "all" && getChangeTaskProgress(change).kind !== taskStatusFilter) return false;
-      if (query && !change.slug.toLowerCase().includes(query) && !(change.title ?? "").toLowerCase().includes(query)) return false;
-      return true;
-    });
-  }, [changes, archivedFilter, taskStatusFilter, query]);
-
-  const filtersActive = archivedFilter !== "all" || taskStatusFilter !== "all" || query.length > 0;
+  const query = filter.query;
+  const filteredChanges = useMemo(() => (changes ? changes.filter((change) => changeMatches(change, filter)) : null), [changes, filter]);
+  const filtersActive = filter.status !== "all" || filter.taskStatus !== "all" || query.length > 0;
 
   return (
     <div className="flex flex-col gap-2">
@@ -99,28 +60,6 @@ export function SpecChangeHistory({
           <History className="size-4 text-muted-foreground" />
           {t("repo_spec_page.change_history")}
         </div>
-        {changes !== null && changes.length > 0 && (
-          <div className="ml-auto flex flex-wrap items-center gap-2">
-            <Tabs value={archivedFilter} onValueChange={(v) => setFilter("status", v)}>
-              <TabsList>
-                <TabsTrigger value="all">{t("repo_spec_page.filter_status_all")}</TabsTrigger>
-                <TabsTrigger value="active">{t("repo_spec_page.active")}</TabsTrigger>
-                <TabsTrigger value="archived">{t("repo_spec_page.archived")}</TabsTrigger>
-              </TabsList>
-            </Tabs>
-            <Select value={taskStatusFilter} onValueChange={(v) => setFilter("task_status", v)}>
-              <SelectTrigger size="sm" className="w-auto text-xs">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">{t("repo_spec_page.filter_task_status_all")}</SelectItem>
-                <SelectItem value="not_started">{t("repo_spec_page.tasks_not_started")}</SelectItem>
-                <SelectItem value="in_progress">{t("repo_spec_page.tasks_in_progress")}</SelectItem>
-                <SelectItem value="completed">{t("repo_spec_page.tasks_completed")}</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-        )}
       </div>
       {!systemId ? (
         <Card className="px-4 py-5 text-sm text-muted-foreground">{t("repo_spec_page.no_system_history")}</Card>

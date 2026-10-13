@@ -1231,6 +1231,9 @@
       "opens_file": "Открыть файл в репозитории",
       "design_missing": "design.md у этого change'а нет.",
       "resize": "Ширина навигатора",
+      "search_placeholder": "Код или название",
+      "clear_search": "Очистить поиск",
+      "delta": "Требования: {{capability}}",
       "artifact_missing": "Этого артефакта нет в проекции.",
       "unknown_item": "Нет в проекции: {{item}}",
       "execution_hint": "Execution продуктового процесса, связанный с этим change'ем"

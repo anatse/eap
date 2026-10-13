@@ -2,6 +2,7 @@ import { Bot, CheckCircle2, GitCommit } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import type { AgentActivityEntry, SpecChangeAdoptedTask, SpecChangeInfo, SpecChangeTasks } from "@/api";
+import { Markdown } from "@/components/Markdown";
 import { Badge } from "@/components/ui/badge";
 import { AdoptedTaskStatusIcon, ChangeTaskProgressIcon } from "./ChangeProgress";
 import { getChangeTaskProgress } from "./taskProgress";
@@ -65,7 +66,9 @@ export function ChangeProposal({ detail }: { detail: SpecChangeInfo }) {
   return (
     <div>
       <div className="mb-1 font-medium">{t("repo_spec_page.proposal")}</div>
-      <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded bg-muted/50 p-2 font-mono text-[11px]">{detail.proposal}</pre>
+      <Markdown className="text-sm" repoId={detail.source_repo_id}>
+        {detail.proposal}
+      </Markdown>
     </div>
   );
 }

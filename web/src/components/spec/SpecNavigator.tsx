@@ -2,20 +2,25 @@ import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
-import { type NavNode, type SpecItem, ancestorIds, formatItem, searchWithItem, type NavChangeSummary } from "./specNav";
+import { highlightMatches } from "./format";
+import { SpecFilterBar } from "./SpecFilterBar";
+import { type NavChangeSummary, type NavNode, type SpecFilter, type SpecItem, ancestorIds, formatItem, groupsWithMatches, searchWithItem } from "./specNav";
 
 /// The left tree of the specification page (REQ-SVW-008). It renders whatever
 /// `buildSpecTree` derived from the projection; it holds no list of artifacts
 /// of its own. A node with a `loadSlug` loads its change's detail on first open
-/// so its children (proposal, tasks, capability deltas) can appear.
+/// so its children (proposal, tasks, capability deltas) can appear. The filter
+/// bar on top narrows this tree and the overview together.
 export function SpecNavigator({
   tree,
+  filter,
   selected,
   changes,
   loadDetail,
   onNavigate,
 }: {
   tree: NavNode[];
+  filter: SpecFilter;
   selected: SpecItem;
   changes: readonly NavChangeSummary[];
   loadDetail: (slug: string) => void;
@@ -36,6 +41,13 @@ export function SpecNavigator({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, changes]);
 
+  // While searching, every group with a match opens, so a hit is never hidden
+  // behind a collapsed group.
+  const matchKey = filter.query ? groupsWithMatches(tree).join(",") : "";
+  useEffect(() => {
+    if (matchKey) setOpen((prev) => new Set([...prev, ...matchKey.split(",")]));
+  }, [matchKey]);
+
   function toggle(node: NavNode) {
     setOpen((prev) => {
       const next = new Set(prev);
@@ -50,6 +62,7 @@ export function SpecNavigator({
 
   function labelOf(node: NavNode): string {
     if (node.kind === "group") return t(`repo_spec_page.nav.group_${node.label}`);
+    if (node.kind === "delta") return t("repo_spec_page.nav.delta", { capability: node.label });
     if (node.kind === "artifact") return t(`repo_spec_page.nav.artifact_${node.label}`);
     return node.label;
   }
@@ -58,7 +71,7 @@ export function SpecNavigator({
     const expandable = node.children !== undefined || node.loadSlug !== undefined;
     const isOpen = open.has(node.id);
     const isSelected = node.item !== null && formatItem(node.item) === selectedId && selectedId !== null;
-    const row = "flex min-h-8 min-w-0 flex-1 items-center gap-1.5 rounded px-1.5 py-1 text-sm hover:bg-muted";
+    const row = "flex min-h-8 min-w-0 flex-1 items-center gap-1.5 rounded px-1.5 py-1 text-sm outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring";
     const text = labelOf(node);
     return (
       <li key={node.id}>
@@ -82,14 +95,25 @@ export function SpecNavigator({
               onClick={onNavigate}
               aria-current={isSelected ? "page" : undefined}
               className={row}
-              title={text}
+              title={node.title ? `${text} — ${node.title}` : text}
             >
-              <span className="truncate">{text}</span>
+              {node.kind === "capability" || node.kind === "change" ? (
+                <span className="flex min-w-0 flex-col leading-tight">
+                  <span className="truncate font-mono text-[13px]">{highlightMatches(text, filter.query)}</span>
+                  {node.title && <span className="truncate text-xs text-muted-foreground">{highlightMatches(node.title, filter.query)}</span>}
+                </span>
+              ) : (
+                <span className="truncate">{text}</span>
+              )}
             </Link>
           ) : (
             <button type="button" onClick={() => toggle(node)} className={`${row} text-left font-medium text-muted-foreground`}>
               <span className="truncate">{text}</span>
-              {node.children && <span className="ml-auto text-[10px]">{node.children.length}</span>}
+              {node.count && (
+                <span className="ml-auto text-[11px] tabular-nums">
+                  {node.count.shown === node.count.total ? node.count.total : `${node.count.shown} / ${node.count.total}`}
+                </span>
+              )}
             </button>
           )}
         </div>
@@ -110,6 +134,7 @@ export function SpecNavigator({
 
   return (
     <nav aria-label={t("repo_spec_page.nav.title")} className="flex flex-col gap-1">
+      <SpecFilterBar filter={filter} />
       <Link
         to={{ search: searchWithItem(searchParams, { kind: "overview" }) }}
         onClick={onNavigate}
