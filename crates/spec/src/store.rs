@@ -1922,6 +1922,51 @@ impl SpecStore {
             tx.commit().await.map_err(|error| Error::Other(format!("failed to finish stale product-process hook: {error}")))?;
             return Ok(true);
         }
+        let process: ProductProcessDefinition = serde_json::from_value(definition)
+            .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
+        if stage_id == "review" && process.stages.iter().any(|stage| stage.id == "review" && stage.adapter == ProductProcessAdapter::Review) {
+            let review_input: Option<serde_json::Value> = sqlx::query_scalar(
+                "SELECT input FROM product_process_phase_invocation
+                  WHERE execution_id = $1 AND stage_id = 'review' AND visit_number = $2 AND phase = 'main'",
+            ).bind(execution_id).bind(visit_number).fetch_optional(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to read durable human review phase: {error}")))?;
+            let review_input = review_input.ok_or_else(|| Error::Conflict("review after phase has no durable human main phase".into()))?;
+            let review_id = review_input.get("review_id").and_then(serde_json::Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or_else(|| Error::Conflict("human main phase has no review id".into()))?;
+            let review_mr_id = review_input.get("mr_id").and_then(serde_json::Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or_else(|| Error::Conflict("human main phase has no merge request id".into()))?;
+            let durable_decision: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM mr_review WHERE id = $1 AND mr_id = $2 AND state = 'approved' AND author_kind = 'human')",
+            ).bind(review_id).bind(review_mr_id).fetch_one(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to verify completed human review: {error}")))?;
+            if !durable_decision {
+                return Err(Error::Conflict("review after phase requires a durable human approval".into()));
+            }
+            let next = process.transitions.iter()
+                .find(|transition| transition.from == "review"
+                    && transition.kind == crate::ProductProcessTransitionKind::Forward
+                    && transition.condition == crate::ProductProcessCondition::ReviewResolved)
+                .and_then(|transition| process.stages.iter().find(|candidate| candidate.id == transition.to))
+                .ok_or_else(|| Error::Conflict("no forward stage is ready after the human review hooks".into()))?;
+            sqlx::query("SELECT record_product_process_stage_visit($1,'review','succeeded','human review and after phases completed','product_process_phase',$2)")
+                .bind(execution_id).bind(task_id.to_string()).execute(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to complete review after hooks: {error}")))?;
+            if next.gate != crate::ProductProcessGate::None {
+                let gate = serde_json::to_value(next.gate).ok().and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "human gate".into());
+                sqlx::query("SELECT record_product_process_stage_visit($1,$2,'waiting',$3,'human_gate',$4)")
+                    .bind(execution_id).bind(&next.id).bind(format!("waiting for required gate: {gate}")).bind(gate)
+                    .execute(&mut *tx).await
+                    .map_err(|error| Error::Other(format!("failed to record the post-review human gate: {error}")))?;
+            }
+            sqlx::query("UPDATE product_process_execution SET current_stage_id = $2, revision = revision + 1 WHERE id = $1")
+                .bind(execution_id).bind(&next.id).execute(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to advance after human review hooks: {error}")))?;
+            tx.commit().await.map_err(|error| Error::Other(format!("failed to commit human review phase completion: {error}")))?;
+            return Ok(true);
+        }
         let result: Option<String> = sqlx::query_scalar(
             "SELECT output FROM product_process_discovery_result
               WHERE execution_id = $1 AND stage_id = $2 AND visit_number = $3",
@@ -1930,8 +1975,6 @@ impl SpecStore {
         let Some(output) = result else {
             return Err(Error::Conflict("after phase completed without a durable Discovery result".into()));
         };
-        let process: ProductProcessDefinition = serde_json::from_value(definition)
-            .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
         let available_outputs: Vec<String> = sqlx::query_scalar(
             "SELECT output FROM product_process_discovery_result WHERE execution_id = $1",
         ).bind(execution_id).fetch_all(&mut *tx).await
