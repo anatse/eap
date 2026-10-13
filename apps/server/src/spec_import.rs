@@ -888,12 +888,15 @@ mod tests {
     #[tokio::test]
     async fn pushing_the_checked_in_product_process_projects_the_real_document() {
         const PROCESS: &str = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
-        let (deps, repo_id, bare_path, work, _pool) = setup().await;
+        let (deps, repo_id, bare_path, work, pool) = setup().await;
+        // The document pins an agent profile; the importer resolves it in the catalog of the repository's organization.
+        let process_doc = crate::tests::seed_agent_catalog_for_process(&deps.model_catalog, &pool, repo_id, PROCESS).await;
+        let process = process_doc.as_str();
         let sha = commit_and_push_files(
             &work,
             &bare_path,
             "main",
-            &[("openspec/processes/ai-product-lifecycle.yaml", Some(PROCESS))],
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(process))],
             "add product process",
         )
         .await;
@@ -903,7 +906,7 @@ mod tests {
 
         let projected = deps.store.get_process_definitions(repo_id).await.unwrap();
         let document = projected.first().expect("the actual Git document must be projected");
-        assert_eq!(document.schema_version, 1);
+        assert_eq!(document.schema_version, 2, "the checked-in document is schema 2, with its agent binding");
         assert_eq!(document.source_sha, sha);
         assert_eq!(document.slug, "ai-product-lifecycle");
         assert_eq!(document.document["stages"].as_array().unwrap().len(), 9);
@@ -1157,26 +1160,28 @@ mod tests {
     #[tokio::test]
     async fn invalid_real_process_variants_record_errors_and_keep_last_good_projection() {
         const PROCESS: &str = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
-        let (deps, repo_id, bare_path, work, _pool) = setup().await;
+        let (deps, repo_id, bare_path, work, pool) = setup().await;
+        let process_doc = crate::tests::seed_agent_catalog_for_process(&deps.model_catalog, &pool, repo_id, PROCESS).await;
+        let process = process_doc.as_str();
         let good_sha = commit_and_push_files(
             &work,
             &bare_path,
             "main",
-            &[("openspec/processes/ai-product-lifecycle.yaml", Some(PROCESS))],
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(process))],
             "add product process",
         )
         .await;
         assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &good_sha)).await, HandlerOutcome::Handled));
 
         let variants = [
-            PROCESS.replacen("role: reader", "role: unknown_role", 1),
-            PROCESS.replacen("gate: specification_approved", "gate: unknown_gate", 1),
-            PROCESS.replacen(
+            process.replacen("role: reader", "role: unknown_role", 1),
+            process.replacen("gate: specification_approved", "gate: unknown_gate", 1),
+            process.replacen(
                 "id: hypothesis_to_specification\n    from: hypothesis\n    to: specification\n    kind: forward\n    condition: always",
                 "id: hypothesis_to_specification\n    from: hypothesis\n    to: problem\n    kind: forward\n    condition: always",
                 1,
             ),
-            PROCESS.replacen(
+            process.replacen(
                 "id: task_plan_to_coding\n    from: task_plan\n    to: coding\n    kind: forward\n    condition: always",
                 "id: task_plan_to_coding\n    from: task_plan\n    to: acceptance\n    kind: forward\n    condition: always",
                 1,
