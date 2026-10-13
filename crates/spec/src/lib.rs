@@ -47,6 +47,9 @@ mod task_result;
 mod proposal_check;
 mod render;
 mod store;
+mod task_line;
+
+pub use task_line::{parse_task_line, TaskFields};
 
 pub use archive::{apply_change_delta, SyncError};
 pub use config::{parse_config, resolve_agreement, resolve_agreement_layered, AgreementChannel, AgreementLayer, AgreementLevel, AgreementProvenance, AvailableArtifactType, ConfigParseError, ResolvedAgreement, ResolvedRule, WorkingAgreementConfig, MAX_CONFIG_BYTES, NO_AGREEMENT_DECLARED};
