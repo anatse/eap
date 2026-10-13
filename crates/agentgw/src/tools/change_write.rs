@@ -658,4 +658,113 @@ impl AgentGateway {
 
         Ok(Json(DeleteBranchOutput { branch: params.branch, deleted_commit: current_target.to_string() }))
     }
+
+    /// Start the process-wide durable dispatcher once per server process.
+    pub fn start_validation_dispatcher(&self) {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let gateway = self.clone();
+        tokio::spawn(async move {
+            let repository = metadata::PostgresValidationExecutionRepository::new(gateway.db_pool.clone());
+            loop {
+                match repository.claim_next(90).await {
+                    Ok(Some(lease)) => {
+                        if let Err(error) = gateway.dispatch_validation_execution(lease).await {
+                            tracing::error!(%error, "durable validation dispatcher attempt failed; lease expiry permits reconciliation");
+                        }
+                    }
+                    Ok(None) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                    Err(error) => {
+                        tracing::error!(%error, "durable validation dispatcher could not claim work");
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    pub(crate) async fn dispatch_validation_execution(
+        &self,
+        lease: metadata::ValidationExecutionLease,
+    ) -> Result<(), McpError> {
+        let manifest = lease.manifest;
+        let get_string = |key: &str| manifest.get(key).and_then(serde_json::Value::as_str)
+            .ok_or_else(|| McpError::internal_error(format!("validation execution manifest has no {key}"), None));
+        let clone_url = get_string("clone_url")?.to_owned();
+        let image = get_string("image")?.to_owned();
+        let sandbox_profile = get_string("sandbox_profile")?.to_owned();
+        let check_context = get_string("check_context")?.to_owned();
+        let runner_name = get_string("runner")?;
+        let commands: Vec<ValidationCommand> = serde_json::from_value(
+            manifest.get("commands").cloned().ok_or_else(|| McpError::internal_error("validation execution manifest has no commands", None))?
+        ).map_err(|error| McpError::internal_error(format!("invalid persisted validation commands: {error}"), None))?;
+        let services: Vec<validation_services::ResolvedValidationService> = serde_json::from_value(
+            manifest.get("services").cloned().ok_or_else(|| McpError::internal_error("validation execution manifest has no services", None))?
+        ).map_err(|error| McpError::internal_error(format!("invalid persisted validation services: {error}"), None))?;
+        let sha = common::Oid::new(lease.implementation_sha.clone())
+            .map_err(|error| McpError::internal_error(format!("invalid persisted validation SHA: {error}"), None))?;
+        let job_pat = auth::pat::create_agent_scoped(
+            &self.db_pool,
+            &lease.subject,
+            "validation dispatcher (ephemeral)",
+            None,
+            auth::pat::AgentScope { repo_ids: Some(vec![lease.repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: None },
+        ).await.map_err(|error| McpError::internal_error(format!("failed to mint dispatcher clone credential: {error}"), None))?;
+        let started_at = chrono::Utc::now();
+        let result = match runner_name {
+            "local" => self.run_validation_job(
+                lease.id, lease.lease_token, &clone_url, &job_pat.token, sha.as_str(), &image, &commands,
+                &sandbox_profile, &services,
+            ).await,
+            "jenkins" => {
+                let Some(config) = jenkins_runner::jenkins_runner_config_from_env() else {
+                    let _ = auth::pat::revoke(&self.db_pool, job_pat.id, &lease.subject).await;
+                    return Err(McpError::internal_error("persisted Jenkins validation has no configured runner", None));
+                };
+                jenkins_runner::run_validation_job_jenkins(
+                    &config, &reqwest::Client::new(), &clone_url, &job_pat.token, sha.as_str(), &image, &commands,
+                ).await
+            }
+            other => {
+                let _ = auth::pat::revoke(&self.db_pool, job_pat.id, &lease.subject).await;
+                return Err(McpError::internal_error(format!("unsupported persisted validation runner {other:?}"), None));
+            }
+        };
+        if let Err(error) = auth::pat::revoke(&self.db_pool, job_pat.id, &lease.subject).await {
+            tracing::warn!(%error, pat_id = %job_pat.id, "failed to revoke dispatcher clone credential");
+        }
+        let output = result.map_err(|error| {
+            tracing::error!(%error, execution_id = %lease.id, "validation execution remains leased for reconciliation");
+            error
+        })?;
+        if runner_name == "jenkins" {
+            let status = if output.succeeded { "succeeded" } else { "failed" };
+            let _ = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone())
+                .finish(lease.id, lease.lease_token, status, &output.logs)
+                .await;
+        }
+        let target_url = validation_target_url(lease.repo_id, &sha);
+        let (status, conclusion) = validation_outcome_to_check(&output.outcome);
+        let mut details = serde_json::json!({
+            "execution_id": lease.id,
+            "outcome": output.outcome,
+            "sandbox_profile": output.sandbox_profile,
+            "logs": output.logs,
+            "implementation_sha": sha.to_string(),
+        });
+        if let Some(acceptance) = manifest.get("acceptance") {
+            details["acceptance"] = acceptance.clone();
+        }
+        if let Err(error) = self.check_runs.upsert_check_run(
+            lease.repo_id, &sha, &check_context, status, Some(conclusion), details, Some(&target_url), &[],
+        ).await {
+            tracing::error!(%error, execution_id = %lease.id, "failed to persist terminal validation Check Run");
+        }
+        persist_validation_task_results(
+            self.check_runs.as_ref(), lease.repo_id, &sha, &clone_url, &commands, &output.logs, started_at, chrono::Utc::now(),
+        ).await;
+        Ok(())
+    }
 }
