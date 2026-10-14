@@ -256,6 +256,7 @@ pub struct DeploymentTokenUsageEvent {
     pub output_tokens: Option<i64>,
     pub is_unknown: bool,
     pub request_state: String,
+    pub request_outcome: String,
     pub reserved_tokens: i64,
     pub estimated_input_tokens: i64,
     pub server_recorded_at: DateTime<Utc>,
@@ -271,6 +272,7 @@ pub struct NewDeploymentTokenUsageEvent {
     pub origin: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    pub request_outcome: String,
 }
 
 #[derive(Debug, Clone)]
