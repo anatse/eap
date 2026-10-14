@@ -1046,6 +1046,22 @@ async fn reserve_retry_paused(
             .bind(serde_json::json!({ "reclassified_from": VERIFIED_NOOP, "reason": "no Check Run the platform recorded shows the task's declared check passing on the attempt's base commit" }))
             .execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     }
+    // A request larger than the whole token limit of its deployment is built again by every attempt, and no window admits
+    // it: the chain stops here, without a try, an escalation or a wait, and says by how much the request is too large.
+    let too_large: Option<serde_json::Value> = sqlx::query_scalar("SELECT data FROM agent_run_failure WHERE run_id = $1 AND class = 'request_too_large'")
+        .bind(expected_run_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    if let Some(data) = too_large {
+        let stopped = match (data.get("needed_tokens").and_then(serde_json::Value::as_u64), data.get("token_limit").and_then(serde_json::Value::as_u64)) {
+            (Some(needed), Some(limit)) => format!("the model request needs {needed} tokens, more than the whole deployment token limit of {limit}; no retry can fit it"),
+            _ => "the model request is larger than the whole deployment token limit; no retry can fit it".to_owned(),
+        };
+        sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = $3, updated_at = now() WHERE id = $1 AND repo_id = $2")
+            .bind(intent_id).bind(repo_id.as_uuid()).bind(&stopped).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        sqlx::query("UPDATE managed_job_retry SET state = 'exhausted', updated_at = now() WHERE intent_id = $1 AND child_run_id = $2")
+            .bind(intent_id).bind(expected_run_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        return Ok(ReserveManagedRetryResponse { decision: "exhausted".into(), retry: None, blocked_task: None });
+    }
     let prior: Option<(i32, i32, String, i32, Uuid)> = sqlx::query_as(
         "SELECT profile_attempt, escalation_level, root_profile_id, root_profile_version, parent_run_id FROM managed_job_retry WHERE intent_id = $1 AND child_run_id = $2"
     ).bind(intent_id).bind(expected_run_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
@@ -2235,6 +2251,31 @@ mod managed_retry_tests {
 
     async fn classify_root(pool: &PgPool, run_id: Uuid, class: &str) {
         PostgresAgentRunRepository::new(pool.clone()).record_failure(run_id, "controller", class, &serde_json::json!({})).await.unwrap();
+    }
+
+    /// REQ-PLW-020: a request larger than the whole token limit of its deployment is built again by every attempt, so the chain
+    /// stops at once -- no try, no escalation -- and the intent says by how much the request is too large.
+    #[tokio::test]
+    async fn a_request_larger_than_the_whole_deployment_limit_stops_the_chain_without_a_retry() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 3 };
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        PostgresAgentRunRepository::new(pool.clone()).record_failure(root_run, "controller", "request_too_large", &serde_json::json!({ "needed_tokens": 16364, "token_limit": 1800 })).await.unwrap();
+        let stopped = reserve_retry_paused(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation), false, 1, 172_800).await.unwrap();
+        assert_eq!(stopped.decision, "exhausted");
+        assert!(stopped.retry.is_none(), "no attempt is reserved for a request that no window admits");
+        let (state, last_error): (String, Option<String>) = sqlx::query_as("SELECT state, last_error FROM managed_job_intent WHERE id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(state, "blocked");
+        let last_error = last_error.unwrap_or_default();
+        assert!(last_error.contains("16364") && last_error.contains("1800"), "the intent names both numbers: {last_error}");
+        let retries: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(retries, 0);
+
+        // The same chain with an ordinary failure still retries, so the stop above is the class and not the fixture.
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        classify_root(&pool, root_run, "test_failed").await;
+        let retried = reserve_retry_paused(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation), false, 1, 172_800).await.unwrap();
+        assert_eq!(retried.decision, "retry_reserved");
     }
 
     /// REQ-ACI-017 / ACI27: two refused plans in a row on the first profile are the weak model's

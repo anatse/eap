@@ -619,6 +619,23 @@ impl std::fmt::Display for DeploymentBudgetUnavailable {
 
 impl std::error::Error for DeploymentBudgetUnavailable {}
 
+/// Admission refused a model request because it needs more tokens than the whole token limit of the deployment
+/// (`token_request_exceeds_budget`). No window ever admits it, so the attempt is not retried.
+#[derive(Debug)]
+pub(super) struct RequestExceedsBudget {
+    pub message: String,
+    pub needed_tokens: Option<u64>,
+    pub token_limit: Option<u64>,
+}
+
+impl std::fmt::Display for RequestExceedsBudget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "model request is larger than the whole deployment token limit (token_request_exceeds_budget): {}", self.message)
+    }
+}
+
+impl std::error::Error for RequestExceedsBudget {}
+
 impl std::fmt::Display for ModelHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "model endpoint returned {}: {}", self.status, self.body)
@@ -677,9 +694,22 @@ fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
     None
 }
 
+/// The attempt asked for more tokens than the whole limit of its deployment: its own class, because waiting does not mend it.
+fn request_too_large(error: &anyhow::Error) -> Option<AttemptFailure> {
+    let refusal = error.chain().find_map(|cause| cause.downcast_ref::<RequestExceedsBudget>())?;
+    Some(AttemptFailure::new(
+        "request_too_large",
+        format!("request_too_large: {}", refusal.message),
+        json!({ "needed_tokens": refusal.needed_tokens, "token_limit": refusal.token_limit, "message": tail(&refusal.message, 500) }),
+    ))
+}
+
 /// The run's error, with the provider's failure made the attempt's own class; an error that already is the attempt's
 /// own failure (a plan that could not be verified, a check that failed) keeps its class.
 fn with_provider_class(error: anyhow::Error, repository_limit: Option<u64>) -> anyhow::Error {
+    if attempt_failure_of(&error).is_none() && let Some(failure) = request_too_large(&error) {
+        return anyhow::Error::new(failure);
+    }
     match provider_unavailable(&error) {
         Some(mut failure) if attempt_failure_of(&error).is_none() => {
             // REQ-ACI-025: the repository's own limit travels with the failure; the platform takes the smaller of it and the profile's.
@@ -1918,6 +1948,15 @@ impl Worker {
             {
                 return Err(anyhow::Error::new(DeploymentBudgetUnavailable {
                     retry_at: value.get("retry_at").and_then(Value::as_str).map(str::to_owned),
+                }));
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(&body)
+                && value.get("code").and_then(Value::as_str) == Some("token_request_exceeds_budget")
+            {
+                return Err(anyhow::Error::new(RequestExceedsBudget {
+                    message: value.get("message").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    needed_tokens: value.get("needed_tokens").and_then(Value::as_u64),
+                    token_limit: value.get("token_limit").and_then(Value::as_u64),
                 }));
             }
             bail!("managed model admission returned {status}: {}", truncate(&body));
@@ -5527,6 +5566,39 @@ mod tests {
         assert_eq!(failure.class, "provider_unavailable");
         assert_eq!(failure.data["limit_source"], "provider_body");
         assert!(failure.data["retry_after_seconds"].as_u64().is_some(), "the reset named in the body is the wait");
+    }
+
+    /// REQ-PLW-020: admission says the request is larger than the whole token limit; the attempt reports the class
+    /// `request_too_large` with both numbers, and that is not a provider failure the chain waits out.
+    #[tokio::test]
+    async fn an_admission_refusal_for_a_request_larger_than_the_limit_is_the_attempts_own_class() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut chunk = [0u8; 65536];
+                let _ = socket.read(&mut chunk).await;
+                let reply = json!({ "code": "token_request_exceeds_budget", "message": "needs 16364 tokens, limit 1800", "retry_at": null, "needed_tokens": 16364, "token_limit": 1800 }).to_string();
+                let response = format!("HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply);
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let workspace = std::env::temp_dir().join(format!("request-too-large-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_talking_to(workspace.clone(), "http://127.0.0.1:1");
+        worker.config.platform_url = url;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        let adapter = super::OpenAiCompatibleAdapter::new(&worker.config).unwrap();
+
+        let error = worker.managed_model_turn_for(&adapter, "coding", None, &[json!({"role": "user", "content": "q"})], &[], None).await.unwrap_err();
+        let error = super::with_provider_class(error, None);
+
+        let failure = attempt_failure_of(&error).expect("the refusal becomes the attempt's own failure");
+        assert_eq!(failure.class, "request_too_large");
+        assert_eq!(failure.data["needed_tokens"], 16364);
+        assert_eq!(failure.data["token_limit"], 1800);
+        assert!(super::provider_unavailable(&error).is_none(), "waiting does not mend it, so it is not a provider failure");
     }
 
     #[test]

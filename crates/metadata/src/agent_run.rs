@@ -169,8 +169,8 @@ pub struct JournalEntryRow {
 
 /// The classes of REQ-ACI-011, the only ones a failure may carry. The database repeats the list in a
 /// `CHECK`, so the two cannot drift apart unnoticed (a test inserts outside the list).
-pub const FAILURE_CLASSES: [&str; 11] = [
-    "no_edit", "invalid_call", "plan_invalid", "compile_error", "test_failed", "stuck", "unclear_task", "task_too_large", "test_not_red", "evidence_invalid", "provider_unavailable",
+pub const FAILURE_CLASSES: [&str; 12] = [
+    "no_edit", "invalid_call", "plan_invalid", "compile_error", "test_failed", "stuck", "unclear_task", "task_too_large", "test_not_red", "evidence_invalid", "provider_unavailable", "request_too_large",
 ];
 
 /// Most bytes of a failure's data; the database bounds it the same way.
