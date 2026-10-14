@@ -855,7 +855,7 @@ use super::*;
         };
         let grant = auth::pat::create_agent_scoped_for_run(&pool, "usage-agent", "usage run", None, scope, run_id).await.unwrap();
         let owner = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", grant.token)));
-        let owner_mcp = owner.clone();
+        let owner_mcp = format!("Bearer {}", grant.token);
         let other = authenticated_as(&pool, "other-agent").await;
         for request_key in ["req-1", "req-2", "req-3"] {
             state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
@@ -893,7 +893,7 @@ use super::*;
         let outcomes: Vec<(String,)> = sqlx::query_as("SELECT request_outcome FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 ORDER BY request_key")
             .bind(deployment_id).fetch_all(&pool).await.unwrap();
         assert_eq!(outcomes, vec![("success".into(),), ("transient_failure".into(),), ("permanent_failure".into(),)]);
-        let (status, _) = post_json_as(&app, Some(&other), &path, serde_json::json!({"request_key":"req-4", "origin":"propose", "input_tokens":1, "output_tokens":1})).await;
+        let (status, _) = post_json_as(&app, Some(&other), &path, serde_json::json!({"request_key":"req-4", "origin":"propose", "input_tokens":1, "output_tokens":1, "request_outcome":"success"})).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "another subject cannot report against this run");
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1")
             .bind(deployment_id).fetch_one(&pool).await.unwrap();

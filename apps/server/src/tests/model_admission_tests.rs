@@ -120,8 +120,8 @@ use super::*;
             ))
             .await?;
         let app = build_app(state);
-        let owner = authenticated_as(&pool, "admission-agent").await;
-        let second_owner = authenticated_as(&pool, "admission-agent-two").await;
+        let owner = run_grant_as(&pool, "admission-agent", run_id).await;
+        let second_owner = run_grant_as(&pool, "admission-agent-two", second_run_id).await;
         let path = format!(
             "/repos/{}/agent-runs/{run_id}/model-requests/admit",
             repo_id.as_uuid()
@@ -250,7 +250,7 @@ use super::*;
             Some(&winner_owner),
             &usage_path,
             serde_json::json!({
-                "request_key":winner_key, "origin":"explore", "input_tokens":5, "output_tokens":10
+                "request_key":winner_key, "origin":"explore", "input_tokens":5, "output_tokens":10, "request_outcome":"success"
             }),
         )
         .await;
@@ -294,7 +294,7 @@ use super::*;
             &app,
             Some(&winner_owner),
             &usage_path,
-            serde_json::json!({"request_key":unknown_key,"origin":"explore","input_tokens":20}),
+            serde_json::json!({"request_key":unknown_key,"origin":"explore","input_tokens":20,"request_outcome":"transient_failure"}),
         )
         .await;
         assert_eq!(
@@ -656,6 +656,7 @@ use super::*;
         })).await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
         let run_id = created["id"].as_str().expect("created Agent Run response has its id").to_owned();
+        let run_agent = run_grant_as(&pool, "admission-key-agent", Uuid::parse_str(&run_id).unwrap()).await;
 
         let issue = |auth: String, repo: RepoId, run: String, dep: String| {
             let app = app.clone();
@@ -674,7 +675,7 @@ use super::*;
         assert!(!refused.to_string().contains(key));
 
         // The real admission route -- the same one 2.1/2.2 put in front of every managed model call.
-        let (status, admitted) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs/{run_id}/model-requests/admit", repo_id.as_uuid()), serde_json::json!({
+        let (status, admitted) = post_json_as(&app, Some(&run_agent), &format!("/repos/{}/agent-runs/{run_id}/model-requests/admit", repo_id.as_uuid()), serde_json::json!({
             "deployment_catalog_entity_id": deployment_entity, "request_key": "admission-key-request-1", "origin": "coding-edit", "estimated_input_tokens": 100,
         })).await;
         assert_eq!(status, StatusCode::CREATED, "{admitted}");
@@ -1078,7 +1079,7 @@ use super::*;
             request_key, origin: "advisor-plan".into(), input_tokens: None, output_tokens: None,
             request_outcome: "transient_failure".into(),
         }).await.unwrap();
-        assert!(created);
+        assert!(!created, "the receipt finalizes the reservation admitted above, it does not add a row");
         assert_eq!(advisor_receipt.request_outcome, "transient_failure");
 
         let (status, first) = take(run.clone(), "plan").await;
@@ -1198,7 +1199,6 @@ use super::*;
             "test-admin",
         ).await?;
         let app = build_app(state.clone());
-        let owner = authenticated_as(&pool, "limit-agent").await;
         for (slug, limit) in [("limit-none", None), ("limit-explicit", Some(77_i64))] {
             let mut body = serde_json::json!({"provider":"limit-provider", "model_id":"test-model", "compatibility_profile":"openai-chat-completions-v1", "capabilities":[], "max_concurrency":1, "enabled":true});
             if let Some(limit) = limit { body["max_output_tokens"] = serde_json::json!(limit); }
@@ -1211,6 +1211,7 @@ use super::*;
                 deployment_catalog_entity_id: Some(deployment.id), deployment_version: Some(1),
                 model_secret_store: Some("platform".into()), model_secret_name: Some("limit-key".into()), model_secret_version: Some(1),
             }).await?;
+            let owner = run_grant_as(&pool, "limit-agent", run_id).await;
             let (status, admitted) = post_json_as(&app, Some(&owner), &format!("/repos/{}/agent-runs/{run_id}/model-requests/admit", repo_id.as_uuid()),
                 serde_json::json!({"request_key":"turn-1", "origin":"coding", "estimated_input_tokens":20})).await;
             assert_eq!(status, StatusCode::CREATED, "{slug}: {admitted}");
@@ -1255,7 +1256,7 @@ use super::*;
             model_secret_store: Some("platform".into()), model_secret_name: Some("fit-key".into()), model_secret_version: Some(1),
         }).await?;
         let app = build_app(state.clone());
-        let owner = authenticated_as(&pool, "fit-agent").await;
+        let owner = run_grant_as(&pool, "fit-agent", run_id).await;
         let admit = format!("/repos/{}/agent-runs/{run_id}/model-requests/admit", repo_id.as_uuid());
         let ledger = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1").bind(deployment.id).fetch_one(&pool).await.unwrap() };
 
@@ -1270,6 +1271,10 @@ use super::*;
         assert_eq!(ledger().await, 0, "an impossible request leaves no reservation behind");
 
         // The window is busy: 700 used. 300 + 500 = 800 fits an empty window, not this one: the ordinary budget denial with its time.
+        state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+            deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: "fit-agent".into(),
+            request_key: "busy".into(), origin: "coding".into(), estimated_input_tokens: 500, max_output_tokens: None,
+        }, None, None).await?.expect("the earlier request was admitted");
         state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: "fit-agent".into(),
             request_key: "busy".into(), origin: "coding".into(), input_tokens: Some(500), output_tokens: Some(200), request_outcome: "success".into(),

@@ -108,6 +108,15 @@ use super::*;
         format!("Basic {basic}")
     }
 
+    /// A grant bound to one Agent Run, the only credential model admission accepts for that run.
+    pub(crate) async fn run_grant_as(pool: &sqlx::PgPool, subject: &str, run_id: uuid::Uuid) -> String {
+        let issued = auth::pat::create_agent_scoped_for_run(pool, subject, "test run grant", None, auth::pat::AgentScope::default(), run_id)
+            .await
+            .expect("failed to mint a test run grant");
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("git:{}", issued.token));
+        format!("Basic {basic}")
+    }
+
     pub(crate) async fn post_json_as(
         app: &Router,
         auth: Option<&str>,
