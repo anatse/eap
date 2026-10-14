@@ -624,6 +624,9 @@ impl AgentGateway {
             return Err(McpError::invalid_request("model receipt requires an active Agent Run", None));
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
+        if claims.agent_scope.agent_run_id != Some(run.id) {
+            return Err(McpError::invalid_request("model receipt requires the active run's grant", None));
+        }
         let deployment_catalog_entity_id = params.deployment_catalog_entity_id.or(run.deployment_catalog_entity_id).ok_or_else(||
             McpError::invalid_request("agent run has no managed model deployment", None))?;
         let (event, created) = self.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
