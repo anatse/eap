@@ -1194,6 +1194,11 @@ pub async fn admit_deployment_model_request(
         }
         Err(error) => return error_response(error),
     };
+    if !matches!(run.status, AgentRunStatus::Created | AgentRunStatus::Running)
+        || claims.agent_scope.agent_run_id != Some(run_id)
+    {
+        return error_response(Error::Forbidden("model admission requires the active run's grant".into()));
+    }
     let Some(deployment_id) = request.deployment_catalog_entity_id.or(run.deployment_catalog_entity_id) else {
         return error_response(Error::InvalidInput(
             "agent run has no managed model deployment".into(),
