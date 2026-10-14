@@ -1,6 +1,6 @@
 --liquibase formatted sql
 
---changeset ai-author:0206-managed-model-request-outcomes
+--changeset ai-author:0206-managed-model-request-outcomes splitStatements:false
 ALTER TABLE deployment_token_usage_event
     ADD COLUMN request_outcome TEXT NOT NULL DEFAULT 'unknown',
     ADD CONSTRAINT deployment_token_usage_request_outcome
