@@ -54,12 +54,21 @@ test("starts a product process from a change and shows its pinned execution", as
         definition_sha: sourceSha,
         content_sha: contentSha,
         schema_version: 1,
+        execution_mode: "observation",
         definition: { schema_version: 1, slug: "ai-product-lifecycle", name: "AI product lifecycle", entry_stage: "problem", stages: [], transitions: [] },
         current_stage_id: "problem",
         status: "active",
         revision: 0,
         started_by: "alice",
         created_at: "2026-10-04T16:00:00Z",
+        git_source_sha: null,
+        git_change_slug: null,
+        conversation_session_id: null,
+        source_conversation_session_id: null,
+        explore_task_id: null,
+        resolved_profile_id: null,
+        resolved_profile_version: null,
+        resolved_skillsets: [],
         phase_invocations: [{
           id: "phase-main",
           stage_id: "problem",
@@ -95,6 +104,7 @@ test("starts a product process from a change and shows its pinned execution", as
           dev_verifications: [],
           visits: [{ visit_number: 1, event_number: 1, event_type: "entered", from_state: null, state: "unknown", reason: "terminal attempts have no linked merge-request evidence", source_kind: "attempt", source_ref: "run-child", occurred_at: "2026-10-04T16:00:00Z" }],
         }],
+        history: [],
       };
       await route.fulfill({ status: 201, json: execution });
     } else if (url.pathname === `/repos/${repoId}/changes/${changeId}/product-process-executions`) {
