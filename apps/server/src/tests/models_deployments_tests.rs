@@ -867,8 +867,10 @@ use super::*;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(repeated["id"], first["id"]);
         assert_eq!(repeated["created"], false);
-        let (status, _) = post_json_as(&app, Some(&owner), &path, serde_json::json!({"request_key":"req-1", "origin":"propose", "input_tokens":1, "output_tokens":15})).await;
+        let (status, _) = post_json_as(&app, Some(&owner), &path, serde_json::json!({"request_key":"req-1", "origin":"propose", "input_tokens":1, "output_tokens":15, "request_outcome":"success"})).await;
         assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = post_json_as(&app, Some(&owner), &path, serde_json::json!({"request_key":"req-1", "origin":"propose", "input_tokens":0, "output_tokens":15, "request_outcome":"transient_failure"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a duplicate key cannot rewrite the typed outcome");
         let (status, _) = post_json_as(&app, Some(&owner), &path, serde_json::json!({"request_key":"req-2", "origin":"propose", "input_tokens":12, "request_outcome":"transient_failure"})).await;
         assert_eq!(status, StatusCode::OK);
         let partial_unknown: bool = sqlx::query_scalar("SELECT is_unknown FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = 'req-2'")
@@ -877,10 +879,13 @@ use super::*;
         let session_id = mcp_initialize(&app).await;
         let mcp_report = mcp_call_tool(&app, &session_id, Some(&owner_mcp), "record_agent_run_usage", serde_json::json!({
             "repo_id": repo_id.as_uuid(), "run_id": run_id, "request_key": "req-3", "origin": "propose",
-            "input_tokens": 2, "output_tokens": 3, "request_outcome": "success"
+            "input_tokens": 2, "output_tokens": 3, "request_outcome": "permanent_failure"
         })).await;
         assert!(mcp_report["result"]["structuredContent"].is_object(), "MCP usage tool reports a durable ledger event: {mcp_report}");
         assert_eq!(mcp_report["result"]["structuredContent"]["created"], false, "MCP finalized an existing reservation");
+        let outcomes: Vec<(String,)> = sqlx::query_as("SELECT request_outcome FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 ORDER BY request_key")
+            .bind(deployment_id).fetch_all(&pool).await.unwrap();
+        assert_eq!(outcomes, vec![("success".into(),), ("transient_failure".into(),), ("permanent_failure".into(),)]);
         let (status, _) = post_json_as(&app, Some(&other), &path, serde_json::json!({"request_key":"req-4", "origin":"propose", "input_tokens":1, "output_tokens":1})).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "another subject cannot report against this run");
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1")
