@@ -1832,11 +1832,10 @@ pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap,
     }
 }
 
-/// REQ-ACI-016: the key of the advisor deployment the run's profile names, issued to the controller for a
-/// live run. The advisor is a model of its own: its deployment, provider and secret are resolved from the
-/// catalog now (not from what the run pinned for its own model), and the key goes into the Job's Secret
-/// beside, never in place of, the run's own key and grant. A deployment the profile does not name as
-/// its advisor is refused, so this route cannot be used to read any other organization key.
+/// REQ-ACI-016: issue the advisor deployment credential pinned to this live run. The profile and
+/// advisor deployment versions come from the run's immutable bindings; catalog updates cannot redirect
+/// the credential to a newer advisor. The key goes into the Job's Secret beside, never in place of, the
+/// run's own key and grant. A deployment outside the profile's pinned advisor binding is refused.
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
 #[allow(clippy::result_large_err)]
 // JSON Value reads return Null for absent keys; writes use constructed or validated objects.
@@ -1851,23 +1850,35 @@ async fn advisor_credential(state: AppState, claims: auth::Claims, repo_id: Uuid
         return Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into())));
     }
     let profile_slug = run.profile_id.clone().ok_or_else(|| error_response(Error::Forbidden("the run has no profile, so no advisor".into())))?;
+    let profile_version = run.profile_version.ok_or_else(|| error_response(Error::Forbidden("the run has no pinned profile version".into())))?;
     let org: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1").bind(repo_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
     let Some((Some(org_id),)) = org else {
         return Err(error_response(Error::Forbidden("the run repository has no model deployment organization".into())));
     };
-    let profiles = state.model_catalog.list(Some(org_id), Some(CatalogKind::Profile)).await.map_err(other)?;
-    let profile = profiles.iter().find(|p| p.slug == profile_slug).filter(|p| p.body["ready"] == true)
-        .ok_or_else(|| error_response(Error::Conflict("the run's profile was revoked or is not ready".into())))?;
+    let profiles = state.model_catalog.list_with_deleted(Some(org_id), Some(CatalogKind::Profile)).await.map_err(other)?;
+    let profile_entity = profiles.into_iter().find(|p| p.slug == profile_slug)
+        .ok_or_else(|| error_response(Error::Conflict("the run's profile is no longer available".into())))?;
+    let profile = state.model_catalog.get_version(profile_entity.id, profile_version).await.map_err(other)?;
+    if profile.body["ready"] != true {
+        return Err(error_response(Error::Conflict("the run's pinned profile is not ready".into())));
+    }
     let advisor_slug = profile.body["advisor_deployment"].as_str().filter(|slug| !slug.is_empty())
         .ok_or_else(|| error_response(Error::Forbidden("the run's profile names no advisor deployment".into())))?;
     if profile.body["advisor_consultations_per_attempt"].as_u64() == Some(0) {
         return Err(error_response(Error::Forbidden("the run's profile allows no advisor consultation".into())));
     }
-    let deployments = state.model_catalog.list(Some(org_id), Some(CatalogKind::Deployment)).await.map_err(other)?;
-    let current = deployments.into_iter().find(|d| d.slug == advisor_slug)
-        .ok_or_else(|| error_response(Error::Conflict("the profile's advisor deployment is no longer available".into())))?;
+    let advisor_pin: Option<(Option<Uuid>, Option<i32>)> = sqlx::query_as(
+        "SELECT advisor_deployment_catalog_entity_id, advisor_deployment_version FROM agent_run WHERE id = $1",
+    ).bind(run_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
+    let Some((Some(advisor_entity_id), Some(advisor_version))) = advisor_pin else {
+        return Err(error_response(Error::Forbidden("the run has no pinned advisor deployment".into())));
+    };
+    let current = state.model_catalog.get_version(advisor_entity_id, advisor_version).await.map_err(other)?;
+    if current.org_id != org_id || current.slug != advisor_slug {
+        return Err(error_response(Error::Conflict("the run's advisor pin does not match its profile version".into())));
+    }
     let requested_entity_id = Uuid::parse_str(&request.deployment_id).ok();
-    if requested_entity_id.map_or(request.deployment_id != current.slug, |id| id != current.id) || current.version != request.deployment_version {
+    if requested_entity_id.map_or(request.deployment_id != current.slug, |id| id != current.id) || advisor_version != request.deployment_version {
         return Err(error_response(Error::Forbidden("the requested credential is not the run's advisor".into())));
     }
     let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
