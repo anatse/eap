@@ -513,7 +513,7 @@ function DeploymentBudgetStatus({ state }: { state: BudgetState | undefined }) {
 
   const budget = state.budget;
   const unknown = budget.status === "unknown" || budget.unknown_events > 0 || (budget.status !== "disabled" && budget.used_tokens === null);
-  const displayedStatus = unknown && budget.status !== "disabled" ? "unknown" : budget.status;
+  const displayedStatus = budget.status === "incompatible" ? "incompatible" : unknown && budget.status !== "disabled" ? "unknown" : budget.status;
   const checkedAt = state.checkedAt ? new Date(state.checkedAt).toLocaleString() : "";
   const formatTime = (value: string | null) => value ? new Date(value).toLocaleString() : t("org_models.budget_not_scheduled");
   return (
@@ -528,6 +528,7 @@ function DeploymentBudgetStatus({ state }: { state: BudgetState | undefined }) {
       </div>
       {budget.unknown_events > 0 && <div>{t("org_models.budget_unknown_reason", { count: budget.unknown_events })}</div>}
       {budget.status === "exhausted" && <div>{t("org_models.budget_exhausted_reason")}</div>}
+      {budget.status === "incompatible" && <div role="alert" className="text-destructive">{t("org_models.budget_incompatible_reason", { max_output: budget.max_output_tokens ?? 0, limit: budget.token_limit ?? 0 })}</div>}
       {budget.status !== "disabled" && <div>{t("org_models.budget_retry", { time: formatTime(budget.retry_at) })} · {t("org_models.budget_next_expiry", { time: formatTime(budget.next_expiry_at) })}</div>}
       {!budget.history_complete && <div>{t("org_models.budget_history", { time: formatTime(budget.history_started_at) })}</div>}
       {budget.approximate_mode && <div className="text-amber-700 dark:text-amber-400">{t("org_models.budget_approximate")}</div>}
@@ -867,6 +868,16 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           setBusy(false);
           return;
         }
+        if (budgetConflict) {
+          setError(t("org_models.budget_conflict", { max_output: Number(maxOutputTokens), limit: Number(tokenLimit) }));
+          setBusy(false);
+          return;
+        }
+        if (!validMaxOutput) {
+          setError(t("org_models.max_output_invalid"));
+          setBusy(false);
+          return;
+        }
         if (!validRequestTimeout) {
           setError(t("org_models.request_timeout_invalid"));
           setBusy(false);
@@ -882,7 +893,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           max_concurrency: Number(concurrency),
           token_limit: tokenBudgetEnabled ? Number(tokenLimit) : null,
           token_window_seconds: tokenBudgetEnabled ? Number(tokenWindowSeconds) : null,
-          max_output_tokens: tokenBudgetEnabled ? Number(maxOutputTokens) : null,
+          max_output_tokens: maxOutputTokens.trim() === "" ? null : Number(maxOutputTokens),
           ...(requestTimeout.trim() === "" ? {} : { request_timeout_seconds: Number(requestTimeout) }),
           enabled,
         };
@@ -907,10 +918,15 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const validProviderLimit = maxProviderAttempts.trim() === "" || (Number.isInteger(Number(maxProviderAttempts)) && Number(maxProviderAttempts) >= 1 && Number(maxProviderAttempts) <= 100);
   const validProfileLimits = Number.isInteger(Number(maxAttempts)) && Number(maxAttempts) >= 1 && validProviderLimit && Number.isInteger(Number(escalationDepth)) && Number(escalationDepth) >= 0 && Number(escalationDepth) <= 1 && Number.isInteger(Number(advisorConsultations)) && Number(advisorConsultations) >= 0;
   const validRequestTimeout = requestTimeout.trim() === "" || (Number.isInteger(Number(requestTimeout)) && Number(requestTimeout) >= 10 && Number(requestTimeout) <= 3600);
-  const validTokenBudget = [tokenLimit, tokenWindowSeconds, maxOutputTokens].every((value) => value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) > 0);
+  const positiveWhole = (value: string) => value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) > 0;
+  // The response limit stands on its own; only a budget needs one, to know what a request can cost (REQ-PLW-019).
+  const validMaxOutput = maxOutputTokens.trim() === "" || positiveWhole(maxOutputTokens);
+  const validTokenBudget = [tokenLimit, tokenWindowSeconds, maxOutputTokens].every(positiveWhole);
+  // REQ-PLW-020: one response cannot be larger than the whole window; the server refuses it too.
+  const budgetConflict = tokenBudgetEnabled && validTokenBudget && Number(maxOutputTokens) > Number(tokenLimit);
   const validSlug = isValidCatalogSlug(slug);
   const slugInvalid = !editing && slug.length > 0 && !validSlug;
-  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && validRequestTimeout)) && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout)) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -1004,17 +1020,18 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <input type="checkbox" checked={tokenBudgetEnabled} onChange={(e) => setTokenBudgetEnabled(e.target.checked)} />
                 {t("org_models.budget_enabled")}
               </label>
+              <Field label={t("org_models.max_output_label")} hint={t(tokenBudgetEnabled ? "org_models.max_output_hint_budget" : "org_models.max_output_hint")}>
+                <Input aria-label={t("org_models.max_output_label")} type="number" min={1} step={1} placeholder={t("org_models.max_output_none")} value={maxOutputTokens} onChange={(e) => setMaxOutputTokens(e.target.value)} />
+              </Field>
+              {!validMaxOutput && <p className="text-xs text-destructive" role="alert">{t("org_models.max_output_invalid")}</p>}
               {tokenBudgetEnabled && (
                 <>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 gap-2">
                     <Field label={t("org_models.budget_limit_label")}>
                       <Input aria-label={t("org_models.budget_limit_label")} type="number" min={1} step={1} value={tokenLimit} onChange={(e) => setTokenLimit(e.target.value)} />
                     </Field>
                     <Field label={t("org_models.budget_window_label")}>
                       <Input aria-label={t("org_models.budget_window_label")} type="number" min={1} step={1} value={tokenWindowSeconds} onChange={(e) => setTokenWindowSeconds(e.target.value)} />
-                    </Field>
-                    <Field label={t("org_models.budget_max_output_label")}>
-                      <Input aria-label={t("org_models.budget_max_output_label")} type="number" min={1} step={1} value={maxOutputTokens} onChange={(e) => setMaxOutputTokens(e.target.value)} />
                     </Field>
                   </div>
                   <Alert>
@@ -1022,6 +1039,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                     <AlertDescription>{t("org_models.budget_enable_warning")}</AlertDescription>
                   </Alert>
                   {!validTokenBudget && <p className="text-xs text-destructive" role="alert">{t("org_models.budget_validation")}</p>}
+                  {budgetConflict && <p className="text-xs text-destructive" role="alert">{t("org_models.budget_conflict", { max_output: Number(maxOutputTokens), limit: Number(tokenLimit) })}</p>}
                 </>
               )}
               <Field label={t("org_models.request_timeout_label")} hint={t("org_models.request_timeout_hint")}>

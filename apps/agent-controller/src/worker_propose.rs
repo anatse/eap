@@ -224,7 +224,7 @@ impl Worker {
                 Ok(turn) => turn,
                 Err(error) => {
                     let error = with_provider_class(error, self.repo_wait_limit_seconds);
-                    if let Some(failure) = attempt_failure_of(&error).filter(|failure| failure.class == "provider_unavailable") {
+                    if let Some(failure) = attempt_failure_of(&error).filter(|failure| matches!(failure.class, "provider_unavailable" | "request_too_large")) {
                         self.report_terminal_with("failed", &failure.text, "failed", Some((failure.class, failure.data.clone()))).await.ok();
                     } else {
                         self.report_propose_terminal("failed", "the model endpoint failed before a proposal was written", "model_endpoint_failed").await.ok();

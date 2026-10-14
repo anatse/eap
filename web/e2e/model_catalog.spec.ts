@@ -27,6 +27,7 @@ test("deployment editor exposes token budget settings", async ({ page }) => {
     changed_at: new Date().toISOString(),
   };
   let budgetForbidden = false;
+  let budgetIncompatible = false;
   let budgetWindowExpired = false;
 
   await page.clock.install({ time: new Date("2026-10-02T14:00:00Z") });
@@ -52,7 +53,22 @@ test("deployment editor exposes token budget settings", async ({ page }) => {
         await route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ message: "forbidden" }) });
         return;
       }
-      body = deployment.body.token_limit == null ? {
+      body = budgetIncompatible ? {
+        status: "incompatible",
+        deployment_catalog_entity_id: deploymentId,
+        token_limit: 8192,
+        token_window_seconds: 1800,
+        max_output_tokens: 16364,
+        used_tokens: 0,
+        remaining_tokens: 8192,
+        // Unknown usage must not hide the configuration fault: it is why nothing can be admitted.
+        unknown_events: 1,
+        next_expiry_at: null,
+        retry_at: null,
+        history_started_at: null,
+        history_complete: false,
+        approximate_mode: true,
+      } : deployment.body.token_limit == null ? {
         status: "disabled",
         deployment_catalog_entity_id: deploymentId,
         token_limit: null,
@@ -133,9 +149,41 @@ test("deployment editor exposes token budget settings", async ({ page }) => {
   await page.getByLabel("Enable deployment token budget").uncheck();
   await page.getByRole("button", { name: "Save" }).click();
   await expect.poll(() => deployment.body.token_limit).toBeNull();
+  // The response limit is its own setting (REQ-PLW-019): turning the budget off does not drop it.
+  expect(deployment.body.max_output_tokens).toBe(1024);
   await expect(page.getByTestId("deployment-budget-status")).toContainText("disabled");
   await page.getByRole("button", { name: "Edit" }).click();
   await expect(page.getByLabel("Enable deployment token budget")).not.toBeChecked();
+  await expect(page.getByLabel("Maximum output tokens")).toHaveValue("1024");
+  await page.getByLabel("Maximum output tokens").fill("");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => deployment.body.max_output_tokens).toBeNull();
+  await page.getByRole("button", { name: "Edit" }).click();
+  await expect(page.getByLabel("Maximum output tokens")).toHaveValue("");
+  await page.getByLabel("Maximum output tokens").fill("256");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => deployment.body.max_output_tokens).toBe(256);
+  expect(deployment.body.token_limit).toBeNull();
+  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByLabel("Enable deployment token budget").check();
+  await page.getByLabel("Maximum output tokens").fill("");
+  await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
+  // REQ-PLW-020: a response larger than the whole limit (8192 / 1800 / 16364) is refused before saving, both numbers named.
+  await page.getByLabel("Token limit per window").fill("8192");
+  await page.getByLabel("Window length (seconds)").fill("1800");
+  await page.getByLabel("Maximum output tokens").fill("16364");
+  await expect(page.locator("p[role=alert]").filter({ hasText: "16364" })).toContainText("8192");
+  await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
+  await page.getByLabel("Maximum output tokens").fill("8192");
+  await expect(page.getByRole("button", { name: "Save" })).toBeEnabled();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  // A record written before that check is reported, not repaired.
+  budgetIncompatible = true;
+  await page.clock.fastForward(15_000);
+  await expect(page.getByTestId("deployment-budget-status")).toContainText("incompatible settings");
+  await expect(page.getByTestId("deployment-budget-status")).toContainText("16364");
+  await expect(page.getByTestId("deployment-budget-status")).toContainText("8192");
+  budgetIncompatible = false;
   budgetForbidden = true;
   await page.clock.fastForward(15_000);
   await expect(page.getByTestId("deployment-budget-error")).toContainText("HTTP 403");

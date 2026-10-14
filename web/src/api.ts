@@ -3696,7 +3696,7 @@ export interface CatalogSecretRef {
 }
 
 export interface DeploymentTokenBudget {
-  status: "disabled" | "available" | "exhausted" | "unknown";
+  status: "disabled" | "available" | "exhausted" | "unknown" | "incompatible";
   deployment_catalog_entity_id: string;
   token_limit: number | null;
   token_window_seconds: number | null;
@@ -3710,6 +3710,8 @@ export interface DeploymentTokenBudget {
   history_complete: boolean;
   approximate_mode: boolean;
   approximation_warning?: string | null;
+  /** Set with status "incompatible": the stored response limit that is larger than `token_limit`. */
+  max_output_tokens?: number | null;
 }
 
 export async function getDeploymentTokenBudget(id: string): Promise<DeploymentTokenBudget> {

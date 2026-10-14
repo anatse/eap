@@ -221,5 +221,6 @@
     <include file="0203-product-process-phase-invocation.sql" relativeToChangelogFile="true"/>
     <include file="0204-product-process-phase-attempts.sql" relativeToChangelogFile="true"/>
     <include file="0205-product-process-human-hook-outbox.sql" relativeToChangelogFile="true"/>
+    <include file="0206-agent-run-failure-request-too-large.sql" relativeToChangelogFile="true"/>
     <include file="0206-managed-model-request-outcomes.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

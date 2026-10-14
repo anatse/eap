@@ -55,6 +55,7 @@ pub fn previous_attempt_block(previous: &Value) -> Option<String> {
             data["output_tail"].as_str().map(quoted),
         ),
         "provider_unavailable" => ("It never got an answer from its model provider (no credits, a rate limit, a server error or silence); nothing it did is at fault. Start as for a first attempt.".to_owned(), None),
+        "request_too_large" => ("Its model request was larger than the whole token limit of the deployment; no retry can fit it.".to_owned(), None),
         "evidence_invalid" => ("The declared check of the task ran no test, so it proves nothing; the task needs a person to fix that check.".to_owned(), None),
         other => (format!("It failed with the class {}.", clip(other, 40)), None),
     };

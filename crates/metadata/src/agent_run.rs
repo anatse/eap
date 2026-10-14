@@ -169,8 +169,8 @@ pub struct JournalEntryRow {
 
 /// The classes of REQ-ACI-011, the only ones a failure may carry. The database repeats the list in a
 /// `CHECK`, so the two cannot drift apart unnoticed (a test inserts outside the list).
-pub const FAILURE_CLASSES: [&str; 11] = [
-    "no_edit", "invalid_call", "plan_invalid", "compile_error", "test_failed", "stuck", "unclear_task", "task_too_large", "test_not_red", "evidence_invalid", "provider_unavailable",
+pub const FAILURE_CLASSES: [&str; 12] = [
+    "no_edit", "invalid_call", "plan_invalid", "compile_error", "test_failed", "stuck", "unclear_task", "task_too_large", "test_not_red", "evidence_invalid", "provider_unavailable", "request_too_large",
 ];
 
 /// Most bytes of a failure's data; the database bounds it the same way.
@@ -738,9 +738,10 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         if request.request_key.trim().is_empty() || request.request_key.len() > 200 || request.origin.trim().is_empty() || request.origin.len() > 80 {
             return Err(Error::InvalidInput("model request key or origin is invalid".into()));
         }
+        // A response limit stands on its own (REQ-PLW-019); only a budget needs one, to know what a request can cost.
         if request.estimated_input_tokens < 0 || request.max_output_tokens.is_some_and(|tokens| tokens <= 0)
             || token_limit.is_some_and(|limit| limit <= 0) || window_seconds.is_some_and(|seconds| seconds <= 0)
-            || token_limit.is_some() != window_seconds.is_some() || token_limit.is_some() != request.max_output_tokens.is_some()
+            || token_limit.is_some() != window_seconds.is_some() || (token_limit.is_some() && request.max_output_tokens.is_none())
         {
             return Err(Error::InvalidInput("model request admission configuration is invalid".into()));
         }
