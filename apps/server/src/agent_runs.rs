@@ -662,6 +662,20 @@ pub async fn create_agent_run(
     };
     if let Some((_, deployment_id, _, _, _, _)) = credential_binding.as_ref() {
         match crate::model_catalog::managed_deployment_budget_available(&state, *deployment_id).await {
+            Ok(Some(budget)) if budget.incompatible.is_some() => {
+                let (max_output, limit) = budget.incompatible.unwrap_or_default();
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({
+                        "code":"token_budget_incompatible",
+                        "message":format!("deployment configuration cannot admit any request: max_output_tokens ({max_output}) is larger than token_limit ({limit}); edit the deployment, waiting does not help"),
+                        "retry_at":null,
+                        "max_output_tokens":max_output,
+                        "token_limit":limit,
+                    })),
+                )
+                    .into_response();
+            }
             Ok(Some(budget)) if !budget.available => {
                 let retry_at = budget.retry_at.unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::minutes(1));
                 return (
@@ -1234,7 +1248,15 @@ pub async fn admit_deployment_model_request(
     if token_limit.is_some_and(|limit| needed_tokens > limit.max(0) as u128) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"code":"token_request_exceeds_budget","message":"model request reservation is larger than the deployment token limit","retry_at":null})),
+            Json(serde_json::json!({
+                "code":"token_request_exceeds_budget",
+                "message":format!("model request reservation ({needed_tokens} tokens: estimated input {} plus response limit {}) is larger than the whole deployment token limit ({}); an empty window does not help, so no retry time is given", request.estimated_input_tokens.max(0), max_output_tokens.unwrap_or_default().max(0), token_limit.unwrap_or_default()),
+                "retry_at":null,
+                "needed_tokens":needed_tokens,
+                "token_limit":token_limit,
+                "estimated_input_tokens":request.estimated_input_tokens.max(0),
+                "max_output_tokens":max_output_tokens,
+            })),
         ).into_response();
     }
     match state.agent_runs.admit_deployment_usage_request(admission, token_limit, window_seconds).await {
