@@ -8,7 +8,9 @@ USER root
 # The validator runs one repository task graph in a single image. Keep the
 # Rust toolchain and Node/Playwright runtime together so mixed workspaces work.
 COPY --from=node-runtime /usr/local/ /usr/local/
-ENV PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-browsers
+ENV HOME=/tmp/validation-home \
+    NPM_CONFIG_CACHE=/tmp/npm-cache \
+    PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-browsers
 RUN npx --yes playwright@1.62.1 install-deps chromium
 
 RUN apt-get update && \
