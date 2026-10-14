@@ -169,7 +169,24 @@ struct DeploymentBody {
     /// the worker's default of 180 s; models that think for minutes before the first token need more.
     #[serde(default)]
     request_timeout_seconds: Option<i64>,
+    /// REQ-PLW-017: after `failure_threshold` transient provider failures in a row the deployment pauses for `cooldown_seconds`.
+    /// Absent or null: no breaker. The settings belong to the deployment entity and are read from its current version.
+    #[serde(default)]
+    provider_circuit_breaker: Option<CircuitBreakerBody>,
 }
+
+/// The settings of a deployment's circuit breaker: both numbers or no breaker at all.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CircuitBreakerBody {
+    failure_threshold: i64,
+    cooldown_seconds: i64,
+}
+
+/// Bounds of a breaker's `failure_threshold`: one failure is already a pattern for some providers, above a hundred the breaker never acts.
+pub const CIRCUIT_BREAKER_THRESHOLD_RANGE: std::ops::RangeInclusive<i64> = 1..=100;
+/// Bounds of a breaker's `cooldown_seconds`: up to an hour, the longest a provider outage is waited out without a person.
+pub const CIRCUIT_BREAKER_COOLDOWN_SECONDS_RANGE: std::ops::RangeInclusive<i64> = 1..=3600;
 
 /// The bounds of a deployment's `request_timeout_seconds`: below ten seconds no provider answers, above an hour a dead
 /// connection holds the worker's attempt longer than its own deadline.
@@ -629,6 +646,14 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.request_timeout_seconds.is_some_and(|seconds| !MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.contains(&seconds)) {
                 return Err(invalid(format!("request_timeout_seconds must be between {} and {} seconds", MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.start(), MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.end())));
+            }
+            if let Some(breaker) = &body.provider_circuit_breaker {
+                if !CIRCUIT_BREAKER_THRESHOLD_RANGE.contains(&breaker.failure_threshold) {
+                    return Err(invalid(format!("provider_circuit_breaker.failure_threshold must be between {} and {}", CIRCUIT_BREAKER_THRESHOLD_RANGE.start(), CIRCUIT_BREAKER_THRESHOLD_RANGE.end())));
+                }
+                if !CIRCUIT_BREAKER_COOLDOWN_SECONDS_RANGE.contains(&breaker.cooldown_seconds) {
+                    return Err(invalid(format!("provider_circuit_breaker.cooldown_seconds must be between {} and {} seconds", CIRCUIT_BREAKER_COOLDOWN_SECONDS_RANGE.start(), CIRCUIT_BREAKER_COOLDOWN_SECONDS_RANGE.end())));
+                }
             }
             if !matches!(body.compatibility_profile.as_str(), "openai-chat-completions-v1" | "ollama-json-content-v1") {
                 return Err(invalid(format!("unknown compatibility_profile {}", body.compatibility_profile)));
@@ -1333,6 +1358,50 @@ mod tests {
         for (label, value) in [("below the lower bound", json!(9)), ("zero", json!(0)), ("negative", json!(-5)), ("above the upper bound", json!(3601)), ("fractional", json!(180.5)), ("a string", json!("180")), ("null-like text", json!(""))] {
             let mut body = deployment("ollama", "qwen");
             body["request_timeout_seconds"] = value;
+            assert!(validate_body(CatalogKind::Deployment, &body).is_err(), "{label} must be rejected");
+        }
+        Ok(())
+    }
+
+    /// plw 4.48 (REQ-PLW-017): the breaker of a deployment is a threshold of 1..100 and a cooldown of 1..3600 seconds, both or
+    /// neither; absent or null leaves the breaker off; it round-trips through the catalog.
+    #[tokio::test]
+    async fn a_deployments_circuit_breaker_is_two_bounded_whole_numbers_and_round_trips() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+
+        let mut guarded = deployment("ollama", "qwen");
+        guarded["provider_circuit_breaker"] = json!({"failure_threshold": 3, "cooldown_seconds": 300});
+        let created = repo.create(org, CatalogKind::Deployment, "guarded", &guarded, "alice").await?;
+        assert_eq!(created.body["provider_circuit_breaker"], json!({"failure_threshold": 3, "cooldown_seconds": 300}));
+        assert_eq!(repo.get(created.id).await?.body, guarded);
+        assert!(validate_body(CatalogKind::Deployment, &deployment("ollama", "qwen")).is_ok(), "no breaker is valid");
+        let mut off = deployment("ollama", "qwen");
+        off["provider_circuit_breaker"] = json!(null);
+        assert!(validate_body(CatalogKind::Deployment, &off).is_ok(), "null leaves the breaker off");
+        for (threshold, cooldown) in [(1, 1), (100, 3600)] {
+            let mut body = deployment("ollama", "qwen");
+            body["provider_circuit_breaker"] = json!({"failure_threshold": threshold, "cooldown_seconds": cooldown});
+            assert!(validate_body(CatalogKind::Deployment, &body).is_ok(), "{threshold}/{cooldown} is within the bounds");
+        }
+        for (label, value) in [
+            ("threshold zero", json!({"failure_threshold": 0, "cooldown_seconds": 300})),
+            ("threshold above 100", json!({"failure_threshold": 101, "cooldown_seconds": 300})),
+            ("cooldown zero", json!({"failure_threshold": 3, "cooldown_seconds": 0})),
+            ("cooldown above an hour", json!({"failure_threshold": 3, "cooldown_seconds": 3601})),
+            ("fractional threshold", json!({"failure_threshold": 2.5, "cooldown_seconds": 300})),
+            ("a threshold alone", json!({"failure_threshold": 3})),
+            ("a cooldown alone", json!({"cooldown_seconds": 300})),
+            ("an unknown field", json!({"failure_threshold": 3, "cooldown_seconds": 300, "half_open_probes": 2})),
+            ("empty object", json!({})),
+            ("a number", json!(3)),
+        ] {
+            let mut body = deployment("ollama", "qwen");
+            body["provider_circuit_breaker"] = value;
             assert!(validate_body(CatalogKind::Deployment, &body).is_err(), "{label} must be rejected");
         }
         Ok(())
