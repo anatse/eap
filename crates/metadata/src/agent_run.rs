@@ -1016,7 +1016,7 @@ mod tests {
             }, None, None).await.unwrap().expect("an unbudgeted model request is admitted");
         }
         let (first, created) = repository.record_deployment_usage(request("req-1", "agent-a", Some(0), Some(15))).await.unwrap();
-        assert!(created);
+        assert!(!created, "the admission already created the durable event");
         assert!(!first.is_unknown, "known zero input is still a complete usage report");
         let (repeat, created) = repository.record_deployment_usage(request("req-1", "agent-a", Some(0), Some(15))).await.unwrap();
         assert!(!created);
