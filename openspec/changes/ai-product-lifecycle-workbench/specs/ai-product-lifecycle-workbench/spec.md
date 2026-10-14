@@ -6,7 +6,7 @@ Delivery, результаты исполнения и проверки возв
 
 ## ADDED Requirements
 
-Следующие REQ-PLW-016…018 предложены дополнением 2026-10-09; пользователь принял D16 и D17 2026-10-13, D18 остаётся к принятию;
+Следующие REQ-PLW-016…018 предложены дополнением 2026-10-09; пользователь принял D16 и D17 2026-10-13, уточнения D17 после ревью — 2026-10-14, D18 остаётся к принятию;
 прочие требования и их статус принятия этим дополнением не меняются.
 
 ### Requirement: Provider-попытки имеют отдельный лимит закреплённого профиля
@@ -41,14 +41,20 @@ coding max_attempts. MUST сохраняться общий предел вре�
 Источник: file:openspec/changes/ai-product-lifecycle-workbench/intent.md, file:openspec/changes/ai-product-lifecycle-workbench/design.md
 Версия deployment MUST допускать provider_circuit_breaker с failure_threshold
 1…100 и cooldown_seconds 1…3600; отсутствие/null MUST сохранять выключенный breaker.
-Breaker MUST иметь durable scope catalog entity + deployment version, общий для
-задач/ролей и процессов. Авторитетные model request receipts MUST быть проверены
-по Run/request/deployment pins и дедуплицированы. Timeout/connection и временные
-HTTP отказы MUST повышать серию; success MUST обнулять её. HTTP 400/401/403 и
-бюджетный admission MUST NOT повышать её. После порога MUST применяться существующие
+Breaker MUST иметь durable scope catalog entity deployment, общий для всех его
+версий, задач/ролей и процессов; порог и cooldown MUST читаться из текущей версии
+deployment, receipt MUST хранить закреплённую версию Run. Model request receipts
+MUST приниматься только по выданному admission request key от grant того же
+активного Run и для deployment, закреплённого на Run (включая advisor deployment),
+и MUST дедуплицироваться; admission MUST отклонять незакреплённый deployment.
+Timeout/connection и временные HTTP отказы MUST повышать серию; success MUST
+обнулять её. HTTP 400/401/403 и отказ admission (бюджет или открытый breaker)
+MUST NOT повышать её. Отказ admission при открытом breaker MUST иметь отдельный
+код с retry_at и MUST NOT расходовать coding max_attempts и max_provider_attempts. После порога MUST применяться существующие
 admission/deployment pause; известный reset и бюджет MUST NOT укорачиваться.
 После cooldown MUST существовать не более одного актуального probe permit с
-deadline/fencing. Success MUST закрывать breaker; transient failure MUST открывать
+deadline/fencing; probe-запрос MUST иметь общий предел длительности не больше
+срока permit, а не только предел простоя. Success MUST закрывать breaker; transient failure MUST открывать
 его снова. Истечение permit и restart MUST допускать безопасное восстановление.
 Late/duplicate/foreign receipt MUST NOT менять новый permit или иную версию.
 Настройка и ожидание MUST быть видны через существующие REST/MCP/UI пути.
@@ -60,6 +66,14 @@ Late/duplicate/foreign receipt MUST NOT менять новый permit или и
 #### Scenario: Поздний успех не лечит новый отказ
 - **WHEN** probe завершился timeout, новый breaker открыт, затем пришёл late success старого permit
 - **THEN** новый breaker и permit не меняются; повтор того же receipt также ничего не меняет
+
+#### Scenario: Отказ открытого breaker не тратит попытки
+- **WHEN** breaker deployment открыт, а managed Run запрашивает admission model request
+- **THEN** admission отвечает deployment_circuit_open с retry_at, provider POST не выполняется, coding max_attempts и счётчик max_provider_attempts не меняются, серия не растёт
+
+#### Scenario: Новая версия deployment не обходит открытый breaker
+- **WHEN** breaker deployment открыт, а человек сохраняет новую версию того же deployment
+- **THEN** breaker остаётся открытым для Run обеих версий, новый Run не получает отдельной серии
 
 #### Scenario: Не ошибка сервиса
 - **WHEN** модель отвечает 400/401/403 либо budget admission отказал до запроса
