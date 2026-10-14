@@ -402,9 +402,14 @@ use super::*;
             model_secret_name: Some("retry-key".into()), model_secret_version: Some(1),
         }).await.unwrap();
         // One known response of 500 tokens is recorded now, so it leaves the window one hour from now.
+        state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+            deployment_catalog_entity_id: deployment.id, repo_id: repo, agent_run_id: run_id, subject: subject.into(),
+            request_key: "retry-known".into(), origin: "propose".into(), estimated_input_tokens: 300, max_output_tokens: Some(500),
+        }, Some(1000), Some(3600)).await.unwrap().expect("known request was admitted");
         state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id: repo, agent_run_id: run_id, subject: subject.into(),
             request_key: "retry-known".into(), origin: "propose".into(), input_tokens: Some(300), output_tokens: Some(200),
+            request_outcome: "success".into(),
         }).await.unwrap();
         let window = state.agent_runs.deployment_usage_window(deployment.id, 3600).await.unwrap();
         let recorded_at = window.events[0].server_recorded_at;
@@ -726,7 +731,17 @@ use super::*;
         let report = |run_id, repo_id, key: &str, subject: &str, input_tokens, output_tokens| metadata::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: subject.into(),
             request_key: key.into(), origin: "propose".into(), input_tokens, output_tokens,
+            request_outcome: if output_tokens.is_some() { "success" } else { "unknown" }.into(),
         };
+        for (run_id, repo_id, key, subject, estimate) in [
+            (run_one, repo_one, "budget-1", "budget-agent-one", 12),
+            (run_two, repo_two, "budget-2", "budget-agent-two", 20),
+        ] {
+            state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+                deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: subject.into(),
+                request_key: key.into(), origin: "propose".into(), estimated_input_tokens: estimate, max_output_tokens: Some(20),
+            }, Some(100), Some(3600)).await.unwrap().expect("budget request was admitted");
+        }
         state.agent_runs.record_deployment_usage(report(run_one, repo_one, "budget-1", "budget-agent-one", Some(12), Some(18))).await.unwrap();
         state.agent_runs.record_deployment_usage(report(run_two, repo_two, "budget-2", "budget-agent-two", Some(20), Some(10))).await.unwrap();
         let diagnostic_key = "verify-budget-event";
@@ -752,6 +767,10 @@ use super::*;
         assert!(budget["history_started_at"].is_string());
         assert_eq!(budget["history_complete"], false, "the ledger does not claim to reconstruct pre-ledger totals");
 
+        state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+            deployment_catalog_entity_id: deployment.id, repo_id: repo_one, agent_run_id: run_one, subject: "budget-agent-one".into(),
+            request_key: "budget-unknown".into(), origin: "propose".into(), estimated_input_tokens: 1, max_output_tokens: Some(20),
+        }, Some(100), Some(3600)).await.unwrap().expect("unknown-usage request was admitted");
         state.agent_runs.record_deployment_usage(report(run_one, repo_one, "budget-unknown", "budget-agent-one", Some(1), None)).await.unwrap();
         let (status, blocked) = get_json_as(&app, Some(&reader), &uri).await;
         assert_eq!(status, StatusCode::OK, "unknown usage is a visible budget state: {blocked}");
