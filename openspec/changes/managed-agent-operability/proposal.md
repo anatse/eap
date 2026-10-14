@@ -30,4 +30,4 @@
 
 Не меняет implementation/evidence задач ai-product-lifecycle-workbench 4.47/4.50/4.48/4.49 и budget ledger; зависимые breaker/probe и lifecycle propose 4.54–4.56 не объявляются построенными. Пересечение code-review с 4.49 проверяется перед claim; recovery здесь не реализует circuit breaker. Shared runtime не перезапускается агентом.
 
-Это проверяемое предложение, не заявление об исправленном продукте. Новые контракты D1–D6 требуют design review, merge/adoption до реализации; дефекты существующих R2/DLG/AAP покрываются focused red/green на настоящих артефактах.
+D0–D6 приняты пользователем 2026-10-14, включая уточнённые identity независимо от shared subject/grant и порядок tools → masking → checkpoint → quality benchmark; см. [design.md](design.md) и [context-research.md](context-research.md). Это ещё не реализованный продукт. Новые контракты требуют merge/adoption до реализации; дефекты существующих R2/DLG/AAP покрываются focused red/green на настоящих артефактах. Идея Python/code execution добавлена отдельно как открытый вариант исследования, без принятия runtime-контракта.

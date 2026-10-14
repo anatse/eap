@@ -59,7 +59,7 @@ REST/MCP/UI MUST использовать один adoption сервис с prev
 
 ### Requirement: Отказ review follow-up не делает замечание невосстанавливаемым
 <!-- id: REQ-MAR-005 -->
-Worker, gateway и UI MUST позволять scoped reply/addressed, согласованное с принятой code-review policy, и объяснимый идемпотентный повтор failed follow-up того же MR. Человек с правом принятия MUST иметь возможность resolve/dismiss собственного исходного замечания; независимость агентского принятия MUST определяться относительно исполнителя исправления, не автора issue. Blocking MUST сохраняться до разрешённого принятия.
+Worker, gateway и UI MUST позволять scoped reply/addressed, согласованное с принятой code-review policy, и объяснимый идемпотентный повтор failed follow-up того же MR. Человек с правом принятия MUST иметь возможность resolve/dismiss собственного исходного замечания; независимость агентского принятия MUST определяться относительно исполнителя исправления, не автора issue. Blocking MUST сохраняться до разрешённого принятия. Проверенная agent identity MUST отличаться от responsible subject, authorization grant и Run/Job; один subject/grant MAY использоваться разными подтверждёнными identity. Самодекларированные признаки MUST NOT доказывать независимость; при отсутствии proof принятие MUST выполнять уполномоченный человек.
 
 #### Scenario: Агент отвечает, автор замечания принимает
 - **WHEN** связанный агент публикует reply и addressed с evidence текущего SHA, а человек-автор подтверждает исправление
@@ -70,9 +70,19 @@ Worker, gateway и UI MUST позволять scoped reply/addressed, согла
 - **WHEN** повторяется публикация reply/transition по той же request identity
 - **THEN** возвращается тот же результат без второго комментария, второго follow-up или снятия merge blocker по failed task
 
+#### Scenario: Разные агенты разделяют владельца и grant
+- **WHEN** fixer и reviewer имеют один subject/grant, но разные зарегистрированные и отдельно подтверждённые agent identity
+- **THEN** сервер проверяет независимость относительно сохранённой fixer identity и действующие права
+- **AND** shared owner/grant не запрещает допустимое независимое принятие
+
+#### Scenario: Новый Run прежнего агента
+- **WHEN** fixer возвращается с новым Run или grant, либо клиент предъявляет только label без identity proof
+- **THEN** новая попытка не считается независимым reviewer и не снимает blocking автоматически
+- **AND** human acceptance остаётся доступным по существующим правам
+
 ### Requirement: Все managed model requests укладываются в общий бюджет контекста
 <!-- id: REQ-MAR-006 -->
-Coding/explore/propose/advisor MUST учитывать final prompt, tools schemas и output reserve, устранять точные повторы и сохранять bounded compaction в checkpoint. Действующие instructions, task pins, pending side effects и связи tool-call/result MUST сохраняться. Raw evidence MUST NOT подменяться summary; estimated и reported usage MUST различаться.
+Coding/explore/propose/advisor MUST учитывать final prompt, tools schemas и output reserve, устранять точные повторы и сохранять bounded compaction в checkpoint. Действующие instructions, task pins, pending side effects и связи tool-call/result MUST сохраняться. Raw evidence MUST NOT подменяться summary; estimated, per-request context, cumulative reported usage и billable/cached/unknown MUST различаться. Tools MUST предоставлять точные bounded observations с immutable source и continuation metadata до сериализации. Masking MUST сохранять восстановимость источников; defaults MUST проверяться парными quality benchmarks, а не одним failed transcript.
 
 #### Scenario: Длинная история перед следующим POST
 - **WHEN** final input превышает разрешённый бюджет
@@ -83,6 +93,16 @@ Coding/explore/propose/advisor MUST учитывать final prompt, tools schem
 - **WHEN** продолжение загружает сохранённый checkpoint
 - **THEN** восстанавливаются sources/summary/cursor/pins и незавершённые calls
 - **AND** подтверждённый внешний side effect не исполняется повторно ради восстановления контекста
+
+#### Scenario: Большой файл и поиск не помещаются в ответ
+- **WHEN** агент запрашивает символ/диапазон immutable source либо bounded результаты поиска
+- **THEN** получает пригодный excerpt/hits с path/SHA/lines/total/truncated/cursor и способом расширить
+- **AND** полезный фрагмент и metadata не заменяются prefix clipping произвольного JSON
+
+#### Scenario: Старое наблюдение восстановлено после masking
+- **WHEN** continuation требует источник скрытого completed read-only observation
+- **THEN** восстанавливается исходное сохранённое observation с его pins и attribution
+- **AND** policy/pending effects и raw evidence не подменяются summary или текущим default branch
 
 ### Requirement: Внешние MCP подключаются управляемо в области организации
 <!-- id: REQ-MAR-007 -->
