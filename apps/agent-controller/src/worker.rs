@@ -604,6 +604,23 @@ struct ModelHttpError {
     limit_source: LimitSource,
 }
 
+fn model_request_outcome(error: &anyhow::Error) -> &'static str {
+    if let Some(http) = error.chain().find_map(|cause| cause.downcast_ref::<ModelHttpError>()) {
+        return match http.status {
+            400 | 401 | 403 => "permanent_failure",
+            _ => "transient_failure",
+        };
+    }
+    if error.chain().any(|cause| {
+        cause.downcast_ref::<reqwest::Error>()
+            .is_some_and(|request| request.is_timeout() || request.is_connect())
+    }) {
+        "transient_failure"
+    } else {
+        "permanent_failure"
+    }
+}
+
 /// Admission refused a model request because the deployment budget is exhausted.
 /// The controller uses the retry time to keep the durable intent waiting.
 #[derive(Debug)]
@@ -1845,7 +1862,7 @@ impl Worker {
             .context("report terminal managed worker outcome")
     }
 
-    async fn record_model_response(&mut self, origin: &str, request_key: &str, deployment_catalog_entity_id: Option<&str>, usage: Option<&Usage>) -> Result<()> {
+    async fn record_model_response(&mut self, origin: &str, request_key: &str, deployment_catalog_entity_id: Option<&str>, usage: Option<&Usage>, request_outcome: &str) -> Result<()> {
         let known = usage
             .and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens))
             .and_then(|(input, output)| Some((i64::try_from(input).ok()?, i64::try_from(output).ok()?)));
@@ -1854,6 +1871,7 @@ impl Worker {
             "run_id": self.config.agent_run_id,
             "request_key": request_key,
             "origin": origin,
+            "request_outcome": request_outcome,
         });
         if let Some(deployment_id) = deployment_catalog_entity_id {
             arguments.as_object_mut().context("usage report arguments are not an object")?
@@ -1951,13 +1969,14 @@ impl Worker {
         }
         match result {
             Ok(mut turn) => {
-                self.record_model_response(origin, &request_key, deployment_catalog_entity_id, turn.usage.as_ref()).await?;
+                self.record_model_response(origin, &request_key, deployment_catalog_entity_id, turn.usage.as_ref(), "success").await?;
                 turn.request_key = request_key;
                 Ok(turn)
             }
             Err(error) => {
-                self.record_model_response(origin, &request_key, deployment_catalog_entity_id, None).await
-                    .context("persist unknown model usage after an incomplete response")?;
+                let request_outcome = model_request_outcome(&error);
+                self.record_model_response(origin, &request_key, deployment_catalog_entity_id, None, request_outcome).await
+                    .context("persist model request outcome after an incomplete response")?;
                 Err(error)
             }
         }
