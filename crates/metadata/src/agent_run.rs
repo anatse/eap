@@ -714,7 +714,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             }
             if row.9 == "reserved" {
                 let updated: UsageRow = sqlx::query_as(
-                    "UPDATE deployment_token_usage_event SET input_tokens = $2, output_tokens = $3, is_unknown = $4, request_state = $5, reserved_tokens = 0, server_recorded_at = CASE WHEN request_state = 'unknown' THEN server_recorded_at ELSE clock_timestamp() END \
+                    "UPDATE deployment_token_usage_event SET input_tokens = $2, output_tokens = $3, is_unknown = $4, request_state = $5, request_outcome = $6, reserved_tokens = 0, server_recorded_at = clock_timestamp() \
                      WHERE id = $1 RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at",
                 ).bind(row.0).bind(event.input_tokens).bind(event.output_tokens).bind(unknown).bind(if unknown { "unknown" } else { "known" }).bind(&event.request_outcome)
                     .fetch_one(&mut *tx).await.map_err(|error| Error::Other(format!("failed to finalize model request usage: {error}")))?;
