@@ -1044,6 +1044,26 @@ use super::*;
 
         // The profile's limit (2) is the count: two granted, then refused, and the refusal is an answer.
         let run = make_run(with_advisor.clone()).await;
+        let run_uuid = Uuid::parse_str(&run).unwrap();
+        let advisor_uuid = Uuid::parse_str(&advisor_entity).unwrap();
+        let advisor_pin: (Option<Uuid>, Option<i32>) = sqlx::query_as(
+            "SELECT advisor_deployment_catalog_entity_id, advisor_deployment_version FROM agent_run WHERE id = $1",
+        ).bind(run_uuid).fetch_one(&pool).await.unwrap();
+        assert_eq!(advisor_pin, (Some(advisor_uuid), Some(1)), "the run pins the advisor entity and version selected by its profile version");
+
+        let request_key = format!("advisor-receipt-{s}");
+        state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+            deployment_catalog_entity_id: advisor_uuid, repo_id, agent_run_id: run_uuid, subject: "adv-run-agent".into(),
+            request_key: request_key.clone(), origin: "advisor-plan".into(), estimated_input_tokens: 8, max_output_tokens: None,
+        }, None, None).await.unwrap().expect("the pinned advisor request is admitted");
+        let (advisor_receipt, created) = state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
+            deployment_catalog_entity_id: advisor_uuid, repo_id, agent_run_id: run_uuid, subject: "adv-run-agent".into(),
+            request_key, origin: "advisor-plan".into(), input_tokens: None, output_tokens: None,
+            request_outcome: "transient_failure".into(),
+        }).await.unwrap();
+        assert!(created);
+        assert_eq!(advisor_receipt.request_outcome, "transient_failure");
+
         let (status, first) = take(run.clone(), "plan").await;
         assert_eq!((status, &first["granted"], &first["used"], &first["limit"]), (StatusCode::OK, &serde_json::json!(true), &serde_json::json!(1), &serde_json::json!(2)), "{first}");
         let (_, second) = take(run.clone(), "failure").await;
