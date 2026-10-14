@@ -983,7 +983,7 @@ use super::*;
         let agent_token = auth::pat::create_agent_scoped(&pool, "adv-run-agent", "advisor test agent", None, agent_scope).await.unwrap();
         let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
         let image = seed_image(&state.model_catalog, org.as_uuid()).await;
-        let app = build_app(state);
+        let app = build_app(state.clone());
         let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
         let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
         let (own_key, advisor_key) = ("sk-executor-own-key-1111", "sk-advisor-own-key-2222");
