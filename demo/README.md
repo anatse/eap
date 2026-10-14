@@ -28,6 +28,24 @@ level above `cargo test`.
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 
+## Playwright validation image
+
+Для запуска Playwright-проверки managed validation server должен разрешать образ
+`mcr.microsoft.com/playwright:v1.62.1-noble`. Скрипт добавит его в
+`APP_VALIDATION_IMAGE_ALLOWLIST` указанной runtime-копии и сохранит резервную
+копию `run-platform.sh`. Он не запускает и не перезапускает сервер:
+
+```sh
+sh /path/to/EnterpriseGitPlatform/demo/allow-playwright-validation-image.sh \
+  /path/to/enterprise-git-platform-runtime/enterprise-git-platform
+```
+
+После этого из runtime-копии запустите сервер обычной командой:
+
+```sh
+sh ./run-platform.sh up
+```
+
 ## Image registry of the stand
 
 The stand has its own OCI registry (`distribution`), so the images of the stand -- the validation image and the worker images -- are pulled
