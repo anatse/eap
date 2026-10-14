@@ -698,59 +698,100 @@ REQ-ACI-025; общий mutable счётчик по задаче без chain/pi
 
 ### D17. Breaker deployment через существующий model admission
 
-Принято пользователем 2026-10-13. Реализация 4.48 по-прежнему начинается после ревью D17 уровня Opus.
+Принято пользователем 2026-10-13. Ревью уровня Opus проведено 2026-10-14;
+уточнения ниже приняты пользователем 2026-10-14 (варианты A, a, (i)), 4.48
+разрешена в этой редакции.
 
-Не по строке имени модели и не по профилю: scope — catalog entity deployment
-и его закреплённая версия, общие для обращающихся к ним задач/ролей.
+Не по строке имени модели и не по профилю: scope состояния breaker — catalog
+entity deployment, общий для обращающихся к нему задач/ролей и всех его версий.
+Это тот же ключ, что у `model_deployment_pause`, `managed_job_intent` и ledger
+бюджета: dispatcher до создания Run знает только entity, а новая версия
+deployment (например, изменённый бюджет) указывает на тот же endpoint и не
+должна начинать с закрытого breaker вторую серию к недоступному провайдеру.
 Поле deployment `provider_circuit_breaker` отсутствует/null — breaker выключен.
 При включении: `failure_threshold` (1…100, предлагается 3),
-`cooldown_seconds` (1…3600, предлагается 300).
-Старые pins не получают новую конфигурацию автоматически.
+`cooldown_seconds` (1…3600, предлагается 300). Порог и cooldown читаются из
+текущей версии deployment в момент обработки receipt или admission: это защита
+общего ресурса, а не поведение конкретного Run, поэтому закреплённая версия Run
+их не замораживает. Receipt хранит закреплённую версию Run для аудита.
 
-Расширяем существующий model admission и durable `model_deployment_pause`,
-сохраняя общую паузу известного reset/бюджета. Circuit-состояние различает
-deployment versions; старый ответ не меняет состояние новой версии. Считается
-авторитетный исход реального model request с request key и Run/deployment pins,
-а не сводка Job или произвольный callback. Receipt идемпотентен.
+Расширяем существующий model admission (`model-requests/admit`) и durable
+`model_deployment_pause`, сохраняя общую паузу известного reset/бюджета;
+источник паузы breaker — отдельное значение `limit_source`. Считается исход
+реального model request, допущенного admission: receipt принимается только по
+уже выданному request key, от grant того же активного Run и для deployment,
+закреплённого на этом Run. Платформа сам запрос не наблюдает, поэтому
+«авторитетный» означает именно эту привязку, а не сводку Job или произвольный
+callback. Admission и receipt MUST отклонять deployment, не закреплённый на Run
+(сейчас admit принимает `deployment_catalog_entity_id` из тела запроса без
+сверки). Advisor — второй deployment того же Run: его entity и версия
+закрепляются на Run так же, как основной deployment, а его запросы идут в
+breaker своего deployment. Receipt идемпотентен.
 Timeout/connection и временные HTTP отказы повышают серию; успешный ответ
-обнуляет её. HTTP 400/401/403 и отказ бюджетного admission не повышают серию.
-Параллельные исходы сериализуются по durable scope; отменённый/неактуальный
-permit не меняет текущую серию.
+обнуляет её. HTTP 400/401/403 и отказ admission (бюджет или открытый breaker)
+не повышают серию. Параллельные исходы сериализуются по durable scope;
+отменённый/неактуальный permit не меняет текущую серию.
 
 После порога breaker открыт до cooldown; общий reset/бюджет не укорачивается.
-Пока он открыт, admission запрещает запрос, а существующий dispatcher не создаёт
-Run/Job для ожидающей работы. После cooldown допускается один актуальный
-probe permit. Он имеет durable identity/срок, ограниченный model request;
-worker обязан соблюдать его deadline. Успех закрывает breaker, временный
+Пока он открыт, admission отказывает отдельным кодом `deployment_circuit_open`
+с `retry_at`, а существующий dispatcher не создаёт Run/Job для ожидающей работы;
+в half-open dispatcher допускает не более одного нового Run на deployment.
+Worker обрабатывает этот отказ как `token_budget`: Run завершается resumable
+отказом admission, который не является обращением к модели — не расходует
+coding `max_attempts` (REQ-ACI-025) и счётчик `max_provider_attempts` (D16),
+как сейчас исключён `deployment_budget`. Открытый вопрос (не решён, к решению
+пользователя до 4.48): снимает ли ручное снятие паузы (`lifted_by`) и открытый
+breaker, и обнуляется ли при этом серия.
+
+После cooldown допускается один актуальный probe permit с durable identity,
+поколением breaker и сроком. Клиент модели сейчас ограничен только
+`read_timeout` (время простоя), поэтому стрим может длиться дольше любого срока.
+Для probe-запроса worker ставит общий предел длительности, равный сроку permit;
+обрыв по этому пределу — временный отказ. Успех закрывает breaker, временный
 отказ открывает снова. Потеря ответа, смерть worker и restart разрешаются
-истечением/fencing permit; late/duplicate ответ старого probe не закрывает
-новый breaker. Это требует проверки реального client timeout, не только
-изменения timestamp в тесте.
+истечением/fencing permit; late/duplicate ответ старого probe (прежнее
+поколение) не закрывает новый breaker. Это требует проверки реального client
+timeout, не только изменения timestamp в тесте.
 
 Отвергнутые варианты: локальный breaker в controller — расходится между
 репликами; breaker по имени модели — смешивает провайдеров; конфигурация
 breaker в профиле — даёт противоречащие пороги для общего deployment;
-отпустить все запросы после cooldown — создаёт новую волну отказов.
+отпустить все запросы после cooldown — создаёт новую волну отказов; состояние
+по entity + версии — правка deployment открывает вторую серию к тому же
+endpoint, а dispatcher не знает версию до Run; ключ по endpoint (URL + модель) —
+новая сущность без нужды; продление probe permit heartbeat'ом — сложнее
+fencing при той же пользе; исключить advisor-запросы из breaker — оставляет
+второй deployment без защиты.
 
 ### D18. Продолжение не обходит отмену и gates
 
 Future timeout завершает только Run: task/claim остаются для существующего
-отложенного retry и checkpoint. Один родитель получает одно продолжение,
-с новым grant и прежними pins. Рабочая сессия, review/MR и visit не меняются.
-Cancel отменяет retry/created Run и отзывает grant. Non-active execution
+отложенного retry и checkpoint (уже сейчас timeout классифицируется как
+`provider_unavailable`). Один родитель получает одно продолжение,
+с новым grant и прежними pins; сегодня это держится косвенно на
+`UNIQUE (intent_id, attempt)` таблицы `managed_job_retry`, а `parent_run_id`
+уникальным не является — 4.49 закрепляет это ограничением на `parent_run_id`. Рабочая сессия, review/MR и visit не меняются.
+Cancel отменяет retry/created Run и отзывает grant; продолжение, уже
+получившее Job, отменяется существующим путём отмены активного Run, и 4.49
+доказывает, что его grant тоже отзывается. Non-active execution
 не dispatch; «продолжить сейчас» для него по-прежнему 409.
 Поздний ответ принадлежит старому запуску и не продвигает новый visit.
 
 Историческая cancelled-задача не оживает только потому, что последний Run
 имел timeout: неизвестно, не отменил ли её человек. Для старого follow-up
 нужно отдельное явно разрешённое восстановление через существующую команду
-с audit исходной причины и сохранением связей; history не переписывается.
+возврата отменённой задачи (`POST /repos/{id}/tasks/{task_id}/reopen`,
+capability `cancelled-task-reopen`, REQ-RCT-001) с audit исходной причины и
+сохранением связей; history не переписывается.
 Миграция или SQL, объявляющие любой cancelled task активным, отвергнуты.
 
 Порядок срезов: 4.46 — лимит профиля end-to-end; 4.47 — авторитетный
 model outcome receipt (breaker ещё не включается); 4.48 — полноценный
 shared breaker/admission/probe и UI; 4.49 — живое controller-driven
-продолжение review follow-up. Это не приёмка Discovery/Delivery 5.1.
+продолжение review follow-up. Большая часть D18 (отложенный retry, отмена retry
+и created Run с отзывом grant, 409 resume-wait для non-active execution) уже
+реализована, поэтому 4.49 — в основном живое доказательство, а не новая
+механика. Это не приёмка Discovery/Delivery 5.1.
 
 
 ## D19 — последовательные приёмки по стратегии (решение пользователя 2026-10-12)
