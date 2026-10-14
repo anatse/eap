@@ -1265,6 +1265,22 @@ pub async fn admit_deployment_model_request(
             })),
         ).into_response();
     }
+    // REQ-PLW-017: an open breaker refuses before anything is reserved, with its own code and the time the cooldown ends. This is
+    // not a call to the model and not a budget refusal, so it leaves no ledger row and no series.
+    match state.agent_runs.deployment_breaker_open_until(deployment_id).await {
+        Ok(Some(until)) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "code":"deployment_circuit_open",
+                    "message":"the deployment circuit breaker is open after repeated temporary provider failures; new model requests wait for the cooldown",
+                    "retry_at":until,
+                })),
+            ).into_response();
+        }
+        Ok(None) => {}
+        Err(error) => return error_response(error),
+    }
     match state.agent_runs.admit_deployment_usage_request(admission, token_limit, window_seconds).await {
         Ok(Some((event, created))) => (
             if created { StatusCode::CREATED } else { StatusCode::OK },

@@ -626,11 +626,33 @@ fn model_request_outcome(error: &anyhow::Error) -> &'static str {
 #[derive(Debug)]
 pub(super) struct DeploymentBudgetUnavailable {
     pub retry_at: Option<String>,
+    /// `deployment_budget` (the token window is full) or `circuit_breaker` (the deployment's breaker is open, REQ-PLW-017). Neither is
+    /// a call to the model: neither spends an attempt of the chain.
+    pub limit_source: &'static str,
 }
 
 impl std::fmt::Display for DeploymentBudgetUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "deployment token budget is unavailable (token_budget)")
+        match self.limit_source {
+            "circuit_breaker" => write!(formatter, "deployment circuit breaker is open (deployment_circuit_open)"),
+            _ => write!(formatter, "deployment token budget is unavailable (token_budget)"),
+        }
+    }
+}
+
+/// What a refused admission means to the worker, from the body of the refusal; `None` for any other refusal.
+fn admission_refusal(body: &str) -> Option<anyhow::Error> {
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    let retry_at = || value.get("retry_at").and_then(Value::as_str).map(str::to_owned);
+    match value.get("code").and_then(Value::as_str)? {
+        "token_budget" => Some(anyhow::Error::new(DeploymentBudgetUnavailable { retry_at: retry_at(), limit_source: "deployment_budget" })),
+        "deployment_circuit_open" => Some(anyhow::Error::new(DeploymentBudgetUnavailable { retry_at: retry_at(), limit_source: "circuit_breaker" })),
+        "token_request_exceeds_budget" => Some(anyhow::Error::new(RequestExceedsBudget {
+            message: value.get("message").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            needed_tokens: value.get("needed_tokens").and_then(Value::as_u64),
+            token_limit: value.get("token_limit").and_then(Value::as_u64),
+        })),
+        _ => None,
     }
 }
 
@@ -690,10 +712,14 @@ fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
         let retry_after_seconds = budget.retry_at.as_deref()
             .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
             .map(|value| (value.timestamp() - chrono::Utc::now().timestamp()).max(1) as u64);
+        let message = match budget.limit_source {
+            "circuit_breaker" => "provider_unavailable: the deployment circuit breaker is open",
+            _ => "provider_unavailable: deployment token budget is exhausted",
+        };
         return Some(AttemptFailure::new(
             "provider_unavailable",
-            "provider_unavailable: deployment token budget is exhausted".to_owned(),
-            json!({ "status": 429, "retry_after_seconds": retry_after_seconds, "retry_at": budget.retry_at, "limit_source": "deployment_budget" }),
+            message.to_owned(),
+            json!({ "status": 429, "retry_after_seconds": retry_after_seconds, "retry_at": budget.retry_at, "limit_source": budget.limit_source }),
         ));
     }
     if let Some(http) = error.chain().find_map(|cause| cause.downcast_ref::<ModelHttpError>())
@@ -1961,21 +1987,8 @@ impl Worker {
         let status = response.status();
         let body = response.text().await.context("read managed model admission")?;
         if !status.is_success() {
-            if let Ok(value) = serde_json::from_str::<Value>(&body)
-                && value.get("code").and_then(Value::as_str) == Some("token_budget")
-            {
-                return Err(anyhow::Error::new(DeploymentBudgetUnavailable {
-                    retry_at: value.get("retry_at").and_then(Value::as_str).map(str::to_owned),
-                }));
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(&body)
-                && value.get("code").and_then(Value::as_str) == Some("token_request_exceeds_budget")
-            {
-                return Err(anyhow::Error::new(RequestExceedsBudget {
-                    message: value.get("message").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                    needed_tokens: value.get("needed_tokens").and_then(Value::as_u64),
-                    token_limit: value.get("token_limit").and_then(Value::as_u64),
-                }));
+            if let Some(refusal) = admission_refusal(&body) {
+                return Err(refusal);
             }
             bail!("managed model admission returned {status}: {}", truncate(&body));
         }
@@ -5620,10 +5633,30 @@ mod tests {
         assert!(super::provider_unavailable(&error).is_none(), "waiting does not mend it, so it is not a provider failure");
     }
 
+    /// plw 4.48 (REQ-PLW-017): the refusal of an open breaker is its own code, read by the worker as a wait with the source
+    /// `circuit_breaker`, never as a call to the model and never as a failure of the worker's request.
+    #[test]
+    fn an_open_breaker_is_a_resumable_wait_with_its_own_source() {
+        let refusal = |body: serde_json::Value| super::admission_refusal(&body.to_string());
+        let open = refusal(json!({ "code": "deployment_circuit_open", "retry_at": "2030-01-01T00:00:00Z" })).expect("the open breaker is a known refusal");
+        let failure = super::provider_unavailable(&open).expect("an open breaker pauses the attempt");
+        assert_eq!(failure.class, "provider_unavailable");
+        assert_eq!(failure.data["limit_source"], "circuit_breaker");
+        assert_eq!(failure.data["retry_at"], "2030-01-01T00:00:00Z");
+        assert!(failure.data["retry_after_seconds"].as_i64().is_some_and(|seconds| seconds > 0));
+        assert!(failure.text.contains("circuit breaker"), "{}", failure.text);
+
+        let budget = refusal(json!({ "code": "token_budget", "retry_at": null })).expect("the budget refusal stays known");
+        assert_eq!(super::provider_unavailable(&budget).unwrap().data["limit_source"], "deployment_budget");
+        assert!(refusal(json!({ "code": "token_request_exceeds_budget", "message": "too big" })).unwrap().downcast_ref::<super::RequestExceedsBudget>().is_some());
+        assert!(refusal(json!({ "code": "something_else" })).is_none() && super::admission_refusal("not json").is_none());
+    }
+
     #[test]
     fn deployment_budget_refusal_is_a_resumable_provider_failure() {
         let error = anyhow::Error::new(super::DeploymentBudgetUnavailable {
             retry_at: Some("2030-01-01T00:00:00Z".into()),
+            limit_source: "deployment_budget",
         });
 
         let failure = super::provider_unavailable(&error).expect("budget refusal pauses a coding attempt");

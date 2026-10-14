@@ -1225,6 +1225,67 @@ use super::*;
         Ok(())
     }
 
+    /// plw 4.48 (REQ-PLW-017): admission of a deployment whose breaker is open is refused with its own code and the end of the
+    /// cooldown, before anything is reserved; it is admitted again when the cooldown ends or the setting is removed.
+    #[tokio::test]
+    async fn admission_refuses_with_its_own_code_while_the_breaker_of_the_deployment_is_open() -> Result<(), Box<dyn std::error::Error>> {
+        let repo_root = tempfile::tempdir()?;
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Breaker Org", common::OrgSlug::new(format!("brk_{}", Uuid::new_v4().simple()))?).await?;
+        bind_and_invalidate(&state, org_id, "brk-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = create_repo_in_org(&state, org_id, &format!("brk-admission-{}", Uuid::new_v4().simple())).await;
+        state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Provider, "brk-provider",
+            &serde_json::json!({"display_name":"Breaker test", "kind":"openai-compatible", "base_url":"http://model.test/v1", "secret_ref":{"store":"kubernetes", "name":"brk-key"}, "external":false, "enabled":true}),
+            "test-admin",
+        ).await?;
+        let body = |breaker: bool| {
+            let mut body = serde_json::json!({"provider":"brk-provider", "model_id":"test-model", "compatibility_profile":"openai-chat-completions-v1", "capabilities":[], "max_concurrency":1, "enabled":true});
+            if breaker { body["provider_circuit_breaker"] = serde_json::json!({"failure_threshold": 2, "cooldown_seconds": 300}); }
+            body
+        };
+        let deployment = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Deployment, "brk-model", &body(true), "test-admin").await?;
+        let run_id = Uuid::new_v4();
+        state.agent_runs.create(metadata::NewAgentRun {
+            id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+            subject: "brk-agent".into(), token_kind: "agent".into(), harness: "test".into(), provider: Some("brk-provider".into()),
+            model_id: Some("test-model".into()), profile_id: None, profile_version: None, deployment_id: Some("brk-model".into()),
+            deployment_catalog_entity_id: Some(deployment.id), deployment_version: Some(1),
+            model_secret_store: Some("platform".into()), model_secret_name: Some("brk-key".into()), model_secret_version: Some(1),
+        }).await?;
+        let app = build_app(state.clone());
+        let grant = run_grant_as(&pool, "brk-agent", run_id).await;
+        let admit = |key: &'static str| {
+            let (app, grant, path) = (app.clone(), grant.clone(), format!("/repos/{}/agent-runs/{run_id}/model-requests/admit", repo_id.as_uuid()));
+            async move { post_json_as(&app, Some(&grant), &path, serde_json::json!({"request_key": key, "origin":"coding", "estimated_input_tokens":10})).await }
+        };
+        let ledger = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1").bind(deployment.id).fetch_one(&pool).await.unwrap() };
+
+        let (status, admitted) = admit("closed-1").await;
+        assert_eq!(status, StatusCode::CREATED, "a deployment with a closed breaker is admitted: {admitted}");
+
+        sqlx::query("INSERT INTO model_deployment_breaker (deployment_catalog_entity_id, state, generation, opened_at, cooldown_until) VALUES ($1, 'open', 1, now(), now() + interval '300 seconds')")
+            .bind(deployment.id).execute(&pool).await?;
+        let (status, refused) = admit("open-1").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+        assert_eq!(refused["code"], "deployment_circuit_open", "{refused}");
+        let retry_at = chrono::DateTime::parse_from_rfc3339(refused["retry_at"].as_str().expect("the refusal names the end of the cooldown"))?;
+        assert!((290..=300).contains(&(retry_at.timestamp() - chrono::Utc::now().timestamp())), "{refused}");
+        assert_eq!(ledger().await, 1, "a refused request reserves nothing: only the request admitted before is on the ledger");
+
+        sqlx::query("UPDATE model_deployment_breaker SET cooldown_until = now() - interval '1 second' WHERE deployment_catalog_entity_id = $1").bind(deployment.id).execute(&pool).await?;
+        let (status, admitted) = admit("after-cooldown").await;
+        assert_eq!(status, StatusCode::CREATED, "the cooldown has ended: {admitted}");
+
+        sqlx::query("UPDATE model_deployment_breaker SET cooldown_until = now() + interval '300 seconds' WHERE deployment_catalog_entity_id = $1").bind(deployment.id).execute(&pool).await?;
+        state.model_catalog.new_version(deployment.id, 1, &body(false), "test-admin").await?;
+        let (status, admitted) = admit("setting-removed").await;
+        assert_eq!(status, StatusCode::CREATED, "a version without the setting has no breaker: {admitted}");
+        Ok(())
+    }
+
     /// plw 4.47 (REQ-PLW-017): admit and the receipt name a deployment from the request body, but only the deployment
     /// pinned on the Run is accepted; another deployment of the same organization gets nothing recorded.
     #[tokio::test]
