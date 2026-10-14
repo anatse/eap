@@ -47,9 +47,9 @@ awk -v anchor="$ANCHOR" -v marker="$MARKER" -v image="$IMAGE" '
   if ($0 == anchor) {
     printf "\n%s\n", marker
     printf "APP_PLAYWRIGHT_VALIDATION_IMAGE=\"%s\"\n", image
-    print "case \",\$APP_VALIDATION_IMAGE_ALLOWLIST,\" in"
-    print "  *\",\$APP_PLAYWRIGHT_VALIDATION_IMAGE,\"*) ;;"
-    print "  *) APP_VALIDATION_IMAGE_ALLOWLIST=\"\${APP_VALIDATION_IMAGE_ALLOWLIST:+\$APP_VALIDATION_IMAGE_ALLOWLIST,}\$APP_PLAYWRIGHT_VALIDATION_IMAGE\" ;;"
+    print "case \",$APP_VALIDATION_IMAGE_ALLOWLIST,\" in"
+    print "  *\",$APP_PLAYWRIGHT_VALIDATION_IMAGE,\"*) ;;"
+    print "  *) APP_VALIDATION_IMAGE_ALLOWLIST=\"${APP_VALIDATION_IMAGE_ALLOWLIST:+$APP_VALIDATION_IMAGE_ALLOWLIST,}$APP_PLAYWRIGHT_VALIDATION_IMAGE\" ;;"
     print "esac"
     print "export APP_VALIDATION_IMAGE_ALLOWLIST"
     inserted = 1
