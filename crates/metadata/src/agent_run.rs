@@ -394,27 +394,10 @@ async fn managed_deployment_is_bound_to_run(
             SELECT 1 FROM agent_run r
              WHERE r.id = $1 AND r.repo_id = $2 AND r.subject = $3
                AND r.status IN ('created', 'running')
-               AND (r.deployment_catalog_entity_id = $4 OR (
-                    $5 IN ('advisor-plan', 'advisor-failure')
-                    AND EXISTS (
-                        SELECT 1
-                          FROM repository repo
-                          JOIN catalog_entity profile
-                            ON profile.org_id = repo.org_id AND profile.kind = 'profile'
-                           AND profile.slug = r.profile_id
-                          JOIN catalog_entity_version profile_version
-                            ON profile_version.entity_id = profile.id AND profile_version.version = profile.current_version
-                          JOIN catalog_entity advisor
-                            ON advisor.id = $4 AND advisor.org_id = repo.org_id AND advisor.kind = 'deployment'
-                          JOIN catalog_entity_version advisor_version
-                            ON advisor_version.entity_id = advisor.id AND advisor_version.version = advisor.current_version
-                         WHERE repo.id = r.repo_id
-                           AND profile_version.body->'ready' = 'true'::jsonb
-                           AND profile_version.body->>'advisor_deployment' = advisor.slug
-                           AND profile_version.body->>'advisor_consultations_per_attempt' ~ '^[1-9][0-9]*$'
-                           AND advisor_version.body->'enabled' = 'true'::jsonb
-                    )
-               ))
+               AND (
+                    (r.deployment_catalog_entity_id = $4 AND $5 NOT IN ('advisor-plan', 'advisor-failure'))
+                    OR (r.advisor_deployment_catalog_entity_id = $4 AND $5 IN ('advisor-plan', 'advisor-failure'))
+               )
         )",
     )
     .bind(run_id)
@@ -426,7 +409,6 @@ async fn managed_deployment_is_bound_to_run(
     .await
     .map_err(|error| Error::Other(format!("failed to validate managed model deployment binding: {error}")))
 }
-
 impl PostgresAgentRunRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
