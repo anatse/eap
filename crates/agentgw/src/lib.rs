@@ -3776,6 +3776,16 @@ impl ServerHandler for AgentGateway {}
 #[path = "tests/context_manifest_tests.rs"]
 mod context_manifest_tests;
 
+/// rmcp ends a session after `keep_alive` without a session event (a client message or a reply from the tool). A
+/// tool call that runs longer than that sends no event, so the default of 300 seconds cut every long call -- a
+/// validation Job for a cold build -- and dropped its Job with it. The timeout is therefore a setting
+/// (`APP_MCP_SESSION_KEEP_ALIVE_SECS`) that has to cover the longest call a tool is allowed to run.
+pub fn session_manager(keep_alive: std::time::Duration) -> LocalSessionManager {
+    let mut manager = LocalSessionManager::default();
+    manager.session_config.keep_alive = Some(keep_alive);
+    manager
+}
+
 /// Builds the real `tower::Service` `apps/server` mounts at its own MCP
 /// route (`/mcp`) via `axum::Router::route_service`. Stateless session
 /// management (`LocalSessionManager`, in-memory, per-process) is suitable for
@@ -3790,10 +3800,12 @@ mod context_manifest_tests;
 /// caller (here, `main()`, from `config::AppConfig::mcp_allowed_hosts`)
 /// passes the real one. An empty slice is rmcp's own "allow any host"
 /// escape hatch, not "keep rmcp's default".
-pub fn service(gateway: AgentGateway, allowed_hosts: Vec<String>) -> StreamableHttpService<AgentGateway, LocalSessionManager> {
+///
+/// `session_keep_alive` is the idle timeout of one MCP session, see [`session_manager`].
+pub fn service(gateway: AgentGateway, allowed_hosts: Vec<String>, session_keep_alive: std::time::Duration) -> StreamableHttpService<AgentGateway, LocalSessionManager> {
     StreamableHttpService::new(
         move || Ok(gateway.clone()),
-        Arc::new(LocalSessionManager::default()),
+        Arc::new(session_manager(session_keep_alive)),
         StreamableHttpServerConfig::default().with_allowed_hosts(allowed_hosts),
     )
 }

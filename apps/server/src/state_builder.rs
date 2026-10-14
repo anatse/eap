@@ -379,6 +379,7 @@ pub(crate) async fn build_state(
         kata_runtime_class: None,
         validation_image_allowlist: Vec::new(),
         mcp_allowed_hosts: vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()],
+        mcp_session_keep_alive: std::time::Duration::from_secs(3900),
         region_role: state::RegionRole::Primary,
         primary_base_url: None,
         blob_store,
