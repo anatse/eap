@@ -1049,6 +1049,37 @@ mod tests {
         assert_eq!(rows, 2);
     }
 
+    #[tokio::test]
+    async fn a_model_receipt_without_a_durable_admission_is_rejected() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let org_id = Uuid::new_v4();
+        let org_slug = format!("org_{}", org_id.simple());
+        sqlx::query("INSERT INTO organization (id, parent_id, name, slug, path) VALUES ($1, NULL, $2, $3, $3::ltree)")
+            .bind(org_id).bind(&org_slug).bind(&org_slug).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id).execute(&pool).await.unwrap();
+        let deployment_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+            .bind(deployment_id).bind(org_id).bind(format!("dep-{}", deployment_id.simple())).execute(&pool).await.unwrap();
+        let repository = PostgresAgentRunRepository::new(pool);
+        let run_id = Uuid::new_v4();
+        repository.create(NewAgentRun {
+            id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None,
+            repository_change_id: None, parent_run_id: None, subject: "agent-a".into(),
+            token_kind: "agent".into(), harness: "test".into(), provider: None, model_id: None,
+            profile_id: None, profile_version: None, deployment_id: Some("dep-test".into()),
+            deployment_catalog_entity_id: Some(deployment_id), deployment_version: Some(1),
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap();
+
+        let receipt = repository.record_deployment_usage(NewDeploymentTokenUsageEvent {
+            deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id,
+            subject: "agent-a".into(), request_key: "never-admitted".into(), origin: "propose".into(),
+            input_tokens: Some(1), output_tokens: Some(1),
+        }).await;
+        assert!(matches!(receipt, Err(Error::Forbidden(_))), "a caller cannot mint model receipts without an admission: {receipt:?}");
+    }
+
     async fn failed_run(repository: &PostgresAgentRunRepository, repo_id: RepoId, subject: &str) -> Uuid {
         let id = Uuid::new_v4();
         repository
