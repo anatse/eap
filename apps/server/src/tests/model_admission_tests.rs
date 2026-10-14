@@ -1050,6 +1050,8 @@ use super::*;
             "SELECT advisor_deployment_catalog_entity_id, advisor_deployment_version FROM agent_run WHERE id = $1",
         ).bind(run_uuid).fetch_one(&pool).await.unwrap();
         assert_eq!(advisor_pin, (Some(advisor_uuid), Some(1)), "the run pins the advisor entity and version selected by its profile version");
+        let latest_advisor = state.model_catalog.new_version(advisor_uuid, 1, &deployment(&format!("own-{s}")), "adv-ctl").await.unwrap();
+        assert_eq!(latest_advisor.version, 2);
 
         let request_key = format!("advisor-receipt-{s}");
         state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
