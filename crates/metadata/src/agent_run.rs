@@ -866,7 +866,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         let rows: Vec<WindowRow> = sqlx::query_as(
             "WITH clock AS (SELECT clock_timestamp() AS now) \
              SELECT clock.now, (SELECT min(recorded_at) FROM (SELECT server_recorded_at AS recorded_at FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 UNION ALL SELECT COALESCE(server_recorded_at, created_at) FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1) history), \
-                    e.id, e.deployment_catalog_entity_id, e.repo_id, e.agent_run_id, e.request_key, e.origin, e.input_tokens, e.output_tokens, e.is_unknown, e.request_state, e.reserved_tokens, e.estimated_input_tokens, e.server_recorded_at \
+                    e.id, e.deployment_catalog_entity_id, e.repo_id, e.agent_run_id, e.request_key, e.origin, e.input_tokens, e.output_tokens, e.is_unknown, e.request_state, e.reserved_tokens, e.estimated_input_tokens, e.server_recorded_at, e.request_outcome \
              FROM clock LEFT JOIN deployment_token_usage_event e ON e.deployment_catalog_entity_id = $1 \
                AND (e.request_state = 'reserved' OR e.server_recorded_at > CASE WHEN $2::double precision >= 10000000000.0 THEN '-infinity'::timestamptz \
                  ELSE clock.now - make_interval(secs => $2::double precision) END \

@@ -1070,11 +1070,11 @@ use super::*;
 
         let request_key = format!("advisor-receipt-{s}");
         state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
-            deployment_catalog_entity_id: advisor_uuid, repo_id, agent_run_id: run_uuid, subject: "adv-run-agent".into(),
+            deployment_catalog_entity_id: advisor_uuid, repo_id: repo, agent_run_id: run_uuid, subject: "adv-run-agent".into(),
             request_key: request_key.clone(), origin: "advisor-plan".into(), estimated_input_tokens: 8, max_output_tokens: None,
         }, None, None).await.unwrap().expect("the pinned advisor request is admitted");
         let (advisor_receipt, created) = state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
-            deployment_catalog_entity_id: advisor_uuid, repo_id, agent_run_id: run_uuid, subject: "adv-run-agent".into(),
+            deployment_catalog_entity_id: advisor_uuid, repo_id: repo, agent_run_id: run_uuid, subject: "adv-run-agent".into(),
             request_key, origin: "advisor-plan".into(), input_tokens: None, output_tokens: None,
             request_outcome: "transient_failure".into(),
         }).await.unwrap();
@@ -1272,7 +1272,7 @@ use super::*;
         // The window is busy: 700 used. 300 + 500 = 800 fits an empty window, not this one: the ordinary budget denial with its time.
         state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: "fit-agent".into(),
-            request_key: "busy".into(), origin: "coding".into(), input_tokens: Some(500), output_tokens: Some(200),
+            request_key: "busy".into(), origin: "coding".into(), input_tokens: Some(500), output_tokens: Some(200), request_outcome: "success".into(),
         }).await?;
         let (status, busy) = post_json_as(&app, Some(&owner), &admit, serde_json::json!({"request_key":"busy-window", "origin":"coding", "estimated_input_tokens":300})).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{busy}");

@@ -915,14 +915,22 @@ fn db_error(error: sqlx::Error) -> Error {
 }
 
 /// The deployment probe's stable dependency hash; catalog readiness and edits use the same inputs.
+///
+/// REQ-PLW-021: the response limit is part of it, because it changes the request every check sends, so an admission is not
+/// carried over to a deployment whose limit was changed. A deployment without a limit hashes as it always did, so the
+/// admissions of deployments that never set one stay valid. The token limit and its window are not inputs: they decide
+/// whether a check can be sent, not what the model does with it.
 #[allow(clippy::indexing_slicing)]
 pub fn verification_hash(deployment: &Value, provider: &Value) -> String {
-    let subject = serde_json::json!({
+    let mut subject = serde_json::json!({
         "model_id": deployment["model_id"],
         "compatibility_profile": deployment["compatibility_profile"],
         "base_url": provider["base_url"],
         "secret_ref": provider["secret_ref"],
     });
+    if let Some(limit) = deployment.get("max_output_tokens").filter(|limit| !limit.is_null()) {
+        subject["max_output_tokens"] = limit.clone();
+    }
     let digest = sha2::Sha256::digest(subject.to_string().as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -1660,6 +1668,25 @@ mod role_tests {
     }
 
     /// `agent-authored-proposal`: the catalog can say which deployment writes proposals.
+    /// REQ-PLW-021: the response limit is an input of the configuration hash, so an admission is not carried over to a changed
+    /// limit; a deployment that sets no limit keeps the hash it always had; the token limit and its window are not inputs.
+    #[test]
+    fn the_response_limit_changes_the_configuration_hash_and_a_deployment_without_one_keeps_its_hash() {
+        let provider = json!({"base_url": "http://p/v1", "secret_ref": {"store": "kubernetes", "name": "k"}});
+        let deployment = |extra: Value| {
+            let mut body = json!({"model_id": "m", "compatibility_profile": "openai-chat-completions-v1"});
+            for (key, value) in extra.as_object().unwrap() { body[key] = value.clone(); }
+            body
+        };
+        let without = verification_hash(&deployment(json!({})), &provider);
+        assert_eq!(without, "e589ef6e8abf837a7a59b433714535e3807821811c8191ec2a8cd968726ebec5", "no limit: the hash computed before the limit was an input");
+        assert_eq!(without, verification_hash(&deployment(json!({"max_output_tokens": null})), &provider), "an unset limit is no limit");
+        let limited = verification_hash(&deployment(json!({"max_output_tokens": 300})), &provider);
+        assert_ne!(without, limited);
+        assert_ne!(limited, verification_hash(&deployment(json!({"max_output_tokens": 301})), &provider));
+        assert_eq!(limited, verification_hash(&deployment(json!({"max_output_tokens": 300, "token_limit": 5000, "token_window_seconds": 60})), &provider), "the budget does not change what the model is asked");
+    }
+
     #[test]
     fn a_runtime_may_take_the_propose_role_and_no_role_that_does_not_exist() {
         for role in ["explore", "coding", "propose"] {

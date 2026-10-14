@@ -3849,6 +3849,9 @@ export interface VerificationCheck {
 
 export interface Verification {
   ok: boolean;
+  /// `false` when the budget refused the model request (REQ-PLW-021): nothing was stored, `ok` says nothing about the model.
+  request_sent?: boolean;
+  not_sent?: { code: "token_budget" | "request_too_large" | "admission_failed"; reason: string } | null;
   checks: VerificationCheck[];
   checked_at: string;
   checked_by: string;
@@ -3897,7 +3900,9 @@ export interface ProposeModelDiagnostic {
 /// Whether a deployment may write proposals (`agent-authored-proposal`, REQ-AAP-008).
 export interface ProposeAdmission {
   role: string;
-  status: "admitted" | "refused" | "temporarily_unavailable";
+  status: "admitted" | "refused" | "temporarily_unavailable" | "not_sent";
+  /// `false` when the latest attempt was refused by the budget before any model request (`status` is `not_sent`).
+  request_sent?: boolean;
   admitted: boolean;
   problems: ProposeProblem[];
   /// Valid proposals in a row the deployment had to write, and how many it wrote.

@@ -189,6 +189,67 @@ test("deployment editor exposes token budget settings", async ({ page }) => {
   await expect(page.getByTestId("deployment-budget-error")).toContainText("HTTP 403");
 });
 
+test("a check the budget refused is shown as not sent and is not a verdict on the model", async ({ page }) => {
+  const orgId = "00000000-0000-4000-8000-000000000001";
+  const deploymentId = "00000000-0000-4000-8000-000000000003";
+  const deployment = {
+    id: deploymentId, org_id: orgId, kind: "deployment", slug: "busy-model", version: 1,
+    body: { provider: "fixture-provider", model_id: "fixture-model", compatibility_profile: "openai-chat-completions-v1", max_concurrency: 1, token_limit: 1000, token_window_seconds: 3600, max_output_tokens: 100, enabled: true },
+    created_by: "fixture", changed_by: "fixture", changed_at: new Date().toISOString(),
+  };
+  const reason = "the request needs 900 tokens; the deployment token window has 10 of 1000 left";
+  const posts: string[] = [];
+  await page.clock.install({ time: new Date("2026-10-02T14:00:00Z") });
+  await page.addInitScript(() => {
+    sessionStorage.setItem("access_token", "fixture-token");
+    sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
+  });
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname.replace(/^\/api/, "");
+    let body: unknown = {};
+    if (path === "/me") body = { sub: "fixture", display_name: "Fixture admin", realm_roles: [] };
+    else if (path === "/users") body = { items: [], has_more: false };
+    else if (path === "/users/pat-identities") body = [];
+    else if (path === `/orgs/${orgId}`) body = { id: orgId, name: "Budget UI", slug: "budget-ui", path: "/budget-ui", kind: "ORGANIZATION" };
+    else if (path === `/orgs/${orgId}/descendants`) body = [];
+    else if (path === "/repos") body = [];
+    else if (path === `/orgs/${orgId}/model-catalog`) body = [deployment];
+    else if (path === `/orgs/${orgId}/model-catalog-secrets`) body = [];
+    else if (path === `/model-catalog/${deploymentId}/verification` || path === `/model-catalog/${deploymentId}/coding-admission`) body = null;
+    else if (path === `/model-catalog/${deploymentId}/propose-admission`) body = null;
+    else if (path === `/model-catalog/${deploymentId}/budget`) body = { status: "disabled", deployment_catalog_entity_id: deploymentId, token_limit: null, token_window_seconds: null, used_tokens: 0, remaining_tokens: null, unknown_events: 0, next_expiry_at: null, retry_at: null, history_started_at: null, history_complete: false, approximate_mode: false };
+    else if (path === `/model-catalog/${deploymentId}/verify`) {
+      posts.push(path);
+      body = { ok: false, request_sent: false, not_sent: { code: "token_budget", reason }, checks: [{ name: "token_budget", ok: false, detail: reason }], checked_at: new Date().toISOString(), checked_by: "fixture", accepted_by: null, accepted_reason: null, usage_confirmed: false, input_tokens: null, output_tokens: null, usage_warning: null, note: null };
+    } else if (path === `/model-catalog/${deploymentId}/verify-propose`) {
+      posts.push(path);
+      body = { role: "propose", status: "not_sent", request_sent: false, admitted: true, problems: [{ code: "token_budget", subject: "", detail: reason }], required: 3, passed: 3, checked_at: new Date().toISOString(), checked_by: "fixture", note: null };
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  });
+
+  await page.goto(`/orgs/${orgId}/models`);
+  const row = page.locator("li", { hasText: "busy-model" }).first();
+  await row.getByRole("button", { name: /Допустить к propose|Admit to propose/ }).click();
+  const admission = page.getByRole("dialog");
+  await expect(admission.getByText(/Запрос модели не отправлен|Model request not sent/).first()).toBeVisible();
+  await expect(admission.getByTestId("admission-problems")).toContainText("10 of 1000 left");
+  await expect(admission.getByText(/Проверка провалена|не пройдена|not passed/i)).toHaveCount(0);
+  await admission.getByRole("button", { name: /Закрыть|Close/ }).first().click();
+  await expect(row.getByText(/propose: запрос модели не отправлен|propose: model request not sent/)).toBeVisible();
+
+  await row.getByRole("button", { name: /^(Проверить|Verify)$/ }).click();
+  const verification = page.getByTestId("verification-not-sent");
+  await expect(verification).toContainText(/Запрос модели не отправлен|Model request not sent/);
+  await expect(verification).toContainText("10 of 1000 left");
+  await page.getByRole("button", { name: /Закрыть|Close/ }).first().click();
+  // The standing verification badge is as it was: a refused request is no verdict.
+  await expect(row.getByText(/^(не проверен|not verified)$/i).first()).toBeVisible();
+  await expect(row.getByText(/проверка провалена|check failed/i)).toHaveCount(0);
+  expect(posts).toEqual([`/model-catalog/${deploymentId}/verify-propose`, `/model-catalog/${deploymentId}/verify`]);
+});
+
 test("provider slug is validated before a key is stored and the provider list uses its display name", async ({ page }) => {
   const suffix = Date.now();
   const orgName = "Model catalog " + suffix;
