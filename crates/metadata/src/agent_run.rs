@@ -1065,6 +1065,54 @@ mod tests {
         assert!(matches!(receipt, Err(Error::Forbidden(_))), "a caller cannot mint model receipts without an admission: {receipt:?}");
     }
 
+    /// plw 4.47 (REQ-PLW-017): a Run pins its advisor deployment next to its own; the advisor origins use that pin and
+    /// the executor's origins use the other, in admission and in the receipt alike.
+    #[tokio::test]
+    async fn an_advisor_deployment_pinned_on_the_run_is_admitted_and_its_receipt_accepted() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let org_id = Uuid::new_v4();
+        let org_slug = format!("org_{}", org_id.simple());
+        sqlx::query("INSERT INTO organization (id, parent_id, name, slug, path) VALUES ($1, NULL, $2, $3, $3::ltree)")
+            .bind(org_id).bind(&org_slug).bind(&org_slug).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id).execute(&pool).await.unwrap();
+        let (executor, advisor) = (Uuid::new_v4(), Uuid::new_v4());
+        for id in [executor, advisor] {
+            sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+                .bind(id).bind(org_id).bind(format!("dep-{}", id.simple())).execute(&pool).await.unwrap();
+        }
+        let repository = PostgresAgentRunRepository::new(pool.clone());
+        let run_id = Uuid::new_v4();
+        repository.create(NewAgentRun {
+            id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None,
+            repository_change_id: None, parent_run_id: None, subject: "agent-a".into(),
+            token_kind: "agent".into(), harness: "test".into(), provider: None, model_id: None,
+            profile_id: None, profile_version: None, deployment_id: Some("dep-test".into()),
+            deployment_catalog_entity_id: Some(executor), deployment_version: Some(1),
+            model_secret_store: Some("platform".into()), model_secret_name: Some("key".into()), model_secret_version: Some(1),
+        }).await.unwrap();
+        sqlx::query("UPDATE agent_run SET advisor_deployment_catalog_entity_id = $2, advisor_deployment_version = 1 WHERE id = $1")
+            .bind(run_id).bind(advisor).execute(&pool).await.unwrap();
+
+        let admission = |deployment: Uuid, key: &str, origin: &str| super::NewDeploymentTokenUsageAdmission {
+            deployment_catalog_entity_id: deployment, repo_id, agent_run_id: run_id, subject: "agent-a".into(),
+            request_key: key.into(), origin: origin.into(), estimated_input_tokens: 5, max_output_tokens: None,
+        };
+        let refused = repository.admit_deployment_usage_request(admission(advisor, "advisor-as-executor", "coding"), None, None).await;
+        assert!(matches!(refused, Err(Error::Forbidden(_))), "the advisor deployment is not the executor's: {refused:?}");
+        let refused = repository.admit_deployment_usage_request(admission(executor, "executor-as-advisor", "advisor-plan"), None, None).await;
+        assert!(matches!(refused, Err(Error::Forbidden(_))), "the executor deployment is not the advisor's: {refused:?}");
+
+        repository.admit_deployment_usage_request(admission(advisor, "advisor-1", "advisor-plan"), None, None).await.unwrap().expect("the pinned advisor request is admitted");
+        let (receipt, created) = repository.record_deployment_usage(NewDeploymentTokenUsageEvent {
+            deployment_catalog_entity_id: advisor, repo_id, agent_run_id: run_id, subject: "agent-a".into(),
+            request_key: "advisor-1".into(), origin: "advisor-plan".into(), input_tokens: Some(3), output_tokens: Some(2),
+            request_outcome: "transient_failure".into(),
+        }).await.unwrap();
+        assert!(!created, "the receipt finalizes the admitted request");
+        assert_eq!(receipt.request_outcome, "transient_failure");
+    }
+
     async fn failed_run(repository: &PostgresAgentRunRepository, repo_id: RepoId, subject: &str) -> Uuid {
         let id = Uuid::new_v4();
         repository
