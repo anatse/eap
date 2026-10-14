@@ -1052,6 +1052,7 @@ use super::*;
         assert_eq!(advisor_pin, (Some(advisor_uuid), Some(1)), "the run pins the advisor entity and version selected by its profile version");
         let latest_advisor = state.model_catalog.new_version(advisor_uuid, 1, &deployment(&format!("own-{s}")), "adv-ctl").await.unwrap();
         assert_eq!(latest_advisor.version, 2);
+        assert_eq!(latest_advisor.body["provider"], format!("own-{s}"));
 
         let request_key = format!("advisor-receipt-{s}");
         state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
