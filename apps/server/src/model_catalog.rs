@@ -243,10 +243,14 @@ struct CatalogDiagnosticBudget {
 
 #[async_trait::async_trait]
 impl crate::model_verify::DiagnosticRequestBudget for CatalogDiagnosticBudget {
-    async fn reserve(&self, origin: &str, reserved_tokens: i64) -> Result<Option<String>, String> {
+    async fn reserve(&self, origin: &str, reserved_tokens: i64) -> Result<crate::model_verify::DiagnosticReservation, String> {
+        use crate::model_verify::DiagnosticReservation::{Admitted, Denied};
         // REQ-PLW-020: a request larger than the whole limit never fits, so it is refused as such: no model call, no wait.
         if let Some(limit) = self.token_limit.filter(|limit| reserved_tokens > *limit) {
-            return Err(format!("request_too_large: the request needs {reserved_tokens} tokens (input estimate plus response limit), more than the whole deployment token limit of {limit}; waiting for a new window does not help"));
+            return Ok(Denied {
+                code: "request_too_large",
+                detail: format!("the request needs {reserved_tokens} tokens (input estimate plus response limit), more than the whole deployment token limit of {limit}; waiting for a new window does not help"),
+            });
         }
         let key = Uuid::new_v4().to_string();
         let admitted = self.repository.admit_diagnostic_usage_request(NewDeploymentDiagnosticUsageReservation {
@@ -256,7 +260,23 @@ impl crate::model_verify::DiagnosticRequestBudget for CatalogDiagnosticBudget {
             origin: origin.to_owned(),
             reserved_tokens,
         }, self.token_limit, self.window_seconds).await.map_err(|error| error.to_string())?;
-        Ok(admitted.then_some(key))
+        if admitted {
+            return Ok(Admitted(key));
+        }
+        // REQ-PLW-021: the window is busy. The refusal names the reserve and what is left, or says there is no estimate.
+        let remaining = match (self.token_limit, self.window_seconds) {
+            (Some(limit), Some(window_seconds)) => self.repository.deployment_usage_window(self.deployment_id, window_seconds).await.ok().map(|snapshot| {
+                let usage = deployment_budget_usage(&snapshot, 0);
+                (limit, (limit.max(0) as u128).saturating_sub(usage.used.saturating_add(usage.reserved)), usage.unknown)
+            }),
+            _ => None,
+        };
+        let detail = match remaining {
+            Some((limit, left, 0)) => format!("the request needs {reserved_tokens} tokens; the deployment token window has {left} of {limit} left"),
+            Some((limit, left, unknown)) => format!("the request needs {reserved_tokens} tokens; the deployment token window has at most {left} of {limit} left and {unknown} request(s) in it have unknown usage"),
+            None => format!("the request needs {reserved_tokens} tokens; the window remainder could not be estimated"),
+        };
+        Ok(Denied { code: "token_budget", detail })
     }
 
     async fn report(&self, request_key: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Result<(), String> {
@@ -1251,9 +1271,19 @@ pub(crate) async fn accept_unverified(state: &AppState, entity: &CatalogEntity, 
     record(state, entity.org_id, Some(entity), "verification_overridden", actor).await;
 }
 
+/// Why a diagnostic request was not sent (REQ-PLW-021): `token_budget`, `request_too_large` or `admission_failed`.
+#[derive(Debug, Serialize)]
+pub struct NotSent {
+    pub code: &'static str,
+    pub reason: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct VerificationResponse {
     pub ok: bool,
+    /// `false` when the budget refused the model request: nothing was stored and `ok` says nothing about the model.
+    pub request_sent: bool,
+    pub not_sent: Option<NotSent>,
     pub checks: Value,
     pub checked_at: chrono::DateTime<chrono::Utc>,
     pub checked_by: String,
@@ -1312,6 +1342,13 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
     )
     .await;
     let checks = serde_json::to_value(&result.checks).map_err(|e| error_response(Error::Other(e.to_string())))?;
+    // REQ-PLW-021: a request the budget refused never reached the model. It is not a result, so the standing verification of this
+    // configuration stays as it is; the answer says the request was not sent and why.
+    if let Some(refusal) = result.checks.iter().find(|check| !check.ok && crate::model_verify::NOT_SENT_CODES.contains(&check.name)) {
+        record(&state, entity.org_id, Some(&entity), "verification_not_sent", &claims.subject).await;
+        let reason = refusal.detail.clone();
+        return Ok(Json(VerificationResponse { ok: false, request_sent: false, not_sent: Some(NotSent { code: refusal.name, reason }), checks, checked_at: chrono::Utc::now(), checked_by: claims.subject, accepted_by: None, accepted_reason: None, usage_confirmed: false, input_tokens: None, output_tokens: None, usage_warning: None, note }));
+    }
     let row = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, Option<String>, Option<String>)>(
         "INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by, usage_confirmed, input_tokens, output_tokens) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (entity_id, config_hash) DO UPDATE SET ok = EXCLUDED.ok, checks = EXCLUDED.checks, checked_by = EXCLUDED.checked_by, usage_confirmed = EXCLUDED.usage_confirmed, input_tokens = EXCLUDED.input_tokens, output_tokens = EXCLUDED.output_tokens, checked_at = now() \
@@ -1334,7 +1371,7 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
     } else if entity.body.get("token_limit").and_then(Value::as_i64).is_some() {
         Some("Режим квоты приблизительный: оценка input и поддержка output cap провайдером не подтверждены; размер перерасхода не гарантируется.".to_owned())
     } else { None };
-    Ok(Json(VerificationResponse { ok: result.ok, checks, checked_at: row.0, checked_by: claims.subject, accepted_by: row.1, accepted_reason: row.2, usage_confirmed: result.usage_confirmed, input_tokens: result.input_tokens, output_tokens: result.output_tokens, usage_warning, note }))
+    Ok(Json(VerificationResponse { ok: result.ok, request_sent: true, not_sent: None, checks, checked_at: row.0, checked_by: claims.subject, accepted_by: row.1, accepted_reason: row.2, usage_confirmed: result.usage_confirmed, input_tokens: result.input_tokens, output_tokens: result.output_tokens, usage_warning, note }))
 }
 
 /// The provider's key when the platform holds it, or why the probe ran without
@@ -1367,6 +1404,8 @@ pub struct AdmissionResponse {
     pub role: &'static str,
     /// Result of the most recent probe; a temporary provider outage does not revoke a prior admission.
     pub status: &'static str,
+    /// `false` when the model request of the latest attempt was never sent (`status` is `not_sent`): the attempt says nothing about the model.
+    pub request_sent: bool,
     pub admitted: bool,
     pub problems: Value,
     /// How many valid proposals the deployment had to write in a row, and how many it wrote.
@@ -1437,16 +1476,16 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
         Some(&budget),
     )
     .await;
-    let status = if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
+    let status = if !result.ok && crate::model_verify::not_sent_problem(&result.problems).is_some() { "not_sent" } else if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
     let diagnostic = result.diagnostic;
     let problems = Value::Array(result.problems);
     let (checked_at, admitted, required, passed): (chrono::DateTime<chrono::Utc>, bool, i32, i32) = sqlx::query_as(
         "INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed, status) VALUES ($1, $2, 'propose', $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (entity_id, config_hash, role) DO UPDATE SET \
-           ok = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.ok ELSE EXCLUDED.ok END, \
+           ok = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.ok ELSE EXCLUDED.ok END, \
            problems = EXCLUDED.problems, checked_by = EXCLUDED.checked_by, \
-           required = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.required ELSE EXCLUDED.required END, \
-           passed = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.passed ELSE EXCLUDED.passed END, \
+           required = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.required ELSE EXCLUDED.required END, \
+           passed = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.passed ELSE EXCLUDED.passed END, \
            status = EXCLUDED.status, checked_at = now() \
          RETURNING checked_at, ok, required, passed",
     )
@@ -1461,8 +1500,8 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     .fetch_one(&state.db_pool)
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    record(&state, entity.org_id, Some(&entity), match status { "admitted" => "admitted_propose", "temporarily_unavailable" => "admission_probe_unavailable_propose", _ => "admission_refused_propose" }, &claims.subject).await;
-    Ok(Json(AdmissionResponse { role: "propose", status, admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note, diagnostic }))
+    record(&state, entity.org_id, Some(&entity), match status { "admitted" => "admitted_propose", "temporarily_unavailable" => "admission_probe_unavailable_propose", "not_sent" => "admission_not_sent_propose", _ => "admission_refused_propose" }, &claims.subject).await;
+    Ok(Json(AdmissionResponse { role: "propose", status, request_sent: status != "not_sent", admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note, diagnostic }))
 }
 
 /// The standing admission of a deployment's current configuration, if any.
@@ -1484,7 +1523,7 @@ pub async fn propose_admission(State(state): State<AppState>, headers: HeaderMap
             .fetch_optional(&state.db_pool)
             .await
             .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "propose", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None, diagnostic: None })))
+    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "propose", request_sent: status != "not_sent", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "not_sent" => "not_sent", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None, diagnostic: None })))
 }
 
 /// Deployments (by entity id) admitted to `propose` for their current
@@ -1540,16 +1579,16 @@ pub async fn verify_coding(State(state): State<AppState>, headers: HeaderMap, Pa
         Some(&budget),
     )
     .await;
-    let status = if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
+    let status = if !result.ok && crate::model_verify::not_sent_problem(&result.problems).is_some() { "not_sent" } else if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
     let diagnostic = result.diagnostic;
     let problems = Value::Array(result.problems);
     let (checked_at, admitted, required, passed): (chrono::DateTime<chrono::Utc>, bool, i32, i32) = sqlx::query_as(
         "INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed, status) VALUES ($1, $2, 'coding', $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (entity_id, config_hash, role) DO UPDATE SET \
-           ok = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.ok ELSE EXCLUDED.ok END, \
+           ok = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.ok ELSE EXCLUDED.ok END, \
            problems = EXCLUDED.problems, checked_by = EXCLUDED.checked_by, \
-           required = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.required ELSE EXCLUDED.required END, \
-           passed = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.passed ELSE EXCLUDED.passed END, \
+           required = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.required ELSE EXCLUDED.required END, \
+           passed = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.passed ELSE EXCLUDED.passed END, \
            status = EXCLUDED.status, checked_at = now() \
          RETURNING checked_at, ok, required, passed",
     )
@@ -1564,8 +1603,8 @@ pub async fn verify_coding(State(state): State<AppState>, headers: HeaderMap, Pa
     .fetch_one(&state.db_pool)
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    record(&state, entity.org_id, Some(&entity), match status { "admitted" => "admitted_coding", "temporarily_unavailable" => "admission_probe_unavailable_coding", _ => "admission_refused_coding" }, &claims.subject).await;
-    Ok(Json(AdmissionResponse { role: "coding", status, admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note, diagnostic }))
+    record(&state, entity.org_id, Some(&entity), match status { "admitted" => "admitted_coding", "temporarily_unavailable" => "admission_probe_unavailable_coding", "not_sent" => "admission_not_sent_coding", _ => "admission_refused_coding" }, &claims.subject).await;
+    Ok(Json(AdmissionResponse { role: "coding", status, request_sent: status != "not_sent", admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note, diagnostic }))
 }
 
 /// The standing admission of a deployment's current configuration to `coding`, if any.
@@ -1587,7 +1626,7 @@ pub async fn coding_admission(State(state): State<AppState>, headers: HeaderMap,
             .fetch_optional(&state.db_pool)
             .await
             .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "coding", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None, diagnostic: None })))
+    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "coding", request_sent: status != "not_sent", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "not_sent" => "not_sent", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None, diagnostic: None })))
 }
 
 /// Deployments (by entity id) admitted to `coding` for their current
@@ -1639,7 +1678,7 @@ pub async fn verification(State(state): State<AppState>, headers: HeaderMap, Pat
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    Ok(Json(row.map(|(ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens)| VerificationResponse { ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens, usage_warning: (!usage_confirmed).then(|| "Проверка не подтвердила полный usage модели.".to_owned()), note: None })))
+    Ok(Json(row.map(|(ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens)| VerificationResponse { ok, request_sent: true, not_sent: None, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens, usage_warning: (!usage_confirmed).then(|| "Проверка не подтвердила полный usage модели.".to_owned()), note: None })))
 }
 
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.

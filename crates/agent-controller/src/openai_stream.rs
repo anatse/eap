@@ -15,6 +15,9 @@ pub enum StreamError {
     DataAfterDone,
     MissingDone,
     InvalidToolArguments { index: usize },
+    /// The provider stopped the response at its output limit (`finish_reason: "length"`) while a tool call was still
+    /// incomplete. The arguments are cut short, not malformed: raising the response limit is the remedy.
+    TruncatedToolArguments { index: usize },
 }
 
 impl fmt::Display for StreamError {
@@ -34,6 +37,12 @@ impl fmt::Display for StreamError {
                 write!(
                     f,
                     "tool call {index} has incomplete or invalid JSON arguments"
+                )
+            }
+            Self::TruncatedToolArguments { index } => {
+                write!(
+                    f,
+                    "tool call {index} was cut off by the provider's output limit (finish_reason length)"
                 )
             }
         }
@@ -106,14 +115,22 @@ impl ChatCompletionDecoder {
         if !self.done {
             return Err(StreamError::MissingDone);
         }
+        let cut_short = self.output.finish_reason.as_deref() == Some("length");
+        let invalid = |index: usize| {
+            if cut_short {
+                StreamError::TruncatedToolArguments { index }
+            } else {
+                StreamError::InvalidToolArguments { index }
+            }
+        };
         for (index, call) in &self.calls {
             if call.id.is_empty() || call.name.is_empty() {
-                return Err(StreamError::InvalidToolArguments { index: *index });
+                return Err(invalid(*index));
             }
             if call.structured_arguments.is_none()
                 && serde_json::from_str::<Value>(&call.arguments_text).is_err()
             {
-                return Err(StreamError::InvalidToolArguments { index: *index });
+                return Err(invalid(*index));
             }
         }
         self.output.tool_calls = self.calls.into_values().collect();
@@ -283,5 +300,20 @@ mod tests {
         let mut incomplete = ChatCompletionDecoder::new();
         incomplete.push(b"data: {\"choices\":[]}\n\n").unwrap();
         assert_eq!(incomplete.finish().unwrap_err(), StreamError::MissingDone);
+    }
+
+    /// REQ-PLW-021: a tool call cut off by the provider's output limit is told apart from arguments that are broken
+    /// for no stated reason; the first is cured by a higher response limit, the second is not.
+    #[test]
+    fn a_tool_call_cut_off_by_the_length_limit_is_not_unexplained_invalid_json() {
+        let call = |reason: &str| {
+            let event = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"submit_proposal","arguments":"{\"files\":[{\"path\":\"a"}}]},"finish_reason":reason}]}).to_string();
+            let mut decoder = ChatCompletionDecoder::new();
+            decoder.push(format!("data: {event}\n\ndata: [DONE]\n\n").as_bytes()).unwrap();
+            decoder.finish().unwrap_err()
+        };
+        assert_eq!(call("length"), StreamError::TruncatedToolArguments { index: 0 });
+        assert_eq!(call("tool_calls"), StreamError::InvalidToolArguments { index: 0 });
+        assert_eq!(call("stop"), StreamError::InvalidToolArguments { index: 0 });
     }
 }

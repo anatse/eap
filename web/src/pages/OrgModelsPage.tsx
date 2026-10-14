@@ -243,7 +243,8 @@ export function OrgModelsPage() {
     setVerifying(entity.id);
     try {
       const verification = await verifyDeployment(entity.id);
-      setVerifications((v) => ({ ...v, [entity.id]: verification }));
+      // A request the budget refused is no verdict: the standing verification badge stays as it was.
+      if (verification.request_sent !== false) setVerifications((v) => ({ ...v, [entity.id]: verification }));
       setResult({ slug: entity.slug, verification });
       return verification;
     } catch (e) {
@@ -558,6 +559,7 @@ function AdmissionBadge({ role, admission }: { role: AdmissionRole; admission: P
   const { t } = useTranslation();
   if (!admission) return <Badge variant="secondary" className="ml-1">{t(`org_models.${role}_not_admitted_yet`)}</Badge>;
   const count = t("org_models.propose_checks", { passed: admission.passed, required: admission.required });
+  if (admission.status === "not_sent") return <Badge variant="outline" className="ml-1 border-amber-500 text-amber-700 dark:text-amber-400" title={t("org_models.admission_not_sent_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}>{t(`org_models.${role}_not_sent`)}</Badge>;
   if (admission.status === "temporarily_unavailable") return <Badge variant="outline" className="ml-1 border-amber-500 text-amber-700 dark:text-amber-400" title={t("org_models.admission_temporary_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}>{t(`org_models.${role}_temporarily_unavailable`)}</Badge>;
   return admission.admitted ? <Badge className="ml-1" title={count}>{t(`org_models.${role}_admitted`)} · {count}</Badge> : <Badge variant="destructive" className="ml-1" title={count}>{t(`org_models.${role}_refused`)} · {count}</Badge>;
 }
@@ -573,9 +575,10 @@ function AdmissionResultDialog({ slug, role, admission, onClose }: { slug: strin
         <DialogHeader>
           <DialogTitle>{t(role === "coding" ? "org_models.coding_admission_of" : "org_models.admission_of", { slug })}</DialogTitle>
         </DialogHeader>
-        <Alert variant={admission.status === "temporarily_unavailable" ? "default" : admission.admitted ? "default" : "destructive"}>
+        <Alert variant={admission.status === "temporarily_unavailable" || admission.status === "not_sent" ? "default" : admission.admitted ? "default" : "destructive"}>
           <AlertCircle />
-          <AlertTitle>{admission.status === "temporarily_unavailable" ? t("org_models.admission_temporary") : admission.admitted ? t(passedKey) : t(failedKey)}</AlertTitle>
+          <AlertTitle>{admission.status === "not_sent" ? t("org_models.admission_not_sent") : admission.status === "temporarily_unavailable" ? t("org_models.admission_temporary") : admission.admitted ? t(passedKey) : t(failedKey)}</AlertTitle>
+          {admission.status === "not_sent" && <AlertDescription>{t("org_models.admission_not_sent_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}</AlertDescription>}
           {admission.status === "temporarily_unavailable" && <AlertDescription>{t("org_models.admission_temporary_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}</AlertDescription>}
         </Alert>
         <p className="text-sm" data-testid="admission-checks">{t(checksKey, { passed: admission.passed, required: admission.required })}</p>
@@ -623,9 +626,10 @@ function VerificationResultDialog({ slug, verification, onClose }: { slug: strin
         <DialogHeader>
           <DialogTitle>{t("org_models.verification_of", { slug })}</DialogTitle>
         </DialogHeader>
-        <Alert variant={verification.ok ? "default" : "destructive"}>
+        <Alert variant={verification.request_sent === false ? "default" : verification.ok ? "default" : "destructive"} data-testid={verification.request_sent === false ? "verification-not-sent" : undefined}>
           <AlertCircle />
-          <AlertTitle>{verification.ok ? t("org_models.verification_passed") : t("org_models.verification_not_passed")}</AlertTitle>
+          <AlertTitle>{verification.request_sent === false ? t("org_models.verification_not_sent") : verification.ok ? t("org_models.verification_passed") : t("org_models.verification_not_passed")}</AlertTitle>
+          {verification.request_sent === false && <AlertDescription>{t(`org_models.not_sent_${verification.not_sent?.code ?? "token_budget"}`, { defaultValue: t("org_models.not_sent_token_budget") })} {verification.not_sent?.reason}</AlertDescription>}
         </Alert>
         <ul className="flex flex-col gap-2 text-sm" data-testid="verification-checks">
           {verification.checks.map((check) => (
