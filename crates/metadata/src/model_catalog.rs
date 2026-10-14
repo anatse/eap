@@ -612,8 +612,14 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                     if window <= 0 {
                         return Err(invalid("token_window_seconds must be greater than 0"));
                     }
-                    if body.max_output_tokens.is_none() {
+                    let Some(max_output_tokens) = body.max_output_tokens else {
                         return Err(invalid("max_output_tokens must be set when token quota is enabled"));
+                    };
+                    // REQ-PLW-020: one response cannot be larger than the whole window, whatever the input is.
+                    if max_output_tokens > limit {
+                        return Err(invalid(format!(
+                            "max_output_tokens ({max_output_tokens}) is larger than token_limit ({limit}): no request can be admitted; lower max_output_tokens to at most {limit} (and leave room for the input), or raise token_limit to at least {max_output_tokens}"
+                        )));
                     }
                 }
                 _ => return Err(invalid("token_limit and token_window_seconds must be set together")),
@@ -1345,6 +1351,14 @@ mod tests {
 
         let disabled = deployment("ollama", "qwen");
         assert!(validate_body(CatalogKind::Deployment, &disabled).is_ok());
+        // A response as large as the whole limit is not larger than it; the refusal of a larger one names both numbers.
+        let mut equal = deployment("ollama", "qwen");
+        equal.as_object_mut().unwrap().extend(json!({"token_limit": 8192, "token_window_seconds": 1800, "max_output_tokens": 8192}).as_object().unwrap().clone());
+        assert!(validate_body(CatalogKind::Deployment, &equal).is_ok());
+        let mut larger = deployment("ollama", "qwen");
+        larger.as_object_mut().unwrap().extend(json!({"token_limit": 8192, "token_window_seconds": 1800, "max_output_tokens": 16364}).as_object().unwrap().clone());
+        let message = validate_body(CatalogKind::Deployment, &larger).unwrap_err().to_string();
+        assert!(message.contains("16364") && message.contains("8192"), "{message}");
 
         for (label, invalid_body) in [
             ("partial quota", json!({"token_limit": 100})),
@@ -1355,6 +1369,7 @@ mod tests {
             ("negative window", json!({"token_limit": 100, "token_window_seconds": -1, "max_output_tokens": 10})),
             ("missing output cap", json!({"token_limit": 100, "token_window_seconds": 60})),
             ("zero output cap", json!({"token_limit": 100, "token_window_seconds": 60, "max_output_tokens": 0})),
+            ("output cap larger than the whole limit", json!({"token_limit": 8192, "token_window_seconds": 1800, "max_output_tokens": 16364})),
             ("negative output cap", json!({"max_output_tokens": -1})),
             ("fractional limit", json!({"token_limit": 100.5, "token_window_seconds": 60, "max_output_tokens": 10})),
             ("integer overflow", json!({"token_limit": 9223372036854775808_u64, "token_window_seconds": 60, "max_output_tokens": 10})),

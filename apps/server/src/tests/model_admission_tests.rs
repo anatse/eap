@@ -358,6 +358,18 @@ use super::*;
         .fetch_one(&pool)
         .await?;
         assert_eq!(runs_after_denial, 2, "denied dispatches persist neither a run nor a child grant");
+
+        // plw 4.51 (REQ-PLW-020): a stored configuration whose response is larger than the whole limit is not dispatched and is
+        // not made to wait for a window: its own refusal names both numbers, and no run is made.
+        sqlx::query("UPDATE catalog_entity_version SET body = body || '{\"max_output_tokens\": 400}'::jsonb WHERE entity_id = $1 AND version = 1").bind(deployment.id).execute(&pool).await?;
+        let (status, incompatible) = create_run(owner.clone(), repo_id).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{incompatible}");
+        assert_eq!(incompatible.get("code").and_then(serde_json::Value::as_str), Some("token_budget_incompatible"), "{incompatible}");
+        assert!(incompatible["retry_at"].is_null(), "no promise to wait: {incompatible}");
+        let message = incompatible["message"].as_str().unwrap_or_default();
+        assert!(message.contains("400") && message.contains("140"), "both numbers are named: {message}");
+        let runs_after_incompatible: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE deployment_catalog_entity_id = $1").bind(deployment.id).fetch_one(&pool).await?;
+        assert_eq!(runs_after_incompatible, 2, "an incompatible configuration creates no run");
         Ok(())
     }
 
@@ -1165,5 +1177,69 @@ use super::*;
             }
             assert_eq!(admitted["reserved_tokens"], 0, "{slug}: a deployment without a budget reserves nothing: {admitted}");
         }
+        Ok(())
+    }
+
+    /// plw 4.51 (REQ-PLW-020): a request whose own reservation is larger than the whole limit is refused with its size and
+    /// the limit, no retry time and no ledger row; one that only finds the window busy keeps the retry time. A stored
+    /// configuration with a response larger than the limit is not available to dispatch and says why.
+    #[tokio::test]
+    async fn an_impossible_request_is_refused_with_its_size_and_a_busy_window_keeps_its_retry_time() -> Result<(), Box<dyn std::error::Error>> {
+        let repo_root = tempfile::tempdir()?;
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Fit Admission Org", common::OrgSlug::new(format!("fitadm_{}", Uuid::new_v4().simple()))?).await?;
+        bind_and_invalidate(&state, org_id, "fit-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = create_repo_in_org(&state, org_id, &format!("fit-admission-{}", Uuid::new_v4().simple())).await;
+        state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Provider, "fit-provider",
+            &serde_json::json!({"display_name":"Fit test", "kind":"openai-compatible", "base_url":"http://model.test/v1", "secret_ref":{"store":"kubernetes", "name":"fit-key"}, "external":false, "enabled":true}),
+            "test-admin",
+        ).await?;
+        let deployment = state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Deployment, "fit-model",
+            &serde_json::json!({"provider":"fit-provider", "model_id":"test-model", "compatibility_profile":"openai-chat-completions-v1", "capabilities":[], "max_concurrency":1, "enabled":true, "token_limit":1000, "token_window_seconds":3600, "max_output_tokens":500}),
+            "test-admin",
+        ).await?;
+        let run_id = Uuid::new_v4();
+        state.agent_runs.create(metadata::NewAgentRun {
+            id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+            subject: "fit-agent".into(), token_kind: "agent".into(), harness: "test".into(), provider: Some("fit-provider".into()),
+            model_id: Some("test-model".into()), profile_id: None, profile_version: None, deployment_id: Some("fit-model".into()),
+            deployment_catalog_entity_id: Some(deployment.id), deployment_version: Some(1),
+            model_secret_store: Some("platform".into()), model_secret_name: Some("fit-key".into()), model_secret_version: Some(1),
+        }).await?;
+        let app = build_app(state.clone());
+        let owner = authenticated_as(&pool, "fit-agent").await;
+        let admit = format!("/repos/{}/agent-runs/{run_id}/model-requests/admit", repo_id.as_uuid());
+        let ledger = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1").bind(deployment.id).fetch_one(&pool).await.unwrap() };
+
+        // 600 input + 500 response = 1100 > 1000: a different refusal, with both numbers, no retry time, nothing recorded.
+        let (status, refused) = post_json_as(&app, Some(&owner), &admit, serde_json::json!({"request_key":"too-big", "origin":"coding", "estimated_input_tokens":600})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(refused["code"], "token_request_exceeds_budget", "{refused}");
+        assert!(refused["retry_at"].is_null(), "{refused}");
+        assert_eq!((refused["needed_tokens"].as_i64(), refused["token_limit"].as_i64()), (Some(1100), Some(1000)), "{refused}");
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("1100") && message.contains("1000"), "the refusal shows the reservation against the limit: {message}");
+        assert_eq!(ledger().await, 0, "an impossible request leaves no reservation behind");
+
+        // The window is busy: 700 used. 300 + 500 = 800 fits an empty window, not this one: the ordinary budget denial with its time.
+        state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
+            deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: "fit-agent".into(),
+            request_key: "busy".into(), origin: "coding".into(), input_tokens: Some(500), output_tokens: Some(200),
+        }).await?;
+        let (status, busy) = post_json_as(&app, Some(&owner), &admit, serde_json::json!({"request_key":"busy-window", "origin":"coding", "estimated_input_tokens":300})).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{busy}");
+        assert_eq!(busy["code"], "token_budget", "{busy}");
+        assert!(busy["retry_at"].is_string(), "a busy window names when it may fit: {busy}");
+
+        // A stored configuration with a response larger than the whole limit: not available to dispatch, reason named, nothing reset.
+        let used_before = state.agent_runs.deployment_usage_window(deployment.id, 3600).await?.events.len();
+        sqlx::query("UPDATE catalog_entity_version SET body = body || '{\"max_output_tokens\": 4000}'::jsonb WHERE entity_id = $1 AND version = 1").bind(deployment.id).execute(&pool).await?;
+        let budget = crate::model_catalog::managed_deployment_budget_available(&state, deployment.id).await?.expect("the deployment has a budget");
+        assert!(!budget.available && budget.incompatible == Some((4000, 1000)), "available={} incompatible={:?}", budget.available, budget.incompatible);
+        assert_eq!(state.agent_runs.deployment_usage_window(deployment.id, 3600).await?.events.len(), used_before, "the diagnosis does not clear usage");
         Ok(())
     }

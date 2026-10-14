@@ -513,7 +513,8 @@ use super::*;
             .bind(Uuid::parse_str(budget_id).unwrap()).fetch_one(&pool).await.unwrap();
         assert_eq!(known_diagnostics, 1, "a diagnostic call is finalized in its deployment ledger");
         let chat_calls_before_denial = chat_hits.load(Ordering::SeqCst);
-        budget_body["token_limit"] = serde_json::json!(1);
+        // 20 is the response limit: a limit below it is refused at save (REQ-PLW-020), so the budget is lowered to it, which no diagnostic request fits.
+        budget_body["token_limit"] = serde_json::json!(20);
         let (status, lowered) = put_json_as(&app, Some(&admin), &format!("/model-catalog/{budget_id}"), serde_json::json!({"expected_version":1,"body":budget_body})).await;
         assert_eq!(status, StatusCode::OK, "{lowered}");
         let (status, denied) = post_json_as(&app, Some(&admin), &budget_uri, serde_json::json!({})).await;
@@ -1166,4 +1167,92 @@ use super::*;
                 }
             }
         }
+    }
+
+    /// plw 4.51 (REQ-PLW-020): a deployment whose one response is larger than its whole token limit (8192/1800/16364) is
+    /// refused before a version is written, with both numbers named; an older record of that kind is reported as
+    /// incompatible, its check never reaches the model and says the request is too large, and a request that only
+    /// finds the window busy keeps the ordinary denial. Nothing of the usage ledger is touched.
+    #[tokio::test]
+    async fn a_response_larger_than_the_whole_budget_is_refused_before_saving_and_an_old_record_is_diagnosed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let chats = Arc::new(AtomicUsize::new(0));
+        let model_app = {
+            let chats = chats.clone();
+            Router::new()
+                .route("/v1/models", axum::routing::get(|| async { axum::Json(serde_json::json!({"data": [{"id": "qwen-a"}]})) }))
+                .route("/v1/chat/completions", axum::routing::post(move || {
+                    let chats = chats.clone();
+                    async move {
+                        chats.fetch_add(1, Ordering::SeqCst);
+                        ([("content-type", "text/event-stream")], format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices": [{"delta": {"content": "Sure."}}]})))
+                    }
+                }))
+        };
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://127.0.0.1:{}/v1", model_listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(model_listener, model_app).await.unwrap() });
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Budget Fit Org", common::OrgSlug::new(format!("fit_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-f", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-f").await;
+        let app = build_app(state);
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let provider_slug = format!("fit-provider-{}", Uuid::new_v4().simple());
+        let provider_slug = provider_slug.as_str();
+        let (status, _) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "provider", "slug": provider_slug, "body": {"display_name": "Mock", "kind": "openai-compatible", "base_url": model_url, "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true}})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let deployment = |limit: i64, max_output: i64| serde_json::json!({"provider": provider_slug, "model_id": "qwen-a", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false, "token_limit": limit, "token_window_seconds": 1800, "max_output_tokens": max_output});
+        let deployments_in_catalog = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM catalog_entity WHERE org_id = $1 AND kind = 'deployment'").bind(org.as_uuid()).fetch_one(&pool).await.unwrap() };
+
+        // 8192 / 1800 / 16364: refused before anything is written, both numbers named, no model call.
+        let (status, refused) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "deployment", "slug": "fit-bad", "body": deployment(8192, 16364)})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        let text = refused.as_str().map_or_else(|| refused.to_string(), str::to_owned);
+        assert!(text.contains("16364") && text.contains("8192"), "the refusal names both numbers: {text}");
+        assert_eq!(deployments_in_catalog().await, 0, "no version is written");
+        assert_eq!(chats.load(Ordering::SeqCst), 0);
+
+        // A response as large as the whole limit is not larger than it; a new version that raises it past the limit is refused.
+        let (status, created) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "deployment", "slug": "fit-ok", "body": deployment(8192, 4096)})).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+        let entity_uri = format!("/model-catalog/{id}");
+        let (status, refused) = put_json_as(&app, Some(&admin), &entity_uri, serde_json::json!({"expected_version": 1, "body": deployment(8192, 16364)})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        let (_, standing) = get_json_as(&app, Some(&admin), &entity_uri).await;
+        assert_eq!(standing["version"], 1, "the refused edit wrote nothing");
+
+        // An older record of that kind (written before the check): reported, never dispatched, checked without a model call.
+        sqlx::query("UPDATE catalog_entity_version SET body = body || '{\"max_output_tokens\": 16364}'::jsonb WHERE entity_id = $1 AND version = 1").bind(id).execute(&pool).await.unwrap();
+        let events_before: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1) + (SELECT count(*) FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1)").bind(id).fetch_one(&pool).await.unwrap();
+        let (status, budget) = get_json_as(&app, Some(&admin), &format!("{entity_uri}/budget")).await;
+        assert_eq!(status, StatusCode::OK, "{budget}");
+        assert_eq!((budget["status"].as_str(), budget["max_output_tokens"].as_i64(), budget["token_limit"].as_i64()), (Some("incompatible"), Some(16364), Some(8192)), "{budget}");
+        let (status, checked) = post_json_as(&app, Some(&admin), &format!("{entity_uri}/verify"), serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{checked}");
+        let denial = checked["checks"].as_array().unwrap().iter().find(|check| check["name"] == "token_budget").unwrap_or_else(|| panic!("{checked}"));
+        assert_eq!(denial["ok"], false);
+        assert!(denial["detail"].as_str().unwrap().contains("request_too_large"), "{denial}");
+        assert_eq!(chats.load(Ordering::SeqCst), 0, "an impossible request never reaches the provider");
+        let events_after: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1) + (SELECT count(*) FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1)").bind(id).fetch_one(&pool).await.unwrap();
+        assert_eq!(events_before, events_after, "the diagnosis keeps the usage ledger as it was");
+
+        // A request that fits an empty window but finds it busy keeps the ordinary denial, not "too large".
+        let (status, busy) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "deployment", "slug": "fit-busy", "body": deployment(5000, 60)})).await;
+        assert_eq!(status, StatusCode::CREATED, "{busy}");
+        let busy_id = Uuid::parse_str(busy["id"].as_str().unwrap()).unwrap();
+        sqlx::query("INSERT INTO deployment_diagnostic_usage_event (deployment_catalog_entity_id, operation_id, request_key, origin, request_state, reserved_tokens, input_tokens, output_tokens, server_recorded_at) VALUES ($1, $2, 'busy-window', 'model_verification', 'known', 0, 4990, 0, now())")
+            .bind(busy_id).bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+        let (_, checked) = post_json_as(&app, Some(&admin), &format!("/model-catalog/{busy_id}/verify"), serde_json::json!({})).await;
+        let denial = checked["checks"].as_array().unwrap().iter().find(|check| check["name"] == "token_budget").unwrap_or_else(|| panic!("{checked}"));
+        assert_eq!(denial["ok"], false);
+        assert!(!denial["detail"].as_str().unwrap().contains("request_too_large"), "a busy window is not an impossible request: {denial}");
+        assert_eq!(chats.load(Ordering::SeqCst), 0);
     }
