@@ -620,6 +620,9 @@ impl AgentGateway {
         if run.repo_id != repo_id || run.subject != claims.subject {
             return Err(McpError::invalid_request("agent run is not owned by this subject in this repository", None));
         }
+        if !matches!(run.status, metadata::AgentRunStatus::Created | metadata::AgentRunStatus::Running) {
+            return Err(McpError::invalid_request("model receipt requires an active Agent Run", None));
+        }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
         let deployment_catalog_entity_id = params.deployment_catalog_entity_id.or(run.deployment_catalog_entity_id).ok_or_else(||
             McpError::invalid_request("agent run has no managed model deployment", None))?;
