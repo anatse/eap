@@ -1053,6 +1053,8 @@ use super::*;
         let latest_advisor = state.model_catalog.new_version(advisor_uuid, 1, &deployment(&format!("own-{s}")), "adv-ctl").await.unwrap();
         assert_eq!(latest_advisor.version, 2);
         assert_eq!(latest_advisor.body["provider"], format!("own-{s}"));
+        let pinned_advisor = state.model_catalog.get_version(advisor_uuid, 1).await.unwrap();
+        assert_eq!(pinned_advisor.body["provider"], format!("adv-{s}"));
 
         let request_key = format!("advisor-receipt-{s}");
         state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
