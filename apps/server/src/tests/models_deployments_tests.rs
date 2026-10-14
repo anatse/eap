@@ -843,35 +843,50 @@ use super::*;
             deployment_catalog_entity_id: Some(deployment_id), deployment_version: Some(1),
             model_secret_store: Some("platform".into()), model_secret_name: Some("key".into()), model_secret_version: Some(1),
         }).await.unwrap();
-        let app = build_app(state);
-        let owner = authenticated_as(&pool, "usage-agent").await;
-        let mcp_pat = auth::pat::create(&pool, "usage-agent", "usage MCP test", None).await.unwrap();
-        let owner_mcp = format!("Bearer {}", mcp_pat.token);
+        let scope = auth::pat::AgentScope {
+            repo_ids: Some(vec![repo_id]), path_globs: None,
+            tool_allowlist: Some(vec!["record_agent_run_usage".into()]), agent_run_id: None,
+        };
+        let grant = auth::pat::create_agent_scoped_for_run(&pool, "usage-agent", "usage run", None, scope, run_id).await.unwrap();
+        let owner = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", grant.token)));
+        let owner_mcp = owner.clone();
         let other = authenticated_as(&pool, "other-agent").await;
+        for request_key in ["req-1", "req-2", "req-3"] {
+            state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+                deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id, subject: "usage-agent".into(),
+                request_key: request_key.into(), origin: "propose".into(), estimated_input_tokens: 20, max_output_tokens: None,
+            }, None, None).await.unwrap().expect("usage test request was admitted");
+        }
+        let app = build_app(state);
         let path = format!("/repos/{}/agent-runs/{run_id}/usage", repo_id.as_uuid());
-        let body = serde_json::json!({"request_key":"req-1", "origin":"propose", "input_tokens":0, "output_tokens":15});
+        let body = serde_json::json!({"request_key":"req-1", "origin":"propose", "input_tokens":0, "output_tokens":15, "request_outcome":"success"});
         let (status, first) = post_json_as(&app, Some(&owner), &path, body.clone()).await;
-        assert_eq!(status, StatusCode::CREATED, "owner reports a managed model request: {first}");
+        assert_eq!(status, StatusCode::OK, "the receipt finalizes its pre-existing admission: {first}");
         assert_eq!(first["deployment_catalog_entity_id"], deployment_id.to_string());
         assert_eq!(first["is_unknown"], false, "known zero input is valid usage");
         let (status, repeated) = post_json_as(&app, Some(&owner), &path, body).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(repeated["id"], first["id"]);
         assert_eq!(repeated["created"], false);
-        let (status, _) = post_json_as(&app, Some(&owner), &path, serde_json::json!({"request_key":"req-1", "origin":"propose", "input_tokens":1, "output_tokens":15})).await;
+        let (status, _) = post_json_as(&app, Some(&owner), &path, serde_json::json!({"request_key":"req-1", "origin":"propose", "input_tokens":1, "output_tokens":15, "request_outcome":"success"})).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        let (status, _) = post_json_as(&app, Some(&owner), &path, serde_json::json!({"request_key":"req-2", "origin":"propose", "input_tokens":12})).await;
-        assert_eq!(status, StatusCode::CREATED);
+        let (status, _) = post_json_as(&app, Some(&owner), &path, serde_json::json!({"request_key":"req-1", "origin":"propose", "input_tokens":0, "output_tokens":15, "request_outcome":"transient_failure"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a duplicate key cannot rewrite the typed outcome");
+        let (status, _) = post_json_as(&app, Some(&owner), &path, serde_json::json!({"request_key":"req-2", "origin":"propose", "input_tokens":12, "request_outcome":"transient_failure"})).await;
+        assert_eq!(status, StatusCode::OK);
         let partial_unknown: bool = sqlx::query_scalar("SELECT is_unknown FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = 'req-2'")
             .bind(deployment_id).fetch_one(&pool).await.unwrap();
         assert!(partial_unknown, "partial usage is retained as unknown, not zero");
         let session_id = mcp_initialize(&app).await;
         let mcp_report = mcp_call_tool(&app, &session_id, Some(&owner_mcp), "record_agent_run_usage", serde_json::json!({
-            "repo_id": repo_id.as_uuid(), "run_id": run_id, "request_key": "req-3", "origin": "coding_edit",
-            "input_tokens": 2, "output_tokens": 3
+            "repo_id": repo_id.as_uuid(), "run_id": run_id, "request_key": "req-3", "origin": "propose",
+            "input_tokens": 2, "output_tokens": 3, "request_outcome": "permanent_failure"
         })).await;
         assert!(mcp_report["result"]["structuredContent"].is_object(), "MCP usage tool reports a durable ledger event: {mcp_report}");
-        assert_eq!(mcp_report["result"]["structuredContent"]["created"], true);
+        assert_eq!(mcp_report["result"]["structuredContent"]["created"], false, "MCP finalized an existing reservation");
+        let outcomes: Vec<(String,)> = sqlx::query_as("SELECT request_outcome FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 ORDER BY request_key")
+            .bind(deployment_id).fetch_all(&pool).await.unwrap();
+        assert_eq!(outcomes, vec![("success".into(),), ("transient_failure".into(),), ("permanent_failure".into(),)]);
         let (status, _) = post_json_as(&app, Some(&other), &path, serde_json::json!({"request_key":"req-4", "origin":"propose", "input_tokens":1, "output_tokens":1})).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "another subject cannot report against this run");
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1")

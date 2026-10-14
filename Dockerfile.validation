@@ -1,7 +1,15 @@
+FROM node:22-bookworm-slim AS node-runtime
+
 ARG VALIDATION_BASE_IMAGE=clux/muslrust:1.98.1-stable
 FROM ${VALIDATION_BASE_IMAGE} AS dependencies
 
 USER root
+
+# The validator runs one repository task graph in a single image. Keep the
+# Rust toolchain and Node/Playwright runtime together so mixed workspaces work.
+COPY --from=node-runtime /usr/local/ /usr/local/
+ENV PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-browsers
+RUN npx --yes playwright@1.62.1 install-deps chromium
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \

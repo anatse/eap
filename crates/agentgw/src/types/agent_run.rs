@@ -271,6 +271,7 @@ pub struct RecordAgentRunUsageParams {
     #[serde(default)] pub deployment_catalog_entity_id: Option<Uuid>,
     #[serde(default)] pub input_tokens: Option<i64>,
     #[serde(default)] pub output_tokens: Option<i64>,
+    pub request_outcome: String,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -284,6 +285,7 @@ pub struct RecordAgentRunUsageOutput {
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub is_unknown: bool,
+    pub request_outcome: String,
     pub server_recorded_at: chrono::DateTime<chrono::Utc>,
     pub created: bool,
 }

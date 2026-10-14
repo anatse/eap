@@ -414,9 +414,14 @@ use super::*;
             model_secret_name: Some("retry-key".into()), model_secret_version: Some(1),
         }).await.unwrap();
         // One known response of 500 tokens is recorded now, so it leaves the window one hour from now.
+        state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+            deployment_catalog_entity_id: deployment.id, repo_id: repo, agent_run_id: run_id, subject: subject.into(),
+            request_key: "retry-known".into(), origin: "propose".into(), estimated_input_tokens: 300, max_output_tokens: Some(500),
+        }, Some(1000), Some(3600)).await.unwrap().expect("known request was admitted");
         state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id: repo, agent_run_id: run_id, subject: subject.into(),
             request_key: "retry-known".into(), origin: "propose".into(), input_tokens: Some(300), output_tokens: Some(200),
+            request_outcome: "success".into(),
         }).await.unwrap();
         let window = state.agent_runs.deployment_usage_window(deployment.id, 3600).await.unwrap();
         let recorded_at = window.events[0].server_recorded_at;
@@ -738,7 +743,17 @@ use super::*;
         let report = |run_id, repo_id, key: &str, subject: &str, input_tokens, output_tokens| metadata::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: subject.into(),
             request_key: key.into(), origin: "propose".into(), input_tokens, output_tokens,
+            request_outcome: if output_tokens.is_some() { "success" } else { "unknown" }.into(),
         };
+        for (run_id, repo_id, key, subject, estimate) in [
+            (run_one, repo_one, "budget-1", "budget-agent-one", 12),
+            (run_two, repo_two, "budget-2", "budget-agent-two", 20),
+        ] {
+            state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+                deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: subject.into(),
+                request_key: key.into(), origin: "propose".into(), estimated_input_tokens: estimate, max_output_tokens: Some(20),
+            }, Some(100), Some(3600)).await.unwrap().expect("budget request was admitted");
+        }
         state.agent_runs.record_deployment_usage(report(run_one, repo_one, "budget-1", "budget-agent-one", Some(12), Some(18))).await.unwrap();
         state.agent_runs.record_deployment_usage(report(run_two, repo_two, "budget-2", "budget-agent-two", Some(20), Some(10))).await.unwrap();
         let diagnostic_key = "verify-budget-event";
@@ -764,6 +779,10 @@ use super::*;
         assert!(budget["history_started_at"].is_string());
         assert_eq!(budget["history_complete"], false, "the ledger does not claim to reconstruct pre-ledger totals");
 
+        state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+            deployment_catalog_entity_id: deployment.id, repo_id: repo_one, agent_run_id: run_one, subject: "budget-agent-one".into(),
+            request_key: "budget-unknown".into(), origin: "propose".into(), estimated_input_tokens: 1, max_output_tokens: Some(20),
+        }, Some(100), Some(3600)).await.unwrap().expect("unknown-usage request was admitted");
         state.agent_runs.record_deployment_usage(report(run_one, repo_one, "budget-unknown", "budget-agent-one", Some(1), None)).await.unwrap();
         let (status, blocked) = get_json_as(&app, Some(&reader), &uri).await;
         assert_eq!(status, StatusCode::OK, "unknown usage is a visible budget state: {blocked}");
@@ -976,7 +995,7 @@ use super::*;
         let agent_token = auth::pat::create_agent_scoped(&pool, "adv-run-agent", "advisor test agent", None, agent_scope).await.unwrap();
         let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
         let image = seed_image(&state.model_catalog, org.as_uuid()).await;
-        let app = build_app(state);
+        let app = build_app(state.clone());
         let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
         let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
         let (own_key, advisor_key) = ("sk-executor-own-key-1111", "sk-advisor-own-key-2222");
@@ -1037,6 +1056,31 @@ use super::*;
 
         // The profile's limit (2) is the count: two granted, then refused, and the refusal is an answer.
         let run = make_run(with_advisor.clone()).await;
+        let run_uuid = Uuid::parse_str(&run).unwrap();
+        let advisor_uuid = Uuid::parse_str(&advisor_entity).unwrap();
+        let advisor_pin: (Option<Uuid>, Option<i32>) = sqlx::query_as(
+            "SELECT advisor_deployment_catalog_entity_id, advisor_deployment_version FROM agent_run WHERE id = $1",
+        ).bind(run_uuid).fetch_one(&pool).await.unwrap();
+        assert_eq!(advisor_pin, (Some(advisor_uuid), Some(1)), "the run pins the advisor entity and version selected by its profile version");
+        let latest_advisor = state.model_catalog.new_version(advisor_uuid, 1, &deployment(&format!("own-{s}")), "adv-ctl").await.unwrap();
+        assert_eq!(latest_advisor.version, 2);
+        assert_eq!(latest_advisor.body["provider"], format!("own-{s}"));
+        let pinned_advisor = state.model_catalog.get_version(advisor_uuid, 1).await.unwrap();
+        assert_eq!(pinned_advisor.body["provider"], format!("adv-{s}"));
+
+        let request_key = format!("advisor-receipt-{s}");
+        state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+            deployment_catalog_entity_id: advisor_uuid, repo_id, agent_run_id: run_uuid, subject: "adv-run-agent".into(),
+            request_key: request_key.clone(), origin: "advisor-plan".into(), estimated_input_tokens: 8, max_output_tokens: None,
+        }, None, None).await.unwrap().expect("the pinned advisor request is admitted");
+        let (advisor_receipt, created) = state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
+            deployment_catalog_entity_id: advisor_uuid, repo_id, agent_run_id: run_uuid, subject: "adv-run-agent".into(),
+            request_key, origin: "advisor-plan".into(), input_tokens: None, output_tokens: None,
+            request_outcome: "transient_failure".into(),
+        }).await.unwrap();
+        assert!(created);
+        assert_eq!(advisor_receipt.request_outcome, "transient_failure");
+
         let (status, first) = take(run.clone(), "plan").await;
         assert_eq!((status, &first["granted"], &first["used"], &first["limit"]), (StatusCode::OK, &serde_json::json!(true), &serde_json::json!(1), &serde_json::json!(2)), "{first}");
         let (_, second) = take(run.clone(), "failure").await;

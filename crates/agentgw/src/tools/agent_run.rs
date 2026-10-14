@@ -620,20 +620,27 @@ impl AgentGateway {
         if run.repo_id != repo_id || run.subject != claims.subject {
             return Err(McpError::invalid_request("agent run is not owned by this subject in this repository", None));
         }
+        if !matches!(run.status, metadata::AgentRunStatus::Created | metadata::AgentRunStatus::Running) {
+            return Err(McpError::invalid_request("model receipt requires an active Agent Run", None));
+        }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
+        if claims.agent_scope.agent_run_id != Some(run.id) {
+            return Err(McpError::invalid_request("model receipt requires the active run's grant", None));
+        }
         let deployment_catalog_entity_id = params.deployment_catalog_entity_id.or(run.deployment_catalog_entity_id).ok_or_else(||
             McpError::invalid_request("agent run has no managed model deployment", None))?;
         let (event, created) = self.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id, repo_id, agent_run_id: run.id, subject: claims.subject,
             request_key: params.request_key, origin: params.origin,
             input_tokens: params.input_tokens, output_tokens: params.output_tokens,
+            request_outcome: params.request_outcome,
         }).await.map_err(Self::map_agent_run_error)?;
         Ok(Json(RecordAgentRunUsageOutput {
             id: event.id, deployment_catalog_entity_id: event.deployment_catalog_entity_id,
             repo_id: event.repo_id.as_uuid(), agent_run_id: event.agent_run_id,
             request_key: event.request_key, origin: event.origin, input_tokens: event.input_tokens,
             output_tokens: event.output_tokens, is_unknown: event.is_unknown,
-            server_recorded_at: event.server_recorded_at, created,
+            request_outcome: event.request_outcome, server_recorded_at: event.server_recorded_at, created,
         }))
     }
 
