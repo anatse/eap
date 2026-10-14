@@ -2,7 +2,7 @@
 
 ## Статус
 
-D0 подтверждён пользователем в текущей сессии. D1–D6 — конкретное предложение для design review, не заявлены принятыми. Рекомендация по сложности: архитектурные развилки уровня Opus → реализация уровня Sonnet; по прямой инструкции пользователя работу ведёт текущая GPT-6, без автоматического перехода на Luna. Этот MR не реализует runtime.
+D0 и D1–D6 приняты пользователем 2026-10-14, включая уточнённые D4 (verified identity независимо от subject/grant) и D5 (tools → masking → structured checkpoint → paired quality benchmark). Принятие design не заменяет merge/adoption постановки. Первичные факты и offline replay — [context-research.md](context-research.md). Рекомендация по сложности: архитектурные развилки уровня Opus → реализация уровня Sonnet; по прямой инструкции пользователя работу ведёт текущая GPT-6, без автоматического перехода на Luna. Этот MR не реализует runtime.
 
 ## D0 — публичность: сохранённый контракт
 
@@ -36,7 +36,11 @@ Merged change: новый amendment MR поверх актуального maste
 
 ## D4 — исправить принятое R2 и завершить follow-up
 
-Не вводить новый review lifecycle. Сохранить open → addressed → resolved и мотивированный dismissed. Исполнитель предъявляет reply/addressed с exact evidence SHA; сервер запоминает подтверждённую identity исполнителя через существующую history/Run. Human с существующим правом принятия разрешает/отклоняет, включая созданное им замечание. Reviewer-agent должен быть независим от исполнителя по проверяемой identity; новый grant одного субъекта не является доказательством. Legacy без достаточной атрибуции разрешается человеком.
+Сохранить open → addressed → resolved и мотивированный dismissed. Human с существующим правом принятия может resolve/dismiss/reopen своё исходное issue; narrow исправление принятого R2 отделено от введения новой agent identity.
+
+Responsible subject определяет владельца и права, grant — разрешения, stable org-scoped agent_identity_id — зарегистрированного агента, Run/Job — экземпляр попытки. Разные агенты могут иметь один subject и один grant. Managed identity подтверждает доверенный controller binding к зарегистрированному исполнителю; новый Run/Job не создаёт независимость. Внешний агент подтверждает владение отдельным identity credential/key независимо от authorization grant. Label/model/profile/UA/PID или случайный новый id не являются proof. Если агенты разделяют и grant, и identity credential, аутентификационно они одна identity; UI не обещает различить такие процессы.
+
+Сервер сохраняет authenticated fixer identity и exact evidence SHA при addressed; reviewer-agent сравнивается с fixer, не issue author и не shared subject. Смена grant не меняет identity и не расширяет права. Legacy/unverified external agent может reply/addressed; независимое автоматическое принятие не разрешается, человек принимает с existing rights. Identity binding не вводит новые human RBAC permissions.
 
 Offer и call gates worker/gateway/grant/risk согласуются по действию. Follow-up получает read/reply/addressed tools только в scope task/MR/thread; resolve/dismiss не выдаётся coding-исполнителю автоматически. Existing policies HIGH human gate и branch protection сохраняются. UI показывает разрешённые переходы с объяснениями; open → dismissed доступен человеку с reason по уже принятому R2.
 
@@ -44,15 +48,27 @@ Publication/comment/transition получают idempotency identity и CAS stat
 
 Альтернатива: allow все review tools или выключить blocking gate при failed task. Устраняет симптомы ценой принятого разделения исполнения/принятия; отвергнуто.
 
-## D5 — общий бюджет и checkpoint compaction
+## D5 — точные tools, masking и общий бюджет
 
-Перед каждым model POST считать состав final request: canonical instructions/task, source excerpts, conversation, summaries/recent turns, tool schemas, results, pinned stage notes и output reserve. Сначала exact dedup по source/hash/schema identity, canonical MCP result и selection tools текущей стадии; потом deterministic сокращение результатов и сохраняемая summary старой истории. Активные правила/задача сохраняются целиком один раз; незавершённые side effects и tool-call/result пары не теряются. Общая граница определяется context capacity deployment и configurable input budget; 400000 characters не является универсальной нормой стоимости.
+Принят порядок: измерение final request → точные bounded tools и exact dedup → observation masking → structured durable checkpoint и необязательная summary → paired quality benchmark. 303502 reported prompt tokens исследованного Run — сумма 20 POST, максимум одного 27815. Это не окно 300k и не подтверждённый billable расход. Cached/uncached/estimated/reported/unknown различаются; cache экономит оплату, не размер окна.
 
-Оценённые токены и фактический provider usage различаются; неизвестное не zero. Summary generation, если используется модель, проходит тот же existing ledger/admission и отдельно учитывается; нет второго бюджета. Deterministic compaction должна работать без нового model call; model summary допустима только при явной конфигурации, доступном резерве и сохранённых источниках. Если обязательные части не помещаются, typed context/configuration refusal до POST, а не случайное усечение instructions.
+Перед каждым model POST учитывать canonical instructions/task, excerpts, conversation/state/recent turns, tools schemas/results, pinned notes и output reserve. Common working-agreement context хранится один раз, все scoped rules сохраняются. Renderer выбирает canonical MCP result; двойной content/structuredContent в prompt не подтверждён. Exact dedup опирается на source/hash/schema identity, не сходство текста. 400000 characters не является универсальной нормой стоимости.
 
-Checkpoint содержит algorithm/schema version, source hashes, original journal range, summary и cursor, pending calls/results, pins и decisions. Restart/retry повторяет этот state без повторного external side effect; mutation actual prompt/checkpoint должна сломать тест. Raw masked journal не переписывается. Приёмка: реальные paired transcripts/requests, prompt bytes/estimated/observed tokens и token cost, качество продолжения, запрет потерянного evidence и отсутствие повторных действий. Конкретный процент экономии не обещается заранее.
+Tools сначала: literal/symbol search и range/excerpt read по immutable SHA, path/lines/total/truncated/cursor metadata, compact top5 с expansion, typed bounded formatter до stringify вместо prefix clipping произвольного JSON. Полные observations доступны отдельно. Schema enums/bounds, errors, policy verdict и source attribution сохраняются. Не подменять исторический источник сегодняшним default branch.
 
-Альтернатива: только уменьшить char cap или всегда попросить модель «суммируй всё». Первое не покрывает schemas/system и теряет смысл, второе дорого и может потерять pending side effects; отвергнуто.
+Observation masking заменяет только завершённые старые read-only outputs восстановимыми pointers, сохраняя protocol call/result IDs и recent complete turns. Rules/current task/pins/current evidence/latest errors/pending side effects защищены. Window и defaults выбираются по benchmark, не M=5 по одному failed Run. Masking само по себе не ограничивает бесконечную reasoning/action историю.
+
+Structured checkpoint: goal/constraints/decisions/current plan/files+SHAs/checks/open errors/pending actions/next, algorithm/schema version, source hashes, original journal range и cursor. Raw masked journal не переписывается, summary не считается evidence. Deterministic compaction работает без нового model call; model summary только при необходимости, явной конфигурации и доступном резерве через existing ledger/admission. Второго бюджета нет. Restart/retry восстанавливает state, не повторяя подтверждённые side effects. Если обязательные части не помещаются, typed refusal до POST.
+
+Offline replay actual requests дал −20.4% cumulative UTF-8 bytes при agreement dedup и до −46.0% при masking+compact search (последний request −51.3%). Это potential объёма на одном неуспешном transcript, не проверенные token/cost/solve-rate savings. [context-research.md](context-research.md) содержит источники, алгоритм, missing raw observation и ограничения.
+
+Приёмка defaults: paired live coding/explore/propose/advisor, успешные/failed/long traces и held-out задачи; отдельно tools, masking и summary. Измеряются completion/grounding/retention, calls/rounds/latency, actual input/cache/output/summary tokens и цена. Mutation actual prompt/checkpoint обязана сломать защиту pins/pending/evidence. LLMLingua-2 — экспериментальная narrative-кандидатура, не default для code/policies/IDs/schema.
+
+Альтернативы: уменьшить один char cap или суммировать каждый turn. Они не покрывают весь final request, рискуют потерять источник и добавляют inference cost; отвергнуты.
+
+### Дополнительная идея пользователя: Python/code execution
+
+После принятия D1–D6 пользователь предложил Python в образе для скриптов вместо множества самостоятельных tool calls. Это открытый вариант, не принятое расширение contract и не prerequisite задач 6.1–6.4. Один interpreter без model-callable execution tool проблему не решает. Исследовать bounded sandbox с run-scoped MCP facade: циклы/фильтрация локально, model получает компактный result, авторизация/аудит/revoke/pins остаются платформенными. Сравнить с typed batch tools по цене, качеству и восстановлению side effects; конкретную среду/права вынести на отдельное решение до реализации.
 
 ## D6 — внешний MCP через run-scoped platform proxy
 
