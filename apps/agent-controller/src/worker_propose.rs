@@ -448,7 +448,7 @@ mod tests {
                     tool("propose_file_change", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
                     tool("open_merge_request", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
                     tool("transition_agent_run", json!({"repo_id": {"type": "string"}}), &["repo_id"]),
-                    tool("record_agent_run_usage", json!({"repo_id": {"type": "string"}, "run_id": {"type": "string"}, "request_key": {"type": "string"}, "origin": {"type": "string"}, "deployment_catalog_entity_id": {"type": "string"}, "input_tokens": {"type": "integer"}, "output_tokens": {"type": "integer"}}), &["repo_id", "run_id", "request_key", "origin"]),
+                    tool("record_agent_run_usage", json!({"repo_id": {"type": "string"}, "run_id": {"type": "string"}, "request_key": {"type": "string"}, "origin": {"type": "string"}, "deployment_catalog_entity_id": {"type": "string"}, "input_tokens": {"type": "integer"}, "output_tokens": {"type": "integer"}, "request_outcome": {"type": "string", "enum": ["success", "transient_failure", "permanent_failure", "unknown"]}}), &["repo_id", "run_id", "request_key", "origin", "request_outcome"]),
                 ]}),
                 "tools/call" => {
                     let name = body["params"]["name"].as_str().unwrap_or("").to_owned();
