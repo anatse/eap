@@ -1248,6 +1248,12 @@ pub struct VerificationResponse {
     pub note: Option<String>,
 }
 
+/// The response limit a diagnostic request sends: the deployment's own `max_output_tokens`, or none at all (REQ-PLW-019).
+/// A deployment that sets no limit gets none from the platform either, the same as its managed requests.
+fn deployment_response_limit(body: &Value) -> Option<u32> {
+    body.get("max_output_tokens").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0)
+}
+
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Asks the real endpoint to do what an agent needs (list, stream, call a tool)
@@ -1268,7 +1274,7 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
 
     let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
 
-    let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0).unwrap_or(200);
+    let max_output_tokens = deployment_response_limit(&entity.body);
     let budget = CatalogDiagnosticBudget {
         repository: state.agent_runs.clone(),
         deployment_id: entity.id,
@@ -1398,7 +1404,7 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
     let notes = deployment_notes(&state, &entity).await?;
     let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
-    let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0).unwrap_or(200);
+    let max_output_tokens = deployment_response_limit(&entity.body);
     let budget = CatalogDiagnosticBudget { repository: state.agent_runs.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
     let result = crate::model_verify::probe_proposal_repeated_with_budget(
         provider["base_url"].as_str().unwrap_or_default(),
@@ -1502,7 +1508,7 @@ pub async fn verify_coding(State(state): State<AppState>, headers: HeaderMap, Pa
     let hash = verification_hash(&entity.body, &provider);
     let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
     let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
-    let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0).unwrap_or(200);
+    let max_output_tokens = deployment_response_limit(&entity.body);
     let budget = CatalogDiagnosticBudget { repository: state.agent_runs.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
     let result = crate::model_verify::probe_coding_repeated_with_budget(
         provider["base_url"].as_str().unwrap_or_default(),

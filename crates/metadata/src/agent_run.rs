@@ -761,9 +761,10 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         if request.request_key.trim().is_empty() || request.request_key.len() > 200 || request.origin.trim().is_empty() || request.origin.len() > 80 {
             return Err(Error::InvalidInput("model request key or origin is invalid".into()));
         }
+        // A response limit stands on its own (REQ-PLW-019); only a budget needs one, to know what a request can cost.
         if request.estimated_input_tokens < 0 || request.max_output_tokens.is_some_and(|tokens| tokens <= 0)
             || token_limit.is_some_and(|limit| limit <= 0) || window_seconds.is_some_and(|seconds| seconds <= 0)
-            || token_limit.is_some() != window_seconds.is_some() || token_limit.is_some() != request.max_output_tokens.is_some()
+            || token_limit.is_some() != window_seconds.is_some() || (token_limit.is_some() && request.max_output_tokens.is_none())
         {
             return Err(Error::InvalidInput("model request admission configuration is invalid".into()));
         }

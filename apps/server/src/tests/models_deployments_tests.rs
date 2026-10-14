@@ -1106,3 +1106,64 @@ use super::*;
         assert_eq!(after.skills.as_ref().and_then(|s| s.notes.as_deref()), Some("New words."), "the next Job gets the new words");
         assert_eq!(after.version, before.version, "and the deployment was not edited");
     }
+
+    /// plw 4.50 (REQ-PLW-019): a deployment with no `max_output_tokens` and no budget gets no response limit from the
+    /// platform in any of the three diagnostic requests (compatibility, propose, coding) -- not the old default of 200 --
+    /// and one that sets the limit gets exactly that number, without any budget being enabled.
+    #[tokio::test]
+    async fn diagnostic_requests_send_no_response_limit_unless_the_deployment_sets_one() {
+        use std::sync::Arc;
+        let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let model_app = {
+            let bodies = bodies.clone();
+            Router::new()
+                .route("/v1/models", axum::routing::get(|| async { axum::Json(serde_json::json!({"data": [{"id": "qwen-a"}]})) }))
+                .route("/v1/chat/completions", axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                    let bodies = bodies.clone();
+                    async move {
+                        bodies.lock().unwrap().push(request);
+                        let chat = format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices": [{"delta": {"content": "Sure."}}]}));
+                        ([("content-type", "text/event-stream")], chat)
+                    }
+                }))
+        };
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://127.0.0.1:{}/v1", model_listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(model_listener, model_app).await.unwrap() });
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Limit Org", common::OrgSlug::new(format!("lim_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-l", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-l").await;
+        let app = build_app(state);
+        let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
+        let (status, _) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "provider", "slug": "lim-provider", "body": {"display_name": "Mock", "kind": "openai-compatible", "base_url": model_url, "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true}})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let deployment = |limit: Option<u64>| {
+            let mut body = serde_json::json!({"provider": "lim-provider", "model_id": "qwen-a", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false});
+            if let Some(limit) = limit { body["max_output_tokens"] = serde_json::json!(limit); }
+            body
+        };
+        for (slug, limit) in [("lim-none", None), ("lim-explicit", Some(300))] {
+            let (status, created) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": "deployment", "slug": slug, "body": deployment(limit)})).await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            let entity_uri = format!("/model-catalog/{}", created["id"].as_str().unwrap());
+            for endpoint in ["verify", "verify-propose", "verify-coding"] {
+                bodies.lock().unwrap().clear();
+                let (status, answer) = post_json_as(&app, Some(&admin), &format!("{entity_uri}/{endpoint}"), serde_json::json!({"attempts": 1})).await;
+                assert_eq!(status, StatusCode::OK, "{slug} {endpoint}: {answer}");
+                let sent = bodies.lock().unwrap().clone();
+                assert!(!sent.is_empty(), "{slug} {endpoint}: the check must reach the provider");
+                for request in &sent {
+                    match limit {
+                        None => assert!(request.get("max_tokens").is_none() && request.get("max_completion_tokens").is_none(), "{slug} {endpoint}: the platform added a response limit: {request}"),
+                        Some(limit) => assert_eq!(request["max_tokens"], limit, "{slug} {endpoint}: {request}"),
+                    }
+                }
+            }
+        }
+    }

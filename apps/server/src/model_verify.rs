@@ -38,6 +38,13 @@ pub struct Probe {
     pub output_tokens: Option<i64>,
 }
 
+/// A request names a response limit only when the deployment sets one (REQ-PLW-019): the platform adds no limit of its own.
+fn set_response_limit(request: &mut Value, max_output_tokens: Option<u32>) {
+    if let (Some(limit), Some(fields)) = (max_output_tokens, request.as_object_mut()) {
+        fields.insert("max_tokens".into(), Value::from(limit));
+    }
+}
+
 fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
     Check { name, ok, detail: detail.into() }
 }
@@ -104,12 +111,12 @@ fn streamed(decoded: ChatCompletionStream) -> Streamed {
 // Test fixtures deliberately assert by panicking and index their known response shape.
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub async fn probe(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> Probe {
-    probe_with_budget(base_url, api_key, model_id, compatibility_profile, 200, timeout, None).await
+    probe_with_budget(base_url, api_key, model_id, compatibility_profile, None, timeout, None).await
 }
 
 // JSON Value reads return Null for absent keys; writes use constructed or validated objects.
 #[allow(clippy::indexing_slicing)]
-pub async fn probe_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> Probe {
+pub async fn probe_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, max_output_tokens: Option<u32>, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> Probe {
     let mut checks = Vec::new();
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(client) => client,
@@ -148,11 +155,10 @@ pub async fn probe_with_budget(base_url: &str, api_key: Option<&str>, model_id: 
     } else {
         "You call tools when asked."
     };
-    let request = json!({
+    let mut request = json!({
         "model": model_id,
         "stream": true,
         "temperature": 0,
-        "max_tokens": max_output_tokens,
         "stream_options": {"include_usage": true},
         "messages": [
             {"role": "system", "content": system},
@@ -160,9 +166,10 @@ pub async fn probe_with_budget(base_url: &str, api_key: Option<&str>, model_id: 
         ],
         "tools": [{"type": "function", "function": {"name": "echo", "description": "Returns its text argument.", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}}]
     });
+    set_response_limit(&mut request, max_output_tokens);
     let request_key = if let Some(budget) = budget {
         let estimate = i64::try_from(serde_json::to_vec(&request).map_or(0, |body| body.len()).div_ceil(4)).unwrap_or(i64::MAX);
-        match budget.reserve("model_verification", estimate.saturating_add(i64::from(max_output_tokens))).await {
+        match budget.reserve("model_verification", estimate.saturating_add(i64::from(max_output_tokens.unwrap_or_default()))).await {
             Ok(Some(key)) => Some(key),
             Ok(None) => { checks.push(check("token_budget", false, "deployment token budget denied this diagnostic request")); return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None }; }
             Err(error) => { checks.push(check("token_budget", false, format!("diagnostic admission failed: {error}"))); return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None }; }
@@ -421,12 +428,12 @@ pub struct RepeatedProposalProbe {
 // Test fixtures deliberately assert by panicking and index their known response shape.
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub async fn probe_proposal_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, required: u32, timeout: Duration) -> RepeatedProposalProbe {
-    probe_proposal_repeated_with_budget(base_url, api_key, model_id, compatibility_profile, notes, required, 200, timeout, None).await
+    probe_proposal_repeated_with_budget(base_url, api_key, model_id, compatibility_profile, notes, required, None, timeout, None).await
 }
 
 // Existing transaction composition keeps scope, version and actor parameters explicit.
 #[allow(clippy::too_many_arguments)]
-pub async fn probe_proposal_repeated_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, required: u32, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> RepeatedProposalProbe {
+pub async fn probe_proposal_repeated_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, required: u32, max_output_tokens: Option<u32>, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> RepeatedProposalProbe {
     let required = required.max(1);
     let mut passed = 0;
     for _ in 0..required {
@@ -445,14 +452,14 @@ pub async fn probe_proposal_repeated_with_budget(base_url: &str, api_key: Option
 // Test fixtures deliberately assert by panicking and index their known response shape.
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub async fn probe_proposal(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, timeout: Duration) -> ProposalProbe {
-    probe_proposal_with_budget(base_url, api_key, model_id, compatibility_profile, notes, 200, timeout, None).await
+    probe_proposal_with_budget(base_url, api_key, model_id, compatibility_profile, notes, None, timeout, None).await
 }
 
 // Existing transaction composition keeps scope, version and actor parameters explicit.
 #[allow(clippy::too_many_arguments)]
 // JSON Value reads return Null for absent keys; writes use constructed or validated objects.
 #[allow(clippy::indexing_slicing)]
-pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> ProposalProbe {
+pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, notes: Option<&str>, max_output_tokens: Option<u32>, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> ProposalProbe {
     let not_admitted = |code: &str, detail: String| ProposalProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})], diagnostic: None };
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(client) => client,
@@ -472,14 +479,15 @@ pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, m
     let mut provider_rounds = Vec::new();
     let mut last_proposal_problems = Vec::new();
     while let Some(round) = propose_loop.begin_turn() {
-        let mut request = json!({"model":model_id,"stream":true,"stream_options":{"include_usage":true},"max_tokens":max_output_tokens,"temperature":0,"messages":propose_loop.messages(),"tools":tools});
+        let mut request = json!({"model":model_id,"stream":true,"stream_options":{"include_usage":true},"temperature":0,"messages":propose_loop.messages(),"tools":tools});
+        set_response_limit(&mut request, max_output_tokens);
         if let Some(tool_choice) = agent_controller_core::propose::tool_choice(json_mode) { request["tool_choice"] = tool_choice; }
         let mut received = None;
         let mut successful_request_key = None;
         for attempt in 0..3 {
             let request_key = if let Some(budget) = budget {
                 let estimate = i64::try_from(serde_json::to_vec(&request).map_or(0, |body| body.len()).div_ceil(4)).unwrap_or(i64::MAX);
-                match budget.reserve("propose_verification", estimate.saturating_add(i64::from(max_output_tokens))).await {
+                match budget.reserve("propose_verification", estimate.saturating_add(i64::from(max_output_tokens.unwrap_or_default()))).await {
                     Ok(Some(key)) => Some(key),
                     Ok(None) => return not_admitted("token_budget", "deployment token budget denied this diagnostic request".into()),
                     Err(error) => return not_admitted("token_budget", format!("diagnostic admission failed: {error}")),
@@ -684,12 +692,12 @@ fn hold_to_the_coding_fixture(arguments: &Value) -> Vec<Value> {
 // Test fixtures deliberately assert by panicking and index their known response shape.
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub async fn probe_coding(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, timeout: Duration) -> CodingProbe {
-    probe_coding_with_budget(base_url, api_key, model_id, compatibility_profile, 200, timeout, None).await
+    probe_coding_with_budget(base_url, api_key, model_id, compatibility_profile, None, timeout, None).await
 }
 
 // JSON Value reads return Null for absent keys; writes use constructed or validated objects.
 #[allow(clippy::indexing_slicing)]
-pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> CodingProbe {
+pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, max_output_tokens: Option<u32>, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> CodingProbe {
     let not_admitted = |code: &str, detail: String| CodingProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code": code, "subject": "", "detail": detail})], diagnostic: None };
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(client) => client,
@@ -698,7 +706,8 @@ pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, mod
     let json_mode = compatibility_profile == "ollama-json-content-v1";
     let tools = coding_fixture_tools();
     let messages = json!([{"role":"user","content":coding_fixture_prompt()}]);
-    let mut request = json!({"model":model_id,"stream":true,"stream_options":{"include_usage":true},"max_tokens":max_output_tokens,"temperature":0,"messages":messages,"tools":tools});
+    let mut request = json!({"model":model_id,"stream":true,"stream_options":{"include_usage":true},"temperature":0,"messages":messages,"tools":tools});
+    set_response_limit(&mut request, max_output_tokens);
     if let Some(tool_choice) = agent_controller_core::propose::tool_choice(json_mode) { request["tool_choice"] = tool_choice; }
     let mut provider_rounds = Vec::new();
     let mut received = None;
@@ -706,7 +715,7 @@ pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, mod
     for attempt in 0..3 {
         let request_key = if let Some(budget) = budget {
             let estimate = i64::try_from(serde_json::to_vec(&request).map_or(0, |body| body.len()).div_ceil(4)).unwrap_or(i64::MAX);
-            match budget.reserve("coding_verification", estimate.saturating_add(i64::from(max_output_tokens))).await {
+            match budget.reserve("coding_verification", estimate.saturating_add(i64::from(max_output_tokens.unwrap_or_default()))).await {
                 Ok(Some(key)) => Some(key),
                 Ok(None) => return not_admitted("token_budget", "deployment token budget denied this diagnostic request".into()),
                 Err(error) => return not_admitted("token_budget", format!("diagnostic admission failed: {error}")),
@@ -797,12 +806,12 @@ pub struct RepeatedCodingProbe {
 // Test fixtures deliberately assert by panicking and index their known response shape.
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 pub async fn probe_coding_repeated(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, required: u32, timeout: Duration) -> RepeatedCodingProbe {
-    probe_coding_repeated_with_budget(base_url, api_key, model_id, compatibility_profile, required, 200, timeout, None).await
+    probe_coding_repeated_with_budget(base_url, api_key, model_id, compatibility_profile, required, None, timeout, None).await
 }
 
 // Existing transaction composition keeps scope, version and actor parameters explicit.
 #[allow(clippy::too_many_arguments)]
-pub async fn probe_coding_repeated_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, required: u32, max_output_tokens: u32, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> RepeatedCodingProbe {
+pub async fn probe_coding_repeated_with_budget(base_url: &str, api_key: Option<&str>, model_id: &str, compatibility_profile: &str, required: u32, max_output_tokens: Option<u32>, timeout: Duration, budget: Option<&dyn DiagnosticRequestBudget>) -> RepeatedCodingProbe {
     let required = required.max(1);
     let mut passed = 0;
     for _ in 0..required {
@@ -908,7 +917,7 @@ pub(crate) mod tests {
         let seen_bodies = behaviour.seen_bodies.clone();
         let url = serve(behaviour).await;
         let budget = RecordingBudget::default();
-        let result = probe_with_budget(&url, None, "m", "openai-chat-completions-v1", 77, T, Some(&budget)).await;
+        let result = probe_with_budget(&url, None, "m", "openai-chat-completions-v1", Some(77), T, Some(&budget)).await;
         assert!(result.ok, "{result:?}");
         assert!(result.usage_confirmed);
         assert_eq!((result.input_tokens, result.output_tokens), (Some(13), Some(0)));
@@ -943,7 +952,7 @@ pub(crate) mod tests {
         let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let budget = RecordingBudget::default();
-        let result = probe_proposal_with_budget(&url, None, "m", "openai-chat-completions-v1", None, 41, T, Some(&budget)).await;
+        let result = probe_proposal_with_budget(&url, None, "m", "openai-chat-completions-v1", None, Some(41), T, Some(&budget)).await;
         assert!(result.ok, "{result:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 2, "the second POST only follows the first usage report");
         assert_eq!(budget.reserved.lock().unwrap().len(), 2);
@@ -1393,7 +1402,7 @@ pub(crate) mod tests {
         let bodies = behaviour.seen_bodies.clone();
         let url = serve(behaviour).await;
         let budget = RecordingBudget::default();
-        let result = probe_coding_with_budget(&url, None, "m", "openai-chat-completions-v1", 55, T, Some(&budget)).await;
+        let result = probe_coding_with_budget(&url, None, "m", "openai-chat-completions-v1", Some(55), T, Some(&budget)).await;
         assert!(result.ok, "{result:?}");
         assert_eq!(budget.reports.lock().unwrap().as_slice(), &[("diagnostic-test-key-0".into(), Some(8), Some(4))]);
         assert_eq!(bodies.lock().unwrap()[0]["max_tokens"], 55);
