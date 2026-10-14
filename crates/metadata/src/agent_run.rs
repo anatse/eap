@@ -1025,7 +1025,14 @@ mod tests {
         let request = |request_key: &str, subject: &str, input_tokens, output_tokens| NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id,
             subject: subject.into(), request_key: request_key.into(), origin: "propose".into(), input_tokens, output_tokens,
+            request_outcome: "success".into(),
         };
+        for key in ["req-1", "req-2"] {
+            repository.admit_deployment_usage_request(super::NewDeploymentTokenUsageAdmission {
+                deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id, subject: "agent-a".into(),
+                request_key: key.into(), origin: "propose".into(), estimated_input_tokens: 20, max_output_tokens: None,
+            }, None, None).await.unwrap().expect("an unbudgeted model request is admitted");
+        }
         let (first, created) = repository.record_deployment_usage(request("req-1", "agent-a", Some(0), Some(15))).await.unwrap();
         assert!(created);
         assert!(!first.is_unknown, "known zero input is still a complete usage report");
@@ -1070,7 +1077,7 @@ mod tests {
         let receipt = repository.record_deployment_usage(NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id,
             subject: "agent-a".into(), request_key: "never-admitted".into(), origin: "propose".into(),
-            input_tokens: Some(1), output_tokens: Some(1),
+            input_tokens: Some(1), output_tokens: Some(1), request_outcome: "success".into(),
         }).await;
         assert!(matches!(receipt, Err(Error::Forbidden(_))), "a caller cannot mint model receipts without an admission: {receipt:?}");
     }
