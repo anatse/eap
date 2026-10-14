@@ -1994,6 +1994,7 @@ mod deployment_budget_retry_tests {
             output_tokens: Some(output),
             is_unknown: false,
             request_state: "known".into(),
+            request_outcome: "success".into(),
             reserved_tokens: 0,
             estimated_input_tokens: input,
             server_recorded_at: recorded_at,
