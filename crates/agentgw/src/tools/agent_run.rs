@@ -627,13 +627,14 @@ impl AgentGateway {
             deployment_catalog_entity_id, repo_id, agent_run_id: run.id, subject: claims.subject,
             request_key: params.request_key, origin: params.origin,
             input_tokens: params.input_tokens, output_tokens: params.output_tokens,
+            request_outcome: params.request_outcome,
         }).await.map_err(Self::map_agent_run_error)?;
         Ok(Json(RecordAgentRunUsageOutput {
             id: event.id, deployment_catalog_entity_id: event.deployment_catalog_entity_id,
             repo_id: event.repo_id.as_uuid(), agent_run_id: event.agent_run_id,
             request_key: event.request_key, origin: event.origin, input_tokens: event.input_tokens,
             output_tokens: event.output_tokens, is_unknown: event.is_unknown,
-            server_recorded_at: event.server_recorded_at, created,
+            request_outcome: event.request_outcome, server_recorded_at: event.server_recorded_at, created,
         }))
     }
 
