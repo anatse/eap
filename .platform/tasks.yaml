@@ -28,3 +28,8 @@ tasks:
     type: test
     contexts: [ci/validation-execution]
     command: ["sh", "scripts/verify-validation-job-identity.sh"]
+  - id: plw-model-outcome
+    type: test
+    contexts: [ci/plw-model-outcome]
+    services: [postgres-vector]
+    command: ["sh", "scripts/verify-plw-model-outcome.sh"]

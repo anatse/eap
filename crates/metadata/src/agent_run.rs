@@ -1054,7 +1054,7 @@ mod tests {
             token_kind: "agent".into(), harness: "test".into(), provider: None, model_id: None,
             profile_id: None, profile_version: None, deployment_id: Some("dep-test".into()),
             deployment_catalog_entity_id: Some(deployment_id), deployment_version: Some(1),
-            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+            model_secret_store: Some("platform".into()), model_secret_name: Some("key".into()), model_secret_version: Some(1),
         }).await.unwrap();
 
         let receipt = repository.record_deployment_usage(NewDeploymentTokenUsageEvent {

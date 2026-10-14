@@ -1225,6 +1225,63 @@ use super::*;
         Ok(())
     }
 
+    /// plw 4.47 (REQ-PLW-017): admit and the receipt name a deployment from the request body, but only the deployment
+    /// pinned on the Run is accepted; another deployment of the same organization gets nothing recorded.
+    #[tokio::test]
+    async fn admit_and_receipt_refuse_a_deployment_the_run_is_not_pinned_to() -> Result<(), Box<dyn std::error::Error>> {
+        let repo_root = tempfile::tempdir()?;
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Pin Org", common::OrgSlug::new(format!("pin_{}", Uuid::new_v4().simple()))?).await?;
+        bind_and_invalidate(&state, org_id, "pin-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = create_repo_in_org(&state, org_id, &format!("pin-admission-{}", Uuid::new_v4().simple())).await;
+        state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Provider, "pin-provider",
+            &serde_json::json!({"display_name":"Pin test", "kind":"openai-compatible", "base_url":"http://model.test/v1", "secret_ref":{"store":"kubernetes", "name":"pin-key"}, "external":false, "enabled":true}),
+            "test-admin",
+        ).await?;
+        let mut deployments = Vec::new();
+        for slug in ["pinned-model", "other-model"] {
+            deployments.push(state.model_catalog.create(
+                org_id.as_uuid(), metadata::CatalogKind::Deployment, slug,
+                &serde_json::json!({"provider":"pin-provider", "model_id":"test-model", "compatibility_profile":"openai-chat-completions-v1", "capabilities":[], "max_concurrency":1, "enabled":true}),
+                "test-admin",
+            ).await?);
+        }
+        let run_id = Uuid::new_v4();
+        state.agent_runs.create(metadata::NewAgentRun {
+            id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+            subject: "pin-agent".into(), token_kind: "agent".into(), harness: "test".into(), provider: Some("pin-provider".into()),
+            model_id: Some("test-model".into()), profile_id: None, profile_version: None, deployment_id: Some("pinned-model".into()),
+            deployment_catalog_entity_id: Some(deployments[0].id), deployment_version: Some(1),
+            model_secret_store: Some("platform".into()), model_secret_name: Some("pin-key".into()), model_secret_version: Some(1),
+        }).await?;
+        let app = build_app(state.clone());
+        let grant = run_grant_as(&pool, "pin-agent", run_id).await;
+        let base = format!("/repos/{}/agent-runs/{run_id}", repo_id.as_uuid());
+        let rows = |deployment: Uuid| {
+            let pool = pool.clone();
+            async move { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1").bind(deployment).fetch_one(&pool).await.unwrap() }
+        };
+
+        let (status, refused) = post_json_as(&app, Some(&grant), &format!("{base}/model-requests/admit"),
+            serde_json::json!({"deployment_catalog_entity_id": deployments[1].id, "request_key":"foreign-1", "origin":"coding", "estimated_input_tokens":10})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "admit for a deployment that is not the Run's: {refused}");
+        assert_eq!(rows(deployments[1].id).await, 0, "a refused admit leaves nothing behind");
+
+        let (status, receipt) = post_json_as(&app, Some(&grant), &format!("{base}/usage"),
+            serde_json::json!({"deployment_catalog_entity_id": deployments[1].id, "request_key":"foreign-1", "origin":"coding", "input_tokens":1, "output_tokens":1, "request_outcome":"success"})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a receipt for a deployment that is not the Run's: {receipt}");
+        assert_eq!(rows(deployments[1].id).await, 0, "a refused receipt records nothing");
+
+        let (status, admitted) = post_json_as(&app, Some(&grant), &format!("{base}/model-requests/admit"),
+            serde_json::json!({"deployment_catalog_entity_id": deployments[0].id, "request_key":"own-1", "origin":"coding", "estimated_input_tokens":10})).await;
+        assert_eq!(status, StatusCode::CREATED, "the pinned deployment is admitted: {admitted}");
+        assert_eq!(rows(deployments[0].id).await, 1);
+        Ok(())
+    }
+
     /// plw 4.51 (REQ-PLW-020): a request whose own reservation is larger than the whole limit is refused with its size and
     /// the limit, no retry time and no ledger row; one that only finds the window busy keeps the retry time. A stored
     /// configuration with a response larger than the limit is not available to dispatch and says why.

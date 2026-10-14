@@ -5637,6 +5637,22 @@ mod tests {
     /// Live stand 2026-10-01 (task 8.7): a provider that cannot answer (no credits, a daily limit, a server error)
     /// is the class `provider_unavailable`, reported as a failed attempt so the chain goes on; an error that is the
     /// worker's own request (400, a context that is too long) or the configuration's (401, 403) is not.
+    /// plw 4.47 (REQ-PLW-017): the outcome the worker reports with a model receipt is typed by what happened at the model
+    /// boundary: a refusal of the request itself is permanent, a provider or network state is transient.
+    #[tokio::test]
+    async fn a_model_receipt_carries_the_outcome_the_provider_or_the_network_earned() {
+        let http = |status: u16| anyhow::Error::new(super::ModelHttpError { status, body: String::new(), retry_after: None, limit_source: super::LimitSource::Unknown }).context("run the model stage");
+        for status in [400, 401, 403] {
+            assert_eq!(super::model_request_outcome(&http(status)), "permanent_failure", "{status} is the worker's own request or credential");
+        }
+        for status in [408, 429, 500, 502, 503] {
+            assert_eq!(super::model_request_outcome(&http(status)), "transient_failure", "{status} is the provider's state");
+        }
+        let refused_connection = reqwest::Client::new().get("http://127.0.0.1:1/").send().await.expect_err("nothing listens on port 1");
+        assert_eq!(super::model_request_outcome(&anyhow::Error::new(refused_connection).context("send")), "transient_failure", "a connection failure is transient");
+        assert_eq!(super::model_request_outcome(&anyhow::anyhow!("the model stream was invalid")), "permanent_failure", "an unknown failure is not retried as an outage");
+    }
+
     #[tokio::test]
     async fn a_provider_that_cannot_answer_is_its_own_class_and_the_workers_own_errors_are_not() {
         for (status, extra, class, retry_after) in [

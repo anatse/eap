@@ -79,6 +79,14 @@ Late/duplicate/foreign receipt MUST NOT менять новый permit или и
 - **WHEN** модель отвечает 400/401/403 либо budget admission отказал до запроса
 - **THEN** серия временных provider-отказов не увеличивается, прежний постоянный отказ и бюджетная пауза сохраняются
 
+#### Scenario: Receipt хранит типизированный исход один раз
+<!-- acceptance: required -->
+<!-- verify: context=ci/plw-model-outcome; command=sh scripts/verify-plw-model-outcome.sh -->
+- **WHEN** managed Run получил admission request key и присылает receipt с исходом success, transient_failure или permanent_failure, затем повторяет его, в том числе с другим исходом
+- **THEN** исход хранится как authoritative request_outcome в одной записи, повтор и receipt с иным исходом её не меняют
+- **AND** receipt без admission, чужого subject либо для deployment, не закреплённого на Run, отклоняется и ничего не записывает, а receipt закреплённого advisor deployment принимается
+- **AND** worker типизирует отказ модели: HTTP 400/401/403 это permanent_failure, 408/429/5xx и сбой соединения это transient_failure
+
 ### Requirement: Timeout допускает продолжение активной цепочки без обхода отмены
 <!-- id: REQ-PLW-018 -->
 Источник: file:openspec/changes/ai-product-lifecycle-workbench/intent.md, file:openspec/changes/ai-product-lifecycle-workbench/design.md
