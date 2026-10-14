@@ -861,7 +861,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         if window_seconds <= 0 {
             return Err(Error::InvalidInput("token window must be positive".into()));
         }
-        type WindowRow = (DateTime<Utc>, Option<DateTime<Utc>>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<bool>, Option<String>, Option<i64>, Option<i64>, Option<DateTime<Utc>>);
+        type WindowRow = (DateTime<Utc>, Option<DateTime<Utc>>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<bool>, Option<String>, Option<i64>, Option<i64>, Option<DateTime<Utc>>, Option<String>);
         let rows: Vec<WindowRow> = sqlx::query_as(
             "WITH clock AS (SELECT clock_timestamp() AS now) \
              SELECT clock.now, (SELECT min(recorded_at) FROM (SELECT server_recorded_at AS recorded_at FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 UNION ALL SELECT COALESCE(server_recorded_at, created_at) FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1) history), \
@@ -879,8 +879,8 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         let events = rows.into_iter().filter_map(|row| Some(DeploymentTokenUsageEvent {
             id: row.2?, deployment_catalog_entity_id: row.3?, repo_id: RepoId::new(row.4?),
             agent_run_id: row.5?, request_key: row.6?, origin: row.7?, input_tokens: row.8,
-            output_tokens: row.9, is_unknown: row.10?, request_state: row.11?, reserved_tokens: row.12?,
-            estimated_input_tokens: row.13?, server_recorded_at: row.14?,
+            output_tokens: row.9, is_unknown: row.10?, request_state: row.11?, request_outcome: row.15?,
+            reserved_tokens: row.12?, estimated_input_tokens: row.13?, server_recorded_at: row.14?,
         })).collect();
         let diagnostic_events: Vec<DeploymentDiagnosticUsageEvent> = sqlx::query_as(
             "SELECT id, deployment_catalog_entity_id, operation_id, request_key, origin, request_state, reserved_tokens, input_tokens, output_tokens, created_at, server_recorded_at \
