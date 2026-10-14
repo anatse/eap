@@ -210,6 +210,8 @@ pub fn evaluate(facts: &RiskFacts) -> RiskDecision {
                 "commit_workspace_changes".to_string(),
                 "open_merge_request".to_string(),
                 "validate_proposed_change".to_string(),
+                // Required scenarios use the same isolated validation boundary.
+                "run_required_acceptance".to_string(),
                 // ACI28: the attempt's own task's declared checks, on its base, in the same Job.
                 "prove_task_evidence".to_string(),
                 "submit_review".to_string(),
@@ -259,6 +261,35 @@ mod tests {
         assert!(!decision.human_gate_required);
         assert_eq!(decision.policy_version, RISK_POLICY_VERSION);
         assert_eq!(decision.reasons, ["ordinary scoped source change"]);
+    }
+
+    #[test]
+    fn required_acceptance_shares_the_existing_validation_risk_boundary() {
+        for (facts, expected_class, allowed) in [
+            (RiskFacts::default(), RiskClass::Low, true),
+            (
+                RiskFacts { required_check_count: 1, ..RiskFacts::default() },
+                RiskClass::Medium,
+                true,
+            ),
+            (
+                RiskFacts { changes_security: true, ..RiskFacts::default() },
+                RiskClass::High,
+                false,
+            ),
+        ] {
+            let decision = evaluate(&facts);
+            assert_eq!(decision.risk_class, expected_class);
+            assert_eq!(decision.allow, allowed);
+            assert_eq!(decision.human_gate_required, !allowed);
+            for tool in ["validate_proposed_change", "run_required_acceptance"] {
+                assert_eq!(
+                    decision.allowed_tools.iter().any(|entry| entry == tool),
+                    allowed,
+                    "{expected_class:?}: {tool}"
+                );
+            }
+        }
     }
 
     #[test]
