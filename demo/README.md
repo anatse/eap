@@ -30,8 +30,12 @@ level above `cargo test`.
 
 ## Playwright validation image
 
-Для запуска Playwright-проверки managed validation server должен разрешать образ
-`mcr.microsoft.com/playwright:v1.62.1-noble`. Скрипт добавит его в
+Основной validation image строится из `Dockerfile.validation`: он содержит
+Rust toolchain, Node 22 и системные зависимости Chromium, потому что один
+validation job исполняет весь repository task graph в одном образе.
+`mcr.microsoft.com/playwright:v1.62.1-noble` нужен только для изолированного
+запуска web-задачи. Для такого запуска managed validation server должен
+разрешать этот образ. Скрипт добавит его в
 `APP_VALIDATION_IMAGE_ALLOWLIST` указанной runtime-копии и сохранит резервную
 копию `run-platform.sh`. Он не запускает и не перезапускает сервер:
 
