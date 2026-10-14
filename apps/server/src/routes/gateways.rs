@@ -59,6 +59,7 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
                 gateway
             },
                 state.mcp_allowed_hosts.clone(),
+                state.mcp_session_keep_alive,
             ),
         )
         .route(

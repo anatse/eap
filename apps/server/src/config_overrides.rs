@@ -58,6 +58,7 @@ pub(crate) async fn apply_config(state: &mut AppState, cfg: &AppConfig, keycloak
     // which rmcp's own host_is_allowed treats as "allow any host" (its
     // documented, deliberate escape hatch), not as "keep the default".
     state.mcp_allowed_hosts = cfg.mcp_allowed_hosts.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    state.mcp_session_keep_alive = std::time::Duration::from_secs(cfg.mcp_session_keep_alive_secs);
     state.mcp_rate_limit_config = agentgw::RateLimitConfig::new(cfg.mcp_rate_limit_burst, cfg.mcp_rate_limit_refill_per_sec)
         .unwrap_or_else(|error| panic!("invalid MCP rate-limit configuration: {error}"));
     state.agent_run_budget_config = agentgw::AgentRunBudgetConfig::new(

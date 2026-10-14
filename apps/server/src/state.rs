@@ -361,6 +361,9 @@ pub struct AppState {
     /// helper that never touches this field still behaves like an
     /// un-configured server, not a wide-open one.
     pub mcp_allowed_hosts: Vec<String>,
+    /// From `config::AppConfig::mcp_session_keep_alive_secs`: how long an MCP session may see no event, and with it
+    /// how long one tool call may run. `build_state` uses the config default.
+    pub mcp_session_keep_alive: std::time::Duration,
     /// Phase 5, P5-4: parsed once from `config::AppConfig::region_role`
     /// at startup (see that field's own doc) — a real, loud panic on an
     /// unrecognized value rather than a silent fallback to `Primary`.
