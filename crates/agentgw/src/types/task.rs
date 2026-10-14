@@ -68,7 +68,7 @@ pub struct ModelLimitWaitOutput {
     /// Catalog slug of the deployment the chain waits on, when the catalog still has it.
     pub deployment: Option<String>,
     pub deployment_id: Option<Uuid>,
-    /// `provider_header`, `provider_body`, `deployment_budget` or `unknown`.
+    /// `provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.
     pub limit_source: String,
     /// When the next attempt starts.
     pub resumes_at: chrono::DateTime<chrono::Utc>,

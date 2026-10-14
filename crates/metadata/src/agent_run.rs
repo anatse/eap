@@ -375,6 +375,9 @@ pub trait AgentRunRepository: Send + Sync {
         window_seconds: i64,
     ) -> Result<DeploymentTokenBudgetSnapshot>;
     async fn deployment_usage_history_started_at(&self, deployment_id: Uuid) -> Result<Option<DateTime<Utc>>>;
+    /// REQ-PLW-017: until when the shared breaker of the deployment refuses new model requests, when its current version has the
+    /// setting and the breaker is open and its cooldown has not ended. `None` otherwise.
+    async fn deployment_breaker_open_until(&self, deployment_id: Uuid) -> Result<Option<DateTime<Utc>>>;
 }
 
 pub struct PostgresAgentRunRepository {
@@ -777,6 +780,18 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             request_key: row.4, origin: row.5, input_tokens: row.6, output_tokens: row.7, is_unknown: row.8,
             request_state: row.9, request_outcome: row.13, reserved_tokens: row.10, estimated_input_tokens: row.11, server_recorded_at: row.14,
         }, created))
+    }
+
+    async fn deployment_breaker_open_until(&self, deployment_id: Uuid) -> Result<Option<DateTime<Utc>>> {
+        sqlx::query_scalar(
+            "SELECT breaker.cooldown_until
+               FROM model_deployment_breaker breaker
+               JOIN catalog_entity entity ON entity.id = breaker.deployment_catalog_entity_id
+               JOIN catalog_entity_version version ON version.entity_id = entity.id AND version.version = entity.current_version
+              WHERE breaker.deployment_catalog_entity_id = $1 AND breaker.state = 'open' AND breaker.cooldown_until > now()
+                AND jsonb_typeof(version.body->'provider_circuit_breaker') = 'object'",
+        ).bind(deployment_id).fetch_optional(&self.pool).await
+            .map_err(|error| Error::Other(format!("failed to read the circuit breaker of a deployment: {error}")))
     }
 
     async fn mark_unreported_model_requests_unknown(&self, run_id: Uuid) -> Result<()> {
@@ -1319,6 +1334,26 @@ mod tests {
         longer.request("a", "transient_failure").await;
         let (left, source) = longer.pause().await.unwrap();
         assert!(left > 3000.0 && source == "provider_header", "the provider's longer pause stays as it was: {left} s, {source}");
+    }
+
+    /// plw 4.48: the breaker refuses only while it is open, its cooldown has not ended and the current version of the deployment still
+    /// has the setting.
+    #[tokio::test]
+    async fn an_open_breaker_refuses_until_its_cooldown_ends_and_only_while_the_deployment_has_the_setting() {
+        let f = BreakerFixture::new(Some(serde_json::json!({"failure_threshold": 1, "cooldown_seconds": 120}))).await;
+        assert_eq!(f.repository.deployment_breaker_open_until(f.deployment).await.unwrap(), None, "a closed breaker refuses nothing");
+        f.request("a", "transient_failure").await;
+        let until = f.repository.deployment_breaker_open_until(f.deployment).await.unwrap().expect("the open breaker refuses");
+        let left = (until - chrono::Utc::now()).num_seconds();
+        assert!((110..=120).contains(&left), "until the end of the cooldown: {left} s");
+
+        f.set_version(2, None).await;
+        assert_eq!(f.repository.deployment_breaker_open_until(f.deployment).await.unwrap(), None, "a version without the setting has no breaker");
+        f.set_version(3, Some(serde_json::json!({"failure_threshold": 4, "cooldown_seconds": 10}))).await;
+        assert!(f.repository.deployment_breaker_open_until(f.deployment).await.unwrap().is_some(), "the breaker is shared by every version");
+
+        sqlx::query("UPDATE model_deployment_breaker SET cooldown_until = now() - interval '1 second' WHERE deployment_catalog_entity_id = $1").bind(f.deployment).execute(&f.pool).await.unwrap();
+        assert_eq!(f.repository.deployment_breaker_open_until(f.deployment).await.unwrap(), None, "the cooldown has ended");
     }
 
     async fn failed_run(repository: &PostgresAgentRunRepository, repo_id: RepoId, subject: &str) -> Uuid {

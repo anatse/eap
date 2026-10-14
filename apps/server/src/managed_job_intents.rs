@@ -914,7 +914,7 @@ async fn provider_attempt_budget(
                JOIN agent_run run ON run.id = chain.run_id
                JOIN agent_run_failure failure ON failure.run_id = run.id
               WHERE failure.class = 'provider_unavailable'
-                AND failure.data->>'limit_source' IS DISTINCT FROM 'deployment_budget')::bigint,
+                AND COALESCE(failure.data->>'limit_source', '') NOT IN ('deployment_budget', 'circuit_breaker'))::bigint,
              (SELECT min(value) FROM limits)",
     )
     .bind(intent_id)
@@ -1126,7 +1126,7 @@ async fn reserve_retry_paused(
         Some((current_profile_id, current_profile_version, profile_attempt + 1, escalation_level))
     } else { escalation };
     let mut provider_limit_exhausted = None;
-    if provider_failure.as_ref().is_some_and(|data| data["limit_source"].as_str() != Some("deployment_budget")) {
+    if provider_failure.as_ref().is_some_and(|data| !matches!(data["limit_source"].as_str(), Some("deployment_budget" | "circuit_breaker"))) {
         let candidate = next.as_ref().map(|(profile_id, version, _, _)| (profile_id.as_str(), *version));
         let (provider_failures, provider_limit) = provider_attempt_budget(&mut tx, intent_id, expected_run_id, candidate).await?;
         if provider_limit.is_some_and(|limit| provider_failures >= i64::from(limit)) {
@@ -1208,6 +1208,7 @@ async fn reserve_retry_paused(
         let source = match provider_failure.as_ref().and_then(|data| data["limit_source"].as_str()) {
             Some("provider_header") => "provider_header",
             Some("deployment_budget") => "deployment_budget",
+            Some("circuit_breaker") => "circuit_breaker",
             _ => "provider_body",
         };
         sqlx::query(
@@ -1905,6 +1906,24 @@ mod managed_retry_tests {
         pin_profile_provider_limit(&pool, repo_id, &profile, 1, Some(1)).await;
         sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)")
             .bind(root_run).bind(serde_json::json!({"limit_source": "deployment_budget", "retry_after_seconds": 60}))
+            .execute(&pool).await.unwrap();
+
+        let reservation = reserve_retry_paused(&pool, repo_id, intent_id, root_run, 1, 0, None, false, 1, 172_800).await.unwrap();
+
+        assert_eq!(reservation.decision, "retry_reserved");
+        assert_eq!(reservation.retry.as_ref().map(|retry| retry.profile_attempt), Some(1));
+    }
+
+    /// plw 4.48 (REQ-PLW-017): a refusal of an open breaker is not a call to the model: it spends neither the provider attempt limit of
+    /// the profile nor an attempt of the chain, as the budget refusal does not.
+    #[tokio::test]
+    async fn an_open_breaker_refusal_does_not_spend_provider_attempt_limit() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let profile = unique_slug("test-profile");
+        let (repo_id, intent_id, root_run) = fixture_for_profile(&pool, &profile).await;
+        pin_profile_provider_limit(&pool, repo_id, &profile, 1, Some(1)).await;
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)")
+            .bind(root_run).bind(serde_json::json!({"limit_source": "circuit_breaker", "retry_after_seconds": 60}))
             .execute(&pool).await.unwrap();
 
         let reservation = reserve_retry_paused(&pool, repo_id, intent_id, root_run, 1, 0, None, false, 1, 172_800).await.unwrap();
