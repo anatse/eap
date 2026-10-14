@@ -134,7 +134,9 @@ pub fn validate_review_task_transition(comment: &CommitComment, actor_subject: &
         (ReviewTaskState::Open, ReviewTaskState::Dismissed) | (ReviewTaskState::Addressed, ReviewTaskState::Dismissed) |
         (ReviewTaskState::Resolved, ReviewTaskState::Open) | (ReviewTaskState::Dismissed, ReviewTaskState::Open));
     if !allowed { return Err(Error::InvalidInput(format!("invalid review task transition {} -> {}", current.as_str(), target.as_str()))); }
-    if target != ReviewTaskState::Addressed && actor_subject == comment.author_subject { return Err(Error::Forbidden("the issue author cannot independently accept, dismiss, or reopen their own review task".to_string())); }
+    // R2 allows the human issue author to accept or dismiss; presenter
+    // independence is checked against the addressed history in the repository.
+    if target != ReviewTaskState::Addressed && actor_kind == ReviewAuthorKind::Agent && actor_subject == comment.author_subject { return Err(Error::Forbidden("the issue author cannot independently accept, dismiss, or reopen their own review task".to_string())); }
     if target == ReviewTaskState::Dismissed && comment.severity == Some(CommentSeverity::Blocking) && actor_kind == ReviewAuthorKind::Agent {
         return Err(Error::Forbidden("an agent cannot dismiss a blocking review task; a person decides that".to_string()));
     }
@@ -1194,7 +1196,7 @@ mod tests {
         assert_eq!(addressed.review_state, Some(ReviewTaskState::Addressed));
         assert_eq!(addressed.severity, Some(CommentSeverity::Blocking));
         let own_resolve = repo.transition_review_task(repo_id, issue.id, ReviewTaskState::Resolved, "alice", ReviewAuthorKind::Human, None, None, None, Some("looks good")).await;
-        assert!(matches!(own_resolve, Err(Error::Forbidden(_))), "the issue author must not accept their own task");
+        assert!(matches!(own_resolve, Err(Error::Forbidden(_))), "the presenter must not accept their own fix");
         let downgrade = repo.transition_review_task(repo_id, issue.id, ReviewTaskState::Resolved, "reviewer", ReviewAuthorKind::Human, None, Some(CommentCategory::Issue), Some(CommentSeverity::Major), Some("weakened")).await;
         assert!(matches!(downgrade, Err(Error::InvalidInput(_)) | Err(Error::Forbidden(_))), "blocking cannot be weakened while accepting");
         let missing_reason = repo.transition_review_task(repo_id, issue.id, ReviewTaskState::Dismissed, "reviewer", ReviewAuthorKind::Human, None, None, None, Some("   ")).await;
@@ -1207,5 +1209,85 @@ mod tests {
         assert_eq!(history[1].to_state, ReviewTaskState::Dismissed);
         assert_eq!(history[1].reason.as_deref(), Some("accepted risk; tracked separately"));
     }
+    #[tokio::test]
+    async fn human_issue_author_can_accept_agent_fix_and_recover_their_own_task() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let repo = PostgresCommitCommentRepository::new(pool);
+        let issue = repo.create_comment(
+            Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id),
+            "alice", "blocking review recovery", None, None,
+            Some(CommentCategory::Issue), Some(CommentSeverity::Blocking),
+            None, None, None,
+        ).await.unwrap();
+
+        // The agent and its human owner share a subject, but human acceptance
+        // is distinct from the agent presenting its fix.
+        let addressed = repo.transition_review_task(
+            repo_id, issue.id, ReviewTaskState::Addressed, "alice",
+            ReviewAuthorKind::Agent, None, None, None, Some("fix presented"),
+        ).await.unwrap();
+        assert!(is_unresolved_blocking_review_task(&addressed));
+        let self_accept = repo.transition_review_task(
+            repo_id, issue.id, ReviewTaskState::Resolved, "alice",
+            ReviewAuthorKind::Agent, None, None, None, None,
+        ).await;
+        assert!(matches!(self_accept, Err(Error::Forbidden(_))));
+        let agent_dismiss = repo.transition_review_task(
+            repo_id, issue.id, ReviewTaskState::Dismissed, "review-agent",
+            ReviewAuthorKind::Agent, None, None, None, Some("ignore"),
+        ).await;
+        assert!(matches!(agent_dismiss, Err(Error::Forbidden(_))));
+        let downgrade = repo.transition_review_task(
+            repo_id, issue.id, ReviewTaskState::Resolved, "alice",
+            ReviewAuthorKind::Human, None, None, Some(CommentSeverity::Major), None,
+        ).await;
+        assert!(matches!(downgrade, Err(Error::Forbidden(_))));
+        let resolved = repo.transition_review_task(
+            repo_id, issue.id, ReviewTaskState::Resolved, "alice",
+            ReviewAuthorKind::Human, None, None, None, Some("fix accepted"),
+        ).await.expect("a human may accept an agent fix on their own issue");
+        assert!(!is_unresolved_blocking_review_task(&resolved));
+
+        repo.transition_review_task(
+            repo_id, issue.id, ReviewTaskState::Open, "alice",
+            ReviewAuthorKind::Human, None, None, None, Some("regression"),
+        ).await.expect("the human issue author may reopen");
+        let missing_reason = repo.transition_review_task(
+            repo_id, issue.id, ReviewTaskState::Dismissed, "alice",
+            ReviewAuthorKind::Human, None, None, None, Some("  "),
+        ).await;
+        assert!(matches!(missing_reason, Err(Error::InvalidInput(_))));
+        let dismissed = repo.transition_review_task(
+            repo_id, issue.id, ReviewTaskState::Dismissed, "alice",
+            ReviewAuthorKind::Human, None, None, None, Some("accepted risk"),
+        ).await.expect("the human issue author may dismiss an open issue");
+        assert!(!is_unresolved_blocking_review_task(&dismissed));
+        repo.transition_review_task(
+            repo_id, issue.id, ReviewTaskState::Open, "alice",
+            ReviewAuthorKind::Human, None, None, None, Some("retry"),
+        ).await.unwrap();
+        repo.transition_review_task(
+            repo_id, issue.id, ReviewTaskState::Addressed, "alice",
+            ReviewAuthorKind::Agent, None, None, None, Some("second fix"),
+        ).await.unwrap();
+        repo.transition_review_task(
+            repo_id, issue.id, ReviewTaskState::Dismissed, "alice",
+            ReviewAuthorKind::Human, None, None, None, Some("different solution"),
+        ).await.expect("the human issue author may dismiss an addressed issue");
+
+        let history = repo.list_review_task_history(repo_id, issue.id).await.unwrap();
+        assert_eq!(history.iter().map(|event| event.to_state).collect::<Vec<_>>(), vec![
+            ReviewTaskState::Addressed, ReviewTaskState::Resolved,
+            ReviewTaskState::Open, ReviewTaskState::Dismissed,
+            ReviewTaskState::Open, ReviewTaskState::Addressed, ReviewTaskState::Dismissed,
+        ]);
+        assert_eq!(history[0].actor_kind, Some(ReviewAuthorKind::Agent));
+        assert_eq!(history[1].actor_kind, Some(ReviewAuthorKind::Human));
+        assert_eq!(history[1].actor_subject, "alice");
+        assert_eq!(history[3].reason.as_deref(), Some("accepted risk"));
+    }
+
 
 }
