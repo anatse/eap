@@ -690,6 +690,9 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         if event.origin.trim().is_empty() || event.origin.len() > 80 {
             return Err(Error::InvalidInput("origin must contain 1 to 80 bytes".into()));
         }
+        if !matches!(event.request_outcome.as_str(), "success" | "transient_failure" | "permanent_failure" | "unknown") {
+            return Err(Error::InvalidInput("request_outcome is invalid".into()));
+        }
         if event.input_tokens.is_some_and(|tokens| tokens < 0) || event.output_tokens.is_some_and(|tokens| tokens < 0) {
             return Err(Error::InvalidInput("token counts must not be negative".into()));
         }
@@ -698,9 +701,9 @@ impl AgentRunRepository for PostgresAgentRunRepository {
 
         let unknown = event.input_tokens.is_none() || event.output_tokens.is_none();
         let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
-        type UsageRow = (Uuid, Uuid, Uuid, Uuid, String, String, Option<i64>, Option<i64>, bool, String, i64, i64, Option<i64>, DateTime<Utc>);
+        type UsageRow = (Uuid, Uuid, Uuid, Uuid, String, String, Option<i64>, Option<i64>, bool, String, i64, i64, Option<i64>, String, DateTime<Utc>);
         let existing: Option<UsageRow> = sqlx::query_as(
-            "SELECT id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, server_recorded_at \
+            "SELECT id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at \
              FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = $2 FOR UPDATE",
         ).bind(event.deployment_catalog_entity_id).bind(&event.request_key).fetch_optional(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to read existing deployment usage: {error}")))?;
@@ -708,43 +711,32 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             if row.2 != event.repo_id.as_uuid() || row.3 != event.agent_run_id || row.5 != event.origin {
                 return Err(Error::Conflict("request_key was already recorded for a different request".into()));
             }
-            let resolves_unknown = row.9 == "unknown" && !unknown
-                && row.6.is_none_or(|value| Some(value) == event.input_tokens)
-                && row.7.is_none_or(|value| Some(value) == event.output_tokens);
-            if row.9 == "reserved" || resolves_unknown {
+            if row.9 == "reserved" {
                 let updated: UsageRow = sqlx::query_as(
                     "UPDATE deployment_token_usage_event SET input_tokens = $2, output_tokens = $3, is_unknown = $4, request_state = $5, reserved_tokens = 0, server_recorded_at = CASE WHEN request_state = 'unknown' THEN server_recorded_at ELSE clock_timestamp() END \
-                     WHERE id = $1 RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, server_recorded_at",
-                ).bind(row.0).bind(event.input_tokens).bind(event.output_tokens).bind(unknown).bind(if unknown { "unknown" } else { "known" })
+                     WHERE id = $1 RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at",
+                ).bind(row.0).bind(event.input_tokens).bind(event.output_tokens).bind(unknown).bind(if unknown { "unknown" } else { "known" }).bind(&event.request_outcome)
                     .fetch_one(&mut *tx).await.map_err(|error| Error::Other(format!("failed to finalize model request usage: {error}")))?;
                 (updated, false)
-            } else if row.6 == event.input_tokens && row.7 == event.output_tokens && row.8 == unknown {
+            } else if row.6 == event.input_tokens && row.7 == event.output_tokens && row.8 == unknown && row.13 == event.request_outcome {
                 (row, false)
             } else {
                 return Err(Error::Conflict("request_key was already recorded with a different payload".into()));
             }
         } else {
-            let row: UsageRow = sqlx::query_as(
-                "INSERT INTO deployment_token_usage_event (deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0) \
-                 RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, server_recorded_at",
-            ).bind(event.deployment_catalog_entity_id).bind(event.repo_id.as_uuid()).bind(event.agent_run_id)
-                .bind(&event.request_key).bind(&event.origin).bind(event.input_tokens).bind(event.output_tokens)
-                .bind(unknown).bind(if unknown { "unknown" } else { "known" })
-                .fetch_one(&mut *tx).await.map_err(|error| Error::Other(format!("failed to record deployment usage: {error}")))?;
-            (row, true)
+            return Err(Error::Forbidden("model receipt has no matching durable admission".into()));
         };
         tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
         Ok((DeploymentTokenUsageEvent {
             id: row.0, deployment_catalog_entity_id: row.1, repo_id: RepoId::new(row.2), agent_run_id: row.3,
             request_key: row.4, origin: row.5, input_tokens: row.6, output_tokens: row.7, is_unknown: row.8,
-            request_state: row.9, reserved_tokens: row.10, estimated_input_tokens: row.11, server_recorded_at: row.13,
+            request_state: row.9, request_outcome: row.13, reserved_tokens: row.10, estimated_input_tokens: row.11, server_recorded_at: row.14,
         }, created))
     }
 
     async fn mark_unreported_model_requests_unknown(&self, run_id: Uuid) -> Result<()> {
         sqlx::query(
-            "UPDATE deployment_token_usage_event SET request_state = 'unknown', is_unknown = TRUE, reserved_tokens = 0, server_recorded_at = clock_timestamp() \\
+            "UPDATE deployment_token_usage_event SET request_state = 'unknown', request_outcome = 'unknown', is_unknown = TRUE, reserved_tokens = 0, server_recorded_at = clock_timestamp() \\
              WHERE agent_run_id = $1 AND request_state = 'reserved'",
         )
         .bind(run_id)
@@ -776,9 +768,9 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
             .bind(request.deployment_catalog_entity_id).execute(&mut *tx).await.map_err(|error| Error::Other(error.to_string()))?;
-        type UsageRow = (Uuid, Uuid, Uuid, Uuid, String, String, Option<i64>, Option<i64>, bool, String, i64, i64, Option<i64>, DateTime<Utc>);
+        type UsageRow = (Uuid, Uuid, Uuid, Uuid, String, String, Option<i64>, Option<i64>, bool, String, i64, i64, Option<i64>, String, DateTime<Utc>);
         let existing: Option<UsageRow> = sqlx::query_as(
-            "SELECT id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, server_recorded_at \
+            "SELECT id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at \
              FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = $2 FOR UPDATE",
         ).bind(request.deployment_catalog_entity_id).bind(&request.request_key).fetch_optional(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to read existing model request admission: {error}")))?;
@@ -790,7 +782,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             return Ok(Some((DeploymentTokenUsageEvent {
                 id: row.0, deployment_catalog_entity_id: row.1, repo_id: RepoId::new(row.2), agent_run_id: row.3,
                 request_key: row.4, origin: row.5, input_tokens: row.6, output_tokens: row.7, is_unknown: row.8,
-                request_state: row.9, reserved_tokens: row.10, estimated_input_tokens: row.11, server_recorded_at: row.13,
+                request_state: row.9, request_outcome: row.13, reserved_tokens: row.10, estimated_input_tokens: row.11, server_recorded_at: row.14,
             }, false)));
         }
         if let (Some(limit), Some(window)) = (token_limit, window_seconds) {
@@ -814,7 +806,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         let row: UsageRow = sqlx::query_as(
             "INSERT INTO deployment_token_usage_event (deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens) \
              VALUES ($1, $2, $3, $4, $5, TRUE, 'reserved', $6, $7, $8) \
-             RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, server_recorded_at",
+             RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at",
         ).bind(request.deployment_catalog_entity_id).bind(request.repo_id.as_uuid()).bind(request.agent_run_id)
             .bind(&request.request_key).bind(&request.origin).bind(reservation).bind(request.estimated_input_tokens)
             .bind(request.max_output_tokens).fetch_one(&mut *tx).await
@@ -823,7 +815,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         Ok(Some((DeploymentTokenUsageEvent {
             id: row.0, deployment_catalog_entity_id: row.1, repo_id: RepoId::new(row.2), agent_run_id: row.3,
             request_key: row.4, origin: row.5, input_tokens: row.6, output_tokens: row.7, is_unknown: row.8,
-            request_state: row.9, reserved_tokens: row.10, estimated_input_tokens: row.11, server_recorded_at: row.13,
+            request_state: row.9, request_outcome: row.13, reserved_tokens: row.10, estimated_input_tokens: row.11, server_recorded_at: row.14,
         }, true)))
     }
 
