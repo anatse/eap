@@ -393,6 +393,7 @@ async fn managed_deployment_is_bound_to_run(
         "SELECT EXISTS (
             SELECT 1 FROM agent_run r
              WHERE r.id = $1 AND r.repo_id = $2 AND r.subject = $3
+               AND r.status IN ('created', 'running')
                AND (r.deployment_catalog_entity_id = $4 OR (
                     $5 IN ('advisor-plan', 'advisor-failure')
                     AND EXISTS (
