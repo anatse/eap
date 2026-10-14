@@ -1123,3 +1123,47 @@ use super::*;
         eprintln!("MODELS_UI_READY port={port} org={} admin={admin} developer={developer}", org.as_uuid());
         tokio::time::sleep(std::time::Duration::from_secs(1800)).await;
     }
+
+    /// plw 4.50 (REQ-PLW-019): the response limit is the deployment's own setting, independent of the budget. A deployment with
+    /// no limit and no budget is admitted with no limit; one with a limit and no budget is admitted with exactly that limit
+    /// and reserves nothing against a quota it does not have.
+    #[tokio::test]
+    async fn a_response_limit_is_admitted_without_a_budget_and_no_limit_is_admitted_as_none() -> Result<(), Box<dyn std::error::Error>> {
+        let repo_root = tempfile::tempdir()?;
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Limit Admission Org", common::OrgSlug::new(format!("limadm_{}", Uuid::new_v4().simple()))?).await?;
+        bind_and_invalidate(&state, org_id, "limit-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = create_repo_in_org(&state, org_id, &format!("limit-admission-{}", Uuid::new_v4().simple())).await;
+        state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Provider, "limit-provider",
+            &serde_json::json!({"display_name":"Limit test", "kind":"openai-compatible", "base_url":"http://model.test/v1", "secret_ref":{"store":"kubernetes", "name":"limit-key"}, "external":false, "enabled":true}),
+            "test-admin",
+        ).await?;
+        let app = build_app(state.clone());
+        let owner = authenticated_as(&pool, "limit-agent").await;
+        for (slug, limit) in [("limit-none", None), ("limit-explicit", Some(77_i64))] {
+            let mut body = serde_json::json!({"provider":"limit-provider", "model_id":"test-model", "compatibility_profile":"openai-chat-completions-v1", "capabilities":[], "max_concurrency":1, "enabled":true});
+            if let Some(limit) = limit { body["max_output_tokens"] = serde_json::json!(limit); }
+            let deployment = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Deployment, slug, &body, "test-admin").await?;
+            let run_id = Uuid::new_v4();
+            state.agent_runs.create(metadata::NewAgentRun {
+                id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+                subject: "limit-agent".into(), token_kind: "agent".into(), harness: "test".into(), provider: Some("limit-provider".into()),
+                model_id: Some("test-model".into()), profile_id: None, profile_version: None, deployment_id: Some(slug.into()),
+                deployment_catalog_entity_id: Some(deployment.id), deployment_version: Some(1),
+                model_secret_store: Some("platform".into()), model_secret_name: Some("limit-key".into()), model_secret_version: Some(1),
+            }).await?;
+            let (status, admitted) = post_json_as(&app, Some(&owner), &format!("/repos/{}/agent-runs/{run_id}/model-requests/admit", repo_id.as_uuid()),
+                serde_json::json!({"request_key":"turn-1", "origin":"coding", "estimated_input_tokens":20})).await;
+            assert_eq!(status, StatusCode::CREATED, "{slug}: {admitted}");
+            assert_eq!(admitted["send_to_model"], true, "{slug}: {admitted}");
+            match limit {
+                None => assert!(admitted["max_output_tokens"].is_null(), "{slug}: the platform named a response limit of its own: {admitted}"),
+                Some(limit) => assert_eq!(admitted["max_output_tokens"], limit, "{slug}: {admitted}"),
+            }
+            assert_eq!(admitted["reserved_tokens"], 0, "{slug}: a deployment without a budget reserves nothing: {admitted}");
+        }
+        Ok(())
+    }

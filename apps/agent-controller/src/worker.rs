@@ -5795,6 +5795,40 @@ mod tests {
         Ok(())
     }
 
+    /// plw 4.50 (REQ-PLW-019): a managed model request carries a response limit only when admission named one, and then exactly
+    /// that number; the adapter adds no limit of its own, so a long tool call is not cut short by the platform.
+    #[tokio::test]
+    async fn a_model_request_carries_the_admitted_response_limit_or_none() -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let (_, body) = read_request(&mut socket).await;
+                    test_lock(&seen).push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+                    let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let mut worker = worker_with_check_stages(unique_workspace("response-limit"), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
+        worker.config.model_url = url;
+        let adapter = OpenAiCompatibleAdapter::new(&worker.config)?;
+        let messages = [json!({"role": "user", "content": "q"})];
+        adapter.stream_chat_with_output_cap(&messages, &[], None, None).await?;
+        adapter.stream_chat_with_output_cap(&messages, &[], None, Some(77)).await?;
+        let sent = test_lock(&bodies).clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].get("max_tokens").is_none() && sent[0].get("max_completion_tokens").is_none(), "no admitted limit, none sent: {}", sent[0]);
+        assert_eq!(sent[1]["max_tokens"], 77, "the admitted limit is sent as it is");
+        Ok(())
+    }
+
     /// The limit arrives as whole seconds in the Job's environment: absent is the default, anything else than a positive integer stops the worker at start.
     #[test]
     fn the_silence_limit_from_the_environment_is_a_positive_whole_number_of_seconds_or_the_default() {

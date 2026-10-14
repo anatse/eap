@@ -133,9 +133,26 @@ test("deployment editor exposes token budget settings", async ({ page }) => {
   await page.getByLabel("Enable deployment token budget").uncheck();
   await page.getByRole("button", { name: "Save" }).click();
   await expect.poll(() => deployment.body.token_limit).toBeNull();
+  // The response limit is its own setting (REQ-PLW-019): turning the budget off does not drop it.
+  expect(deployment.body.max_output_tokens).toBe(1024);
   await expect(page.getByTestId("deployment-budget-status")).toContainText("disabled");
   await page.getByRole("button", { name: "Edit" }).click();
   await expect(page.getByLabel("Enable deployment token budget")).not.toBeChecked();
+  await expect(page.getByLabel("Maximum output tokens")).toHaveValue("1024");
+  await page.getByLabel("Maximum output tokens").fill("");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => deployment.body.max_output_tokens).toBeNull();
+  await page.getByRole("button", { name: "Edit" }).click();
+  await expect(page.getByLabel("Maximum output tokens")).toHaveValue("");
+  await page.getByLabel("Maximum output tokens").fill("256");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => deployment.body.max_output_tokens).toBe(256);
+  expect(deployment.body.token_limit).toBeNull();
+  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByLabel("Enable deployment token budget").check();
+  await page.getByLabel("Maximum output tokens").fill("");
+  await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
+  await page.getByRole("button", { name: "Cancel" }).click();
   budgetForbidden = true;
   await page.clock.fastForward(15_000);
   await expect(page.getByTestId("deployment-budget-error")).toContainText("HTTP 403");
