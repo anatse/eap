@@ -11144,6 +11144,9 @@
         "request_key": {
           "type": "string"
         },
+        "request_outcome": {
+          "type": "string"
+        },
         "run_id": {
           "format": "uuid",
           "type": "string"
@@ -11153,7 +11156,8 @@
         "repo_id",
         "run_id",
         "request_key",
-        "origin"
+        "origin",
+        "request_outcome"
       ],
       "type": "object"
     },
@@ -11203,6 +11207,9 @@
         "request_key": {
           "type": "string"
         },
+        "request_outcome": {
+          "type": "string"
+        },
         "server_recorded_at": {
           "format": "date-time",
           "type": "string"
@@ -11216,6 +11223,7 @@
         "request_key",
         "origin",
         "is_unknown",
+        "request_outcome",
         "server_recorded_at",
         "created"
       ],
