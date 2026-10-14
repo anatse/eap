@@ -409,6 +409,61 @@ async fn managed_deployment_is_bound_to_run(
     .await
     .map_err(|error| Error::Other(format!("failed to validate managed model deployment binding: {error}")))
 }
+/// REQ-PLW-017: counts the outcome of one finalized model request in the shared breaker of its deployment. Only a transient
+/// failure raises the series and only a success clears it; a permanent failure, an unknown outcome and a request that never
+/// reached the model change nothing. The thresholds are read from the current version of the deployment, and a deployment
+/// without the setting has no breaker. A request admitted under an older generation, or while the breaker is not closed, is
+/// ignored: a late answer must not heal or re-open a breaker that moved on. At the threshold the breaker opens and the
+/// deployment is paused through the existing `model_deployment_pause` until the cooldown ends, without shortening a longer pause.
+async fn apply_breaker_outcome(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, deployment_id: Uuid, run_id: Uuid, admitted_generation: i64, outcome: &str) -> Result<()> {
+    if !matches!(outcome, "success" | "transient_failure") {
+        return Ok(());
+    }
+    let settings: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT (v.body->'provider_circuit_breaker'->>'failure_threshold')::bigint, (v.body->'provider_circuit_breaker'->>'cooldown_seconds')::bigint
+           FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version
+          WHERE e.id = $1 AND jsonb_typeof(v.body->'provider_circuit_breaker') = 'object'",
+    ).bind(deployment_id).fetch_optional(&mut **tx).await.map_err(|error| Error::Other(format!("failed to read the circuit breaker setting: {error}")))?;
+    let Some((threshold, cooldown_seconds)) = settings else { return Ok(()) };
+    sqlx::query("INSERT INTO model_deployment_breaker (deployment_catalog_entity_id) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+    let (state, failures, generation): (String, i32, i64) = sqlx::query_as(
+        "SELECT state, consecutive_failures, generation FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1 FOR UPDATE",
+    ).bind(deployment_id).fetch_one(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+    if state != "closed" || generation != admitted_generation {
+        return Ok(());
+    }
+    if outcome == "success" {
+        if failures > 0 {
+            sqlx::query("UPDATE model_deployment_breaker SET consecutive_failures = 0, updated_at = now() WHERE deployment_catalog_entity_id = $1")
+                .bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+        }
+        return Ok(());
+    }
+    if i64::from(failures) + 1 < threshold {
+        sqlx::query("UPDATE model_deployment_breaker SET consecutive_failures = consecutive_failures + 1, updated_at = now() WHERE deployment_catalog_entity_id = $1")
+            .bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE model_deployment_breaker SET state = 'open', consecutive_failures = 0, generation = generation + 1, opened_at = now(),
+                cooldown_until = now() + ($2::bigint * interval '1 second'), updated_at = now()
+          WHERE deployment_catalog_entity_id = $1",
+    ).bind(deployment_id).bind(cooldown_seconds).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+    sqlx::query(
+        "INSERT INTO model_deployment_pause (deployment_catalog_entity_id, paused_until, limit_source, set_by_run_id)
+         VALUES ($1, now() + ($2::bigint * interval '1 second'), 'circuit_breaker', $3)
+         ON CONFLICT (deployment_catalog_entity_id) DO UPDATE SET
+             paused_until = GREATEST(model_deployment_pause.paused_until, EXCLUDED.paused_until),
+             limit_source = CASE WHEN EXCLUDED.paused_until >= model_deployment_pause.paused_until THEN EXCLUDED.limit_source ELSE model_deployment_pause.limit_source END,
+             set_by_run_id = CASE WHEN EXCLUDED.paused_until >= model_deployment_pause.paused_until THEN EXCLUDED.set_by_run_id ELSE model_deployment_pause.set_by_run_id END,
+             lifted_by = CASE WHEN EXCLUDED.paused_until >= model_deployment_pause.paused_until THEN NULL ELSE model_deployment_pause.lifted_by END,
+             lifted_at = CASE WHEN EXCLUDED.paused_until >= model_deployment_pause.paused_until THEN NULL ELSE model_deployment_pause.lifted_at END,
+             updated_at = now()",
+    ).bind(deployment_id).bind(cooldown_seconds).bind(run_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+    Ok(())
+}
+
 impl PostgresAgentRunRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -684,6 +739,9 @@ impl AgentRunRepository for PostgresAgentRunRepository {
 
         let unknown = event.input_tokens.is_none() || event.output_tokens.is_none();
         let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        // The same per-deployment lock as admission: the series of the breaker is counted one outcome at a time.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(event.deployment_catalog_entity_id).execute(&mut *tx).await.map_err(|error| Error::Other(error.to_string()))?;
         type UsageRow = (Uuid, Uuid, Uuid, Uuid, String, String, Option<i64>, Option<i64>, bool, String, i64, i64, Option<i64>, String, DateTime<Utc>);
         let existing: Option<UsageRow> = sqlx::query_as(
             "SELECT id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at \
@@ -700,6 +758,10 @@ impl AgentRunRepository for PostgresAgentRunRepository {
                      WHERE id = $1 RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at",
                 ).bind(row.0).bind(event.input_tokens).bind(event.output_tokens).bind(unknown).bind(if unknown { "unknown" } else { "known" }).bind(&event.request_outcome)
                     .fetch_one(&mut *tx).await.map_err(|error| Error::Other(format!("failed to finalize model request usage: {error}")))?;
+                // Only the first finalization of a request counts: a repeated receipt takes the branch below.
+                let admitted_generation: i64 = sqlx::query_scalar("SELECT breaker_generation FROM deployment_token_usage_event WHERE id = $1")
+                    .bind(updated.0).fetch_one(&mut *tx).await.map_err(|error| Error::Other(error.to_string()))?;
+                apply_breaker_outcome(&mut tx, event.deployment_catalog_entity_id, event.agent_run_id, admitted_generation, &event.request_outcome).await?;
                 (updated, false)
             } else if row.6 == event.input_tokens && row.7 == event.output_tokens && row.8 == unknown && row.13 == event.request_outcome {
                 (row, false)
@@ -788,8 +850,10 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         }
         let reservation = if token_limit.is_some() { reserved_tokens } else { 0 };
         let row: UsageRow = sqlx::query_as(
-            "INSERT INTO deployment_token_usage_event (deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens) \
-             VALUES ($1, $2, $3, $4, $5, TRUE, 'reserved', $6, $7, $8) \
+            "INSERT INTO deployment_token_usage_event (deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, deployment_version, breaker_generation) \
+             VALUES ($1, $2, $3, $4, $5, TRUE, 'reserved', $6, $7, $8, \
+                     (SELECT CASE WHEN $5 IN ('advisor-plan', 'advisor-failure') THEN advisor_deployment_version ELSE deployment_version END FROM agent_run WHERE id = $3), \
+                     COALESCE((SELECT generation FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1), 0)) \
              RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at",
         ).bind(request.deployment_catalog_entity_id).bind(request.repo_id.as_uuid()).bind(request.agent_run_id)
             .bind(&request.request_key).bind(&request.origin).bind(reservation).bind(request.estimated_input_tokens)
@@ -1111,6 +1175,150 @@ mod tests {
         }).await.unwrap();
         assert!(!created, "the receipt finalizes the admitted request");
         assert_eq!(receipt.request_outcome, "transient_failure");
+    }
+
+    struct BreakerFixture {
+        pool: PgPool,
+        repository: PostgresAgentRunRepository,
+        repo_id: RepoId,
+        deployment: Uuid,
+        run_id: Uuid,
+    }
+
+    impl BreakerFixture {
+        /// A Run pinned to a deployment (version 1) whose body holds `breaker` when it is given.
+        async fn new(breaker: Option<serde_json::Value>) -> Self {
+            let pool = test_support::ephemeral_db_pool().await;
+            let repo_id = make_repo(&pool).await;
+            let org_id = Uuid::new_v4();
+            let org_slug = format!("org_{}", org_id.simple());
+            sqlx::query("INSERT INTO organization (id, parent_id, name, slug, path) VALUES ($1, NULL, $2, $3, $3::ltree)")
+                .bind(org_id).bind(&org_slug).bind(&org_slug).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id).execute(&pool).await.unwrap();
+            let deployment = Uuid::new_v4();
+            sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+                .bind(deployment).bind(org_id).bind(format!("dep-{}", deployment.simple())).execute(&pool).await.unwrap();
+            let fixture = Self { repository: PostgresAgentRunRepository::new(pool.clone()), pool, repo_id, deployment, run_id: Uuid::new_v4() };
+            fixture.set_version(1, breaker).await;
+            fixture.repository.create(NewAgentRun {
+                id: fixture.run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None,
+                repository_change_id: None, parent_run_id: None, subject: "agent-a".into(),
+                token_kind: "agent".into(), harness: "test".into(), provider: None, model_id: None,
+                profile_id: None, profile_version: None, deployment_id: Some("dep-test".into()),
+                deployment_catalog_entity_id: Some(deployment), deployment_version: Some(1),
+                model_secret_store: Some("platform".into()), model_secret_name: Some("key".into()), model_secret_version: Some(1),
+            }).await.unwrap();
+            fixture
+        }
+
+        /// Writes `version` of the deployment (the current one) with the given breaker setting.
+        async fn set_version(&self, version: i32, breaker: Option<serde_json::Value>) {
+            let mut body = serde_json::json!({"model_id": "m"});
+            if let Some(breaker) = breaker { body["provider_circuit_breaker"] = breaker; }
+            sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, 'test')")
+                .bind(self.deployment).bind(version).bind(body).execute(&self.pool).await.unwrap();
+            sqlx::query("UPDATE catalog_entity SET current_version = $2 WHERE id = $1").bind(self.deployment).bind(version).execute(&self.pool).await.unwrap();
+        }
+
+        async fn admit(&self, key: &str) {
+            self.repository.admit_deployment_usage_request(super::NewDeploymentTokenUsageAdmission {
+                deployment_catalog_entity_id: self.deployment, repo_id: self.repo_id, agent_run_id: self.run_id, subject: "agent-a".into(),
+                request_key: key.into(), origin: "coding".into(), estimated_input_tokens: 5, max_output_tokens: None,
+            }, None, None).await.unwrap().expect("admitted");
+        }
+
+        async fn receipt(&self, key: &str, outcome: &str) -> bool {
+            self.repository.record_deployment_usage(NewDeploymentTokenUsageEvent {
+                deployment_catalog_entity_id: self.deployment, repo_id: self.repo_id, agent_run_id: self.run_id, subject: "agent-a".into(),
+                request_key: key.into(), origin: "coding".into(), input_tokens: Some(1), output_tokens: Some(1), request_outcome: outcome.into(),
+            }).await.unwrap().1
+        }
+
+        /// Admits and reports one request.
+        async fn request(&self, key: &str, outcome: &str) {
+            self.admit(key).await;
+            self.receipt(key, outcome).await;
+        }
+
+        /// `(state, consecutive_failures, generation)` of the breaker, when there is a row.
+        async fn breaker(&self) -> Option<(String, i32, i64)> {
+            sqlx::query_as("SELECT state, consecutive_failures, generation FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1")
+                .bind(self.deployment).fetch_optional(&self.pool).await.unwrap()
+        }
+
+        /// Seconds until the pause of the deployment ends, and its source.
+        async fn pause(&self) -> Option<(f64, String)> {
+            sqlx::query_as("SELECT EXTRACT(EPOCH FROM (paused_until - now()))::float8, limit_source FROM model_deployment_pause WHERE deployment_catalog_entity_id = $1")
+                .bind(self.deployment).fetch_optional(&self.pool).await.unwrap()
+        }
+    }
+
+    /// plw 4.48 (REQ-PLW-017): transient failures in a row open the breaker of the deployment at its threshold and pause the
+    /// deployment for the cooldown; a success clears the series; a permanent failure, an unknown outcome and a repeated receipt count
+    /// nothing; a deployment without the setting has no breaker state at all.
+    #[tokio::test]
+    async fn transient_failures_in_a_row_open_the_breaker_and_pause_the_deployment() {
+        let f = BreakerFixture::new(Some(serde_json::json!({"failure_threshold": 3, "cooldown_seconds": 300}))).await;
+        f.request("a", "transient_failure").await;
+        f.request("b", "transient_failure").await;
+        assert_eq!(f.breaker().await, Some(("closed".into(), 2, 0)));
+        f.request("ok", "success").await;
+        assert_eq!(f.breaker().await, Some(("closed".into(), 0, 0)), "a success clears the series");
+
+        f.request("c", "transient_failure").await;
+        f.request("perm", "permanent_failure").await;
+        f.request("d", "transient_failure").await;
+        assert_eq!(f.breaker().await, Some(("closed".into(), 2, 0)), "a permanent failure neither raises nor clears the series");
+        f.admit("e").await;
+        assert!(!f.receipt("e", "transient_failure").await);
+        assert_eq!(f.breaker().await, Some(("open".into(), 0, 1)), "the third transient failure opens the breaker");
+        let (left, source) = f.pause().await.expect("the open breaker pauses the deployment");
+        assert!((290.0..=300.0).contains(&left) && source == "circuit_breaker", "paused for the cooldown: {left} s, {source}");
+
+        f.receipt("e", "transient_failure").await;
+        assert_eq!(f.breaker().await, Some(("open".into(), 0, 1)), "a repeated receipt counts nothing");
+
+        let off = BreakerFixture::new(None).await;
+        for key in ["x", "y", "z", "w"] { off.request(key, "transient_failure").await; }
+        assert_eq!((off.breaker().await, off.pause().await.map(|pause| pause.1)), (None, None), "no setting, no breaker");
+    }
+
+    /// plw 4.48: a receipt of a request admitted before the breaker opened, or while it is not closed, changes nothing; the threshold
+    /// is read from the current version of the deployment while the receipt keeps the version pinned on the Run; an open breaker never
+    /// shortens a longer pause that was already there.
+    #[tokio::test]
+    async fn a_late_receipt_cannot_move_a_breaker_that_has_moved_on() {
+        let f = BreakerFixture::new(Some(serde_json::json!({"failure_threshold": 5, "cooldown_seconds": 60}))).await;
+        f.admit("late-success").await;
+        f.admit("late-failure").await;
+        f.admit("late-after-close").await;
+        f.set_version(2, Some(serde_json::json!({"failure_threshold": 2, "cooldown_seconds": 600}))).await;
+        f.request("a", "transient_failure").await;
+        f.request("b", "transient_failure").await;
+        assert_eq!(f.breaker().await, Some(("open".into(), 0, 1)), "the threshold of the current version (2), not the Run's pinned version (5)");
+        let (left, _) = f.pause().await.unwrap();
+        assert!((590.0..=600.0).contains(&left), "the cooldown of the current version: {left} s");
+
+        f.receipt("late-success", "success").await;
+        f.receipt("late-failure", "transient_failure").await;
+        assert_eq!(f.breaker().await, Some(("open".into(), 0, 1)), "late receipts of the older generation change nothing");
+        // The breaker closes again at a newer generation (the probe of a later slice does this): the answer of a request admitted
+        // under the old generation still counts for nothing, a request admitted under the new one does.
+        sqlx::query("UPDATE model_deployment_breaker SET state = 'closed', generation = 2 WHERE deployment_catalog_entity_id = $1").bind(f.deployment).execute(&f.pool).await.unwrap();
+        f.receipt("late-after-close", "transient_failure").await;
+        assert_eq!(f.breaker().await, Some(("closed".into(), 0, 2)), "an answer admitted under generation 0 does not raise the series of generation 2");
+        f.request("fresh", "transient_failure").await;
+        assert_eq!(f.breaker().await, Some(("closed".into(), 1, 2)), "a request admitted under the current generation counts");
+        let pinned: Vec<(Option<i32>, i64)> = sqlx::query_as("SELECT deployment_version, breaker_generation FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 ORDER BY request_key")
+            .bind(f.deployment).fetch_all(&f.pool).await.unwrap();
+        assert_eq!(pinned, vec![(Some(1), 0), (Some(1), 0), (Some(1), 2), (Some(1), 0), (Some(1), 0), (Some(1), 0)], "every receipt keeps the version pinned on the Run and the generation it was admitted under");
+
+        let longer = BreakerFixture::new(Some(serde_json::json!({"failure_threshold": 1, "cooldown_seconds": 30}))).await;
+        sqlx::query("INSERT INTO model_deployment_pause (deployment_catalog_entity_id, paused_until, limit_source) VALUES ($1, now() + interval '1 hour', 'provider_header')")
+            .bind(longer.deployment).execute(&longer.pool).await.unwrap();
+        longer.request("a", "transient_failure").await;
+        let (left, source) = longer.pause().await.unwrap();
+        assert!(left > 3000.0 && source == "provider_header", "the provider's longer pause stays as it was: {left} s, {source}");
     }
 
     async fn failed_run(repository: &PostgresAgentRunRepository, repo_id: RepoId, subject: &str) -> Uuid {

@@ -1750,6 +1750,7 @@ mod role_tests {
         let without = verification_hash(&deployment(json!({})), &provider);
         assert_eq!(without, "e589ef6e8abf837a7a59b433714535e3807821811c8191ec2a8cd968726ebec5", "no limit: the hash computed before the limit was an input");
         assert_eq!(without, verification_hash(&deployment(json!({"max_output_tokens": null})), &provider), "an unset limit is no limit");
+        assert_eq!(without, verification_hash(&deployment(json!({"provider_circuit_breaker": {"failure_threshold": 3, "cooldown_seconds": 300}})), &provider), "the breaker is resilience policy, not a model capability: it does not revoke a check");
         let limited = verification_hash(&deployment(json!({"max_output_tokens": 300})), &provider);
         assert_ne!(without, limited);
         assert_ne!(limited, verification_hash(&deployment(json!({"max_output_tokens": 301})), &provider));
