@@ -443,7 +443,17 @@ impl AgentGateway {
             return Err(McpError::invalid_request("agent run is not in this repository", None));
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
-        Ok(Json(self.agent_run_output(run).await?))
+        let diagnostics = task_history::read_run_diagnostics(
+            self.agent_tasks.as_ref(),
+            run.agent_task_id,
+            run.id,
+            run.harness == "managed",
+        )
+        .await
+        .map_err(Self::map_task_error)?;
+        let mut output = self.agent_run_output(run).await?;
+        output.diagnostics = Some(diagnostics);
+        Ok(Json(output))
     }
 
     pub(crate) async fn get_task_history_impl(&self, params: GetTaskHistoryParams, parts: http::request::Parts) -> Result<Json<task_history::TaskHistoryPage>, McpError> {

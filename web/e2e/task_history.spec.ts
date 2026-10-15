@@ -31,13 +31,13 @@ test("the history shows the chain of runs in order and opens the journal of the 
       const after = Number(url.searchParams.get("after_seq") ?? "0");
       requests.push(`history after=${after}`);
       if (after === 0) {
-        await route.fulfill({ json: { task_id: taskId, next_after_seq: 3, events: [
+        await route.fulfill({ json: { task_id: taskId, diagnostics: { status: "present", events: [] }, next_after_seq: 3, events: [
           event(1, "created", { actor: "alice" }),
-          event(2, "waiting", { data: { reason: "no_profile_for_stack: kotlin" } }),
+          event(2, "diagnostic", { data: { code: "no_eligible_profile", stage: "profile_selection", retryable: true, next_action: "retry_after_profile_change" }, diagnostic: { seq: 2, run_id: null, recorded_at: "2026-10-08T08:02:00Z", code: "no_eligible_profile", stage: "profile_selection", retryable: true, next_action: "retry_after_profile_change", last_progress_at: null, retry_at: null } }),
           event(3, "run_started", { run_id: runA, data: { profile_id: "kotlin-worker" }, journal: { enabled: true, incomplete: false, entries: 2, state: "written" } }),
         ] } });
       } else {
-        await route.fulfill({ json: { task_id: taskId, next_after_seq: null, events: [
+        await route.fulfill({ json: { task_id: taskId, diagnostics: { status: "present", events: [] }, next_after_seq: null, events: [
           event(4, "run_finished", { run_id: runA, data: { status: "failed", failure_class: "test_failed" }, journal: { enabled: true, incomplete: false, entries: 2, state: "written" } }),
           event(5, "retry_scheduled", { run_id: runB }),
           event(6, "run_started", { run_id: runB, journal: { enabled: false, incomplete: false, entries: 0, state: "not_written" } }),
@@ -66,7 +66,9 @@ test("the history shows the chain of runs in order and opens the journal of the 
   await page.getByTestId(`task-history-open-${taskId}`).click();
   const history = page.getByTestId("task-history");
   await expect(history.getByTestId("history-event-1")).toContainText("created");
-  await expect(history.getByTestId("history-event-2")).toContainText("no_profile_for_stack: kotlin");
+  await expect(history.getByTestId("history-diagnostic-2")).toContainText("no_eligible_profile");
+  await expect(history.getByTestId("history-diagnostic-2")).toContainText("Unknown");
+  await expect(history.getByTestId("history-diagnostic-2")).toContainText("retry_after_profile_change");
   // The journal is not fetched until it is asked for.
   // (The dev build mounts a component twice, so the first page may be asked for twice.)
   expect(requests.filter((r) => r !== "history after=0")).toEqual([]);
