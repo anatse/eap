@@ -3947,7 +3947,7 @@ mod managed_retry_tests {
             .await
             .unwrap();
         assert!(waiting, "provider backoff is scheduled");
-        sqlx::query("UPDATE managed_job_retry SET not_before = now() - interval '1 day' WHERE id = $1")
+        sqlx::query("UPDATE managed_job_retry SET created_at = now() - interval '1 day', not_before = now() - interval '1 second' WHERE id = $1")
             .bind(first_retry.id)
             .execute(&pool)
             .await
