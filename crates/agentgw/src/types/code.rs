@@ -167,14 +167,6 @@ pub struct SearchCodeOutput {
     pub hits: Vec<SearchCodeHit>,
 }
 
-    pub words: Vec<String>,
-    /// Files that held at least one word, before the cut to `limit`.
-    pub files_matched: usize,
-    /// The search stopped at its byte limit before it read the whole tree.
-    pub truncated: bool,
-    pub hits: Vec<SearchCodeHit>,
-}
-
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct IndexRepositoryParams {
     pub repo_id: Uuid,
