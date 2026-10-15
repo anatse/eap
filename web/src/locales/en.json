@@ -407,6 +407,7 @@
       "provider_header": "The reset time came from the provider's response header",
       "provider_body": "The reset time came from the provider's response body",
       "deployment_budget": "Deployment token budget: the platform named the reset time",
+      "circuit_breaker": "The deployment's circuit breaker is open after repeated temporary provider failures; one probe request goes to the model when the pause ends. \"Continue now\" closes the breaker for every task that uses the deployment",
       "unknown": "The provider named no reset time; the task waits on the retry schedule"
     },
     "attempt_after_wait": "continuation after the wait",

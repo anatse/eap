@@ -1400,25 +1400,44 @@ pub async fn resume_wait(State(state): State<AppState>, headers: HeaderMap, Path
     if retries_resumed == 0 {
         return error_response(Error::Conflict("the task does not wait for a model limit".into()));
     }
-    let pauses_lifted = match sqlx::query(
+    let lifted: Vec<Uuid> = match sqlx::query_scalar(
         "UPDATE model_deployment_pause SET lifted_by = $3, lifted_at = now(), updated_at = now()
           WHERE paused_until > now() AND lifted_at IS NULL
             AND deployment_catalog_entity_id IN (
                 SELECT intent.deployment_catalog_entity_id FROM managed_job_intent intent
-                 WHERE intent.repo_id = $1 AND intent.task_id = $2 AND intent.deployment_catalog_entity_id IS NOT NULL)",
+                 WHERE intent.repo_id = $1 AND intent.task_id = $2 AND intent.deployment_catalog_entity_id IS NOT NULL)
+        RETURNING deployment_catalog_entity_id",
     )
     .bind(repo_id.as_uuid())
     .bind(task_id)
     .bind(&claims.subject)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await {
-        Ok(result) => result.rows_affected(),
+        Ok(ids) => ids,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
+    let pauses_lifted = lifted.len() as u64;
+    // REQ-PLW-017 (D17, the user's answer of 2026-10-14): lifting the pause by hand also closes the breaker of the deployment and ends its
+    // series. The generation moves on, so the answer of a probe or of a request that was in flight cannot re-open or heal anything.
+    // Under the lock admission and receipts take, so a request being admitted sees the breaker either before or after, never half.
+    let mut breakers_closed = 0u64;
+    for deployment in &lifted {
+        if let Err(error) = sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))").bind(deployment).execute(&mut *tx).await {
+            return error_response(Error::Other(error.to_string()));
+        }
+        match sqlx::query(
+            "UPDATE model_deployment_breaker SET state = 'closed', consecutive_failures = 0, generation = generation + 1, cooldown_until = NULL,
+                    probe_request_key = NULL, probe_expires_at = NULL, probe_run_id = NULL, updated_at = now()
+              WHERE deployment_catalog_entity_id = $1 AND (state <> 'closed' OR consecutive_failures > 0)",
+        ).bind(deployment).execute(&mut *tx).await {
+            Ok(result) => breakers_closed += result.rows_affected(),
+            Err(error) => return error_response(Error::Other(error.to_string())),
+        }
+    }
     if let Err(error) = tx.commit().await {
         return error_response(Error::Other(error.to_string()));
     }
-    Json(serde_json::json!({ "retries_resumed": retries_resumed, "pauses_lifted": pauses_lifted })).into_response()
+    Json(serde_json::json!({ "retries_resumed": retries_resumed, "pauses_lifted": pauses_lifted, "breakers_closed": breakers_closed })).into_response()
 }
 
 /// The retries the controller reconciles, each with the process its chain is pinned to (REQ-ACI-020).
@@ -2484,6 +2503,46 @@ mod managed_retry_tests {
         assert!(retry_due(&pool, retry_id).await, "a person continued the task: the retry is due");
         let lifted_by: Option<String> = sqlx::query_scalar("SELECT lifted_by FROM model_deployment_pause WHERE deployment_catalog_entity_id = $1").bind(deployment).fetch_one(&pool).await.unwrap();
         assert_eq!(lifted_by.as_deref(), Some("alice"), "the pause records the person who lifted it");
+    }
+
+    /// plw 4.48 (REQ-PLW-017, D17): a person continuing the task lifts the pause of its deployment, and with it closes the breaker
+    /// that held the pause and ends its series; the breaker moves on to a new generation, so the answer of a request that was in flight
+    /// cannot change it. A breaker of another deployment is left alone.
+    #[tokio::test]
+    async fn lifting_the_pause_by_hand_closes_the_breaker_and_ends_its_series() {
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, task_id, retry_id, deployment) = waiting_retry_fixture(&pool).await;
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Lift Breaker", common::OrgSlug::new(format!("lift_breaker_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let other = Uuid::new_v4();
+        for id in [deployment, other] {
+            sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+                .bind(id).bind(org_id.as_uuid()).bind(format!("lift-{}", id.simple())).execute(&pool).await.unwrap();
+        }
+        // The breaker of the task's deployment is open and the pause holds the deployment; another deployment's breaker is open too.
+        sqlx::query("INSERT INTO model_deployment_breaker (deployment_catalog_entity_id, state, consecutive_failures, generation, opened_at, cooldown_until) VALUES ($1, 'open', 0, 4, now(), now() + interval '300 seconds'), ($2, 'open', 0, 7, now(), now() + interval '300 seconds')")
+            .bind(deployment).bind(other).execute(&pool).await.unwrap();
+        let app = crate::build_app(state.clone());
+        let human = crate::tests::authenticated_as(&pool, "alice").await;
+        let request = axum::http::Request::builder().method("POST").uri(format!("/repos/{repo_id}/tasks/{task_id}/resume-wait")).header("authorization", human).body(axum::body::Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(body["breakers_closed"], 1, "{body}");
+        assert!(retry_due(&pool, retry_id).await);
+
+        let row = |id: Uuid| {
+            let pool = pool.clone();
+            async move { sqlx::query_as::<_, (String, i32, i64, bool)>("SELECT state, consecutive_failures, generation, cooldown_until IS NULL FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1").bind(id).fetch_one(&pool).await.unwrap() }
+        };
+        assert_eq!(row(deployment).await, ("closed".to_owned(), 0, 5, true), "closed, series ended, a new generation");
+        assert_eq!(row(other).await, ("open".to_owned(), 0, 7, false), "the breaker of a deployment the task does not use is left alone");
     }
 
     /// REQ-ACI-030 (task 4.4): two controllers reserve the continuation of one parent at the same moment. Exactly one retry

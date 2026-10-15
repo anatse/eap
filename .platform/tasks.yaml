@@ -33,3 +33,8 @@ tasks:
     contexts: [ci/plw-model-outcome]
     services: [postgres-vector]
     command: ["sh", "scripts/verify-plw-model-outcome.sh"]
+  - id: plw-breaker
+    type: test
+    contexts: [ci/plw-breaker]
+    services: [postgres-vector]
+    command: ["sh", "scripts/verify-plw-breaker.sh"]
