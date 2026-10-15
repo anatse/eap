@@ -3851,4 +3851,35 @@ mod managed_retry_tests {
         let held = wait_of(queue.tasks[1]).await;
         assert_eq!(held["dispatch_wait"]["reason"].as_str(), Some("execution_paused"), "{held}");
     }
+
+    #[tokio::test]
+    async fn active_time_budget_counts_run_time_but_excludes_retry_wait() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query(
+            "UPDATE agent_run SET started_at = now() - interval '1 day',
+                                  finished_at = now() - interval '1 day' + interval '3 seconds'
+              WHERE id = $1",
+        )
+        .bind(root_run)
+        .execute(&pool)
+        .await
+        .unwrap();
+        classify_root(&pool, root_run, "provider_unavailable").await;
+
+        let reserved = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reserved.decision, "retry_reserved");
+        let retry = reserved.retry.unwrap();
+        assert_eq!(retry.active_time_remaining_seconds, Some(7), "only the 3-second run duration spends the 10-second chain budget");
+        let waiting: bool = sqlx::query_scalar("SELECT not_before > now() FROM managed_job_retry WHERE id = $1")
+            .bind(retry.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(waiting, "the provider retry is waiting while its remaining active-time budget stays intact");
+    }
 }
