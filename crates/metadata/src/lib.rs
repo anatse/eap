@@ -97,6 +97,7 @@ pub use commit_comment::{
     CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository, ReplyTo, ReviewTaskHistory, ReviewTaskState, is_unresolved_blocking_review_task, validate_review_task_transition,
 };
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
+pub use model_catalog::rehash_standing_checks;
 pub use model_catalog::{CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository};
 pub use conversation::{ConversationEvent, ConversationMode, ConversationRepository, ConversationSession, ConversationVersionApproval, ConversationVisibility, ExploreRequest, ExploreTurn, NewConversationEvent, QUESTION_STUCK_AFTER_SECS, QuestionRow, QuestionStatus, question_status, NewConversationSession, PostgresConversationRepository, refuse_reserved_shapes_on_plain_append};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};
