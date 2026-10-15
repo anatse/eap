@@ -336,7 +336,8 @@ impl Worker {
                                         let merge_request_id = structured["merge_request_id"].as_str().map(str::to_owned);
                                         self.emit(HarnessEvent::ProposeSubmission { outcome: outcome.clone(), attempt, problems: problems.clone(), merge_request_id: merge_request_id.clone() });
                                         match outcome.as_str() {
-                                            "created" => {
+                                            // `updated`: a review follow-up's revision landed on the proposal's own merge request.
+                                            "created" | "updated" => {
                                                 checkpoint.published_proposal = Some(structured.clone());
                                                 terminal_submission = Some("created");
                                             }
@@ -687,6 +688,21 @@ mod tests {
         assert_eq!((end["status"].as_str(), end["outcome"].as_str()), (Some("completed"), Some("proposal_created")));
         assert_eq!((end["input_tokens"].as_i64(), end["output_tokens"].as_i64(), end["usage_source"].as_str()), (Some(360), Some(90), Some("model-endpoint")), "three rounds of 120 and 30: {end}");
         assert!(events.iter().any(|e| e["event"] == "propose_submission" && e["outcome"] == "created" && e["merge_request_id"] == "mr-7"));
+    }
+
+    /// Live run 2026-10-15: a review follow-up's `submit_proposal` answered `updated` (the revision
+    /// landed on the same merge request), the worker did not treat it as the end, the model wrote
+    /// prose, and the run failed as `no_proposal` although the revision was published.
+    #[tokio::test]
+    async fn a_revision_that_the_platform_answers_updated_ends_the_run_as_completed() {
+        let (mcp, calls) = platform(vec![json!({"outcome": "updated", "attempt": 1, "problems": [], "merge_request_id": "mr-7"})]).await;
+        let (model, _) = scripted_model(vec![Err(("mcp__submit_proposal", a_submission()))], Some((10, 2))).await;
+        let (result, events) = run(config(model, mcp)).await;
+        result.unwrap();
+        assert_eq!(arguments_of(&calls, "submit_proposal").len(), 1, "the model is not asked for more after the revision landed");
+        let end = terminal(&calls).expect("the worker reports the outcome");
+        assert_eq!((end["status"].as_str(), end["outcome"].as_str()), (Some("completed"), Some("proposal_created")), "{end}");
+        assert!(events.iter().any(|e| e["event"] == "propose_submission" && e["outcome"] == "updated"));
     }
 
     #[tokio::test]
