@@ -60,6 +60,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/orgs/{id}/agent-run-journal/entries", axum::routing::delete(agent_runs::delete_journals))
         .route("/repos/{id}/managed-job-intents", post(managed_job_intents::reserve))
         .route("/repos/{id}/tasks/{task_id}/dispatch-evaluation", post(managed_job_intents::record_dispatch_evaluation).get(managed_job_intents::get_dispatch_evaluation))
+        .route("/repos/{id}/tasks/{task_id}/start-diagnostics", post(managed_job_intents::record_start_diagnostic))
         .route("/repos/{id}/managed-job-intents/{intent_id}", post(managed_job_intents::update))
         .route("/repos/{id}/managed-job-intents/{intent_id}/lease", post(managed_job_intents::acquire_lease))
         .route("/repos/{id}/managed-job-intents/{intent_id}/retry", post(managed_job_intents::reserve_retry))

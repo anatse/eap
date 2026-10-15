@@ -10,6 +10,7 @@ pub mod openai_stream;
 pub mod plan;
 pub mod propose;
 pub mod stages;
+pub mod start_diagnostics;
 
 const KUBERNETES_LABEL_MAX_LENGTH: usize = 63;
 const KUBERNETES_HASH_LENGTH: usize = 16;

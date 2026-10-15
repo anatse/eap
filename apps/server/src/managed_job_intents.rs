@@ -1196,7 +1196,7 @@ async fn reserve_retry_paused(
                    operation_key, profile_id, profile_version, profile_attempt, escalation_level,
                    root_profile_id, root_profile_version, state, last_error"
     ).bind(intent_id).bind(repo_id.as_uuid()).bind(task_id)
-        .bind(attempt).bind(expected_run_id).bind(child_run_id).bind(operation_key).bind(next_profile_id)
+        .bind(attempt).bind(expected_run_id).bind(child_run_id).bind(&operation_key).bind(next_profile_id)
         .bind(next_profile_version).bind(next_profile_attempt).bind(next_escalation).bind(root_profile_id)
         .bind(root_profile_version).bind(pause_seconds).bind(waiting).bind(pause_seconds.map(|_| limit)).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     // REQ-ACI-028 (design §6): a failure that named its reset time pauses the intent's deployment until then. A later
@@ -1228,6 +1228,16 @@ async fn reserve_retry_paused(
         .bind(intent_id).bind(expected_run_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = 'managed retry is tracked by the durable retry ledger', updated_at = now() WHERE id = $1 AND repo_id = $2")
         .bind(intent_id).bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    if pause_seconds.is_some() {
+        metadata::agent_task_event::record_start_diagnostic_in(
+            &mut tx, repo_id.as_uuid(), task_id, "managed-controller", None,
+            &agent_controller_core::start_diagnostics::StartDiagnosticRequest {
+                operation_key: operation_key.clone(),
+                code: agent_controller_core::start_diagnostics::StartDiagnosticCode::ProviderLimit,
+                run_id: Some(child_run_id.to_string()),
+            },
+        ).await?;
+    }
     tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
     Ok(ReserveManagedRetryResponse { decision: "retry_reserved".into(), retry: Some(retry.into()), blocked_task: None })
 }
@@ -1470,6 +1480,24 @@ pub async fn list_due_retries(State(state): State<AppState>, headers: HeaderMap)
     .await {
         Ok(rows) => Json(rows.into_iter().map(ManagedJobRetryResponse::from).collect::<Vec<_>>()).into_response(),
         Err(error) => error_response(Error::Other(error.to_string())),
+    }
+}
+
+/// REQ-MAR-001: the controller reports facts; metadata verifies all durable bindings.
+pub async fn record_start_diagnostic(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_uuid, task_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<agent_controller_core::start_diagnostics::StartDiagnosticRequest>,
+) -> Response {
+    let claims = match authorize(&state, &headers, RepoId::new(repo_uuid)).await {
+        Ok(claims) => claims, Err(response) => return response,
+    };
+    match metadata::agent_task_event::record_start_diagnostic(
+        &state.db_pool, repo_uuid, task_id, &claims.subject, claims.agent_scope.agent_run_id, &request,
+    ).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error_response(error),
     }
 }
 
@@ -1981,6 +2009,12 @@ mod managed_retry_tests {
             let waited = seconds_until(retry.id).await.expect("the retry has a not_before");
             assert!((waited - expected.unwrap()).abs() < 5.0, "{data}: waits {waited} s, expected {expected:?}");
             assert!(!due(intent_id).await, "{data}: the due list leaves a waiting retry out");
+            let facts = metadata::agent_task_event::list(&pool, retry.task_id, 0, 500).await.unwrap();
+            let fact = facts.iter().find(|event| event.data["code"] == "provider_limit").expect("the committed 429 wait has a durable diagnostic");
+            assert_eq!(fact.data["retry_id"], serde_json::json!(retry.id));
+            assert_eq!(fact.data["stage"], "provider_limit");
+            assert!(fact.data["retry_at"].as_str().is_some());
+            assert!(fact.run_id.is_none(), "a planned retry is not a created run");
             assert!(retry.last_error.as_deref().is_some_and(|text| text.contains("provider") && text.contains("starts at")), "{:?}", retry.last_error);
             sqlx::query("UPDATE managed_job_retry SET not_before = now() - interval '1 second' WHERE id = $1").bind(retry.id).execute(&pool).await.unwrap();
             assert!(due(intent_id).await, "{data}: once the pause is over the retry is due");
@@ -2934,6 +2968,40 @@ mod managed_retry_tests {
         let mcp_after = mcp_task(session, bearer).await;
         assert!(rest_after.get("model_limit_wait").is_none(), "a task whose wait is over does not wait: {rest_after}");
         assert!(mcp_after.get("model_limit_wait").is_none(), "{mcp_after}");
+    }
+
+    #[tokio::test]
+    async fn start_diagnostics_are_durable_before_a_run_and_bound_to_the_task() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("start-diagnostic-{repo_id}")).bind("/tmp/unused").execute(&pool).await.unwrap();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Diagnostics", common::OrgSlug::new(format!("diag_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let basic = crate::tests::authenticated_as(&pool, "alice").await;
+        let app = crate::build_app(state.clone());
+        let task = PostgresAgentTaskRepository::new(pool.clone()).create(Uuid::new_v4(), repo_id, "diagnose", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let body = serde_json::json!({"operation_key": format!("managed:{repo_id}:{}", task.id), "code": "catalog_unavailable"});
+        for _ in 0..3 {
+            let request = Request::builder().method("POST").uri(format!("/repos/{repo_id}/tasks/{}/start-diagnostics", task.id))
+                .header("authorization", basic.clone()).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::NO_CONTENT);
+        }
+        let events = metadata::agent_task_event::list(&pool, task.id, 0, 100).await.unwrap();
+        let facts: Vec<_> = events.iter().filter(|e| e.kind == "diagnostic").collect();
+        assert_eq!(facts.len(), 1, "polling does not flood history");
+        assert_eq!(facts[0].data["stage"], "configuration");
+        assert_eq!(facts[0].data["code"], "catalog_unavailable");
+        assert!(facts[0].data["last_progress_at"].is_null());
+        assert!(facts[0].run_id.is_none());
+        let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE agent_task_id = $1").bind(task.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(runs, 0);
     }
 
     /// STS 1.1 (REQ-STS-001, REQ-STS-003): reserving an intent copies the task's start time and the profile's concurrency
