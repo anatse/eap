@@ -112,6 +112,50 @@ fn fit_tool_history(messages: &mut [Value], budget: usize) -> (usize, usize) {
     }
     (cut, freed)
 }
+/// Remove only byte-for-byte repeated repository context from working-agreement results.
+/// Keep every scoped rule and the newest full context available to the model.
+fn deduplicate_agreement_context(messages: &mut [Value]) -> (usize, usize) {
+    let mut names = std::collections::HashMap::<String, String>::new();
+    for message in messages.iter() {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) {
+                names.insert(id.to_owned(), name.to_owned());
+            }
+        }
+    }
+
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut removed = 0;
+    let mut saved_chars = 0;
+    for message in messages.iter_mut().rev() {
+        if message["role"] != "tool"
+            || !message["tool_call_id"].as_str().and_then(|id| names.get(id)).is_some_and(|name| name.ends_with("get_working_agreement"))
+        {
+            continue;
+        }
+        let Some(content) = message["content"].as_str() else { continue };
+        let Ok(mut result) = serde_json::from_str::<Value>(content) else { continue };
+        let scoped = result.get_mut("structuredContent").filter(|value| value.is_object()).unwrap_or(&mut result);
+        let Some(context) = scoped.get("context").and_then(Value::as_str) else { continue };
+        if seen.insert(context.to_owned()) {
+            continue;
+        }
+        let before = content.chars().count();
+        if let Some(fields) = scoped.as_object_mut() {
+            fields.remove("context");
+            fields.insert("context_reused".into(), json!(true));
+        }
+        let compacted = result.to_string();
+        saved_chars += before.saturating_sub(compacted.chars().count());
+        message["content"] = Value::String(compacted);
+        removed += 1;
+    }
+    (removed, saved_chars)
+}
+
 const MAX_MODEL_ROUNDS: usize = 32;
 
 /// What one worker Job is for. `Coding` is the original behaviour, unchanged;
@@ -2017,6 +2061,9 @@ impl Worker {
 
     async fn managed_model_turn_for(&mut self, model: &OpenAiCompatibleAdapter, origin: &str, deployment_catalog_entity_id: Option<&str>, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
         let request_key = format!("{}:{}", self.config.agent_run_id, uuid::Uuid::new_v4());
+        let mut compacted_messages = messages.to_vec();
+        let (agreement_contexts_deduplicated, agreement_chars_saved) = deduplicate_agreement_context(&mut compacted_messages);
+        let messages = compacted_messages.as_slice();
         let admission_body = model.request_body(messages, tools, tool_choice.clone(), None);
         let admission_measurements = OpenAiCompatibleAdapter::request_measurements(&admission_body)?;
         let estimated_input_tokens = i64::try_from(admission_measurements["estimated_input_tokens"].as_u64().unwrap_or(0))
@@ -2053,6 +2100,8 @@ impl Worker {
                 "origin": origin, "request_key": request_key, "deployment_catalog_entity_id": deployment_catalog_entity_id,
                 "model": model.model, "messages": messages, "tools": tools, "tool_choice": tool_choice, "max_output_tokens": output_cap,
                 "request_measurements": request_measurements,
+                "agreement_contexts_deduplicated": agreement_contexts_deduplicated,
+                "agreement_chars_saved": agreement_chars_saved,
             }));
         }
         let started = std::time::Instant::now();
@@ -5879,6 +5928,27 @@ mod tests {
     fn read_call(id: &str) -> String {
         json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": {
             "name": "workspace__read_file", "arguments": json!({ "path": "big.txt" }).to_string() } }] }).to_string()
+    }
+
+    #[test]
+    fn repeated_working_agreement_context_is_removed_but_scoped_rules_remain() {
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"mcp__get_working_agreement"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":json!({"structuredContent":{"context":"shared rules","rule":{"artifact_type":"specs","text":"spec rule"}}}).to_string()}),
+            json!({"role":"assistant","tool_calls":[{"id":"b","function":{"name":"mcp__get_working_agreement"}}]}),
+            json!({"role":"tool","tool_call_id":"b","content":json!({"structuredContent":{"context":"shared rules","rule":{"artifact_type":"tasks","text":"task rule"}}}).to_string()}),
+        ];
+
+        let (removed, saved_chars) = super::deduplicate_agreement_context(&mut messages);
+
+        assert_eq!(removed, 1);
+        assert!(saved_chars > 0);
+        let first: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+        let latest: Value = serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
+        assert!(first["structuredContent"].get("context").is_none());
+        assert_eq!(first["structuredContent"]["rule"]["text"], "spec rule");
+        assert_eq!(latest["structuredContent"]["context"], "shared rules");
+        assert_eq!(latest["structuredContent"]["rule"]["text"], "task rule");
     }
 
     /// The history cut keeps what the model works on and pairs every call with an answer: the first prompt and
