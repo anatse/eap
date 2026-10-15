@@ -389,9 +389,10 @@ change со своими REQ-ID.
 **Найдено spike'ом 2.1** ([evidence](changes/architecture-v2/evidence/2.1-output-cap.md)):
 решение 3 `model-deployment-token-budget` (`output_cap_parameter`) не
 реализовано, и задачи на него нет. Worker шлёт лимит ответа только как
-`max_tokens`, каталог отвергает поле. **Открыто (решение пользователя):**
-реализовать решение 3 задачей в `model-deployment-token-budget` или сразу в
-Model Gateway (Ф0).
+`max_tokens`, каталог отвергает поле. **Решено пользователем 2026-10-15
+(вариант B):** решение 3 реализуется в Model Gateway в Ф0, отдельной задачи в
+`model-deployment-token-budget` не будет. До Ф0 квота не совместима с моделями,
+которые принимают только `max_completion_tokens`; это принятое ограничение.
 
 **Следующие шаги:** spike'и 2.2 (задержка через gateway), 2.3 (Keycloak token
 exchange), 2.4 (пересечения task/intent/invocation), 2.5 (Rig); ADR 3.1–3.2;
