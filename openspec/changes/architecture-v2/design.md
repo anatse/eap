@@ -589,16 +589,22 @@ erDiagram
    хранит определение, завершение — факт WorkPackage и Evidence; чекбокс —
    представление, а не второй источник.
 
-**Находка для Ф1: adopt копирует все строки change'а в каждый репозиторий.**
-`adopt(spec_change_id, repository_change_id, …)` вставляет `agent_task` для
-**каждой** строки `spec_change_task` этого change'а, без фильтра по
-репозиторию (`crates/metadata/src/agent_task.rs`, `adopt`; вызов —
-`crates/agentgw/src/tools/spec_change.rs:505`). Для change'а на N
-репозиториев adopt в каждом из них даёт N копий каждой задачи, включая чужие
-этому репозиторию. Это прямое следствие P1: у строки `tasks.md` нет
-привязки к ресурсу. Не проверено прогоном, ограничивает ли это вызывающая
-сторона (например, `scope.yaml` или `spec_execution_plan`). Ф1 решает это
-привязкой WorkPackage к `ResourceRef`.
+**Дефект, подтверждённый прогоном: каждая задача change'а попадает в каждый
+репозиторий его scope.** `adopt(spec_change_id, repository_change_id, …)`
+вставляет `agent_task` для **каждой** строки `spec_change_task` change'а, без
+фильтра по репозиторию (`crates/metadata/src/agent_task.rs`, `adopt`).
+Автоматическое принятие одобренного proposal вызывает `adopt` в цикле по
+**всем** `repository_change` change'а (`apps/server/src/proposal_adoption.rs:183-199`).
+Ограничить это нечем: `scope.yaml` содержит только список `repo_id` и
+отвергает другие поля (`apps/server/src/spec_import.rs:143-152`). Прогон на
+реальной БД (2026-10-15): 3 строки `tasks.md`, 2 репозитория в scope → 6
+задач, каждый репозиторий получил все три
+(`evidence/2.4-task-entities.md`). Следствие [гипотеза, managed dispatch не
+прогонялся]: для multi-repo change'а managed dispatcher отправит агентов
+выполнять задачу бэкенда в репозитории фронтенда и наоборот. Для
+однорепозиторных change'ов (весь текущий MVP) дефект не проявляется. Это
+прямое следствие P1: у строки `tasks.md` нет привязки к ресурсу. Ф1 решает
+его привязкой WorkPackage к `ResourceRef`.
 
 **Следствия для Ф1 (уточнение раздела 7.4):**
 
