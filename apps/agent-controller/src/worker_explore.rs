@@ -796,6 +796,7 @@ impl Worker {
                 "tool_calls": assistant_tool_calls
             }));
             let mut repeated_a_call = false;
+            let mut repeated_tool = None;
             for mut call in turn.tool_calls {
                 tool_calls += 1;
                 let tool_started = std::time::Instant::now();
@@ -834,6 +835,7 @@ impl Worker {
                             let key = (call.name.clone(), cleaned.to_string());
                             if let Some(earlier) = made_calls.get(&key) {
                                 repeated_a_call = true;
+                                repeated_tool = Some(call.name.clone());
                                 Err(match earlier {
                                     None => anyhow!("you already made this exact call and its result is above in this conversation; do not make it again, answer from that result"),
                                     Some(error) => anyhow!("you already made this exact call and it failed: {error}. Do not make it again: change the arguments, or answer"),
@@ -901,6 +903,15 @@ impl Worker {
             }
             let state = explore_checkpoint_state(&messages, round, &sources, tool_calls, successful_tool_calls, argument_validation_failures, nudged, asked_to_conclude, repaired, corrected_tool_call, last_platform_refusal.as_deref(), asked_to_search_after_refusal, &made_calls, &trace);
             self.checkpoint_explore(&state, "after tool results").await?;
+            if repeated_a_call && asked_to_conclude {
+                let tool = repeated_tool.unwrap_or_else(|| "read-only observation".into());
+                let reason = format!("explore repeated the same pinned read-only call to {tool} after the answer reminder");
+                self.emit(HarnessEvent::NoProgress { stage: "explore".into(), tool, repeated_calls: 2 });
+                self.publish_explore(&format!("No answer: {reason}."), false, &sources, &trace, Some(&reason)).await;
+                self.report_terminal("failed", &reason, "no_progress").await.ok();
+                self.emit(HarnessEvent::Finished { outcome: "no_progress".into() });
+                bail!("{reason}");
+            }
             // Asking again for what it already has is a model that will not conclude:
             // ask it once to answer, the same request an empty turn gets.
             if repeated_a_call && !asked_to_conclude {
@@ -1512,8 +1523,9 @@ pub(super) mod tests {
         let (result, events) = run_explore(explore_config(model, mcp)).await;
         assert!(result.is_err(), "no answer within the bound must be an error");
         assert!(events.iter().all(|e| e["event"] != "explore_answer"), "no answer may be fabricated");
-        assert_eq!(requests.lock().unwrap().len(), 12);
+        assert_eq!(requests.lock().unwrap().len(), 3, "the unchanged observation fingerprint should stop the loop before the round ceiling");
         assert_eq!(terminal(&calls).unwrap()["status"], "failed");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "no_progress");
     }
 
 
@@ -1671,16 +1683,15 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn the_request_to_answer_is_sent_once_however_often_the_call_is_repeated() {
+    async fn a_repeated_read_after_the_conclusion_prompt_stops_without_another_model_post() {
         let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
         let same = || Err(("mcp__semantic_search_files", json!({"query": "x"})));
-        let (model, requests) = mock_model(vec![same(), same(), same(), same(), Ok("It is in a.rs.")]).await;
-        let (result, _) = run_explore(explore_config(model, mcp)).await;
-        result.unwrap();
-        assert_eq!(searches(&calls), 1);
-        let last = requests.lock().unwrap().last().unwrap()["messages"].clone();
-        let asked = last.as_array().unwrap().iter().filter(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("Write the final answer now"))).count();
-        assert_eq!(asked, 1, "{last}");
+        let (model, requests) = mock_model(vec![same(), same(), same(), same(), Ok("This should not be requested.")]).await;
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        assert!(result.is_err(), "repeating the same pinned read after the conclusion prompt must stop");
+        assert_eq!(requests.lock().unwrap().len(), 3, "stop before a fourth model POST");
+        assert_eq!(searches(&calls), 1, "the platform sees each identical immutable read once");
+        assert!(events.iter().any(|event| event["event"] == "finished" && event["outcome"] == "no_progress"), "{events:?}");
     }
 
     #[tokio::test]
@@ -2581,7 +2592,7 @@ pub(super) mod tests {
         let args = publish_args(&calls).expect("a human is waiting for an answer: publish the refusal");
         assert_eq!(args["grounded"], false);
         assert!(args["answer"].as_str().unwrap().starts_with("No answer"), "{args}");
-        assert_eq!(args["tool_calls"].as_array().unwrap().len(), 12);
+        assert_eq!(args["tool_calls"].as_array().unwrap().len(), 3);
         let order = call_names(&calls);
         assert!(order.iter().position(|n| n == "publish_explore_result").unwrap() < order.iter().rposition(|n| n == "transition_agent_run").unwrap(), "{order:?}");
     }

@@ -643,6 +643,8 @@ pub enum HarnessEvent {
     /// completes: a manual run that answers no conversation question has
     /// nowhere to publish, and the answer is in the events regardless.
     ExplorePublishFailed { error: String },
+    /// A read-only worker repeated an unchanged pinned observation after the answer reminder.
+    NoProgress { stage: String, tool: String, repeated_calls: usize },
     /// Tool skills went into the model's context: which tools, which did not
     /// fit the profile's budget, and how many characters they took.
     SkillsInjected { tools: Vec<String>, omitted: Vec<String>, chars: usize, notes_chars: usize },
