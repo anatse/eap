@@ -156,16 +156,41 @@ controller/worker; dev-stack также имеет Kubernetes-профиль. В
 распечатывается, а потерянный KEK не пересоздаётся (с ключом `--ephemeral` тест воспроизводит прежнее поведение dev-режима и обязан
 упасть).
 
-**Переход со старого dev-Vault на постоянный** (один раз; перед этим не переключайте платформу):
+**Переход со старого dev-Vault на постоянный** (один раз; выполнен на стенде 2026-10-15; платформу не переключайте, пока не выполнен шаг 4).
+Команды даны для rootless podman; `D` — каталог данных, `S` — каталог с конфигурацией, извлечённой из манифеста.
 
-1. Создайте каталог данных: `sudo install -d -m 700 /var/lib/platform-dev-stack/vault-data`; `kubectl apply -f k8s/dev-stack/persistent-volumes.yaml`.
-2. Поднимите новый Vault рядом со старым на порту 8201 (старый на 8200): запустите в podman контейнеры `vault` и `bootstrap` из
-   `k8s/dev-stack/vault.yaml` с `VAULT_PORT=8201` и тем же каталогом (команды — в `scripts/test-vault-persistence.sh`, функция `start`).
-3. Перенесите ключи секретов, которые старый Vault ещё читает: `scripts/migrate-vault-kek.sh --dry-run`, затем без `--dry-run` с
-   `OLD_VAULT_*` (старый, 8200) и `NEW_VAULT_*` (новый, 8201). Нечитаемые секреты скрипт перечисляет и не трогает: их нужно ввести заново.
-4. Остановите контейнеры podman и старый Pod: `kubectl -n platform-dev delete deployment vault`; примените `k8s/dev-stack/vault.yaml`
-   (новый Pod найдёт инициализированное хранилище, распечатается и возьмёт порт 8200). Перезапуск сервера платформы не нужен.
-5. Проверьте: `scripts/test-migrate-vault-kek.sh` (на одноразовых Vault) и проверка любой модели в интерфейсе.
+1. Каталог данных и том: `sudo install -d -m 700 -o "$USER" -g "$USER" /var/lib/platform-dev-stack/vault-data`; `kubectl apply -f k8s/dev-stack/persistent-volumes.yaml`.
+2. Конфигурацию и скрипт берут из манифеста, чтобы не было второй копии: ConfigMap `vault-config` (`vault.hcl`, `bootstrap.sh`) и
+   команда контейнера `vault` из `k8s/dev-stack/vault.yaml` (так извлекает их `scripts/test-vault-persistence.sh`). Новый Vault
+   поднимают **рядом со старым на порту 18200**: старый dev-Vault уже занимает 8200 и свой кластерный порт 8201, поэтому 8201 как порт API
+   использовать нельзя.
+
+   ```bash
+   D=/var/lib/platform-dev-stack/vault-data; S=<каталог с vault.hcl, bootstrap.sh, server.sh>
+   podman run -d --name vault-stage --network host --cap-add IPC_LOCK -e VAULT_PORT=18200 -e VAULT_DISABLE_MLOCK=true \
+     -v $D:/vault/file:z -v $S/vault.hcl:/vault/config/vault.hcl:z -v $S/server.sh:/server.sh:z docker.io/hashicorp/vault:1.18 sh /server.sh
+   podman run -d --name vault-stage-boot --network host -e VAULT_PORT=18200 \
+     -v $D:/vault/file:z -v $S/bootstrap.sh:/bootstrap.sh:z docker.io/hashicorp/vault:1.18 sh /bootstrap.sh
+   ```
+
+   `VAULT_DISABLE_MLOCK=true` нужен только здесь (rootless podman не даёт `mlock`; в Pod действует `IPC_LOCK`). Монтирования с `:z`, не `:Z`:
+   общий каталог получает общую метку SELinux, иначе второй контейнер отнимает доступ у первого. В логе `vault-stage-boot` должны
+   появиться «initializing», «unsealed», «created the platform token», «enabled the transit engine» и «created the key-encryption key».
+3. Перенос ключей: `OLD_VAULT_ADDR=http://127.0.0.1:8200 OLD_VAULT_TOKEN=... NEW_VAULT_ADDR=http://127.0.0.1:18200 NEW_VAULT_TOKEN=... DATABASE_URL=...
+   sh scripts/migrate-vault-kek.sh --dry-run`, затем то же без `--dry-run`. Перед этим сохраните копию `id, wrapped_dek` таблицы `secret`
+   (откат: вернуть значения и старый Vault). Нечитаемые секреты скрипт перечисляет и не трогает: они потеряны, их нужно ввести заново
+   (интерфейс Models для ключей провайдеров, реестров и зеркал; вебхуки и секреты развёртывания — их собственные страницы).
+4. Замена, подряд после шага 3 (окно без Vault около 30 секунд, за это время секреты не читаются): `podman stop vault-stage-boot vault-stage`
+   и `podman rm` обоих; `kubectl -n platform-dev delete deployment vault`; `kubectl apply -f k8s/dev-stack/vault.yaml`. Новый Pod находит
+   инициализированное хранилище, сам распечатывается (лог `bootstrap`: «unsealed») и занимает порт 8200. Перезапуск сервера платформы не нужен.
+5. Проверка:
+   - ключ читается: проверка модели на деплойменте с перенесённым ключом возвращает `ok` без примечания «ключ не читается»;
+   - переживает перезапуск: `kubectl -n platform-dev delete pod -l app=vault`, дождаться, пока старый Pod исчезнет и новый станет `2/2`
+     (он сам распечатался), и повторить проверку модели; ключ шифрования остаётся версии 1 (`GET /v1/transit/keys/platform-secrets-kek`);
+   - `scripts/test-vault-persistence.sh` и `scripts/test-migrate-vault-kek.sh` на одноразовых Vault.
+
+Скрипты Vault (`scripts/migrate-vault-kek.sh`, `scripts/test-migrate-vault-kek.sh`, `scripts/test-vault-persistence.sh`) в репозитории без бита
+исполнения: запускайте их как `sh scripts/<имя>.sh`.
 
 ### Хранилище объектов (`BlobStore` — LFS, артефакты)
 
