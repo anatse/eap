@@ -22,14 +22,15 @@ This document proposes:
 
 These sharpen the six principles already in the README into architectural rules that are checked by the compiler, not by code review discipline.
 
-1. **The Git engine is a leaf, not a hub.** `git-service` implements `GitBackend` only. Its `Cargo.toml` must not depend on `auth`, `metadata`, `ci`, or `registry`. This is enforced by the workspace dependency graph (§4.1), not documentation.
+1. **The Git engine is a leaf, not a hub.** `git-service` implements `GitBackend` only. Its `Cargo.toml` must not depend on `auth`, `metadata`, or `registry`. This is enforced by the workspace dependency graph (§4.1), not documentation.
 2. **Storage is a trait — but the *right* trait for each access pattern.** No component touches `std::fs` or an S3 SDK directly. Two traits, because git's hot path and large-blob storage are physical opposites (§4.9): **`RepositoryStorage`** (POSIX-filesystem semantics — mmap, range reads — for packfiles/loose objects the git engine reads on every operation; in a target-availability profile it is backed by more than one independent in-region copy with quorum confirmation) and **`BlobStore`** (streaming, latency-tolerant, object-store-backed — for LFS blobs, CI artifacts, caches). Serving git objects from S3 fights the grain of git and is a design mistake many hosting projects make; this platform doesn't.
 3. **AuthN and AuthZ are separate concerns, and AuthN is mostly delegated.** Identity federation (LDAP/SAML/Kerberos/OIDC) happens upstream at the enterprise auth gateway (Keycloak, fronted by nginx + OpenResty); the platform's own job is narrow — verify a JWT's signature, or validate the git-native credentials (SSH keys, PATs) that browser-oriented SSO doesn't cover — then hand Authorization a set of claims. Authorization never needs to know how a claim was produced.
 4. **State changes are events, not function calls.** A push doesn't call the pipeline engine. It publishes `RepositoryUpdated`. Whatever chooses to care — an internal service, or an external system like Jenkins or ArgoCD reacting to a webhook — is equally a consumer, not a peer. At launch, nothing internal to the platform consumes CI/CD events at all: that job is delegated entirely to external tooling (§4.2a).
 5. **The metadata database is metadata only.** Git blobs, trees, commits, and packfiles never enter PostgreSQL. Rows describe repositories; they don't contain them.
 6. **Everything optional is a plugin.** Issue tracking, wiki, a second CI DSL adapter, a custom notifier — these are extensions loaded at a boundary, not `if` branches in core services.
 7. **Single binary first, distributed system later — and the container diagrams are logical, not physical.** The platform ships as **one binary, one image, scaled as N identical stateless replicas** (§4.3). The "containers" in the C4 Container View below are *logical modules within that one deployable*, enforced by crate boundaries (§4.1), **not** separately-deployed microservices. This is a deliberate modular monolith: the event bus and trait boundaries make a later split into independent services mechanical if a specific component's scaling profile ever demands it, but nothing is split on day one. Where the text says "service," read "module" until that split actually happens.
-8. **The platform is a first-class participant for *machines*, not only humans.** AI agents are principals with scoped, audited, revocable capabilities — not scripts wearing a human's PAT (§4.13). The platform's knowledge (structure, symbols, rationale, change outcomes) is *queryable* by machines through a stable typed interface (MCP + API), not scraped from HTML. And every AI capability is built as an **event-bus-fed read-model behind the API/plugin boundary** — the same pattern as search (§3) and the commit indexer (§4.8) — so `git-service` stays a leaf that knows nothing about embeddings, agents, or inference. AI is a *consumer* of the platform, exactly as CI/CD is (§2.4), never coupled into its core.
+8. **The platform is a first-class participant for *machines*, not only humans.** AI agents are principals with scoped, audited, revocable capabilities — not scripts wearing a human's PAT (§4.13). The platform's knowledge (structure, symbols, rationale, change outcomes) is *queryable* by machines through a stable typed interface (MCP + API), not scraped from HTML. And every AI capability is built as an **event-bus-fed read-model behind the API/plugin boundary** — the same pattern as search (§3) and the commit indexer (§4.8) — so `git-service` stays a leaf that knows nothing about embeddings, agents, or inference. AI is a *consumer* of the platform, exactly as CI/CD is (§2.4), never coupled into its core. Managed model calls leave the platform through a single Model Gateway that alone holds the provider keys (ADR-V2-003).
+9. **A trait boundary is introduced with its first implementation and a contract test** (ADR-V2-004). Boundaries record where the system is going, but a trait with no production implementation only looks like substitutability: it is either implemented or deleted.
 
 ---
 
@@ -224,45 +225,17 @@ C4Component
 
 > **One claims format, three ways to get there.** Browser and API clients get a JWT from Keycloak, verified against its JWKS — the platform never implements LDAP, OIDC, SAML, or Kerberos itself; that protocol surface belongs entirely to Keycloak. Git-native clients that can't do a browser OIDC redirect (`git push` over SSH, or over HTTPS with a personal access token) authenticate directly against the platform, which then self-issues a short-lived JWT with the same claim shape so Authorization never has to branch on how the caller got in. `argon2` is retained only as a hashing utility for PATs (and an optional local username/password path for standalone/dev installs that have no Keycloak in front) — it is not a competing auth protocol.
 
-#### (Optional, Deferred) In-House Pipeline Engine & CI Controller
+#### Container execution and external CI/CD (no in-house pipeline engine)
 
-**Not part of the initial build.** The default path for CI/CD is external — Jenkins, ArgoCD, or whatever the organization already runs — integrated through exactly two seams: an outbound signed webhook and an inbound generic commit-status API (§4.2a). Git Service, Review Service, and every other core container ship without this component existing at all.
+**Decided 2026-10-15 (ADR-V2-017, `openspec/changes/architecture-v2`): the in-house Pipeline Engine and CI Controller are removed from the target architecture.** The earlier "ready but deferred" design (DSL parser, DAG scheduler, Kubernetes Job controller, `ci`/`runner` crates) was never built; its role is covered elsewhere:
 
-This design is kept — not deleted — because "build our own pipeline engine" is a real future option, not a maybe-someday idea: teams sometimes outgrow external CI/CD (wanting pipeline state inside the platform's own UI, or native ephemeral per-job Kubernetes runners without a JVM dependency for Jenkins). If that day comes, it plugs into the exact same `MR_STATUS_CHECK` rows the Merge Gate already reads (§4.4), so nothing else in the platform needs to change. See Phase 6, §8.
+- **CI/CD stays external** — Jenkins, ArgoCD, or whatever the organization already runs — integrated through exactly two seams: an outbound signed webhook and an inbound Check Run API (§4.2a). Git Service, Review Service, and every other core container ship without an internal pipeline component.
+- **Running a container to completion** (agent attempts, validation runs) is a Kubernetes `Job` created by the agent controller and the validation runtime; in v2 it is abstracted as an `ExecutionProvider` (`openspec/changes/architecture-v2/design.md`, §13).
+- **Ordering of work inside one change** is a WorkGraph plus lifecycle definitions, not a CI pipeline DSL.
 
-```mermaid
-C4Component
-  title Component View — Pipeline Engine & CI Controller (Optional, Phase 6)
+> **Why Kubernetes Jobs, no Docker socket (kept from the removed design):** every platform service already runs in Kubernetes, so giving a controller a Docker/Podman socket would mean either mounting the host daemon into a pod (a well-known container-escape risk) or running Docker-in-Docker. Neither is necessary — a Kubernetes `Job` *is* "run this container image, once, to completion," with the cluster's own scheduler, resource quotas, and network policies applied for free. Untrusted workloads get stronger isolation via a `runtimeClassName` backed by **Kata Containers** — still an ordinary Kubernetes Job, no bespoke VM-executor code required (see Phase 4, §8).
 
-  Container_Boundary(pe, "Pipeline Engine") {
-    Component(trigger, "Trigger Listener", "Rust", "Subscribes to RepositoryUpdated / schedule / webhook / manual events")
-    Component(dsl, "Pipeline DSL Parser", "Rust, serde_yaml + custom validation", "Parses definition into a typed DAG")
-    Component(sched, "DAG Scheduler", "Rust", "Resolves stage/job dependencies, fan-out/fan-in")
-    Component(topic, "Job Trigger Topic", "Kafka protocol (rdkafka)", "At-least-once JobQueued events")
-    Component(claim, "Job Claim Table", "Postgres, FOR UPDATE SKIP LOCKED", "Transactional claim — dedupes Kafka's at-least-once redelivery")
-    Component(state, "Pipeline State Store", "Postgres")
-  }
-
-  Container_Boundary(rn, "CI Controller") {
-    Component(ctrl, "Controller", "Rust, kube-rs", "Consumer-group member; claims a job row, then creates the Pod for it")
-    Component(execK8s, "Kubernetes Job Executor", "kube-rs — Job/Pod spec per pipeline job", "The only execution path: every job runs as an ephemeral, namespaced Kubernetes Job")
-    Component(watcher, "Pod Watcher", "kube-rs watch API", "Streams logs, observes completion/failure, applies timeouts")
-    Component(artifacts, "Artifact Uploader", "Rust")
-  }
-
-  Rel(trigger, dsl, "")
-  Rel(dsl, sched, "")
-  Rel(sched, topic, "publishes JobQueued")
-  Rel(sched, state, "persists pipeline/job state")
-  Rel(ctrl, topic, "consumer group, at-least-once delivery")
-  Rel(ctrl, claim, "claims job row before acting (idempotency boundary)")
-  Rel(ctrl, execK8s, "creates Job/Pod (user-supplied container image)")
-  Rel(execK8s, watcher, "")
-  Rel(watcher, artifacts, "uploads on completion")
-  Rel(watcher, state, "reports status back")
-```
-
-> **Why Kubernetes-only, no Docker socket:** every platform service already runs in Kubernetes, so giving the CI Controller a Docker/Podman socket would mean either mounting the host daemon into a pod (a well-known container-escape risk) or running Docker-in-Docker. Neither is necessary — a Kubernetes `Job` *is* "run this container image, once, to completion," which is exactly what a CI step needs, with the cluster's own scheduler, resource quotas, and network policies applied for free. Operationally this plays the role Jenkins agents play (a controller dispatches work to ephemeral executors) — which is exactly why, until this component is actually needed, Jenkins itself is a perfectly good stand-in rather than something to rebuild prematurely. Untrusted workloads (e.g., pipelines triggered from public forks) would get stronger isolation later via a `runtimeClassName` backed by **Kata Containers** — still an ordinary Kubernetes Job from the controller's point of view, no bespoke VM-executor code required (see Phase 4, §8).
+**Revisit condition:** if `ExecutionProvider`, the validation runtime and an external CI system together cannot express a required pipeline shape (for example fan-out/fan-in with artifacts), a new decision is taken; the earlier design is not restored by default.
 
 #### Storage Abstraction
 
@@ -302,7 +275,7 @@ failure domain.
 
 #### Review & Collaboration Service
 
-Pull/merge requests, review, and merge execution are core product surface — not a plugin, and not something bolted onto Git Service. It's its own container, and it treats `GitBackend` exactly the way Pipeline Engine does: as a leaf it calls into, never a peer it embeds logic inside.
+Pull/merge requests, review, and merge execution are core product surface — not a plugin, and not something bolted onto Git Service. It's its own container, and it treats `GitBackend` as a leaf it calls into, never a peer it embeds logic inside.
 
 ```mermaid
 C4Component
@@ -341,7 +314,7 @@ C4Component
 
 > **Merge execution follows the same two-layer rule as transport (§6).** Diffing is well covered by gitoxide's diff machinery and runs in-process from day one. Three-way merge — conflict detection, merge-base resolution across criss-cross histories — is a newer path in `gitoxide`, so **launch merge on the `git` binary** (complete and correct, invoked via `GitBackend`) and migrate to gitoxide's merge machinery once P2-T1a confirms it's ready. No libgit2, and no betting a headline feature on gitoxide's least-proven surface — the `git`-binary baseline makes merge a schedule question, not an architecture risk.
 >
-> **Check runs are keyed by commit SHA, not by MR, and carry more than pass/fail.** A SHA can be the head of several MRs, or none — statuses belong to the commit, and Merge Gate simply looks them up for whatever the MR's current head commit is. `details_json` (a free-form structured blob: test report summary, coverage delta, a log URL) and per-file/line `annotations` (GitHub-Checks-style) mean a failed Jenkins build can push back *why* it failed, not just that it did; `Failure Summary Poster` turns that into a comment automatically so a developer sees the failure reason on the PR without following a link out to Jenkins. This closes the "external CI/CD is an uncoordinated system of record" gap (§9) by design rather than leaving it as a known limitation — Jenkins/ArgoCD stay the system of record for *how* a build ran, but the platform now always has enough to explain *what happened* inline. Source-agnosticism is preserved: `checks` still never assumed an internal pipeline engine, so this is exactly as cheap for Jenkins/ArgoCD as it would be for an in-house engine (Phase 6). Commit/branch metadata indexing, commit comments, and external task-tracker linking are a related but separate concern, covered in §4.8.
+> **Check runs are keyed by commit SHA, not by MR, and carry more than pass/fail.** A SHA can be the head of several MRs, or none — statuses belong to the commit, and Merge Gate simply looks them up for whatever the MR's current head commit is. `details_json` (a free-form structured blob: test report summary, coverage delta, a log URL) and per-file/line `annotations` (GitHub-Checks-style) mean a failed Jenkins build can push back *why* it failed, not just that it did; `Failure Summary Poster` turns that into a comment automatically so a developer sees the failure reason on the PR without following a link out to Jenkins. This closes the "external CI/CD is an uncoordinated system of record" gap (§9) by design rather than leaving it as a known limitation — Jenkins/ArgoCD stay the system of record for *how* a build ran, but the platform now always has enough to explain *what happened* inline. Source-agnosticism is preserved: `checks` never assumed an internal pipeline engine, so any external system (Jenkins, ArgoCD, or another) populates it the same way. Commit/branch metadata indexing, commit comments, and external task-tracker linking are a related but separate concern, covered in §4.8.
 
 ### 3.4 Level 4 — Code (key traits)
 
@@ -573,15 +546,6 @@ pub trait SecretStore: Send + Sync {
     async fn delete_secret(&self, id: SecretId) -> Result<()>;
 }
 
-// crates/ci/src/lib.rs — OPTIONAL, Phase 6 only (§3.3, §8). Not part of the default workspace.
-// Kept as a ready design: depends on git + metadata, never the reverse, and never required
-// for Review Service's Merge Gate to function — that's the whole point of §4.2a.
-#[async_trait]
-pub trait PipelineExecutor: Send + Sync {
-    async fn schedule(&self, def: PipelineDefinition, trigger: TriggerEvent) -> Result<RunId>;
-    async fn job_status(&self, run: RunId, job: JobId) -> Result<JobStatus>;
-}
-
 // crates/plugin/src/lib.rs — knows: a load/unload lifecycle. Nothing about internals.
 pub trait Plugin: Send + Sync {
     fn name(&self) -> &str;
@@ -596,7 +560,7 @@ pub trait Plugin: Send + Sync {
 
 ### 4.1 Crate Dependency Direction (the actual enforcement mechanism)
 
-The README's core worry — "this makes enterprise features extremely difficult to implement later" — is solved here structurally: a crate simply cannot `use` what it doesn't depend on in `Cargo.toml`. `cargo-deny`'s ban-list (or a small custom `xtask` lint) can fail CI if `git` ever gains an edge toward `auth`, `metadata`, or `ci`.
+The README's core worry — "this makes enterprise features extremely difficult to implement later" — is solved here structurally: a crate simply cannot `use` what it doesn't depend on in `Cargo.toml`. `cargo-deny`'s ban-list (or a small custom `xtask` lint) can fail CI if `git` ever gains an edge toward `auth` or `metadata`.
 
 ```mermaid
 flowchart LR
@@ -638,7 +602,7 @@ flowchart LR
   api --> mirror
 ```
 
-**Forbidden edges, enforced in CI:** `git → auth`, `git → metadata`, `storage → *` and `secrets → *` beyond `common` (neither depends on anything domain-specific). Note that `review` — which owns the generic commit-status API external CI/CD posts to — depends only on `git` and `metadata`; it has **no dependency on any CI/CD-specific crate at all**, internal or external, because none needs to exist for Merge Gate to work (§3.3, §4.2a). The optional `ci`/`runner` crates from the deferred Pipeline Engine design (§3.3, Phase 6) are intentionally omitted from this default graph — they exist only if Phase 6 is ever built, and even then `ci → git` would be the only new edge, never the reverse. The Phase 7 `intelligence`/`agentgw` crates (§4.13) are likewise omitted here — when built, `intelligence → metadata` (+ event bus) is the only new dependency, and crucially there is **no `git → intelligence`** edge in either direction: the intelligence layer is a pure downstream consumer, so deleting it leaves the git platform unchanged. Only `apps/server` (the composition root) is allowed to depend on everything shown here.
+**Forbidden edges, enforced in CI:** `git → auth`, `git → metadata`, `storage → *` and `secrets → *` beyond `common` (neither depends on anything domain-specific). Note that `review` — which owns the generic commit-status API external CI/CD posts to — depends only on `git` and `metadata`; it has **no dependency on any CI/CD-specific crate at all**, internal or external, because none needs to exist for Merge Gate to work (§3.3, §4.2a); the in-house `ci`/`runner` crates of the earlier design were removed from the target (ADR-V2-017). The Phase 7 `intelligence`/`agentgw` crates (§4.13) are likewise omitted here — when built, `intelligence → metadata` (+ event bus) is the only new dependency, and crucially there is **no `git → intelligence`** edge in either direction: the intelligence layer is a pure downstream consumer, so deleting it leaves the git platform unchanged. Only `apps/server` (the composition root) is allowed to depend on everything shown here.
 
 ### 4.2 Event-Driven Backbone
 
@@ -664,7 +628,7 @@ sequenceDiagram
 
 **Broker: Kafka protocol, not NATS.** The original NATS JetStream pick bundled a durable log, a work queue, and a KV store into one lightweight system — attractive for a v1, but it locks the deployment to one broker family. Standardizing on the **Kafka wire protocol** instead (client: `rdkafka`, bindings to `librdkafka` — the same client used by every major Kafka ecosystem tool) means the initial deployment can run **Redpanda** (Kafka-protocol-compatible, no ZooKeeper/JVM, much lighter to operate than Apache Kafka) and later move to Kafka itself, WarpStream, or another compatible broker without touching platform code — exactly the flexibility asked for.
 
-Kafka doesn't give per-message ack/nack the way NATS did — any consumer that *acts* on a message (not just re-displays state, like Search does) needs its own idempotency boundary, because a crashed or rebalancing consumer can see the same message twice. §4.2a shows this pattern applied to webhook delivery (the actual default path to CI/CD); the optional Pipeline Engine design (§3.3, Phase 6) shows the same pattern applied to job dispatch, for if that component is ever built.
+Kafka doesn't give per-message ack/nack the way NATS did — any consumer that *acts* on a message (not just re-displays state, like Search does) needs its own idempotency boundary, because a crashed or rebalancing consumer can see the same message twice. §4.2a shows this pattern applied to webhook delivery (the actual default path to CI/CD); the managed-agent controller applies it to Job dispatch (`managed_job_intent`).
 
 **Poison-message handling is mandatory for every bus consumer, not just webhooks.** A single malformed or unprocessable event must never wedge a consumer group — without a dead-letter path, one bad `RepositoryUpdated` halts the search indexer, the commit indexer, and audit indefinitely, since the offset can't advance past it. Every consumer therefore follows the same rule: attempt-with-bounded-retry, then route the failing message to a dead-letter topic (`<topic>.dlq`) with the failure reason and original offset, commit the offset, and continue. The DLQ is drained by an admin-triggered replay once the bug is fixed — the same operational shape as the webhook dead-letter path (§4.2a), applied uniformly. This is a first-class requirement in the Phase 1 audit/eventing work (P1-T8), not later hardening.
 
@@ -722,7 +686,7 @@ sequenceDiagram
 A few things fall out of this that are worth being explicit about:
 
 - **Access for CI/CD is just another identity-path credential** — a machine-scoped PAT or SSH deploy key (§3.3, Identity & Authorization), read-only unless the job needs to push (a tag, a generated changelog commit). No special "CI user" concept exists.
-- **`MR_STATUS_CHECK` never assumed an internal pipeline** (§4.4) — its only foreign key to `PIPELINE_RUN` is optional, populated only if Phase 6 is ever built. Merge Gate's logic doesn't change either way, and neither does the Check Run API's contract.
+- **`MR_STATUS_CHECK` never assumed an internal pipeline** (§4.4) — any external system populates it through the Check Run API. Merge Gate's logic does not depend on who reports, and the Check Run API's contract does not either.
 - **Webhook delivery is now load-bearing, not a nicety.** With no fallback polling, a dropped webhook means a CI/CD run silently never starts. Notification Service needs retry-with-backoff, a dead-letter path for deliveries that exhaust retries, and an admin-visible delivery log (mirroring how GitHub/GitLab expose webhook delivery history) so a misconfigured Jenkins URL is diagnosable rather than a silent gap.
 
 **Implemented (P1-14), 2026-08-11.** `apps/server::webhooks` — `POST`/`GET /repos/{id}/webhooks` (admin CRUD, `admin` on the repo required), `DELETE /repos/{id}/webhooks/{webhook_id}`, and `GET /repos/{id}/webhooks/{webhook_id}/deliveries` (the admin-visible delivery log). Delivery itself is a third real adopter of P1-12's `dlq::run_with_dlq`, subscribed to `RepositoryUpdated` — the only domain event this list actually names that exists yet; `MergeRequestOpened`/`MergeRequestUpdated`/tag creation are Phase 2+ events this consumer will need to also subscribe to once they exist, not placeholders built ahead of them now.
@@ -733,7 +697,7 @@ A few things fall out of this that are worth being explicit about:
 - **`dlq::run_with_dlq` gained an `attempt: u32` parameter** to support this task's need to know "is this my last chance" — a handler that wants to record its own terminal state (here: a `webhook_delivery` row moving to `dead_lettered`) on the same attempt the wrapper is about to give up on, not react to it after the fact from outside. Every existing handler (`policy_relay`, `audit`) ignores the new parameter.
 - **Chaos-tested for real, both directions the DoD names**: a real local HTTP receiver 500s the first two deliveries then 200s, and the delivery log shows `delivered` after exactly 3 attempts with every one of those 3 real requests carrying a valid HMAC signature (verified receiver-side, from the secret alone, independent of the retry mechanism); a receiver that always 500s produces a `dead_lettered` row and the underlying Kafka message also lands on `webhook-deliveries.dlq`. Both chaos paths verified by breaking (the retry mechanism, and the signing itself) — see `tasks/phase-1-context.md`.
 - **This is the bidirectional connection, made concrete.** Push triggers Jenkins (outbound); Jenkins reports back — including *why* it failed, via `details_json` and `annotations`, not just a state flag — through the same Check Run API regardless of whether the news is good or bad (inbound). Nothing about this loop requires the platform to embed Jenkins or know its internals.
-- **Building the optional in-house Pipeline Engine (Phase 6, §3.3) only makes sense if this stops being enough** — e.g., wanting pipeline state inside the platform's own UI, or native ephemeral Kubernetes runners without Jenkins' JVM footprint. Until then, this two-seam integration is the whole CI/CD story.
+- **An in-house pipeline engine is not planned** (ADR-V2-017, §3.3): wanting pipeline state inside the platform's own UI, or native ephemeral Kubernetes runners without Jenkins' JVM footprint, would be a new decision, not a return of the earlier design. Until then, this two-seam integration is the whole CI/CD story.
 
 **Inbound half — Check Run API implemented 2026-08-12 (P2-8).** `crates/metadata::check_run` owns `mr_status_check`/`check_annotation` (`UNIQUE(repo_id, sha, context)`, the real business key this section already names — "keyed by commit SHA"); `apps/server::check_runs` owns authorization (`write`, the exact "just another identity-path credential" this section argues for — no special CI-user concept) and the REST surface: `GET /repos/{id}/commits/{sha}/check-runs` (list), `POST`/`PATCH` (report — both verbs upsert on `(repo_id, sha, context)` identically, since the route this task's own DoD names carries no separate check-run id to distinguish "create" from "update" the way GitHub's real Checks API does). Each report replaces its own `annotations` wholesale, not appends — a build fixing 3 of 5 lint errors and re-reporting shows 2, not 5.
 
@@ -804,11 +768,9 @@ flowchart TB
   N3 --> OBJ
 ```
 
-*(If Phase 6's optional CI Controller is ever built, it deploys the same way — stateless replicas claiming work from a Postgres table, per §3.3 — with no change to this picture.)*
-
 One narrower case still needs mutual exclusion: **repository maintenance** (`gc`/repack) must not run concurrently with an active push to the same repo, or a prune could remove an object mid-write. The pattern: a short Postgres transaction attempts `pg_try_advisory_xact_lock(hash(repo_id))` — safe under PgBouncer's transaction-mode pooling, since the lock's scope is exactly that one transaction, unlike a session-scoped `pg_advisory_lock` — and, if acquired, writes a `JOB_LEASE(job_key, holder_node, expires_at)` row. The **lease**, not a held lock, spans the job's actual multi-minute duration; any node whose own attempt finds a live, unexpired lease simply skips. Any node can attempt this — Postgres arbitrates, no affinity needed, and it's a rare background operation, not a hot-path concern.
 
-The same claim-and-lease pattern is reused for the Mirror Service's cron-style scheduling (§4.7): if all N replicas run `tokio-cron-scheduler` independently, each would fire the same scheduled job simultaneously with no coordination. Rather than electing a leader, whichever replica's timer fires first claims the `JOB_LEASE` row for that `mirror_config_id`; every other replica's timer sees a live lease and skips that tick. No persistent leader, no membership protocol — the same claim-and-lease primitive as the push write-lease (§3.3), repository maintenance, and the optional CI job-claim table (§3.3, Phase 6), reused instead of introducing a new coordination subsystem. **That this one primitive covers write serialisation, maintenance exclusion, and job scheduling alike is the main argument for choosing it** over a per-ref CAS or a separate consensus layer.
+The same claim-and-lease pattern is reused for the Mirror Service's cron-style scheduling (§4.7): if all N replicas run `tokio-cron-scheduler` independently, each would fire the same scheduled job simultaneously with no coordination. Rather than electing a leader, whichever replica's timer fires first claims the `JOB_LEASE` row for that `mirror_config_id`; every other replica's timer sees a live lease and skips that tick. No persistent leader, no membership protocol — the same claim-and-lease primitive as the push write-lease (§3.3), repository maintenance, and the managed-agent job intents, reused instead of introducing a new coordination subsystem. **That this one primitive covers write serialisation, maintenance exclusion, and job scheduling alike is the main argument for choosing it** over a per-ref CAS or a separate consensus layer.
 
 ### 4.4 Metadata Schema (overview)
 
@@ -829,11 +791,6 @@ erDiagram
   COMMIT ||--o| MERGE_EVENT : "is the merge commit for"
   REPOSITORY ||--o{ BRANCH_PROTECTION : has
   REPOSITORY ||--o{ WEBHOOK : has
-  REPOSITORY ||--o{ PIPELINE_DEFINITION : "has (optional, Phase 6 only)"
-  PIPELINE_DEFINITION ||--o{ PIPELINE_RUN : triggers
-  PIPELINE_RUN ||--o{ JOB : contains
-  JOB ||--o{ JOB_LOG : produces
-  JOB }o--|| RUNNER : executed_by
   REPOSITORY ||--o{ LFS_OBJECT_META : tracks
   REPOSITORY ||--o{ AUDIT_EVENT : generates
   USER ||--o{ AUDIT_EVENT : performs
@@ -848,12 +805,11 @@ erDiagram
   MERGE_REQUEST ||--o{ TASK_REFERENCE : mentions
   COMMIT ||--o{ MR_STATUS_CHECK : "has (keyed by SHA, not by MR)"
   MR_STATUS_CHECK ||--o{ CHECK_ANNOTATION : has
-  MR_STATUS_CHECK }o..o| PIPELINE_RUN : "optionally reports (Phase 6 only — any external system can populate this table)"
   USER ||--o{ MR_REVIEW : submits
   REPOSITORY ||--o{ MIRROR_CONFIG : has
 ```
 
-`REF` is deliberately a first-class table (see §3.3 callout), not an artifact of the storage layer. `PIPELINE_DEFINITION`/`PIPELINE_RUN`/`JOB`/`JOB_LOG`/`RUNNER` are the optional in-house Pipeline Engine's tables (§3.3, Phase 6) — they exist in the schema as a ready design, but nothing populates them by default; `MR_STATUS_CHECK` is populated by the generic Check Run API (§3.3, §4.2a) regardless of whether Phase 6 is ever built, and is keyed by **commit SHA** — a Merge Request just resolves the checks for its current head commit, since the same SHA can be the head of several MRs or none. `MR_STATUS_CHECK` carries `conclusion` and a `details_json` blob (structured build/deploy metadata — not just pass/fail); `CHECK_ANNOTATION` holds optional file/line-level annotations (GitHub-Checks-style). `COMMIT`, `BRANCH_METADATA`, `COMMIT_COMMENT`, `TASK_REFERENCE`, and `MERGE_EVENT` are covered in §4.8.
+`REF` is deliberately a first-class table (see §3.3 callout), not an artifact of the storage layer. `MR_STATUS_CHECK` is populated by the generic Check Run API (§3.3, §4.2a) — there are no in-house pipeline tables (ADR-V2-017) — and is keyed by **commit SHA** — a Merge Request just resolves the checks for its current head commit, since the same SHA can be the head of several MRs or none. `MR_STATUS_CHECK` carries `conclusion` and a `details_json` blob (structured build/deploy metadata — not just pass/fail); `CHECK_ANNOTATION` holds optional file/line-level annotations (GitHub-Checks-style). `COMMIT`, `BRANCH_METADATA`, `COMMIT_COMMENT`, `TASK_REFERENCE`, and `MERGE_EVENT` are covered in §4.8.
 
 **`MERGE_REQUEST` implemented 2026-08-12 (P2-4)** — `crates/metadata::merge_request` (rows + the CAS-guarded state-machine transitions: `open` → exactly one of `{merged, closed}`, both terminal, no reopen; `is_draft` an independent flag meaningful only while `open`) and `apps/server::merge_requests` (authorization + the real merge itself: `import_ref` (when the source is a different repo — the cross-fork case this section already names), `merge_base`, `merge_trees`, `create_commit`, `update_ref`, fed through `outbox::record_push` + `refs::mirror_transaction` directly so a merge made through this API is indistinguishable, downstream, from one made by `git push`). Merging here is authorized at `write` on the target repository, deliberately **not** gated by `branch_protection` or any approval/check requirement yet — P2-9's Merge Gate is where that's meant to land. **Not yet built:** `MR_COMMENT`, and `MERGE_EVENT` as a dedicated provenance table — `merge_request.merge_commit_oid` is P2-4's own narrower record of a merge's outcome for MRs merged through this exact path; detecting a raw-pushed merge commit (no MR involved) and recording it in a real `MERGE_EVENT` table is a separate, not-yet-scoped feature.
 
@@ -1085,11 +1041,11 @@ flowchart LR
 
 ### 4.10 Secrets Handling
 
-The schema models secret *metadata*; this section covers where the *values* live — because "store the byte" is a security-review blocker if left implicit. The platform holds real secrets: mirror-remote passwords, deploy keys, webhook signing keys, PAT hashes (already argon2, §3.3), and — if Phase 6 is ever built — CI variables.
+The schema models secret *metadata*; this section covers where the *values* live — because "store the byte" is a security-review blocker if left implicit. The platform holds real secrets: mirror-remote passwords, deploy keys, webhook signing keys, and PAT hashes (already argon2, §3.3).
 
 ```mermaid
 flowchart LR
-  caller["Mirror / Notification / (Phase 6) CI"] -->|"secret_id"| ss["SecretStore trait"]
+  caller["Mirror / Notification"] -->|"secret_id"| ss["SecretStore trait"]
   ss --> vault["Vault impl\n(dynamic + static secrets)"]
   ss --> env["KMS-envelope impl"]
   env -->|"decrypt DEK"| kms["Cloud KMS / Vault Transit\n(holds the KEK)"]
@@ -1097,7 +1053,7 @@ flowchart LR
 ```
 
 - **`SecretStore` is a trait, two implementations.** A **Vault** impl (the enterprise default — Vault already owns rotation, dynamic secrets, and audit) and a **KMS-envelope** impl for installs without Vault: a KMS-held key-encryption-key wraps per-secret data-encryption-keys; Postgres stores only `{ciphertext, dek_id, nonce}`, never plaintext.
-- **`credentials_secret_id`** (used by `MIRROR_CONFIG` §4.7, and CI configs in Phase 6) is an opaque handle resolved through `SecretStore` at use time — the resolving service holds the plaintext only in memory, for the duration of the operation.
+- **`credentials_secret_id`** (used by `MIRROR_CONFIG` §4.7) is an opaque handle resolved through `SecretStore` at use time — the resolving service holds the plaintext only in memory, for the duration of the operation.
 - **Blast-radius control:** secret decryption is a distinct, audited capability (every resolve emits an `AUDIT_EVENT`); a compromised service that can *read* `SECRET` rows still only has ciphertext without the KMS/Vault grant.
 - **Scope:** the `SecretStore` trait and KMS-envelope impl land in Phase 1 (needed the moment mirroring stores remote credentials, P1 webhook/mirror work); the Vault impl can follow as a drop-in.
 
@@ -1186,7 +1142,7 @@ flowchart TB
 3. **Semantic Index (embeddings).** A vector index over code, docs, commit messages, MR discussions, and ADRs, kept fresh incrementally (only changed files re-embedded) by the event bus. Enables natural-language and similarity retrieval — the RAG substrate an agent needs for "where is auth-token validation" or "find code like this." Extends the `search-service` beyond lexical `tantivy`. *Removes: cold-start context hunting.*
 4. **Rationale Graph.** Connects entities the platform *already* has — `COMMIT → MERGE_EVENT → MR_REVIEW → MR_COMMENT → TASK_REFERENCE` — plus a new first-class **`DECISION_RECORD`** (ADR) entity, into a traversable "why" graph. Answer "why does this line exist?" by tracing code → the MR that introduced it → the review discussion → the linked ticket → the architectural decision. *Removes: lost "why," re-proposing rejected ideas.* (Cheap — mostly joins over existing data.)
 5. **Provenance & Outcome Ledger.** First-class, immutable record of **who/what authored each change** (`author_kind = human | agent`, `model_id`, `session_id`, `prompt_hash`) — a governance requirement enterprises will demand ("show every AI-authored change that touched billing") — *and* the **outcome** of each change (merged-as-is / revised-how-much / reverted / linked-to-incident / broke-CI). The outcome half is the learning signal that lets agents and teams actually improve. Fed by `MERGE_EVENT`, `CHECK_RUN`, and a new revert/incident linkage. *Removes: no feedback loop; adds AI-governance.*
-6. **Ephemeral Agent Workspace.** On-demand, isolated checkout + build + test environment — **reusing the exact Kubernetes Job + Kata isolation designed for CI** (§3.3 Phase 6, §4 Phase 4). An agent gets a sandbox to validate a proposed change (run the tests, see it compile) before opening an MR, and it touches nothing shared. *Removes: nowhere to safely act — turns read-only assistance into real, verified work.*
+6. **Ephemeral Agent Workspace.** On-demand, isolated checkout + build + test environment — **reusing the Kubernetes Job + Kata isolation of §3.3 and Phase 4**. An agent gets a sandbox to validate a proposed change (run the tests, see it compile) before opening an MR, and it touches nothing shared. *Removes: nowhere to safely act — turns read-only assistance into real, verified work.*
 
 **Model- and vendor-agnostic, exactly like storage and the broker.** Nothing here hardcodes one AI provider:
 
@@ -1198,17 +1154,13 @@ pub trait Embedder: Send + Sync {
     fn model_id(&self) -> &str;   // recorded alongside every vector for reproducible re-indexing
 }
 #[async_trait]
-pub trait InferenceProvider: Send + Sync {           // for summaries, NL→query, review assist
-    async fn complete(&self, req: InferenceRequest) -> Result<InferenceResponse>;
-}
-#[async_trait]
 pub trait VectorIndex: Send + Sync {                  // pgvector by default; Qdrant/etc. swappable
     async fn upsert(&self, ns: RepoId, items: &[VectorItem]) -> Result<()>;
     async fn query(&self, ns: RepoId, v: &Embedding, k: usize, filter: AclFilter) -> Result<Vec<Hit>>;
 }
 ```
 
-Default to the **latest Claude models** (e.g. Claude Sonnet 5 for indexing-scale summarization, Opus 4.8 for deep reasoning) behind `InferenceProvider`; **pgvector** as the default `VectorIndex` (reuse Postgres — on-brand with §4.12, with a dedicated store like Qdrant a config swap when embedding volume warrants it).
+Generation (summaries, NL→query, review assist, agent runs) does not go through a trait in `intelligence`: every managed model call goes through the **Model Gateway** (ADR-V2-003, `openspec/changes/architecture-v2`; target, built in its phase 0), and which model serves which role is a deployment setting in the model catalog, not a value pinned in this document. **pgvector** is the default `VectorIndex` (reuse Postgres — on-brand with §4.12); a dedicated store like Qdrant is introduced only when a measured limit is reached (`architecture-v2` `design.md`, §12).
 
 **Two non-negotiable guardrails (both are §9 risks):**
 - **Retrieval is permission-filtered, always.** Every semantic/graph/provenance query passes through the same casbin decision (§4.4a) as a direct read — an embedding index that ignores ACLs is a cross-repo *data-leak*, not a feature. The `AclFilter` on `VectorIndex::query` is not optional.
@@ -1279,6 +1231,8 @@ Phase 8 gives the platform a model of what a *repository* looks like. Phase 9 gi
 
 **"Engineering Intelligence Layer" is the umbrella term**, not a new component: it names the layer formed by `architecture` (§4.14), `spec` (this section), `intelligence` (§4.13's code intelligence), and the agent-facing context they jointly expose over MCP — the thing an AI agent actually queries, of which this section's subsystem is one part.
 
+**Direction for v2 (accepted 2026-10-15, AV2-D1/D2).** The unit of work and the scope of an agent move from a repository to the *change*: `EngineeringChange` evolves from `spec_change` (one concept of change, not two), and its work packages bind to resources (repositories, deployment units) instead of a single `repo_id`. Git stays the source of truth for code, specifications and configuration. Current-state evidence (for example, `adopt` puts every task line of a change into each repository of its scope), the model and the phases: `openspec/changes/architecture-v2`.
+
 **Full decision register and the audit that scoped this phase:** `tasks/phase-9-context.md` (decisions D1–D20). Task tracking in `tasks/phase-9-specification-traceability.md`.
 
 ---
@@ -1308,7 +1262,6 @@ Phase 8 gives the platform a model of what a *repository* looks like. Phase 9 gi
 | Full-text search | `tantivy` | Pure Rust, Lucene-equivalent; fits `search-service` directly |
 | Outbound webhook signing | `hmac` + `sha2` | HMAC-SHA256 signed payloads (GitHub/GitLab-style `X-Hub-Signature`) — the sole default trigger path to external CI/CD, so integrity matters (§4.2a) |
 | External CI/CD integration | None — plain HTTPS | Jenkins (Generic Webhook Trigger / Git plugin) and ArgoCD (native webhook + Application manifests) both consume a signed webhook and the generic Commit Status API directly; no platform-side Jenkins/ArgoCD crate exists (§4.2a) |
-| CI executor *(optional, Phase 6 only)* | `kube` (Kubernetes Jobs only) | Not part of the default build — see §3.3. If built: every service already runs in k8s, and a Job *is* "run this container to completion," no Docker socket needed |
 | Plugin sandbox | `wasmtime` | Safe, cross-platform WASM plugin execution |
 | MR diff rendering | `gix::diff` (tree diff) + `similar` crate (line/word-level) | Tree diff comes from the git engine already in use; `similar` is the standard pure-Rust text-diff crate for turning that into a readable side-by-side/inline view |
 | Merge execution | `git` binary at launch → `gitoxide` once proven (P2-T1a) | Same two-layer rule as transport (§6) — complete/correct at launch, migrate in-process later; not a launch risk |
@@ -1317,7 +1270,7 @@ Phase 8 gives the platform a model of what a *repository* looks like. Phase 9 gi
 | Agent protocol | MCP server (Model Context Protocol) | Exposes platform capabilities as typed tools so any AI agent consumes them without HTML scraping (§4.13) |
 | Code intelligence | SCIP/LSIF indexers (per language) | Precise defs/refs/call-graph/ownership as a read-model — standards-based, not bespoke (§4.13) |
 | Embeddings / vectors | `Embedder` + `VectorIndex` traits; `pgvector` default | Semantic retrieval; model- and store-agnostic like storage/broker, pgvector reuses Postgres (§4.12, §4.13) |
-| LLM inference | `InferenceProvider` trait; default latest Claude (Sonnet 5 / Opus 4.8) | Summaries, NL→query, review assist — vendor-agnostic behind a trait, swappable (§4.13) |
+| LLM inference | Model Gateway (OpenAI-compatible; target, ADR-V2-003); models are catalog deployments | One gateway holds the provider keys, enforces quota and normalizes providers; no model name is pinned in this document (§4.13) |
 | Config | `figment` | Layered config (file + env + defaults), typed |
 | Observability | `tracing` + `tracing-subscriber` + OpenTelemetry (`opentelemetry-otlp`) | Structured tracing across service boundaries |
 | Metrics | `metrics` + Prometheus exporter | Standard scrape-based metrics |
@@ -1383,8 +1336,6 @@ workspace/
         metadata/          # MetadataRepository trait + sqlx (Postgres/SQLite)
         git/               # GitBackend: git-binary transport engine + gitoxide plumbing engine (§6); depends only on storage + common
         auth/              # IdentityProvider impls + casbin authorization
-        ci/                # OPTIONAL, Phase 6 only — PipelineExecutor, DSL parser, DAG scheduler; not in the default build
-        runner/            # OPTIONAL, Phase 6 only — Kubernetes Job executor; not in the default build
         registry/          # OCI + generic artifact/package registry
         search/            # tantivy-backed indexing and query
         audit/             # append-only audit event sink
@@ -1393,12 +1344,11 @@ workspace/
         plugin/            # Plugin trait + wasmtime host
         review/            # merge requests, diffs, reviews, comments, merge execution, status checks
         mirror/            # scheduled push/pull mirrors to/from external git remotes
-        intelligence/      # Phase 7 — code-intel graph, embeddings, rationale/provenance read-models; Embedder/InferenceProvider/VectorIndex traits (§4.13)
+        intelligence/      # Phase 7 — code-intel graph, embeddings, rationale/provenance read-models; Embedder/VectorIndex traits (§4.13)
         agentgw/           # Phase 7 — MCP server, agent principals & capability tokens, ACL-filtered retrieval (§4.13)
         architecture/      # Phase 8 — C4 model projection, glob-bound elements, L2/L3 conformance checking (§4.14)
     apps/
         server/            # composition root: wires all crates into the running platform
-        ci-controller/      # OPTIONAL, Phase 6 only — not built unless external CI/CD proves insufficient (§4.2a)
         cli/               # admin/dev CLI
     integrations/
         keycloak/          # JWKS fetch/cache + optional admin-API sync — no LDAP/OIDC/SAML/Kerberos code here
@@ -1420,12 +1370,12 @@ This matches the README's original layout, with `common`, `search`, `cluster`, a
 | **1 — Enterprise Core** | AuthN/Z, storage breadth, org structure, forks, secrets | Keycloak JWT verification; PAT + SSH key auth; hierarchical orgs (`ltree`) with `casbin-rs` inheritance + decision caching (§4.4a); forks via `ForkAwareRepositoryStorage` (§4.6); `BlobStore` on S3/MinIO + CephFS/NFS for shared `RepositoryStorage` (§4.9); `SecretStore` + KMS-envelope for mirror/webhook creds (§4.10); branch protection & repo ACLs; audit service with per-consumer dead-letter (§4.2); signed outbound webhook delivery with retry/dead-letter (§4.2a) |
 | **2 — Review & External CI/CD** | Merge requests, CI/CD integration (no in-house engine) | `review-service` — diffs, comments, approvals, merge execution (git-binary at launch, gitoxide once P2-T1a proves it, §3.3/§6); commit/branch indexing, commit comments, and task-tracker linking (§4.8); generic Commit Status API; Jenkins integration (webhook trigger + PAT clone + status POST); ArgoCD integration (webhook + deploy-key clone + status POST); Merge Gate wired to generic status checks (§4.2a) |
 | **3 — Scale-Out** | Clustering, mirroring | `cluster-service` (membership/observability — no sticky routing, no repo-routing responsibility, §4.3); `tantivy` search; SSH transport via `russh`; `mirror-service` for push/pull mirrors to external remotes, using the Postgres `JOB_LEASE` claim pattern for leader-less scheduling (§4.7) |
-| **4 — Advanced Enterprise** | Depth | WASM plugin marketplace; partial clone/promisor remote; Kata Containers `runtimeClass`, ready for Phase 6 CI jobs if that phase is ever built |
+| **4 — Advanced Enterprise** | Depth | WASM plugin marketplace; partial clone/promisor remote; Kata Containers `runtimeClass` for agent and validation Jobs |
 | **5 — Geo-Replication** | Multi-region | Single write-region + regional Postgres read replicas and replicated object storage (§4.7); explicitly out of scope until Phases 0–4 are stable — this is a distinct design effort, not an extension of §4.3's single-region cluster |
-| **6 — In-House Pipeline Engine** *(optional — build only if Jenkins/ArgoCD prove insufficient)* | Native CI/CD | Pipeline DSL + DAG scheduler; CI Controller with the Kubernetes Job executor and Postgres job-claim dedup (§3.3, deferred design); plugs into the same `MR_STATUS_CHECK` table Phase 2's Merge Gate already reads — no changes needed there |
+| **6 — In-House Pipeline Engine** *(removed 2026-10-15, ADR-V2-017)* | — | Dropped from the target architecture: CI/CD stays external (§4.2a) and container execution is covered by Kubernetes Jobs and, in v2, `ExecutionProvider` (§3.3) |
 | **7 — Code Intelligence & Agent Substrate** | Make the platform first-class for AI agents & code onboarding (§4.13) | Agent Gateway (MCP) + agent principals with capability-scoped tokens; SCIP code-intelligence graph; semantic/embeddings index (`pgvector`, model-agnostic); rationale graph over existing review/task data + `DECISION_RECORD`; provenance & outcome ledger; ephemeral agent workspaces (reusing Phase 4/6 k8s Job + Kata). All event-fed read-models behind the API/plugin boundary — zero coupling into git. Cheap early wins (MCP over existing REST, provenance tags) can land opportunistically from Phase 2 |
 
-Each phase is shippable on its own — Phase 0 is already a usable single-node Git host; later phases add enterprise breadth without revisiting the trait boundaries established on day one. Phase 6 is a ready design, not a commitment — the goal is for it to stay unbuilt for as long as external CI/CD keeps meeting the need.
+Each phase is shippable on its own — Phase 0 is already a usable single-node Git host; later phases add enterprise breadth without revisiting the trait boundaries established on day one. Architecture v2 (direction accepted 2026-10-15) continues from here as phases Ф0–Ф9 defined in `openspec/changes/architecture-v2/design.md` §24; `openspec/project.md` tracks their state.
 
 ---
 
@@ -1450,12 +1400,12 @@ Each phase is shippable on its own — Phase 0 is already a usable single-node G
 - **Fork network storage growth** — `ForkAwareRepositoryStorage` keeps forks cheap to *create*, but a long-lived, actively-diverging fork accumulates its own objects indefinitely; there's no automatic "fold back into the network root" compaction in the initial design. Worth a retention/GC policy once real fork usage patterns are observed, not before.
 - **Geo-replication consistency** — explicitly deferred to Phase 5 (§4.7); flagged here so it isn't quietly assumed to be "mostly done" once regional read replicas exist. Multi-writer support is a different, harder problem than what Phases 0–4 build.
 - **Cross-store restore consistency (§4.11)** — refs (Postgres), git objects (`RepositoryStorage`), and blobs (`BlobStore`) have independent backup schedules; restoring them to mismatched points can produce refs pointing at absent objects (corruption). Mitigated by the objects-lead-refs ordering rule and a mandatory `fsck`-on-restore, but this must be a *tested* DoD (P3), not documentation — untested DR is un-DR.
-- **Secret-value handling (§4.10)** — the `SecretStore`/KMS-envelope design keeps plaintext out of Postgres, but it's only as strong as the KMS/Vault grant model and the audit on every decrypt. **Implemented P1-11** (real envelope encryption, real Vault dev-mode Transit, real per-resolve audit event, verified by DB inspection and by breaking — see `tasks/phase-1-context.md`'s P1-11 entry for the full security-review note); the residual risk is unchanged in kind, only now concrete rather than hypothetical — the dev-mode Vault's fixed root token and in-memory storage are not a real deployment's grant model, and no caller exists yet to prove the audited-decrypt property under real access-pattern load. Revisit once P1-14/Phase 6 give it a first real caller.
+- **Secret-value handling (§4.10)** — the `SecretStore`/KMS-envelope design keeps plaintext out of Postgres, but it's only as strong as the KMS/Vault grant model and the audit on every decrypt. **Implemented P1-11** (real envelope encryption, real Vault dev-mode Transit, real per-resolve audit event, verified by DB inspection and by breaking — see `tasks/phase-1-context.md`'s P1-11 entry for the full security-review note); the residual risk is unchanged in kind, only now concrete rather than hypothetical — the dev-mode Vault's fixed root token and in-memory storage are not a real deployment's grant model, and no caller exists yet to prove the audited-decrypt property under real access-pattern load. Revisit once a caller beyond P1-14 exercises it under real access patterns.
 - **Postgres single-primary write ceiling (§4.12)** — refs + metadata + policy + leases + claims all land on one write primary. Shardability-by-`repo_id` is designed in so the eventual split is mechanical, but the ceiling is real; measure it in P3-T1 and treat approaching it as a planned-work trigger, not a surprise outage.
 - **Web UI is a workstream, not a feature (plan risk).** A credible GitHub/GitLab-class UI — code browse, blame, syntax highlighting, diff/review UI, admin console — is realistically 30–40% of total product effort. The plan now carries it as its own workstream (see `DELIVERY_PLAN.md`); under-scoping it back into "a minimal UI" is the most likely way this schedule silently slips.
 - **Plugin API stability** — a WASM host ABI is a long-term compatibility commitment once third parties build against it; version it explicitly from the first release.
 - **[Phase 7] Permission-leaking retrieval is the sharpest risk in the agent substrate (§4.13).** A semantic/graph index that answers queries without re-applying casbin ACLs will happily surface code across permission boundaries — a data breach wearing a "search result." The `AclFilter` on every retrieval path is a correctness requirement, and needs its own adversarial test suite (a low-privilege principal must never retrieve a snippet it couldn't `git show`), not just a feature flag.
 - **[Phase 7] AI-content trust & provenance** — inferred summaries/rationale must be labeled and never silently promoted to ground truth (§4.13); and agent-authored changes need immutable provenance from day one, because retrofitting "who wrote this" onto history is impossible. Both are governance gates enterprises will audit.
-- **[Phase 7] Embedding/inference cost & freshness at scale** — full re-embedding of a large monorepo per push is cost-prohibitive; the index must be incremental (changed-chunks only) and cost-bounded, and its freshness lag is an SLO like search (§4.8). Keep the whole layer model-agnostic (`Embedder`/`InferenceProvider`/`VectorIndex` traits) so a provider or price change is a config swap, not a rewrite.
+- **[Phase 7] Embedding/inference cost & freshness at scale** — full re-embedding of a large monorepo per push is cost-prohibitive; the index must be incremental (changed-chunks only) and cost-bounded, and its freshness lag is an SLO like search (§4.8). Keep the whole layer model-agnostic (`Embedder`/`VectorIndex` traits and the Model Gateway) so a provider or price change is a config swap, not a rewrite.
 - **[Phase 8] Inventory-derived findings can leak secrets — the sharpest risk in the conformance layer (§4.14).** Deployment inventories routinely embed credentials in connection strings; a naive L2 fact-extraction that stores or quotes a raw config value turns a `neutral` check-run into a credential leak visible to everyone with read on the target repository — a strictly *wider* audience than whoever could already read the source inventory file. Every inventory-derived value must pass through one normalization boundary (strip userinfo/query before either storage or comparison — normalizing only the stored side silently breaks L2 matching instead of leaking, which is its own, quieter failure mode) before it can appear anywhere, including a WASM adapter's own output (§4.5) — the plugin sandbox's lack of host imports says nothing about what its return value contains. Full requirement set: `tasks/architecture-model-plan.md` §10.
 - **[Phase 8] SCIP-index authenticity cannot be verified.** The platform cannot recompute an uploaded SCIP index to confirm it matches the real commit — a write-capable CI credential can upload a fabricated index and have L3 conformance report clean regardless of the real code. This is an accepted, named limit, not a gap to quietly promise away: L3 conformance catches accidental drift, not adversarial evasion by someone who already holds `write`. Recording the uploader identity and asserting the target sha genuinely exists in the repo bounds the blast radius without pretending to close it.
