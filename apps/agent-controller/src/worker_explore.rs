@@ -1806,6 +1806,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn large_file_result_is_bounded_before_serialization_and_keeps_source_cursor() {
+        let content = (1..=100).map(|line| format!("line {line} {}\n", "x".repeat(100))).collect::<String>();
+        let result = json!({"structuredContent": {
+            "path": "src/lib.rs", "source_sha": "abc123", "content": content,
+            "start_line": 1, "end_line": 100, "total_lines": 100,
+            "truncated": false, "is_binary": false
+        }});
+
+        let shown = render_explore_result("mcp__get_file_content", &json!({"path":"src/lib.rs"}), &result);
+        let value: Value = serde_json::from_str(&shown).unwrap();
+
+        assert!(shown.chars().count() < 4096, "structured result stays bounded: {}", shown.chars().count());
+        assert_eq!(value["path"], "src/lib.rs");
+        assert_eq!(value["source_sha"], "abc123");
+        assert_eq!(value["truncated"], true);
+        assert!(value["next_cursor"].as_str().is_some());
+        assert!(value["end_line"].as_u64().unwrap() < 100);
+    }
+
+    #[test]
     fn a_search_result_is_shown_to_the_model_as_labelled_lines_not_raw_json() {
         let hit = |key: &str, text: &str| json!({"capability_key": "agent-native-sdd", "requirement_key": key, "name": "grant", "distance": 0.13, "requirement_id": "0117f131-6a20-4826-a9cb-c44b6b46bee4", "source_sha": "284c6a6c", "text": text});
         let long = "x".repeat(600);
