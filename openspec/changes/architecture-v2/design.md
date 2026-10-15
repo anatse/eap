@@ -1737,7 +1737,8 @@ design.md) и записываются как `decision_record` на MR, кот�
   `evidence/2.1-output-cap.md`.
 - `ARCHITECTURE.md` §4.13 называет дефолтом «Claude Sonnet 5 / Opus 4.8» и
   `InferenceProvider`, которого нет в коде: целевой документ разошёлся с
-  кодом (нарушение `IMPLEMENTATION_PRINCIPLES.md` §6).
+  кодом (нарушение `IMPLEMENTATION_PRINCIPLES.md` §6). **Исправлено задачей 3.2**
+  (2026-10-15): трейт и дефолтные модели убраны из §4.13 и §5.
 - Стенд не применяет NetworkPolicy (G4): любая сетевая изоляция агентских
   Job'ов на стенде не доказана.
 
