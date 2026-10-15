@@ -1521,7 +1521,7 @@ flowchart LR
 
 | Фаза | Цель | Зависит от | Архитектурные изменения | Шаги миграции | Exit criteria | Риски |
 |---|---|---|---|---|---|---|
-| **Ф0 Границы, SPI, Model Gateway** | Сделать заявленные SPI живыми; убрать ключи из worker'а | — | разделение `metadata` по контекстам; `ModelAdapter` как единственный клиент; `model-gateway` deployable; xtask-линт границ | 1) worker и `model_verify` на `ModelAdapter`; 2) gateway shadow; 3) enforce + отзыв ключа; 4) `output_cap_parameter` на gateway | worker не имеет ключа провайдера (тест: Job без ключа выполняет run через gateway; при обходе gateway — отказ); квота исполняется на gateway (тест с двумя исполнителями, red при отключении резерва) | задержка стрима через gateway; регресс квот при переносе |
+| **Ф0 Границы, SPI, Model Gateway** | Сделать заявленные SPI живыми; убрать ключи из worker'а | — | разделение `metadata` по контекстам; `ModelAdapter` как единственный клиент; `model-gateway` deployable; xtask-линт границ | 1) worker и `model_verify` на `ModelAdapter`; 2) gateway shadow; 3) enforce + отзыв ключа; 4) `output_cap_parameter` на gateway: поле карточки deployment (`max_tokens` / `max_completion_tokens` / `none`) — реализация решения 3 `model-deployment-token-budget` (выбор пользователя 2026-10-15) | worker не имеет ключа провайдера (тест: Job без ключа выполняет run через gateway; при обходе gateway — отказ); квота исполняется на gateway (тест с двумя исполнителями, red при отключении резерва) | задержка стрима через gateway; регресс квот при переносе |
 | **Ф1 EngineeringChange + WorkGraph** | Change — область действия | Ф0 (границы) | `spec_change` → EngineeringChange; WorkPackage с ResourceRef и контрактом; nullable `repo_id` у run/task/context | additive-миграции; новые run'ы заполняют `work_package_id`; MCP-инструменты принимают change/package | один change на 3 репозитория: один граф, пакеты в разных репо, run'ы ссылаются на пакеты; старые run'ы читаются | дубли задач при сведении `agent_task`/`spec_change_task` |
 | **Ф2 Evidence + xDLC** | Переходы только по доказательствам; процесс над change | Ф1; приёмка workbench 5.1 | индекс `evidence`; адаптация производителей; снятие D3; `TransitionRule.requires` | существующие таблицы пишут Evidence; execution ↔ EngineeringChange | вопрос «почему разрешено» отвечает API-запросом на реальном change; `agent.reported` не продвигает стадию (red-тест) | Evidence-дубли с check runs; производительность обхода |
 | **Ф3 AgentRuntime + Registry + Evals** | Runtime заменяем; агенты версионируются и проверяются | Ф0 | `AgentRuntime` SPI; `PlatformLoopRuntime`, `ExternalHarnessRuntime`; AgentDefinition YAML + lifecycle; eval runner | loop из `worker.rs` за SPI без изменения поведения; Rig spike | contract-тест SPI проходит на двух реализациях; новая версия AgentDefinition не попадает в production без `eval.passed` | eval-наборы слишком малы, чтобы различать версии |
@@ -1601,7 +1601,8 @@ ADR оформляются как `decision_record` и как раздел desig
 
 ### Известные дефекты, найденные при анализе (не покрыты тестом)
 
-- **Подтверждено прогоном (spike 2.1, 2026-10-15):** решение 3
+- **Подтверждено прогоном (spike 2.1, 2026-10-15); решено реализовать в
+  Model Gateway в Ф0 (решение пользователя 2026-10-15, вариант B):** решение 3
   `model-deployment-token-budget` (`output_cap_parameter`) не реализовано, и
   задачи на него в `tasks.md` этого change'а нет. Worker отправляет
   допущенный лимит только как `max_tokens` (`apps/agent-controller/src/worker.rs:876`
