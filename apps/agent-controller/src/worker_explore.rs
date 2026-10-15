@@ -298,6 +298,48 @@ fn extract_explore_sources(tool: &str, arguments: &Value, result: &Value) -> Vec
 /// better than ten records with ids, scores and paragraphs.
 const EXPLORE_HIT_SNIPPET_CHARS: usize = 240;
 
+const FILE_RESULT_CONTENT_CHARS: usize = 3 * 1024;
+
+/// Keep file reads structurally bounded before JSON serialization. Preserve immutable source and range metadata.
+fn render_file_result(file: &Value) -> String {
+    let original = file["content"].as_str().unwrap_or_default();
+    let start_line = file["start_line"].as_u64().unwrap_or(1);
+    let total_lines = file["total_lines"].as_u64().unwrap_or(0);
+    let mut selected = String::new();
+    let mut included_lines = 0u64;
+    let mut clipped_for_size = false;
+    for line in original.split_inclusive('\n') {
+        if selected.chars().count().saturating_add(line.chars().count()) > FILE_RESULT_CONTENT_CHARS {
+            clipped_for_size = true;
+            break;
+        }
+        selected.push_str(line);
+        included_lines += 1;
+    }
+    let end_line = if included_lines == 0 { start_line.saturating_sub(1) } else { start_line + included_lines - 1 };
+    let originally_truncated = file["truncated"].as_bool().unwrap_or(false);
+    let truncated = originally_truncated || clipped_for_size;
+    let next_cursor = if clipped_for_size {
+        (end_line + 1).to_string()
+    } else {
+        file["next_cursor"].as_str().unwrap_or_default().to_owned()
+    };
+    let mut output = json!({
+        "path": file["path"],
+        "source_sha": file["source_sha"],
+        "is_binary": file["is_binary"],
+        "content": selected,
+        "start_line": start_line,
+        "end_line": if clipped_for_size { end_line } else { file["end_line"].as_u64().unwrap_or(end_line) },
+        "total_lines": total_lines,
+        "truncated": truncated,
+    });
+    if !next_cursor.is_empty() {
+        output["next_cursor"] = json!(next_cursor);
+    }
+    output.to_string()
+}
+
 /// What the model reads back for one tool call. A search result (`hits` or
 /// `occurrences`) becomes one labelled line per hit -- the same reference the
 /// worker will list as a source, then the first bit of the hit's own text --
@@ -306,6 +348,9 @@ const EXPLORE_HIT_SNIPPET_CHARS: usize = 240;
 /// added to it, and the worker's source list is built from the raw result.
 pub(super) fn render_explore_result(tool: &str, arguments: &Value, result: &Value) -> String {
     let structured = structured_result(result);
+    if structured.get("path").and_then(Value::as_str).is_some() && structured.get("content").and_then(Value::as_str).is_some() {
+        return render_file_result(structured);
+    }
     if let Some(requirement) = structured.get("requirement").filter(|value| value.is_object()) {
         return render_requirement(requirement);
     }
