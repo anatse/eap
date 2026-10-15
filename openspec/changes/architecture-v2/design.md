@@ -729,7 +729,7 @@ pub struct SessionStart {
 
 | Кандидат | Оценка | Рекомендация |
 |---|---|---|
-| **Rig** (`rig-core`) | Зрелее остальных Rust-фреймворков: провайдеры, tools, RAG, vector stores [гипотеза: по состоянию экосистемы на 2026]. Но владеет loop'ом и форматом сообщений; usage, отмена и durable identity вызова — не его модель | EXPERIMENT как одна реализация `AgentRuntime` (AV2-D8 = A); разбор — раздел 9.2a. Типы Rig не выходят за адаптер |
+| **Rig** (`rig-core`) | Зрелее остальных Rust-фреймворков: провайдеры, tools, RAG, vector stores [гипотеза: по состоянию экосистемы на 2026]. Но владеет loop'ом и форматом сообщений; usage, отмена и durable identity вызова — не его модель | Вторая реализация `AgentRuntime` (AV2-D8 = A); условия раздела 9.2a выполнены (spike 2.5, `rig-agent` 0.44.0), реализация и сравнение на eval-наборе — Ф3. Типы Rig не выходят за адаптер |
 | **async-openai** | Типизированный клиент OpenAI. Своя модель ошибок, не видит unknown usage так явно, как свой транспорт | **Не брать.** Свой `openai_compatible.rs` уже лучше подходит; нужно сделать его единственным клиентом (P2) |
 | **agent-harness / harness-rs** | Проверены spike'ом M5 (`managed-agent-execution/design.md:77-95`): process adapter и loop с compaction. Pre-1.0, alpha | Оставить как кандидатов адаптера для `ExternalHarnessRuntime` (process) |
 | **genai, langchain-rust** | Обёртки над провайдерами | Не нужны: провайдеров закрывает gateway |
@@ -797,6 +797,43 @@ streaming, меньше своего кода разбора ответа. Эт�
 выразим явно; (3) история диалога хранится в типах платформы, а не Rig.
 Перевод основного loop'а на Rig — только по итогам сравнения двух реализаций
 на одном eval-наборе (Ф3), не по README.
+
+### Результат spike 2.5 (2026-10-15, `evidence/2.5-rig-runtime.md`)
+
+Исходники Rig прочитаны, три условия проверены прогоном на `rig-core` /
+`rig-agent` 0.44.0 (stub-сервер и реальный Ollama стенда). **Все три выполнены
+с оговорками, поэтому Rig годится как вторая реализация `AgentRuntime` в Ф3.**
+Основной loop остаётся платформенным до сравнения на eval-наборе.
+
+| Условие | Результат | Оговорка |
+|---|---|---|
+| 1. hook до каждого model call с остановкой и сохранением состояния | **да.** `on_completion_call` срабатывает перед каждым вызовом, включая вызов после tool; `Stop` не пускает запрос (1 против 2 в контроле) и отдаёт историю с результатом tool; новый run из этой истории шлёт тот же запрос, что и контроль | пауза приходит как `Cancelled`, паузу и отмену различает флаг платформы; `max_turns` по умолчанию 1 |
+| 2. неизвестный usage явен | **да, покомпонентно.** `Usage` — `Option<u64>` + `is_reported()`; пропавший usage — `None` | **агрегат `PromptResponse.usage` молча занижает** (turn без usage — тождество в `+=`): в ledger только usage из `ModelTurnFinished` / `CompletionCall` |
+| 3. история в типах платформы | **да.** конвертер «OpenAI chat JSON ↔ Rig `Message`» без потерь на четырёх формах, запрос после возобновления из него совпадает с контролем | сериализованный `AgentRun` версионирован (`RUN_FORMAT = 2`) и отвергает чужой формат: в checkpoint платформы писать только сообщения, не `AgentRun` |
+
+**Что изменилось в оценке 9.2a** (там, где текст был гипотезой):
+
+- Пункт 1 («Rig владеет loop'ом»): цикл вынесен в crate `rig-agent`, а
+  `rig-core` — только контракты. Нужная точка есть: hook до каждого вызова. Есть
+  и sans-IO `AgentRun`, где драйвер платформы сам выполняет шаги.
+- Пункт 2 (checkpoint в типах Rig): риск реален для сериализованного `AgentRun`,
+  снимается платформенным форматом сообщений и конвертером.
+- Пункт 3 («usage может молча стать нулём»): неверно покомпонентно, верно для
+  агрегата.
+- Пункт 5 («pre-1.0 churn»): подтверждено косвенно — раскладка crate'ов и
+  нумерация (`rig-agent` 0.41–0.44) отличаются от ожидавшихся.
+- Пункт 4 (мульти-провайдер и RAG избыточны за gateway): не проверялся.
+
+**Форма интеграции `RigRuntime`:** резерв в `on_completion_call`, расчёт в
+`on_model_turn_finished`; падение вызова — резерв без `settle` +
+`run_settled(error)` → unknown (R6); `max_turns` явно; версия `rig-agent`
+фиксируется в attempt. Rig шлёт лимит ответа как `max_tokens`; имя параметра
+нормализует Model Gateway (решение 3, Ф0).
+
+**Не проверено** (в Ф3 перед реализацией): отмена посреди стрима,
+параллельные tool calls, reasoning-контент, hooks вокруг tool, ручное
+драйвение `AgentRun` через `model_response`/`tool_results`, подмена имени
+параметра лимита через `additional_params`, нагрузка.
 
 ### 9.3 Agent Registry и AgentOps
 
@@ -1707,5 +1744,5 @@ ADR оформляются как `decision_record` и как раздел desig
 |---|---|
 | **NEEDED NOW** | Model Gateway (enforce); `ModelAdapter` как единственный клиент; разделение `metadata` по контекстам; EngineeringChange/WorkPackage как область действия; Evidence-индекс поверх существующих источников; снятие D3; `AgentRuntime` с двумя реализациями (platform loop, external harness); группы MCP-инструментов; NetworkPolicy на стенде |
 | **DESIGN NOW / IMPLEMENT LATER** | Context Compiler v2; Engineering Knowledge Graph в Postgres; Knowledge Supply Chain и DMZ; workstation runner; GPU pool; подпись Evidence; episodic memory; RemoteRuntime |
-| **EXPERIMENT** | Rig как `AgentRuntime` (условия — раздел 9.2a); приёмочный прогон mistral.rs (раздел 10.3); фильтрованный recall pgvector на реальном корпусе; tree-sitter chunking; replay исторических changes как eval-набор; in-toto совместимость |
+| **EXPERIMENT** | Rig как вторая `AgentRuntime`: условия выполнены (spike 2.5), реализация и eval-сравнение — Ф3; приёмочный прогон mistral.rs (раздел 10.3); фильтрованный recall pgvector на реальном корпусе; tree-sitter chunking; replay исторических changes как eval-набор; in-toto совместимость |
 | **DO NOT BUILD YET** | multi-agent чат и A2A (триггер: WorkGraph с ≥2 параллельными пакетами работает надёжно по Evidence); отдельная vector DB (триггер раздела 12); графовая БД (триггер раздела 12); ML training, Burn, Linfa (триггер: появилась задача обучения, которую нельзя решить промптом/выбором модели); сложный model routing (триггер: >3 классов моделей с разной стоимостью и измеренная экономия); автономные production-изменения (триггер: только с отдельным xDLC с human approval и runtime evidence, вне v2); in-house pipeline engine; Memvid |
