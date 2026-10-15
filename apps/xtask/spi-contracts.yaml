@@ -1,0 +1,23 @@
+# Public traits of the contract crates and who implements them (REQ-WSB-002).
+# Checked by `cargo run -p xtask -- lint-spi`.
+#
+# Every public trait of a crate in `contract_crates` MUST have an `impl` outside
+# `#[cfg(test)]`, or an entry under `exceptions` that names the phase which owns the
+# missing implementation (`owner_phase`, written `Ф<number>`) and the reason. An entry
+# without an owner phase is refused. An entry for a trait that does not exist, or that
+# already has an implementation, is refused too: the list only shrinks.
+contract_crates:
+  - adapter-contracts
+
+exceptions:
+  AgentHarnessAdapter:
+    owner_phase: "Ф3"
+    reason: >-
+      No harness is wired through this trait yet; the agent loop runs in the worker.
+      It becomes `AgentRuntime` with its first two implementations in phase 3
+      (architecture-v2, ADR-V2-004).
+  ObservabilityAdapter:
+    owner_phase: "Ф2"
+    reason: >-
+      Only a test double implements it. Phase 2 decides whether to implement or delete
+      it, once Evidence `runtime.verified` names a consumer (architecture-v2, ADR-V2-004).
