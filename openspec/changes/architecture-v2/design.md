@@ -540,7 +540,7 @@ erDiagram
 |---|---|---|
 | EngineeringChange | `spec_change` | расширить: Goal, область, статус; `spec_change` остаётся спецификационным представлением |
 | RepositoryChange | `repository_change` | без изменений |
-| WorkPackage | `agent_task` (+ `spec_change_task`) | `repo_id` → nullable; добавить `work_package_id`, `resource_bindings`, `contract`; свести дубли |
+| WorkPackage | `agent_task` (+ `spec_change_task` как определение) | `repo_id` → `ResourceRef`; добавить `work_package_id`, `resource_bindings`, `contract`; убрать дублирования состояния (раздел 7.5) |
 | WorkGraph | `agent_task_dependency`, `spec_execution_plan` | ввести версию графа; рёбра остаются |
 | LifecycleInstance | `product_process_execution` | `repo_id` → область EngineeringChange; посещения без изменений |
 | AgentSession | `agent_run` | `repo_id` → nullable, обязательный `work_package_id` для новых run'ов |
@@ -549,6 +549,68 @@ erDiagram
 | AgentDefinition | catalog `Profile` | добавить lifecycle-статус и eval gate |
 
 ---
+
+### 7.5 Инвентаризация пересечений (spike 2.4, 2026-10-15)
+
+Вопрос: являются ли `spec_change_task`, `agent_task`, `managed_job_intent` и
+`product_process_phase_invocation` дублями или уровнями одной модели. Сравнение
+сделано по инвариантам (ключи, уникальности, состояния) и путям записи, а не
+по названиям. База `master` `4015298e5`. Все факты — **[код]**; поведение
+не проверялось прогоном. Подробности со ссылками —
+`evidence/2.4-task-entities.md`.
+
+**Вывод: это четыре уровня одной модели, не дубли.** Каждая сущность защищает
+свой инвариант, и у каждой свой единственный путь записи. Но есть три реальных
+дублирования состояния и одна находка, важная для Ф1.
+
+| Сущность | Что это | Инвариант | Кто пишет | Уровень v2 |
+|---|---|---|---|---|
+| `spec_change_task` | проекция строки `tasks.md` из Git | `(spec_change_id, number)`, `done` = чекбокс в Git | только импорт спеки (`crates/spec/src/store.rs`, reconcile на push) | **определение** WorkPackage в версии WorkGraph |
+| `agent_task` | claimable единица работы в одном репозитории | одна задача на пару `(spec_change_task_id, repository_change_id)`; атомарный claim; DAG через `agent_task_dependency`; виды `manual` / `review_follow_up` / `rework` | adopt, `create_task`, review follow-up, rework, фазы процесса | **WorkPackage** (исполняемый экземпляр) |
+| `managed_job_intent` | резерв одной попытки managed Job для задачи | `UNIQUE(repo_id, dedup_key)`, `UNIQUE(operation_key)`; `attempt`; lease; `waiting_budget`; pin профиля | только `apps/server/src/managed_job_intents.rs` (reserve от controller'а) | **Execution** на цели «managed k8s Job» |
+| `product_process_phase_invocation` | шаг процесса: стадия × посещение × фаза × попытка | `UNIQUE(execution_id, stage_id, visit_number, phase, phase_order, attempt_number)`; 1:1 с `agent_task` и с `agent_run` | только `crates/spec/src/store.rs` (старт и повтор стадии) | **шаг LifecycleInstance**, делегирующий работу WorkPackage |
+
+**Три дублирования состояния:**
+
+1. **Статус шага процесса зеркалит статус задачи триггером.**
+   `product_process_phase_on_task_write` (`db/changelogs/0204`) переписывает
+   `phase_invocation.status` при каждой смене `agent_task.status`. Вторая
+   копия одного факта держится триггером в БД, а не моделью. v2: статус шага
+   **выводится** из WorkPackage и Evidence, а не хранится.
+2. **Порядок фаз записан дважды.** Старт стадии создаёт и `phase_order` у
+   invocation, и рёбра `agent_task_dependency` между задачами фаз
+   (`crates/spec/src/store.rs`, около строки 1040). Источник порядка — один
+   (WorkGraph), второй — производный.
+3. **Завершение — две правды.** `spec_change_task.done` (чекбокс в Git) и
+   `agent_task.status`. Синхронизация односторонняя и только в момент adopt:
+   отмеченная в Git строка закрывает открытую задачу
+   (`crates/metadata/src/agent_task.rs`, `adopt`), а `complete_task` чекбокс
+   не ставит. Расхождение видно в verdict'ах spec-reading-view. v2: Git
+   хранит определение, завершение — факт WorkPackage и Evidence; чекбокс —
+   представление, а не второй источник.
+
+**Находка для Ф1: adopt копирует все строки change'а в каждый репозиторий.**
+`adopt(spec_change_id, repository_change_id, …)` вставляет `agent_task` для
+**каждой** строки `spec_change_task` этого change'а, без фильтра по
+репозиторию (`crates/metadata/src/agent_task.rs`, `adopt`; вызов —
+`crates/agentgw/src/tools/spec_change.rs:505`). Для change'а на N
+репозиториев adopt в каждом из них даёт N копий каждой задачи, включая чужие
+этому репозиторию. Это прямое следствие P1: у строки `tasks.md` нет
+привязки к ресурсу. Не проверено прогоном, ограничивает ли это вызывающая
+сторона (например, `scope.yaml` или `spec_execution_plan`). Ф1 решает это
+привязкой WorkPackage к `ResourceRef`.
+
+**Следствия для Ф1 (уточнение раздела 7.4):**
+
+- `agent_task` не заменяется, а становится WorkPackage: `repo_id` →
+  `ResourceRef`, полиморфизм видов (`task_kind`) сохраняется.
+- `spec_change_task` остаётся проекцией Git и становится определением пакета
+  в версии WorkGraph, с привязкой к ресурсу.
+- `managed_job_intent` остаётся как Execution одной цели; `ExecutionProvider`
+  (раздел 13) обобщает его на другие цели.
+- `product_process_phase_invocation` остаётся шагом процесса, но статус
+  перестаёт храниться отдельно (дублирование 1), а порядок берётся из WorkGraph
+  (дублирование 2).
 
 ## 8. Control Plane
 
