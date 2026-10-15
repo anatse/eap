@@ -1,9 +1,10 @@
 # Architecture v2: от Git-centric agent platform к Enterprise Agentic Engineering Platform
 
-Статус: **предложение для ревью**. Ни одно решение ниже не принято. Решения,
-которые принимает пользователь, собраны в разделе 27 как вопросы с вариантами
-и рекомендацией (`AV2-D1…D12`). Документ — направление и план трансформации;
-нормативные требования появятся в отдельных change'ах каждой фазы.
+Статус: **направление принято пользователем 2026-10-15** (решения
+`AV2-D1…D12` — раздел 27). Документ — направление и план трансформации;
+нормативные требования появятся в отдельных change'ах каждой фазы. Принятое
+направление не означает принятых требований: каждая фаза проходит свой
+proposal, ревью и adoption.
 
 Базовая точка анализа: ветка `master` на коммите `898bb0349` (2026-10-15).
 Метки достоверности: **[код]** — прочитано в коде с ссылкой `path:line`;
@@ -334,7 +335,6 @@ C4Context
   System_Ext(models, "Model endpoints", "Локальные (vLLM, mistral.rs, llama.cpp) и одобренные облачные")
   System_Ext(cicd, "CI/CD and deploy", "Jenkins, ArgoCD")
   System_Ext(stands, "Стенды и runtime", "Dev, ИФТ, НТ; логи и метрики")
-  System_Ext(extgit, "Внешние Git-хостинги", "GitLab, Bitbucket (опционально, AV2-D3)")
   System_Ext(dmz, "Knowledge acquisition zone", "DMZ: зеркалирование внешней документации")
   Rel(eng, platform, "Web / CLI / harness")
   Rel(harness, platform, "MCP + REST под agent identity")
@@ -342,7 +342,6 @@ C4Context
   Rel(platform, models, "только через Model Gateway")
   Rel(platform, cicd, "webhooks, check runs, deployment adapter")
   Rel(platform, stands, "deploy, observability adapter")
-  Rel(platform, extgit, "RepositoryProvider adapter")
   Rel(dmz, platform, "подписанные Knowledge Artifacts")
   Rel(owner, platform, "approvals")
   Rel(admin, platform, "администрирование")
@@ -654,7 +653,7 @@ pub struct SessionStart {
 
 | Кандидат | Оценка | Рекомендация |
 |---|---|---|
-| **Rig** (`rig-core`) | Зрелее остальных Rust-фреймворков: провайдеры, tools, RAG, vector stores [гипотеза: по состоянию экосистемы на 2026]. Но владеет loop'ом и форматом сообщений; usage, отмена и durable identity вызова — не его модель | EXPERIMENT как одна реализация `AgentRuntime`. Типы Rig не выходят за адаптер |
+| **Rig** (`rig-core`) | Зрелее остальных Rust-фреймворков: провайдеры, tools, RAG, vector stores [гипотеза: по состоянию экосистемы на 2026]. Но владеет loop'ом и форматом сообщений; usage, отмена и durable identity вызова — не его модель | EXPERIMENT как одна реализация `AgentRuntime` (AV2-D8 = A); разбор — раздел 9.2a. Типы Rig не выходят за адаптер |
 | **async-openai** | Типизированный клиент OpenAI. Своя модель ошибок, не видит unknown usage так явно, как свой транспорт | **Не брать.** Свой `openai_compatible.rs` уже лучше подходит; нужно сделать его единственным клиентом (P2) |
 | **agent-harness / harness-rs** | Проверены spike'ом M5 (`managed-agent-execution/design.md:77-95`): process adapter и loop с compaction. Pre-1.0, alpha | Оставить как кандидатов адаптера для `ExternalHarnessRuntime` (process) |
 | **genai, langchain-rust** | Обёртки над провайдерами | Не нужны: провайдеров закрывает gateway |
@@ -663,6 +662,65 @@ pub struct SessionStart {
 checkpoint, journal, action budget и бюджетом токенов. Перевод этих свойств
 на Rig — работа без новой ценности, пока spike не покажет выигрыш в качестве
 или стоимости сопровождения.
+
+### 9.2a Почему не переходить на Rig сразу (AV2-D8, принято 2026-10-15)
+
+Пользователь спросил, что мешает перейти на Rig сразу, и после разбора
+выбрал вариант A. Аргументы записаны здесь, чтобы решение не пересматривалось
+без нового факта.
+
+**Достоверность.** Исходники Rig при анализе не открывались: в
+`~/.cargo/registry` их нет. Утверждения об API Rig ниже — **[гипотеза]** по
+памяти. Утверждения о нашем коде — **[код]**. Spike из `tasks.md` (2.5)
+заменяет гипотезы фактами.
+
+**Что переносится.** Наш loop — это не «цикл вокруг вызова модели», а
+≈9 тыс. строк `apps/agent-controller/src/worker*.rs`. Только в `worker.rs`
+≈200 обращений к checkpoint, journal, admission, резерву бюджета, ожиданию
+лимита и action budget [код]. Эти свойства прошли живые прогоны и закрыли
+реальные дефекты: MLC 6.1 (хеш checkpoint, пауза для новых intent'ов),
+задачи ACI, R6/R7 бюджета. Переход сразу означает переписать их поверх
+чужого loop'а и заново доказать каждое, с red-тестом на каждое
+(`IMPLEMENTATION_PRINCIPLES.md` §4).
+
+**Пять точек конфликта:**
+
+1. **Владение loop'ом.** Rig сам ведёт цикл «модель → tools → модель»
+   (`multi_turn`) [гипотеза]. Платформе нужно встать перед **каждым**
+   вызовом модели: атомарный резерв токенов (R1), durable identity запроса
+   до outbound HTTP (R6), проверка pause/cancel execution (workbench D5/D7),
+   action budget. Если hooks Rig не позволяют остановить цикл в этой точке с
+   сохранением состояния, loop остаётся нашим, а Rig вырождается в клиента
+   провайдера — то, что gateway и так даёт.
+2. **Переносимое состояние.** Continuity (REQ-AWC) продолжает работу в
+   **новом** Job из checkpoint. Если история хранится в типах сообщений Rig,
+   сохранённые checkpoint'ы привязываются к сериализации Rig, и обновление
+   crate ломает resume старых run'ов. Это ровно отвергнутый вариант A решения
+   M5 (`openspec/changes/managed-agent-execution/design.md:53-62`):
+   «поведение continuity начинает зависеть от native session конкретного
+   harness».
+3. **Usage.** У нас неизвестный usage — отдельное состояние, которое держит
+   бюджет (R6, решение 2 `model-deployment-token-budget`). Если usage в Rig —
+   числа с умолчанием 0 [гипотеза], неизвестный расход тихо станет нулём.
+   Это прямое нарушение принятого контракта.
+4. **Клиент провайдера.** После Ф0 все model calls идут в gateway по
+   OpenAI-compatible протоколу. Главная ценность Rig — много провайдеров —
+   не нужна. Его RAG и vector stores обходят Context Compiler и ACL внутри
+   retrieval: их пришлось бы запретить.
+5. **Зрелость.** Rig — pre-1.0, breaking changes между минорными версиями
+   [гипотеза]. Каждое обновление трогает самый критичный путь: исполнение
+   агента и сохранённое состояние.
+
+**Что Rig дал бы реально:** типизированные tools, extractors, готовый
+streaming, меньше своего кода разбора ответа. Это полезно, но переносится
+точечно и не требует отдавать loop.
+
+**Условие пересмотра.** Rig становится второй реализацией `AgentRuntime`,
+если spike подтверждает все три пункта: (1) hooks до каждого model call с
+возможностью остановить цикл и сохранить состояние; (2) неизвестный usage
+выразим явно; (3) история диалога хранится в типах платформы, а не Rig.
+Перевод основного loop'а на Rig — только по итогам сравнения двух реализаций
+на одном eval-наборе (Ф3), не по README.
 
 ### 9.3 Agent Registry и AgentOps
 
@@ -781,8 +839,8 @@ flowchart LR
 
 | Кандидат | Роль | Решение |
 |---|---|---|
-| vLLM / TGI (не Rust) | production-сервинг локальных LLM на GPU, OpenAI-compatible | **EXPERIMENT** первым: де-факто стандарт GPU-сервинга [гипотеза]. Gateway говорит с ним как с любым OpenAI-compatible endpoint'ом |
-| **mistral.rs** | Rust-сервинг LLM, OpenAI-compatible server, квантизация | EXPERIMENT рядом с vLLM: сравнить throughput/latency на одном GPU и одной модели. Rust не даёт преимущества, если сервинг — отдельный процесс за HTTP |
+| vLLM / TGI (не Rust) | production-сервинг локальных LLM на GPU, OpenAI-compatible | **Fallback** для mistral.rs, если приёмочный прогон не пройден. Gateway говорит с ним как с любым OpenAI-compatible endpoint'ом |
+| **mistral.rs** | Rust-сервинг LLM, OpenAI-compatible server, квантизация | **Выбран (AV2-D11 = B, 2026-10-15) с приёмочным условием** — см. ниже. Fallback — vLLM за тем же gateway |
 | llama.cpp server | CPU/малые GPU, GGUF | EXPERIMENT для CPU-контуров без GPU |
 | **Candle** | встроенный инференс в Rust-процессе | Только если появится задача встроенного малого инференса (reranker в процессе). Сейчас эмбеддинги закрыты `ort` + `fastembed` |
 | `ort` + `fastembed` (в стеке) | эмбеддинги E5 | KEEP, но вынести из control-plane в knowledge-workers (P6) |
@@ -792,6 +850,21 @@ flowchart LR
 **Принцип: Rust is the platform language, not the vendor-selection policy.**
 Gateway и всё вокруг него — Rust. Сервинг моделей — лучший доступный
 OpenAI-compatible сервер для данной аппаратуры.
+
+**Приёмочное условие mistral.rs (AV2-D11).** Gateway отделяет сервинг от
+домена, поэтому выбор обратим: замена сервера не трогает платформу. Довод
+«Rust» сам по себе ничего не даёт: сервинг — отдельный процесс за HTTP.
+Выбор подтверждается прогоном на целевом железе и целевой модели до того,
+как контур на него опирается:
+
+1. tool calls в стриме разбираются надёжно на целевой модели (для
+   Qwen-coder — частое слабое место);
+2. usage приходит в стриме (иначе запрос уходит в unknown по R6);
+3. N параллельных агентских сессий держат приемлемые TTFT и throughput
+   (continuous batching / PagedAttention [гипотеза о поддержке]).
+
+Не пройден хотя бы один пункт — fallback на vLLM за тем же gateway, без
+изменения платформы.
 
 ---
 
@@ -1216,7 +1289,7 @@ evidence, model ledger. Они уже append-only. Остальное — обы
 | Агент ↔ агент | A2A | **DO NOT BUILD YET**: взаимодействие идёт через WorkGraph и артефакты, не через диалог агентов |
 | Control plane ↔ orchestrator | существующие REST/MCP (M1-B) | KEEP |
 | Control plane ↔ CI/CD | webhooks + check runs + DeploymentAdapter | KEEP |
-| Control plane ↔ внешние Git-хостинги | `RepositoryProvider` SPI (переработка мёртвого `GitProviderAdapter`) | зависит от AV2-D3 |
+| Control plane ↔ внешние Git-хостинги | нет: AV2-D3 = B, `GitProviderAdapter` удаляется | вне v2 |
 | Control plane ↔ observability стендов | `ObservabilityAdapter` (1 реализация) | KEEP |
 | Внутренние события | Kafka protocol + outbox | KEEP; добавить события раздела 29 |
 | Внешние MCP-серверы (Context7 и др.) | через agentgw-прокси | DESIGN NOW |
@@ -1340,7 +1413,7 @@ Context Fabric.
 | MCP | rmcp | KEEP | в стеке |
 | Model transport | собственный `openai_compatible.rs` | REFACTOR → единственный клиент | P2 |
 | Agent runtime | свой loop | KEEP за SPI; Rig — EXPERIMENT | раздел 9 |
-| Локальный сервинг LLM | vLLM / mistral.rs / llama.cpp | EXPERIMENT | раздел 10 |
+| Локальный сервинг LLM | mistral.rs (fallback vLLM; llama.cpp для CPU) | ВЫБРАН с приёмочным условием | раздел 10.3, AV2-D11 |
 | Эмбеддинги | ort + fastembed | KEEP, перенести в workers | P6 |
 | Lexical search | tantivy | KEEP | в стеке |
 | Vector DB | pgvector → Qdrant по триггеру | DO NOT BUILD YET | раздел 12 |
@@ -1367,7 +1440,7 @@ Context Fabric.
 | Worker'овский OpenAI-клиент (`worker.rs`, `model_verify.rs`) | **REPLACE** | одним `ModelAdapter` (`openai_compatible.rs`), а затем gateway |
 | Прямая выдача ключа модели worker'у | **REPLACE** | session token к gateway |
 | `AgentHarnessAdapter` (0 реализаций) | **REFACTOR** | в `AgentRuntime` с первой реализацией |
-| `GitProviderAdapter` (0 реализаций) | **REMOVE или REFACTOR** | по AV2-D3: удалить, если внешних Git-хостингов не будет; иначе `RepositoryProvider` с первой реализацией |
+| `GitProviderAdapter` (0 реализаций) | **REMOVE** | AV2-D3 = B: внешние Git-хостинги вне v2; вернуться отдельным решением при первом заказчике с внешним хостингом |
 | `InferenceProvider` в `ARCHITECTURE.md` (0 реализаций) | **REMOVE** | заменяется клиентом gateway |
 | Storage (`crates/metadata` одним crate'ом) | **KEEP BUT REFACTOR** | разделить по bounded context; одна БД остаётся |
 | Model catalog, quota ledger, breaker | **KEEP** | исполняется на gateway |
@@ -1411,8 +1484,8 @@ Strangler внутри одного кода, без rewrite:
 **Отношение к текущему MVP.** Открытые задачи `ai-product-lifecycle-workbench`
 (3.1–5.1) и `durable-validation-runtime` — критический путь MVP. v2 не должен
 их остановить. Фаза 0 и Model Gateway не пересекаются с ними по коду
-настолько, чтобы мешать. Снятие D3 (фаза 2) — после приёмки 5.1. Решение
-о порядке — AV2-D7.
+настолько, чтобы мешать. Снятие D3 (фаза 2) — после приёмки 5.1. Порядок
+принят решением AV2-D7 = A.
 
 ---
 
@@ -1489,7 +1562,7 @@ flowchart LR
 | ADR-V2-013 | Trust zones и сетевая модель; NetworkPolicy обязательна | Ф0/Ф6 |
 | ADR-V2-014 | Agent identity: token exchange, неизменяемый CapabilitySet, ABAC | Ф1 |
 | ADR-V2-015 | Knowledge Artifact и DMZ acquisition | Ф7 |
-| ADR-V2-016 | Внешние Git-хостинги как RepositoryProvider (по AV2-D3) | Ф1 или никогда |
+| ADR-V2-016 | Внешние Git-хостинги вне v2; удаление `GitProviderAdapter` (AV2-D3 = B) | Ф0 |
 | ADR-V2-017 | Удаление in-house Pipeline Engine из целевой архитектуры | Ф0 |
 
 ADR оформляются как `decision_record` и как раздел design.md change'а своей
@@ -1497,71 +1570,27 @@ ADR оформляются как `decision_record` и как раздел desig
 
 ---
 
-## 27. Open Questions
+## 27. Решения пользователя
 
-Решения пользователя. Пока решение открыто, зависящая фаза не стартует.
+Все двенадцать решений приняты пользователем 2026-10-15. AV2-D8 принят после
+отдельного разбора (раздел 9.2a), AV2-D11 — вариант пользователя с
+приёмочным условием (раздел 10.3). Остальные — по рекомендации. Изменение
+любого решения требует нового факта и явного design-ревью.
 
-**AV2-D1. Вердикт по гипотезе.**
-- A: принять «подтверждено с поправкой»: центр — EngineeringChange; Git —
-  source of truth и ресурс. **Рекомендация.**
-- B: отвергнуть: Git остаётся корнем, change живёт внутри System.
-- C: радикально: Git hosting выносится из платформы, остаётся только
-  control plane над внешними хостингами.
-
-**AV2-D2. EngineeringChange — эволюция `spec_change` или новая сущность.**
-- A: эволюция (переименование + расширение, один источник). **Рекомендация:**
-  нет двух понятий change'а.
-- B: новая сущность над `spec_change`. Чище семантически, но два понятия
-  change'а и синхронизация.
-
-**AV2-D3. Должна ли платформа работать с репозиториями во внешних хостингах
-(GitLab, Bitbucket)?**
-- A: да, через `RepositoryProvider`; свой Git hosting — одна из реализаций.
-  Это расширяет рынок, но удваивает интеграционную поверхность.
-- B: нет, только собственный хостинг (+ существующие mirror'ы); удалить
-  `GitProviderAdapter`. **Рекомендация для v2:** B сейчас, A — отдельным
-  решением, когда появится первый заказчик с внешним хостингом.
-
-**AV2-D4. Model Gateway обязателен для всех managed-вызовов (enforce), или
-допускается прямой вызов по настройке deployment'а?**
-- A: обязателен; прямой вызов невозможен. **Рекомендация** для закрытого контура.
-- B: настройка per-deployment (gateway / direct) на переходный период.
-
-**AV2-D5. Хранилища знаний.**
-- A: Postgres/pgvector + tantivy до измеренного предела; Qdrant/LanceDB/HelixDB
-  — по триггерам. **Рекомендация.**
-- B: Qdrant сразу как shared retrieval store.
-
-**AV2-D6. xDLC engine.**
-- A: эволюция product_process. **Рекомендация.**
-- B: Temporal / Restate.
-
-**AV2-D7. Порядок относительно MVP.**
-- A: Ф0 параллельно с закрытием MVP; Ф1–Ф2 после приёмки workbench 5.1.
-  **Рекомендация.**
-- B: остановить MVP и перейти на v2.
-- C: v2 после полного MVP (включая `spec-driven-acceptance-execution`).
-
-**AV2-D8. Agent runtime.**
-- A: свой loop за SPI первым; Rig — spike. **Рекомендация.**
-- B: перевести loop на Rig сразу.
-
-**AV2-D9. Где живёт Engineering Knowledge Graph.**
-- A: Postgres (узлы/рёбра + рекурсивные CTE). **Рекомендация.**
-- B: HelixDB / Apache AGE сразу.
-
-**AV2-D10. Подпись Evidence.**
-- A: формат in-toto сейчас, подпись в Ф6+. **Рекомендация.**
-- B: подпись с первого дня (Sigstore / собственный ключ в Vault).
-
-**AV2-D11. Локальный сервинг моделей для закрытого контура.**
-- A: бенчмарк vLLM vs mistral.rs vs llama.cpp на целевом железе, затем
-  выбор. **Рекомендация.**
-- B: сразу mistral.rs как Rust-решение.
-
-**AV2-D12. Workstation как execution target.**
-- A: DESIGN NOW / IMPLEMENT LATER (Ф6), pull-модель. **Рекомендация.**
-- B: не делать: workstation только как BYOH-клиент MCP, без scheduler'а.
+| № | Решение | Принято | Следствие |
+|---|---|---|---|
+| **AV2-D1** | Вердикт по гипотезе | **A**: подтверждено с поправкой — центр EngineeringChange, Git — source of truth и ресурс | основа всех фаз |
+| **AV2-D2** | EngineeringChange | **A**: эволюция `spec_change`, одно понятие change'а | Ф1 расширяет `spec_change` |
+| **AV2-D3** | Внешние Git-хостинги | **B**: только собственный хостинг (+ mirror'ы); `GitProviderAdapter` удаляется | вернуться отдельным решением при первом заказчике |
+| **AV2-D4** | Model Gateway | **A**: обязателен для всех managed-вызовов, прямой вызов невозможен | Ф0: enforce после shadow, отзыв ключей у worker'а |
+| **AV2-D5** | Хранилища знаний | **A**: Postgres/pgvector + tantivy до измеренного предела | Qdrant/LanceDB/HelixDB — по триггерам раздела 12 |
+| **AV2-D6** | xDLC engine | **A**: эволюция product_process | Temporal — по триггеру раздела 14 |
+| **AV2-D7** | Порядок относительно MVP | **A**: Ф0 параллельно с закрытием MVP; Ф1–Ф2 после приёмки workbench 5.1 | MVP-путь не останавливается |
+| **AV2-D8** | Agent runtime | **A**: свой loop за `AgentRuntime` первым; Rig — spike с тремя условиями | раздел 9.2a |
+| **AV2-D9** | Engineering Knowledge Graph | **A**: Postgres (узлы/рёбра + рекурсивные CTE) | — |
+| **AV2-D10** | Подпись Evidence | **A**: формат in-toto сейчас, подпись в Ф6+ | — |
+| **AV2-D11** | Локальный сервинг | **B**: mistral.rs, с приёмочным прогоном; fallback vLLM | раздел 10.3 |
+| **AV2-D12** | Workstation как execution target | **A**: DESIGN NOW / IMPLEMENT LATER (Ф6), pull-модель | — |
 
 ### Известные дефекты, найденные при анализе (не покрыты тестом)
 
@@ -1584,6 +1613,6 @@ ADR оформляются как `decision_record` и как раздел desig
 | Категория | Что |
 |---|---|
 | **NEEDED NOW** | Model Gateway (enforce); `ModelAdapter` как единственный клиент; разделение `metadata` по контекстам; EngineeringChange/WorkPackage как область действия; Evidence-индекс поверх существующих источников; снятие D3; `AgentRuntime` с двумя реализациями (platform loop, external harness); группы MCP-инструментов; NetworkPolicy на стенде |
-| **DESIGN NOW / IMPLEMENT LATER** | Context Compiler v2; Engineering Knowledge Graph в Postgres; Knowledge Supply Chain и DMZ; workstation runner; GPU pool; подпись Evidence; episodic memory; RemoteRuntime; RepositoryProvider (если AV2-D3=A) |
-| **EXPERIMENT** | Rig как `AgentRuntime`; vLLM vs mistral.rs vs llama.cpp; фильтрованный recall pgvector на реальном корпусе; Keycloak token exchange; tree-sitter chunking; replay исторических changes как eval-набор; in-toto совместимость |
+| **DESIGN NOW / IMPLEMENT LATER** | Context Compiler v2; Engineering Knowledge Graph в Postgres; Knowledge Supply Chain и DMZ; workstation runner; GPU pool; подпись Evidence; episodic memory; RemoteRuntime |
+| **EXPERIMENT** | Rig как `AgentRuntime` (условия — раздел 9.2a); приёмочный прогон mistral.rs (раздел 10.3); фильтрованный recall pgvector на реальном корпусе; Keycloak token exchange; tree-sitter chunking; replay исторических changes как eval-набор; in-toto совместимость |
 | **DO NOT BUILD YET** | multi-agent чат и A2A (триггер: WorkGraph с ≥2 параллельными пакетами работает надёжно по Evidence); отдельная vector DB (триггер раздела 12); графовая БД (триггер раздела 12); ML training, Burn, Linfa (триггер: появилась задача обучения, которую нельзя решить промптом/выбором модели); сложный model routing (триггер: >3 классов моделей с разной стоимостью и измеренная экономия); автономные production-изменения (триггер: только с отдельным xDLC с human approval и runtime evidence, вне v2); in-house pipeline engine; Memvid |
