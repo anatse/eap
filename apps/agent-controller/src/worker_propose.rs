@@ -23,6 +23,8 @@ struct ProposeCheckpoint {
     challenged: bool,
     last_request_key: Option<String>,
     published_proposal: Option<Value>,
+    #[serde(default)]
+    no_progress: NoProgressFingerprint,
 }
 
 fn restore_propose_checkpoint(context: &Value) -> Result<Option<ProposeCheckpoint>> {
@@ -66,6 +68,7 @@ fn new_propose_checkpoint(context: &Value, system_prompt: String, user_prompt: S
         challenged: false,
         last_request_key: None,
         published_proposal: None,
+        no_progress: NoProgressFingerprint::default(),
     })
 }
 
@@ -308,6 +311,7 @@ impl Worker {
                 let tool_started = std::time::Instant::now();
                 let allowed = propose_mcp_tool_allowed(&call.name) && offered.contains(&call.name);
                 let mut terminal_submission = None;
+                let mut stopped_for_no_progress = None;
                 let content = if allowed && call.name == "mcp__request_proposal_input" && !checkpoint.challenged {
                     checkpoint.challenged = true;
                     let request = context["messages"].as_array().into_iter().flatten().find_map(|m| m["text"].as_str()).unwrap_or("");
@@ -379,6 +383,8 @@ impl Worker {
                                         self.emit(HarnessEvent::Finished { outcome: "needs_input".into() });
                                         return Ok(());
                                     } else if structured.is_object() {
+                                        stopped_for_no_progress = checkpoint.no_progress.observe("propose", &call.name, &arguments, &structured)
+                                            .map(|fingerprint| (fingerprint, checkpoint.no_progress.repeats));
                                         truncate_chars(&super::explore::render_explore_result(&call.name, &arguments, &value), PROPOSE_MAX_TOOL_OUTPUT_CHARS)
                                     } else {
                                         truncate_chars(&value.to_string(), PROPOSE_MAX_TOOL_OUTPUT_CHARS)
@@ -399,6 +405,13 @@ impl Worker {
                     };
                     self.report_propose_terminal("completed", summary, outcome).await?;
                     self.emit(HarnessEvent::Finished { outcome: outcome.into() });
+                    return Ok(());
+                }
+                if let Some((fingerprint, repeated_calls)) = stopped_for_no_progress {
+                    self.emit(HarnessEvent::NoProgress { stage: "propose".into(), tool: call.name, fingerprint, repeated_calls });
+                    self.checkpoint_propose(&checkpoint, "proposal_no_progress").await?;
+                    self.report_propose_terminal("failed", "proposal stopped after repeated read-only observations", "no_progress").await?;
+                    self.emit(HarnessEvent::Finished { outcome: "no_progress".into() });
                     return Ok(());
                 }
                 if terminal_submission == Some("proposal_invalid") {
@@ -722,6 +735,19 @@ mod tests {
         assert_eq!((end["status"].as_str(), end["outcome"].as_str()), (Some("completed"), Some("proposal_created")));
         assert_eq!((end["input_tokens"].as_i64(), end["output_tokens"].as_i64(), end["usage_source"].as_str()), (Some(360), Some(90), Some("model-endpoint")), "three rounds of 120 and 30: {end}");
         assert!(events.iter().any(|e| e["event"] == "propose_submission" && e["outcome"] == "created" && e["merge_request_id"] == "mr-7"));
+    }
+
+    #[tokio::test]
+    async fn a_proposal_stops_after_repeating_the_same_read_only_observation() {
+        let (mcp, calls) = platform(vec![]).await;
+        let read = Err(("mcp__get_file_content", json!({"repo_id": "repo-1", "path": "seed.txt"})));
+        let (model, requests) = scripted_model(vec![read.clone(), read.clone(), read], Some((10, 2))).await;
+        let (result, events) = run(config(model, mcp)).await;
+
+        assert!(result.is_ok(), "no-progress is a terminal worker outcome: {result:?}");
+        assert_eq!(requests.lock().unwrap().len(), 3, "worker must stop before a fourth model POST");
+        assert!(events.iter().any(|event| event["event"] == "no_progress" && event["stage"] == "propose"));
+        assert_eq!(terminal(&calls).expect("terminal run report")["outcome"], "no_progress");
     }
 
     /// Live run 2026-10-15: a review follow-up's `submit_proposal` answered `updated` (the revision
