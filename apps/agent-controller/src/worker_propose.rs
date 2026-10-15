@@ -47,6 +47,14 @@ fn restore_propose_checkpoint(context: &Value) -> Result<Option<ProposeCheckpoin
     Ok(Some(state))
 }
 
+fn published_proposal_outcome(proposal: &Value) -> &'static str {
+    if proposal["outcome"].as_str() == Some("updated") {
+        "proposal_updated"
+    } else {
+        "proposal_created"
+    }
+}
+
 fn new_propose_checkpoint(context: &Value, system_prompt: String, user_prompt: String) -> Result<ProposeCheckpoint> {
     Ok(ProposeCheckpoint {
         version: PROPOSE_CHECKPOINT_VERSION,
@@ -201,8 +209,14 @@ impl Worker {
             .clone();
         let session_id = context["session_id"].as_str().context("the proposal context names no session")?.to_owned();
         if context["published_proposal"].is_object() {
-            self.report_propose_terminal("completed", "the proposal was already published for this conversation", "proposal_created").await?;
-            self.emit(HarnessEvent::Finished { outcome: "proposal_created".into() });
+            let outcome = published_proposal_outcome(&context["published_proposal"]);
+            let summary = if outcome == "proposal_updated" {
+                "the proposal revision was already published for this request"
+            } else {
+                "the proposal was already published for this request"
+            };
+            self.report_propose_terminal("completed", summary, outcome).await?;
+            self.emit(HarnessEvent::Finished { outcome: outcome.into() });
             return Ok(());
         }
 
@@ -222,8 +236,15 @@ impl Worker {
             )?,
         };
         if checkpoint.published_proposal.is_some() {
-            self.report_propose_terminal("completed", "the proposal was written and its draft merge request opened", "proposal_created").await?;
-            self.emit(HarnessEvent::Finished { outcome: "proposal_created".into() });
+            let published = checkpoint.published_proposal.as_ref().expect("checked above");
+            let outcome = published_proposal_outcome(published);
+            let summary = if outcome == "proposal_updated" {
+                "the proposal revision was published on its existing merge request"
+            } else {
+                "the proposal was written and its draft merge request opened"
+            };
+            self.report_propose_terminal("completed", summary, outcome).await?;
+            self.emit(HarnessEvent::Finished { outcome: outcome.into() });
             return Ok(());
         }
         // A small model asks the person as an easy way out: the first question is answered with the request once.
@@ -339,7 +360,7 @@ impl Worker {
                                             // `updated`: a review follow-up's revision landed on the proposal's own merge request.
                                             "created" | "updated" => {
                                                 checkpoint.published_proposal = Some(structured.clone());
-                                                terminal_submission = Some("created");
+                                                terminal_submission = Some(published_proposal_outcome(&structured));
                                             }
                                             // The platform has ended the run itself; there is nothing more to report.
                                             "proposal_invalid" => terminal_submission = Some("proposal_invalid"),
@@ -362,10 +383,16 @@ impl Worker {
                     }
                 };
                 checkpoint.loop_state.append_tool_result(&call.id, &call.name, content);
-                if terminal_submission == Some("created") {
+                if matches!(terminal_submission, Some("proposal_created" | "proposal_updated")) {
                     self.checkpoint_propose(&checkpoint, "after_tool_result").await?;
-                    self.report_propose_terminal("completed", "the proposal was written and its draft merge request opened", "proposal_created").await?;
-                    self.emit(HarnessEvent::Finished { outcome: "proposal_created".into() });
+                    let outcome = terminal_submission.expect("matched terminal publication");
+                    let summary = if outcome == "proposal_updated" {
+                        "the proposal revision was published on its existing merge request"
+                    } else {
+                        "the proposal was written and its draft merge request opened"
+                    };
+                    self.report_propose_terminal("completed", summary, outcome).await?;
+                    self.emit(HarnessEvent::Finished { outcome: outcome.into() });
                     return Ok(());
                 }
                 if terminal_submission == Some("proposal_invalid") {
@@ -701,7 +728,7 @@ mod tests {
         result.unwrap();
         assert_eq!(arguments_of(&calls, "submit_proposal").len(), 1, "the model is not asked for more after the revision landed");
         let end = terminal(&calls).expect("the worker reports the outcome");
-        assert_eq!((end["status"].as_str(), end["outcome"].as_str()), (Some("completed"), Some("proposal_created")), "{end}");
+        assert_eq!((end["status"].as_str(), end["outcome"].as_str()), (Some("completed"), Some("proposal_updated")), "{end}");
         assert!(events.iter().any(|e| e["event"] == "propose_submission" && e["outcome"] == "updated"));
     }
 
