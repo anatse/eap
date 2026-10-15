@@ -19,7 +19,7 @@
 - Adoption с preview DAG и блокеров, immutable source и единым REST/MCP сервисом. Удалённая слитая ветка не ломает подтверждённую постановку.
 - Явное действие «Изменить постановку»: выбор существующего change и версии, CAS, revision в тот же открытый MR; для слитой постановки отдельный amend MR. Старые approvals и выполняющиеся задачи не переносятся молча.
 - Восстанавливаемое ревью: ответ агента и addressed на связанном MR; человек подтверждает исправление или мотивированно dismiss; повтор не плодит комментарии/Job; ошибка видна и повторима. Blocking gate сохраняется.
-- Общий бюджет контекста для coding/explore/propose/advisor с подсчётом всех составляющих, устранением повторов и сохраняемой compaction; raw evidence не переписывается.
+- Общий бюджет контекста для coding/explore/propose/advisor с подсчётом всех составляющих, устранением повторов и сохраняемой compaction; raw evidence не переписывается. Дополнение D5 принято пользователем 2026-10-15: provider-aware prompt cache со стабильным prefix; полные cached/uncached/write/output/cost receipts через existing ledger; terminal/no-progress limits и bounded proposal repair. Приёмка сравнивает качество и полную стоимость принятого результата, включая failed attempts и retries; unknown остаётся unknown.
 - Организационные подключения внешних MCP через платформенный proxy с разрешённым набором tools, отдельными credentials, закреплением на Run, журналом и отзывом. V1: Streamable HTTP tools; arbitrary stdio в сервере не входит.
 
 ## Impact
