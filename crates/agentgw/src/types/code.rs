@@ -126,7 +126,7 @@ pub struct SearchCodeParams {
     /// publish`). Words of three letters or more count; a word matches however the code spells it
     /// (`snake_case`, `CamelCase`, `kebab-case`). Not a regular expression.
     pub query: String,
-    /// How many files to return (default 8, at most 20).
+    /// How many files to return (default 5, at most 20).
     #[serde(default)]
     pub limit: Option<i64>,
     /// Only search under this directory or file, e.g. `crates/agentgw`.
@@ -156,7 +156,17 @@ pub struct SearchCodeHit {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SearchCodeOutput {
+    /// The resolved commit that was searched.
+    pub source_sha: String,
     /// The words of the query that were searched for.
+    pub words: Vec<String>,
+    /// Files that held at least one word, before the cut to `limit`.
+    pub files_matched: usize,
+    /// The search stopped at its byte limit before it read the whole tree.
+    pub truncated: bool,
+    pub hits: Vec<SearchCodeHit>,
+}
+
     pub words: Vec<String>,
     /// Files that held at least one word, before the cut to `limit`.
     pub files_matched: usize,

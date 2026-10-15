@@ -28,6 +28,29 @@ fn file_content_window(content: &str, start_line: Option<usize>, end_line: Optio
     Ok((start, end, total, window))
 }
 
+#[cfg(test)]
+mod file_content_window_tests {
+    use super::file_content_window;
+
+    #[test]
+    fn file_read_range_returns_sha_ready_line_pages_with_continuation() {
+        let content = (1..=401).map(|line| format!("line {line}\n")).collect::<String>();
+        let (start, end, total, first) = file_content_window(&content, None, None, None).unwrap();
+        assert_eq!((start, end, total), (1, 400, 401));
+        assert!(first.starts_with("line 1\n") && first.ends_with("line 400\n"));
+        let (start, end, total, next) = file_content_window(&content, None, None, Some("401")).unwrap();
+        assert_eq!((start, end, total), (401, 401, 401));
+        assert_eq!(next, "line 401\n");
+    }
+
+    #[test]
+    fn file_read_range_rejects_conflicting_or_invalid_cursor() {
+        assert!(file_content_window("one\n", Some(1), None, Some("2")).is_err());
+        assert!(file_content_window("one\n", None, None, Some("bad")).is_err());
+        assert!(file_content_window("one\n", Some(2), None, None).is_err());
+    }
+}
+
 impl AgentGateway {    pub(crate) async fn get_repo_tree_impl(&self, params: GetRepoTreeParams, parts: http::request::Parts) -> Result<Json<GetRepoTreeOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
@@ -150,6 +173,7 @@ impl AgentGateway {    pub(crate) async fn get_repo_tree_impl(&self, params: Get
             }
         let limit = usize::try_from(params.limit.unwrap_or(SEARCH_CODE_DEFAULT_LIMIT)).unwrap_or(1).clamp(1, SEARCH_CODE_MAX_LIMIT);
         let oid = self.resolve_ref(repo_id, params.r#ref.as_deref().unwrap_or("")).await?;
+        let source_sha = oid.to_string();
         let limits = git::GrepLimits {
             exclude_prefixes: [".git", "target", "vendor", "node_modules", "dist", "build"].map(str::to_owned).to_vec(),
             max_hits: 0,
@@ -179,7 +203,7 @@ impl AgentGateway {    pub(crate) async fn get_repo_tree_impl(&self, params: Get
             .collect();
         let seen: Vec<String> = hits.iter().map(|hit| hit.path.clone()).collect();
         self.note_run_sources(&claims, "search_code", "file", seen).await;
-        Ok(Json(SearchCodeOutput { words, files_matched, truncated: found.truncated, hits }))
+        Ok(Json(SearchCodeOutput { words, source_sha, files_matched, truncated: found.truncated, hits }))
     }
 
     pub(crate) async fn index_repository_impl(&self, params: IndexRepositoryParams, parts: http::request::Parts) -> Result<Json<IndexRepositoryOutput>, McpError> {
