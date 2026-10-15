@@ -56,9 +56,11 @@ DAG задач (`agent_task_dependency`) и продуктовый процес�
 | `InferenceProvider` (`ARCHITECTURE.md:1201`) | — | 0 |
 
 Worker ходит к провайдеру модели собственным `reqwest`-клиентом и сам несёт
-API-ключ (`apps/agent-controller/src/worker.rs:733-739`); там же жёстко зашит
-`max_tokens` (`worker.rs:735`), хотя решение 3 change'а
-`model-deployment-token-budget` требует настройки `output_cap_parameter`.
+API-ключ (`apps/agent-controller/src/worker.rs:733-739` на `898bb0349`); там же
+жёстко зашит `max_tokens` (на `1194190a0` — `worker.rs:876`), хотя решение 3
+change'а `model-deployment-token-budget` требует настройки
+`output_cap_parameter`. Spike 2.1 подтвердил это прогоном
+(`evidence/2.1-output-cap.md`).
 Отсюда главный практический вывод для закрытого контура: **квоты, маршрутизация
 и запрет egress сейчас кооперативны.** Их соблюдает код worker'а, а не
 инфраструктура.
@@ -866,6 +868,11 @@ OpenAI-compatible сервер для данной аппаратуры.
 Не пройден хотя бы один пункт — fallback на vLLM за тем же gateway, без
 изменения платформы.
 
+**Состояние на 2026-10-15:** прогон отложен (задача 2.6): GPU-узла нет.
+До прогона выбор mistral.rs не подтверждён, и локальный контур на него не
+опирается. Gateway (Ф0) от этого не зависит: он работает с любым
+OpenAI-compatible endpoint'ом.
+
 ---
 
 ## 11. Context Fabric
@@ -1594,10 +1601,14 @@ ADR оформляются как `decision_record` и как раздел desig
 
 ### Известные дефекты, найденные при анализе (не покрыты тестом)
 
-- `max_tokens` зашит в worker (`apps/agent-controller/src/worker.rs:735`)
-  вопреки принятому решению 3 `model-deployment-token-budget`
-  (`output_cap_parameter`). Если реализация этого решения уже в работе в
-  другом месте, это расхождение снимается; проверить перед Ф0.
+- **Подтверждено прогоном (spike 2.1, 2026-10-15):** решение 3
+  `model-deployment-token-budget` (`output_cap_parameter`) не реализовано, и
+  задачи на него в `tasks.md` этого change'а нет. Worker отправляет
+  допущенный лимит только как `max_tokens` (`apps/agent-controller/src/worker.rs:876`
+  на `1194190a0`). Каталог отвергает поле `output_cap_parameter` как
+  неизвестное (`crates/metadata/src/model_catalog.rs:147`,
+  `deny_unknown_fields`). Подробности и следствия —
+  `evidence/2.1-output-cap.md`.
 - `ARCHITECTURE.md` §4.13 называет дефолтом «Claude Sonnet 5 / Opus 4.8» и
   `InferenceProvider`, которого нет в коде: целевой документ разошёлся с
   кодом (нарушение `IMPLEMENTATION_PRINCIPLES.md` §6).
