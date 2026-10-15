@@ -945,19 +945,77 @@ fn db_error(error: sqlx::Error) -> Error {
 /// carried over to a deployment whose limit was changed. A deployment without a limit hashes as it always did, so the
 /// admissions of deployments that never set one stay valid. The token limit and its window are not inputs: they decide
 /// whether a check can be sent, not what the model does with it.
+///
+/// The secret is an input by its store and name, not by its version: entering the key again under the same name (a rotation, or the
+/// recovery of a lost key) is the same credential for the same account and does not take the admissions of every deployment of
+/// the provider away. A key that cannot do the work fails at the first real request, which the failure classes and the breaker
+/// handle.
 #[allow(clippy::indexing_slicing)]
 pub fn verification_hash(deployment: &Value, provider: &Value) -> String {
+    hash_subject(deployment, provider, secret_ref_without_version(&provider["secret_ref"]))
+}
+
+/// The hash as it was before the version of the secret left it; only [`rehash_standing_checks`] needs it, to find what to move.
+#[allow(clippy::indexing_slicing)]
+fn legacy_verification_hash(deployment: &Value, provider: &Value) -> String {
+    hash_subject(deployment, provider, provider["secret_ref"].clone())
+}
+
+fn secret_ref_without_version(secret_ref: &Value) -> Value {
+    let mut reference = secret_ref.clone();
+    if let Some(fields) = reference.as_object_mut() {
+        fields.remove("version");
+    }
+    reference
+}
+
+#[allow(clippy::indexing_slicing)]
+fn hash_subject(deployment: &Value, provider: &Value, secret_ref: Value) -> String {
     let mut subject = serde_json::json!({
         "model_id": deployment["model_id"],
         "compatibility_profile": deployment["compatibility_profile"],
         "base_url": provider["base_url"],
-        "secret_ref": provider["secret_ref"],
+        "secret_ref": secret_ref,
     });
     if let Some(limit) = deployment.get("max_output_tokens").filter(|limit| !limit.is_null()) {
         subject["max_output_tokens"] = limit.clone();
     }
     let digest = sha2::Sha256::digest(subject.to_string().as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Moves the standing verification and role admissions of every deployment from the hash it had before the version of the secret left
+/// the hash to the hash it has now, so a server that carries this change does not take away a check that is valid today. Only the
+/// checks of the current configuration are moved (the history under older hashes stays as it is); a check already stored under the
+/// new hash is not overwritten. Safe to run at every start: when nothing is stored under the old hash it does nothing.
+pub async fn rehash_standing_checks(pool: &PgPool) -> Result<u64> {
+    let rows: Vec<(Uuid, Value, Value)> = sqlx::query_as(
+        "SELECT deployment.id, deployment_version.body, provider_version.body
+           FROM catalog_entity deployment
+           JOIN catalog_entity_version deployment_version ON deployment_version.entity_id = deployment.id AND deployment_version.version = deployment.current_version
+           JOIN catalog_entity provider ON provider.org_id = deployment.org_id AND provider.kind = 'provider' AND provider.slug = deployment_version.body->>'provider'
+           JOIN catalog_entity_version provider_version ON provider_version.entity_id = provider.id AND provider_version.version = provider.current_version
+          WHERE deployment.kind = 'deployment'",
+    ).fetch_all(pool).await.map_err(db_error)?;
+    let mut moved = 0;
+    for (entity_id, deployment, provider) in rows {
+        let (old, new) = (legacy_verification_hash(&deployment, &provider), verification_hash(&deployment, &provider));
+        if old == new {
+            continue;
+        }
+        let verification = sqlx::query(
+            "UPDATE catalog_verification SET config_hash = $3
+              WHERE entity_id = $1 AND config_hash = $2
+                AND NOT EXISTS (SELECT 1 FROM catalog_verification kept WHERE kept.entity_id = $1 AND kept.config_hash = $3)",
+        ).bind(entity_id).bind(&old).bind(&new).execute(pool).await.map_err(db_error)?;
+        let admissions = sqlx::query(
+            "UPDATE catalog_role_admission SET config_hash = $3
+              WHERE entity_id = $1 AND config_hash = $2
+                AND NOT EXISTS (SELECT 1 FROM catalog_role_admission kept WHERE kept.entity_id = $1 AND kept.config_hash = $3 AND kept.role = catalog_role_admission.role)",
+        ).bind(entity_id).bind(&old).bind(&new).execute(pool).await.map_err(db_error)?;
+        moved += verification.rows_affected() + admissions.rows_affected();
+    }
+    Ok(moved)
 }
 
 impl PostgresModelCatalogRepository {
@@ -1363,6 +1421,49 @@ mod tests {
         Ok(())
     }
 
+    /// A server that carries the new hash moves the checks that are valid today to it, so they are not lost by the deploy; checks of
+    /// older configurations stay as history, a check already stored under the new hash is not overwritten, and a second run moves nothing.
+    #[tokio::test]
+    async fn the_checks_valid_today_move_to_the_new_hash_and_nothing_else_does() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let mut provider_body = provider("http://ollama:11434/v1");
+        provider_body["secret_ref"] = json!({"store": "platform", "name": "key", "version": 4});
+        repo.create(org, CatalogKind::Provider, "ollama", &provider_body, "alice").await?;
+        let deployment_body = deployment("ollama", "qwen");
+        let entity = repo.create(org, CatalogKind::Deployment, "qwen", &deployment_body, "alice").await?;
+        let (old, new) = (super::legacy_verification_hash(&deployment_body, &provider_body), super::verification_hash(&deployment_body, &provider_body));
+        assert_ne!(old, new, "precondition: the version is in the old hash only");
+        let older = super::legacy_verification_hash(&deployment_body, &{ let mut p = provider_body.clone(); p["secret_ref"]["version"] = json!(3); p });
+        let verification = |hash: &str| {
+            let (pool, id, hash) = (pool.clone(), entity.id, hash.to_owned());
+            async move { sqlx::query("INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by) VALUES ($1, $2, true, '[]'::jsonb, 'alice')").bind(id).bind(hash).execute(&pool).await.unwrap(); }
+        };
+        let admission = |hash: &str, role: &str| {
+            let (pool, id, hash, role) = (pool.clone(), entity.id, hash.to_owned(), role.to_owned());
+            async move { sqlx::query("INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, checked_by, required, passed, status) VALUES ($1, $2, $3, true, 'alice', 3, 3, 'admitted')").bind(id).bind(hash).bind(role).execute(&pool).await.unwrap(); }
+        };
+        verification(&old).await;
+        verification(&older).await;
+        admission(&old, "propose").await;
+        admission(&old, "coding").await;
+        admission(&new, "coding").await; // already there under the new hash: kept as it is
+        let count = |table: &'static str, hash: &str| {
+            let (pool, id, hash) = (pool.clone(), entity.id, hash.to_owned());
+            async move { sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table} WHERE entity_id = $1 AND config_hash = $2"))).bind(id).bind(hash).fetch_one(&pool).await.unwrap() }
+        };
+
+        let moved = super::rehash_standing_checks(&pool).await?;
+        assert_eq!(moved, 2, "the verification and the propose admission moved; the coding admission already had the new hash");
+        assert_eq!((count("catalog_verification", &new).await, count("catalog_verification", &old).await, count("catalog_verification", &older).await), (1, 0, 1), "history of an older configuration stays");
+        assert_eq!((count("catalog_role_admission", &new).await, count("catalog_role_admission", &old).await), (2, 1), "propose moved, the coding admission under the new hash was not overwritten and the old one stays beside it");
+        assert_eq!(super::rehash_standing_checks(&pool).await?, 0, "a second run has nothing to move");
+        Ok(())
+    }
+
     /// plw 4.48 (REQ-PLW-017): the breaker of a deployment is a threshold of 1..100 and a cooldown of 1..3600 seconds, both or
     /// neither; absent or null leaves the breaker off; it round-trips through the catalog.
     #[tokio::test]
@@ -1755,6 +1856,23 @@ mod role_tests {
         assert_ne!(without, limited);
         assert_ne!(limited, verification_hash(&deployment(json!({"max_output_tokens": 301})), &provider));
         assert_eq!(limited, verification_hash(&deployment(json!({"max_output_tokens": 300, "token_limit": 5000, "token_window_seconds": 60})), &provider), "the budget does not change what the model is asked");
+    }
+
+    /// The hash takes the secret by store and name: a new version of the same secret (a rotation, the recovery of a lost key) keeps the
+    /// admissions of every deployment of the provider; another secret does not.
+    #[test]
+    fn a_new_version_of_the_same_secret_keeps_the_configuration_hash_and_another_secret_does_not() {
+        let deployment = json!({"model_id": "m", "compatibility_profile": "openai-chat-completions-v1"});
+        let provider = |name: &str, version: Option<u32>| {
+            let mut secret = json!({"store": "platform", "name": name});
+            if let Some(version) = version { secret["version"] = json!(version); }
+            json!({"base_url": "http://p/v1", "secret_ref": secret})
+        };
+        let v3 = verification_hash(&deployment, &provider("key", Some(3)));
+        assert_eq!(v3, verification_hash(&deployment, &provider("key", Some(4))), "the same secret under a new version is the same credential");
+        assert_eq!(v3, verification_hash(&deployment, &provider("key", None)), "a reference without a version hashes alike");
+        assert_ne!(v3, verification_hash(&deployment, &provider("other-key", Some(3))), "another secret is another credential");
+        assert_ne!(v3, verification_hash(&deployment, &json!({"base_url": "http://elsewhere/v1", "secret_ref": {"store": "platform", "name": "key", "version": 3}})), "another endpoint is another configuration");
     }
 
     #[test]
