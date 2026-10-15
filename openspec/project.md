@@ -81,7 +81,7 @@ change самодостаточен. Порядок фиксируется в д
 | `trustworthy-read-region` | 0/14 | не начат | параллельно первому |
 | `repository-home-region` | 0/12 | не начат | после обоих |
 | `spec-reading-view` | 9/9 — все задачи выполнены и влиты (1.1–5.1) | закрыт 2026-10-13, готов к архивации | отдельно от трёх выше |
-| `architecture-v2` | 5/11 (1.1, 1.2, 2.1, 2.2, 2.4) | направление принято 2026-10-15; реализация — change'ами фаз Ф0–Ф9 | Ф0 параллельно MVP, Ф1–Ф2 после приёмки workbench 5.1 (AV2-D7) |
+| `architecture-v2` | 6/11 (1.1, 1.2, 2.1–2.4) | направление принято 2026-10-15; реализация — change'ами фаз Ф0–Ф9 | Ф0 параллельно MVP, Ф1–Ф2 после приёмки workbench 5.1 (AV2-D7) |
 
 Восемь готовых change'ов заархивированы 2026-09-09: дельты слиты в `specs/`,
 каталоги перенесены в `changes/archive/`. `align-openspec-with-upstream`
@@ -406,5 +406,11 @@ change'а в каждый репозиторий его scope (3 строки ×
 hop gateway со стримингом добавляет к TTFT меньше 1 мс по медиане и до 10 мс
 по p95 на Ollama стенда; задержка не мешает Ф0.
 
-**Следующие шаги:** spike'и 2.3 (Keycloak token exchange), 2.5 (Rig); ADR 3.1–3.2;
+**Найдено spike'ом 2.3** ([evidence](changes/architecture-v2/evidence/2.3-keycloak-token-exchange.md)):
+token exchange Keycloak 26.0 не выражает токен агента — audience
+расширяется, а не сужается, `exp` наследуется, поля change/package/capabilities
+игнорируются. Токен агента выпускает Identity Broker платформы; Keycloak
+остаётся источником личности человека.
+
+**Следующие шаги:** spike 2.5 (Rig); ADR 3.1–3.2;
 change Ф0 (4.1). Spike 2.6 (mistral.rs) отложен до появления GPU-узла.
