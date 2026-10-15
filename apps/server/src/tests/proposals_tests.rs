@@ -186,6 +186,28 @@ use super::*;
         let _ = first_commit;
     }
 
+    /// REQ-AAP-017: two revisions racing from the same tip -- one moves the branch, the other is
+    /// refused (the expected-tip check of the ref update), never silently overwrites it.
+    #[tokio::test]
+    async fn of_two_concurrent_revisions_one_lands_and_the_other_is_refused() {
+        let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
+        let first = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
+        let mut left = a_real_proposal(&fixture.ids);
+        left["design"] = serde_json::json!("# Дизайн\nПравка слева.\n");
+        let mut right = a_real_proposal(&fixture.ids);
+        right["design"] = serde_json::json!("# Дизайн\nПравка справа.\n");
+        let (a, b) = tokio::join!(submit(&fixture, "proposal-left", left), submit(&fixture, "proposal-right", right));
+        let landed: Vec<&serde_json::Value> = [&a, &b].into_iter().filter(|answer| answer["result"]["structuredContent"]["outcome"] == "updated").collect();
+        let refused: Vec<&serde_json::Value> = [&a, &b].into_iter().filter(|answer| answer["result"]["structuredContent"]["outcome"] != "updated").collect();
+        assert_eq!((landed.len(), refused.len()), (1, 1), "exactly one revision lands: {a} / {b}");
+        assert!(error_text(refused[0]).contains("failed to update branch"), "the loser is refused by the ref update, not overwritten: {}", refused[0]);
+        let branch = first["branch"].as_str().unwrap();
+        let tip = fixture.git_backend.list_refs(fixture.repo_id).await.unwrap().into_iter().find(|r| r.name == format!("refs/heads/{branch}")).unwrap().target;
+        assert_eq!(tip.to_string(), landed[0]["result"]["structuredContent"]["commit"].as_str().unwrap(), "the branch holds the revision that landed");
+        assert_eq!(proposal_merge_requests(&fixture).await, 1);
+    }
+
     /// REQ-AAP-017: once the proposal's own merge request has left `open` (merged or closed),
     /// there is no branch left to amend in place -- a revision attempt must say so plainly, not
     /// create a second, disconnected branch/MR or silently diverge from a merged/closed MR.
@@ -202,6 +224,113 @@ use super::*;
         let message = second["error"]["message"].as_str().or_else(|| second["result"]["content"][0]["text"].as_str()).unwrap_or_default();
         assert!(message.contains("not open"), "the refusal must name the real reason (the merge request is no longer open), not a generic branch-exists error: {second}");
         assert_eq!(proposal_merge_requests(&fixture).await, 1, "no second merge request was created either");
+    }
+
+    /// The proposal of `fixture` is submitted, `remarks` issues are put on its merge request, a
+    /// changes-requested review makes the follow-up task, and a run carrying that task is returned
+    /// (with the first submission's output and the comment ids).
+    async fn a_run_following_up_a_review(fixture: ProposalFixture, remarks: &[&str]) -> (ProposalFixture, serde_json::Value, Vec<Uuid>) {
+        the_run_reads_seed_txt(&fixture).await;
+        let first = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
+        let mr_id = Uuid::parse_str(first["merge_request_id"].as_str().unwrap()).unwrap();
+        let mut comment_ids = Vec::new();
+        for body in remarks {
+            let comment = fixture.state.commit_comments
+                .create_comment(Uuid::new_v4(), fixture.repo_id, metadata::CommentTarget::MergeRequest(mr_id), "reviewer", body, None, None, Some(metadata::CommentCategory::Issue), Some(metadata::CommentSeverity::Major), None, None, None)
+                .await.unwrap();
+            comment_ids.push(comment.id);
+        }
+        // The request that produced the first proposal; a follow-up links to the session through it.
+        let original = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject) VALUES ($1, $2, 'Initial proposal', 'Write the proposal', 'normal', $3)").bind(original).bind(fixture.repo_id.as_uuid()).bind(&fixture.subject).execute(&fixture.pool).await.unwrap();
+        sqlx::query("INSERT INTO conversation_proposal_request (session_id, agent_task_id, client_event_id, requested_by, instruction) VALUES ($1, $2, 'initial-proposal', $3, 'Write the proposal')").bind(fixture.session_id).bind(original).bind(&fixture.subject).execute(&fixture.pool).await.unwrap();
+        sqlx::query("INSERT INTO mr_review (mr_id, reviewer_subject, state) VALUES ($1, 'reviewer', 'changes_requested')").bind(mr_id).execute(&fixture.pool).await.unwrap();
+        let follow_up: Uuid = sqlx::query_scalar("SELECT id FROM agent_task WHERE merge_request_id = $1 AND task_kind = 'review_follow_up'").bind(mr_id).fetch_one(&fixture.pool).await.unwrap();
+        let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
+        let sid = mcp_initialize(&fixture.app).await;
+        let claimed = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "claim_task", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "task_id": follow_up })).await;
+        assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
+        let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": follow_up, "repository_change_id": operations.id })).await;
+        let run = &made["result"]["structuredContent"];
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("run must be created: {made}")));
+        let follow_up_fixture = ProposalFixture { grant, run_id: Uuid::parse_str(run["id"].as_str().unwrap()).unwrap(), ..fixture };
+        the_run_reads_seed_txt(&follow_up_fixture).await;
+        (follow_up_fixture, first, comment_ids)
+    }
+
+    fn error_text(answer: &serde_json::Value) -> String {
+        answer["error"]["message"].as_str().or_else(|| answer["result"]["content"][0]["text"].as_str()).unwrap_or_default().to_owned()
+    }
+
+    /// REQ-AAP-017: a review follow-up revises the proposal its merge request carries. A rename
+    /// asked for in the review changes the content, never the slug: a different slug would land as
+    /// a second, disconnected branch and merge request (seen on the stand, 2026-10-15).
+    #[tokio::test]
+    async fn a_review_follow_up_keeps_the_slug_of_the_proposal_it_revises() {
+        let (fixture, first, _) = a_run_following_up_a_review(proposal_fixture(true).await, &[]).await;
+
+        let mut renamed = a_real_proposal(&fixture.ids);
+        renamed["slug"] = serde_json::json!("renamed-model");
+        let refused = submit(&fixture, "proposal-2", renamed).await;
+        let message = error_text(&refused);
+        assert!(message.contains("slug is fixed") && message.contains("show-model"), "the refusal must name the slug to keep: {refused}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 1, "no second branch or merge request");
+
+        let mut revised = a_real_proposal(&fixture.ids);
+        revised["design"] = serde_json::json!("# Дизайн\nПравка по замечанию ревью.\n");
+        let second = output(&submit(&fixture, "proposal-3", revised).await);
+        assert_eq!(second["outcome"], "updated", "{second}");
+        assert_eq!(second["merge_request_id"], first["merge_request_id"]);
+    }
+
+    /// The revision answers every open review issue: the platform posts each reply under its issue
+    /// and marks the issue addressed with the revision commit; an issue left unanswered sends the
+    /// proposal back for repair and changes nothing.
+    #[tokio::test]
+    async fn a_review_follow_up_answers_each_open_issue_and_marks_it_addressed() {
+        let (fixture, _first, comments) = a_run_following_up_a_review(proposal_fixture(true).await, &["Объясни, откуда берётся модель.", "Переименуй change."]).await;
+        let context = output(&call_as_run(&fixture, "get_proposal_context", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "agent_run_id": fixture.run_id })).await);
+        assert_eq!(context["proposal_slug"], "show-model");
+        let listed: Vec<String> = context["open_review_remarks"].as_array().unwrap().iter().map(|r| r["comment_id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(listed.len(), 2, "{context}");
+        assert!(comments.iter().all(|id| listed.contains(&id.to_string())));
+
+        let mut partial = a_real_proposal(&fixture.ids);
+        partial["design"] = serde_json::json!("# Дизайн\nПравка по замечанию ревью.\n");
+        partial["review_replies"] = serde_json::json!([{ "comment_id": comments[0], "reply": "Модель берётся из события ответа." }]);
+        let repair = output(&submit(&fixture, "proposal-2", partial.clone()).await);
+        assert_eq!(repair["outcome"], "repair", "{repair}");
+        assert!(repair["problems"].as_array().unwrap().iter().any(|p| p["code"] == "review_remark_unanswered" && p["subject"] == comments[1].to_string()), "{repair}");
+        let state_of = |id: Uuid| { let pool = fixture.pool.clone(); async move { sqlx::query_scalar::<_, String>("SELECT review_state FROM commit_comment WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap() } };
+        assert_eq!(state_of(comments[0]).await, "open", "nothing is answered until the whole set is");
+
+        partial["review_replies"] = serde_json::json!([
+            { "comment_id": comments[0], "reply": "Модель берётся из события ответа." },
+            { "comment_id": comments[1], "reply": "Имя change остаётся прежним, правится содержимое." },
+        ]);
+        let done = output(&submit(&fixture, "proposal-3", partial).await);
+        assert_eq!(done["outcome"], "updated", "{done}");
+        for id in &comments {
+            assert_eq!(state_of(*id).await, "addressed");
+        }
+        let replies: Vec<(Option<Uuid>, String)> = sqlx::query_as("SELECT parent_id, body FROM commit_comment WHERE parent_id = ANY($1) ORDER BY body").bind(&comments).fetch_all(&fixture.pool).await.unwrap();
+        assert_eq!(replies.len(), 2, "one reply under each issue: {replies:?}");
+    }
+
+    #[tokio::test]
+    async fn review_replies_are_refused_for_an_unknown_issue_and_for_a_run_that_follows_no_review() {
+        let (fixture, _first, comments) = a_run_following_up_a_review(proposal_fixture(true).await, &["Одно замечание."]).await;
+        let mut bogus = a_real_proposal(&fixture.ids);
+        bogus["review_replies"] = serde_json::json!([{ "comment_id": comments[0], "reply": "ok" }, { "comment_id": Uuid::new_v4(), "reply": "ghost" }]);
+        let refused = submit(&fixture, "proposal-2", bogus).await;
+        assert!(error_text(&refused).contains("not an open issue"), "{refused}");
+
+        let plain = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&plain).await;
+        let mut with_replies = a_real_proposal(&plain.ids);
+        with_replies["review_replies"] = serde_json::json!([{ "comment_id": Uuid::new_v4(), "reply": "ok" }]);
+        let refused = submit(&plain, "proposal-1", with_replies).await;
+        assert!(error_text(&refused).contains("only for a run that revises"), "{refused}");
     }
 
     #[tokio::test]

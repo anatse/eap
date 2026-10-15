@@ -31,6 +31,27 @@ pub struct SubmitProposalParams {
     pub repository_change_id: Option<Uuid>,
     #[serde(default)]
     pub agent_task_id: Option<Uuid>,
+    /// A review follow-up only: one reply per open issue of the merge request it revises
+    /// (`open_review_remarks` of `get_proposal_context`). The platform posts each reply and marks
+    /// the issue `addressed` together with the revision commit.
+    #[serde(default)]
+    pub review_replies: Vec<ProposalReviewReplyParam>,
+}
+
+/// The answer to one open review issue: what the revision changed for it, or why it did not.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProposalReviewReplyParam {
+    pub comment_id: Uuid,
+    pub reply: String,
+}
+
+/// An open issue of the review a follow-up run revises the proposal for.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ProposalReviewRemark {
+    pub comment_id: Uuid,
+    pub body: String,
+    pub file_path: Option<String>,
+    pub line: Option<i32>,
 }
 
 /// The agent could not write a proposal from what the conversation says
@@ -98,6 +119,10 @@ pub struct GetProposalContextOutput {
     pub resume_checkpoint: Option<serde_json::Value>,
     /// An already-published proposal for this approved conversation, if one exists.
     pub published_proposal: Option<serde_json::Value>,
+    /// A review follow-up only: the merge request's open issues, each to be answered through
+    /// `submit_proposal.review_replies`, and the slug to keep for the revision.
+    pub open_review_remarks: Vec<ProposalReviewRemark>,
+    pub proposal_slug: Option<String>,
 }
 
 /// A person asks an agent to write the proposal for an approved conversation.

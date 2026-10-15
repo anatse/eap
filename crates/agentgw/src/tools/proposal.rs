@@ -4,6 +4,26 @@
 use crate::*;
 
 impl AgentGateway {
+    /// The merge request and branch a review-follow-up run revises; `None` for any other run.
+    async fn followed_proposal(&self, run_id: Uuid) -> Result<Option<(String, Uuid)>, McpError> {
+        sqlx::query_as(
+            "SELECT mr.source_branch, mr.id FROM agent_run run
+               JOIN agent_task task ON task.id = run.agent_task_id AND task.task_kind = 'review_follow_up'
+               JOIN merge_request mr ON mr.id = task.merge_request_id
+              WHERE run.id = $1",
+        )
+            .bind(run_id)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to read the review follow-up's proposal: {error}"), None))
+    }
+
+    /// The open issues (review tasks) at the root of the merge request's discussions.
+    async fn open_review_issues(&self, mr_id: Uuid) -> Result<Vec<metadata::CommitComment>, McpError> {
+        let comments = self.commit_comments.list_comments_for_mr(mr_id).await.map_err(|e| McpError::internal_error(format!("failed to list the merge request's comments: {e}"), None))?;
+        Ok(comments.into_iter().filter(|c| c.parent_id.is_none() && c.category == Some(metadata::CommentCategory::Issue) && c.review_state == Some(metadata::ReviewTaskState::Open)).collect())
+    }
+
     pub(crate) async fn get_proposal_context_impl(&self, params: GetProposalContextParams, parts: http::request::Parts) -> Result<Json<GetProposalContextOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
@@ -90,7 +110,15 @@ impl AgentGateway {
             })
             .await
             .map_err(Self::map_conversation_error)?;
-        Ok(Json(GetProposalContextOutput { session_id: session.id, task_id, instruction: request.instruction, intent_sha: session.intent_sha, spec_sha: session.spec_sha, messages, resume_checkpoint, published_proposal }))
+        let followed = self.followed_proposal(params.agent_run_id).await?;
+        let (open_review_remarks, proposal_slug) = match &followed {
+            Some((branch, mr_id)) => (
+                self.open_review_issues(*mr_id).await?.into_iter().map(|c| ProposalReviewRemark { comment_id: c.id, body: c.body.chars().take(4000).collect(), file_path: c.file_path, line: c.line }).collect(),
+                branch.strip_prefix(&format!("agent/proposal/{}/", session.id)).map(str::to_owned),
+            ),
+            None => (Vec::new(), None),
+        };
+        Ok(Json(GetProposalContextOutput { session_id: session.id, task_id, instruction: request.instruction, intent_sha: session.intent_sha, spec_sha: session.spec_sha, messages, resume_checkpoint, published_proposal, open_review_remarks, proposal_slug }))
     }
 
     pub(crate) async fn request_proposal_impl(&self, params: RequestProposalParams, parts: http::request::Parts) -> Result<Json<RequestProposalOutput>, McpError> {
@@ -127,6 +155,20 @@ impl AgentGateway {
             return Err(McpError::invalid_request("slug must be a safe change name of 1..64 characters", None));
         }
         let slug = params.slug.trim().to_owned();
+        // A review follow-up revises the proposal its merge request already carries, so the slug
+        // (hence the branch and the merge request) is fixed by that proposal: a rename asked for
+        // in the review changes the content, never the name, or the revision lands as a second,
+        // disconnected branch and merge request.
+        let followed = self.followed_proposal(params.agent_run_id).await?;
+        let followed_branch = followed.as_ref().map(|(branch, _)| branch.clone());
+        if let Some(followed_slug) = followed_branch.as_deref().and_then(|branch| branch.strip_prefix(&format!("agent/proposal/{}/", params.session_id))) {
+            if followed_slug != slug {
+                return Err(McpError::invalid_request(
+                    format!("this run revises the proposal {followed_slug:?} of its review; submit with slug {followed_slug:?} (the slug is fixed, a rename requested in the review changes the content, not the name)"),
+                    None,
+                ));
+            }
+        }
         for file in &params.specs {
             if !spec::is_valid_slug(&file.capability) {
                 return Err(McpError::invalid_request(format!("capability {:?} is not a safe path segment", file.capability), None));
@@ -207,6 +249,33 @@ impl AgentGateway {
         let proposal_files = spec::ProposalFiles { intent: &params.intent, proposal: &params.proposal, design: &params.design, tasks: &params.tasks, specs: &specs };
         let mut problems = spec::check_proposal(&proposal_files, &|id| issued.contains(id));
         problems.extend(spec::check_sources(&proposal_files, &ledger));
+
+        // A review follow-up answers every open issue of the merge request it revises: the
+        // platform posts the replies and marks the issues addressed with the revision itself.
+        let open_remarks = match &followed {
+            Some((_, mr_id)) => self.open_review_issues(*mr_id).await?,
+            None => Vec::new(),
+        };
+        if followed.is_none() && !params.review_replies.is_empty() {
+            return Err(McpError::invalid_request("review_replies is only for a run that revises a proposal for a review", None));
+        }
+        for reply in &params.review_replies {
+            if !open_remarks.iter().any(|remark| remark.id == reply.comment_id) {
+                return Err(McpError::invalid_request(format!("review_replies names comment {}, which is not an open issue of the merge request being revised", reply.comment_id), None));
+            }
+            if reply.reply.trim().is_empty() {
+                return Err(McpError::invalid_request(format!("the reply to comment {} is empty", reply.comment_id), None));
+            }
+        }
+        for remark in &open_remarks {
+            if !params.review_replies.iter().any(|reply| reply.comment_id == remark.id) {
+                problems.push(spec::ProposalProblem {
+                    code: "review_remark_unanswered",
+                    subject: remark.id.to_string(),
+                    detail: format!("the open review issue {:?} has no entry in review_replies; answer it with what the revision changed, or why it did not", remark.body.chars().take(200).collect::<String>()),
+                });
+            }
+        }
 
         let actor = claims.subject.clone();
         let record = |client_event_id: String, payload: serde_json::Value| {
@@ -349,6 +418,27 @@ impl AgentGateway {
                 mr.id
             }
         };
+        if followed.is_some() {
+            let author_kind = match kind {
+                auth::pat::TokenKind::Human => metadata::ReviewAuthorKind::Human,
+                auth::pat::TokenKind::Agent => metadata::ReviewAuthorKind::Agent,
+            };
+            for reply in &params.review_replies {
+                let attribution = metadata::CommentAttribution { author_kind, grant_id: claims.grant_id, grant_name: claims.grant_name.as_deref(), agent_run_id: claims.agent_scope.agent_run_id };
+                let text = reply.reply.trim();
+                self.commit_comments
+                    .create_comment(
+                        Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), &claims.subject, text, None, None, None, None, None, Some(attribution),
+                        Some(metadata::ReplyTo { parent_id: reply.comment_id, root_id: reply.comment_id }),
+                    )
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to post the reply to review issue {}: {e}", reply.comment_id), None))?;
+                self.commit_comments
+                    .transition_review_task(repo_id, reply.comment_id, metadata::ReviewTaskState::Addressed, &claims.subject, author_kind, claims.agent_scope.agent_run_id, None, None, Some(text))
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to mark review issue {} addressed: {e}", reply.comment_id), None))?;
+            }
+        }
         // The session now names the version this proposal put forward, unapproved -- a
         // revision's different content hashes to a different (intent_sha, spec_sha) pair, so
         // REQ-AAP-006's approval invalidation falls out of this alone: the prior approval row

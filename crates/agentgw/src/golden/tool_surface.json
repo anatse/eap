@@ -74,7 +74,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -436,7 +436,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -890,7 +890,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -1115,7 +1115,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -1533,7 +1533,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -1900,6 +1900,79 @@
             "created_at"
           ],
           "type": "object"
+        },
+        "DiagnosticProjection": {
+          "properties": {
+            "events": {
+              "items": {
+                "$ref": "#/$defs/ManagedStartDiagnostic"
+              },
+              "type": "array"
+            },
+            "status": {
+              "description": "`present`, `none`, `not_loaded`, `unavailable`, or `manual`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "events"
+          ],
+          "type": "object"
+        },
+        "ManagedStartDiagnostic": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "last_progress_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next_action": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "retry_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "recorded_at",
+            "code",
+            "stage",
+            "retryable",
+            "next_action"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1935,6 +2008,17 @@
             "string",
             "null"
           ]
+        },
+        "diagnostics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiagnosticProjection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Shared, sanitized diagnostic view. Populated on the single-run read, not list summaries."
         },
         "finished_at": {
           "format": "date-time",
@@ -2632,7 +2716,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -3606,6 +3690,79 @@
             "created_at"
           ],
           "type": "object"
+        },
+        "DiagnosticProjection": {
+          "properties": {
+            "events": {
+              "items": {
+                "$ref": "#/$defs/ManagedStartDiagnostic"
+              },
+              "type": "array"
+            },
+            "status": {
+              "description": "`present`, `none`, `not_loaded`, `unavailable`, or `manual`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "events"
+          ],
+          "type": "object"
+        },
+        "ManagedStartDiagnostic": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "last_progress_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next_action": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "retry_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "recorded_at",
+            "code",
+            "stage",
+            "retryable",
+            "next_action"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3641,6 +3798,17 @@
             "string",
             "null"
           ]
+        },
+        "diagnostics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiagnosticProjection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Shared, sanitized diagnostic view. Populated on the single-run read, not list summaries."
         },
         "finished_at": {
           "format": "date-time",
@@ -4415,7 +4583,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -5924,6 +6092,36 @@
             "text"
           ],
           "type": "object"
+        },
+        "ProposalReviewRemark": {
+          "description": "An open issue of the review a follow-up run revises the proposal for.",
+          "properties": {
+            "body": {
+              "type": "string"
+            },
+            "comment_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "file_path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "line": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "comment_id",
+            "body"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -5943,6 +6141,19 @@
             "$ref": "#/$defs/ProposalContextMessage"
           },
           "type": "array"
+        },
+        "open_review_remarks": {
+          "description": "A review follow-up only: the merge request's open issues, each to be answered through\n`submit_proposal.review_replies`, and the slug to keep for the revision.",
+          "items": {
+            "$ref": "#/$defs/ProposalReviewRemark"
+          },
+          "type": "array"
+        },
+        "proposal_slug": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "published_proposal": {
           "description": "An already-published proposal for this approved conversation, if one exists."
@@ -5969,7 +6180,8 @@
         "session_id",
         "task_id",
         "instruction",
-        "messages"
+        "messages",
+        "open_review_remarks"
       ],
       "type": "object"
     }
@@ -6459,6 +6671,79 @@
     "name": "get_task_history",
     "outputSchema": {
       "$defs": {
+        "DiagnosticProjection": {
+          "properties": {
+            "events": {
+              "items": {
+                "$ref": "#/$defs/ManagedStartDiagnostic"
+              },
+              "type": "array"
+            },
+            "status": {
+              "description": "`present`, `none`, `not_loaded`, `unavailable`, or `manual`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "events"
+          ],
+          "type": "object"
+        },
+        "ManagedStartDiagnostic": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "last_progress_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next_action": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "retry_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "recorded_at",
+            "code",
+            "stage",
+            "retryable",
+            "next_action"
+          ],
+          "type": "object"
+        },
         "RunJournalMark": {
           "description": "What a run says about its detailed journal, so the page can offer the rounds or say none was written.",
           "properties": {
@@ -6495,6 +6780,17 @@
               ]
             },
             "data": true,
+            "diagnostic": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ManagedStartDiagnostic"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sanitized managed-start fact. Raw operation IDs and catalog snapshots stay in storage."
+            },
             "journal": {
               "anyOf": [
                 {
@@ -6536,6 +6832,10 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "diagnostics": {
+          "$ref": "#/$defs/DiagnosticProjection",
+          "description": "`not_loaded` means another history page can still contain diagnostics."
+        },
         "events": {
           "items": {
             "$ref": "#/$defs/TaskHistoryEventOutput"
@@ -6557,7 +6857,8 @@
       },
       "required": [
         "task_id",
-        "events"
+        "events",
+        "diagnostics"
       ],
       "type": "object"
     }
@@ -7301,7 +7602,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -7778,6 +8079,17 @@
                 "null"
               ]
             },
+            "diagnostics": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DiagnosticProjection"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Shared, sanitized diagnostic view. Populated on the single-run read, not list summaries."
+            },
             "finished_at": {
               "format": "date-time",
               "type": [
@@ -8091,6 +8403,79 @@
           "required": [
             "event_type",
             "created_at"
+          ],
+          "type": "object"
+        },
+        "DiagnosticProjection": {
+          "properties": {
+            "events": {
+              "items": {
+                "$ref": "#/$defs/ManagedStartDiagnostic"
+              },
+              "type": "array"
+            },
+            "status": {
+              "description": "`present`, `none`, `not_loaded`, `unavailable`, or `manual`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "events"
+          ],
+          "type": "object"
+        },
+        "ManagedStartDiagnostic": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "last_progress_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next_action": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "retry_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "recorded_at",
+            "code",
+            "stage",
+            "retryable",
+            "next_action"
           ],
           "type": "object"
         }
@@ -8448,7 +8833,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -9094,7 +9479,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -9936,7 +10321,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -11386,7 +11771,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -11616,7 +12001,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -13142,6 +13527,23 @@
     "description": "Submit the OpenSpec change (intent, proposal, design, tasks, spec deltas) that answers a conversation. The platform validates it (requirement ids from allocate_requirement_ids, scenarios with WHEN/THEN, tasks with requirement, proof, trap and acyclic dependencies); a valid result becomes a branch and a draft merge request, an invalid one is returned once for repair, and a second invalid one ends the run as proposal_invalid",
     "inputSchema": {
       "$defs": {
+        "ProposalReviewReplyParam": {
+          "description": "The answer to one open review issue: what the revision changed for it, or why it did not.",
+          "properties": {
+            "comment_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "reply": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "comment_id",
+            "reply"
+          ],
+          "type": "object"
+        },
         "ProposalSpecFileParam": {
           "description": "One `specs/<capability>/spec.md` of a proposal.",
           "properties": {
@@ -13199,6 +13601,13 @@
             "string",
             "null"
           ]
+        },
+        "review_replies": {
+          "description": "A review follow-up only: one reply per open issue of the merge request it revises\n(`open_review_remarks` of `get_proposal_context`). The platform posts each reply and marks\nthe issue `addressed` together with the revision commit.",
+          "items": {
+            "$ref": "#/$defs/ProposalReviewReplyParam"
+          },
+          "type": "array"
         },
         "session_id": {
           "format": "uuid",
@@ -13610,6 +14019,79 @@
             "created_at"
           ],
           "type": "object"
+        },
+        "DiagnosticProjection": {
+          "properties": {
+            "events": {
+              "items": {
+                "$ref": "#/$defs/ManagedStartDiagnostic"
+              },
+              "type": "array"
+            },
+            "status": {
+              "description": "`present`, `none`, `not_loaded`, `unavailable`, or `manual`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "events"
+          ],
+          "type": "object"
+        },
+        "ManagedStartDiagnostic": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "last_progress_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next_action": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "retry_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "recorded_at",
+            "code",
+            "stage",
+            "retryable",
+            "next_action"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -13645,6 +14127,17 @@
             "string",
             "null"
           ]
+        },
+        "diagnostics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiagnosticProjection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Shared, sanitized diagnostic view. Populated on the single-run read, not list summaries."
         },
         "finished_at": {
           "format": "date-time",
