@@ -54,6 +54,7 @@ DAG задач (`agent_task_dependency`) и продуктовый процес�
 | `ModelAdapter` / `OpenAiCompatibleModelAdapter` | `crates/adapter-contracts/src/openai_compatible.rs:282` | 0 вызовов |
 | `GitProviderAdapter` | `crates/adapter-contracts/src/lib.rs:109` | 0 |
 | `InferenceProvider` (`ARCHITECTURE.md:1201`) | — | 0 |
+| `ObservabilityAdapter` | `crates/adapter-contracts/src/observability.rs` | 0 в production: единственная реализация — тестовый double (`observability.rs:148`), вызовов вне crate нет (проверено при оформлении ADR-V2-004) |
 
 Worker ходит к провайдеру модели собственным `reqwest`-клиентом и сам несёт
 API-ключ (`apps/agent-controller/src/worker.rs:733-739` на `898bb0349`); там же
@@ -393,8 +394,10 @@ C4Container
 
 ## 6. Bounded Contexts
 
-Рекомендация: **9 bounded context'ов, 4 deployable'а сейчас.** Границы
-контекстов — это crate'ы и владение таблицами; deployables — отдельное решение.
+Рекомендация: **9 bounded context'ов; отдельные процессы — по критериям
+ADR-V2-006** (`agent-orchestrator` и `model-gateway` сразу, `knowledge-acquisition`
+в Ф7, `knowledge-workers` условно). Границы контекстов — это crate'ы и владение
+таблицами (ADR-V2-005); deployables — отдельное решение.
 
 | Bounded context | Ответственность | Владеет | Deployable | Существующий код |
 |---|---|---|---|---|
@@ -409,12 +412,13 @@ C4Container
 | **Execution** | Targets, scheduling, isolation classes, validation | managed_job_*, validation_execution, environment_* | agent-orchestrator | controller, validation |
 
 **Почему не microservices по списку из постановки.** Из 18 предложенных
-сервисов отдельными процессами оправданы только четыре, у каждого своя причина:
+сервисов отдельными процессами могут быть только четыре, у каждого своя причина (критерии и условие выноса — `adr/ADR-V2-006-deployables.md`):
 
 - `model-gateway` — отдельная зона доверия (единственный держатель ключей и
   egress) и другой профиль нагрузки (долгие стримы);
-- `knowledge-workers` — CPU/GPU-инференс эмбеддингов, нельзя делить ядра с API
-  (P6);
+- `knowledge-workers` — CPU/GPU-инференс эмбеддингов; **условно**: довод «нельзя
+  делить ядра с API» (P6) — гипотеза, вынос в Ф5 только после замера p95 API при
+  переиндексации (ADR-V2-006);
 - `agent-orchestrator` — уже отдельный по M1-B;
 - `knowledge-acquisition` — в отдельной сетевой зоне (DMZ), раздел 14.
 
@@ -1415,7 +1419,7 @@ evidence, model ledger. Они уже append-only. Остальное — обы
 | Control plane ↔ orchestrator | существующие REST/MCP (M1-B) | KEEP |
 | Control plane ↔ CI/CD | webhooks + check runs + DeploymentAdapter | KEEP |
 | Control plane ↔ внешние Git-хостинги | нет: AV2-D3 = B, `GitProviderAdapter` удаляется | вне v2 |
-| Control plane ↔ observability стендов | `ObservabilityAdapter` (1 реализация) | KEEP |
+| Control plane ↔ observability стендов | `ObservabilityAdapter`: в production реализации нет (только тестовый double), решение «реализовать или удалить» — в Ф2 (ADR-V2-004) | REFACTOR |
 | Внутренние события | Kafka protocol + outbox | KEEP; добавить события раздела 29 |
 | Внешние MCP-серверы (Context7 и др.) | через agentgw-прокси | DESIGN NOW |
 
@@ -1674,24 +1678,27 @@ flowchart LR
 |---|---|---|
 | ADR-V2-001 | Область действия агента — EngineeringChange + WorkPackage, `repo_id` — ресурс | Ф1 |
 | ADR-V2-002 | EngineeringChange — эволюция `spec_change`, не новая сущность | Ф1 |
-| ADR-V2-003 | Model Gateway — единственный держатель ключей и egress к моделям | Ф0 |
-| ADR-V2-004 | SPI вводится только с первой реализацией и contract-тестом; удаление мёртвых SPI | Ф0 |
-| ADR-V2-005 | Bounded contexts и правило зависимостей crate'ов; разделение `metadata` | Ф0 |
-| ADR-V2-006 | Modular monolith control plane; 4 deployable'а и критерии выноса | Ф0 |
+| ADR-V2-003 | Model Gateway — единственный держатель ключей и egress к моделям — **оформлен:** `adr/ADR-V2-003-model-gateway.md` | Ф0 |
+| ADR-V2-004 | SPI вводится только с первой реализацией и contract-тестом; удаление мёртвых SPI — **оформлен:** `adr/ADR-V2-004-spi-with-first-implementation.md` | Ф0 |
+| ADR-V2-005 | Bounded contexts и правило зависимостей crate'ов; разделение `metadata` — **оформлен:** `adr/ADR-V2-005-bounded-contexts.md` | Ф0 |
+| ADR-V2-006 | Modular monolith control plane; критерии выноса процесса (`knowledge-workers` условно) — **оформлен:** `adr/ADR-V2-006-deployables.md` | Ф0 |
 | ADR-V2-007 | Evidence — неизменяемые attestation'ы (in-toto-совместимые); переходы только по Evidence | Ф2 |
 | ADR-V2-008 | xDLC — эволюция product_process; конечный реестр примитивов; критерий пересмотра workflow engine | Ф2 |
-| ADR-V2-009 | `AgentRuntime` SPI; собственный loop первым; Rig — эксперимент | Ф3 |
+| ADR-V2-009 | `AgentRuntime` SPI; собственный loop первым; Rig — вторая реализация после eval-сравнения (spike 2.5) | Ф3 |
 | ADR-V2-010 | AgentDefinition в Git, lifecycle и eval gate | Ф3 |
 | ADR-V2-011 | Postgres/pgvector для векторов и графа до измеренного предела; триггеры | Ф5 |
 | ADR-V2-012 | Promotion знаний через MR | Ф5 |
 | ADR-V2-013 | Trust zones и сетевая модель; NetworkPolicy обязательна | Ф0/Ф6 |
-| ADR-V2-014 | Agent identity: token exchange, неизменяемый CapabilitySet, ABAC | Ф1 |
+| ADR-V2-014 | Agent identity: токен агента выпускает Identity Broker платформы (token exchange Keycloak не выражает агента, spike 2.3), неизменяемый CapabilitySet, ABAC | Ф1 |
 | ADR-V2-015 | Knowledge Artifact и DMZ acquisition | Ф7 |
 | ADR-V2-016 | Внешние Git-хостинги вне v2; удаление `GitProviderAdapter` (AV2-D3 = B) | Ф0 |
-| ADR-V2-017 | Удаление in-house Pipeline Engine из целевой архитектуры | Ф0 |
+| ADR-V2-017 | Удаление in-house Pipeline Engine из целевой архитектуры — **оформлен:** `adr/ADR-V2-017-no-inhouse-pipeline-engine.md` | Ф0 |
 
-ADR оформляются как `decision_record` и как раздел design.md change'а своей
-фазы, а не отдельные файлы вне OpenSpec.
+ADR лежат файлами в `adr/` этого change'а (change Ф0 ещё не создан, поэтому не в его
+design.md) и записываются как `decision_record` на MR, который их вносит. Статус «оформлен»
+означает, что текст написан и ждёт ревью; решения AV2-D1…D12, на которых он стоит,
+приняты пользователем, а детали механизма — нет. ADR фаз Ф1–Ф7 пишутся при
+проектировании своей фазы, а не заранее.
 
 ---
 
