@@ -160,6 +160,66 @@ fn deduplicate_agreement_context(messages: &mut [Value]) -> (usize, usize) {
     (removed, saved_chars)
 }
 
+const PINNED_OBSERVATION_FORMAT_VERSION: u64 = 1;
+
+fn deduplicate_pinned_read_observations(_messages: &mut [Value], _repository_id: &str) -> (usize, usize) {
+    (0, 0)
+}
+
+#[cfg(test)]
+mod pinned_observation_red_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_successful_file_read_uses_pointer_to_original_observation() {
+        let source_sha = "a".repeat(40);
+        let arguments = json!({"repo_id":"repo-1","path":"src/lib.rs","ref":"master","start_line":1,"end_line":2});
+        let result = json!({"structuredContent":{
+            "path":"src/lib.rs","source_sha":source_sha,"content":"pub fn answer() {}\n",
+            "start_line":1,"end_line":1,"total_lines":1,"truncated":false
+        }});
+        let call = |id: &str| json!({"id":id,"type":"function","function":{
+            "name":"mcp__get_file_content","arguments":arguments.to_string()
+        }});
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[call("read-1")]}),
+            json!({"role":"tool","tool_call_id":"read-1","content":result.to_string()}),
+            json!({"role":"assistant","tool_calls":[call("read-2")]}),
+            json!({"role":"tool","tool_call_id":"read-2","content":result.to_string()}),
+        ];
+
+        let (reused, saved_chars) = deduplicate_pinned_read_observations(&mut messages, "repo-1");
+
+        assert_eq!(reused, 1);
+        assert!(saved_chars > 0);
+        assert_eq!(messages[1]["content"], result.to_string(), "keep original evidence");
+        let pointer: Value = serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(pointer["observation_reused_from"], "read-1");
+        assert_eq!(pointer["source_sha"], source_sha);
+        assert_eq!(pointer["path"], "src/lib.rs");
+    }
+
+    #[test]
+    fn mutable_status_result_is_never_compacted_as_a_pinned_observation() {
+        let result = json!({"structuredContent":{"status":"OPEN","updated_at":"now"}});
+        let call = |id: &str| json!({"id":id,"type":"function","function":{
+            "name":"mcp__get_merge_request_feedback","arguments":"{}"
+        }});
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[call("status-1")]}),
+            json!({"role":"tool","tool_call_id":"status-1","content":result.to_string()}),
+            json!({"role":"assistant","tool_calls":[call("status-2")]}),
+            json!({"role":"tool","tool_call_id":"status-2","content":result.to_string()}),
+        ];
+        let before = messages.clone();
+
+        let (reused, saved_chars) = deduplicate_pinned_read_observations(&mut messages, "repo-1");
+
+        assert_eq!((reused, saved_chars), (0, 0));
+        assert_eq!(messages, before);
+    }
+}
+
 const MAX_MODEL_ROUNDS: usize = 32;
 
 /// What one worker Job is for. `Coding` is the original behaviour, unchanged;
