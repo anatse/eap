@@ -138,7 +138,11 @@ fn deduplicate_agreement_context(messages: &mut [Value]) -> (usize, usize) {
         }
         let Some(content) = message["content"].as_str() else { continue };
         let Ok(mut result) = serde_json::from_str::<Value>(content) else { continue };
-        let scoped = result.get_mut("structuredContent").filter(|value| value.is_object()).unwrap_or(&mut result);
+        let scoped = if result.get("structuredContent").is_some_and(Value::is_object) {
+            result.get_mut("structuredContent").expect("structured content was checked as an object")
+        } else {
+            &mut result
+        };
         let Some(context) = scoped.get("context").and_then(Value::as_str) else { continue };
         if seen.insert(context.to_owned()) {
             continue;
