@@ -9,12 +9,12 @@
 // narrower line through, every file here is the same kind of one-shot
 // build-time tool.
 //! Workspace utility binary. Two subcommands:
-//! - `lint-deps` (P1-1, `ARCHITECTURE.md` §4.1): fails if `git` ever gains
-//!   a real dependency edge toward `auth`/`metadata`, or if
-//!   `storage`/`secrets` ever gain a real dependency edge toward anything
-//!   beyond `common`. "Real" means a normal (non-dev, non-build)
-//!   dependency — a crate's own test suite reaching for `test-support`
-//!   doesn't create the architectural coupling this guards against.
+//! - `lint-deps` (P1-1, `ARCHITECTURE.md` §4.1, REQ-WSB-001): checks every
+//!   normal (non-dev, non-build) workspace dependency against the table in
+//!   `crate-deps.yaml` — today `git` must not depend on `auth`/`metadata`
+//!   and `storage`/`secrets` only on `common`. A crate's own test suite
+//!   reaching for `test-support` doesn't create the architectural coupling
+//!   this guards against. See `lint_deps.rs`.
 //! - `bench-storage` (PFIX-5, `tasks/phase-fix-architecture-alignment.md`):
 //!   the large-repo `gix`-vs-`git` storage/plumbing bench for
 //!   `ARCHITECTURE.md` §9's #1-ranked risk — see `bench_storage.rs`.
@@ -68,14 +68,13 @@ mod bench_storage;
 mod build_report;
 mod capability_matrix;
 mod clippy_report;
+mod lint_deps;
 mod load_test;
 mod nf11_backfill_report;
 mod report;
 mod seed_pat;
 mod weblint_report;
 
-use cargo_metadata::{DependencyKind, MetadataCommand};
-use std::collections::HashSet;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -91,81 +90,12 @@ fn main() -> ExitCode {
         Some("build-report") => build_report::run(&args[1..]),
         Some("nf11-backfill-report") => nf11_backfill_report::run(&args[1..]),
         Some("capability-matrix") => capability_matrix::run(&args[1..]),
-        Some("lint-deps") | None => lint_deps(),
+        Some("lint-deps") | None => lint_deps::run(),
         Some(other) => {
             eprintln!(
                 "xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, `build-report`, `nf11-backfill-report`, or `capability-matrix`)"
             );
             ExitCode::FAILURE
         }
-    }
-}
-
-fn lint_deps() -> ExitCode {
-    match check_forbidden_edges() {
-        Ok(()) => {
-            println!("xtask lint-deps: OK — no forbidden crate-dependency edges found.");
-            ExitCode::SUCCESS
-        }
-        Err(violations) => {
-            eprintln!("xtask lint-deps: FAILED — forbidden dependency edge(s) found (ARCHITECTURE.md §4.1):");
-            for v in &violations {
-                eprintln!("  - {v}");
-            }
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn check_forbidden_edges() -> Result<(), Vec<String>> {
-    let metadata = MetadataCommand::new().exec().expect("failed to run `cargo metadata`");
-    let workspace_ids: HashSet<_> = metadata.workspace_members.iter().collect();
-    let resolve = metadata.resolve.as_ref().expect("cargo metadata should include a resolve graph");
-
-    let package_name = |id: &cargo_metadata::PackageId| -> &str {
-        metadata
-            .packages
-            .iter()
-            .find(|p| &p.id == id)
-            .map(|p| p.name.as_str())
-            .unwrap_or("<unknown>")
-    };
-
-    // Direct, *normal* (non-dev, non-build) workspace-local dependencies
-    // of `pkg_name` — the only edges that create real architectural
-    // coupling, per this lint's own doc comment.
-    let real_workspace_deps = |pkg_name: &str| -> HashSet<String> {
-        let Some(node) = resolve.nodes.iter().find(|n| package_name(&n.id) == pkg_name) else {
-            return HashSet::new();
-        };
-        node.deps
-            .iter()
-            .filter(|dep| workspace_ids.contains(&dep.pkg))
-            .filter(|dep| dep.dep_kinds.iter().any(|dk| dk.kind == DependencyKind::Normal))
-            .map(|dep| package_name(&dep.pkg).to_string())
-            .collect()
-    };
-
-    let mut violations = Vec::new();
-
-    let git_deps = real_workspace_deps("git");
-    for forbidden in ["auth", "metadata"] {
-        if git_deps.contains(forbidden) {
-            violations.push(format!("git -> {forbidden}"));
-        }
-    }
-
-    for crate_name in ["storage", "secrets"] {
-        for dep in real_workspace_deps(crate_name) {
-            if dep != "common" {
-                violations.push(format!("{crate_name} -> {dep} (only `common` is allowed)"));
-            }
-        }
-    }
-
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(violations)
     }
 }
