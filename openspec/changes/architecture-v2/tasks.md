@@ -21,7 +21,7 @@ change со своими REQ-ID и задачами. Здесь только т�
 
 ## 3. ADR
 
-- [ ] 3.1 Оформить ADR-V2-003 (Model Gateway), ADR-V2-004 (SPI с первой реализацией), ADR-V2-005 (bounded contexts), ADR-V2-006 (deployables), ADR-V2-017 (удаление in-house pipeline engine) как `decision_record` и как design.md change'а Ф0 (Opus → Sonnet; зависит от 1.1; ловушка: ADR фиксирует вариант, отклонённый пользователем).
+- [x] 3.1 Оформить ADR-V2-003 (Model Gateway), ADR-V2-004 (SPI с первой реализацией), ADR-V2-005 (bounded contexts), ADR-V2-006 (deployables), ADR-V2-017 (удаление in-house pipeline engine) как `decision_record` и как design.md change'а Ф0 (Opus → Sonnet; зависит от 1.1; ловушка: ADR фиксирует вариант, отклонённый пользователем). Сделано 2026-10-15: пять файлов в `adr/` (текст в архитектурном change'е, т.к. change Ф0 ещё не создан) и `decision_record` на MR; при проверке фактов исправлены `ObservabilityAdapter` (в production реализации нет) и состав deployable'ов (`knowledge-workers` — условно).
 - [ ] 3.2 Обновить `ARCHITECTURE.md` §2, §4.13 (дефолтные модели и `InferenceProvider`), §4.15 и §8 по принятым решениям (Sonnet; зависит от 1.1; ловушка: целевой документ снова расходится с кодом, `IMPLEMENTATION_PRINCIPLES.md` §6).
 
 ## 4. Следующий change
