@@ -259,6 +259,8 @@ pub enum IsolationClass {
 fn profile_default_max_attempts() -> u32 { 3 }
 fn profile_default_escalation_depth() -> u32 { 1 }
 fn profile_default_advisor_consultations_per_attempt() -> u32 { 1 }
+fn profile_default_max_model_rounds() -> u32 { 32 }
+fn profile_default_max_tool_calls() -> u32 { 256 }
 fn profile_default_provider_retry_delay_seconds() -> u32 { 300 }
 fn profile_default_max_model_limit_wait_seconds() -> u32 { 172_800 }
 
@@ -290,6 +292,12 @@ pub struct AgentProfile {
     pub escalation_depth: u32,
     #[serde(default = "profile_default_advisor_consultations_per_attempt")]
     pub advisor_consultations_per_attempt: u32,
+    /// Maximum model rounds for one managed task chain. Existing per-mode worker safety caps may be lower.
+    #[serde(default = "profile_default_max_model_rounds")]
+    pub max_model_rounds: u32,
+    /// Maximum tool calls for one managed task chain.
+    #[serde(default = "profile_default_max_tool_calls")]
+    pub max_tool_calls: u32,
     /// agent-coding-iteration REQ-ACI-018: the stage sequence this profile's
     /// cycle uses, by slug of a `ProcessDefinition` in the same
     /// `DispatchCatalog`. `None` means the built-in default sequence
@@ -1554,8 +1562,20 @@ mod tests {
             max_attempts: 3,
             escalation_depth: 1,
             advisor_consultations_per_attempt: 1,
+            max_model_rounds: 32,
+            max_tool_calls: 256,
             process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         }
+    }
+
+    #[test]
+    fn profile_loop_limits_are_deserialized_from_the_pinned_profile() {
+        let mut value = serde_json::to_value(profile("coding", 3, true, IsolationClass::Standard)).unwrap();
+        value["max_model_rounds"] = serde_json::json!(24);
+        value["max_tool_calls"] = serde_json::json!(96);
+        let parsed: AgentProfile = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.max_model_rounds, 24);
+        assert_eq!(parsed.max_tool_calls, 96);
     }
 
     #[test]

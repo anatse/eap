@@ -622,7 +622,16 @@ impl Worker {
                 continuation: false,
             });
         }
-        for round in completed_round.saturating_add(1)..=EXPLORE_MAX_ROUNDS {
+        let round_limit = self.config.max_model_rounds.min(EXPLORE_MAX_ROUNDS);
+        for round in completed_round.saturating_add(1)..=round_limit {
+            if tool_calls >= self.config.max_tool_calls {
+                let text = "No answer: the explorer reached the pinned profile tool-call limit.";
+                self.publish_explore(text, false, &sources, &trace, Some("The profile tool-call limit was reached."))
+                    .await;
+                self.report_terminal("failed", text, "tool_call_limit").await.ok();
+                self.emit(HarnessEvent::Finished { outcome: "tool_call_limit".into() });
+                bail!("explore reached the pinned profile tool-call limit ({})", self.config.max_tool_calls);
+            }
             self.emit(HarnessEvent::ModelTurnStarted { round });
             let turn = match self.managed_model_turn("explore", &messages, &tools, None).await {
                 Ok(turn) => turn,
@@ -905,7 +914,7 @@ impl Worker {
         // No answer within the bound: fail, do not invent one -- but say so to
         // the conversation, where a human is waiting for it.
         self.publish_explore(
-            &format!("No answer: the explorer did not finish within {EXPLORE_MAX_ROUNDS} rounds."),
+            &format!("No answer: the explorer did not finish within {round_limit} rounds."),
             false,
             &sources,
             &trace,
@@ -914,12 +923,12 @@ impl Worker {
         .await;
         self.report_terminal(
             "failed",
-            &format!("explore produced no answer within {EXPLORE_MAX_ROUNDS} rounds"),
+            &format!("explore produced no answer within {round_limit} rounds"),
             "explore_no_answer",
         )
         .await
         .ok();
-        bail!("explore produced no answer within {EXPLORE_MAX_ROUNDS} rounds")
+        bail!("explore produced no answer within {round_limit} rounds")
     }
 }
 
@@ -1170,6 +1179,7 @@ pub(super) mod tests {
             model_id: "test-model".into(),
             model_api_key: "k".into(),
             model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "where are conversation events stored?".into(),
             check_command: Vec::new(),
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -1638,6 +1648,17 @@ pub(super) mod tests {
         let last = requests.lock().unwrap().last().unwrap()["messages"].to_string();
         assert!(last.contains("already made this exact call"), "{last}");
         assert!(last.contains("Write the final answer now"), "{last}");
+    }
+
+    #[tokio::test]
+    async fn pinned_round_limit_stops_before_an_extra_model_post() {
+        let (mcp, _) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, requests) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "x"}))); EXPLORE_MAX_ROUNDS + 1]).await;
+        let mut config = explore_config(model, mcp);
+        config.max_model_rounds = 1;
+        let (result, _) = run_explore(config).await;
+        assert!(result.is_err());
+        assert_eq!(requests.lock().unwrap().len(), 1, "the profile cap must bound actual model POSTs");
     }
 
     #[tokio::test]

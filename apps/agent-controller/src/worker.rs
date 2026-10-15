@@ -378,6 +378,9 @@ pub struct WorkerConfig {
     /// How long a model request may stay silent before it is given up: the deployment's setting
     /// (`AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS`), 180 s when the controller names none.
     pub model_request_timeout: Duration,
+    /// Profile-pinned limits shared by coding, explore and propose workers.
+    pub max_model_rounds: usize,
+    pub max_tool_calls: usize,
     pub task_prompt: String,
     pub check_command: Vec<String>,
     /// agent-coding-iteration REQ-ACI-013: commands run in order before
@@ -453,6 +456,16 @@ impl WorkerConfig {
                 required(name)
             }
         };
+        let max_model_rounds = env::var("AGENT_WORKER_MAX_MODEL_ROUNDS").unwrap_or_else(|_| "32".into())
+            .parse::<usize>().context("AGENT_WORKER_MAX_MODEL_ROUNDS must be an integer")?;
+        let max_tool_calls = env::var("AGENT_WORKER_MAX_TOOL_CALLS").unwrap_or_else(|_| "256".into())
+            .parse::<usize>().context("AGENT_WORKER_MAX_TOOL_CALLS must be an integer")?;
+        if !(1..=128).contains(&max_model_rounds) {
+            bail!("AGENT_WORKER_MAX_MODEL_ROUNDS must be between 1 and 128");
+        }
+        if !(1..=4096).contains(&max_tool_calls) {
+            bail!("AGENT_WORKER_MAX_TOOL_CALLS must be between 1 and 4096");
+        }
         Ok(Self {
             mode,
             repository_id: required("AGENT_WORKER_REPOSITORY_ID")?,
@@ -478,6 +491,8 @@ impl WorkerConfig {
                     .unwrap_or_else(|_| "standard".into()),
             )?,
             model_request_timeout: request_timeout_from_env("AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS")?,
+            max_model_rounds,
+            max_tool_calls,
             task_prompt: required("AGENT_WORKER_TASK_PROMPT")?,
             check_command,
             proof_stages,
@@ -1645,6 +1660,8 @@ struct EditSignals {
     last_refusal: Option<String>,
     /// The model was still calling tools when the round budget ran out.
     rounds_exhausted: bool,
+    tool_calls_exhausted: bool,
+    tool_calls_used: usize,
 }
 
 const MAX_FAILURE_EVIDENCE: usize = 4000;
@@ -1670,6 +1687,9 @@ fn classify_failed_check(edited: bool, signals: &EditSignals, exit_code: i32, ou
         }
         if signals.rounds_exhausted {
             return ("stuck", json!({ "rounds": MAX_MODEL_ROUNDS }));
+        }
+        if signals.tool_calls_exhausted {
+            return ("stuck", json!({ "tool_calls": signals.tool_calls_used }));
         }
         return ("no_edit", json!({}));
     }
@@ -2954,6 +2974,7 @@ struct CodingStages<'a> {
     process_identity: Value,
     checkpoint_continuation: bool,
     stage_rounds_used: BTreeMap<String, usize>,
+    tool_calls_used: usize,
     current_stage: Option<String>,
     /// The stages the interrupted attempt finished (REQ-ACI-027): not run again, their output restored.
     resumed_stages: Vec<String>,
@@ -2981,6 +3002,7 @@ impl<'a> CodingStages<'a> {
             process_identity: Value::Null,
             checkpoint_continuation: false,
             stage_rounds_used: BTreeMap::new(),
+            tool_calls_used: 0,
             current_stage: None,
             resumed_stages: Vec::new(),
         }
@@ -3226,6 +3248,7 @@ impl CodingStages<'_> {
         self.found_paths = state["found_paths"].as_array().into_iter().flatten().filter_map(|path| path.as_str().map(str::to_owned)).collect();
         self.worker.advisor_consultations_used = state["advisor_consultations_used"].as_u64().unwrap_or(0) as u32;
         self.stage_rounds_used = serde_json::from_value(state["stage_rounds_used"].clone()).unwrap_or_default();
+        self.tool_calls_used = state["tool_calls_used"].as_u64().unwrap_or(0) as usize;
         self.completed_stages = stages.clone();
         self.resumed_stages = stages;
     }
@@ -3318,6 +3341,7 @@ impl CodingStages<'_> {
             "process": self.process_identity,
             "completed_stages": self.completed_stages,
             "stage_rounds_used": self.stage_rounds_used,
+            "tool_calls_used": self.tool_calls_used,
             "stage_outputs": outputs,
             "declared_checks": declared,
             "found_paths": self.found_paths,
@@ -3538,7 +3562,15 @@ impl CodingStages<'_> {
         let mut ended = false;
         let stage_key = self.current_stage.clone().unwrap_or_else(|| "unknown".into());
         let rounds_used = self.stage_rounds_used.get(&stage_key).copied().unwrap_or(0).min(MAX_MODEL_ROUNDS);
-        for round in rounds_used..MAX_MODEL_ROUNDS {
+        let round_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        let chain_rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
+        let remaining_rounds = round_limit.saturating_sub(chain_rounds_used);
+        for round in rounds_used..rounds_used.saturating_add(remaining_rounds) {
+            if self.tool_calls_used >= self.worker.config.max_tool_calls {
+                self.signals.tool_calls_exhausted = true;
+                self.signals.tool_calls_used = self.tool_calls_used;
+                bail!("coding worker reached the pinned profile tool-call limit ({})", self.worker.config.max_tool_calls);
+            }
             self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
             let budget = self.worker.config.history_max_chars.unwrap_or(DEFAULT_TOOL_HISTORY_CHARS);
             let (cut, freed) = fit_tool_history(&mut self.messages, budget);
@@ -3586,6 +3618,12 @@ impl CodingStages<'_> {
                 break;
             }
             for call in turn.tool_calls {
+                if self.tool_calls_used >= self.worker.config.max_tool_calls {
+                    self.signals.tool_calls_exhausted = true;
+                    self.signals.tool_calls_used = self.tool_calls_used;
+                    bail!("coding worker reached the pinned profile tool-call limit ({})", self.worker.config.max_tool_calls);
+                }
+                self.tool_calls_used = self.tool_calls_used.saturating_add(1);
                 self.worker.emit(HarnessEvent::ToolStarted {
                     name: call.name.clone(),
                     call_id: call.id.clone(),
@@ -3864,6 +3902,7 @@ mod tests {
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
             model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -3894,6 +3933,7 @@ mod tests {
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
             model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -3975,6 +4015,7 @@ mod tests {
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
             model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command,
             proof_stages,
@@ -4182,7 +4223,7 @@ mod tests {
     #[test]
     fn a_failed_check_gets_one_class_from_the_evidence_of_the_attempt() {
         let quiet = EditSignals::default();
-        let refused = EditSignals { refused_edit_calls: 2, last_refusal: Some("old_string not found".into()), rounds_exhausted: true };
+        let refused = EditSignals { refused_edit_calls: 2, last_refusal: Some("old_string not found".into()), rounds_exhausted: true, ..EditSignals::default() };
         let exhausted = EditSignals { rounds_exhausted: true, ..EditSignals::default() };
         let rustc = "error[E0308]: mismatched types\n  --> src/a.rs:1:1";
         let cases: [(&str, bool, &EditSignals, &str, &str); 7] = [
@@ -6541,6 +6582,7 @@ mod tests {
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
             model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -6579,6 +6621,7 @@ mod tests {
             repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, process: None, advisor: None,
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
@@ -6620,6 +6663,7 @@ mod tests {
             model_id: "qwen2.5-coder:1.5b-instruct".into(),
             model_api_key: "secret".into(),
             model_request_timeout: std::time::Duration::from_secs(180), model_tool_call_mode: ModelToolCallMode::OllamaJsonContent,
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "read a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,

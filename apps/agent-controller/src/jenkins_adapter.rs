@@ -223,6 +223,8 @@ impl JenkinsAgentExecutionAdapter {
         params.insert("AGENT_WORKER_WORKSPACE".into(), "/workspace".into());
         params.insert("AGENT_WORKER_MODEL_URL".into(), worker_config.model_url.clone());
         params.insert("AGENT_WORKER_MODEL_ID".into(), worker_config.model_id.clone());
+        params.insert("AGENT_WORKER_MAX_MODEL_ROUNDS".into(), worker_config.max_model_rounds.to_string());
+        params.insert("AGENT_WORKER_MAX_TOOL_CALLS".into(), worker_config.max_tool_calls.to_string());
         params.insert("AGENT_WORKER_MODEL_TOOL_CALL_MODE".into(), worker_config.model_tool_call_mode.clone());
         params.insert("AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS".into(), worker_config.model_request_timeout_seconds.to_string());
         params.insert("AGENT_WORKER_MODE".into(), worker_config.worker_mode.clone());
@@ -298,6 +300,8 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
             resolved_skillsets,
             worker_platform_base_url,
             role,
+            max_model_rounds,
+            max_tool_calls,
             process,
             advisor,
             platform,
@@ -324,6 +328,8 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(serde_json::Value::to_string);
         worker_config.worker_mode = worker_mode_for(role).into();
+        worker_config.max_model_rounds = max_model_rounds;
+        worker_config.max_tool_calls = max_tool_calls;
         worker_config.process = process;
         let checkout = platform
             .repository_checkout(repo_id, worker_platform_base_url)
@@ -773,6 +779,8 @@ pipeline {
             task_prompt: "n/a".into(),
             profile_id: None,
             profile_version: None,
+            max_model_rounds: 32,
+            max_tool_calls: 256,
             checkpoint_id: "checkpoint-live".into(),
             fencing_epoch: 1,
             grant_token: grant_token.into(),

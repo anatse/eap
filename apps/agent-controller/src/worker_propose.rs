@@ -250,7 +250,13 @@ impl Worker {
         // A small model asks the person as an easy way out: the first question is answered with the request once.
         self.checkpoint_propose(&checkpoint, "started").await?;
         // The last tool call, when it failed: what the reminder to a model that fell silent should name.
-        while let Some(round) = checkpoint.loop_state.begin_turn() {
+        let round_limit = self.config.max_model_rounds.min(agent_controller_core::propose::MAX_ROUNDS);
+        while let Some(round) = checkpoint.loop_state.begin_turn_with_limit(round_limit) {
+            if checkpoint.loop_state.tool_calls() >= self.config.max_tool_calls {
+                self.report_propose_terminal("failed", "the pinned profile tool-call limit was reached", "tool_call_limit").await.ok();
+                self.emit(HarnessEvent::Finished { outcome: "tool_call_limit".into() });
+                bail!("proposal stopped at the pinned profile tool-call limit ({})", self.config.max_tool_calls);
+            }
             self.emit(HarnessEvent::ModelTurnStarted { round });
             let turn = match self.managed_model_turn("propose", checkpoint.loop_state.messages(), &tools, agent_controller_core::propose::tool_choice(json_content_mode)).await {
                 Ok(turn) => turn,
@@ -402,9 +408,9 @@ impl Worker {
             }
             self.checkpoint_propose(&checkpoint, "after_tool_result").await?;
         }
-        self.report_propose_terminal("failed", &format!("no proposal was written within {} rounds", agent_controller_core::propose::MAX_ROUNDS), "no_proposal").await.ok();
+        self.report_propose_terminal("failed", &format!("no proposal was written within {round_limit} rounds"), "no_proposal").await.ok();
         self.emit(HarnessEvent::Finished { outcome: "no_proposal".into() });
-        bail!("no proposal was written within {} rounds", agent_controller_core::propose::MAX_ROUNDS)
+        bail!("no proposal was written within {round_limit} rounds")
     }
 }
 
@@ -603,6 +609,7 @@ mod tests {
             model_id: "test-model".into(),
             model_api_key: "k".into(),
             model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "Write the proposal".into(),
             check_command: Vec::new(),
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
