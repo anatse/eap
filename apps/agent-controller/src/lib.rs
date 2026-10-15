@@ -827,6 +827,8 @@ pub struct ManagedJobRetry {
     pub root_profile_version: u32,
     pub state: String,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub active_time_remaining_seconds: Option<u64>,
     /// The process definition the chain is pinned to (REQ-ACI-020), as its intent holds it.
     #[serde(default)]
     pub process: Option<serde_json::Value>,
@@ -2411,6 +2413,7 @@ impl PlatformTaskClient {
         escalation_profile: Option<(&str, u32, u32)>,
         provider_retry_delay_seconds: u32,
         model_limit_wait_seconds: u32,
+        max_active_time_seconds: Option<u64>,
     ) -> anyhow::Result<ManagedRetryReservation> {
         let url = format!("{}/repos/{repo_id}/managed-job-intents/{intent_id}/retry", self.base_url);
         let response = self.http.post(url)
@@ -2421,6 +2424,7 @@ impl PlatformTaskClient {
                 "escalation_depth": escalation_depth,
                 "provider_retry_delay_seconds": provider_retry_delay_seconds,
                 "max_model_limit_wait_seconds": model_limit_wait_seconds,
+                "max_active_time_seconds": max_active_time_seconds,
                 "escalation_profile": escalation_profile.map(|(profile_id, profile_version, max_attempts)| serde_json::json!({
                     "profile_id": profile_id, "profile_version": profile_version, "max_attempts": max_attempts
                 }))
@@ -3254,7 +3258,7 @@ async fn reconcile_managed_intents(
                             operation_key: intent.operation_key.clone(), profile_id: selection.profile.id.clone(),
                             profile_version: selection.profile.version, profile_attempt: 1, escalation_level: 0,
                             root_profile_id: selection.profile.id.clone(), root_profile_version: selection.profile.version,
-                            state: intent.state.clone(), last_error: intent.last_error.clone(), process: None,
+                            state: intent.state.clone(), last_error: intent.last_error.clone(), active_time_remaining_seconds: None, process: None,
                         };
                         let escalation = target.checked(client, escalation_candidate(client, catalog, &retry_context).await, StartDiagnosticCode::RetryProfileUnavailable).await?;
                         let reservation = target.checked(client, client.reserve_managed_retry(
@@ -3263,6 +3267,7 @@ async fn reconcile_managed_intents(
                             escalation.as_ref().map(|(id, version, attempts)| (id.as_str(), *version, *attempts)),
                             selection.profile.provider_retry_delay_seconds,
                             selection.profile.max_model_limit_wait_seconds,
+                            Some(selection.profile.deadline_seconds),
                         ).await, StartDiagnosticCode::RetryPreparationFailed).await?;
                         tracing::info!(
                             intent_id = %intent.id,
@@ -3639,7 +3644,11 @@ async fn reconcile_managed_retries(
                 continue;
             }
         };
-        let spec = match agent_controller_core::build_job_spec(&retry.operation_key, &selection.profile_selection()) {
+        let mut retry_profile = selection.profile_selection();
+        if let Some(remaining) = retry.active_time_remaining_seconds {
+            retry_profile.profile.deadline_seconds = retry_profile.profile.deadline_seconds.min(remaining);
+        }
+        let spec = match agent_controller_core::build_job_spec(&retry.operation_key, &retry_profile) {
             Ok(value) => value,
             Err(error) => {
                 let message = format!("{error:?}");
@@ -3655,14 +3664,23 @@ async fn reconcile_managed_retries(
             if is_terminal_agent_run(&run.status) {
                 if continues_after_run(&run) {
                     let escalation = DiagnosticTarget::retry(&retry).checked(client, escalation_candidate(client, catalog, &retry).await, StartDiagnosticCode::RetryProfileUnavailable).await?;
-                    let root_depth = catalog.profiles.iter()
-                        .find(|profile| profile.id == retry.root_profile_id && profile.version == retry.root_profile_version)
-                        .map(|profile| profile.escalation_depth).unwrap_or(0);
+                    let root_profile = catalog.profiles.iter()
+                        .find(|profile| profile.id == retry.root_profile_id && profile.version == retry.root_profile_version);
+                    let root_depth = root_profile.map(|profile| profile.escalation_depth).unwrap_or(0);
+                    let root_active_time = root_profile.map(|profile| profile.deadline_seconds);
+                    if retry.active_time_remaining_seconds.is_some() && root_active_time.is_none() {
+                        let message = "the root profile is unavailable; the active-time chain budget cannot be renewed";
+                        let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(message)).await;
+                        metrics.blocked();
+                        DiagnosticTarget::retry(&retry).report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
+                        continue;
+                    }
                     let reservation = DiagnosticTarget::retry(&retry).checked(client, client.reserve_managed_retry(
                         &retry.repo_id, &retry.intent_id, &retry.child_run_id, selection.profile.max_attempts,
                         root_depth, escalation.as_ref().map(|(id, version, attempts)| (id.as_str(), *version, *attempts)),
                         selection.profile.provider_retry_delay_seconds,
                         selection.profile.max_model_limit_wait_seconds,
+                        root_active_time,
                     ).await, StartDiagnosticCode::RetryPreparationFailed).await?;
                     if reservation.decision == "retry_reserved" {
                         tracing::info!(intent_id = %retry.intent_id, parent_run_id = %retry.child_run_id, "bounded managed retry reserved");
@@ -4717,7 +4735,7 @@ mod tests {
             id: "retry-1".into(), intent_id: "i".into(), repo_id: "r".into(), task_id: "t".into(), attempt: 2,
             parent_run_id: "run-1".into(), child_run_id: "run-2".into(), operation_key: "o".into(),
             profile_id: "weak".into(), profile_version: 1, profile_attempt: 2, escalation_level: 0,
-            root_profile_id: "weak".into(), root_profile_version: 1, state: "job_created".into(), last_error: None, process: None,
+            root_profile_id: "weak".into(), root_profile_version: 1, state: "job_created".into(), last_error: None, active_time_remaining_seconds: None, process: None,
         };
         let offered = escalation_candidate(&client, &catalog, &retry).await.unwrap();
         assert_eq!(offered.map(|(id, version, _)| (id, version)), Some(("strong".to_owned(), 1)));
@@ -5543,11 +5561,12 @@ mod tests {
         });
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
 
-        client.reserve_managed_retry("r", "i", "run", 3, 0, None, 900, 172_800).await.unwrap();
+        client.reserve_managed_retry("r", "i", "run", 3, 0, None, 900, 172_800, Some(3_600)).await.unwrap();
 
         let sent: serde_json::Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
         assert_eq!(sent["provider_retry_delay_seconds"], 900, "{sent}");
         assert_eq!(sent["max_attempts"], 3);
+        assert_eq!(sent["max_active_time_seconds"], 3_600);
     }
 
     /// REQ-ACI-016: the advisor's key is asked of the platform as the advisor's, not as the run's own.

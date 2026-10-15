@@ -758,6 +758,9 @@ pub struct ReserveManagedRetryRequest {
     /// Absent: [`DEFAULT_MODEL_LIMIT_WAIT_SECONDS`].
     #[serde(default)]
     pub max_model_limit_wait_seconds: Option<u32>,
+    /// The root pinned profile's active-time budget for the entire retry chain.
+    #[serde(default)]
+    pub max_active_time_seconds: Option<u64>,
 }
 
 /// How long a retry waits after a provider failure that did not say how long to wait.
@@ -797,6 +800,7 @@ pub struct ManagedJobRetryResponse {
     pub root_profile_version: u32,
     pub state: String,
     pub last_error: Option<String>,
+    pub active_time_remaining_seconds: Option<u64>,
     /// The process definition the chain is pinned to (REQ-ACI-020): the intent's, so every retry of the
     /// chain walks the one the first attempt did.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -848,6 +852,8 @@ struct RetryRow {
     state: String,
     last_error: Option<String>,
     #[sqlx(default)]
+    active_time_remaining_seconds: Option<i64>,
+    #[sqlx(default)]
     process: Option<serde_json::Value>,
 }
 
@@ -870,6 +876,7 @@ impl From<RetryRow> for ManagedJobRetryResponse {
             root_profile_version: row.root_profile_version as u32,
             state: row.state,
             last_error: row.last_error,
+            active_time_remaining_seconds: row.active_time_remaining_seconds.and_then(|seconds| u64::try_from(seconds).ok()),
             process: row.process,
         }
     }
@@ -988,6 +995,19 @@ async fn reserve_retry_paused(
     max_attempts: u32, escalation_depth: u32, escalation_profile: Option<&RetryEscalationProfile>,
     noop_is_legitimate: bool, provider_retry_delay_seconds: u32, model_limit_wait_seconds: u32,
 ) -> Result<ReserveManagedRetryResponse, Error> {
+    reserve_retry_paused_with_active_time(
+        pool, repo_id, intent_id, expected_run_id, max_attempts, escalation_depth,
+        escalation_profile, noop_is_legitimate, provider_retry_delay_seconds, model_limit_wait_seconds, None,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reserve_retry_paused_with_active_time(
+    pool: &sqlx::PgPool, repo_id: RepoId, intent_id: Uuid, expected_run_id: Uuid,
+    max_attempts: u32, escalation_depth: u32, escalation_profile: Option<&RetryEscalationProfile>,
+    noop_is_legitimate: bool, provider_retry_delay_seconds: u32, model_limit_wait_seconds: u32,
+    max_active_time_seconds: Option<u64>,
+) -> Result<ReserveManagedRetryResponse, Error> {
     if max_attempts == 0 || max_attempts > 100 { return Err(Error::InvalidInput("max_attempts must be between 1 and 100".into())); }
     if escalation_depth > 1 { return Err(Error::InvalidInput("escalation_depth must be between 0 and 1".into())); }
     if escalation_profile.is_some_and(|p| p.profile_id.trim().is_empty() || p.profile_version == 0 || p.max_attempts == 0 || p.max_attempts > 100) {
@@ -1019,7 +1039,7 @@ async fn reserve_retry_paused(
     if let Some(existing) = sqlx::query_as::<_, RetryRow>(
         "SELECT id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
                 operation_key, profile_id, profile_version, profile_attempt, escalation_level,
-                root_profile_id, root_profile_version, state, last_error
+                root_profile_id, root_profile_version, state, last_error, active_time_remaining_seconds
            FROM managed_job_retry WHERE intent_id = $1 AND parent_run_id = $2"
     ).bind(intent_id).bind(expected_run_id)
         .fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))? {
@@ -1067,6 +1087,49 @@ async fn reserve_retry_paused(
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         return Ok(ReserveManagedRetryResponse { decision: "exhausted".into(), retry: None, blocked_task: None });
     }
+    let active_time_remaining_seconds = if let Some(limit) = max_active_time_seconds {
+        if limit == 0 || limit > i64::MAX as u64 {
+            return Err(Error::InvalidInput("max_active_time_seconds must be between 1 and i64::MAX".into()));
+        }
+        let (run_count, missing_count, spent_seconds): (i64, i64, i64) = sqlx::query_as(
+            "WITH RECURSIVE chain(run_id) AS (
+                 SELECT $1::uuid
+                 UNION
+                 SELECT retry.parent_run_id
+                   FROM managed_job_retry retry JOIN chain ON retry.child_run_id = chain.run_id
+                  WHERE retry.intent_id = $2
+             )
+             SELECT count(run.id)::bigint,
+                    count(*) FILTER (WHERE run.id IS NULL OR run.started_at IS NULL OR run.finished_at IS NULL)::bigint,
+                    COALESCE(ceil(sum(GREATEST(extract(epoch FROM (run.finished_at - run.started_at)), 0))), 0)::bigint
+               FROM chain LEFT JOIN agent_run run ON run.id = chain.run_id AND run.repo_id = $3"
+        ).bind(expected_run_id).bind(intent_id).bind(repo_id.as_uuid())
+         .fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        if run_count == 0 || missing_count > 0 {
+            let message = format!("active-time budget is unknown: {missing_count} run(s) in the retry chain lack start or finish timestamps; retry stopped");
+            sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = $3, updated_at = now() WHERE id = $1 AND repo_id = $2")
+                .bind(intent_id).bind(repo_id.as_uuid()).bind(&message).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            sqlx::query("UPDATE managed_job_retry SET state = 'exhausted', last_error = $3, updated_at = now() WHERE intent_id = $1 AND child_run_id = $2")
+                .bind(intent_id).bind(expected_run_id).bind(&message).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+            return Ok(ReserveManagedRetryResponse { decision: "exhausted".into(), retry: None, blocked_task: None });
+        }
+        if spent_seconds >= limit as i64 {
+            let message = format!("active-time budget exhausted: {spent_seconds}s used of {limit}s; retry stopped");
+            sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = $3, updated_at = now() WHERE id = $1 AND repo_id = $2")
+                .bind(intent_id).bind(repo_id.as_uuid()).bind(&message).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            sqlx::query("UPDATE managed_job_retry SET state = 'exhausted', last_error = $3, updated_at = now() WHERE intent_id = $1 AND child_run_id = $2")
+                .bind(intent_id).bind(expected_run_id).bind(&message).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+            return Ok(ReserveManagedRetryResponse { decision: "exhausted".into(), retry: None, blocked_task: None });
+        }
+        Some(limit - spent_seconds as u64)
+    } else {
+        None
+    };
+    let active_time_remaining_seconds_db = active_time_remaining_seconds
+        .map(|seconds| i64::try_from(seconds).map_err(|_| Error::InvalidInput("active-time remaining seconds exceed the database range".into())))
+        .transpose()?;
     let prior: Option<(i32, i32, String, i32, Uuid)> = sqlx::query_as(
         "SELECT profile_attempt, escalation_level, root_profile_id, root_profile_version, parent_run_id FROM managed_job_retry WHERE intent_id = $1 AND child_run_id = $2"
     ).bind(intent_id).bind(expected_run_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
@@ -1193,17 +1256,18 @@ async fn reserve_retry_paused(
         "INSERT INTO managed_job_retry
             (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key,
              profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version,
-             not_before, last_error, wait_limit_seconds)
+             not_before, last_error, wait_limit_seconds, active_time_remaining_seconds)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
-                 CASE WHEN $14::bigint IS NULL THEN NULL ELSE now() + ($14::bigint * interval '1 second') END, $15, $16::integer)
+                 CASE WHEN $14::bigint IS NULL THEN NULL ELSE now() + ($14::bigint * interval '1 second') END, $15, $16::integer, $17::bigint)
          ON CONFLICT (intent_id, attempt) DO UPDATE SET updated_at = managed_job_retry.updated_at
          RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
                    operation_key, profile_id, profile_version, profile_attempt, escalation_level,
-                   root_profile_id, root_profile_version, state, last_error"
+                   root_profile_id, root_profile_version, state, last_error, active_time_remaining_seconds"
     ).bind(intent_id).bind(repo_id.as_uuid()).bind(task_id)
         .bind(attempt).bind(expected_run_id).bind(child_run_id).bind(&operation_key).bind(next_profile_id)
         .bind(next_profile_version).bind(next_profile_attempt).bind(next_escalation).bind(root_profile_id)
-        .bind(root_profile_version).bind(pause_seconds).bind(waiting).bind(pause_seconds.map(|_| limit)).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        .bind(root_profile_version).bind(pause_seconds).bind(waiting).bind(pause_seconds.map(|_| limit))
+        .bind(active_time_remaining_seconds_db).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     // REQ-ACI-028 (design §6): a failure that named its reset time pauses the intent's deployment until then. A later
     // pause extends the current one; an earlier one never shortens it. A failure without a reset time pauses nothing.
     let named_reset = provider_failure.as_ref().and_then(|data| data["retry_after_seconds"].as_i64()).is_some_and(|seconds| seconds > 0);
@@ -1267,7 +1331,7 @@ pub async fn reserve_retry(
         Ok(_) => false,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
-    match reserve_retry_paused(
+    match reserve_retry_paused_with_active_time(
         &state.db_pool,
         repo_id,
         intent_id,
@@ -1278,6 +1342,7 @@ pub async fn reserve_retry(
         noop_is_legitimate,
         request.provider_retry_delay_seconds.unwrap_or(DEFAULT_PROVIDER_RETRY_DELAY_SECONDS),
         request.max_model_limit_wait_seconds.unwrap_or(DEFAULT_MODEL_LIMIT_WAIT_SECONDS).min(MAX_MODEL_LIMIT_WAIT_SECONDS),
+        request.max_active_time_seconds,
     )
     .await
     {
@@ -1306,7 +1371,7 @@ async fn set_retry_state(
         "UPDATE managed_job_retry SET state = $3, last_error = $4, updated_at = now()
           WHERE id = $1 AND repo_id = $2 AND ($5::text IS NULL OR state = $5)
       RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
-                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error",
+                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error, active_time_remaining_seconds",
     )
     .bind(retry_id).bind(repo_id.as_uuid()).bind(state).bind(last_error).bind(expected_state)
     .fetch_optional(&mut **tx).await? {
@@ -1314,7 +1379,7 @@ async fn set_retry_state(
     }
     sqlx::query_as::<_, RetryRow>(
         "SELECT id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
-                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error
+                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error, active_time_remaining_seconds
            FROM managed_job_retry WHERE id = $1 AND repo_id = $2",
     )
     .bind(retry_id).bind(repo_id.as_uuid())
@@ -1460,6 +1525,7 @@ const LIST_DUE_RETRIES_SQL: &str = "SELECT retry.id, retry.intent_id, retry.repo
                 retry.parent_run_id, retry.child_run_id, retry.operation_key,
                 retry.profile_id, retry.profile_version, retry.profile_attempt, retry.escalation_level,
                 retry.root_profile_id, retry.root_profile_version, retry.state, retry.last_error,
+                retry.active_time_remaining_seconds,
                 (SELECT intent.process FROM managed_job_intent intent WHERE intent.id = retry.intent_id) AS process
            FROM managed_job_retry retry
           WHERE (retry.state IN ('reserved', 'run_created') AND (retry.not_before IS NULL OR retry.not_before <= now())
@@ -3850,5 +3916,114 @@ mod managed_retry_tests {
         execution_for(&pool, queue.repo_id, queue.tasks[1], "paused").await;
         let held = wait_of(queue.tasks[1]).await;
         assert_eq!(held["dispatch_wait"]["reason"].as_str(), Some("execution_paused"), "{held}");
+    }
+
+    #[tokio::test]
+    async fn active_time_budget_counts_run_time_but_excludes_retry_wait() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query(
+            "UPDATE agent_run SET started_at = now() - interval '1 day',
+                                  finished_at = now() - interval '1 day' + interval '3 seconds'
+              WHERE id = $1",
+        )
+        .bind(root_run)
+        .execute(&pool)
+        .await
+        .unwrap();
+        classify_root(&pool, root_run, "provider_unavailable").await;
+
+        let first = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.decision, "retry_reserved");
+        let first_retry = first.retry.unwrap();
+        assert_eq!(first_retry.active_time_remaining_seconds, Some(7), "the root run spends 3 of 10 seconds");
+        let waiting: bool = sqlx::query_scalar("SELECT not_before > now() FROM managed_job_retry WHERE id = $1")
+            .bind(first_retry.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(waiting, "provider backoff is scheduled");
+        sqlx::query("UPDATE managed_job_retry SET created_at = now() - interval '1 day', not_before = now() - interval '1 second' WHERE id = $1")
+            .bind(first_retry.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        fail_reserved_child(&pool, repo_id, intent_id, &first_retry, "test_failed").await;
+        sqlx::query(
+            "UPDATE agent_run SET started_at = now() - interval '10 seconds',
+                                  finished_at = now() - interval '6 seconds'
+              WHERE id = $1",
+        )
+        .bind(first_retry.child_run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let second = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, first_retry.child_run_id, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.decision, "retry_reserved");
+        assert_eq!(second.retry.unwrap().active_time_remaining_seconds, Some(3), "the 4-second retry run spends from the same cumulative budget; the long wait did not");
+    }
+
+    #[tokio::test]
+    async fn active_time_unknown_timestamps_stop_retry_durably() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query("UPDATE agent_run SET started_at = NULL WHERE id = $1")
+            .bind(root_run)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let stopped = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped.decision, "exhausted");
+        assert!(stopped.retry.is_none(), "unknown duration is not treated as zero");
+        let (state, last_error): (String, String) = sqlx::query_as(
+            "SELECT state, last_error FROM managed_job_intent WHERE id = $1",
+        )
+        .bind(intent_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "blocked");
+        assert!(last_error.contains("unknown"), "{last_error}");
+    }
+
+    #[tokio::test]
+    async fn active_time_budget_exhaustion_does_not_reserve_another_attempt() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query(
+            "UPDATE agent_run SET started_at = now() - interval '10 seconds', finished_at = now() WHERE id = $1",
+        )
+        .bind(root_run)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let stopped = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped.decision, "exhausted");
+        assert!(stopped.retry.is_none());
+        let last_error: String = sqlx::query_scalar("SELECT last_error FROM managed_job_intent WHERE id = $1")
+            .bind(intent_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(last_error.contains("10s used of 10s"), "{last_error}");
     }
 }

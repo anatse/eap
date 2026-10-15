@@ -97,3 +97,7 @@ V1 — Streamable HTTP tools/list (с pagination), tools/call, protocol negotiat
 Diagnostics содержат connection/version/tool, policy verdict, latency, bounded masked result/error и correlation, но не secret. Side-effect timeout — unknown с reconcile/idempotency, без blanket retry. Отмена Run/отзыв подключения прекращает следующие вызовы; разрешённый ранее pin не отменяет revoke. Responses/resources рассматриваются как данные, не instructions. Model-visible results проходят D5.
 
 Stdio, arbitrary process execution в server, управление полным ресурсным пространством/prompts, wildcard tools по умолчанию и перенос private conversation в upstream не входят V1. Альтернатива — передать worker список URL/секретов и платформенный token: проще, но обходится control boundary и общий аудит; отвергнуто.
+
+## Решение по общему active-time budget
+
+Пользователь подтвердил: `deadline_seconds` корневого pinned profile — единый лимит активного времени всей managed retry chain. Для лимита суммируется только длительность каждого Agent Run от `started_at` до `finished_at`; пауза между Run, в том числе ожидание provider retry, не учитывается. Если timestamp любого Run в цепочке отсутствует, продолжение останавливается с durable диагностикой: неизвестное время не считается нулём. Cache не меняет этот лимит.
