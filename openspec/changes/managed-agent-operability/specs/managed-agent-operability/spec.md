@@ -49,7 +49,7 @@ REST/MCP/UI MUST использовать один adoption сервис с prev
 
 #### Scenario: Исправление открытого proposal
 - **WHEN** новая явная request пользователя меняет выбранный open proposal на ожидаемом SHA
-- **THEN** новая версия появляется в том же MR, worker завершает publication, UI показывает updated
+- **THEN** новая версия появляется в том же MR, worker завершает publication текущего request до следующего model POST, UI показывает updated
 - **AND** retry после потерянного ответа находит тот же результат
 
 #### Scenario: Исправление слитой постановки
@@ -82,7 +82,7 @@ Worker, gateway и UI MUST позволять scoped reply/addressed, согла
 
 ### Requirement: Все managed model requests укладываются в общий бюджет контекста
 <!-- id: REQ-MAR-006 -->
-Coding/explore/propose/advisor MUST учитывать final prompt, tools schemas и output reserve, устранять точные повторы и сохранять bounded compaction в checkpoint. Действующие instructions, task pins, pending side effects и связи tool-call/result MUST сохраняться. Raw evidence MUST NOT подменяться summary; estimated, per-request context, cumulative reported usage и billable/cached/unknown MUST различаться. Tools MUST предоставлять точные bounded observations с immutable source и continuation metadata до сериализации. Masking MUST сохранять восстановимость источников; defaults MUST проверяться парными quality benchmarks, а не одним failed transcript.
+Coding/explore/propose/advisor MUST учитывать final prompt, tools schemas и output reserve, устранять точные повторы и сохранять bounded compaction в checkpoint. Действующие instructions, task pins, pending side effects и связи tool-call/result MUST сохраняться. Raw evidence MUST NOT подменяться summary; estimated, per-request context, cumulative reported usage и billable/cached/unknown MUST различаться. Tools MUST предоставлять точные bounded observations с immutable source и continuation metadata до сериализации. Masking MUST сохранять восстановимость источников; defaults MUST проверяться парными quality benchmarks, а не одним failed transcript. Deployment/provider adapter MUST учитывать фактические возможности prompt cache, поддержанные настройки и стабильность разрешённого prefix; cache MUST NOT считаться compaction или доказательством уменьшения окна. Normalized usage и доступные original provider counters MUST доходить через proxy/adapter до existing ledger и REST/MCP/UI без двойного учёта total/cached input; unknown MUST NOT превращаться в ноль. Стоимость MUST иметь источник/currency/версию тарифа либо оставаться unknown. Повторные pinned read-only observations MAY переиспользоваться при текущей проверке прав; live status/policy MUST NOT считаться свежими по cache hit. Worker MUST применять закреплённые profile limits и диагностировать повторения без прогресса в existing chain budget. Proposal repair MUST поддерживать локализованные проблемы/missing sources и bounded patch с CAS через существующий сервис, повторно валидирующий полный кандидат.
 
 #### Scenario: Длинная история перед следующим POST
 - **WHEN** final input превышает разрешённый бюджет
@@ -103,6 +103,36 @@ Coding/explore/propose/advisor MUST учитывать final prompt, tools schem
 - **WHEN** continuation требует источник скрытого completed read-only observation
 - **THEN** восстанавливается исходное сохранённое observation с его pins и attribution
 - **AND** policy/pending effects и raw evidence не подменяются summary или текущим default branch
+
+#### Scenario: Повторный prompt использует возможности конкретного deployment
+- **WHEN** повторяется model request с допустимым неизменным prefix через настроенный provider/proxy
+- **THEN** adapter соблюдает automatic/explicit/unsupported/unknown cache mode, а для поддержанного mode сохраняет стабильную сериализацию и передаёт необходимые настройки
+- **AND** cache hit/miss подтверждается provider usage либо остаётся unknown; смена instructions/tools/permissions/model меняет соответствующий prefix и не сохраняет stale policy ради экономии
+
+#### Scenario: Proxy потерял cache counters
+- **WHEN** upstream сообщает cache read/write/miss, а промежуточный transport не передаёт эти поля либо не сообщает цену
+- **THEN** учёт различает original/normalized/reported/unknown и показывает диагностический пробел на пути provider → proxy → adapter → ledger → REST/MCP/UI
+- **AND** cached input, уже включённый provider в total input, не суммируется дважды; retry receipt с тем же request key не удваивает расход, неизвестная цена не становится нулевой
+
+#### Scenario: Повторное чтение pinned source после revoke
+- **WHEN** агент повторно запрашивает cached observation immutable source после изменения прав
+- **THEN** live authorization выполняется до выдачи observation и запрещённый доступ отказывается независимо от cache hit
+- **AND** source identity/hash сохраняется для разрешённого чтения; mutable branch/status/Gate/policy заново разрешаются или читаются
+
+#### Scenario: Повторения не меняют состояние работы
+- **WHEN** worker достигает закреплённого profile limit по rounds/calls/active time либо повторяет действия без прогресса phase/source/evidence/publication
+- **THEN** следующий платный POST останавливается с долговечной причиной, spent/remaining budget и допустимым next action
+- **AND** retry не обнуляет cumulative chain accounting, а provider wait, допустимый reconcile и восстановление source не объявляются автоматически бесполезным повтором
+
+#### Scenario: Proposal требует дочитать один источник
+- **WHEN** proposal validation возвращает source_not_seen или локальную ошибку для текущего candidate
+- **THEN** ответ локализует проблему и missing source по immutable path/SHA/range, когда он известен; worker читает необходимое и отправляет bounded patch/section update с expected candidate hash
+- **AND** existing service проверяет весь восстановленный candidate и source ledger, сохраняет непричастные разделы и прежний MR/slug, отказывает stale base и находит прежний результат после lost response без новой publication
+
+#### Scenario: Экономия сравнивается по принятому результату
+- **WHEN** выбираются defaults tools/masking/summary/cache для managed roles
+- **THEN** paired benchmark на одинаковых задачах и закреплённых model/profile/tool версиях сравнивает качество, latency, cold/warm/miss/unsupported/unknown cache и весь расход цепочек на число принятых результатов
+- **AND** failed attempts, retries, cache writes и unknown costs не исключаются из отчёта; при нуле принятых результатов метрика не выдаётся за стоимость успешного результата и процент экономии не обещается без baseline
 
 ### Requirement: Внешние MCP подключаются управляемо в области организации
 <!-- id: REQ-MAR-007 -->
