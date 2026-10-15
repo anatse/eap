@@ -605,6 +605,9 @@ struct ModelHttpError {
 }
 
 fn model_request_outcome(error: &anyhow::Error) -> &'static str {
+    if error.chain().any(|cause| cause.is::<ModelDeadlineExceeded>()) {
+        return "transient_failure";
+    }
     if let Some(http) = error.chain().find_map(|cause| cause.downcast_ref::<ModelHttpError>()) {
         return match http.status {
             400 | 401 | 403 => "permanent_failure",
@@ -620,6 +623,20 @@ fn model_request_outcome(error: &anyhow::Error) -> &'static str {
         "permanent_failure"
     }
 }
+
+/// The probe request of a half-open breaker ran past the deadline of its permit and was given up.
+#[derive(Debug)]
+pub(super) struct ModelDeadlineExceeded {
+    pub seconds: u64,
+}
+
+impl std::fmt::Display for ModelDeadlineExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the probe model request ran past its deadline of {} seconds", self.seconds)
+    }
+}
+
+impl std::error::Error for ModelDeadlineExceeded {}
 
 /// Admission refused a model request because the deployment budget is exhausted.
 /// The controller uses the retry time to keep the durable intent waiting.
@@ -733,6 +750,9 @@ fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
     }
     if is_model_timeout(error) {
         return Some(AttemptFailure::new("provider_unavailable", "provider_unavailable: the model request went silent".to_owned(), json!({ "status": null, "message": "timeout" })));
+    }
+    if error.chain().any(|cause| cause.is::<ModelDeadlineExceeded>()) {
+        return Some(AttemptFailure::new("provider_unavailable", "provider_unavailable: the probe model request ran past its deadline".to_owned(), json!({ "status": null, "message": "probe deadline" })));
     }
     None
 }
@@ -2007,7 +2027,17 @@ impl Worker {
             }));
         }
         let started = std::time::Instant::now();
-        let result = model.stream_chat_with_output_cap(messages, tools, tool_choice, output_cap).await;
+        // REQ-PLW-017: the request that holds the probe permit of a half-open breaker may run only as long as the permit lives; past that
+        // it is given up as a temporary failure, so a stream that never ends cannot hold the breaker.
+        let probe_deadline = admission.get("probe_deadline_seconds").and_then(Value::as_u64);
+        let call = model.stream_chat_with_output_cap(messages, tools, tool_choice, output_cap);
+        let result = match probe_deadline {
+            Some(seconds) => match tokio::time::timeout(std::time::Duration::from_secs(seconds), call).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::Error::new(ModelDeadlineExceeded { seconds })),
+            },
+            None => call.await,
+        };
         if self.journal.enabled() {
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let body = match &result {
@@ -4787,7 +4817,7 @@ mod tests {
             },
             "rank": 0, "continuation": true
         });
-        let (platform, _) = mock_platform_answering_best_with_budget(json!({}), best, false).await;
+        let (platform, _) = mock_platform_answering_best_with_budget(json!({}), best, false, None).await;
         let (model, hits, requests) = mock_model_recording(vec!["edit stage resumed".into()]).await;
         let mut worker = worker_talking_to(workspace.clone(), &model);
         worker.config.platform_url = platform;
@@ -5148,14 +5178,14 @@ mod tests {
 
     /// [`mock_platform_answering`] whose `get_best_checkpoint` answers `best`.
     async fn mock_platform_answering_best(declared: serde_json::Value, best: serde_json::Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
-        mock_platform_answering_best_with_budget(declared, best, false).await
+        mock_platform_answering_best_with_budget(declared, best, false, None).await
     }
 
     async fn mock_platform_budget_refusal(best: serde_json::Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
-        mock_platform_answering_best_with_budget(json!({}), best, true).await
+        mock_platform_answering_best_with_budget(json!({}), best, true, None).await
     }
 
-    async fn mock_platform_answering_best_with_budget(declared: serde_json::Value, best: serde_json::Value, refuse_budget: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    async fn mock_platform_answering_best_with_budget(declared: serde_json::Value, best: serde_json::Value, refuse_budget: bool, probe_deadline: Option<u64>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use tokio::io::AsyncReadExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -5181,7 +5211,9 @@ mod tests {
                         ("429 Too Many Requests", json!({ "code": "token_budget", "retry_at": "2030-01-01T00:00:00Z" }).to_string())
                     } else {
                         let admission = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or(Value::Null);
-                        ("200 OK", json!({ "request_id": "request", "request_key": admission.get("request_key"), "send_to_model": true, "request_state": "reserved", "reserved_tokens": 100, "max_output_tokens": 64 }).to_string())
+                        let mut reply = json!({ "request_id": "request", "request_key": admission.get("request_key"), "send_to_model": true, "request_state": "reserved", "reserved_tokens": 100, "max_output_tokens": 64 });
+                        if let Some(seconds) = probe_deadline { reply["probe_deadline_seconds"] = json!(seconds); }
+                        ("200 OK", reply.to_string())
                     };
                     let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply);
                     let _ = socket.write_all(response.as_bytes()).await;
@@ -5650,6 +5682,36 @@ mod tests {
         assert_eq!(super::provider_unavailable(&budget).unwrap().data["limit_source"], "deployment_budget");
         assert!(refusal(json!({ "code": "token_request_exceeds_budget", "message": "too big" })).unwrap().downcast_ref::<super::RequestExceedsBudget>().is_some());
         assert!(refusal(json!({ "code": "something_else" })).is_none() && super::admission_refusal("not json").is_none());
+    }
+
+    /// plw 4.48 (REQ-PLW-017): the request that holds the probe permit of a half-open breaker runs only as long as the permit
+    /// allows. A model that accepts the connection and never answers is cut off at the deadline named by admission, by the real client,
+    /// and the receipt says `transient_failure`: a probe that never ends cannot hold the breaker.
+    #[tokio::test]
+    async fn a_probe_request_that_never_ends_is_cut_off_at_the_deadline_of_its_permit() {
+        let (platform, calls) = mock_platform_answering_best_with_budget(json!({}), json!({}), false, Some(1)).await;
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}", silent.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = silent.accept().await { held.push(socket); }
+        });
+        let workspace = unique_workspace("probe-deadline");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_talking_to(workspace.clone(), &model_url);
+        worker.config.platform_url = platform;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+
+        let started = std::time::Instant::now();
+        let error = worker.managed_model_turn("coding", &[json!({"role":"user","content":"hello"})], &[], None).await.expect_err("the silent model never answers");
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "cut off by the deadline of 1 s, not by a read timeout: {:?}", started.elapsed());
+        assert!(error.chain().any(|cause| cause.is::<super::ModelDeadlineExceeded>()), "{error:#}");
+        assert_eq!(super::model_request_outcome(&error), "transient_failure");
+        assert!(super::provider_unavailable(&error).is_some(), "a probe that ran out of time is a provider failure the chain waits on");
+        let receipt = test_lock(&calls).iter().find(|call| call["name"] == "record_agent_run_usage").cloned().expect("the outcome is reported");
+        assert_eq!(receipt["arguments"]["request_outcome"], "transient_failure", "{receipt}");
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     #[test]
