@@ -3218,14 +3218,16 @@ impl CodingStages<'_> {
         use agent_controller_core::plan::{check_plan, parse_plan, PlanProblem};
         let mut asked = self.messages.clone();
         asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
+        self.record_stage_round();
+        self.checkpoint_before_model_request("before coding plan model request").await?;
         let turn = match self.worker.managed_model_turn("coding-plan", &asked, &[], None).await {
             Ok(turn) => turn,
             Err(error) => {
+                self.reconcile_failed_model_round(&error).await?;
                 self.checkpoint_budget_refusal(&error).await?;
                 return Err(error);
             }
         };
-        self.record_stage_round();
         accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
         if !turn.text.is_empty() {
             self.worker.emit(HarnessEvent::ModelText { text: turn.text.clone() });
@@ -3344,6 +3346,36 @@ impl CodingStages<'_> {
         let stage = self.current_stage.as_deref().unwrap_or("unknown").to_owned();
         let rounds = self.stage_rounds_used.entry(stage).or_default();
         *rounds = rounds.saturating_add(1);
+    }
+
+    async fn checkpoint_before_model_request(&mut self, reason: &str) -> Result<()> {
+        if self.worker.config.allowed_commands.iter().any(|command| command == "git")
+            && self.worker.config.workspace.join(".git").exists()
+        {
+            self.checkpoint(reason).await?;
+        }
+        Ok(())
+    }
+
+    fn rollback_stage_round(&mut self) {
+        let stage = self.current_stage.as_deref().unwrap_or("unknown");
+        if let Some(rounds) = self.stage_rounds_used.get_mut(stage) {
+            *rounds = rounds.saturating_sub(1);
+            if *rounds == 0 {
+                self.stage_rounds_used.remove(stage);
+            }
+        }
+    }
+
+    async fn reconcile_failed_model_round(&mut self, error: &anyhow::Error) -> Result<()> {
+        let refused_before_provider = error.chain().any(|cause| {
+            cause.is::<DeploymentBudgetUnavailable>() || cause.is::<RequestExceedsBudget>()
+        });
+        if refused_before_provider {
+            self.rollback_stage_round();
+            self.checkpoint_before_model_request("model request refused before provider").await?;
+        }
+        Ok(())
     }
 
     /// The attempt's process state at a boundary, schema 1 (design.md §5.1). Over the limit, `found_paths` go first and
@@ -3621,6 +3653,8 @@ impl CodingStages<'_> {
                 bail!("coding worker reached the pinned profile tool-call limit ({})", self.worker.config.max_tool_calls);
             }
             self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
+            self.record_stage_round();
+            self.checkpoint_before_model_request("before coding model request").await?;
             let budget = self.worker.config.history_max_chars.unwrap_or(DEFAULT_TOOL_HISTORY_CHARS);
             let (cut, freed) = fit_tool_history(&mut self.messages, budget);
             if cut > 0 {
@@ -3631,11 +3665,11 @@ impl CodingStages<'_> {
             let turn = match self.worker.managed_model_turn("coding-edit", &self.messages, &offered_tools, None).await {
                 Ok(turn) => turn,
                 Err(error) => {
+                    self.reconcile_failed_model_round(&error).await?;
                     self.checkpoint_budget_refusal(&error).await?;
                     return Err(error);
                 }
             };
-            self.record_stage_round();
             accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
             if !turn.text.is_empty() {
                 self.worker.emit(HarnessEvent::ModelText {
@@ -4178,8 +4212,9 @@ mod tests {
             assert!(StdCommand::new("git").args(args).current_dir(&workspace).status()?.success());
         }
         let (model_url, hits) = mock_model(vec![read_file_call("c1", "same.txt"), read_file_call("c2", "same.txt"), read_file_call("c3", "same.txt"), "done".into()]).await;
+        let (platform, calls) = mock_platform_answering(json!({})).await;
         let mut worker = worker_talking_to(workspace.clone(), &model_url);
-        worker.config.platform_url = mock_platform().await;
+        worker.config.platform_url = platform;
         worker.config.allowed_commands.push("git".into());
         worker.mcp = super::McpBridge::new(&worker.config)?;
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4192,6 +4227,9 @@ mod tests {
         assert_eq!(stopped["tool"], "workspace__read_file");
         assert_eq!(stopped["repeated_calls"], 2);
         assert!(!stopped["fingerprint"].as_str().unwrap_or_default().is_empty());
+        let first_checkpoint = test_lock(&calls).iter().find(|call| call["name"] == "create_checkpoint").cloned().expect("model round is checkpointed before the POST");
+        assert_eq!(first_checkpoint["arguments"]["manifest"]["process_state"]["stage_rounds_used"]["unknown"], 1);
+        assert_eq!(first_checkpoint["arguments"]["manifest"]["process_state"]["tool_calls_used"], 0);
         fs::remove_dir_all(workspace)?;
         Ok(())
     }
@@ -5123,8 +5161,10 @@ mod tests {
         host.stage_finished(&stage_of("write_test", Model, &["write_test"])).await.unwrap();
 
         let checkpoints: Vec<Value> = test_lock(&calls).iter().filter(|call| call["name"] == "mcp__create_checkpoint" || call["name"] == "create_checkpoint").cloned().collect();
-        assert_eq!(checkpoints.len(), 2, "one checkpoint per finished stage");
-        let state = &checkpoints[1]["arguments"]["manifest"]["process_state"];
+        assert_eq!(checkpoints.len(), 3, "one pre-request budget checkpoint plus one per finished stage");
+        let before_request = &checkpoints[0]["arguments"]["manifest"]["process_state"];
+        assert_eq!(before_request["stage_rounds_used"]["plan"], 1);
+        let state = &checkpoints[2]["arguments"]["manifest"]["process_state"];
         assert_eq!(state["schema"], 1);
         assert_eq!(state["process"], json!({ "id": "t", "version": 1 }));
         assert_eq!(state["completed_stages"], json!(["plan", "write_test"]));
