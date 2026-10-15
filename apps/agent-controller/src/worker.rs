@@ -242,9 +242,13 @@ fn deduplicate_pinned_read_observations(messages: &mut [Value], repository_id: &
             "arguments": arguments,
             "note": "This pinned read succeeded again. Full observation remains in the referenced tool result."
         }).to_string();
-        saved_chars += content.chars().count().saturating_sub(replacement.chars().count());
-        message["content"] = Value::String(replacement);
-        reused += 1;
+        let original_chars = content.chars().count();
+        let replacement_chars = replacement.chars().count();
+        if replacement_chars < original_chars {
+            saved_chars += original_chars - replacement_chars;
+            message["content"] = Value::String(replacement);
+            reused += 1;
+        }
     }
     (reused, saved_chars)
 }
@@ -257,9 +261,10 @@ mod pinned_observation_tests {
     fn repeated_successful_file_read_uses_pointer_to_original_observation() {
         let source_sha = "a".repeat(40);
         let arguments = json!({"repo_id":"repo-1","path":"src/lib.rs","ref":"master","start_line":1,"end_line":2});
+        let source_content = "pub fn answer() {}\n".repeat(40);
         let result = json!({"structuredContent":{
-            "path":"src/lib.rs","source_sha":source_sha,"content":"pub fn answer() {}\n",
-            "start_line":1,"end_line":1,"total_lines":1,"truncated":false
+            "path":"src/lib.rs","source_sha":source_sha,"content":source_content,
+            "start_line":1,"end_line":40,"total_lines":40,"truncated":false
         }});
         let call = |id: &str| json!({"id":id,"type":"function","function":{
             "name":"mcp__get_file_content","arguments":arguments.to_string()
@@ -6110,7 +6115,8 @@ mod tests {
 
         let sha = "a".repeat(40);
         let arguments = json!({"repo_id":worker.config.repository_id,"path":"src/lib.rs","ref":"master"});
-        let result = json!({"structuredContent":{"path":"src/lib.rs","source_sha":sha,"content":"pub fn answer() {}\n"}});
+        let source_content = "pub fn answer() {}\n".repeat(40);
+        let result = json!({"structuredContent":{"path":"src/lib.rs","source_sha":sha,"content":source_content}});
         let call = |id: &str| json!({"id":id,"type":"function","function":{
             "name":"mcp__get_file_content","arguments":arguments.to_string()
         }});
@@ -6131,14 +6137,15 @@ mod tests {
         assert_eq!(pointer["observation_reused_from_call_id"], "read-1");
         assert_eq!(pointer["source"]["source_sha"], sha);
         assert_eq!(messages[4]["content"], result.to_string(), "the durable worker history remains raw");
-        let input_payload = json!({
-            "model": sent["model"], "messages": sent["messages"], "tools": sent["tools"],
-            "stream": sent["stream"], "stream_options": sent["stream_options"]
-        });
-        let expected_estimate = serde_json::to_vec(&input_payload)?.len().saturating_add(3) / 4;
         let mut baseline_request = sent.clone();
         baseline_request["messages"] = serde_json::to_value(&messages)?;
-        assert!(serde_json::to_vec(&sent)?.len() < serde_json::to_vec(&baseline_request)?.len(),
+        let baseline_bytes = serde_json::to_vec(&baseline_request)?.len();
+        let actual_bytes = serde_json::to_vec(&sent)?.len();
+        eprintln!(
+            "request_body_utf8_bytes baseline={baseline_bytes} actual={actual_bytes} saved={}",
+            baseline_bytes.saturating_sub(actual_bytes)
+        );
+        assert!(actual_bytes < baseline_bytes,
             "actual POST body is smaller than duplicate-observation baseline");
         fs::remove_dir_all(workspace).unwrap();
         Ok(())
