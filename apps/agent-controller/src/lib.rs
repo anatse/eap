@@ -3258,7 +3258,7 @@ async fn reconcile_managed_intents(
                             operation_key: intent.operation_key.clone(), profile_id: selection.profile.id.clone(),
                             profile_version: selection.profile.version, profile_attempt: 1, escalation_level: 0,
                             root_profile_id: selection.profile.id.clone(), root_profile_version: selection.profile.version,
-                            state: intent.state.clone(), last_error: intent.last_error.clone(), process: None,
+                            state: intent.state.clone(), last_error: intent.last_error.clone(), active_time_remaining_seconds: None, process: None,
                         };
                         let escalation = target.checked(client, escalation_candidate(client, catalog, &retry_context).await, StartDiagnosticCode::RetryProfileUnavailable).await?;
                         let reservation = target.checked(client, client.reserve_managed_retry(
@@ -4735,7 +4735,7 @@ mod tests {
             id: "retry-1".into(), intent_id: "i".into(), repo_id: "r".into(), task_id: "t".into(), attempt: 2,
             parent_run_id: "run-1".into(), child_run_id: "run-2".into(), operation_key: "o".into(),
             profile_id: "weak".into(), profile_version: 1, profile_attempt: 2, escalation_level: 0,
-            root_profile_id: "weak".into(), root_profile_version: 1, state: "job_created".into(), last_error: None, process: None,
+            root_profile_id: "weak".into(), root_profile_version: 1, state: "job_created".into(), last_error: None, active_time_remaining_seconds: None, process: None,
         };
         let offered = escalation_candidate(&client, &catalog, &retry).await.unwrap();
         assert_eq!(offered.map(|(id, version, _)| (id, version)), Some(("strong".to_owned(), 1)));
