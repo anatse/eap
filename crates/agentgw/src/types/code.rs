@@ -31,19 +31,33 @@ pub struct GetRepoTreeOutput {
 pub struct GetFileContentParams {
     pub repo_id: Uuid,
     pub path: String,
+    /// A branch/tag or immutable commit SHA. Empty means the default branch.
     #[serde(default)]
     pub r#ref: String,
+    /// 1-based inclusive range. Omit both for the first page.
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    /// 1-based inclusive range end.
+    #[serde(default)]
+    pub end_line: Option<usize>,
+    /// Decimal next-line cursor returned by the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct GetFileContentOutput {
     pub path: String,
+    pub source_sha: String,
     pub size: usize,
     pub is_binary: bool,
-    /// Present only for valid-UTF-8, non-binary content — same
-    /// "nothing useful to render otherwise" reasoning `apps/server::browse::BlobResponse`
-    /// already uses; an agent gets the same real signal a human browsing
-    /// the same file over REST would.
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// Present only for valid-UTF-8, non-binary content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
 }

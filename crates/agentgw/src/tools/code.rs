@@ -3,8 +3,32 @@
 
 use crate::*;
 
-impl AgentGateway {
-    pub(crate) async fn get_repo_tree_impl(&self, params: GetRepoTreeParams, parts: http::request::Parts) -> Result<Json<GetRepoTreeOutput>, McpError> {
+const FILE_CONTENT_MAX_LINES: usize = 400;
+
+fn file_content_window(content: &str, start_line: Option<usize>, end_line: Option<usize>, cursor: Option<&str>) -> std::result::Result<(usize, usize, usize, String), &'static str> {
+    if cursor.is_some() && (start_line.is_some() || end_line.is_some()) {
+        return Err("cursor cannot be combined with start_line or end_line");
+    }
+    let cursor_line = cursor.map(|value| value.parse::<usize>().map_err(|_| "cursor must be a positive line number")).transpose()?;
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let total = lines.len();
+    let start = cursor_line.or(start_line).unwrap_or(1);
+    if start == 0 {
+        return Err("start_line must be 1-based");
+    }
+    if total > 0 && start > total {
+        return Err("start_line is past the end of the file");
+    }
+    let requested_end = end_line.unwrap_or_else(|| start.saturating_add(FILE_CONTENT_MAX_LINES - 1));
+    if requested_end < start {
+        return Err("end_line must not be before start_line");
+    }
+    let end = requested_end.min(start.saturating_add(FILE_CONTENT_MAX_LINES - 1)).min(total);
+    let window = if start > total { String::new() } else { lines[(start - 1)..end].concat() };
+    Ok((start, end, total, window))
+}
+
+impl AgentGateway {    pub(crate) async fn get_repo_tree_impl(&self, params: GetRepoTreeParams, parts: http::request::Parts) -> Result<Json<GetRepoTreeOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_repo_tree", path: Some(&params.path), resource_ref: "" }).await?;
@@ -25,18 +49,29 @@ impl AgentGateway {
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_file_content", path: Some(&params.path), resource_ref: "" }).await?;
 
         let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let source_sha = oid.to_string();
         match self.git_backend.read_blob_at_path(repo_id, oid, &params.path).await {
             Ok(Some(bytes)) => {
-                // Same heuristic `browse.rs`'s own `get_blob` uses (NUL
-                // byte, OR a known binary/preview-only extension via
-                // `git::has_binary_extension`), kept in step deliberately
-                // -- a file's "binary" classification must never disagree
-                // between the two.
+                // Keep binary classification aligned with the REST blob reader.
                 let looks_binary = git::has_binary_extension(&params.path) || bytes.contains(&0);
                 let content = if looks_binary { None } else { String::from_utf8(bytes.clone()).ok() };
                 let is_binary = looks_binary || content.is_none();
+                let (content, start_line, end_line, total_lines, truncated, next_cursor) = if let Some(content) = content {
+                    let (start, end, total, window) = match file_content_window(&content, params.start_line, params.end_line, params.cursor.as_deref()) {
+                        Ok(window) => window,
+                        Err(message) => return Err(McpError::invalid_request(message, None)),
+                    };
+                    let truncated = end < total;
+                    let next_cursor = truncated.then(|| (end + 1).to_string());
+                    (Some(window), start, end, total, truncated, next_cursor)
+                } else {
+                    (None, 0, 0, 0, false, None)
+                };
                 self.note_run_sources(&claims, "get_file_content", "file", vec![params.path.clone()]).await;
-                Ok(Json(GetFileContentOutput { path: params.path, size: bytes.len(), is_binary, content }))
+                Ok(Json(GetFileContentOutput {
+                    path: params.path, source_sha, size: bytes.len(), is_binary, start_line, end_line,
+                    total_lines, truncated, next_cursor, content,
+                }))
             }
             Ok(None) => Err(McpError::invalid_request("path not found", None)),
             Err(e) => Err(McpError::internal_error(format!("failed to read blob: {e}"), None)),
