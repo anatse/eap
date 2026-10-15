@@ -162,12 +162,95 @@ fn deduplicate_agreement_context(messages: &mut [Value]) -> (usize, usize) {
 
 const PINNED_OBSERVATION_FORMAT_VERSION: u64 = 1;
 
-fn deduplicate_pinned_read_observations(_messages: &mut [Value], _repository_id: &str) -> (usize, usize) {
-    (0, 0)
+fn is_git_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Compact only successful observations from immutable source reads. The MCP call has already passed
+/// through the live authorization path before its result reaches this request-only copy.
+fn deduplicate_pinned_read_observations(messages: &mut [Value], repository_id: &str) -> (usize, usize) {
+    let mut calls = std::collections::HashMap::<String, (String, Value)>::new();
+    for message in messages.iter() {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) else { continue };
+            let arguments = match call["function"]["arguments"].as_str() {
+                Some(value) => match serde_json::from_str::<Value>(value) {
+                    Ok(arguments) => arguments,
+                    Err(_) => continue,
+                },
+                None => call["function"]["arguments"].clone(),
+            };
+            calls.insert(id.to_owned(), (name.to_owned(), arguments));
+        }
+    }
+
+    let mut seen = std::collections::HashMap::<String, String>::new();
+    let mut key_by_call_id = std::collections::HashMap::<String, String>::new();
+    let mut reused = 0;
+    let mut saved_chars = 0;
+    for message in messages.iter_mut() {
+        if message["role"] != "tool" {
+            continue;
+        }
+        let Some(call_id) = message["tool_call_id"].as_str().map(str::to_owned) else { continue };
+        let Some((tool, arguments)) = calls.get(&call_id) else { continue };
+        if !matches!(tool.as_str(), "mcp__get_file_content" | "mcp__search_code") {
+            continue;
+        }
+        let Some(content) = message["content"].as_str() else { continue };
+        let Ok(result) = serde_json::from_str::<Value>(content) else { continue };
+        if result["isError"].as_bool() == Some(true) || result.get("error").is_some() {
+            continue;
+        }
+        let observation = result.get("structuredContent").filter(|value| value.is_object()).unwrap_or(&result);
+        if observation["formatter_version"].as_u64() == Some(PINNED_OBSERVATION_FORMAT_VERSION)
+            && let Some(original_id) = observation["observation_reused_from_call_id"].as_str()
+            && let Some(key) = key_by_call_id.get(original_id).cloned() {
+                key_by_call_id.insert(call_id, key);
+                continue;
+            }
+        let Some(source_sha) = observation["source_sha"].as_str().filter(|sha| is_git_object_id(sha)) else { continue };
+        let scope_repository = arguments["repo_id"].as_str().unwrap_or(repository_id);
+        let key = json!({
+            "formatter_version": PINNED_OBSERVATION_FORMAT_VERSION,
+            "repository_id": scope_repository,
+            "tool": tool,
+            "arguments": arguments,
+            "source_sha": source_sha,
+            "observation": observation,
+        }).to_string();
+        key_by_call_id.insert(call_id.clone(), key.clone());
+        let Some(original_id) = seen.get(&key) else {
+            seen.insert(key, call_id);
+            continue;
+        };
+
+        let mut source = json!({"repository_id": scope_repository, "source_sha": source_sha});
+        for field in ["path", "start_line", "end_line", "total_lines", "truncated", "next_cursor"] {
+            if let Some(value) = observation.get(field) {
+                source[field] = value.clone();
+            }
+        }
+        let replacement = json!({
+            "observation_reused": true,
+            "formatter_version": PINNED_OBSERVATION_FORMAT_VERSION,
+            "observation_reused_from_call_id": original_id,
+            "source": source,
+            "arguments": arguments,
+            "note": "This pinned read succeeded again. Full observation remains in the referenced tool result."
+        }).to_string();
+        saved_chars += content.chars().count().saturating_sub(replacement.chars().count());
+        message["content"] = Value::String(replacement);
+        reused += 1;
+    }
+    (reused, saved_chars)
 }
 
 #[cfg(test)]
-mod pinned_observation_red_tests {
+mod pinned_observation_tests {
     use super::*;
 
     #[test]
@@ -194,9 +277,30 @@ mod pinned_observation_red_tests {
         assert!(saved_chars > 0);
         assert_eq!(messages[1]["content"], result.to_string(), "keep original evidence");
         let pointer: Value = serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
-        assert_eq!(pointer["observation_reused_from"], "read-1");
-        assert_eq!(pointer["source_sha"], source_sha);
-        assert_eq!(pointer["path"], "src/lib.rs");
+        assert_eq!(pointer["observation_reused_from_call_id"], "read-1");
+        assert_eq!(pointer["source"]["source_sha"], source_sha);
+        assert_eq!(pointer["source"]["path"], "src/lib.rs");
+    }
+
+    #[test]
+    fn observations_from_different_commits_are_not_reused() {
+        let arguments = json!({"repo_id":"repo-1","path":"src/lib.rs","ref":"master"});
+        let call = |id: &str| json!({"id":id,"type":"function","function":{
+            "name":"mcp__get_file_content","arguments":arguments.to_string()
+        }});
+        let result = |sha: &str| json!({"structuredContent":{
+            "path":"src/lib.rs","source_sha":sha,"content":"pub fn answer() {}\n"
+        }}.to_string());
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[call("read-1")]}),
+            json!({"role":"tool","tool_call_id":"read-1","content":result(&"a".repeat(40))}),
+            json!({"role":"assistant","tool_calls":[call("read-2")]}),
+            json!({"role":"tool","tool_call_id":"read-2","content":result(&"b".repeat(40))}),
+        ];
+
+        let (reused, _) = deduplicate_pinned_read_observations(&mut messages, "repo-1");
+
+        assert_eq!(reused, 0);
     }
 
     #[test]
@@ -2126,6 +2230,8 @@ impl Worker {
     async fn managed_model_turn_for(&mut self, model: &OpenAiCompatibleAdapter, origin: &str, deployment_catalog_entity_id: Option<&str>, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
         let request_key = format!("{}:{}", self.config.agent_run_id, uuid::Uuid::new_v4());
         let mut compacted_messages = messages.to_vec();
+        let (pinned_observations_reused, pinned_observation_chars_saved) =
+            deduplicate_pinned_read_observations(&mut compacted_messages, &self.config.repository_id);
         let (agreement_contexts_deduplicated, agreement_chars_saved) = deduplicate_agreement_context(&mut compacted_messages);
         let messages = compacted_messages.as_slice();
         let admission_body = model.request_body(messages, tools, tool_choice.clone(), None);
@@ -2166,6 +2272,8 @@ impl Worker {
                 "request_measurements": request_measurements,
                 "agreement_contexts_deduplicated": agreement_contexts_deduplicated,
                 "agreement_chars_saved": agreement_chars_saved,
+                "pinned_observations_reused": pinned_observations_reused,
+                "pinned_observation_chars_saved": pinned_observation_chars_saved,
             }));
         }
         let started = std::time::Instant::now();
@@ -5987,6 +6095,55 @@ mod tests {
         assert_eq!(worker.config.check_command, ["go", "test", "./..."]);
         assert_eq!(worker.config.evidence_test_command, ["go", "test", "-run", "{name}", "{package}"], "the evidence test command is the repository's too");
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_model_post_compacts_duplicate_pinned_reads_and_keeps_live_history() -> Result<()> {
+        let workspace = unique_workspace("pinned-observation-request");
+        fs::create_dir_all(&workspace).unwrap();
+        let (platform_url, platform_calls) = mock_platform_answering(json!({})).await;
+        let (model_url, _, requests) = mock_model_recording(vec!["answer".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &model_url);
+        worker.config.platform_url = platform_url;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        let adapter = super::OpenAiCompatibleAdapter::new(&worker.config).unwrap();
+
+        let sha = "a".repeat(40);
+        let arguments = json!({"repo_id":worker.config.repository_id,"path":"src/lib.rs","ref":"master"});
+        let result = json!({"structuredContent":{"path":"src/lib.rs","source_sha":sha,"content":"pub fn answer() {}\n"}});
+        let call = |id: &str| json!({"id":id,"type":"function","function":{
+            "name":"mcp__get_file_content","arguments":arguments.to_string()
+        }});
+        let messages = vec![
+            json!({"role":"user","content":"Read src/lib.rs."}),
+            json!({"role":"assistant","tool_calls":[call("read-1")]}),
+            json!({"role":"tool","tool_call_id":"read-1","content":result.to_string()}),
+            json!({"role":"assistant","tool_calls":[call("read-2")]}),
+            json!({"role":"tool","tool_call_id":"read-2","content":result.to_string()}),
+        ];
+
+        worker.managed_model_turn_for(&adapter, "coding", None, &messages, &[], None).await?;
+
+        let sent = test_lock(&requests)[0].clone();
+        let sent_messages = sent["messages"].as_array().unwrap();
+        assert!(sent_messages[2]["content"].as_str().unwrap().contains("pub fn answer"));
+        let pointer: Value = serde_json::from_str(sent_messages[4]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(pointer["observation_reused_from_call_id"], "read-1");
+        assert_eq!(pointer["source"]["source_sha"], sha);
+        assert_eq!(messages[4]["content"], result.to_string(), "the durable worker history remains raw");
+        let input_payload = json!({
+            "model": sent["model"], "messages": sent["messages"], "tools": sent["tools"],
+            "stream": sent["stream"], "stream_options": sent["stream_options"]
+        });
+        let expected_estimate = serde_json::to_vec(&input_payload)?.len().saturating_add(3) / 4;
+        let admission = test_lock(&platform_calls).iter().find(|(name, _)| name == "admit_model_request").unwrap().1.clone();
+        assert_eq!(admission["estimated_input_tokens"].as_u64(), Some(expected_estimate as u64));
+        assert!(sent.to_string().len() < json!({
+            "model":sent["model"], "messages":messages, "tools":sent["tools"], "stream":sent["stream"],
+            "stream_options":sent["stream_options"]
+        }).to_string().len(), "actual POST body is smaller than duplicate-observation baseline");
+        fs::remove_dir_all(workspace).unwrap();
+        Ok(())
     }
 
     fn read_call(id: &str) -> String {
