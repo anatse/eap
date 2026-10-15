@@ -1295,10 +1295,17 @@ sequenceDiagram
   P-->>T: allow / deny (+ reason)
 ```
 
-- Токен — RFC 8693 token exchange через Keycloak, если Keycloak это
-  поддерживает в нужной форме [гипотеза: проверить spike'ом]. Иначе
-  платформа выпускает собственный JWT (механизм self-issue уже есть,
-  `ARCHITECTURE.md:225`).
+- **Токен агента выпускает Identity Broker платформы** (механизм self-issue
+  уже есть, `ARCHITECTURE.md:225`). Вход — проверенный токен человека из
+  Keycloak, выход — короткоживущий JWT с `act`/`sub` человека,
+  `engineering_change_id`, `work_package_id`, `CapabilitySet` и узкой
+  audience. Spike 2.3 (2026-10-15, `evidence/2.3-keycloak-token-exchange.md`)
+  проверил token exchange Keycloak 26.0 на стенде. Обмен работает и
+  подчиняется permission, но audience не сужается, а расширяется (исходная
+  `platform-api` сохраняется), `exp` наследуется от токена человека, а поля
+  запроса (change, package, capabilities) молча игнорируются. Поэтому
+  Keycloak остаётся источником личности человека, но не выпускает токен
+  агента.
 - **ABAC** на существующем casbin: атрибуты — change, stage, classification,
   resource, capability. Пример матрицы из постановки (`deploy.production DENY`)
   выражается напрямую.
@@ -1489,7 +1496,7 @@ Context Fabric.
 | События | Redpanda (Kafka protocol) + outbox | KEEP | в стеке |
 | Объекты | MinIO / S3 через OpenDAL | KEEP | в стеке |
 | Секреты | Vault | KEEP | в стеке |
-| IdP | Keycloak (+ token exchange) | KEEP + spike | раздел 16 |
+| IdP | Keycloak (личность человека; токен агента — Identity Broker платформы) | KEEP | раздел 16, spike 2.3 |
 | Authorization | casbin (ABAC) | KEEP + расширить атрибуты | в стеке |
 | MCP | rmcp | KEEP | в стеке |
 | Model transport | собственный `openai_compatible.rs` | REFACTOR → единственный клиент | P2 |
@@ -1700,5 +1707,5 @@ ADR оформляются как `decision_record` и как раздел desig
 |---|---|
 | **NEEDED NOW** | Model Gateway (enforce); `ModelAdapter` как единственный клиент; разделение `metadata` по контекстам; EngineeringChange/WorkPackage как область действия; Evidence-индекс поверх существующих источников; снятие D3; `AgentRuntime` с двумя реализациями (platform loop, external harness); группы MCP-инструментов; NetworkPolicy на стенде |
 | **DESIGN NOW / IMPLEMENT LATER** | Context Compiler v2; Engineering Knowledge Graph в Postgres; Knowledge Supply Chain и DMZ; workstation runner; GPU pool; подпись Evidence; episodic memory; RemoteRuntime |
-| **EXPERIMENT** | Rig как `AgentRuntime` (условия — раздел 9.2a); приёмочный прогон mistral.rs (раздел 10.3); фильтрованный recall pgvector на реальном корпусе; Keycloak token exchange; tree-sitter chunking; replay исторических changes как eval-набор; in-toto совместимость |
+| **EXPERIMENT** | Rig как `AgentRuntime` (условия — раздел 9.2a); приёмочный прогон mistral.rs (раздел 10.3); фильтрованный recall pgvector на реальном корпусе; tree-sitter chunking; replay исторических changes как eval-набор; in-toto совместимость |
 | **DO NOT BUILD YET** | multi-agent чат и A2A (триггер: WorkGraph с ≥2 параллельными пакетами работает надёжно по Evidence); отдельная vector DB (триггер раздела 12); графовая БД (триггер раздела 12); ML training, Burn, Linfa (триггер: появилась задача обучения, которую нельзя решить промптом/выбором модели); сложный model routing (триггер: >3 классов моделей с разной стоимостью и измеренная экономия); автономные production-изменения (триггер: только с отдельным xDLC с human approval и runtime evidence, вне v2); in-house pipeline engine; Memvid |
