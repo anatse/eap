@@ -106,13 +106,6 @@ pub struct HarnessEventEnvelope {
 }
 
 #[async_trait]
-pub trait GitProviderAdapter: Send + Sync {
-    fn name(&self) -> &str;
-    async fn get_repository(&self, id: &ExternalId) -> Result<ProviderRepository>;
-    async fn get_change(&self, repository: &ProviderRepository, id: &ExternalId) -> Result<ProviderChange>;
-}
-
-#[async_trait]
 pub trait AgentHarnessAdapter: Send + Sync {
     fn name(&self) -> &str;
     async fn readiness(&self) -> Result<HarnessReadiness>;

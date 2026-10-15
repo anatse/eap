@@ -18,7 +18,7 @@ commit и MR. Правило тестов — REQ-AWA: тест считаетс
 
 - [ ] 1.1 Перевести `xtask lint-deps` на таблицу допустимых зависимостей (Sonnet; REQ-WSB-001; без зависимостей; доказательство: запрещённое ребро `git` → `auth` в настоящем `Cargo.toml` валит проверку, текущий workspace проходит, dev-зависимость не нарушает; ловушка: таблица лежит рядом, а проверка по-прежнему читает зашитые правила).
 - [ ] 1.2 Добавить `xtask lint-spi` со списком исключений (Sonnet; REQ-WSB-002; без зависимостей; доказательство: новый публичный trait без реализации валит проверку, реализация только в `#[cfg(test)]` считается отсутствующей, исключение без фазы-владельца отвергается; ловушка: поиск текстом принимает тестовый double за реализацию).
-- [ ] 1.3 Удалить `GitProviderAdapter` и его экспорты (Sonnet; рефакторинг, без REQ; без зависимостей; доказательство: `cargo build --workspace` и тесты зелёные, поиск по коду не находит trait; ловушка: удалены типы `ProviderRepository`/`ProviderChange`, которые использует `HarnessInvocation`).
+- [x] 1.3 Удалить `GitProviderAdapter` и его экспорты (Sonnet; рефакторинг, без REQ; без зависимостей; доказательство: `cargo build --workspace` и тесты зелёные, поиск по коду не находит trait; ловушка: удалены типы `ProviderRepository`/`ProviderChange`, которые использует `HarnessInvocation`). Сделано 2026-10-15: trait удалён (7 строк в `crates/adapter-contracts/src/lib.rs`); до правки поиск находил 1 упоминание в коде, после — 0; `cargo check --workspace --all-targets`, `cargo test -p adapter-contracts` (19 тестов) и `cargo clippy -p adapter-contracts --all-targets -D warnings` чисты; типы `ProviderRepository`, `ProviderChange`, `ProviderChangeState` остались, их использует `HarnessInvocation`.
 
 ## 2. S2: gateway-проброс (shadow)
 
