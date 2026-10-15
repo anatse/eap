@@ -1382,6 +1382,17 @@ pub(super) mod tests {
         assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(Value::as_i64), args.get("output_tokens").and_then(Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5))]);
         assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
         assert_eq!(test_lock(&requests).iter().map(|body| body.get("_admissions_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(1), Some(2)]);
+        let sent = &test_lock(&requests)[0];
+        let input_payload = json!({
+            "model": sent["model"],
+            "messages": sent["messages"],
+            "tools": sent["tools"],
+            "stream": sent["stream"],
+            "stream_options": sent["stream_options"]
+        });
+        let expected_estimate = serde_json::to_vec(&input_payload)?.len().saturating_add(3) / 4;
+        let admission = test_lock(&calls).iter().find(|(name, _)| name == "admit_model_request").unwrap().1.clone();
+        assert_eq!(admission["estimated_input_tokens"].as_u64(), Some(expected_estimate as u64), "estimate must cover actual prompt, offered tools, and request envelope");
         let end = terminal(&calls).context("terminal transition")?;
         assert_eq!((end.get("input_tokens").and_then(Value::as_i64), end.get("output_tokens").and_then(Value::as_i64)), (Some(18), Some(8)));
         Ok(())
