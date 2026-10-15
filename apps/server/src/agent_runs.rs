@@ -1186,6 +1186,10 @@ pub struct DeploymentModelAdmissionResponse {
     pub request_state: String,
     pub reserved_tokens: i64,
     pub max_output_tokens: Option<i64>,
+    /// Set when this request holds the probe permit of a half-open breaker: the longest, in seconds, the worker lets the request
+    /// run before it gives it up as a temporary failure (REQ-PLW-017).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_deadline_seconds: Option<u64>,
 }
 
 pub async fn admit_deployment_model_request(
@@ -1265,22 +1269,33 @@ pub async fn admit_deployment_model_request(
             })),
         ).into_response();
     }
-    // REQ-PLW-017: an open breaker refuses before anything is reserved, with its own code and the time the cooldown ends. This is
-    // not a call to the model and not a budget refusal, so it leaves no ledger row and no series.
-    match state.agent_runs.deployment_breaker_open_until(deployment_id).await {
-        Ok(Some(until)) => {
+    // REQ-PLW-017: an open breaker refuses before anything is reserved, with its own code and the time it may admit again; after the
+    // cooldown exactly one request is let through as the probe. A refusal is not a call to the model and not a budget refusal, so it
+    // leaves no ledger row and no series.
+    let request_key = admission.request_key.clone();
+    let probe_deadline_seconds = match state.agent_runs.breaker_gate(deployment_id, &request_key, run_id).await {
+        Ok(metadata::BreakerGate::Closed) => None,
+        Ok(metadata::BreakerGate::Probe { deadline_seconds }) => Some(deadline_seconds),
+        Ok(metadata::BreakerGate::Refused { retry_at }) => {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!({
                     "code":"deployment_circuit_open",
-                    "message":"the deployment circuit breaker is open after repeated temporary provider failures; new model requests wait for the cooldown",
-                    "retry_at":until,
+                    "message":"the deployment circuit breaker is open after repeated temporary provider failures; new model requests wait for the cooldown or for the probe request to answer",
+                    "retry_at":retry_at,
                 })),
             ).into_response();
         }
-        Ok(None) => {}
         Err(error) => return error_response(error),
-    }
+    };
+    // The probe permit is held by a request that never reached the model when the budget refuses it or admission fails: give it back.
+    let release_probe = || async {
+        if probe_deadline_seconds.is_some()
+            && let Err(error) = state.agent_runs.release_breaker_probe(deployment_id, &request_key).await
+        {
+            tracing::warn!(%error, %deployment_id, "failed to give the breaker probe permit back");
+        }
+    };
     match state.agent_runs.admit_deployment_usage_request(admission, token_limit, window_seconds).await {
         Ok(Some((event, created))) => (
             if created { StatusCode::CREATED } else { StatusCode::OK },
@@ -1291,9 +1306,11 @@ pub async fn admit_deployment_model_request(
                 request_state: event.request_state,
                 reserved_tokens: event.reserved_tokens,
                 max_output_tokens,
+                probe_deadline_seconds,
             }),
         ).into_response(),
         Ok(None) => {
+            release_probe().await;
             // The refusal says when the budget may admit again, so the worker waits for that instead of guessing.
             let retry_at = match (token_limit, window_seconds, max_output_tokens) {
                 (Some(limit), Some(window), Some(output)) => match crate::model_catalog::admission_retry_at(&state, deployment_id, limit, window, output, needed_tokens).await {
@@ -1307,7 +1324,10 @@ pub async fn admit_deployment_model_request(
                 Json(serde_json::json!({"code":"token_budget","message":"deployment token budget cannot admit this model request","retry_at":retry_at})),
             ).into_response()
         }
-        Err(error) => error_response(error),
+        Err(error) => {
+            release_probe().await;
+            error_response(error)
+        }
     }
 }
 

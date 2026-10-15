@@ -1275,14 +1275,79 @@ use super::*;
         assert!((290..=300).contains(&(retry_at.timestamp() - chrono::Utc::now().timestamp())), "{refused}");
         assert_eq!(ledger().await, 1, "a refused request reserves nothing: only the request admitted before is on the ledger");
 
+        // The cooldown ends: the first request is the probe and the worker is told how long it may run; a second one is refused.
         sqlx::query("UPDATE model_deployment_breaker SET cooldown_until = now() - interval '1 second' WHERE deployment_catalog_entity_id = $1").bind(deployment.id).execute(&pool).await?;
-        let (status, admitted) = admit("after-cooldown").await;
-        assert_eq!(status, StatusCode::CREATED, "the cooldown has ended: {admitted}");
+        let (status, probe) = admit("after-cooldown").await;
+        assert_eq!((status, probe["probe_deadline_seconds"].as_u64()), (StatusCode::CREATED, Some(300)), "the first request after the cooldown is the probe: {probe}");
+        let (status, refused) = admit("while-probing").await;
+        assert_eq!((status, refused["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("deployment_circuit_open")), "{refused}");
+        let (state_after, holder): (String, Option<String>) = sqlx::query_as("SELECT state, probe_request_key FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1").bind(deployment.id).fetch_one(&pool).await?;
+        assert_eq!((state_after.as_str(), holder.as_deref()), ("half_open", Some("after-cooldown")));
+        let (status, ordinary) = admit("after-cooldown").await;
+        assert_eq!(status, StatusCode::OK, "asking again with the same key is the same admission, not a second one: {ordinary}");
+        assert!(ordinary["probe_deadline_seconds"].is_u64() && ordinary["send_to_model"] == false, "{ordinary}");
 
-        sqlx::query("UPDATE model_deployment_breaker SET cooldown_until = now() + interval '300 seconds' WHERE deployment_catalog_entity_id = $1").bind(deployment.id).execute(&pool).await?;
+        // The probe answers: the breaker is closed and everybody is admitted again, without a deadline.
+        let (status, receipt) = post_json_as(&app, Some(&grant), &format!("/repos/{}/agent-runs/{run_id}/usage", repo_id.as_uuid()),
+            serde_json::json!({"request_key":"after-cooldown", "origin":"coding", "input_tokens":1, "output_tokens":1, "request_outcome":"success"})).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        let (status, normal) = admit("after-close").await;
+        assert_eq!((status, normal["probe_deadline_seconds"].is_null()), (StatusCode::CREATED, true), "{normal}");
+
+        // The breaker opens once more; a version of the deployment without the setting has no breaker, whatever the state says.
+        sqlx::query("UPDATE model_deployment_breaker SET state = 'open', generation = generation + 1, cooldown_until = now() + interval '300 seconds', probe_request_key = NULL, probe_expires_at = NULL WHERE deployment_catalog_entity_id = $1").bind(deployment.id).execute(&pool).await?;
         state.model_catalog.new_version(deployment.id, 1, &body(false), "test-admin").await?;
         let (status, admitted) = admit("setting-removed").await;
         assert_eq!(status, StatusCode::CREATED, "a version without the setting has no breaker: {admitted}");
+        Ok(())
+    }
+
+    /// plw 4.48: the request that holds the probe permit and is then refused by the token budget never reached the model; the permit
+    /// goes back, so the breaker is not held shut for the length of a permit by a request that sent nothing.
+    #[tokio::test]
+    async fn a_probe_the_budget_refuses_gives_its_permit_back() -> Result<(), Box<dyn std::error::Error>> {
+        let repo_root = tempfile::tempdir()?;
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Probe Budget Org", common::OrgSlug::new(format!("prb_{}", Uuid::new_v4().simple()))?).await?;
+        bind_and_invalidate(&state, org_id, "prb-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = create_repo_in_org(&state, org_id, &format!("prb-admission-{}", Uuid::new_v4().simple())).await;
+        state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Provider, "prb-provider",
+            &serde_json::json!({"display_name":"Probe budget test", "kind":"openai-compatible", "base_url":"http://model.test/v1", "secret_ref":{"store":"kubernetes", "name":"prb-key"}, "external":false, "enabled":true}),
+            "test-admin",
+        ).await?;
+        let deployment = state.model_catalog.create(
+            org_id.as_uuid(), metadata::CatalogKind::Deployment, "prb-model",
+            &serde_json::json!({"provider":"prb-provider", "model_id":"test-model", "compatibility_profile":"openai-chat-completions-v1", "capabilities":[], "max_concurrency":1, "enabled":true,
+                "token_limit":1000, "token_window_seconds":3600, "max_output_tokens":500, "provider_circuit_breaker":{"failure_threshold":2, "cooldown_seconds":300}}),
+            "test-admin",
+        ).await?;
+        let run_id = Uuid::new_v4();
+        state.agent_runs.create(metadata::NewAgentRun {
+            id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+            subject: "prb-agent".into(), token_kind: "agent".into(), harness: "test".into(), provider: Some("prb-provider".into()),
+            model_id: Some("test-model".into()), profile_id: None, profile_version: None, deployment_id: Some("prb-model".into()),
+            deployment_catalog_entity_id: Some(deployment.id), deployment_version: Some(1),
+            model_secret_store: Some("platform".into()), model_secret_name: Some("prb-key".into()), model_secret_version: Some(1),
+        }).await?;
+        let app = build_app(state.clone());
+        let grant = run_grant_as(&pool, "prb-agent", run_id).await;
+        let admit = |key: &'static str| {
+            let (app, grant, path) = (app.clone(), grant.clone(), format!("/repos/{}/agent-runs/{run_id}/model-requests/admit", repo_id.as_uuid()));
+            async move { post_json_as(&app, Some(&grant), &path, serde_json::json!({"request_key": key, "origin":"coding", "estimated_input_tokens":300})).await }
+        };
+        // 300 + 500 = 800 of the 1000 are reserved by the first request: a second one cannot fit.
+        let (status, filled) = admit("fills-the-window").await;
+        assert_eq!(status, StatusCode::CREATED, "{filled}");
+        sqlx::query("INSERT INTO model_deployment_breaker (deployment_catalog_entity_id, state, generation, opened_at, cooldown_until) VALUES ($1, 'open', 1, now(), now() - interval '1 second')")
+            .bind(deployment.id).execute(&pool).await?;
+
+        let (status, refused) = admit("probe-without-room").await;
+        assert_eq!((status, refused["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("token_budget")), "{refused}");
+        let (state_now, holder): (String, Option<String>) = sqlx::query_as("SELECT state, probe_request_key FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1").bind(deployment.id).fetch_one(&pool).await?;
+        assert_eq!((state_now.as_str(), holder), ("half_open", None), "the budget refused the probe and the permit is free again");
         Ok(())
     }
 

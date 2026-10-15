@@ -71,6 +71,7 @@ use uuid::Uuid;
 pub use agent_task::{cancel_pending_retries, validate_start_not_before, MAX_START_DELAY_DAYS, AgentTask, AgentTaskBlockedReason, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, PostgresAgentTaskRepository};
 pub use agent_run::{AgentRun, AgentRunFailure, AgentRunRepository, AgentRunStatus, AgentRunUsageReport, NewAgentRun, PostgresAgentRunRepository};
 pub use agent_run::JournalEntryRow;
+pub use agent_run::{BreakerGate, PROBE_PERMIT_SECONDS};
 pub use agent_run::{DeploymentTokenBudgetSnapshot, DeploymentTokenUsageEvent, NewDeploymentTokenUsageAdmission, NewDeploymentTokenUsageEvent};
 pub use agent_run::{DeploymentDiagnosticUsageEvent, NewDeploymentDiagnosticUsageReservation};
 pub use agent_run::{validate_failure, FAILURE_CLASSES, MAX_FAILURE_DATA_BYTES};

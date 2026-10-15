@@ -375,9 +375,13 @@ pub trait AgentRunRepository: Send + Sync {
         window_seconds: i64,
     ) -> Result<DeploymentTokenBudgetSnapshot>;
     async fn deployment_usage_history_started_at(&self, deployment_id: Uuid) -> Result<Option<DateTime<Utc>>>;
-    /// REQ-PLW-017: until when the shared breaker of the deployment refuses new model requests, when its current version has the
-    /// setting and the breaker is open and its cooldown has not ended. `None` otherwise.
-    async fn deployment_breaker_open_until(&self, deployment_id: Uuid) -> Result<Option<DateTime<Utc>>>;
+    /// REQ-PLW-017: what the shared breaker of the deployment says about one new model request, under the per-deployment lock. A
+    /// deployment whose current version has no setting, or whose breaker is closed, lets it through. While the breaker is open it
+    /// refuses until the cooldown ends. After that exactly one request holds the probe permit (this call issues it, for
+    /// `PROBE_PERMIT_SECONDS`, and holds the dispatcher off meanwhile); the others are refused until the permit ends.
+    async fn breaker_gate(&self, deployment_id: Uuid, request_key: &str, run_id: Uuid) -> Result<BreakerGate>;
+    /// The request that holds the probe permit never reached the model (the budget refused it): the permit goes back.
+    async fn release_breaker_probe(&self, deployment_id: Uuid, request_key: &str) -> Result<()>;
 }
 
 pub struct PostgresAgentRunRepository {
@@ -412,47 +416,23 @@ async fn managed_deployment_is_bound_to_run(
     .await
     .map_err(|error| Error::Other(format!("failed to validate managed model deployment binding: {error}")))
 }
-/// REQ-PLW-017: counts the outcome of one finalized model request in the shared breaker of its deployment. Only a transient
-/// failure raises the series and only a success clears it; a permanent failure, an unknown outcome and a request that never
-/// reached the model change nothing. The thresholds are read from the current version of the deployment, and a deployment
-/// without the setting has no breaker. A request admitted under an older generation, or while the breaker is not closed, is
-/// ignored: a late answer must not heal or re-open a breaker that moved on. At the threshold the breaker opens and the
-/// deployment is paused through the existing `model_deployment_pause` until the cooldown ends, without shortening a longer pause.
-async fn apply_breaker_outcome(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, deployment_id: Uuid, run_id: Uuid, admitted_generation: i64, outcome: &str) -> Result<()> {
-    if !matches!(outcome, "success" | "transient_failure") {
-        return Ok(());
-    }
-    let settings: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT (v.body->'provider_circuit_breaker'->>'failure_threshold')::bigint, (v.body->'provider_circuit_breaker'->>'cooldown_seconds')::bigint
-           FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version
-          WHERE e.id = $1 AND jsonb_typeof(v.body->'provider_circuit_breaker') = 'object'",
-    ).bind(deployment_id).fetch_optional(&mut **tx).await.map_err(|error| Error::Other(format!("failed to read the circuit breaker setting: {error}")))?;
-    let Some((threshold, cooldown_seconds)) = settings else { return Ok(()) };
-    sqlx::query("INSERT INTO model_deployment_breaker (deployment_catalog_entity_id) VALUES ($1) ON CONFLICT DO NOTHING")
-        .bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
-    let (state, failures, generation): (String, i32, i64) = sqlx::query_as(
-        "SELECT state, consecutive_failures, generation FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1 FOR UPDATE",
-    ).bind(deployment_id).fetch_one(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
-    if state != "closed" || generation != admitted_generation {
-        return Ok(());
-    }
-    if outcome == "success" {
-        if failures > 0 {
-            sqlx::query("UPDATE model_deployment_breaker SET consecutive_failures = 0, updated_at = now() WHERE deployment_catalog_entity_id = $1")
-                .bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
-        }
-        return Ok(());
-    }
-    if i64::from(failures) + 1 < threshold {
-        sqlx::query("UPDATE model_deployment_breaker SET consecutive_failures = consecutive_failures + 1, updated_at = now() WHERE deployment_catalog_entity_id = $1")
-            .bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
-        return Ok(());
-    }
-    sqlx::query(
-        "UPDATE model_deployment_breaker SET state = 'open', consecutive_failures = 0, generation = generation + 1, opened_at = now(),
-                cooldown_until = now() + ($2::bigint * interval '1 second'), updated_at = now()
-          WHERE deployment_catalog_entity_id = $1",
-    ).bind(deployment_id).bind(cooldown_seconds).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+/// How long the probe permit of a half-open breaker lives, and with it the longest the probe request may run: the worker cuts the
+/// request off at this deadline and reports a temporary failure. Fixed by the user's choice of 2026-10-15.
+pub const PROBE_PERMIT_SECONDS: u64 = 300;
+
+/// What the breaker of a deployment says about one new model request (see [`AgentRunRepository::breaker_gate`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BreakerGate {
+    /// No breaker, or a closed one.
+    Closed,
+    /// The request holds the probe permit: the only one the provider is asked while the breaker is half open.
+    Probe { deadline_seconds: u64 },
+    /// The breaker is open, or another request holds the permit; nothing is reserved. Until when it refuses.
+    Refused { retry_at: DateTime<Utc> },
+}
+
+/// Pauses the deployment through the existing `model_deployment_pause` for `seconds`, never shortening a longer pause.
+async fn pause_for_breaker(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, deployment_id: Uuid, run_id: Uuid, seconds: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO model_deployment_pause (deployment_catalog_entity_id, paused_until, limit_source, set_by_run_id)
          VALUES ($1, now() + ($2::bigint * interval '1 second'), 'circuit_breaker', $3)
@@ -463,8 +443,89 @@ async fn apply_breaker_outcome(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, d
              lifted_by = CASE WHEN EXCLUDED.paused_until >= model_deployment_pause.paused_until THEN NULL ELSE model_deployment_pause.lifted_by END,
              lifted_at = CASE WHEN EXCLUDED.paused_until >= model_deployment_pause.paused_until THEN NULL ELSE model_deployment_pause.lifted_at END,
              updated_at = now()",
-    ).bind(deployment_id).bind(cooldown_seconds).bind(run_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+    ).bind(deployment_id).bind(seconds).bind(run_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
     Ok(())
+}
+
+/// Ends a pause that the breaker itself holds; a longer pause of the provider's own reset time or of the budget stays.
+async fn end_breaker_pause(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, deployment_id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE model_deployment_pause SET paused_until = now(), updated_at = now() WHERE deployment_catalog_entity_id = $1 AND limit_source = 'circuit_breaker' AND paused_until > now()")
+        .bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+    Ok(())
+}
+
+/// Opens the breaker (a new generation) for the cooldown and pauses the deployment for as long.
+async fn open_breaker(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, deployment_id: Uuid, run_id: Uuid, cooldown_seconds: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE model_deployment_breaker SET state = 'open', consecutive_failures = 0, generation = generation + 1, opened_at = now(),
+                cooldown_until = now() + ($2::bigint * interval '1 second'), probe_request_key = NULL, probe_expires_at = NULL, probe_run_id = NULL, updated_at = now()
+          WHERE deployment_catalog_entity_id = $1",
+    ).bind(deployment_id).bind(cooldown_seconds).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+    // The pause of a probe that just failed (up to its permit) must not outlast the cooldown that now applies.
+    end_breaker_pause(tx, deployment_id).await?;
+    pause_for_breaker(tx, deployment_id, run_id, cooldown_seconds).await
+}
+
+/// REQ-PLW-017: counts the outcome of one finalized model request in the shared breaker of its deployment. The thresholds are read
+/// from the current version of the deployment, and a deployment without the setting has no breaker.
+///
+/// Closed: only a transient failure raises the series and only a success clears it; a permanent failure and an unknown outcome
+/// change nothing. At the threshold the breaker opens and the deployment is paused through the existing `model_deployment_pause`
+/// until the cooldown ends, without shortening a longer pause.
+///
+/// Half open: only the answer of the request that holds the probe permit counts. A success closes the breaker (a new generation, the
+/// pause it held ends), a temporary failure opens it again for a full cooldown, and an answer that says nothing about the provider
+/// (a permanent failure, an unknown outcome) gives the permit back.
+///
+/// A request admitted under an older generation, or while the breaker is open, is ignored: a late answer must not heal or
+/// re-open a breaker that moved on.
+async fn apply_breaker_outcome(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, deployment_id: Uuid, run_id: Uuid, request_key: &str, admitted_generation: i64, outcome: &str) -> Result<()> {
+    let settings: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT (v.body->'provider_circuit_breaker'->>'failure_threshold')::bigint, (v.body->'provider_circuit_breaker'->>'cooldown_seconds')::bigint
+           FROM catalog_entity e JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version
+          WHERE e.id = $1 AND jsonb_typeof(v.body->'provider_circuit_breaker') = 'object'",
+    ).bind(deployment_id).fetch_optional(&mut **tx).await.map_err(|error| Error::Other(format!("failed to read the circuit breaker setting: {error}")))?;
+    let Some((threshold, cooldown_seconds)) = settings else { return Ok(()) };
+    sqlx::query("INSERT INTO model_deployment_breaker (deployment_catalog_entity_id) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+    let (state, failures, generation, probe_key): (String, i32, i64, Option<String>) = sqlx::query_as(
+        "SELECT state, consecutive_failures, generation, probe_request_key FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1 FOR UPDATE",
+    ).bind(deployment_id).fetch_one(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+    if generation != admitted_generation {
+        return Ok(());
+    }
+    match (state.as_str(), outcome) {
+        ("half_open", _) if probe_key.as_deref() == Some(request_key) => match outcome {
+            "success" => {
+                sqlx::query(
+                    "UPDATE model_deployment_breaker SET state = 'closed', consecutive_failures = 0, generation = generation + 1, cooldown_until = NULL,
+                            probe_request_key = NULL, probe_expires_at = NULL, probe_run_id = NULL, updated_at = now()
+                      WHERE deployment_catalog_entity_id = $1",
+                ).bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+                end_breaker_pause(tx, deployment_id).await
+            }
+            "transient_failure" => open_breaker(tx, deployment_id, run_id, cooldown_seconds).await,
+            _ => {
+                sqlx::query("UPDATE model_deployment_breaker SET probe_request_key = NULL, probe_expires_at = NULL, probe_run_id = NULL, updated_at = now() WHERE deployment_catalog_entity_id = $1")
+                    .bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+                end_breaker_pause(tx, deployment_id).await
+            }
+        },
+        ("closed", "success") => {
+            if failures > 0 {
+                sqlx::query("UPDATE model_deployment_breaker SET consecutive_failures = 0, updated_at = now() WHERE deployment_catalog_entity_id = $1")
+                    .bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+            }
+            Ok(())
+        }
+        ("closed", "transient_failure") if i64::from(failures) + 1 < threshold => {
+            sqlx::query("UPDATE model_deployment_breaker SET consecutive_failures = consecutive_failures + 1, updated_at = now() WHERE deployment_catalog_entity_id = $1")
+                .bind(deployment_id).execute(&mut **tx).await.map_err(|error| Error::Other(error.to_string()))?;
+            Ok(())
+        }
+        ("closed", "transient_failure") => open_breaker(tx, deployment_id, run_id, cooldown_seconds).await,
+        _ => Ok(()),
+    }
 }
 
 impl PostgresAgentRunRepository {
@@ -764,7 +825,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
                 // Only the first finalization of a request counts: a repeated receipt takes the branch below.
                 let admitted_generation: i64 = sqlx::query_scalar("SELECT breaker_generation FROM deployment_token_usage_event WHERE id = $1")
                     .bind(updated.0).fetch_one(&mut *tx).await.map_err(|error| Error::Other(error.to_string()))?;
-                apply_breaker_outcome(&mut tx, event.deployment_catalog_entity_id, event.agent_run_id, admitted_generation, &event.request_outcome).await?;
+                apply_breaker_outcome(&mut tx, event.deployment_catalog_entity_id, event.agent_run_id, &event.request_key, admitted_generation, &event.request_outcome).await?;
                 (updated, false)
             } else if row.6 == event.input_tokens && row.7 == event.output_tokens && row.8 == unknown && row.13 == event.request_outcome {
                 (row, false)
@@ -782,16 +843,65 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         }, created))
     }
 
-    async fn deployment_breaker_open_until(&self, deployment_id: Uuid) -> Result<Option<DateTime<Utc>>> {
-        sqlx::query_scalar(
-            "SELECT breaker.cooldown_until
+    async fn breaker_gate(&self, deployment_id: Uuid, request_key: &str, run_id: Uuid) -> Result<BreakerGate> {
+        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(deployment_id).execute(&mut *tx).await.map_err(|error| Error::Other(error.to_string()))?;
+        type GateRow = (String, Option<DateTime<Utc>>, Option<String>, Option<DateTime<Utc>>, bool, bool);
+        let row: Option<GateRow> = sqlx::query_as(
+            "SELECT breaker.state, breaker.cooldown_until, breaker.probe_request_key, breaker.probe_expires_at,
+                    breaker.cooldown_until IS NOT NULL AND breaker.cooldown_until > now(),
+                    breaker.probe_expires_at IS NOT NULL AND breaker.probe_expires_at > now()
                FROM model_deployment_breaker breaker
                JOIN catalog_entity entity ON entity.id = breaker.deployment_catalog_entity_id
                JOIN catalog_entity_version version ON version.entity_id = entity.id AND version.version = entity.current_version
-              WHERE breaker.deployment_catalog_entity_id = $1 AND breaker.state = 'open' AND breaker.cooldown_until > now()
-                AND jsonb_typeof(version.body->'provider_circuit_breaker') = 'object'",
-        ).bind(deployment_id).fetch_optional(&self.pool).await
-            .map_err(|error| Error::Other(format!("failed to read the circuit breaker of a deployment: {error}")))
+              WHERE breaker.deployment_catalog_entity_id = $1 AND jsonb_typeof(version.body->'provider_circuit_breaker') = 'object'
+              FOR UPDATE OF breaker",
+        ).bind(deployment_id).fetch_optional(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to read the circuit breaker of a deployment: {error}")))?;
+        let Some((state, cooldown_until, probe_key, probe_expires, cooling, permit_live)) = row else {
+            tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+            return Ok(BreakerGate::Closed);
+        };
+        let gate = match state.as_str() {
+            "open" if cooling => BreakerGate::Refused { retry_at: cooldown_until.unwrap_or_else(Utc::now) },
+            "half_open" if permit_live => {
+                if probe_key.as_deref() == Some(request_key) {
+                    BreakerGate::Probe { deadline_seconds: PROBE_PERMIT_SECONDS }
+                } else {
+                    BreakerGate::Refused { retry_at: probe_expires.unwrap_or_else(Utc::now) }
+                }
+            }
+            "open" | "half_open" => {
+                // The cooldown is over (or the permit of a probe that never answered ran out): this request is the probe.
+                sqlx::query(
+                    "UPDATE model_deployment_breaker SET state = 'half_open', probe_request_key = $2, probe_run_id = $3,
+                            probe_expires_at = now() + ($4::bigint * interval '1 second'), updated_at = now()
+                      WHERE deployment_catalog_entity_id = $1",
+                ).bind(deployment_id).bind(request_key).bind(run_id).bind(PROBE_PERMIT_SECONDS as i64)
+                    .execute(&mut *tx).await.map_err(|error| Error::Other(error.to_string()))?;
+                // New Runs wait while the probe is in flight; the pause is the one the dispatcher already reads.
+                pause_for_breaker(&mut tx, deployment_id, run_id, PROBE_PERMIT_SECONDS as i64).await?;
+                BreakerGate::Probe { deadline_seconds: PROBE_PERMIT_SECONDS }
+            }
+            _ => BreakerGate::Closed,
+        };
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        Ok(gate)
+    }
+
+    async fn release_breaker_probe(&self, deployment_id: Uuid, request_key: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(deployment_id).execute(&mut *tx).await.map_err(|error| Error::Other(error.to_string()))?;
+        let released = sqlx::query(
+            "UPDATE model_deployment_breaker SET probe_request_key = NULL, probe_expires_at = NULL, probe_run_id = NULL, updated_at = now()
+              WHERE deployment_catalog_entity_id = $1 AND state = 'half_open' AND probe_request_key = $2",
+        ).bind(deployment_id).bind(request_key).execute(&mut *tx).await.map_err(|error| Error::Other(error.to_string()))?;
+        if released.rows_affected() > 0 {
+            end_breaker_pause(&mut tx, deployment_id).await?;
+        }
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))
     }
 
     async fn mark_unreported_model_requests_unknown(&self, run_id: Uuid) -> Result<()> {
@@ -1336,24 +1446,118 @@ mod tests {
         assert!(left > 3000.0 && source == "provider_header", "the provider's longer pause stays as it was: {left} s, {source}");
     }
 
-    /// plw 4.48: the breaker refuses only while it is open, its cooldown has not ended and the current version of the deployment still
-    /// has the setting.
+    use super::{BreakerGate, PROBE_PERMIT_SECONDS};
+
+    impl BreakerFixture {
+        async fn gate(&self, key: &str) -> BreakerGate {
+            self.repository.breaker_gate(self.deployment, key, self.run_id).await.unwrap()
+        }
+
+        /// `(state, generation, probe_request_key)` of the breaker.
+        async fn probe_state(&self) -> (String, i64, Option<String>) {
+            sqlx::query_as("SELECT state, generation, probe_request_key FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1")
+                .bind(self.deployment).fetch_one(&self.pool).await.unwrap()
+        }
+
+        /// Opens the breaker through the series, then lets its cooldown run out.
+        async fn open_and_cool_down(&self) {
+            self.request("opening", "transient_failure").await;
+            assert_eq!(self.breaker().await.map(|breaker| breaker.0), Some("open".to_owned()));
+            sqlx::query("UPDATE model_deployment_breaker SET cooldown_until = now() - interval '1 second' WHERE deployment_catalog_entity_id = $1").bind(self.deployment).execute(&self.pool).await.unwrap();
+        }
+    }
+
+    fn seconds_until(moment: chrono::DateTime<chrono::Utc>) -> i64 {
+        (moment - chrono::Utc::now()).num_seconds()
+    }
+
+    /// plw 4.48 (REQ-PLW-017): the breaker refuses only while it is open, until the end of the cooldown, and only while the current
+    /// version of the deployment has the setting; after the cooldown exactly one request holds the probe permit.
     #[tokio::test]
-    async fn an_open_breaker_refuses_until_its_cooldown_ends_and_only_while_the_deployment_has_the_setting() {
+    async fn an_open_breaker_refuses_until_its_cooldown_ends_and_then_lets_exactly_one_probe_through() {
         let f = BreakerFixture::new(Some(serde_json::json!({"failure_threshold": 1, "cooldown_seconds": 120}))).await;
-        assert_eq!(f.repository.deployment_breaker_open_until(f.deployment).await.unwrap(), None, "a closed breaker refuses nothing");
+        assert_eq!(f.gate("before").await, BreakerGate::Closed, "a closed breaker refuses nothing");
         f.request("a", "transient_failure").await;
-        let until = f.repository.deployment_breaker_open_until(f.deployment).await.unwrap().expect("the open breaker refuses");
-        let left = (until - chrono::Utc::now()).num_seconds();
-        assert!((110..=120).contains(&left), "until the end of the cooldown: {left} s");
+        let BreakerGate::Refused { retry_at } = f.gate("during").await else { panic!("the open breaker refuses") };
+        assert!((110..=120).contains(&seconds_until(retry_at)), "until the end of the cooldown: {} s", seconds_until(retry_at));
 
         f.set_version(2, None).await;
-        assert_eq!(f.repository.deployment_breaker_open_until(f.deployment).await.unwrap(), None, "a version without the setting has no breaker");
+        assert_eq!(f.gate("no-setting").await, BreakerGate::Closed, "a version without the setting has no breaker");
         f.set_version(3, Some(serde_json::json!({"failure_threshold": 4, "cooldown_seconds": 10}))).await;
-        assert!(f.repository.deployment_breaker_open_until(f.deployment).await.unwrap().is_some(), "the breaker is shared by every version");
+        assert!(matches!(f.gate("shared").await, BreakerGate::Refused { .. }), "the breaker is shared by every version");
 
         sqlx::query("UPDATE model_deployment_breaker SET cooldown_until = now() - interval '1 second' WHERE deployment_catalog_entity_id = $1").bind(f.deployment).execute(&f.pool).await.unwrap();
-        assert_eq!(f.repository.deployment_breaker_open_until(f.deployment).await.unwrap(), None, "the cooldown has ended");
+        assert_eq!(f.gate("probe").await, BreakerGate::Probe { deadline_seconds: PROBE_PERMIT_SECONDS }, "the first request after the cooldown is the probe");
+        assert_eq!(f.probe_state().await, ("half_open".into(), 1, Some("probe".into())));
+        let BreakerGate::Refused { retry_at } = f.gate("second").await else { panic!("a second request is refused while the probe is out") };
+        assert!(seconds_until(retry_at) > 280, "until the permit ends: {} s", seconds_until(retry_at));
+        assert_eq!(f.gate("probe").await, BreakerGate::Probe { deadline_seconds: PROBE_PERMIT_SECONDS }, "the same request asking again keeps its permit");
+        let (left, source) = f.pause().await.expect("the deployment waits while the probe is out");
+        assert!(left > 280.0 && source == "circuit_breaker", "new Runs wait for the probe: {left} s, {source}");
+    }
+
+    /// plw 4.48: the answer of the probe decides: success closes the breaker (a new generation) and ends its pause, a temporary failure
+    /// opens it again for a whole cooldown; the answer of any other request, or of an older generation, decides nothing.
+    #[tokio::test]
+    async fn the_probe_answer_closes_or_reopens_the_breaker_and_nothing_else_does() {
+        let f = BreakerFixture::new(Some(serde_json::json!({"failure_threshold": 1, "cooldown_seconds": 120}))).await;
+        f.admit("bystander").await;
+        f.open_and_cool_down().await;
+        assert!(matches!(f.gate("probe-1").await, BreakerGate::Probe { .. }));
+        f.admit("probe-1").await;
+        f.admit("straggler").await;
+        f.admit("same-generation").await;
+        f.receipt("bystander", "success").await;
+        f.receipt("same-generation", "success").await;
+        assert_eq!(f.probe_state().await, ("half_open".into(), 1, Some("probe-1".into())), "a request that is not the probe decides nothing, even one admitted under the same generation");
+
+        f.receipt("probe-1", "transient_failure").await;
+        assert_eq!(f.breaker().await, Some(("open".into(), 0, 2)), "a temporary failure of the probe opens the breaker again");
+        let (left, _) = f.pause().await.unwrap();
+        assert!((110.0..=120.0).contains(&left), "for a whole cooldown: {left} s");
+        assert!(matches!(f.gate("after-reopen").await, BreakerGate::Refused { .. }));
+
+        sqlx::query("UPDATE model_deployment_breaker SET cooldown_until = now() - interval '1 second' WHERE deployment_catalog_entity_id = $1").bind(f.deployment).execute(&f.pool).await.unwrap();
+        assert!(matches!(f.gate("probe-2").await, BreakerGate::Probe { .. }));
+        f.admit("probe-2").await;
+        f.receipt("straggler", "success").await;
+        assert_eq!(f.probe_state().await.0, "half_open", "the answer of a request of an older generation decides nothing");
+        f.receipt("probe-2", "success").await;
+        assert_eq!(f.breaker().await, Some(("closed".into(), 0, 3)), "a success of the probe closes the breaker in a new generation");
+        assert_eq!(f.gate("after-close").await, BreakerGate::Closed);
+        let ended = f.pause().await.map_or(0.0, |pause| pause.0);
+        assert!(ended <= 0.5, "the pause the breaker held ends with it: {ended} s");
+        f.receipt("probe-2", "success").await;
+        assert_eq!(f.breaker().await, Some(("closed".into(), 0, 3)), "a repeated receipt of the probe changes nothing");
+    }
+
+    /// plw 4.48: a probe whose answer never comes is fenced by the expiry of its permit: the next request gets a new permit at once, and
+    /// the late answer of the lost probe cannot close the breaker. A probe that cannot say anything about the provider (a permanent
+    /// failure) and a probe the budget refused give their permit back.
+    #[tokio::test]
+    async fn a_lost_probe_is_fenced_by_its_permit_and_an_answerless_probe_gives_the_permit_back() {
+        let f = BreakerFixture::new(Some(serde_json::json!({"failure_threshold": 1, "cooldown_seconds": 120}))).await;
+        f.open_and_cool_down().await;
+        assert!(matches!(f.gate("lost").await, BreakerGate::Probe { .. }));
+        f.admit("lost").await;
+        assert!(matches!(f.gate("other").await, BreakerGate::Refused { .. }), "while the permit lives nobody else is asked");
+        sqlx::query("UPDATE model_deployment_breaker SET probe_expires_at = now() - interval '1 second' WHERE deployment_catalog_entity_id = $1").bind(f.deployment).execute(&f.pool).await.unwrap();
+        assert_eq!(f.gate("fresh").await, BreakerGate::Probe { deadline_seconds: PROBE_PERMIT_SECONDS }, "after the expiry the next request is the probe, without a new cooldown");
+        assert_eq!(f.probe_state().await, ("half_open".into(), 1, Some("fresh".into())));
+        f.receipt("lost", "success").await;
+        assert_eq!(f.probe_state().await.0, "half_open", "the late answer of the lost probe cannot close the breaker");
+
+        f.admit("fresh").await;
+        f.receipt("fresh", "permanent_failure").await;
+        assert_eq!(f.probe_state().await, ("half_open".into(), 1, None), "a permanent failure says nothing about the provider: the permit goes back");
+        assert!(matches!(f.gate("third").await, BreakerGate::Probe { .. }));
+
+        f.repository.release_breaker_probe(f.deployment, "third").await.unwrap();
+        assert_eq!(f.probe_state().await, ("half_open".into(), 1, None), "a probe the budget refused gives the permit back");
+        let left = f.pause().await.map_or(0.0, |pause| pause.0);
+        assert!(left <= 0.5, "and the dispatcher is let go: {left} s");
+        f.repository.release_breaker_probe(f.deployment, "not-the-holder").await.unwrap();
+        assert!(matches!(f.gate("fourth").await, BreakerGate::Probe { .. }), "a request that does not hold the permit cannot give it back");
     }
 
     async fn failed_run(repository: &PostgresAgentRunRepository, repo_id: RepoId, subject: &str) -> Uuid {
