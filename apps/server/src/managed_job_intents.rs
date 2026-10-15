@@ -1371,7 +1371,7 @@ async fn set_retry_state(
         "UPDATE managed_job_retry SET state = $3, last_error = $4, updated_at = now()
           WHERE id = $1 AND repo_id = $2 AND ($5::text IS NULL OR state = $5)
       RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
-                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error",
+                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error, active_time_remaining_seconds",
     )
     .bind(retry_id).bind(repo_id.as_uuid()).bind(state).bind(last_error).bind(expected_state)
     .fetch_optional(&mut **tx).await? {
@@ -1379,7 +1379,7 @@ async fn set_retry_state(
     }
     sqlx::query_as::<_, RetryRow>(
         "SELECT id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
-                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error
+                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error, active_time_remaining_seconds
            FROM managed_job_retry WHERE id = $1 AND repo_id = $2",
     )
     .bind(retry_id).bind(repo_id.as_uuid())
@@ -3933,19 +3933,70 @@ mod managed_retry_tests {
         .unwrap();
         classify_root(&pool, root_run, "provider_unavailable").await;
 
-        let reserved = reserve_retry_paused_with_active_time(
+        let first = reserve_retry_paused_with_active_time(
             &pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 172_800, Some(10),
         )
         .await
         .unwrap();
-        assert_eq!(reserved.decision, "retry_reserved");
-        let retry = reserved.retry.unwrap();
-        assert_eq!(retry.active_time_remaining_seconds, Some(7), "only the 3-second run duration spends the 10-second chain budget");
+        assert_eq!(first.decision, "retry_reserved");
+        let first_retry = first.retry.unwrap();
+        assert_eq!(first_retry.active_time_remaining_seconds, Some(7), "the root run spends 3 of 10 seconds");
         let waiting: bool = sqlx::query_scalar("SELECT not_before > now() FROM managed_job_retry WHERE id = $1")
-            .bind(retry.id)
+            .bind(first_retry.id)
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert!(waiting, "the provider retry is waiting while its remaining active-time budget stays intact");
+        assert!(waiting, "provider backoff is scheduled");
+        sqlx::query("UPDATE managed_job_retry SET not_before = now() - interval '1 day' WHERE id = $1")
+            .bind(first_retry.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        fail_reserved_child(&pool, repo_id, intent_id, &first_retry, "provider_unavailable").await;
+        sqlx::query(
+            "UPDATE agent_run SET started_at = now() - interval '10 seconds',
+                                  finished_at = now() - interval '6 seconds'
+              WHERE id = $1",
+        )
+        .bind(first_retry.child_run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let second = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, first_retry.child_run_id, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.decision, "retry_reserved");
+        assert_eq!(second.retry.unwrap().active_time_remaining_seconds, Some(3), "the 4-second retry run spends from the same cumulative budget; the long wait did not");
+    }
+
+    #[tokio::test]
+    async fn active_time_unknown_timestamps_stop_retry_durably() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query("UPDATE agent_run SET started_at = NULL WHERE id = $1")
+            .bind(root_run)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let stopped = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped.decision, "exhausted");
+        assert!(stopped.retry.is_none(), "unknown duration is not treated as zero");
+        let (state, last_error): (String, String) = sqlx::query_as(
+            "SELECT state, last_error FROM managed_job_intent WHERE id = $1",
+        )
+        .bind(intent_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "blocked");
+        assert!(last_error.contains("unknown"), "{last_error}");
     }
 }
