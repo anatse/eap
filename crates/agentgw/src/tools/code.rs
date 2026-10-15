@@ -28,28 +28,7 @@ fn file_content_window(content: &str, start_line: Option<usize>, end_line: Optio
     Ok((start, end, total, window))
 }
 
-#[cfg(test)]
-mod file_content_window_tests {
-    use super::file_content_window;
 
-    #[test]
-    fn file_read_range_returns_sha_ready_line_pages_with_continuation() {
-        let content = (1..=401).map(|line| format!("line {line}\n")).collect::<String>();
-        let (start, end, total, first) = file_content_window(&content, None, None, None).unwrap();
-        assert_eq!((start, end, total), (1, 400, 401));
-        assert!(first.starts_with("line 1\n") && first.ends_with("line 400\n"));
-        let (start, end, total, next) = file_content_window(&content, None, None, Some("401")).unwrap();
-        assert_eq!((start, end, total), (401, 401, 401));
-        assert_eq!(next, "line 401\n");
-    }
-
-    #[test]
-    fn file_read_range_rejects_conflicting_or_invalid_cursor() {
-        assert!(file_content_window("one\n", Some(1), None, Some("2")).is_err());
-        assert!(file_content_window("one\n", None, None, Some("bad")).is_err());
-        assert!(file_content_window("one\n", Some(2), None, None).is_err());
-    }
-}
 
 impl AgentGateway {    pub(crate) async fn get_repo_tree_impl(&self, params: GetRepoTreeParams, parts: http::request::Parts) -> Result<Json<GetRepoTreeOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
@@ -269,5 +248,28 @@ impl AgentGateway {    pub(crate) async fn get_repo_tree_impl(&self, params: Get
         let seen: Vec<String> = occurrences.iter().map(|o: &CodeOccurrenceSummary| o.relative_path.clone()).collect();
         self.note_run_sources(&claims, "find_code_references", "file", seen).await;
         Ok(Json(FindCodeReferencesOutput { occurrences }))
+    }
+}
+
+#[cfg(test)]
+mod file_content_window_tests {
+    use super::file_content_window;
+
+    #[test]
+    fn file_read_range_returns_sha_ready_line_pages_with_continuation() {
+        let content = (1..=401).map(|line| format!("line {line}\n")).collect::<String>();
+        let (start, end, total, first) = file_content_window(&content, None, None, None).unwrap();
+        assert_eq!((start, end, total), (1, 400, 401));
+        assert!(first.starts_with("line 1\n") && first.ends_with("line 400\n"));
+        let (start, end, total, next) = file_content_window(&content, None, None, Some("401")).unwrap();
+        assert_eq!((start, end, total), (401, 401, 401));
+        assert_eq!(next, "line 401\n");
+    }
+
+    #[test]
+    fn file_read_range_rejects_conflicting_or_invalid_cursor() {
+        assert!(file_content_window("one\n", Some(1), None, Some("2")).is_err());
+        assert!(file_content_window("one\n", None, None, Some("bad")).is_err());
+        assert!(file_content_window("one\n", Some(2), None, None).is_err());
     }
 }
