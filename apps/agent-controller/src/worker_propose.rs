@@ -115,6 +115,17 @@ fn propose_user_prompt(context: &Value) -> String {
     for message in context["messages"].as_array().into_iter().flatten() {
         prompt.push_str(&format!("message:{} {}: {}\n", message["sequence"], message["actor_subject"].as_str().unwrap_or("?"), message["text"].as_str().unwrap_or("")));
     }
+    if let Some(slug) = context["proposal_slug"].as_str() {
+        let session = context["session_id"].as_str().unwrap_or("");
+        prompt.push_str(&format!(
+            "\nThis is a revision for a review of the existing proposal. Submit with slug \"{slug}\" exactly: the name is fixed, a rename asked for in the review changes the content, not the slug. \
+             Read the current files with get_file_content (ref \"agent/proposal/{session}/{slug}\", paths under openspec/changes/{slug}/), then resubmit the whole proposal with the changes. Answer every open review issue below in submit_proposal.review_replies, \
+             a list of {{\"comment_id\": <id>, \"reply\": <what the revision changed for this issue, or why it did not>}}.\nOpen review issues:\n"
+        ));
+        for remark in context["open_review_remarks"].as_array().into_iter().flatten() {
+            prompt.push_str(&format!("comment_id {}: {}\n", remark["comment_id"].as_str().unwrap_or("?"), remark["body"].as_str().unwrap_or("")));
+        }
+    }
     prompt
 }
 
@@ -972,6 +983,20 @@ mod tests {
         let (result, _) = run(config(model, mcp)).await;
         assert!(result.is_err());
         assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_prompt_of_a_review_follow_up_fixes_the_slug_and_lists_the_issues_to_answer() {
+        let plain = propose_user_prompt(&json!({"instruction": "Write", "messages": []}));
+        assert!(!plain.contains("review_replies"), "an ordinary proposal is not asked for replies: {plain}");
+
+        let prompt = propose_user_prompt(&json!({
+            "instruction": "Revise", "session_id": "sess-1", "messages": [], "proposal_slug": "show-model",
+            "open_review_remarks": [{"comment_id": "c-1", "body": "Rename the change."}, {"comment_id": "c-2", "body": "Explain the model."}],
+        }));
+        assert!(prompt.contains("slug \"show-model\" exactly"), "{prompt}");
+        assert!(prompt.contains("agent/proposal/sess-1/show-model"), "{prompt}");
+        assert!(prompt.contains("comment_id c-1: Rename the change.") && prompt.contains("comment_id c-2: Explain the model."), "{prompt}");
     }
 
     #[test]
