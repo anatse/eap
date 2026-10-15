@@ -161,13 +161,13 @@ impl AgentGateway {
         // disconnected branch and merge request.
         let followed = self.followed_proposal(params.agent_run_id).await?;
         let followed_branch = followed.as_ref().map(|(branch, _)| branch.clone());
-        if let Some(followed_slug) = followed_branch.as_deref().and_then(|branch| branch.strip_prefix(&format!("agent/proposal/{}/", params.session_id))) {
-            if followed_slug != slug {
-                return Err(McpError::invalid_request(
-                    format!("this run revises the proposal {followed_slug:?} of its review; submit with slug {followed_slug:?} (the slug is fixed, a rename requested in the review changes the content, not the name)"),
-                    None,
-                ));
-            }
+        if let Some(followed_slug) = followed_branch.as_deref().and_then(|branch| branch.strip_prefix(&format!("agent/proposal/{}/", params.session_id)))
+            && followed_slug != slug
+        {
+            return Err(McpError::invalid_request(
+                format!("this run revises the proposal {followed_slug:?} of its review; submit with slug {followed_slug:?} (the slug is fixed, a rename requested in the review changes the content, not the name)"),
+                None,
+            ));
         }
         for file in &params.specs {
             if !spec::is_valid_slug(&file.capability) {
