@@ -79,6 +79,14 @@ Late/duplicate/foreign receipt MUST NOT менять новый permit или и
 - **WHEN** модель отвечает 400/401/403 либо budget admission отказал до запроса
 - **THEN** серия временных provider-отказов не увеличивается, прежний постоянный отказ и бюджетная пауза сохраняются
 
+#### Scenario: Breaker открывается, пропускает один probe и закрывается
+<!-- acceptance: required -->
+<!-- verify: context=ci/plw-breaker; command=sh scripts/verify-plw-breaker.sh -->
+- **WHEN** deployment с порогом 2 и cooldown 300 получает два временных отказа подряд, затем истекает cooldown, а несколько запросов просят admission
+- **THEN** после порога deployment стоит на паузе и admission отвечает deployment_circuit_open с retry_at без записи в ledger и без расхода coding max_attempts и max_provider_attempts, а после cooldown ровно один запрос получает probe permit, остальным отказано
+- **AND** успех probe закрывает breaker новым поколением, временный отказ открывает его снова на полный cooldown, потерянный probe теряет permit по сроку 300 с, а поздний или чужой ответ ничего не меняет
+- **AND** probe-запрос worker обрывает по сроку permit как временный отказ, а ручное снятие паузы закрывает открытый breaker и обнуляет серию
+
 #### Scenario: Receipt хранит типизированный исход один раз
 <!-- acceptance: required -->
 <!-- verify: context=ci/plw-model-outcome; command=sh scripts/verify-plw-model-outcome.sh -->
