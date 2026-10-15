@@ -430,4 +430,6 @@ double); `knowledge-workers` как отдельный процесс опира
 фаза 6, `InferenceProvider` и дефолтные модели; добавлены принцип 9 (трейт с первой
 реализацией), Model Gateway и направление v2 в §4.15.
 
-**Следующие шаги:** change Ф0 (4.1). Spike 2.6 (mistral.rs) отложен до появления GPU-узла.
+**Состав Ф0 согласован 2026-10-15** ([design.md, раздел 24.1](changes/architecture-v2/design.md)): пять срезов — уборка, gateway-проброс (shadow), gateway принуждает, cutover и отзыв ключа, доказательства и эксплуатация. Решения: токен сессии — существующий run grant; после cutover ключи только в хранилище `platform`; в Ф0 из `metadata` выносится только ядро Model; token-budget 2.4 заменена gateway.
+
+**Следующие шаги:** change Ф0 (4.1) со своими REQ-ID. Spike 2.6 (mistral.rs) отложен до появления GPU-узла.

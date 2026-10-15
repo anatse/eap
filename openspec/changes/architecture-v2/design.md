@@ -1643,7 +1643,7 @@ flowchart LR
 
 | Фаза | Цель | Зависит от | Архитектурные изменения | Шаги миграции | Exit criteria | Риски |
 |---|---|---|---|---|---|---|
-| **Ф0 Границы, SPI, Model Gateway** | Сделать заявленные SPI живыми; убрать ключи из worker'а | — | разделение `metadata` по контекстам; `ModelAdapter` как единственный клиент; `model-gateway` deployable; xtask-линт границ | 1) worker и `model_verify` на `ModelAdapter`; 2) gateway shadow; 3) enforce + отзыв ключа; 4) `output_cap_parameter` на gateway: поле карточки deployment (`max_tokens` / `max_completion_tokens` / `none`) — реализация решения 3 `model-deployment-token-budget` (выбор пользователя 2026-10-15) | worker не имеет ключа провайдера (тест: Job без ключа выполняет run через gateway; при обходе gateway — отказ); квота исполняется на gateway (тест с двумя исполнителями, red при отключении резерва) | задержка стрима через gateway (hop измерен в spike 2.2: < 1 мс TTFT p50; открыта стоимость поиска сессии); регресс квот при переносе |
+| **Ф0 Границы, SPI, Model Gateway** | Сделать заявленные SPI живыми; убрать ключи из worker'а | — | `model-gateway` deployable; ядро admission и ledger вынесено из `apps/server` в crate Model-контекста (первый срез ADR-V2-005, полный раздел `metadata` вне Ф0); `ModelAdapter` получает первого production-вызывающего (gateway); `xtask lint-deps` по таблице контекстов и `lint-spi`; удалён `GitProviderAdapter` | пять срезов S1–S5 (раздел 24.1): уборка; gateway-проброс (shadow); gateway принуждает, включая `output_cap_parameter` (решение 3 `model-deployment-token-budget`); cutover и отзыв ключа; доказательства и эксплуатация | worker не имеет ключа провайдера (тест: Job без ключа выполняет run через gateway; при обходе gateway — отказ); квота исполняется на gateway (тест с двумя исполнителями, red при отключении резерва) | задержка стрима через gateway (hop измерен в spike 2.2: < 1 мс TTFT p50; открыта стоимость проверки grant); регресс квот при переносе; `worker.rs` и `controller/lib.rs` — горячая зона |
 | **Ф1 EngineeringChange + WorkGraph** | Change — область действия | Ф0 (границы) | `spec_change` → EngineeringChange; WorkPackage с ResourceRef и контрактом; nullable `repo_id` у run/task/context | additive-миграции; новые run'ы заполняют `work_package_id`; MCP-инструменты принимают change/package | один change на 3 репозитория: один граф, пакеты в разных репо, run'ы ссылаются на пакеты; старые run'ы читаются; adopt и proposal adoption не копируют задачу в чужой репозиторий (red-тест по сценарию spike'а 2.4, раздел 7.5) | дубли задач при сведении `agent_task`/`spec_change_task` |
 | **Ф2 Evidence + xDLC** | Переходы только по доказательствам; процесс над change | Ф1; приёмка workbench 5.1 | индекс `evidence`; адаптация производителей; снятие D3; `TransitionRule.requires` | существующие таблицы пишут Evidence; execution ↔ EngineeringChange | вопрос «почему разрешено» отвечает API-запросом на реальном change; `agent.reported` не продвигает стадию (red-тест) | Evidence-дубли с check runs; производительность обхода |
 | **Ф3 AgentRuntime + Registry + Evals** | Runtime заменяем; агенты версионируются и проверяются | Ф0 | `AgentRuntime` SPI; `PlatformLoopRuntime`, `ExternalHarnessRuntime`; AgentDefinition YAML + lifecycle; eval runner | loop из `worker.rs` за SPI без изменения поведения; Rig spike | contract-тест SPI проходит на двух реализациях; новая версия AgentDefinition не попадает в production без `eval.passed` | eval-наборы слишком малы, чтобы различать версии |
@@ -1653,6 +1653,56 @@ flowchart LR
 | **Ф7 Knowledge Supply Chain** | Внешние знания в закрытом контуре | Ф5 | DMZ acquisition; Knowledge Artifact; registry; провайдеры (Context7 как один из них) | зеркалирование документации по версиям зависимостей из `Cargo.lock`/`package.json` | агент в air-gap получает документацию нужной версии библиотеки с provenance | prompt injection в документации |
 | **Ф8 Multi-agent по WorkGraph** | Параллельные пакеты разными агентами | Ф4, Ф6 | параллельный dispatch пакетов; контракты пакетов как граница | — | параллельное исполнение не хуже последовательного по Evidence | конфликты в общих ресурсах |
 | **Ф9 Closed-loop delivery** | ИФТ/НТ, runtime validation, rework автоматически | Ф7, Ф8 | стенды как ресурсы; runtime evidence | — | change проходит от спеки до runtime-верификации с human approval только на объявленных gates | автономные изменения production — вне Ф9 |
+
+### 24.1 Состав Ф0 (согласован 2026-10-15)
+
+Основа — проверка кода `master` `a2689a976` и четыре решения пользователя.
+
+**Решения пользователя 2026-10-15** (все четыре — рекомендованные варианты):
+
+| Вопрос | Решение |
+|---|---|
+| Токен сессии для gateway | существующий run grant (PAT с `agent_scope`, сроком и отзывом, `auth::pat`); нового механизма токенов нет |
+| Хранилища ключей после cutover | только `platform`; ключи в k8s Secret вне платформы переносятся в хранилище платформы |
+| Раскол `metadata` в Ф0 | только ядро Model (admission, ledger для gateway); остальное — в фазах, которые его касаются |
+| token-budget 2.4 («ключ выдаётся только при допущенном запросе») | заменена срезами S3/S4, не строится; доказательства 5.1 и 5.2 переезжают на gateway (срез S5) |
+
+**Что показала проверка кода** (основа срезов):
+
+- Handler admission (`apps/server/src/agent_runs.rs:1210`) тонкий: он вызывает репозитории
+  `metadata` (`model_catalog`, `agent_runs`: ledger, `breaker_gate`), поэтому ядро
+  выносится в crate, а не переписывается.
+- Worker сегодня сам делает admit → вызов модели → report
+  (`managed_model_turn_for`, `apps/agent-controller/src/worker.rs`). Эту кооперативную часть
+  gateway переносит на путь вызова.
+- Ключ кладёт в run Secret controller, получив его от платформы
+  (`apps/agent-controller/src/lib.rs:1158`, только для хранилища `platform`) — это точка
+  отзыва.
+- Worker строит сырой JSON и держит режим `ollama-json-content`, `tls_insecure`,
+  read-timeout, поэтому на `ModelAdapter` его не переписываем: gateway становится первым
+  production-вызывающим `ModelAdapter`.
+
+| Срез | Что входит | Зависит от |
+|---|---|---|
+| **S1 уборка** (малый, worker не трогает) | удалить `GitProviderAdapter`; `xtask lint-deps` по таблице «контекст → допустимые зависимости» с текущими правилами как строками; `xtask lint-spi` со списком исключений (`AgentHarnessAdapter` → Ф3, `ObservabilityAdapter` → Ф2) | — |
+| **S2 gateway-проброс** (средний) | приложение `model-gateway`; проверка run grant; deployment и ключ из хранилища `platform`; проброс стрима байтами (как в spike 2.2); `ModelAdapter` получает первого вызывающего и особенности провайдеров (private CA, read-timeout, имя параметра лимита); worker включается флагом; режим **shadow**: worker сам делает admit/report, gateway меряет и сверяет usage | S1 |
+| **S3 gateway принуждает** (большой) | ядро admission и ledger в crate Model-контекста; admit и report на пути вызова; usage из SSE; обрыв потока даёт unknown (R6); advisor-deployment на каждый запрос; `output_cap_parameter` (поле карточки, UI, подмена имени); диагностика `model_verify` через gateway | S2; фикс token-budget 6.1 |
+| **S4 cutover** (средний) | controller не кладёт ключ в run Secret; endpoint выдачи ключа убирается; worker не вызывает admit/report; правило для смешанных версий; для endpoint без аутентификации — NetworkPolicy | S3; для keyless-endpoint на стенде — CNI с NetworkPolicy (G4) |
+| **S5 доказательства и эксплуатация** (средний) | два реальных конкурентных исполнителя (бывшая token-budget 5.1); crash/retry (бывшая 5.2); манифесты (Deployment, readiness, SA/RBAC); раздел `docs/ru/manual` | S3, S4 |
+
+**Вне Ф0:** полный раскол `metadata`, `AgentRuntime` (Ф3), Context Fabric, Identity Broker
+(Ф1).
+
+**Связь с `model-deployment-token-budget`:** 2.4 остаётся отменённой и заменяется S3/S4;
+6.1 (retry_at с учётом размера отказанного резерва) исправляется до S3, потому что gateway
+возвращает тот же `retry_at`; 3.5, 4.2 от Ф0 не зависят; 5.1 и 5.2 переезжают на gateway
+(S5). При принятии Ф0 в платформе нужно снять ребро зависимости 2.4 → 5.1 и перепривязать 5.1
+к срезам Ф0 явными инструментами зависимостей.
+
+**Что остаётся открытым для change Ф0:** точная схема режима для смешанных версий worker'а
+(S4); границы crate Model-контекста; где лежит конфигурация gateway (адреса upstream берутся
+из каталога); порядок S4 с владельцем критического пути, так как `worker.rs` и
+`controller/lib.rs` — горячая зона.
 
 ---
 

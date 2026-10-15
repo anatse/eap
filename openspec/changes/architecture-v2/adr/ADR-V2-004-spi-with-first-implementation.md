@@ -40,8 +40,12 @@ worker'а (два клиента к моделям вместо одного, `d
    - `InferenceProvider` — убрать из `ARCHITECTURE.md` §4.13 (задача 3.2), в коде его нет;
    - `AgentHarnessAdapter` — становится `AgentRuntime` с двумя первыми реализациями
      (`PlatformLoopRuntime`, `ExternalHarnessRuntime`);
-   - `ModelAdapter` — становится единственным клиентом к моделям: worker и `model_verify`
-     переводятся на него (Ф0, шаг 1), затем клиент уходит за gateway;
+   - `ModelAdapter` — единственный клиент к моделям **за gateway**: первым production-
+     вызывающим становится gateway (Ф0, срез S2), туда же переезжают особенности
+     провайдеров (private CA, read-timeout, имя параметра лимита). Worker на `ModelAdapter`
+     не переписывается: он строит сырой JSON, держит режим `ollama-json-content` и
+     `tls_insecure`, и после cutover остаётся тонким клиентом gateway по OpenAI wire.
+     `model_verify` переходит на путь gateway (срез S3);
    - `ObservabilityAdapter` — долг (только тестовый double): решение «реализовать или
      удалить» принимается в Ф2, когда Evidence `runtime.verified` определит потребителя;
    - SPI из `design.md` раздела 23 (`KnowledgeStore`, `KnowledgeGraphStore`,
@@ -60,8 +64,8 @@ worker'а (два клиента к моделям вместо одного, `d
 
 ## Последствия
 
-- Удаление мёртвого кода и правка `ARCHITECTURE.md`; перенос worker'а и `model_verify` на
-  один клиент — в Ф0.
+- Удаление мёртвого кода и правка `ARCHITECTURE.md`; клиент к моделям становится один
+  (в gateway) без промежуточного переписывания worker'а (Ф0, срезы S2–S4).
 - В чеклист ревью добавляется вопрос «где первая реализация и contract-тест этого трейта».
 - Принципы §1 `IMPLEMENTATION_PRINCIPLES.md` («трейты — компас») нужно уточнить: компас
   не отменяет правило первой реализации (правка вместе с 3.2).
@@ -70,7 +74,8 @@ worker'а (два клиента к моделям вместо одного, `d
 
 1. `lint-spi`, увиденный красным: добавленный `pub trait` без реализации валит проверку.
 2. После удаления `GitProviderAdapter` `cargo build --workspace` и тесты зелёные.
-3. После Ф0 в worker и `model_verify` нет собственного клиента к модели (поиск по коду).
+3. После среза S4 у worker нет ключа провайдера, а `model_verify` не держит собственного
+   клиента к модели (поиск по коду); единственный исходящий клиент к моделям — в gateway.
 
 ## Условия пересмотра
 
