@@ -2068,7 +2068,7 @@ const SEMANTIC_SEARCH_SPECS_MAX_LIMIT: i64 = 50;
 pub const AGENT_RUN_GRANT_TTL_SECONDS: i64 = 3600;
 
 const SEMANTIC_SEARCH_FILES_DEFAULT_LIMIT: i64 = 10;
-const SEARCH_CODE_DEFAULT_LIMIT: i64 = 8;
+const SEARCH_CODE_DEFAULT_LIMIT: i64 = 5;
 const SEMANTIC_SEARCH_CODE_DEFAULT_LIMIT: i64 = 8;
 const SEMANTIC_SEARCH_CODE_MAX_LIMIT: i64 = 20;
 /// Windows of one file in an answer: a long file whose windows are all near must not fill it.

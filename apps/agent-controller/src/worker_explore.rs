@@ -298,6 +298,48 @@ fn extract_explore_sources(tool: &str, arguments: &Value, result: &Value) -> Vec
 /// better than ten records with ids, scores and paragraphs.
 const EXPLORE_HIT_SNIPPET_CHARS: usize = 240;
 
+const FILE_RESULT_CONTENT_CHARS: usize = 3 * 1024;
+
+/// Keep file reads structurally bounded before JSON serialization. Preserve immutable source and range metadata.
+fn render_file_result(file: &Value) -> String {
+    let original = file["content"].as_str().unwrap_or_default();
+    let start_line = file["start_line"].as_u64().unwrap_or(1);
+    let total_lines = file["total_lines"].as_u64().unwrap_or(0);
+    let mut selected = String::new();
+    let mut included_lines = 0u64;
+    let mut clipped_for_size = false;
+    for line in original.split_inclusive('\n') {
+        if selected.chars().count().saturating_add(line.chars().count()) > FILE_RESULT_CONTENT_CHARS {
+            clipped_for_size = true;
+            break;
+        }
+        selected.push_str(line);
+        included_lines += 1;
+    }
+    let end_line = if included_lines == 0 { start_line.saturating_sub(1) } else { start_line + included_lines - 1 };
+    let originally_truncated = file["truncated"].as_bool().unwrap_or(false);
+    let truncated = originally_truncated || clipped_for_size;
+    let next_cursor = if clipped_for_size {
+        (end_line + 1).to_string()
+    } else {
+        file["next_cursor"].as_str().unwrap_or_default().to_owned()
+    };
+    let mut output = json!({
+        "path": file["path"],
+        "source_sha": file["source_sha"],
+        "is_binary": file["is_binary"],
+        "content": selected,
+        "start_line": start_line,
+        "end_line": if clipped_for_size { end_line } else { file["end_line"].as_u64().unwrap_or(end_line) },
+        "total_lines": total_lines,
+        "truncated": truncated,
+    });
+    if !next_cursor.is_empty() {
+        output["next_cursor"] = json!(next_cursor);
+    }
+    output.to_string()
+}
+
 /// What the model reads back for one tool call. A search result (`hits` or
 /// `occurrences`) becomes one labelled line per hit -- the same reference the
 /// worker will list as a source, then the first bit of the hit's own text --
@@ -306,6 +348,9 @@ const EXPLORE_HIT_SNIPPET_CHARS: usize = 240;
 /// added to it, and the worker's source list is built from the raw result.
 pub(super) fn render_explore_result(tool: &str, arguments: &Value, result: &Value) -> String {
     let structured = structured_result(result);
+    if structured.get("path").and_then(Value::as_str).is_some() && structured.get("content").and_then(Value::as_str).is_some() {
+        return render_file_result(structured);
+    }
     if let Some(requirement) = structured.get("requirement").filter(|value| value.is_object()) {
         return render_requirement(requirement);
     }
@@ -1382,6 +1427,17 @@ pub(super) mod tests {
         assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(Value::as_i64), args.get("output_tokens").and_then(Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5))]);
         assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
         assert_eq!(test_lock(&requests).iter().map(|body| body.get("_admissions_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(1), Some(2)]);
+        let sent = &test_lock(&requests)[0];
+        let input_payload = json!({
+            "model": sent["model"],
+            "messages": sent["messages"],
+            "tools": sent["tools"],
+            "stream": sent["stream"],
+            "stream_options": sent["stream_options"]
+        });
+        let expected_estimate = serde_json::to_vec(&input_payload)?.len().saturating_add(3) / 4;
+        let admission = test_lock(&calls).iter().find(|(name, _)| name == "admit_model_request").unwrap().1.clone();
+        assert_eq!(admission["estimated_input_tokens"].as_u64(), Some(expected_estimate as u64), "estimate must cover actual prompt, offered tools, and request envelope");
         let end = terminal(&calls).context("terminal transition")?;
         assert_eq!((end.get("input_tokens").and_then(Value::as_i64), end.get("output_tokens").and_then(Value::as_i64)), (Some(18), Some(8)));
         Ok(())
@@ -1747,6 +1803,26 @@ pub(super) mod tests {
         assert_eq!(prepare_explore_arguments(&spec, &json!({"path": "probe.txt", "ref": "main", "limit": 5})).unwrap(), json!({"path": "probe.txt", "ref": "main", "limit": 5}));
         // A required argument is never silently dropped: it is refused with a worked example instead.
         assert!(prepare_explore_arguments(&spec, &json!({"path": "default"})).is_ok(), "a path literally named default is the model's to choose");
+    }
+
+    #[test]
+    fn large_file_result_is_bounded_before_serialization_and_keeps_source_cursor() {
+        let content = (1..=100).map(|line| format!("line {line} {}\n", "x".repeat(100))).collect::<String>();
+        let result = json!({"structuredContent": {
+            "path": "src/lib.rs", "source_sha": "abc123", "content": content,
+            "start_line": 1, "end_line": 100, "total_lines": 100,
+            "truncated": false, "is_binary": false
+        }});
+
+        let shown = render_explore_result("mcp__get_file_content", &json!({"path":"src/lib.rs"}), &result);
+        let value: Value = serde_json::from_str(&shown).unwrap();
+
+        assert!(shown.chars().count() < 4096, "structured result stays bounded: {}", shown.chars().count());
+        assert_eq!(value["path"], "src/lib.rs");
+        assert_eq!(value["source_sha"], "abc123");
+        assert_eq!(value["truncated"], true);
+        assert!(value["next_cursor"].as_str().is_some());
+        assert!(value["end_line"].as_u64().unwrap() < 100);
     }
 
     #[test]

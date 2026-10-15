@@ -112,6 +112,54 @@ fn fit_tool_history(messages: &mut [Value], budget: usize) -> (usize, usize) {
     }
     (cut, freed)
 }
+/// Remove only byte-for-byte repeated repository context from working-agreement results.
+/// Keep every scoped rule and the newest full context available to the model.
+fn deduplicate_agreement_context(messages: &mut [Value]) -> (usize, usize) {
+    let mut names = std::collections::HashMap::<String, String>::new();
+    for message in messages.iter() {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) {
+                names.insert(id.to_owned(), name.to_owned());
+            }
+        }
+    }
+
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut removed = 0;
+    let mut saved_chars = 0;
+    for message in messages.iter_mut().rev() {
+        if message["role"] != "tool"
+            || !message["tool_call_id"].as_str().and_then(|id| names.get(id)).is_some_and(|name| name.ends_with("get_working_agreement"))
+        {
+            continue;
+        }
+        let Some(content) = message["content"].as_str() else { continue };
+        let Ok(mut result) = serde_json::from_str::<Value>(content) else { continue };
+        let scoped = if result.get("structuredContent").is_some_and(Value::is_object) {
+            result.get_mut("structuredContent").expect("structured content was checked as an object")
+        } else {
+            &mut result
+        };
+        let Some(context) = scoped.get("context").and_then(Value::as_str) else { continue };
+        if seen.insert(context.to_owned()) {
+            continue;
+        }
+        let before = content.chars().count();
+        if let Some(fields) = scoped.as_object_mut() {
+            fields.remove("context");
+            fields.insert("context_reused".into(), json!(true));
+        }
+        let compacted = result.to_string();
+        saved_chars += before.saturating_sub(compacted.chars().count());
+        message["content"] = Value::String(compacted);
+        removed += 1;
+    }
+    (removed, saved_chars)
+}
+
 const MAX_MODEL_ROUNDS: usize = 32;
 
 /// What one worker Job is for. `Coding` is the original behaviour, unchanged;
@@ -822,10 +870,39 @@ impl OpenAiCompatibleAdapter {
         self.stream_chat_with_output_cap(messages, tools, tool_choice, None).await
     }
 
-    async fn stream_chat_with_output_cap(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>, output_cap: Option<u64>) -> Result<AssistantTurn> {
+    fn request_body(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>, output_cap: Option<u64>) -> Value {
         let mut request = json!({"model": self.model, "messages": messages, "tools": tools, "stream": true, "stream_options": { "include_usage": true }});
         if let Some(tool_choice) = tool_choice { request["tool_choice"] = tool_choice; }
         if let Some(output_cap) = output_cap { request["max_tokens"] = json!(output_cap); }
+        request
+    }
+
+    fn request_measurements(request: &Value) -> Result<Value> {
+        let request_bytes_utf8 = serde_json::to_vec(request).context("serialize final model request")?.len();
+        let messages_bytes_utf8 = serde_json::to_vec(&request["messages"]).context("serialize model messages")?.len();
+        let tools_bytes_utf8 = serde_json::to_vec(&request["tools"]).context("serialize model tools")?.len();
+        let mut input_request = request.clone();
+        if let Some(fields) = input_request.as_object_mut() {
+            fields.remove("max_tokens");
+        }
+        let input_request_bytes_utf8 = serde_json::to_vec(&input_request).context("serialize model input estimate")?.len();
+        Ok(json!({
+            "request_bytes_utf8": request_bytes_utf8,
+            "input_request_bytes_utf8": input_request_bytes_utf8,
+            "messages_bytes_utf8": messages_bytes_utf8,
+            "tools_bytes_utf8": tools_bytes_utf8,
+            "estimated_input_tokens": input_request_bytes_utf8.saturating_add(3) / 4,
+            "estimate_method": "serialized_json_utf8_bytes_divided_by_4",
+            "output_reserve_tokens": request.get("max_tokens").and_then(Value::as_u64)
+        }))
+    }
+
+    async fn stream_chat_with_output_cap(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>, output_cap: Option<u64>) -> Result<AssistantTurn> {
+        let request = self.request_body(messages, tools, tool_choice, output_cap);
+        self.stream_chat_request(request).await
+    }
+
+    async fn stream_chat_request(&self, request: Value) -> Result<AssistantTurn> {
         let response = self
             .client
             .post(&self.url)
@@ -1988,11 +2065,12 @@ impl Worker {
 
     async fn managed_model_turn_for(&mut self, model: &OpenAiCompatibleAdapter, origin: &str, deployment_catalog_entity_id: Option<&str>, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
         let request_key = format!("{}:{}", self.config.agent_run_id, uuid::Uuid::new_v4());
-        let estimated_input_tokens = serde_json::to_vec(&(messages, tools))
-            .context("serialize managed model request for admission")?
-            .len()
-            .saturating_add(3) / 4;
-        let estimated_input_tokens = i64::try_from(estimated_input_tokens)
+        let mut compacted_messages = messages.to_vec();
+        let (agreement_contexts_deduplicated, agreement_chars_saved) = deduplicate_agreement_context(&mut compacted_messages);
+        let messages = compacted_messages.as_slice();
+        let admission_body = model.request_body(messages, tools, tool_choice.clone(), None);
+        let admission_measurements = OpenAiCompatibleAdapter::request_measurements(&admission_body)?;
+        let estimated_input_tokens = i64::try_from(admission_measurements["estimated_input_tokens"].as_u64().unwrap_or(0))
             .context("managed model input estimate exceeds the admission API range")?;
         let url = format!("{}/repos/{}/agent-runs/{}/model-requests/admit", self.config.platform_url, self.config.repository_id, self.config.agent_run_id);
         let mut admission_request = json!({ "request_key": request_key, "origin": origin, "estimated_input_tokens": estimated_input_tokens });
@@ -2017,20 +2095,24 @@ impl Worker {
             bail!("managed model request was already admitted; refusing a duplicate paid call");
         }
         let output_cap = admission.get("max_output_tokens").and_then(Value::as_u64);
-        // The journal gets what is sent: `messages` and `tools` here are the final ones, after the caller cut the history to fit, so a
-        // reader sees what the model saw and not the prompt as it was before it was trimmed (REQ-ARJ-002).
+        let request_body = model.request_body(messages, tools, tool_choice.clone(), output_cap);
+        let request_measurements = OpenAiCompatibleAdapter::request_measurements(&request_body)?;
+        // Measurements describe the exact serialized body sent below. Token estimates stay distinct from provider-reported usage.
         let journal_round = if origin.starts_with("advisor") { self.journal.current_round() } else { self.journal.begin_round() };
         if self.journal.enabled() {
             self.journal.record("model_request", Some(journal_round), json!({
                 "origin": origin, "request_key": request_key, "deployment_catalog_entity_id": deployment_catalog_entity_id,
                 "model": model.model, "messages": messages, "tools": tools, "tool_choice": tool_choice, "max_output_tokens": output_cap,
+                "request_measurements": request_measurements,
+                "agreement_contexts_deduplicated": agreement_contexts_deduplicated,
+                "agreement_chars_saved": agreement_chars_saved,
             }));
         }
         let started = std::time::Instant::now();
         // REQ-PLW-017: the request that holds the probe permit of a half-open breaker may run only as long as the permit lives; past that
         // it is given up as a temporary failure, so a stream that never ends cannot hold the breaker.
         let probe_deadline = admission.get("probe_deadline_seconds").and_then(Value::as_u64);
-        let call = model.stream_chat_with_output_cap(messages, tools, tool_choice, output_cap);
+        let call = model.stream_chat_request(request_body);
         let result = match probe_deadline {
             Some(seconds) => match tokio::time::timeout(std::time::Duration::from_secs(seconds), call).await {
                 Ok(result) => result,
@@ -5850,6 +5932,27 @@ mod tests {
     fn read_call(id: &str) -> String {
         json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": {
             "name": "workspace__read_file", "arguments": json!({ "path": "big.txt" }).to_string() } }] }).to_string()
+    }
+
+    #[test]
+    fn repeated_working_agreement_context_is_removed_but_scoped_rules_remain() {
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"mcp__get_working_agreement"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":json!({"structuredContent":{"context":"shared rules","rule":{"artifact_type":"specs","text":"spec rule"}}}).to_string()}),
+            json!({"role":"assistant","tool_calls":[{"id":"b","function":{"name":"mcp__get_working_agreement"}}]}),
+            json!({"role":"tool","tool_call_id":"b","content":json!({"structuredContent":{"context":"shared rules","rule":{"artifact_type":"tasks","text":"task rule"}}}).to_string()}),
+        ];
+
+        let (removed, saved_chars) = super::deduplicate_agreement_context(&mut messages);
+
+        assert_eq!(removed, 1);
+        assert!(saved_chars > 0);
+        let first: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+        let latest: Value = serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
+        assert!(first["structuredContent"].get("context").is_none());
+        assert_eq!(first["structuredContent"]["rule"]["text"], "spec rule");
+        assert_eq!(latest["structuredContent"]["context"], "shared rules");
+        assert_eq!(latest["structuredContent"]["rule"]["text"], "task rule");
     }
 
     /// The history cut keeps what the model works on and pairs every call with an answer: the first prompt and
