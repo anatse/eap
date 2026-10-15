@@ -110,3 +110,22 @@ spec:
   claimRef:
     namespace: platform-dev
     name: openobserve-data
+---
+# Vault's data (file storage, the unseal key and the initial root token of the dev stack, the KEK marker). A copy of this directory is the
+# backup of the Vault of the stand: see the manual, section 13.1, "Vault стенда".
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: vault-data-pv
+spec:
+  storageClassName: manual
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 1Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/vault-data
+    type: DirectoryOrCreate
+  claimRef:
+    namespace: platform-dev
+    name: vault-data
