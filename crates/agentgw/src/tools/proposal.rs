@@ -439,6 +439,25 @@ impl AgentGateway {
                     .map_err(|e| McpError::internal_error(format!("failed to mark review issue {} addressed: {e}", reply.comment_id), None))?;
             }
         }
+        // The revision is what the review follow-up task asked for. Left open, the task would keep
+        // the next review of this merge request from creating a follow-up of its own. A failure
+        // here must not undo a revision that has landed.
+        if followed.is_some() {
+            let task_id: Option<Uuid> = self.agent_runs.get(params.agent_run_id).await.ok().and_then(|run| run.agent_task_id);
+            if let Some(task_id) = task_id {
+                match self.agent_tasks.get(task_id).await {
+                    Ok(task) if task.status == AgentTaskStatus::InProgress => match task.claimed_by.as_deref() {
+                        Some(claimant) => match self.agent_tasks.complete(task_id, claimant).await {
+                            Ok(done) => self.publish_task_status_changed(&done, task.status.as_str()).await,
+                            Err(error) => tracing::warn!(%error, %task_id, "could not close the review follow-up task after its revision landed"),
+                        },
+                        None => tracing::warn!(%task_id, "the review follow-up task has no claimant to close it"),
+                    },
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, %task_id, "could not read the review follow-up task after its revision landed"),
+                }
+            }
+        }
         // The session now names the version this proposal put forward, unapproved -- a
         // revision's different content hashes to a different (intent_sha, spec_sha) pair, so
         // REQ-AAP-006's approval invalidation falls out of this alone: the prior approval row

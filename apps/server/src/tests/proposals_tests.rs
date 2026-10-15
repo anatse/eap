@@ -315,6 +315,10 @@ use super::*;
         }
         let replies: Vec<(Option<Uuid>, String)> = sqlx::query_as("SELECT parent_id, body FROM commit_comment WHERE parent_id = ANY($1) ORDER BY body").bind(&comments).fetch_all(&fixture.pool).await.unwrap();
         assert_eq!(replies.len(), 2, "one reply under each issue: {replies:?}");
+        // The revision is what the follow-up task asked for: it is closed, or the next review of the
+        // same merge request finds an active follow-up and creates none.
+        let (task_status,): (String,) = sqlx::query_as("SELECT task.status FROM agent_run run JOIN agent_task task ON task.id = run.agent_task_id WHERE run.id = $1").bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(task_status, "done", "a landed revision closes its review follow-up task");
     }
 
     #[tokio::test]
