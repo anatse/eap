@@ -1024,6 +1024,11 @@ async fn reserve_retry_paused(
     ).bind(intent_id).bind(expected_run_id)
         .fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))? {
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        // A retry that a cancel ended is not a reservation: answering "reserved" for it would hand the controller a run identity that is
+        // already cancelled (REQ-PLW-018: a late timeout of the old run on a cancelled task starts nothing).
+        if existing.state == "cancelled" {
+            return Ok(ReserveManagedRetryResponse { decision: "not_retryable".into(), retry: None, blocked_task: None });
+        }
         return Ok(ReserveManagedRetryResponse { decision: if existing.state == "exhausted" { "exhausted" } else { "retry_reserved" }.into(), retry: Some(existing.into()), blocked_task: None });
     }
     // A chain already stopped for decomposition -- by the worker (`task_too_large`) or by an
@@ -2537,6 +2542,143 @@ mod managed_retry_tests {
         assert!(retry_due(&pool, retry_id).await, "a person continued the task: the retry is due");
         let lifted_by: Option<String> = sqlx::query_scalar("SELECT lifted_by FROM model_deployment_pause WHERE deployment_catalog_entity_id = $1").bind(deployment).fetch_one(&pool).await.unwrap();
         assert_eq!(lifted_by.as_deref(), Some("alice"), "the pause records the person who lifted it");
+    }
+
+    /// plw 4.49 (REQ-PLW-018, D18): the continuation after a timeout is the only managed child of its parent and has a grant of its own;
+    /// cancelling the task before the Job exists ends the waiting retry, the created run and the grant together; a late timeout of the
+    /// old run on the cancelled task starts nothing; and the task comes back only by the explicit command of a person, which keeps the
+    /// history.
+    #[tokio::test]
+    async fn a_timeout_continuation_has_one_parent_and_a_cancel_ends_it_with_its_grant() {
+        use base64::Engine as _;
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, task_id, retry_id, _deployment) = waiting_retry_fixture(&pool).await;
+        let (child, parent, intent_id): (Uuid, Uuid, Uuid) = sqlx::query_as("SELECT child_run_id, parent_run_id, intent_id FROM managed_job_retry WHERE id = $1").bind(retry_id).fetch_one(&pool).await.unwrap();
+        // The controller creates the run under the reservation, with the grant of the run.
+        let runs = PostgresAgentRunRepository::new(pool.clone());
+        let managed = |id: Uuid, parent: Uuid| NewAgentRun {
+            id, repo_id, system_id: None, spec_change_id: None, agent_task_id: Some(task_id), repository_change_id: None, parent_run_id: Some(parent),
+            subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(), provider: None, model_id: None,
+            profile_id: Some("test-profile".into()), profile_version: Some(1), deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        };
+        runs.create(managed(child, parent)).await.unwrap();
+        let grant = auth::pat::create_agent_scoped_for_run(&pool, "controller", "agent-run-managed", None, auth::pat::AgentScope::default(), child).await.unwrap();
+        runs.set_grant_id(child, "controller", grant.id).await.unwrap();
+        sqlx::query("UPDATE managed_job_retry SET state = 'run_created' WHERE id = $1").bind(retry_id).execute(&pool).await.unwrap();
+
+        // One parent, one managed child -- whoever asks for a second one.
+        let second = runs.create(managed(Uuid::new_v4(), parent)).await;
+        assert!(matches!(second, Err(Error::Conflict(_))), "a second managed child of one parent is refused: {second:?}");
+        assert!(!retry_due(&pool, retry_id).await, "the continuation waits for the provider");
+
+        // The task is cancelled before the Job exists: the retry, the created run and its grant end together.
+        PostgresAgentTaskRepository::new(pool.clone()).cancel(task_id).await.unwrap();
+        let (retry_state, run_status, revoked): (String, String, bool) = sqlx::query_as(
+            "SELECT retry.state, run.status, (SELECT revoked_at IS NOT NULL FROM personal_access_token WHERE id = $2)
+               FROM managed_job_retry retry JOIN agent_run run ON run.id = retry.child_run_id WHERE retry.id = $1",
+        ).bind(retry_id).bind(grant.id).fetch_one(&pool).await.unwrap();
+        assert_eq!((retry_state.as_str(), run_status.as_str(), revoked), ("cancelled", "cancelled", true));
+        sqlx::query("UPDATE managed_job_retry SET not_before = now() - interval '1 second' WHERE id = $1").bind(retry_id).execute(&pool).await.unwrap();
+        assert!(!retry_due(&pool, retry_id).await, "a cancelled retry is never due, whatever its clock says");
+
+        // The old run reports its timeout late, on the cancelled task: nothing is reserved and the task stays cancelled.
+        let late = reserve_retry_paused(&pool, repo_id, intent_id, parent, 3, 0, None, false, 1, 172_800).await.unwrap();
+        assert_eq!((late.decision.as_str(), late.retry.is_none()), ("not_retryable", true), "the retry a cancel ended is not handed out again: {late:?}");
+        // The same for a chain that never got as far as a retry: the root run times out after its task was cancelled.
+        let (other_repo, other_intent, other_root) = fixture(&pool).await;
+        classify_root(&pool, other_root, "provider_unavailable").await;
+        let other_task: Uuid = sqlx::query_scalar("SELECT task_id FROM managed_job_intent WHERE id = $1").bind(other_intent).fetch_one(&pool).await.unwrap();
+        PostgresAgentTaskRepository::new(pool.clone()).cancel(other_task).await.unwrap();
+        let never = reserve_retry_paused(&pool, other_repo, other_intent, other_root, 3, 0, None, false, 1, 172_800).await.unwrap();
+        assert_eq!((never.decision.as_str(), never.retry.is_none()), ("not_retryable", true), "a timeout on a cancelled task reserves nothing: {never:?}");
+        let none: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(other_intent).fetch_one(&pool).await.unwrap();
+        assert_eq!(none, 0);
+        let task_status: String = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(task_status, "cancelled", "the task is not revived by the timeout of its last run");
+        let retries: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE task_id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(retries, 1, "and no second row appears");
+
+        // Back to the queue only by the command of a person; an agent is refused and history stays.
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Reopen After Timeout", common::OrgSlug::new(format!("reopen_timeout_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        crate::tests::bind_and_invalidate(&state, org_id, "reopen-agent", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let human = crate::tests::authenticated_as(&pool, "alice").await;
+        let agent_token = auth::pat::create_agent(&pool, "reopen-agent", "reopen agent", None).await.unwrap().token;
+        let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{agent_token}")));
+        let app = crate::build_app(state.clone());
+        let reopen = |authorization: String| {
+            let (app, uri) = (app.clone(), format!("/repos/{repo_id}/tasks/{task_id}/reopen"));
+            async move {
+                let request = axum::http::Request::builder().method("POST").uri(uri).header("authorization", authorization).header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+        let events_before: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task_event WHERE task_id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(reopen(agent).await, StatusCode::FORBIDDEN, "an agent cannot bring a cancelled task back");
+        let still: String = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(still, "cancelled");
+        assert_eq!(reopen(human).await, StatusCode::OK, "a person can");
+        let (status_now, events_after, history): (String, i64, i64) = sqlx::query_as(
+            "SELECT task.status, (SELECT count(*) FROM agent_task_event WHERE task_id = task.id),
+                    (SELECT count(*) FROM managed_job_retry WHERE task_id = task.id) + (SELECT count(*) FROM agent_run WHERE agent_task_id = task.id)
+               FROM agent_task task WHERE task.id = $1",
+        ).bind(task_id).fetch_one(&pool).await.unwrap();
+        assert!(matches!(status_now.as_str(), "open" | "blocked"), "back in the queue: {status_now}");
+        assert!(events_after > events_before, "the return is on the task's record");
+        assert_eq!(history, 3, "the retry and both runs stay as history: {history}");
+    }
+
+    /// plw 4.49 (REQ-PLW-018, D18): a continuation that already has its Job is cancelled by the existing path for an active run -- the
+    /// controller ends the run -- and that ends its grant too, on the record; the grant cannot be used for a late answer afterwards.
+    #[tokio::test]
+    async fn cancelling_a_continuation_that_has_its_job_revokes_its_grant_on_the_record() {
+        use base64::Engine as _;
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, task_id, retry_id, _deployment) = waiting_retry_fixture(&pool).await;
+        let (child, parent): (Uuid, Uuid) = sqlx::query_as("SELECT child_run_id, parent_run_id FROM managed_job_retry WHERE id = $1").bind(retry_id).fetch_one(&pool).await.unwrap();
+        let runs = PostgresAgentRunRepository::new(pool.clone());
+        runs.create(NewAgentRun {
+            id: child, repo_id, system_id: None, spec_change_id: None, agent_task_id: Some(task_id), repository_change_id: None, parent_run_id: Some(parent),
+            subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(), provider: None, model_id: None,
+            profile_id: Some("test-profile".into()), profile_version: Some(1), deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap();
+        let grant = auth::pat::create_agent_scoped_for_run(&pool, "controller", "agent-run-managed", None, auth::pat::AgentScope::default(), child).await.unwrap();
+        runs.set_grant_id(child, "controller", grant.id).await.unwrap();
+        runs.transition(child, "controller", AgentRunStatus::Running, None, None, &AgentRunUsageReport::default()).await.unwrap();
+        sqlx::query("UPDATE managed_job_retry SET state = 'job_created' WHERE id = $1").bind(retry_id).execute(&pool).await.unwrap();
+
+        // The task's own cancel leaves a run past `created` alone: a Job is behind it. The run ends through its own path.
+        PostgresAgentTaskRepository::new(pool.clone()).cancel(task_id).await.unwrap();
+        let (status, revoked): (String, bool) = sqlx::query_as("SELECT status, (SELECT revoked_at IS NOT NULL FROM personal_access_token WHERE id = $2) FROM agent_run WHERE id = $1").bind(child).bind(grant.id).fetch_one(&pool).await.unwrap();
+        assert_eq!((status.as_str(), revoked), ("running", false), "the running continuation is not touched by the task's cancel itself");
+
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Cancel Continuation", common::OrgSlug::new(format!("cancel_cont_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org_id, "controller", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let token = auth::pat::create(&pool, "controller", "controller", None).await.unwrap().token;
+        let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let app = crate::build_app(state.clone());
+        let request = axum::http::Request::builder().method("POST").uri(format!("/repos/{repo_id}/agent-runs/{child}/transition")).header("authorization", basic).header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::json!({"status": "cancelled", "summary": "the task was cancelled"}).to_string())).unwrap();
+        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+
+        let (status, revoked): (String, bool) = sqlx::query_as("SELECT status, (SELECT revoked_at IS NOT NULL FROM personal_access_token WHERE id = $2) FROM agent_run WHERE id = $1").bind(child).bind(grant.id).fetch_one(&pool).await.unwrap();
+        assert_eq!((status.as_str(), revoked), ("cancelled", true), "the cancelled continuation has no usable grant");
+        let on_record: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_provenance WHERE agent_run_id = $1 AND action = 'revoke_agent_run_grant' AND resource_ref = $2").bind(child).bind(grant.id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(on_record, 1, "the revocation is on the record of the run");
     }
 
     /// plw 4.48 (REQ-PLW-017, D17): a person continuing the task lifts the pause of its deployment, and with it closes the breaker

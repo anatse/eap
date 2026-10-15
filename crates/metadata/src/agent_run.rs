@@ -645,7 +645,11 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             .bind(run.model_secret_version)
             .fetch_one(&self.pool)
             .await
-            .map_err(|e| Error::Other(format!("failed to create agent run: {e}")))?;
+            .map_err(|e| match &e {
+                sqlx::Error::Database(database) if database.is_unique_violation() && database.constraint() == Some("agent_run_one_managed_child_per_parent") =>
+                    Error::Conflict("the parent Agent Run already has its managed continuation: a parent gets at most one managed child run".into()),
+                _ => Error::Other(format!("failed to create agent run: {e}")),
+            })?;
         row_to_run(row)
     }
 
@@ -1558,6 +1562,35 @@ mod tests {
         assert!(left <= 0.5, "and the dispatcher is let go: {left} s");
         f.repository.release_breaker_probe(f.deployment, "not-the-holder").await.unwrap();
         assert!(matches!(f.gate("fourth").await, BreakerGate::Probe { .. }), "a request that does not hold the permit cannot give it back");
+    }
+
+    /// plw 4.49 (REQ-PLW-018, D18): one parent Run gets at most one managed child; the refusal is a conflict, not a server error. Runs
+    /// driven by hand (another harness) keep any number of children, as the stand's history has.
+    #[tokio::test]
+    async fn a_parent_run_gets_at_most_one_managed_child() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let repository = PostgresAgentRunRepository::new(pool.clone());
+        let run = |parent: Option<Uuid>, harness: &str| NewAgentRun {
+            id: Uuid::new_v4(), repo_id, system_id: None, spec_change_id: None, agent_task_id: None,
+            repository_change_id: None, parent_run_id: parent, subject: "agent-a".into(),
+            token_kind: "agent".into(), harness: harness.into(), provider: None, model_id: None,
+            profile_id: None, profile_version: None, deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        };
+        let parent = repository.create(run(None, "managed")).await.unwrap();
+        let first = repository.create(run(Some(parent.id), "managed")).await.unwrap();
+        let second = repository.create(run(Some(parent.id), "managed")).await;
+        assert!(matches!(second, Err(Error::Conflict(_))), "a second managed child of one parent is refused as a conflict: {second:?}");
+        // The child is itself a parent of one continuation, and another parent is not affected.
+        repository.create(run(Some(first.id), "managed")).await.unwrap();
+        let other = repository.create(run(None, "managed")).await.unwrap();
+        repository.create(run(Some(other.id), "managed")).await.unwrap();
+        // Runs of another harness keep the lineage they always had.
+        let by_hand = repository.create(run(None, "codex")).await.unwrap();
+        repository.create(run(Some(by_hand.id), "codex")).await.unwrap();
+        repository.create(run(Some(by_hand.id), "codex")).await.unwrap();
+        repository.create(run(Some(parent.id), "codex")).await.unwrap();
     }
 
     async fn failed_run(repository: &PostgresAgentRunRepository, repo_id: RepoId, subject: &str) -> Uuid {

@@ -226,5 +226,6 @@
     <include file="0207-catalog-role-admission-not-sent.sql" relativeToChangelogFile="true"/>
     <include file="0208-deployment-circuit-breaker.sql" relativeToChangelogFile="true"/>
     <include file="0209-deployment-breaker-probe-permit.sql" relativeToChangelogFile="true"/>
+    <include file="0210-agent-run-one-managed-child.sql" relativeToChangelogFile="true"/>
     <include file="0210-managed-start-diagnostics.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
