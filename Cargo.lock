@@ -10415,6 +10415,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sqlx",
+ "syn 2.0.119",
  "tempfile",
  "tokio",
 ]

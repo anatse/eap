@@ -15,6 +15,9 @@
 //!   and `storage`/`secrets` only on `common`. A crate's own test suite
 //!   reaching for `test-support` doesn't create the architectural coupling
 //!   this guards against. See `lint_deps.rs`.
+//! - `lint-spi` (REQ-WSB-002): every public trait of the contract crates in
+//!   `spi-contracts.yaml` has an implementation outside `#[cfg(test)]` or an
+//!   exception that names an owner phase and a reason. See `lint_spi.rs`.
 //! - `bench-storage` (PFIX-5, `tasks/phase-fix-architecture-alignment.md`):
 //!   the large-repo `gix`-vs-`git` storage/plumbing bench for
 //!   `ARCHITECTURE.md` §9's #1-ranked risk — see `bench_storage.rs`.
@@ -69,6 +72,7 @@ mod build_report;
 mod capability_matrix;
 mod clippy_report;
 mod lint_deps;
+mod lint_spi;
 mod load_test;
 mod nf11_backfill_report;
 mod report;
@@ -91,9 +95,10 @@ fn main() -> ExitCode {
         Some("nf11-backfill-report") => nf11_backfill_report::run(&args[1..]),
         Some("capability-matrix") => capability_matrix::run(&args[1..]),
         Some("lint-deps") | None => lint_deps::run(),
+        Some("lint-spi") => lint_spi::run(),
         Some(other) => {
             eprintln!(
-                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, `build-report`, `nf11-backfill-report`, or `capability-matrix`)"
+                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `lint-spi`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, `build-report`, `nf11-backfill-report`, or `capability-matrix`)"
             );
             ExitCode::FAILURE
         }

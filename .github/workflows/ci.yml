@@ -99,5 +99,8 @@ jobs:
       - name: Forbidden-edge lint (ARCHITECTURE.md §4.1)
         run: cargo run -p xtask -- lint-deps
 
+      - name: Contract-trait lint (REQ-WSB-002)
+        run: cargo run -p xtask -- lint-spi
+
       - name: cargo test --workspace
         run: cargo test --workspace
