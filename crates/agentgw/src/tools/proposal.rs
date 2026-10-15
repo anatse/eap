@@ -67,7 +67,7 @@ impl AgentGateway {
         let published_proposal = published_payload
             .as_ref()
             .map(|event| serde_json::json!({
-                "outcome": "created",
+                "outcome": if event.get("action").and_then(serde_json::Value::as_str) == Some("proposal_updated") { "updated" } else { "created" },
                 "branch": event.get("branch"),
                 "commit": event.get("commit"),
                 "merge_request_id": event.get("merge_request_id"),
