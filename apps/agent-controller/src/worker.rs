@@ -644,7 +644,7 @@ pub enum HarnessEvent {
     /// nowhere to publish, and the answer is in the events regardless.
     ExplorePublishFailed { error: String },
     /// A read-only worker repeated an unchanged pinned observation after the answer reminder.
-    NoProgress { stage: String, tool: String, repeated_calls: usize },
+    NoProgress { stage: String, tool: String, fingerprint: String, repeated_calls: usize },
     /// Tool skills went into the model's context: which tools, which did not
     /// fit the profile's budget, and how many characters they took.
     SkillsInjected { tools: Vec<String>, omitted: Vec<String>, chars: usize, notes_chars: usize },
@@ -666,6 +666,49 @@ pub enum HarnessEvent {
     ContextSkipped { reason: String },
     /// The platform could not supply the context; the run continues without it.
     ContextUnavailable { error: String },
+}
+
+/// State for detecting a repeated read-only observation without treating a changed source or an effect as repetition.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct NoProgressFingerprint {
+    last: Option<String>,
+    repeats: usize,
+}
+
+fn is_read_only_observation(tool: &str) -> bool {
+    matches!(tool,
+        "workspace__read_file" | "workspace__search"
+            | "mcp__semantic_search_files" | "mcp__semantic_search_specifications"
+            | "mcp__semantic_search_architecture" | "mcp__find_code_references"
+            | "mcp__get_file_content" | "mcp__get_requirement" | "mcp__search_commits"
+            | "mcp__explain_commit" | "mcp__get_blame" | "mcp__get_repo_tree"
+    )
+}
+
+fn observation_fingerprint(stage: &str, tool: &str, arguments: &Value, result: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let observation = serde_json::json!({"stage": stage, "tool": tool, "arguments": arguments, "result": result}).to_string();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    observation.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+impl NoProgressFingerprint {
+    fn observe(&mut self, stage: &str, tool: &str, arguments: &Value, result: &Value) -> Option<String> {
+        if !is_read_only_observation(tool) {
+            self.last = None;
+            self.repeats = 0;
+            return None;
+        }
+        let fingerprint = observation_fingerprint(stage, tool, arguments, result);
+        if self.last.as_deref() == Some(&fingerprint) {
+            self.repeats = self.repeats.saturating_add(1);
+        } else {
+            self.last = Some(fingerprint.clone());
+            self.repeats = 0;
+        }
+        (self.repeats >= 2).then_some(fingerprint)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2977,6 +3020,7 @@ struct CodingStages<'a> {
     checkpoint_continuation: bool,
     stage_rounds_used: BTreeMap<String, usize>,
     tool_calls_used: usize,
+    no_progress: NoProgressFingerprint,
     current_stage: Option<String>,
     /// The stages the interrupted attempt finished (REQ-ACI-027): not run again, their output restored.
     resumed_stages: Vec<String>,
@@ -3005,6 +3049,7 @@ impl<'a> CodingStages<'a> {
             checkpoint_continuation: false,
             stage_rounds_used: BTreeMap::new(),
             tool_calls_used: 0,
+            no_progress: NoProgressFingerprint::default(),
             current_stage: None,
             resumed_stages: Vec::new(),
         }
@@ -3251,6 +3296,7 @@ impl CodingStages<'_> {
         self.worker.advisor_consultations_used = state["advisor_consultations_used"].as_u64().unwrap_or(0) as u32;
         self.stage_rounds_used = serde_json::from_value(state["stage_rounds_used"].clone()).unwrap_or_default();
         self.tool_calls_used = state["tool_calls_used"].as_u64().unwrap_or(0) as usize;
+        self.no_progress = serde_json::from_value(state["no_progress"].clone()).unwrap_or_default();
         self.completed_stages = stages.clone();
         self.resumed_stages = stages;
     }
@@ -3344,6 +3390,7 @@ impl CodingStages<'_> {
             "completed_stages": self.completed_stages,
             "stage_rounds_used": self.stage_rounds_used,
             "tool_calls_used": self.tool_calls_used,
+            "no_progress": self.no_progress,
             "stage_outputs": outputs,
             "declared_checks": declared,
             "found_paths": self.found_paths,
@@ -3651,6 +3698,7 @@ impl CodingStages<'_> {
                 } else {
                     None
                 };
+                let observed_arguments = arguments.clone();
                 if let Some(checkpoint_id) = clarification_checkpoint.as_deref() {
                     bind_clarification_checkpoint(&mut arguments, checkpoint_id);
                 }
@@ -3716,11 +3764,24 @@ impl CodingStages<'_> {
                     ok,
                     error,
                 });
+                let tool_name = call.name.clone();
+                let no_progress_fingerprint = self.no_progress.observe(&stage_key, &tool_name, &observed_arguments, &value);
                 self.messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call.id,
                     "content": value.to_string()
                 }));
+                if let Some(fingerprint) = no_progress_fingerprint {
+                    let repeated_calls = self.no_progress.repeats;
+                    self.checkpoint("stopped after repeated read-only observation").await?;
+                    self.worker.emit(HarnessEvent::NoProgress {
+                        stage: stage_key.clone(),
+                        tool: tool_name,
+                        fingerprint,
+                        repeated_calls,
+                    });
+                    bail!("stuck: stage {stage_key} repeated an unchanged read-only observation {repeated_calls} times");
+                }
             }
         }
         self.signals.rounds_exhausted = !ended;
@@ -4108,6 +4169,33 @@ mod tests {
         json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": { "name": "workspace__read_file", "arguments": json!({ "path": path }).to_string() } }] }).to_string()
     }
 
+    #[tokio::test]
+    async fn coding_stops_after_two_identical_read_only_observations() -> anyhow::Result<()> {
+        let workspace = unique_workspace("no-progress");
+        fs::create_dir_all(&workspace)?;
+        fs::write(workspace.join("same.txt"), "pinned content")?;
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status()?.success());
+        }
+        let (model_url, hits) = mock_model(vec![read_file_call("c1", "same.txt"), read_file_call("c2", "same.txt"), read_file_call("c3", "same.txt"), "done".into()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &model_url);
+        worker.config.platform_url = mock_platform().await;
+        worker.config.allowed_commands.push("git".into());
+        worker.mcp = super::McpBridge::new(&worker.config)?;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"inspect same.txt"})], vec![json!({"type":"function","function":{"name":"workspace__read_file","parameters":{}}})]);
+        let error = host.tool_loop().await.expect_err("unchanged observation must stop the loop");
+        assert!(error.to_string().contains("stuck: stage unknown"), "{error:#}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let stopped = test_lock(&events).iter().find(|event| event["event"] == "no_progress").cloned().expect("fingerprint diagnostic");
+        assert_eq!(stopped["tool"], "workspace__read_file");
+        assert_eq!(stopped["repeated_calls"], 2);
+        assert!(!stopped["fingerprint"].as_str().unwrap_or_default().is_empty());
+        fs::remove_dir_all(workspace)?;
+        Ok(())
+    }
+
     /// agent-images-and-run-journal 2.3 (REQ-ARJ-002): the coding worker journals what went to the model AFTER the history was cut to fit
     /// its context -- not the prompt as it stood before -- and each tool call with its result, in order.
     #[tokio::test]
@@ -4116,10 +4204,12 @@ mod tests {
         fs::create_dir_all(&workspace)?;
         let big = format!("BIGFILE-MARKER {}", "x".repeat(40_000));
         fs::write(workspace.join("big.txt"), &big)?;
-        fs::write(workspace.join("small.txt"), "small")?;
+        for index in 1..=6 {
+            fs::write(workspace.join(format!("small-{index}.txt")), format!("small {index}"))?;
+        }
         let (model_url, _, requests) = mock_model_recording(vec![
-            read_file_call("c1", "big.txt"), read_file_call("c2", "small.txt"), read_file_call("c3", "small.txt"), read_file_call("c4", "small.txt"),
-            read_file_call("c5", "small.txt"), read_file_call("c6", "small.txt"), read_file_call("c7", "small.txt"), "done".into(),
+            read_file_call("c1", "big.txt"), read_file_call("c2", "small-1.txt"), read_file_call("c3", "small-2.txt"), read_file_call("c4", "small-3.txt"),
+            read_file_call("c5", "small-4.txt"), read_file_call("c6", "small-5.txt"), read_file_call("c7", "small-6.txt"), "done".into(),
         ]).await;
         let (platform, _) = mock_platform_answering(json!({})).await;
         let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i64, Value)>::new()));
@@ -6194,9 +6284,9 @@ mod tests {
         Ok(())
     }
 
-    fn read_call(id: &str) -> String {
+    fn read_call(id: &str, path: &str) -> String {
         json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": {
-            "name": "workspace__read_file", "arguments": json!({ "path": "big.txt" }).to_string() } }] }).to_string()
+            "name": "workspace__read_file", "arguments": json!({ "path": path }).to_string() } }] }).to_string()
     }
 
     #[test]
@@ -6263,8 +6353,11 @@ mod tests {
         let workspace = unique_workspace("history-budget");
         fs::create_dir_all(&workspace).unwrap();
         // A file of 300 lines of 100 characters: a read shows its first 24 KiB, as a real long file does.
-        fs::write(workspace.join("big.txt"), format!("{}\n", "y".repeat(99)).repeat(300)).unwrap();
-        let mut replies: Vec<String> = (0..14).map(|n| read_call(&format!("r{n}"))).collect();
+        let big = format!("{}\n", "y".repeat(99)).repeat(300);
+        for n in 0..14 {
+            fs::write(workspace.join(format!("big-{n}.txt")), &big).unwrap();
+        }
+        let mut replies: Vec<String> = (0..14).map(|n| read_call(&format!("r{n}"), &format!("big-{n}.txt"))).collect();
         replies.push("done".to_owned());
         let (url, _hits, requests) = mock_model_recording(replies).await;
         let mut worker = worker_talking_to(workspace.clone(), &url);

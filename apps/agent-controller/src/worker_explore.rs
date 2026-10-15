@@ -797,6 +797,7 @@ impl Worker {
             }));
             let mut repeated_a_call = false;
             let mut repeated_tool = None;
+            let mut repeated_fingerprint = None;
             for mut call in turn.tool_calls {
                 tool_calls += 1;
                 let tool_started = std::time::Instant::now();
@@ -895,6 +896,9 @@ impl Worker {
                         body.to_string()
                     }
                 };
+                if repeated_a_call && repeated_fingerprint.is_none() {
+                    repeated_fingerprint = Some(observation_fingerprint("explore", &call.name, &arguments, &json!({"result": content})));
+                }
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call.id,
@@ -906,7 +910,11 @@ impl Worker {
             if repeated_a_call && asked_to_conclude {
                 let tool = repeated_tool.unwrap_or_else(|| "read-only observation".into());
                 let reason = format!("explore repeated the same pinned read-only call to {tool} after the answer reminder");
-                self.emit(HarnessEvent::NoProgress { stage: "explore".into(), tool, repeated_calls: 2 });
+                self.emit(HarnessEvent::NoProgress {
+                    stage: "explore".into(), tool,
+                    fingerprint: repeated_fingerprint.unwrap_or_else(|| "unavailable".into()),
+                    repeated_calls: 2,
+                });
                 self.publish_explore(&format!("No answer: {reason}."), false, &sources, &trace, Some(&reason)).await;
                 self.report_terminal("failed", &reason, "no_progress").await.ok();
                 self.emit(HarnessEvent::Finished { outcome: "no_progress".into() });
