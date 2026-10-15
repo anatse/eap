@@ -107,6 +107,8 @@ RUN rustup target add x86_64-unknown-linux-musl && \
            "$RUSTUP_HOME/toolchains/"*/share/man \
            "$CARGO_HOME/registry/cache"
 
+RUN npx --yes playwright@1.62.1 install chromium
+
 RUN mkdir -p "$HOME" "$NPM_CONFIG_CACHE" "$PLAYWRIGHT_BROWSERS_PATH" && \
     chown -R 1000:1000 "$HOME" "$NPM_CONFIG_CACHE" "$PLAYWRIGHT_BROWSERS_PATH"
 
