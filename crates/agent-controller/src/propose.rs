@@ -36,6 +36,9 @@ impl ProposeLoop {
     pub fn rounds(&self) -> usize {
         self.rounds
     }
+    pub fn tool_calls(&self) -> usize {
+        self.messages.iter().filter(|message| message["role"] == "tool").count()
+    }
     pub fn last_failure(&self) -> Option<(&str, &str)> {
         self.last_failure
             .as_ref()
@@ -45,7 +48,12 @@ impl ProposeLoop {
     /// Marks the next model turn, or returns `None` once the shared round
     /// budget is exhausted.
     pub fn begin_turn(&mut self) -> Option<usize> {
-        if self.rounds == MAX_ROUNDS {
+        self.begin_turn_with_limit(MAX_ROUNDS)
+    }
+
+    /// Marks the next model turn under the run's pinned profile limit.
+    pub fn begin_turn_with_limit(&mut self, max_rounds: usize) -> Option<usize> {
+        if self.rounds >= max_rounds.min(MAX_ROUNDS) {
             return None;
         }
         self.rounds += 1;
@@ -383,6 +391,13 @@ mod tests {
         assert_eq!(restored.rounds(), 2);
         assert_eq!(restored.begin_turn(), Some(3));
         assert!(!restored.nudge_after_text("second retry is not allowed"));
+    }
+
+    #[test]
+    fn profile_round_limit_caps_the_shared_loop() {
+        let mut state = ProposeLoop::new("system".into(), "request".into());
+        assert_eq!(state.begin_turn_with_limit(1), Some(1));
+        assert_eq!(state.begin_turn_with_limit(1), None);
     }
 
     #[test]

@@ -331,6 +331,8 @@ struct ManagedWorkerConfig {
     model_tool_call_mode: String,
     /// Seconds of silence from the provider after which the worker gives a model request up: the deployment's own setting.
     model_request_timeout_seconds: u64,
+    max_model_rounds: u32,
+    max_tool_calls: u32,
     model_secret_name: String,
     model_secret_key: String,
     task_prompt: String,
@@ -360,6 +362,9 @@ struct ManagedWorkerConfig {
     advisor: Option<AdvisorSettings>,
     deployment_trace: Option<String>,
 }
+
+fn profile_default_max_model_rounds() -> u32 { 32 }
+fn profile_default_max_tool_calls() -> u32 { 256 }
 
 impl AdvisorSettings {
     /// Where the worker reads the advisor's key: from the run Secret, under its own entry, when the key lives
@@ -407,6 +412,8 @@ struct ManagedCreateRequest<'a> {
     resolved_skillsets: Option<&'a serde_json::Value>,
     worker_platform_base_url: &'a str,
     role: agent_controller_core::ProfileRole,
+    max_model_rounds: u32,
+    max_tool_calls: u32,
     /// The stage list a coding run walks (REQ-ACI-018), serialized: what the profile's `process_ref`
     /// resolved to in the catalog, or the built-in default. `None` for roles that walk no process.
     process: Option<String>,
@@ -609,6 +616,8 @@ impl ManagedWorkerConfig {
             model_id: model("APP_WORKER_MODEL_ID", deployment.map(|d| d.model_id.clone()))?,
             model_tool_call_mode: tool_call_mode,
             model_request_timeout_seconds: deployment.and_then(|d| d.request_timeout_seconds).unwrap_or(agent_controller_core::DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS),
+            max_model_rounds: profile_default_max_model_rounds(),
+            max_tool_calls: profile_default_max_tool_calls(),
             model_secret_name: model("APP_WORKER_MODEL_SECRET_NAME", deployment.map(|d| d.credential_ref.name.clone()))?,
             model_secret_key: env("APP_WORKER_MODEL_SECRET_KEY").unwrap_or_else(|| "api_key".into()),
             task_prompt,
@@ -691,6 +700,10 @@ pub struct ResumedAgentRun {
     pub profile_id: Option<String>,
     #[serde(default)]
     pub profile_version: Option<u32>,
+    #[serde(default = "profile_default_max_model_rounds")]
+    pub max_model_rounds: u32,
+    #[serde(default = "profile_default_max_tool_calls")]
+    pub max_tool_calls: u32,
     pub checkpoint_id: String,
     pub fencing_epoch: i64,
     pub grant_token: String,
@@ -1074,6 +1087,8 @@ impl KubernetesJobClient {
             resolved_skillsets,
             worker_platform_base_url,
             role,
+            max_model_rounds,
+            max_tool_calls,
             process,
             advisor,
             platform,
@@ -1096,6 +1111,8 @@ impl KubernetesJobClient {
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(serde_json::Value::to_string);
         worker_config.worker_mode = worker_mode_for(role).into();
+        worker_config.max_model_rounds = max_model_rounds;
+        worker_config.max_tool_calls = max_tool_calls;
         worker_config.process = process;
         // The repository of this task, found before anything is created: a repository the platform cannot tell stops the
         // Job from starting, it does not fall back to some other repository.
@@ -1354,6 +1371,8 @@ impl KubernetesJobClient {
             worker_platform_base_url,
             Some(&recovery.task_prompt),
         )?;
+        worker_config.max_model_rounds = recovery.max_model_rounds;
+        worker_config.max_tool_calls = recovery.max_tool_calls;
         let task = PlatformTaskClient::task_details(platform, &recovery.repo_id, &recovery.task_id).await?;
         worker_config.stage_skillsets = task.resolved_skillsets
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
@@ -1673,6 +1692,7 @@ mod product_process_profile_tests {
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
             deadline_seconds: 60, max_attempts: 1, escalation_depth: 0, advisor_consultations_per_attempt: 0,
+            max_model_rounds: 32, max_tool_calls: 256,
             process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 30, max_model_limit_wait_seconds: 3600,
         };
         let runtime = |id: &str| agent_controller_core::ProfileRuntime {
@@ -1799,6 +1819,8 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
             {"name": "AGENT_WORKER_MODEL_TOOL_CALL_MODE", "value": worker_config.model_tool_call_mode},
             {"name": "AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS", "value": worker_config.model_request_timeout_seconds.to_string()},
+            {"name": "AGENT_WORKER_MAX_MODEL_ROUNDS", "value": worker_config.max_model_rounds.to_string()},
+            {"name": "AGENT_WORKER_MAX_TOOL_CALLS", "value": worker_config.max_tool_calls.to_string()},
             {"name": "AGENT_WORKER_SKILLS", "value": worker_config.skills},
             {"name": "AGENT_WORKER_STAGE_SKILLSETS", "value": worker_config.stage_skillsets},
             {"name": "AGENT_WORKER_HISTORY_MAX_CHARS", "value": worker_config.history_max_chars.map(|n| n.to_string())},
@@ -3443,6 +3465,8 @@ async fn reconcile_managed_intents(
                     resolved_skillsets: resolved_skillsets.as_ref(),
                     worker_platform_base_url,
                     role: selection.runtime.role,
+                    max_model_rounds: selection.profile.max_model_rounds,
+                    max_tool_calls: selection.profile.max_tool_calls,
                     process,
                     advisor,
                     platform: client,
@@ -3709,6 +3733,8 @@ async fn reconcile_managed_retries(
                 resolved_skillsets: task.resolved_skillsets.as_ref(),
                 worker_platform_base_url,
                 role: selection.runtime.role,
+                max_model_rounds: selection.profile.max_model_rounds,
+                max_tool_calls: selection.profile.max_tool_calls,
                 process,
                 advisor,
                 platform: client,
@@ -4071,6 +4097,8 @@ async fn dispatch_managed_plan(
                         resolved_skillsets: resolved_skillsets.as_ref(),
                         worker_platform_base_url: &worker_url,
                         role,
+                        max_model_rounds: selection.profile.max_model_rounds,
+                        max_tool_calls: selection.profile.max_tool_calls,
                         process,
                         advisor,
                         platform: client,
@@ -4318,6 +4346,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                     continue;
                                 }
                             };
+                            resumed.max_model_rounds = selection.profile.max_model_rounds;
+                            resumed.max_tool_calls = selection.profile.max_tool_calls;
                             let operation_key = format!("recovery:{}:{}", recovery.repo_id, recovery.checkpoint_id);
                             let spec = match agent_controller_core::build_job_spec(&operation_key, &selection) {
                                 Ok(spec) => spec,
@@ -4659,7 +4689,7 @@ mod tests {
             id: id.into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         };
         let runtime = |id: &str, priority: i32| agent_controller_core::ProfileRuntime {
             profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Coding,
@@ -5212,7 +5242,7 @@ mod tests {
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(),
-            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
+            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "coding".into(),
             skills: None,
             stage_skillsets: None,
@@ -5253,7 +5283,7 @@ mod tests {
         agent_controller_core::AgentProfile { unready_reason: None,
             id: "weak".into(), version: 1, ready: true, capabilities: vec![], allowed_tools: vec![], isolation: agent_controller_core::IsolationClass::Standard,
             image_digest: "x@sha256:y".into(), service_account: "sa".into(), cpu_limit: "1".into(), memory_limit: "1Gi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 1, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 1, max_model_rounds: 32, max_tool_calls: 256, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         }
     }
 
@@ -5270,7 +5300,7 @@ mod tests {
             base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(), model_secret_key: "api_key".into(), task_prompt: "Implement the task".into(),
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(),
-            tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, worker_mode: "coding".into(), skills: None,
+            tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256, worker_mode: "coding".into(), skills: None,
             stage_skillsets: None,
             history_max_chars: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None,
         }
@@ -5600,6 +5630,8 @@ mod tests {
             max_attempts: 3,
             escalation_depth: 1,
             advisor_consultations_per_attempt: 0,
+            max_model_rounds: 32,
+            max_tool_calls: 256,
             process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         };
         let selection = agent_controller_core::ProfileSelection {
@@ -5675,7 +5707,7 @@ mod tests {
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(),
-            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
+            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "coding".into(),
             skills: None,
             stage_skillsets: Some(serde_json::json!([{
@@ -5777,7 +5809,7 @@ mod tests {
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(),
-            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
+            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "explore".into(),
             skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
             stage_skillsets: None,
@@ -5854,7 +5886,9 @@ mod tests {
             deadline_seconds: 60,
         };
         let env_names = |deployment: &agent_controller_core::ModelDeployment| {
-            let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
+            let mut config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
+            config.max_model_rounds = 2;
+            config.max_tool_calls = 3;
             let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
             manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().clone()
         };
@@ -5864,6 +5898,8 @@ mod tests {
         let env = env_names(&deployment);
         let entry = env.iter().find(|e| e["name"] == "AGENT_WORKER_HISTORY_MAX_CHARS").expect("the budget must reach the Job");
         assert_eq!(entry["value"], "6000");
+        assert_eq!(env.iter().find(|e| e["name"] == "AGENT_WORKER_MAX_MODEL_ROUNDS").unwrap()["value"], "2");
+        assert_eq!(env.iter().find(|e| e["name"] == "AGENT_WORKER_MAX_TOOL_CALLS").unwrap()["value"], "3");
     }
 
     /// REQ-ACI-018: the Job carries the process its profile names -- the catalog's document, not the
@@ -5878,7 +5914,7 @@ mod tests {
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: process_ref.map(str::to_owned), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: process_ref.map(str::to_owned), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         };
         let catalog = agent_controller_core::DispatchCatalog { processes: vec![weak_cycle.clone()], ..Default::default() };
         let spec = agent_controller_core::ManagedJobSpec {
@@ -5913,7 +5949,7 @@ mod tests {
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: Some("weak-model-cycle".into()), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: Some("weak-model-cycle".into()), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         };
         // The chain began under version 1; the catalog now serves version 2.
         let catalog = agent_controller_core::DispatchCatalog { processes: vec![second.clone()], ..Default::default() };
@@ -6038,6 +6074,8 @@ mod tests {
                 max_attempts: 3,
                 escalation_depth: 1,
                 advisor_consultations_per_attempt: 0,
+                max_model_rounds: 32,
+                max_tool_calls: 256,
                 process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
             },
             excluded: Vec::new(),
@@ -6148,6 +6186,8 @@ mod tests {
                 max_attempts: 3,
                 escalation_depth: 1,
                 advisor_consultations_per_attempt: 0,
+                max_model_rounds: 32,
+                max_tool_calls: 256,
                 process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
             }],
             processes: Vec::new(),

@@ -368,6 +368,8 @@ struct ImageBody {
 fn default_profile_max_attempts() -> u32 { 3 }
 fn default_profile_escalation_depth() -> u32 { 1 }
 fn default_profile_advisor_consultations_per_attempt() -> u32 { 1 }
+fn default_profile_max_model_rounds() -> u32 { 32 }
+fn default_profile_max_tool_calls() -> u32 { 256 }
 fn default_profile_provider_retry_delay_seconds() -> u32 { 300 }
 fn default_profile_max_model_limit_wait_seconds() -> u32 { 172_800 }
 
@@ -404,6 +406,10 @@ struct ProfileBody {
     escalation_depth: u32,
     #[serde(default = "default_profile_advisor_consultations_per_attempt")]
     advisor_consultations_per_attempt: u32,
+    #[serde(default = "default_profile_max_model_rounds")]
+    max_model_rounds: u32,
+    #[serde(default = "default_profile_max_tool_calls")]
+    max_tool_calls: u32,
     /// REQ-ACI-018: the stage sequence this profile's cycle uses, by slug of
     /// a `Process` entity. Absent means the controller's built-in default
     /// sequence. Deliberately separate from `max_attempts`/`escalation_depth`/
@@ -715,6 +721,12 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.max_attempts == 0 {
                 return Err(invalid("max_attempts must be greater than 0"));
+            }
+            if !(1..=128).contains(&body.max_model_rounds) {
+                return Err(invalid("max_model_rounds must be between 1 and 128"));
+            }
+            if !(1..=4096).contains(&body.max_tool_calls) {
+                return Err(invalid("max_tool_calls must be between 1 and 4096"));
             }
             if body.max_provider_attempts.is_some_and(|limit| !(1..=100).contains(&limit)) {
                 return Err(invalid("max_provider_attempts must be between 1 and 100"));
@@ -1890,6 +1902,14 @@ mod role_tests {
     fn profile_iteration_limits_are_validated() {
         let valid = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_attempts":3,"escalation_depth":1,"advisor_consultations_per_attempt":1});
         assert!(validate_body(CatalogKind::Profile, &valid).is_ok());
+
+        for (field, good, bad) in [("max_model_rounds", 128, 129), ("max_tool_calls", 4096, 4097)] {
+            let mut bounded = valid.clone();
+            bounded[field] = json!(good);
+            assert!(validate_body(CatalogKind::Profile, &bounded).is_ok(), "{field}={good}");
+            bounded[field] = json!(bad);
+            assert!(matches!(validate_body(CatalogKind::Profile, &bounded), Err(Error::InvalidInput(_))), "{field}={bad}");
+        }
 
         let mut no_attempts = valid.clone();
         no_attempts["max_attempts"] = json!(0);
