@@ -80,7 +80,7 @@ change самодостаточен. Порядок фиксируется в д
 | `intra-region-redundancy` | 0/11 | не начат | **первый по отдаче** |
 | `trustworthy-read-region` | 0/14 | не начат | параллельно первому |
 | `repository-home-region` | 0/12 | не начат | после обоих |
-| `model-gateway` | 0/23 | предложение; ждёт решений GW-D1…GW-D5 | Ф0 `architecture-v2`; идёт параллельно MVP (AV2-D7) |
+| `model-gateway` | 1/23 (0.1) | решения GW-D1…GW-D5 приняты 2026-10-15; ждёт adoption | Ф0 `architecture-v2`; идёт параллельно MVP (AV2-D7) |
 | `spec-reading-view` | 9/9 — все задачи выполнены и влиты (1.1–5.1) | закрыт 2026-10-13, готов к архивации | отдельно от трёх выше |
 | `architecture-v2` | 10/11 (все, кроме отложенной 2.6) | направление принято 2026-10-15; реализация — change'ами фаз Ф0–Ф9 | Ф0 параллельно MVP, Ф1–Ф2 после приёмки workbench 5.1 (AV2-D7) |
 
@@ -433,6 +433,6 @@ double); `knowledge-workers` как отдельный процесс опира
 
 **Состав Ф0 согласован 2026-10-15** ([design.md, раздел 24.1](changes/architecture-v2/design.md)): пять срезов — уборка, gateway-проброс (shadow), gateway принуждает, cutover и отзыв ключа, доказательства и эксплуатация. Решения: токен сессии — существующий run grant; после cutover ключи только в хранилище `platform`; в Ф0 из `metadata` выносится только ядро Model; token-budget 2.4 заменена gateway.
 
-**Change Ф0 предложен** ([`model-gateway`](changes/model-gateway/proposal.md)): REQ-MGW-001…010, REQ-WSB-001…002, 23 задачи. Ждёт решений пользователя по пяти развилкам GW-D1…GW-D5 (режим shadow/enforce, способ указать deployment, умолчание `output_cap_parameter`, как gateway вызывает провайдера, путь проверок модели).
+**Change Ф0 предложен** ([`model-gateway`](changes/model-gateway/proposal.md)): REQ-MGW-001…010, REQ-WSB-001…002, 23 задачи. Пять развилок GW-D1…GW-D5 решены пользователем 2026-10-15 по рекомендациям: режим — настройка deployment; deployment в пути URL; умолчание `output_cap_parameter` — `max_tokens`; сквозной метод в `ModelAdapter`; проверки модели через gateway со служебной аутентификацией.
 
-**Следующие шаги:** решения GW-D1…GW-D5, затем adoption change'а. Spike 2.6 (mistral.rs) отложен до появления GPU-узла.
+**Следующие шаги:** `adopt_spec_change`, снятие ребра 2.4 → 5.1 в `model-deployment-token-budget`, затем срез S1. Spike 2.6 (mistral.rs) отложен до появления GPU-узла.
