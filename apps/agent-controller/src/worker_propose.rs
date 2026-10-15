@@ -701,7 +701,7 @@ mod tests {
         result.unwrap();
         assert_eq!(arguments_of(&calls, "submit_proposal").len(), 1, "the model is not asked for more after the revision landed");
         let end = terminal(&calls).expect("the worker reports the outcome");
-        assert_eq!((end["status"].as_str(), end["outcome"].as_str()), (Some("completed"), Some("proposal_created")), "{end}");
+        assert_eq!((end["status"].as_str(), end["outcome"].as_str()), (Some("completed"), Some("proposal_updated")), "{end}");
         assert!(events.iter().any(|e| e["event"] == "propose_submission" && e["outcome"] == "updated"));
     }
 
