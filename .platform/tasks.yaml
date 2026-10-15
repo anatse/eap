@@ -28,6 +28,11 @@ tasks:
     type: test
     contexts: [ci/validation-execution]
     command: ["sh", "scripts/verify-validation-job-identity.sh"]
+  - id: managed-retry-active-time
+    type: test
+    contexts: [ci/managed-retry-active-time]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "managed_retry_tests::active_time_", "--"]
   - id: plw-model-outcome
     type: test
     contexts: [ci/plw-model-outcome]

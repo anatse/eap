@@ -3953,7 +3953,7 @@ mod managed_retry_tests {
             .await
             .unwrap();
 
-        fail_reserved_child(&pool, repo_id, intent_id, &first_retry, "provider_unavailable").await;
+        fail_reserved_child(&pool, repo_id, intent_id, &first_retry, "test_failed").await;
         sqlx::query(
             "UPDATE agent_run SET started_at = now() - interval '10 seconds',
                                   finished_at = now() - interval '6 seconds'
