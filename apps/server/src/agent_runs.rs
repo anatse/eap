@@ -70,6 +70,9 @@ pub struct AgentRunResponse {
     pub risk_class: Option<String>,
     /// Returned only from create; credentials are never repeated by reads.
     pub grant_token: Option<String>,
+    /// Sanitized managed-start diagnostics, populated on single-run reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<agentgw::task_history::DiagnosticProjection>,
     /// `agent-work-continuity` task 2.7 (REQ-AWC-009): the concrete
     /// external operation this run is parked on, when `status` is
     /// `waiting_external` -- a real, linked object, not a bare "blocked"
@@ -176,6 +179,7 @@ impl From<AgentRun> for AgentRunResponse {
             policy_decision_id: None,
             risk_class: None,
             grant_token: None,
+            diagnostics: None,
             waiting_external_operation: None,
         }
     }
@@ -951,10 +955,21 @@ pub async fn get_agent_run(
         return response;
     }
     match get_owned(&state, repo_id, run_id).await {
-        Ok(run) => match agent_run_response(&state, run).await {
-            Ok(response) => Json(response).into_response(),
+        Ok(run) => {
+            let diagnostics = match agentgw::task_history::read_run_diagnostics(
+                state.agent_tasks.as_ref(), run.agent_task_id, run.id, run.harness == "managed",
+            ).await {
+                Ok(diagnostics) => diagnostics,
+                Err(error) => return error_response(error),
+            };
+            match agent_run_response(&state, run).await {
+            Ok(mut response) => {
+                response.diagnostics = Some(diagnostics);
+                Json(response).into_response()
+            }
             Err(error) => error_response(error),
-        },
+            }
+        }
         Err(error) => error_response(error),
     }
 }

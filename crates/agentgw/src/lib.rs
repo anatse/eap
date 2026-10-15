@@ -2313,6 +2313,7 @@ impl From<AgentRun> for AgentRunOutput {
             updated_at: run.updated_at, policy_decision_id: None, risk_class: None,
             grant_token: None,
             timeline: Vec::new(),
+            diagnostics: None,
         }
     }
 }

@@ -628,6 +628,24 @@ export interface AgentRunInfo {
   /// operation this run is parked on, present only while `status` is
   /// `waiting_external`.
   waiting_external_operation?: WaitingExternalOperationInfo;
+  diagnostics?: DiagnosticProjection;
+}
+
+export interface ManagedStartDiagnostic {
+  seq: number;
+  run_id: string | null;
+  recorded_at: string;
+  code: string;
+  stage: string;
+  retryable: boolean;
+  next_action: string;
+  last_progress_at: string | null;
+  retry_at: string | null;
+}
+
+export interface DiagnosticProjection {
+  status: "present" | "none" | "not_loaded" | "unavailable" | "manual";
+  events: ManagedStartDiagnostic[];
 }
 
 export interface WaitingExternalOperationInfo {
@@ -1260,7 +1278,7 @@ export interface ModelLimitWait {
   /// Catalog slug of the deployment; absent when the catalog no longer has it.
   deployment: string | null;
   deployment_id: string | null;
-  /// `provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown` (the failure named no reset time).
+  /// `provider_header`, `provider_body`, `deployment_budget` or `unknown` (the failure named no reset time).
   limit_source: string;
   /// When the next attempt starts.
   resumes_at: string;
@@ -1389,11 +1407,11 @@ export const reopenTask = (repoId: string, taskId: string) => taskAction(repoId,
 ///
 /// `409` is not a failure here: it says the task does not wait (any more) -- the wait ended by itself between the page's last
 /// read and the click -- so the result is "nothing resumed" and the caller refreshes.
-export async function resumeWait(repoId: string, taskId: string): Promise<{ retries_resumed: number; pauses_lifted: number; breakers_closed?: number }> {
+export async function resumeWait(repoId: string, taskId: string): Promise<{ retries_resumed: number; pauses_lifted: number }> {
   const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/resume-wait`, "POST", {});
   if (res.status === 409) return { retries_resumed: 0, pauses_lifted: 0 };
   await expectOk(res, "POST task resume-wait");
-  return (await res.json()) as { retries_resumed: number; pauses_lifted: number; breakers_closed?: number };
+  return (await res.json()) as { retries_resumed: number; pauses_lifted: number };
 }
 
 /// agent-task-orchestration task 1.3 (REQ-AEP-004): a blocker or
@@ -2193,6 +2211,11 @@ export async function listAgentRuns(repoId: string, limit?: number): Promise<Age
   return (await res.json()) as AgentRunInfo[];
 }
 
+export async function getAgentRun(repoId: string, runId: string): Promise<AgentRunInfo> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}`), "GET agent run");
+  return (await res.json()) as AgentRunInfo;
+}
+
 export interface ChangeViewInfo {
   id: string;
   repo_id: string;
@@ -2272,12 +2295,14 @@ export interface TaskHistoryEvent {
   actor: string | null;
   data: Record<string, unknown>;
   recorded_at: string;
+  diagnostic?: ManagedStartDiagnostic | null;
   journal: { enabled: boolean; incomplete: boolean; entries: number; state: "written" | "not_written" } | null;
 }
 
 export interface TaskHistoryPage {
   task_id: string;
   events: TaskHistoryEvent[];
+  diagnostics: DiagnosticProjection;
   next_after_seq: number | null;
 }
 

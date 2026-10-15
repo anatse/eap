@@ -91,6 +91,9 @@ pub struct AgentRunOutput {
     pub grant_token: Option<String>,
     /// Ordered, server-observed facts attached to this run.
     pub timeline: Vec<AgentRunTimelineEntry>,
+    /// Shared, sanitized diagnostic view. Populated on the single-run read, not list summaries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<crate::task_history::DiagnosticProjection>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
