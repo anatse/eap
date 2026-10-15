@@ -3999,4 +3999,31 @@ mod managed_retry_tests {
         assert_eq!(state, "blocked");
         assert!(last_error.contains("unknown"), "{last_error}");
     }
+
+    #[tokio::test]
+    async fn active_time_budget_exhaustion_does_not_reserve_another_attempt() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query(
+            "UPDATE agent_run SET started_at = now() - interval '10 seconds', finished_at = now() WHERE id = $1",
+        )
+        .bind(root_run)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let stopped = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped.decision, "exhausted");
+        assert!(stopped.retry.is_none());
+        let last_error: String = sqlx::query_scalar("SELECT last_error FROM managed_job_intent WHERE id = $1")
+            .bind(intent_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(last_error.contains("10s used of 10s"), "{last_error}");
+    }
 }

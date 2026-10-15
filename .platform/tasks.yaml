@@ -33,6 +33,10 @@ tasks:
     contexts: [ci/managed-retry-active-time]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "managed_retry_tests::active_time_", "--"]
+  - id: managed-agent-controller-active-time-build
+    type: test
+    contexts: [build-task/managed-agent-controller-active-time]
+    command: ["cargo", "test", "--locked", "-p", "agent-controller", "--no-run"]
   - id: plw-model-outcome
     type: test
     contexts: [ci/plw-model-outcome]
