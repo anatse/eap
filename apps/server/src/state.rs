@@ -22,6 +22,20 @@ use secrets::SecretStore;
 use std::sync::Arc;
 use storage::RepositoryStorage;
 
+/// Where the control plane asks the model through the Model Gateway (`model-gateway` REQ-MGW-009), and the secret it presents. Without it the
+/// control plane's model verifications call the provider themselves, as before the cutover.
+#[derive(Clone)]
+pub struct ModelGatewayEndpoint {
+    pub base_url: String,
+    pub service_token: String,
+}
+
+impl std::fmt::Debug for ModelGatewayEndpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ModelGatewayEndpoint").field("base_url", &self.base_url).field("service_token", &"<redacted>").finish()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub storage: Arc<dyn RepositoryStorage>,
@@ -119,6 +133,8 @@ pub struct AppState {
     /// The ledger of model requests and the circuit breaker of a deployment (`model-core`): what a model request has taken and whether the
     /// next one may be sent. The platform server and the Model Gateway answer from the same code.
     pub model_ledger: Arc<dyn model_core::ModelLedger>,
+    /// The Model Gateway the model verifications go through, when one is configured (`APP_MODEL_GATEWAY_URL` and `APP_GATEWAY_SERVICE_TOKEN`).
+    pub model_gateway: Option<ModelGatewayEndpoint>,
     /// Durable human/agent conversation sessions and append-only protocol events.
     pub conversations: Arc<dyn ConversationRepository>,
     /// `model-provider-admin`: versioned providers, model deployments and runtimes.

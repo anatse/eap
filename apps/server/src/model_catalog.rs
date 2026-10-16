@@ -110,6 +110,49 @@ impl crate::model_verify::DiagnosticRequestBudget for CatalogDiagnosticBudget {
     }
 }
 
+/// Where one model verification sends its requests, and with what.
+struct ProbeRoute {
+    base_url: String,
+    api_key: Option<String>,
+    /// The budget the control plane reserves from itself: only on the direct path. Through the gateway, the gateway admits.
+    budget: Option<CatalogDiagnosticBudget>,
+    note: Option<String>,
+}
+
+impl ProbeRoute {
+    fn budget(&self) -> Option<&dyn crate::model_verify::DiagnosticRequestBudget> {
+        self.budget.as_ref().map(|budget| budget as &dyn crate::model_verify::DiagnosticRequestBudget)
+    }
+}
+
+/// The route of a verification of `entity` for the diagnostic `origin` (REQ-MGW-009). With a Model Gateway configured, the requests go to it with
+/// the control plane's secret, and the control plane neither reads the provider's key nor reserves the budget. Without one, the verification
+/// calls the provider itself, as before the cutover.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+// JSON Value reads return Null for absent keys.
+#[allow(clippy::indexing_slicing)]
+async fn probe_route(state: &AppState, entity: &CatalogEntity, provider: &Value, origin: &str) -> Result<ProbeRoute, Response> {
+    if let Some(gateway) = &state.model_gateway {
+        let note = (provider["secret_ref"]["store"].as_str() != Some("platform")).then(|| "the key is held outside the platform, so the probe ran without it".to_owned());
+        return Ok(ProbeRoute {
+            base_url: format!("{}/v1/deployments/{}/diagnostics/{}/{origin}", gateway.base_url.trim_end_matches('/'), entity.id, Uuid::new_v4()),
+            api_key: Some(gateway.service_token.clone()),
+            budget: None,
+            note,
+        });
+    }
+    let (api_key, note) = provider_key(state, entity.org_id, provider).await?;
+    let budget = CatalogDiagnosticBudget {
+        repository: state.model_ledger.clone(),
+        deployment_id: entity.id,
+        operation_id: Uuid::new_v4(),
+        token_limit: entity.body.get("token_limit").and_then(Value::as_i64),
+        window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64),
+    };
+    Ok(ProbeRoute { base_url: provider["base_url"].as_str().unwrap_or_default().to_owned(), api_key, budget: Some(budget), note })
+}
+
 #[derive(Debug, Serialize)]
 pub struct EntityResponse {
     pub id: Uuid,
@@ -1140,24 +1183,18 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
 
-    let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
+    let route = probe_route(&state, &entity, &provider, "model_verification").await?;
+    let note = route.note.clone();
 
     let max_output_tokens = deployment_response_limit(&entity.body);
-    let budget = CatalogDiagnosticBudget {
-        repository: state.model_ledger.clone(),
-        deployment_id: entity.id,
-        operation_id: Uuid::new_v4(),
-        token_limit: entity.body.get("token_limit").and_then(Value::as_i64),
-        window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64),
-    };
     let result = crate::model_verify::probe_with_budget(
-        provider["base_url"].as_str().unwrap_or_default(),
-        api_key.as_deref(),
+        &route.base_url,
+        route.api_key.as_deref(),
         entity.body["model_id"].as_str().unwrap_or_default(),
         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
         max_output_tokens,
         PROBE_TIMEOUT,
-        Some(&budget),
+        route.budget(),
     )
     .await;
     let checks = serde_json::to_value(&result.checks).map_err(|e| error_response(Error::Other(e.to_string())))?;
@@ -1278,21 +1315,21 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     }
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
-    let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
+    let route = probe_route(&state, &entity, &provider, "propose_verification").await?;
+    let note = route.note.clone();
     let notes = deployment_notes(&state, &entity).await?;
     let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
     let max_output_tokens = deployment_response_limit(&entity.body);
-    let budget = CatalogDiagnosticBudget { repository: state.model_ledger.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
     let result = crate::model_verify::probe_proposal_repeated_with_budget(
-        provider["base_url"].as_str().unwrap_or_default(),
-        api_key.as_deref(),
+        &route.base_url,
+        route.api_key.as_deref(),
         entity.body["model_id"].as_str().unwrap_or_default(),
         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
         notes.as_deref(),
         required,
         max_output_tokens,
         PROBE_TIMEOUT,
-        Some(&budget),
+        route.budget(),
     )
     .await;
     let status = if !result.ok && crate::model_verify::not_sent_problem(&result.problems).is_some() { "not_sent" } else if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
@@ -1383,19 +1420,19 @@ pub async fn verify_coding(State(state): State<AppState>, headers: HeaderMap, Pa
     }
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
-    let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
+    let route = probe_route(&state, &entity, &provider, "coding_verification").await?;
+    let note = route.note.clone();
     let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
     let max_output_tokens = deployment_response_limit(&entity.body);
-    let budget = CatalogDiagnosticBudget { repository: state.model_ledger.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
     let result = crate::model_verify::probe_coding_repeated_with_budget(
-        provider["base_url"].as_str().unwrap_or_default(),
-        api_key.as_deref(),
+        &route.base_url,
+        route.api_key.as_deref(),
         entity.body["model_id"].as_str().unwrap_or_default(),
         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
         required,
         max_output_tokens,
         PROBE_TIMEOUT,
-        Some(&budget),
+        route.budget(),
     )
     .await;
     let status = if !result.ok && crate::model_verify::not_sent_problem(&result.problems).is_some() { "not_sent" } else if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
