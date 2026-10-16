@@ -118,3 +118,59 @@ fn a_recovery_job_carries_the_gateway_mode_of_the_run() {
         assert_eq!(carried, mode);
     }
 }
+
+/// REQ-MGW-001, the network half: the policy is read from the file the operator applies and compared with the objects it must agree with --
+/// the pod labels the controller really gives a managed Job, the gateway Deployment's labels and port, the controller's namespace. A
+/// selector that no longer matches anything would leave the Jobs unrestricted and every other check green, so each name is checked against
+/// its source. This proves the manifest is consistent and closed; whether a CNI enforces it is another question (G4), answered on a cluster.
+#[test]
+fn the_managed_agent_egress_policy_lets_a_job_reach_only_dns_the_gateway_and_the_platform() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../k8s/dev-stack");
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let policy: serde_json::Value = serde_yaml::from_str(&read("managed-agent-egress.yaml")).unwrap();
+    let documents = |name: &str| serde_yaml::Deserializer::from_str(&read(name)).map(|document| serde::Deserialize::deserialize(document).unwrap()).collect::<Vec<serde_json::Value>>();
+    let of_kind = |documents: &[serde_json::Value], kind: &str| documents.iter().find(|document| document["kind"] == kind).cloned().unwrap_or_else(|| panic!("no {kind}"));
+    let gateway_documents = documents("model-gateway.yaml");
+    let gateway = of_kind(&gateway_documents, "Deployment");
+    let controller_documents = documents("agent-controller.yaml");
+    let controller = of_kind(&controller_documents, "Deployment");
+
+    assert_eq!(policy["kind"], "NetworkPolicy");
+    assert_eq!(policy["spec"]["policyTypes"], serde_json::json!(["Egress"]), "Egress is restricted; without the type nothing is");
+    assert_eq!(policy["metadata"]["namespace"], controller["metadata"]["namespace"], "the policy is in the namespace the Jobs run in");
+
+    // The pods it restricts are the pods the controller really creates.
+    let job = serde_json::to_value(job_manifest_for_run(&test_job_spec(), "agent-managed-run-run", "repo", "run", "task", "change", &test_worker_config())).unwrap();
+    let job_labels = job["spec"]["template"]["metadata"]["labels"].as_object().unwrap();
+    let selected = policy["spec"]["podSelector"]["matchLabels"].as_object().unwrap();
+    assert!(!selected.is_empty(), "an empty selector would select every pod of the namespace, the gateway included");
+    assert!(selected.iter().all(|(label, value)| job_labels.get(label) == Some(value)), "the selector matches a managed Job pod: {selected:?} vs {job_labels:?}");
+
+    // Every rule names where it leads; none is "any destination on this port".
+    let rules = policy["spec"]["egress"].as_array().unwrap();
+    assert!(rules.iter().all(|rule| rule["to"].as_array().is_some_and(|to| !to.is_empty()) && rule["ports"].as_array().is_some_and(|ports| !ports.is_empty())),
+        "each rule has a destination and ports");
+    let ports_of = |rule: &serde_json::Value| rule["ports"].as_array().unwrap().iter().map(|port| (port["protocol"].as_str().unwrap().to_owned(), port["port"].as_u64().unwrap())).collect::<Vec<_>>();
+    assert_eq!(rules.len(), 3, "DNS, the gateway and the platform, nothing else");
+
+    let dns = &rules[0];
+    assert_eq!(dns["to"][0]["namespaceSelector"]["matchLabels"], serde_json::json!({"kubernetes.io/metadata.name": "kube-system"}));
+    assert_eq!(dns["to"][0]["podSelector"]["matchLabels"], serde_json::json!({"k8s-app": "kube-dns"}));
+    assert_eq!(ports_of(dns), vec![("UDP".to_owned(), 53), ("TCP".to_owned(), 53)]);
+
+    let to_gateway = &rules[1];
+    let gateway_labels = gateway["spec"]["template"]["metadata"]["labels"].as_object().unwrap();
+    let wanted = to_gateway["to"][0]["podSelector"]["matchLabels"].as_object().unwrap();
+    assert!(to_gateway["to"].as_array().unwrap().len() == 1 && to_gateway["to"][0].get("ipBlock").is_none());
+    assert!(!wanted.is_empty() && wanted.iter().all(|(label, value)| gateway_labels.get(label) == Some(value)), "the rule selects the gateway pods: {wanted:?} vs {gateway_labels:?}");
+    let container_port = gateway["spec"]["template"]["spec"]["containers"][0]["ports"][0]["containerPort"].as_u64().unwrap();
+    assert_eq!(ports_of(to_gateway), vec![("TCP".to_owned(), container_port)], "the port the gateway pod listens on");
+    let gateway_service = of_kind(&gateway_documents, "Service");
+    assert_eq!(gateway_service["spec"]["ports"][0]["port"].as_u64(), Some(container_port), "the port the Job is given in the gateway URL");
+
+    let to_platform = &rules[2];
+    assert_eq!(to_platform["to"].as_array().unwrap().len(), 1);
+    let cidr = to_platform["to"][0]["ipBlock"]["cidr"].as_str().unwrap();
+    assert!(cidr.ends_with("/32") && to_platform["to"][0]["ipBlock"].get("except").is_none(), "the platform is one address, not a range: {cidr}");
+    assert_eq!(ports_of(to_platform), vec![("TCP".to_owned(), 8080)]);
+}
