@@ -44,6 +44,7 @@ build_image server-intelligence --file Dockerfile --target runtime-intelligence
 # The managed pool has two separate binaries and runtime images: the long-
 # lived Kubernetes controller and the ephemeral worker Jobs it creates.
 build_image agent-controller --file Dockerfile --target runtime-controller
+build_image model-gateway --file Dockerfile --target runtime-model-gateway
 build_image managed-agent-worker --file Dockerfile --target runtime-managed-agent-worker
 
 # Build the full set before publishing so a failed build never leaves only
@@ -52,4 +53,5 @@ push_image server
 push_image web
 push_image server-intelligence
 push_image agent-controller
+push_image model-gateway
 push_image managed-agent-worker

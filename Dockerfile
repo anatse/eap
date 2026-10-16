@@ -45,6 +45,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY apps/server/Cargo.toml apps/server/Cargo.toml
 COPY apps/agent-controller/Cargo.toml apps/agent-controller/Cargo.toml
+COPY apps/model-gateway/Cargo.toml apps/model-gateway/Cargo.toml
 COPY apps/xtask/Cargo.toml apps/xtask/Cargo.toml
 COPY crates/adapter-contracts/Cargo.toml crates/adapter-contracts/Cargo.toml
 COPY crates/agentgw/Cargo.toml crates/agentgw/Cargo.toml
@@ -64,6 +65,7 @@ COPY crates/test-support/Cargo.toml crates/test-support/Cargo.toml
 
 COPY apps/server/src apps/server/src
 COPY apps/agent-controller/src apps/agent-controller/src
+COPY apps/model-gateway/src apps/model-gateway/src
 COPY apps/xtask/src apps/xtask/src
 COPY crates crates
 # Baked in at a fixed path (not run automatically -- see DEMO.md/the
@@ -95,6 +97,14 @@ RUN install -D /build/target/release/agent-controller /controller-rootfs/usr/loc
       done; \
     done && \
     install -D /etc/ssl/certs/ca-certificates.crt /controller-rootfs/etc/ssl/certs/ca-certificates.crt
+
+FROM builder AS model-gateway-builder
+RUN cargo build --release -p model-gateway
+RUN install -D /build/target/release/model-gateway /gateway-rootfs/usr/local/bin/model-gateway && \
+    ldd /build/target/release/model-gateway 2>/dev/null | awk '{print $3 ? $3 : $1}' | grep '^/' | while read -r lib; do \
+      install -D "$lib" "/gateway-rootfs$lib"; \
+    done
+RUN install -D /etc/ssl/certs/ca-certificates.crt /gateway-rootfs/etc/ssl/certs/ca-certificates.crt
 
 FROM server-builder AS server-rootfs
 
@@ -190,6 +200,13 @@ FROM scratch AS runtime-controller
 COPY --from=managed-agents-builder /controller-rootfs/ /
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/agent-controller"]
+
+FROM scratch AS runtime-model-gateway
+COPY --from=model-gateway-builder /gateway-rootfs/ /
+USER 65532:65532
+ENV APP_GATEWAY_BIND_ADDR=0.0.0.0:8081
+EXPOSE 8081
+ENTRYPOINT ["/usr/local/bin/model-gateway"]
 
 FROM docker.io/library/rust:1.98.1-slim-trixie AS runtime-managed-agent-worker
 COPY --from=managed-agents-builder /build/target/release/agent-worker /usr/local/bin/agent-worker
