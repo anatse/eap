@@ -116,3 +116,46 @@ fn the_worker_reads_the_gateway_mode_the_controller_pins_and_refuses_an_unknown_
         assert!(super::parse_gateway_mode(unknown).unwrap_err().to_string().contains("AGENT_WORKER_GATEWAY_MODE"), "{unknown}");
     }
 }
+
+/// REQ-MGW-001: a gateway that does not answer is a temporary refusal by the existing classification, and nothing is sent to the provider.
+/// The worker of a routed run is given the gateway's address only, so there is no other address to fall back to.
+#[tokio::test]
+async fn an_unreachable_gateway_is_a_temporary_failure_and_the_provider_gets_nothing() -> anyhow::Result<()> {
+    let (provider, provider_hits, _) = mock_model_recording(vec!["the provider must not be asked".into()]).await;
+    let _ = provider;
+    for mode in [GatewayMode::Enforce, GatewayMode::Shadow] {
+        let gateway_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            listener.local_addr()?.port()
+            // dropped here: nothing listens on the port any more
+        };
+        let (platform, platform_calls) = mock_consultation_counter(0).await;
+        let workspace = unique_workspace("gateway-down");
+        fs::create_dir_all(&workspace)?;
+        let mut worker = worker_talking_to(workspace.clone(), &format!("http://127.0.0.1:{gateway_port}/v1/deployments/deployment-id"));
+        worker.config.platform_url = platform;
+        worker.config.gateway_mode = mode;
+        worker.mcp = super::McpBridge::new(&worker.config)?;
+        let error = worker.managed_model_turn("explore", &[json!({"role":"user","content":"hello"})], &[], None).await.unwrap_err();
+        let failure = super::provider_unavailable(&error).unwrap_or_else(|| panic!("{mode:?}: not a temporary failure: {error:#}"));
+        assert_eq!(failure.class, "provider_unavailable", "{mode:?}");
+        assert_eq!(provider_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "{mode:?}: the provider was not asked");
+        if mode == GatewayMode::Enforce {
+            assert!(platform_calls.lock().unwrap().is_empty(), "in enforce the worker has nothing to tell the platform about a call that never left");
+        }
+        fs::remove_dir_all(workspace)?;
+    }
+    // A gateway that answers but cannot serve (provider unreachable, platform database down) is a 5xx: the same temporary class.
+    for (status, code) in [("502 Bad Gateway", "provider_unreachable"), ("503 Service Unavailable", "platform_unavailable")] {
+        let body: &'static str = Box::leak(format!(r#"{{"code":"{code}"}}"#).into_boxed_str());
+        let gateway = mock_model_answer(status, "", body.to_owned()).await;
+        let workspace = unique_workspace("gateway-5xx");
+        fs::create_dir_all(&workspace)?;
+        let mut worker = worker_talking_to(workspace.clone(), &format!("{gateway}/v1/deployments/deployment-id"));
+        worker.config.gateway_mode = GatewayMode::Enforce;
+        let error = worker.managed_model_turn("explore", &[json!({"role":"user","content":"hello"})], &[], None).await.unwrap_err();
+        assert_eq!(super::provider_unavailable(&error).map(|failure| failure.class.to_owned()).as_deref(), Some("provider_unavailable"), "{code}");
+        fs::remove_dir_all(workspace)?;
+    }
+    Ok(())
+}
