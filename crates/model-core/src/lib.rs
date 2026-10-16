@@ -5,7 +5,9 @@
 //! The estimate of a request's input is always here; everything that reads the database is behind the `admission` feature.
 
 mod estimate;
+mod key_source;
 pub use estimate::{estimated_input_tokens, estimated_input_tokens_of_body, request_measurements, ESTIMATE_METHOD};
+pub use key_source::KeySource;
 
 #[cfg(feature = "admission")]
 mod admission;

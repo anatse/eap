@@ -7,9 +7,11 @@ import {
   type CatalogKind,
   type CatalogSecretRef,
   type DeploymentTokenBudget,
+  type GatewayKeyStatus,
   createCatalogEntity,
   deleteCatalogEntity,
   getDeploymentTokenBudget,
+  getGatewayKeyStatus,
   getDeploymentVerification,
   getOrg,
   getOrgDescendants,
@@ -142,6 +144,8 @@ export function OrgModelsPage() {
   // Which deployments the controller may offer to the `coding` role (REQ-ACI-024).
   const [codingAdmissions, setCodingAdmissions] = useState<Record<string, ProposeAdmission | null>>({});
   const [deploymentBudgets, setDeploymentBudgets] = useState<Record<string, BudgetState>>({});
+  // Whether the Model Gateway admits each deployment's calls (REQ-MGW-007); null: the status could not be read.
+  const [gatewayKeys, setGatewayKeys] = useState<Record<string, GatewayKeyStatus | null>>({});
   const [admitting, setAdmitting] = useState<{ id: string; role: AdmissionRole } | null>(null);
   const [admissionResult, setAdmissionResult] = useState<{ slug: string; role: AdmissionRole; admission: ProposeAdmission } | null>(null);
   const [repos, setRepos] = useState<RepoSummary[]>([]);
@@ -165,6 +169,9 @@ export function OrgModelsPage() {
       );
       setCodingAdmissions(Object.fromEntries(admittedCoding));
       setDeploymentBudgets({});
+      setGatewayKeys(Object.fromEntries(await Promise.all(
+        loaded.filter((e) => e.kind === "deployment").map(async (e) => [e.id, await getGatewayKeyStatus(e.id).catch(() => null)] as const),
+      )));
       setEntities(loaded);
       // The key registry is a separate endpoint; the page still works without it.
       setSecrets(await listCatalogSecrets(orgId).catch(() => []));
@@ -324,7 +331,7 @@ export function OrgModelsPage() {
               <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
                 extra={[t("org_models.gateway_mode_value", { mode: text(e.body, "gateway_mode") || "shadow" }), t("org_models.output_cap_value", { name: text(e.body, "output_cap_parameter") || "max_tokens" }), e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
-                budget={<DeploymentBudgetStatus state={deploymentBudgets[e.id]} />}
+                budget={<><GatewayKeyBadge status={gatewayKeys[e.id]} /><DeploymentBudgetStatus state={deploymentBudgets[e.id]} /></>}
                 verification={<><VerificationBadge verification={verifications[e.id] ?? null} /><AdmissionBadge role="propose" admission={admissions[e.id] ?? null} /><AdmissionBadge role="coding" admission={codingAdmissions[e.id] ?? null} /></>}
                 onVerify={() => void runVerify(e)} verifying={verifying === e.id}
                 onAdmit={() => void runAdmit(e, "propose")} admitting={admitting?.id === e.id && admitting.role === "propose"} admitted={admissions[e.id]?.admitted === true}
@@ -505,6 +512,23 @@ function Row({ entity, detail, extra, budget, onEdit, onToggle, onDelete, verifi
       </div>
     </li>
   );
+}
+
+/// Says whether the Model Gateway admits this deployment's calls. A deployment whose key is held outside the platform is not "ready": the gateway
+/// reads keys from the platform's store only, and the page names where the key is and what to do.
+function GatewayKeyBadge({ status }: { status: GatewayKeyStatus | null | undefined }) {
+  const { t } = useTranslation();
+  if (status === undefined) return null;
+  if (status === null) return <div className="mt-1 text-xs text-muted-foreground" data-testid="gateway-key-unavailable">{t("org_models.gateway_key_unavailable")}</div>;
+  if (!status.blocks_calls) {
+    return <div className="mt-1 text-xs text-muted-foreground" data-testid="gateway-key-ready">{status.key === "none" ? t("org_models.gateway_key_ready_none") : t("org_models.gateway_key_ready_platform", { name: status.name ?? "" })}</div>;
+  }
+  const reason = status.status === "outside_platform"
+    ? t("org_models.gateway_key_outside", { store: status.store ?? "", name: status.name ?? "" })
+    : status.status === "missing"
+      ? t("org_models.gateway_key_missing", { name: status.name ?? "" })
+      : t("org_models.gateway_key_provider");
+  return <div className="mt-1 text-xs text-destructive" role="alert" data-testid="gateway-key-blocked" data-status={status.status}>{reason}</div>;
 }
 
 function DeploymentBudgetStatus({ state }: { state: BudgetState | undefined }) {

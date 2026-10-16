@@ -1061,3 +1061,28 @@ async fn a_diagnostic_request_carries_the_response_limit_under_the_same_name() {
         r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}],"field_the_gateway_does_not_know":1.50,"max_completion_tokens":77}"#
     );
 }
+
+/// A reference to the platform's store that pins no version means the current one: the key is found and sent. (It once meant "version NULL", which
+/// no row has, so such a provider was refused with `key_missing`.) A reference that pins a version that is not the current one still finds nothing.
+#[tokio::test]
+async fn a_key_reference_without_a_pinned_version_means_the_current_version() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = deployment(&stand, org, &provider.url, Key::Platform(PLATFORM_KEY)).await;
+    let run = run(&stand, &deployment).await;
+    // The provider's current version loses its pinned version, or is pinned to another one.
+    let drop_pin = || sqlx::query("UPDATE catalog_entity_version v SET body = v.body #- '{secret_ref,version}' FROM catalog_entity e WHERE v.entity_id = e.id AND e.org_id = $1 AND e.kind = 'provider' AND v.version = e.current_version").bind(org).execute(&stand.pool);
+    let pin_to_two = || sqlx::query("UPDATE catalog_entity_version v SET body = jsonb_set(v.body, '{secret_ref,version}', '2'::jsonb) FROM catalog_entity e WHERE v.entity_id = e.id AND e.org_id = $1 AND e.kind = 'provider' AND v.version = e.current_version").bind(org).execute(&stand.pool);
+
+    drop_pin().await.unwrap();
+    let response = call(&stand, deployment.id, &run.token).await;
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    assert_eq!(provider.authorizations.lock().unwrap().as_slice(), [Some(format!("bearer {}", PLATFORM_KEY.to_lowercase()))]);
+
+    pin_to_two().await.unwrap();
+    let stale = call(&stand, deployment.id, &run.token).await;
+    assert_eq!(stale.status(), 409);
+    assert!(stale.text().await.unwrap().contains("key_missing"));
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 1, "the stale reference reached no provider");
+}

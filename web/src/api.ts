@@ -3744,6 +3744,24 @@ export async function getDeploymentTokenBudget(id: string): Promise<DeploymentTo
   return (await res.json()) as DeploymentTokenBudget;
 }
 
+/// Whether the Model Gateway admits the calls of a deployment, as far as its provider's key goes (model-gateway REQ-MGW-007). The server words
+/// nothing and carries no secret: a status, where the key is kept, and its name.
+export interface GatewayKeyStatus {
+  status: "ready" | "outside_platform" | "missing" | "provider_unavailable";
+  /** True when the gateway turns every call to this deployment away. */
+  blocks_calls: boolean;
+  /** `none`: the provider has no key; `platform`: held in the platform's store; `outside`: held elsewhere; null: no provider. */
+  key: "none" | "platform" | "outside" | null;
+  store: string | null;
+  name: string | null;
+  version: number | null;
+}
+
+export async function getGatewayKeyStatus(id: string): Promise<GatewayKeyStatus> {
+  const res = await expectOk(await apiFetch(`/model-catalog/${id}/gateway-key`), "GET deployment gateway key status");
+  return (await res.json()) as GatewayKeyStatus;
+}
+
 export async function listCatalog(orgId: string, kind?: CatalogKind): Promise<CatalogEntity[]> {
   const query = kind ? `?kind=${kind}` : "";
   const res = await expectOk(await apiFetch(`/orgs/${orgId}/model-catalog${query}`), "GET model catalog");
