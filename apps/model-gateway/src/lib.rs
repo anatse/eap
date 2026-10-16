@@ -3,8 +3,9 @@
 //! One route, `POST /v1/deployments/{id}/chat/completions`. A call is taken only with the live run grant of an active run and only for the
 //! deployment of that run (or the advisor deployment pinned to it); the provider's key comes from the platform's `SecretStore`; the body goes
 //! to the provider as the bytes it came in, and the provider's answer goes back as it arrives. The provider is called through `ModelAdapter`
-//! only (`stream_raw`, task 2.2): the state holds no HTTP client of its own, so there is no other way out. Admission, the ledger and the usage
-//! of the answer are later tasks (3.x).
+//! only (`stream_raw`, task 2.2): the state holds no HTTP client of its own, so there is no other way out. Before anything is sent the call is
+//! admitted by `model-core`, the code the platform server answers from (task 3.2): a durable record of the request and an atomic reservation of
+//! its tokens. What the answer took is task 3.3's.
 
 pub mod admission;
 
@@ -17,9 +18,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use common::SecretId;
+use common::{Error, RepoId, SecretId};
 use futures_util::StreamExt;
 use metadata::{CatalogKind, ModelCatalogRepository};
+use model_core::{AdmissionOutcome, ModelLedger};
 use secrets::SecretStore;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +32,8 @@ pub struct GatewayState {
     pub pool: PgPool,
     pub catalog: Arc<dyn ModelCatalogRepository>,
     pub secrets: Arc<dyn SecretStore>,
+    /// The ledger of model requests: the record and the reservation made before a call goes out.
+    pub ledger: Arc<dyn ModelLedger>,
 }
 
 /// How long a provider may stay silent before its answer is given up, when the deployment names no time (the worker's default).
@@ -58,8 +62,15 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
-/// `agent_run` columns the gateway decides on: status, owner, the run's deployment and the pinned advisor deployment.
-type RunRow = (String, String, Option<Uuid>, Option<Uuid>);
+/// `agent_run` columns the gateway decides on: status, owner, repository, the run's deployment and the pinned advisor deployment.
+type RunRow = (String, String, Uuid, Option<Uuid>, Option<Uuid>);
+
+/// The identity of one model request, which the caller names in headers: the key that makes a repeat recognizable and the origin that says
+/// which role of the run is asking (the ledger checks the origin against the deployment of the path).
+fn request_identity(headers: &HeaderMap) -> Option<(String, String)> {
+    let read = |name: &str| headers.get(name)?.to_str().ok().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned);
+    Some((read("x-request-key")?, read("x-request-origin")?))
+}
 
 async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deployment_id): Path<Uuid>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(token) = bearer(&headers) else { return refuse_grant() };
@@ -67,9 +78,9 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
     let Some(run_id) = grant.scope.agent_run_id else { return refuse_grant() };
 
     let run: Result<Option<RunRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT status, subject, deployment_catalog_entity_id, advisor_deployment_catalog_entity_id FROM agent_run WHERE id = $1",
+        "SELECT status, subject, repo_id, deployment_catalog_entity_id, advisor_deployment_catalog_entity_id FROM agent_run WHERE id = $1",
     ).bind(run_id).fetch_optional(&state.pool).await;
-    let (status, subject, own_deployment, advisor_deployment) = match run {
+    let (status, subject, repo_id, own_deployment, advisor_deployment) = match run {
         Ok(Some(row)) => row,
         Ok(None) => return refuse_grant(),
         Err(error) => {
@@ -144,6 +155,25 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
             return refuse(StatusCode::CONFLICT, "provider_unavailable");
         }
     };
+
+    // REQ-MGW-004: everything that can refuse without a side effect has been checked, so what is admitted is sent. The request is recorded and
+    // its tokens reserved in one decision, the one the server's admit gives; a refusal has the server's status and code and nothing is sent.
+    let Some((request_key, origin)) = request_identity(&headers) else { return refuse(StatusCode::BAD_REQUEST, "request_identity_missing") };
+    let calling = admission::CallingRun { run_id, repo_id: RepoId::new(repo_id), subject: grant.subject.clone() };
+    match admission::admit_call(state.ledger.as_ref(), &deployment, &calling, &request_key, &origin, &body).await {
+        Ok(AdmissionOutcome::Admitted { created: true, .. }) => {}
+        // The same key again: the ledger already has the request, and a second paid call is exactly what it must prevent.
+        Ok(AdmissionOutcome::Admitted { created: false, .. }) => return refuse(StatusCode::CONFLICT, "request_key_already_admitted"),
+        Ok(refusal) => return admission::outcome_response(&refusal),
+        Err(Error::InvalidInput(_)) => return refuse(StatusCode::BAD_REQUEST, "invalid_request"),
+        Err(Error::Forbidden(_)) => return refuse(StatusCode::FORBIDDEN, "request_not_allowed"),
+        Err(Error::Conflict(_)) => return refuse(StatusCode::CONFLICT, "request_key_conflict"),
+        Err(error) => {
+            tracing::error!(%error, %deployment_id, "gateway could not admit a model request");
+            return refuse(StatusCode::SERVICE_UNAVAILABLE, "platform_unavailable");
+        }
+    }
+
     let upstream = match adapter.stream_raw(body, CancellationToken::new()).await {
         Ok(upstream) => upstream,
         Err(error) => {

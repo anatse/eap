@@ -96,6 +96,11 @@ struct Stand {
 }
 
 async fn stand() -> Stand {
+    stand_with_ledger(None).await
+}
+
+/// A stand whose gateway admits with `ledger` instead of the real one, when given.
+async fn stand_with_ledger(ledger: Option<Arc<dyn model_core::ModelLedger>>) -> Stand {
     let pool = test_support::ephemeral_db_pool().await;
     let store: Arc<dyn SecretStore> = Arc::new(secrets::KmsEnvelopeSecretStore::new(
         pool.clone(),
@@ -103,7 +108,7 @@ async fn stand() -> Stand {
         Arc::new(secrets::NoopAuditSink),
     ));
     let catalog: Arc<dyn ModelCatalogRepository> = Arc::new(PostgresModelCatalogRepository::new(pool.clone()));
-    let state = Arc::new(GatewayState { pool: pool.clone(), catalog: catalog.clone(), secrets: store.clone() });
+    let state = Arc::new(GatewayState { pool: pool.clone(), catalog: catalog.clone(), secrets: store.clone(), ledger: ledger.unwrap_or_else(|| Arc::new(model_core::PostgresModelLedger::new(pool.clone()))) });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gateway = format!("http://{}", listener.local_addr().unwrap());
     let app = router(state);
@@ -190,13 +195,21 @@ async fn run(stand: &Stand, deployment: &Deployment) -> Run {
     Run { id, subject, grant_id: grant.id, token: grant.token }
 }
 
+/// A call with a request key of its own, as the worker will send one, from the origin of the run's own deployment.
 async fn call(stand: &Stand, deployment: Uuid, token: &str) -> reqwest::Response {
-    let send = reqwest::Client::new()
+    call_with(stand, deployment, token, Some((&Uuid::new_v4().to_string(), "explore")), REQUEST_BODY).await
+}
+
+/// `identity` is the `X-Request-Key` and `X-Request-Origin` headers; `None` sends neither.
+async fn call_with(stand: &Stand, deployment: Uuid, token: &str, identity: Option<(&str, &str)>, body: &'static str) -> reqwest::Response {
+    let mut request = reqwest::Client::new()
         .post(format!("{}/v1/deployments/{deployment}/chat/completions", stand.gateway))
         .header("authorization", format!("Bearer {token}"))
-        .header("content-type", "application/json")
-        .body(REQUEST_BODY)
-        .send();
+        .header("content-type", "application/json");
+    if let Some((key, origin)) = identity {
+        request = request.header("x-request-key", key).header("x-request-origin", origin);
+    }
+    let send = request.body(body).send();
     // A gateway that waits for the whole answer before it says anything must fail the test, not hang it.
     tokio::time::timeout(Duration::from_secs(10), send).await.expect("the gateway answers while the provider's stream is still open").unwrap()
 }
@@ -286,7 +299,7 @@ async fn the_advisor_deployment_pinned_to_the_run_is_admitted() {
     sqlx::query("UPDATE agent_run SET advisor_deployment_catalog_entity_id = $2, advisor_deployment_version = 1 WHERE id = $1")
         .bind(run.id).bind(advisor.id).execute(&stand.pool).await.unwrap();
 
-    let response = call(&stand, advisor.id, &run.token).await;
+    let response = call_with(&stand, advisor.id, &run.token, Some((&Uuid::new_v4().to_string(), "advisor-plan")), REQUEST_BODY).await;
     assert_eq!(response.status(), 200);
     let _ = response.bytes().await;
     assert_eq!(provider.hits.load(Ordering::SeqCst), 1);
@@ -305,6 +318,7 @@ async fn a_key_held_outside_the_platform_is_not_admitted_and_a_deployment_withou
     assert_eq!(refused.status(), 409);
     assert!(refused.text().await.unwrap().contains("key_outside_platform"), "the refusal names its reason");
     assert_eq!(provider.hits.load(Ordering::SeqCst), 0, "nothing was sent for a key the platform does not hold");
+    let rows = ledger_rows(&stand, outside.id).await; assert!(rows.is_empty(), "{rows:?} and nothing was reserved: admission comes after every check that has no side effect");
 
     let keyless = deployment(&stand, org, &provider.url, Key::None).await;
     let run_keyless = run(&stand, &keyless).await;
@@ -402,4 +416,161 @@ async fn a_refusal_of_the_provider_reaches_the_client_with_its_status_and_body()
     let response = call(&stand, deployment.id, &run.token).await;
     assert_eq!(response.status(), 429);
     assert_eq!(response.text().await.unwrap(), REFUSAL_BODY);
+}
+
+/// What the ledger holds for the requests of a deployment: (request key, state, reserved tokens).
+async fn ledger_rows(stand: &Stand, deployment: Uuid) -> Vec<(String, String, i64)> {
+    sqlx::query_as("SELECT request_key, request_state, reserved_tokens FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 ORDER BY request_key")
+        .bind(deployment).fetch_all(&stand.pool).await.unwrap()
+}
+
+const MAX_OUTPUT: i64 = 500;
+
+fn reservation() -> i64 {
+    i64::try_from(model_core::estimated_input_tokens_of_body(REQUEST_BODY.as_bytes()).unwrap()).unwrap() + MAX_OUTPUT
+}
+
+/// A deployment with a quota of `limit` tokens in an hour and an output cap of `MAX_OUTPUT`.
+async fn quota_deployment(stand: &Stand, org: Uuid, provider_url: &str, limit: i64, extra: serde_json::Value) -> Deployment {
+    let mut settings = serde_json::json!({ "token_limit": limit, "token_window_seconds": 3600, "max_output_tokens": MAX_OUTPUT });
+    for (name, value) in extra.as_object().into_iter().flatten() {
+        settings[name] = value.clone();
+    }
+    deployment_with(stand, org, provider_url, Key::Platform(PLATFORM_KEY), settings).await
+}
+
+/// REQ-MGW-004: an admitted call is recorded and its tokens reserved before it goes out.
+#[tokio::test]
+async fn an_admitted_call_is_recorded_with_its_reservation_before_it_reaches_the_provider() {
+    let stand = stand().await;
+    let provider = provider(true).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = run(&stand, &deployment).await;
+
+    let mut response = call_with(&stand, deployment.id, &run.token, Some(("key-1", "explore")), REQUEST_BODY).await;
+    assert_eq!(response.status(), 200);
+    let _ = tokio::time::timeout(Duration::from_secs(5), response.chunk()).await.unwrap();
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger_rows(&stand, deployment.id).await, [("key-1".to_owned(), "reserved".to_owned(), reservation())], "the provider's stream is still open and the reservation stands");
+    provider.finish.notify_one();
+}
+
+/// REQ-MGW-004, the race: two runs of two repositories share a deployment whose quota holds one reservation and a half. Both calls go out at
+/// once; the ledger lets exactly one through, and only that one reaches the provider.
+#[tokio::test]
+async fn two_runs_of_two_repositories_racing_for_one_quota_send_exactly_one_request() {
+    let stand = stand().await;
+    let provider = provider(true).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 3 / 2, serde_json::json!({})).await;
+    let (first, second) = (run(&stand, &deployment).await, run(&stand, &deployment).await);
+
+    let (a, b) = tokio::join!(
+        call_with(&stand, deployment.id, &first.token, Some(("race-a", "explore")), REQUEST_BODY),
+        call_with(&stand, deployment.id, &second.token, Some(("race-b", "explore")), REQUEST_BODY),
+    );
+    let mut statuses = [a.status().as_u16(), b.status().as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 429], "one call is admitted, the other is refused for the budget");
+    let refused = if a.status() == 429 { a } else { b };
+    assert!(refused.text().await.unwrap().contains("token_budget"));
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 1, "the refused call never reached the provider");
+    assert_eq!(ledger_rows(&stand, deployment.id).await.len(), 1, "one reservation");
+    provider.finish.notify_one();
+}
+
+/// REQ-MGW-004: a call that cannot fit the whole quota, and a call to a deployment whose breaker is open, are refused with the server's status
+/// and code, and nothing is sent or reserved.
+#[tokio::test]
+async fn an_oversized_call_and_a_call_to_an_open_breaker_are_refused_and_never_reach_the_provider() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+
+    let small = quota_deployment(&stand, org, &provider.url, MAX_OUTPUT, serde_json::json!({})).await;
+    let run_small = run(&stand, &small).await;
+    let too_big = call(&stand, small.id, &run_small.token).await;
+    assert_eq!(too_big.status(), 422);
+    assert!(too_big.text().await.unwrap().contains("token_request_exceeds_budget"));
+
+    let broken = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({ "provider_circuit_breaker": { "failure_threshold": 3, "cooldown_seconds": 300 } })).await;
+    sqlx::query("INSERT INTO model_deployment_breaker (deployment_catalog_entity_id, state, consecutive_failures, opened_at, cooldown_until) VALUES ($1, 'open', 3, now(), now() + interval '10 minutes')")
+        .bind(broken.id).execute(&stand.pool).await.unwrap();
+    let run_broken = run(&stand, &broken).await;
+    let open = call(&stand, broken.id, &run_broken.token).await;
+    assert_eq!(open.status(), 429);
+    assert!(open.text().await.unwrap().contains("deployment_circuit_open"));
+
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 0, "no request reached the provider");
+    assert!(ledger_rows(&stand, small.id).await.is_empty() && ledger_rows(&stand, broken.id).await.is_empty(), "a refusal reserves nothing");
+}
+
+/// REQ-MGW-004: the same request key again is not a second paid call: the gateway answers 409 and the provider hears nothing more.
+#[tokio::test]
+async fn a_repeated_request_key_is_refused_and_does_not_reach_the_provider_twice() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = run(&stand, &deployment).await;
+
+    let first = call_with(&stand, deployment.id, &run.token, Some(("same", "explore")), REQUEST_BODY).await;
+    assert_eq!(first.status(), 200);
+    let _ = first.bytes().await;
+    let again = call_with(&stand, deployment.id, &run.token, Some(("same", "explore")), REQUEST_BODY).await;
+    assert_eq!(again.status(), 409);
+    assert!(again.text().await.unwrap().contains("request_key_already_admitted"));
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 1, "only the first call was sent");
+    assert_eq!(ledger_rows(&stand, deployment.id).await.len(), 1);
+}
+
+/// A call the gateway cannot place is refused before the provider and before a reservation: no identity, a body that is not JSON, an origin the
+/// run's deployment does not answer to, and a key reused for a different request.
+#[tokio::test]
+async fn a_call_that_cannot_be_placed_is_refused_before_the_provider() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = run(&stand, &deployment).await;
+    let id = deployment.id;
+
+    let missing = call_with(&stand, id, &run.token, None, REQUEST_BODY).await;
+    assert_eq!(missing.status(), 400);
+    assert!(missing.text().await.unwrap().contains("request_identity_missing"));
+    let not_json = call_with(&stand, id, &run.token, Some(("k-json", "explore")), "this is not json").await;
+    assert_eq!(not_json.status(), 400);
+    assert!(not_json.text().await.unwrap().contains("invalid_request"));
+    // The run's own deployment does not answer to the advisor's origin.
+    let wrong_origin = call_with(&stand, id, &run.token, Some(("k-origin", "advisor-plan")), REQUEST_BODY).await;
+    assert_eq!(wrong_origin.status(), 403);
+    assert!(wrong_origin.text().await.unwrap().contains("request_not_allowed"));
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 0);
+    assert!(ledger_rows(&stand, id).await.is_empty());
+
+    let first = call_with(&stand, id, &run.token, Some(("k-conflict", "explore")), REQUEST_BODY).await;
+    assert_eq!(first.status(), 200);
+    let _ = first.bytes().await;
+    const OTHER_BODY: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"a much longer question than the first one, so that its estimate differs from the first request's estimate"}]}"#;
+    let conflict = call_with(&stand, id, &run.token, Some(("k-conflict", "explore")), OTHER_BODY).await;
+    assert_eq!(conflict.status(), 409);
+    assert!(conflict.text().await.unwrap().contains("request_key_conflict"));
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 1);
+}
+
+/// A ledger that cannot reach its database is not a reason to send the call unrecorded: the gateway answers 503 and the provider hears nothing.
+#[tokio::test]
+async fn a_ledger_that_cannot_reach_its_database_stops_the_call_with_503_before_the_provider() {
+    let unreachable = sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_secs(1)).connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+    let stand = stand_with_ledger(Some(Arc::new(model_core::PostgresModelLedger::new(unreachable)))).await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = run(&stand, &deployment).await;
+
+    let response = call(&stand, deployment.id, &run.token).await;
+    assert_eq!(response.status(), 503);
+    assert!(response.text().await.unwrap().contains("platform_unavailable"));
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 0, "a call that could not be recorded was not sent");
 }

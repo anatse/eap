@@ -27,6 +27,7 @@ async fn main() -> anyhow::Result<()> {
         catalog: Arc::new(metadata::PostgresModelCatalogRepository::new(pool.clone())),
         // The decryption of a key is not audited from here yet; that is named in the review of task 2.1.
         secrets: Arc::new(secrets::KmsEnvelopeSecretStore::new(pool.clone(), vault, Arc::new(secrets::NoopAuditSink))),
+        ledger: Arc::new(model_core::PostgresModelLedger::new(pool.clone())),
         pool,
     });
     let listener = tokio::net::TcpListener::bind(setting("APP_GATEWAY_BIND_ADDR", "0.0.0.0:8081")).await.context("bind the gateway address")?;

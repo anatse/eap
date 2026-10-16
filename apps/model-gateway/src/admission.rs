@@ -1,6 +1,6 @@
 //! The gateway's admission of a call: the decision is `model-core`'s, the same function the platform server answers from (REQ-MGW-004).
 //!
-//! The module is task 3.1's consumer of the core. The call handler does not use it yet: putting admission on the path of a call is task 3.2.
+//! The call handler admits every call with it (task 3.2); the same module is what the parity test of the server and the gateway calls.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
