@@ -6295,6 +6295,45 @@ paths:
             advertisement, `write` for receive-pack.
         "404":
           description: No repository is registered at this path (authenticated caller only).
+  /model-catalog/{id}/gateway-observations:
+    get:
+      operationId: getDeploymentGatewayObservations
+      summary: Read shadow reconciliation for one deployment, with catalog organization-admin permissions.
+      description: Counts cover all retained observations; recent_issues contains at most 20 mismatch or worker_not_reported rows, newest first. Both the run and deployment must belong to the authorized organization.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Shadow reconciliation, without changing ledger or observations.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GatewayObservationReport' }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Organization Admin permission required, as for catalog reads. }
+        "404": { description: Deployment not found. }
+  /repos/{id}/agent-runs/{run_id}/gateway-observations:
+    get:
+      operationId: getRunGatewayObservations
+      summary: Read shadow reconciliation for one run, with catalog organization-admin permissions.
+      description: Includes all deployments observed for this run in its organization. Counts cover all retained observations; recent_issues contains at most 20 mismatch or worker_not_reported rows, newest first.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: run_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Shadow reconciliation, without changing ledger or observations.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GatewayObservationReport' }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Organization Admin permission required, as for catalog reads. }
+        "404": { description: Repository, organization or run not found, or run belongs to another repository. }
 components:
   securitySchemes:
     bearerAuth:
@@ -6312,6 +6351,43 @@ components:
         mint, enumerate, or revoke other PATs, or add an SSH key that would
         authenticate as its owner over a second transport.
   schemas:
+    GatewayObservationReport:
+      type: object
+      required: [counts, recent_issues]
+      properties:
+        counts: { $ref: '#/components/schemas/GatewayObservationCounts' }
+        recent_issues:
+          type: array
+          maxItems: 20
+          items: { $ref: '#/components/schemas/GatewayObservation' }
+    GatewayObservationCounts:
+      type: object
+      required: [match, mismatch, worker_not_reported, not_comparable, pending]
+      properties:
+        match: { type: integer, format: int64, minimum: 0 }
+        mismatch: { type: integer, format: int64, minimum: 0 }
+        worker_not_reported: { type: integer, format: int64, minimum: 0 }
+        not_comparable: { type: integer, format: int64, minimum: 0 }
+        pending: { type: integer, format: int64, minimum: 0 }
+    GatewayObservation:
+      type: object
+      required: [id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, comparison, gateway_outcome, observed_input_tokens, observed_output_tokens, worker_input_tokens, worker_output_tokens, observed_at, compared_at]
+      properties:
+        id: { type: string, format: uuid }
+        deployment_catalog_entity_id: { type: string, format: uuid }
+        repo_id: { type: string, format: uuid }
+        agent_run_id: { type: string, format: uuid }
+        request_key: { type: string, nullable: true }
+        comparison:
+          type: string
+          enum: [pending, match, mismatch, worker_not_reported, not_comparable]
+        gateway_outcome: { type: string }
+        observed_input_tokens: { type: integer, format: int64, nullable: true }
+        observed_output_tokens: { type: integer, format: int64, nullable: true }
+        worker_input_tokens: { type: integer, format: int64, nullable: true }
+        worker_output_tokens: { type: integer, format: int64, nullable: true }
+        observed_at: { type: string, format: date-time }
+        compared_at: { type: string, format: date-time, nullable: true }
     DeploymentSecretRef:
       type: object
       required: [name, version, created_at, updated_at]

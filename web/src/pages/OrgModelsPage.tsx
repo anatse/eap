@@ -39,6 +39,7 @@ import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { ImagePicker, OrgImagesSections } from "@/components/OrgImages";
+import { GatewayObservations } from "@/components/GatewayObservations";
 import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -331,7 +332,7 @@ export function OrgModelsPage() {
               <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
                 extra={[t("org_models.gateway_mode_value", { mode: text(e.body, "gateway_mode") || "shadow" }), t("org_models.output_cap_value", { name: text(e.body, "output_cap_parameter") || "max_tokens" }), e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
-                budget={<><GatewayKeyBadge status={gatewayKeys[e.id]} /><DeploymentBudgetStatus state={deploymentBudgets[e.id]} /></>}
+                budget={<><GatewayKeyBadge status={gatewayKeys[e.id]} /><DeploymentBudgetStatus state={deploymentBudgets[e.id]} /><GatewayObservations key={e.id} deploymentId={e.id} /></>}
                 verification={<><VerificationBadge verification={verifications[e.id] ?? null} /><AdmissionBadge role="propose" admission={admissions[e.id] ?? null} /><AdmissionBadge role="coding" admission={codingAdmissions[e.id] ?? null} /></>}
                 onVerify={() => void runVerify(e)} verifying={verifying === e.id}
                 onAdmit={() => void runAdmit(e, "propose")} admitting={admitting?.id === e.id && admitting.role === "propose"} admitted={admissions[e.id]?.admitted === true}

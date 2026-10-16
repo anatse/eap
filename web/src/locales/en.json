@@ -1523,6 +1523,33 @@
     "tools_no_params": "no parameters"
   },
   "org_models": {
+    "shadow": {
+      "title": "Shadow reconciliation",
+      "refresh": "Refresh reconciliation",
+      "run_scope": "Entire run: {{runId}}",
+      "deployment_scope": "All deployment runs",
+      "scope_hint": "Counts cover all retained observations for the selected deployment or run. A dash means missing data, not zero.",
+      "unavailable": "Reconciliation is unavailable. Check the connection and organization administrator permissions.",
+      "loading": "Loading reconciliation…",
+      "no_issues": "No mismatches or missing worker reports in the retained observations.",
+      "recent": "Latest 20 mismatches and missing worker reports",
+      "time": "Time",
+      "comparison": "Comparison",
+      "run": "Run / request key",
+      "gateway_input": "Gateway input",
+      "gateway_output": "Gateway output",
+      "worker_input": "Worker input",
+      "worker_output": "Worker output",
+      "filter_run": "Show reconciliation for run {{runId}}",
+      "no_key": "No request key",
+      "status": {
+        "match": "Matched",
+        "mismatch": "Mismatch",
+        "worker_not_reported": "Worker did not report",
+        "not_comparable": "Not comparable",
+        "pending": "Pending"
+      }
+    },
     "title": "Models and providers",
     "subtitle": "Providers, model deployments and the runtimes that bind them to a role. Every save is a new version and is audited.",
     "budget_enabled": "Enable deployment token budget",
