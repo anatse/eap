@@ -5,14 +5,14 @@ use tokio::sync::Notify;
 
     /// A scripted OpenAI-compatible endpoint that serves every connection concurrently, counts the requests that reach it and can hold
     /// the answer of the first one until the test lets it go. Its counter is the only authority on "a paid call was made".
-    struct ScriptedModel {
-        url: String,
-        hits: Arc<AtomicUsize>,
-        first_started: Arc<Notify>,
-        release_first: Arc<Notify>,
+    pub(super) struct ScriptedModel {
+        pub(super) url: String,
+        pub(super) hits: Arc<AtomicUsize>,
+        pub(super) first_started: Arc<Notify>,
+        pub(super) release_first: Arc<Notify>,
     }
 
-    async fn scripted_model(hold_first: bool, usage: (u64, u64)) -> ScriptedModel {
+    pub(super) async fn scripted_model(hold_first: bool, usage: (u64, u64)) -> ScriptedModel {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let hits = Arc::new(AtomicUsize::new(0));
@@ -57,7 +57,7 @@ use tokio::sync::Notify;
     }
 
     /// The real `agent-worker` binary, built now from the working tree: the test runs the artifact a Job runs, not a copy of its admission code.
-    fn build_agent_worker() -> std::path::PathBuf {
+    pub(super) fn build_agent_worker() -> std::path::PathBuf {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let status = std::process::Command::new(cargo)
             .args(["build", "-p", "agent-controller", "--bin", "agent-worker"])
@@ -71,13 +71,13 @@ use tokio::sync::Notify;
         binary
     }
 
-    struct Quota {
-        state: AppState,
-        org_id: common::OrgId,
-        provider_slug: String,
+    pub(super) struct Quota {
+        pub(super) state: AppState,
+        pub(super) org_id: common::OrgId,
+        pub(super) provider_slug: String,
     }
 
-    async fn seed_deployment(quota: &Quota, slug: &str, token_limit: i64) -> Uuid {
+    pub(super) async fn seed_deployment(quota: &Quota, slug: &str, token_limit: i64) -> Uuid {
         quota.state.model_catalog.create(
             quota.org_id.as_uuid(), metadata::CatalogKind::Deployment, slug,
             &serde_json::json!({
@@ -90,7 +90,7 @@ use tokio::sync::Notify;
     }
 
     /// One explore run pinned to `deployment`, its repository and its grant: what the controller makes before it starts a Job.
-    async fn seed_run(quota: &Quota, deployment: Uuid, deployment_slug: &str, subject: &str, parent_run_id: Option<Uuid>) -> (Uuid, RepoId, String) {
+    pub(super) async fn seed_run(quota: &Quota, deployment: Uuid, deployment_slug: &str, subject: &str, parent_run_id: Option<Uuid>) -> (Uuid, RepoId, String) {
         bind_and_invalidate(&quota.state, quota.org_id, subject, metadata::Role::Developer, metadata::Effect::Allow).await;
         let repo_id = create_repo_in_org(&quota.state, quota.org_id, &format!("quota-{}", Uuid::new_v4().simple())).await;
         let run_id = Uuid::new_v4();
@@ -106,7 +106,7 @@ use tokio::sync::Notify;
         (run_id, repo_id, grant.token)
     }
 
-    fn spawn_worker(binary: &std::path::Path, platform_url: &str, model_url: &str, repo_id: RepoId, run_id: Uuid, token: &str) -> tokio::process::Child {
+    pub(super) fn spawn_worker(binary: &std::path::Path, platform_url: &str, model_url: &str, repo_id: RepoId, run_id: Uuid, token: &str) -> tokio::process::Child {
         tokio::process::Command::new(binary)
             .env_clear()
             .env("AGENT_WORKER_MODE", "explore")
@@ -126,7 +126,7 @@ use tokio::sync::Notify;
             .expect("spawn agent-worker")
     }
 
-    async fn quota_fixture(repo_root: &std::path::Path, platform_addr: std::net::SocketAddr) -> Quota {
+    pub(super) async fn quota_fixture(repo_root: &std::path::Path, platform_addr: std::net::SocketAddr) -> Quota {
         let state = authz_test_state(repo_root, format!("http://{platform_addr}")).await;
         let org_id = common::OrgId::generate();
         state.organizations

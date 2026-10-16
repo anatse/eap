@@ -910,7 +910,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
 
     async fn mark_unreported_model_requests_unknown(&self, run_id: Uuid) -> Result<()> {
         sqlx::query(
-            "UPDATE deployment_token_usage_event SET request_state = 'unknown', request_outcome = 'unknown', is_unknown = TRUE, reserved_tokens = 0, server_recorded_at = clock_timestamp() \\
+            "UPDATE deployment_token_usage_event SET request_state = 'unknown', request_outcome = 'unknown', is_unknown = TRUE, reserved_tokens = 0, server_recorded_at = clock_timestamp() \
              WHERE agent_run_id = $1 AND request_state = 'reserved'",
         )
         .bind(run_id)
