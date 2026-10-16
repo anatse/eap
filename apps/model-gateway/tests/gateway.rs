@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 const FIRST_EVENT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n";
 const LAST_EVENT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"last\"}}]}\n\ndata: [DONE]\n\n";
+/// The end of a stream that reports what the answer took, as a provider does when asked with `stream_options.include_usage`.
+const USAGE_TAIL: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"more\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
 const PLATFORM_KEY: &str = "sk-platform-key-4711";
 /// The request every test sends: `field_the_gateway_does_not_know` is a field the typed `ModelRequest` has no place for.
 const REQUEST_BODY: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}],"field_the_gateway_does_not_know":7}"#;
@@ -40,6 +42,11 @@ async fn refusing_provider(status: u16) -> Provider {
 }
 
 async fn provider_answering(hold: bool, status: u16) -> Provider {
+    provider_scripted(hold, status, LAST_EVENT, false).await
+}
+
+/// A provider whose stream ends with `tail`, or, with `cut`, is closed in the middle of a chunk after its first event.
+async fn provider_scripted(hold: bool, status: u16, tail: &'static str, cut: bool) -> Provider {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (hits, authorizations, finish) = (Arc::new(AtomicUsize::new(0)), Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(Notify::new()));
@@ -81,7 +88,18 @@ async fn provider_answering(hold: bool, status: u16) -> Provider {
                 if hold {
                     release.notified().await;
                 }
-                let _ = socket.write_all(format!("{}0\r\n\r\n", chunked(LAST_EVENT)).as_bytes()).await;
+                if cut {
+                    // The head of a chunk that never comes: the connection ends inside the answer.
+                    let _ = socket.write_all(b"ff\r\npartial").await;
+                    return;
+                }
+                // Each event of the tail is a chunk of its own, with a pause: a reader that stops early would miss the later ones.
+                for event in tail.split_inclusive("\n\n") {
+                    let _ = socket.write_all(chunked(event).as_bytes()).await;
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
             });
         }
     });
@@ -573,4 +591,135 @@ async fn a_ledger_that_cannot_reach_its_database_stops_the_call_with_503_before_
     assert_eq!(response.status(), 503);
     assert!(response.text().await.unwrap().contains("platform_unavailable"));
     assert_eq!(provider.hits.load(Ordering::SeqCst), 0, "a call that could not be recorded was not sent");
+}
+
+type Settled = (String, Option<i64>, Option<i64>, String, i64, bool);
+
+/// What the ledger holds for `key` once the call is no longer reserved: (state, input, output, outcome, reserved tokens, unknown).
+async fn settled(stand: &Stand, deployment: Uuid, key: &str) -> Settled {
+    for _ in 0..100 {
+        let row: Settled = sqlx::query_as("SELECT request_state, input_tokens, output_tokens, request_outcome, reserved_tokens, is_unknown FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = $2")
+            .bind(deployment).bind(key).fetch_one(&stand.pool).await.unwrap();
+        if row.0 != "reserved" {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the call {key} was never settled in the ledger");
+}
+
+async fn read_to_end(mut response: reqwest::Response) -> Result<(), reqwest::Error> {
+    while response.chunk().await?.is_some() {}
+    Ok(())
+}
+
+/// REQ-MGW-005: the usage the provider reports replaces the reservation once, and the capacity the reservation held is free again.
+#[tokio::test]
+async fn the_usage_in_the_stream_replaces_the_reservation_and_frees_the_capacity() {
+    let stand = stand().await;
+    let provider = provider_scripted(false, 200, USAGE_TAIL, false).await;
+    let org = org(&stand.pool).await;
+    // One reservation and a half: while the first call holds its reservation, the second does not fit.
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 3 / 2, serde_json::json!({})).await;
+    let run = run(&stand, &deployment).await;
+
+    let first = call_with(&stand, deployment.id, &run.token, Some(("used-1", "explore")), REQUEST_BODY).await;
+    assert_eq!(first.status(), 200);
+    read_to_end(first).await.unwrap();
+    assert_eq!(settled(&stand, deployment.id, "used-1").await, ("known".to_owned(), Some(40), Some(7), "success".to_owned(), 0, false));
+
+    let second = call_with(&stand, deployment.id, &run.token, Some(("used-2", "explore")), REQUEST_BODY).await;
+    assert_eq!(second.status(), 200, "the capacity of the first reservation is free again");
+    read_to_end(second).await.unwrap();
+    assert_eq!(ledger_rows(&stand, deployment.id).await.len(), 2, "one record for each call, none added by the settlement");
+}
+
+/// REQ-MGW-005: an answer that ends without a complete usage is unknown, and the deployment stays closed for the window.
+#[tokio::test]
+async fn an_answer_without_usage_is_unknown_and_closes_the_deployment() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = run(&stand, &deployment).await;
+
+    let first = call_with(&stand, deployment.id, &run.token, Some(("none-1", "explore")), REQUEST_BODY).await;
+    assert_eq!(first.status(), 200);
+    read_to_end(first).await.unwrap();
+    let row = settled(&stand, deployment.id, "none-1").await;
+    assert_eq!((row.0.as_str(), row.1, row.2, row.5), ("unknown", None, None, true));
+
+    let blocked = call_with(&stand, deployment.id, &run.token, Some(("none-2", "explore")), REQUEST_BODY).await;
+    assert_eq!(blocked.status(), 429);
+    assert!(blocked.text().await.unwrap().contains("token_budget"));
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 1, "the closed deployment is not asked again");
+}
+
+/// REQ-MGW-005: a stream cut in the middle is unknown and a temporary failure, and a temporary failure counts for the breaker.
+#[tokio::test]
+async fn a_stream_cut_in_the_middle_is_unknown_and_counts_for_the_breaker() {
+    let stand = stand().await;
+    let provider = provider_scripted(false, 200, LAST_EVENT, true).await;
+    let org = org(&stand.pool).await;
+    // No quota: the unknown result closes only the breaker here, not the budget.
+    let deployment = deployment_with(&stand, org, &provider.url, Key::Platform(PLATFORM_KEY), serde_json::json!({ "provider_circuit_breaker": { "failure_threshold": 1, "cooldown_seconds": 300 } })).await;
+    let run = run(&stand, &deployment).await;
+
+    let cut = call_with(&stand, deployment.id, &run.token, Some(("cut-1", "explore")), REQUEST_BODY).await;
+    assert_eq!(cut.status(), 200, "the head was already sent");
+    assert!(read_to_end(cut).await.is_err(), "the client sees the break and does not take half an answer for a whole one");
+    let row = settled(&stand, deployment.id, "cut-1").await;
+    assert_eq!((row.0.as_str(), row.1, row.2, row.3.as_str(), row.5), ("unknown", None, None, "transient_failure", true));
+
+    let refused = call_with(&stand, deployment.id, &run.token, Some(("cut-2", "explore")), REQUEST_BODY).await;
+    assert_eq!(refused.status(), 429);
+    assert!(refused.text().await.unwrap().contains("deployment_circuit_open"), "the breaker opened on the cut stream");
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 1);
+}
+
+/// REQ-MGW-005: the provider's refusals are classified as the worker classifies them, and a connection that cannot be made is temporary.
+#[tokio::test]
+async fn refusals_are_classified_as_the_worker_does_and_a_failed_connection_is_temporary() {
+    let stand = stand().await;
+    let org = org(&stand.pool).await;
+    for (status, outcome) in [(400u16, "permanent_failure"), (403, "permanent_failure"), (429, "transient_failure"), (500, "transient_failure"), (502, "transient_failure")] {
+        let provider = refusing_provider(status).await;
+        let deployment = deployment(&stand, org, &provider.url, Key::Platform(PLATFORM_KEY)).await;
+        let run = run(&stand, &deployment).await;
+        let response = call_with(&stand, deployment.id, &run.token, Some(("refused", "explore")), REQUEST_BODY).await;
+        assert_eq!(response.status().as_u16(), status, "the provider's own answer reaches the client");
+        let _ = response.bytes().await;
+        let row = settled(&stand, deployment.id, "refused").await;
+        assert_eq!((row.3.as_str(), row.1, row.2), (outcome, None, None), "status {status}");
+    }
+
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    let deployment = deployment(&stand, org, &dead_url, Key::Platform(PLATFORM_KEY)).await;
+    let run = run(&stand, &deployment).await;
+    let response = call_with(&stand, deployment.id, &run.token, Some(("refused-connect", "explore")), REQUEST_BODY).await;
+    assert_eq!(response.status(), 502);
+    let row = settled(&stand, deployment.id, "refused-connect").await;
+    assert_eq!((row.3.as_str(), row.0.as_str()), ("transient_failure", "unknown"));
+}
+
+/// REQ-MGW-005, the trap: the client leaves after the first event, and the provider ends its stream with the usage afterwards. The usage is
+/// read from the provider's stream, not from what the client took, so it is still written.
+#[tokio::test]
+async fn the_usage_is_written_when_the_client_leaves_before_the_provider_ends() {
+    let stand = stand().await;
+    let provider = provider_scripted(true, 200, USAGE_TAIL, false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = run(&stand, &deployment).await;
+
+    let mut response = call_with(&stand, deployment.id, &run.token, Some(("gone-1", "explore")), REQUEST_BODY).await;
+    let first = tokio::time::timeout(Duration::from_secs(5), response.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(first, FIRST_EVENT.as_bytes());
+    drop(response);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    provider.finish.notify_one();
+
+    assert_eq!(settled(&stand, deployment.id, "gone-1").await, ("known".to_owned(), Some(40), Some(7), "success".to_owned(), 0, false));
 }
