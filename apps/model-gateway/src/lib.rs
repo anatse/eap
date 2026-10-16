@@ -5,8 +5,9 @@
 //! to the provider as the bytes it came in, and the provider's answer goes back as it arrives. The provider is called through `ModelAdapter`
 //! only (`stream_raw`, task 2.2): the state holds no HTTP client of its own, so there is no other way out. Before anything is sent the call is
 //! admitted by `model-core`, the code the platform server answers from (task 3.2): a durable record of the request and an atomic reservation of
-//! its tokens. What the answer took is task 3.3's.
+//! its tokens. When the answer has ended, what it took replaces the reservation (task 3.3).
 
+pub mod accounting;
 pub mod admission;
 
 use std::sync::Arc;
@@ -174,21 +175,60 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
         }
     }
 
+    let admitted = accounting::AdmittedRequest { deployment_id, repo_id: calling.repo_id, run_id, subject: grant.subject.clone(), request_key, origin };
     let upstream = match adapter.stream_raw(body, CancellationToken::new()).await {
         Ok(upstream) => upstream,
         Err(error) => {
             // The error text names the address of the provider, never the key.
             tracing::warn!(%error, %deployment_id, "the provider could not be reached");
+            // A connection that cannot be made is a temporary failure of the provider: it counts for the breaker, and the reservation is settled.
+            let (outcome, input, output) = accounting::settlement(0, accounting::Ending::Broken);
+            accounting::settle(state.ledger.as_ref(), &admitted, outcome, input, output).await;
             return refuse(StatusCode::BAD_GATEWAY, "provider_unreachable");
         }
     };
-    let mut response = Response::builder().status(upstream.status);
+    let status = upstream.status;
+    let mut response = Response::builder().status(status);
     if let Some(content_type) = &upstream.content_type {
         response = response.header(header::CONTENT_TYPE, content_type.as_str());
     }
+
     // The answer is passed on as it comes, chunk by chunk, and never collected whole (REQ-MGW-003). A stream that breaks breaks the
-    // connection to the client: the client must not take half an answer for a whole one.
-    let stream = upstream.body.map(|chunk| chunk.map_err(|error| std::io::Error::other(error.to_string())));
+    // connection to the client: the client must not take half an answer for a whole one. The provider's stream is read by a task of its own,
+    // not by the client's connection: a client that leaves does not take the usage with it, and the call is settled when the provider is done.
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let ledger = state.ledger.clone();
+    tokio::spawn(async move {
+        let mut scanner = accounting::UsageScanner::default();
+        let mut client_open = true;
+        let mut provider_body = upstream.body;
+        let mut ending = accounting::Ending::Finished(None);
+        while let Some(chunk) = provider_body.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    scanner.push(&bytes);
+                    if client_open && sender.send(Ok(bytes)).await.is_err() {
+                        client_open = false;
+                    }
+                }
+                Err(error) => {
+                    ending = accounting::Ending::Broken;
+                    if client_open {
+                        let _ = sender.send(Err(std::io::Error::other(error.to_string()))).await;
+                    }
+                    break;
+                }
+            }
+        }
+        if let accounting::Ending::Finished(_) = ending {
+            ending = accounting::Ending::Finished(scanner.usage());
+        }
+        let (outcome, input, output) = accounting::settlement(status, ending);
+        // The client's stream ends only after this write, so a client that has read the whole answer finds it settled.
+        accounting::settle(ledger.as_ref(), &admitted, outcome, input, output).await;
+        drop(sender);
+    });
+    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) });
     match response.body(Body::from_stream(stream)) {
         Ok(response) => response,
         Err(_) => refuse(StatusCode::BAD_GATEWAY, "provider_unreachable"),

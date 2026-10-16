@@ -1,0 +1,171 @@
+//! What a call took, written to the ledger once the answer has ended (REQ-MGW-005): the usage the provider reports in the stream replaces the
+//! reservation, and everything else is classified the way the worker classifies it today.
+
+use common::RepoId;
+use model_core::{ModelLedger, NewDeploymentTokenUsageEvent};
+use uuid::Uuid;
+
+/// The longest line of the stream that is kept while it waits for its end. A longer one is skipped: the usage event is a short line.
+const MAX_LINE_BYTES: usize = 1 << 20;
+
+/// Reads the usage out of a server-sent-events stream as its bytes go by. The bytes are only looked at; they are not changed or held back.
+#[derive(Debug, Default)]
+pub struct UsageScanner {
+    line: Vec<u8>,
+    skipping: bool,
+    usage: Option<(i64, i64)>,
+}
+
+impl UsageScanner {
+    pub fn push(&mut self, bytes: &[u8]) {
+        for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let ends_line = piece.last() == Some(&b'\n');
+            if !self.skipping {
+                self.line.extend_from_slice(piece);
+                if self.line.len() > MAX_LINE_BYTES {
+                    self.skipping = true;
+                    self.line.clear();
+                }
+            }
+            if ends_line {
+                if !self.skipping {
+                    self.read_line();
+                }
+                self.line.clear();
+                self.skipping = false;
+            }
+        }
+    }
+
+    /// The input and output tokens of the last event that carried both, if there was one.
+    pub fn usage(&mut self) -> Option<(i64, i64)> {
+        // A last event without its line break still counts.
+        if !self.line.is_empty() && !self.skipping {
+            self.read_line();
+        }
+        self.usage
+    }
+
+    fn read_line(&mut self) {
+        let Ok(text) = std::str::from_utf8(&self.line) else { return };
+        let Some(payload) = text.trim().strip_prefix("data:") else { return };
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(payload.trim()) else { return };
+        let usage = &event["usage"];
+        if let (Some(input), Some(output)) = (usage["prompt_tokens"].as_i64(), usage["completion_tokens"].as_i64()) {
+            self.usage = Some((input, output));
+        }
+    }
+}
+
+/// The outcome of a request by the provider's status, as the worker classifies it: 400, 401 and 403 are the caller's own request or
+/// credential and are not retried; every other refusal is the provider's state and is temporary.
+pub fn status_outcome(status: u16) -> &'static str {
+    match status {
+        400 | 401 | 403 => "permanent_failure",
+        _ => "transient_failure",
+    }
+}
+
+/// How the answer ended, as far as the gateway can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// The stream ended cleanly. Its usage, when it carried a complete one.
+    Finished(Option<(i64, i64)>),
+    /// The connection to the provider broke, or the provider fell silent past the deployment's time.
+    Broken,
+}
+
+/// The outcome and the tokens to write for an answer with `status` that ended as `ending`. A request without a complete usage is written with
+/// no tokens: the ledger keeps it as unknown, which keeps the deployment closed for the window.
+pub fn settlement(status: u16, ending: Ending) -> (&'static str, Option<i64>, Option<i64>) {
+    if !(200..300).contains(&status) {
+        return (status_outcome(status), None, None);
+    }
+    match ending {
+        Ending::Broken => ("transient_failure", None, None),
+        Ending::Finished(Some((input, output))) => ("success", Some(input), Some(output)),
+        Ending::Finished(None) => ("success", None, None),
+    }
+}
+
+/// Everything the ledger needs to name one admitted request.
+#[derive(Debug, Clone)]
+pub struct AdmittedRequest {
+    pub deployment_id: Uuid,
+    pub repo_id: RepoId,
+    pub run_id: Uuid,
+    pub subject: String,
+    pub request_key: String,
+    pub origin: String,
+}
+
+/// Writes what the request took. The ledger takes the first final record of a request and repeats the same one, so this is safe to call again.
+pub async fn settle(ledger: &dyn ModelLedger, request: &AdmittedRequest, outcome: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) {
+    let event = NewDeploymentTokenUsageEvent {
+        deployment_catalog_entity_id: request.deployment_id,
+        repo_id: request.repo_id,
+        agent_run_id: request.run_id,
+        subject: request.subject.clone(),
+        request_key: request.request_key.clone(),
+        origin: request.origin.clone(),
+        input_tokens,
+        output_tokens,
+        request_outcome: outcome.to_owned(),
+    };
+    if let Err(error) = ledger.record_deployment_usage(event).await {
+        // The reservation stands as reserved; the end of the run turns it into unknown, so nothing is freed that should not be.
+        tracing::error!(%error, deployment_id = %request.deployment_id, "gateway could not write the usage of a model request");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan(chunks: &[&[u8]]) -> Option<(i64, i64)> {
+        let mut scanner = UsageScanner::default();
+        for chunk in chunks {
+            scanner.push(chunk);
+        }
+        scanner.usage()
+    }
+
+    #[test]
+    fn usage_is_found_wherever_the_chunks_are_cut() {
+        let stream = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":34}}\n\ndata: [DONE]\n\n";
+        assert_eq!(scan(&[stream]), Some((12, 34)));
+        for cut in 1..stream.len() {
+            assert_eq!(scan(&[&stream[..cut], &stream[cut..]]), Some((12, 34)), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn an_incomplete_usage_and_a_stream_without_one_give_none() {
+        assert_eq!(scan(&[b"data: {\"usage\":{\"prompt_tokens\":5}}\n\n"]), None);
+        assert_eq!(scan(&[b"data: {\"choices\":[]}\n\ndata: [DONE]\n\n"]), None);
+        assert_eq!(scan(&[b"data: {\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}"]), Some((5, 6)), "an event without its line break still counts");
+        assert_eq!(scan(&[]), None);
+    }
+
+    #[test]
+    fn a_line_longer_than_the_limit_is_skipped_and_the_next_one_is_read() {
+        let mut long = b"data: ".to_vec();
+        long.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES + 10));
+        long.extend_from_slice(b"\ndata: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n");
+        assert_eq!(scan(&[&long]), Some((1, 2)));
+    }
+
+    #[test]
+    fn the_outcome_follows_the_workers_classification() {
+        for status in [400, 401, 403] {
+            assert_eq!(settlement(status, Ending::Finished(None)).0, "permanent_failure", "{status}");
+        }
+        for status in [404, 408, 429, 500, 502, 503] {
+            assert_eq!(settlement(status, Ending::Finished(None)).0, "transient_failure", "{status}");
+        }
+        assert_eq!(settlement(200, Ending::Finished(Some((3, 4)))), ("success", Some(3), Some(4)));
+        assert_eq!(settlement(200, Ending::Finished(None)), ("success", None, None));
+        assert_eq!(settlement(200, Ending::Broken), ("transient_failure", None, None));
+        assert_eq!(settlement(403, Ending::Broken).0, "permanent_failure", "the status decides, not the way the body ended");
+    }
+}
