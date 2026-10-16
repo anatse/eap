@@ -362,6 +362,9 @@ struct ManagedWorkerConfig {
     advisor: Option<AdvisorSettings>,
     deployment_trace: Option<String>,
     gateway_url: Option<String>,
+    /// The run's pinned gateway mode (`shadow` or `enforce`) once `configure_worker_gateway` routed it; the worker needs it to know
+    /// whether the gateway or itself admits and reports each model request. `None`: the direct path.
+    gateway_mode: Option<String>,
 }
 
 fn profile_default_max_model_rounds() -> u32 { 32 }
@@ -637,6 +640,7 @@ impl ManagedWorkerConfig {
             advisor: None,
             deployment_trace: None,
             gateway_url: env("APP_MODEL_GATEWAY_URL"),
+            gateway_mode: None,
         };
         if let Some(deployment) = deployment {
             config.skills = deployment.skills.as_ref().map(serde_json::to_string).transpose()?;
@@ -1872,6 +1876,13 @@ fn job_manifest_for_run(
             },
             {"name": "AGENT_WORKER_TLS_INSECURE", "value": worker_config.tls_insecure}
         ]);
+    if let Some(mode) = &worker_config.gateway_mode {
+        // The worker of an enforce run neither admits nor reports: the gateway does both (REQ-MGW-008).
+        body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array")
+            .push(serde_json::json!({"name": "AGENT_WORKER_GATEWAY_MODE", "value": mode}));
+    }
     if let Some(advisor) = &worker_config.advisor {
         let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
             .as_array_mut()
@@ -2688,6 +2699,7 @@ impl PlatformTaskClient {
         }
         let base = gateway_url.trim_end_matches('/');
         config.model_url = format!("{base}/v1/deployments/{deployment_id}");
+        config.gateway_mode = run.gateway_mode.clone();
         // The same run-scoped PAT as AGENT_WORKER_PLATFORM_TOKEN, not the provider key retained for rollback.
         config.model_secret_name = run_secret.to_owned();
         config.model_secret_key = "token".into();
@@ -5324,7 +5336,7 @@ mod tests {
             process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
-            deployment_trace: None, gateway_url: None,
+            deployment_trace: None, gateway_url: None, gateway_mode: None,
         }
     }
 
@@ -5376,7 +5388,7 @@ mod tests {
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256, worker_mode: "coding".into(), skills: None,
             stage_skillsets: None,
-            history_max_chars: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None, gateway_url: None,
+            history_max_chars: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None, gateway_url: None, gateway_mode: None,
         }
     }
 
@@ -5793,7 +5805,7 @@ mod tests {
             process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
-            deployment_trace: None, gateway_url: None,
+            deployment_trace: None, gateway_url: None, gateway_mode: None,
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
             &spec,
@@ -5892,7 +5904,7 @@ mod tests {
             process: None, advisor: None,
             validation_image: Some("registry.internal/validation:1".into()),
             evidence_test_command: Some("cargo test -p {package} {name} -- --exact".into()),
-            deployment_trace: Some("qwen-explorer@1".into()), gateway_url: None,
+            deployment_trace: Some("qwen-explorer@1".into()), gateway_url: None, gateway_mode: None,
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
             &spec,

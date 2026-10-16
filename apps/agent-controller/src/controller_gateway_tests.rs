@@ -3,7 +3,7 @@
 async fn gateway_job_routes_pinned_modes_and_keeps_the_direct_fallback() {
     const SHADOW: &str = r#"{"status":"created","gateway_mode":"shadow","deployment_catalog_entity_id":"00000000-0000-0000-0000-000000000123"}"#;
     const ENFORCE: &str = r#"{"status":"created","gateway_mode":"enforce","deployment_catalog_entity_id":"00000000-0000-0000-0000-000000000123"}"#;
-    for mode in [SHADOW, ENFORCE] {
+    for (mode, pinned) in [(SHADOW, "shadow"), (ENFORCE, "enforce")] {
         for gateway in [None, Some("http://gateway.internal:8081/")] {
             let (platform, seen) = recording_platform(vec![("GET /repos/repo/agent-runs/run", "200 OK", mode)]).await;
             let client = PlatformTaskClient::new(&platform, "CONTROLLER-TOKEN").unwrap();
@@ -23,15 +23,17 @@ async fn gateway_job_routes_pinned_modes_and_keeps_the_direct_fallback() {
                 assert_eq!(named("AGENT_WORKER_ADVISOR_MODEL_URL")["value"], "http://gateway.internal:8081/v1/deployments/advisor-id");
                 assert_eq!(key_ref("AGENT_WORKER_ADVISOR_API_KEY"), key_ref("AGENT_WORKER_PLATFORM_TOKEN"));
                 assert_eq!(seen.lock().unwrap().len(), 1);
+                assert_eq!(named("AGENT_WORKER_GATEWAY_MODE")["value"], pinned, "the worker is told who admits and reports");
             } else {
                 assert_eq!(named("AGENT_WORKER_MODEL_URL")["value"], "http://qwen-ollama:11434/v1");
                 assert_eq!(key_ref("AGENT_WORKER_MODEL_API_KEY"), serde_json::json!({"name":"model-key","key":"api_key"}));
                 assert_eq!(named("AGENT_WORKER_ADVISOR_MODEL_URL")["value"], "http://advisor/v1");
                 assert!(seen.lock().unwrap().is_empty(), "no new platform call on the legacy path");
+                assert!(!env.iter().any(|entry| entry["name"] == "AGENT_WORKER_GATEWAY_MODE"), "the direct path has no gateway mode");
             }
             assert_eq!(named("AGENT_WORKER_MODEL_ID")["value"], "qwen2.5-coder:7b-instruct");
             assert!(!manifest.to_string().contains("CONTROLLER-TOKEN"));
-            assert!(!env.iter().any(|entry| entry["name"] == "APP_MODEL_GATEWAY_URL" || entry["name"] == "AGENT_WORKER_GATEWAY_MODE"));
+            assert!(!env.iter().any(|entry| entry["name"] == "APP_MODEL_GATEWAY_URL"));
             let secret = managed_run_secret("agent-managed-run-run", "run", "RUN-GRANT", Some("PROVIDER-KEY"), Some("ADVISOR-KEY"));
             assert_eq!(secret["stringData"], serde_json::json!({"token":"RUN-GRANT","model_api_key":"PROVIDER-KEY","advisor_api_key":"ADVISOR-KEY"}));
         }
@@ -96,5 +98,20 @@ async fn a_gateway_run_never_gets_a_provider_key_in_its_secret_or_job() {
             create().await.unwrap();
             assert_eq!(secret()["stringData"], serde_json::json!({"token": "RUN-GRANT"}));
         }
+    }
+}
+
+/// REQ-MGW-008: a cold continuation of a run starts a new Job; it carries the mode pinned on the run, so the run does not change who
+/// admits and reports half way through.
+#[test]
+fn a_recovery_job_carries_the_gateway_mode_of_the_run() {
+    let recovery = resumed(None);
+    for mode in [Some("enforce"), Some("shadow"), None] {
+        let mut config = recovery_worker_config(&recovery);
+        config.gateway_mode = mode.map(str::to_owned);
+        let manifest = serde_json::to_value(job_manifest_with_recovery(&test_job_spec(), "agent-recovery-run-1", &recovery, &config)).unwrap();
+        let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
+        let carried = env.iter().find(|entry| entry["name"] == "AGENT_WORKER_GATEWAY_MODE").map(|entry| entry["value"].as_str().unwrap());
+        assert_eq!(carried, mode);
     }
 }

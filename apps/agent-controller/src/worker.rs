@@ -407,6 +407,26 @@ impl WorkerMode {
     }
 }
 
+/// Who admits a model request and reports its usage (REQ-MGW-008). The controller pins the mode on the run and hands it to the Job.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GatewayMode {
+    /// No gateway: the worker admits, calls the provider and reports.
+    Direct,
+    /// The call goes through the gateway, but the worker still admits and reports; the gateway only observes.
+    Shadow,
+    /// The gateway admits, calls and writes the ledger; the worker does neither admit nor report.
+    Enforce,
+}
+
+fn parse_gateway_mode(value: &str) -> Result<GatewayMode> {
+    match value.trim() {
+        "" => Ok(GatewayMode::Direct),
+        "shadow" => Ok(GatewayMode::Shadow),
+        "enforce" => Ok(GatewayMode::Enforce),
+        other => bail!("AGENT_WORKER_GATEWAY_MODE must be shadow or enforce when set, got {other}"),
+    }
+}
+
 fn parse_worker_mode(value: &str) -> Result<WorkerMode> {
     match value.trim() {
         "" | "coding" => Ok(WorkerMode::Coding),
@@ -435,6 +455,7 @@ pub struct WorkerConfig {
     /// How long a model request may stay silent before it is given up: the deployment's setting
     /// (`AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS`), 180 s when the controller names none.
     pub model_request_timeout: Duration,
+    pub gateway_mode: GatewayMode,
     /// Profile-pinned limits shared by coding, explore and propose workers.
     pub max_model_rounds: usize,
     pub max_tool_calls: usize,
@@ -548,6 +569,7 @@ impl WorkerConfig {
                     .unwrap_or_else(|_| "standard".into()),
             )?,
             model_request_timeout: request_timeout_from_env("AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS")?,
+            gateway_mode: parse_gateway_mode(&env::var("AGENT_WORKER_GATEWAY_MODE").unwrap_or_default())?,
             max_model_rounds,
             max_tool_calls,
             task_prompt: required("AGENT_WORKER_TASK_PROMPT")?,
@@ -992,6 +1014,19 @@ impl std::fmt::Display for DeploymentBudgetUnavailable {
 }
 
 /// What a refused admission means to the worker, from the body of the refusal; `None` for any other refusal.
+fn known_usage(usage: Option<&Usage>) -> Option<(i64, i64)> {
+    usage
+        .and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens))
+        .and_then(|(input, output)| Some((i64::try_from(input).ok()?, i64::try_from(output).ok()?)))
+}
+
+/// The gateway refuses with the status and code of the server's admit (REQ-MGW-004), so a refusal in enforce becomes the same typed error
+/// the worker raises for the server's own refusal. Anything else is the error of the call, unchanged.
+fn gateway_refusal(error: anyhow::Error) -> anyhow::Error {
+    let refusal = error.downcast_ref::<ModelHttpError>().and_then(|http| admission_refusal(&http.body));
+    refusal.unwrap_or(error)
+}
+
 fn admission_refusal(body: &str) -> Option<anyhow::Error> {
     let value = serde_json::from_str::<Value>(body).ok()?;
     let retry_at = || value.get("retry_at").and_then(Value::as_str).map(str::to_owned);
@@ -2293,10 +2328,18 @@ impl Worker {
             .context("report terminal managed worker outcome")
     }
 
+    /// Adds the usage a response reported to the totals sent with the terminal transition.
+    fn add_known_usage(&mut self, usage: Option<&Usage>) {
+        if let Some((input, output)) = known_usage(usage) {
+            self.known_usage_count = self.known_usage_count.saturating_add(1);
+            self.terminal_usage = self.terminal_usage.and_then(|(sum_input, sum_output)| {
+                sum_input.checked_add(input as u64).zip(sum_output.checked_add(output as u64))
+            });
+        }
+    }
+
     async fn record_model_response(&mut self, origin: &str, request_key: &str, deployment_catalog_entity_id: Option<&str>, usage: Option<&Usage>, request_outcome: &str) -> Result<()> {
-        let known = usage
-            .and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens))
-            .and_then(|(input, output)| Some((i64::try_from(input).ok()?, i64::try_from(output).ok()?)));
+        let known = known_usage(usage);
         let mut arguments = json!({
             "repo_id": self.config.repository_id,
             "run_id": self.config.agent_run_id,
@@ -2317,12 +2360,7 @@ impl Worker {
         for _ in 0..2 {
             match self.mcp.call("mcp__record_agent_run_usage", arguments.clone()).await {
                 Ok(_) => {
-                    if let Some((input, output)) = known {
-                        self.known_usage_count = self.known_usage_count.saturating_add(1);
-                        self.terminal_usage = self.terminal_usage.and_then(|(sum_input, sum_output)| {
-                            sum_input.checked_add(input as u64).zip(sum_output.checked_add(output as u64))
-                        });
-                    }
+                    self.add_known_usage(usage);
                     return Ok(());
                 }
                 Err(error) => last_error = Some(error),
@@ -2336,23 +2374,8 @@ impl Worker {
         .context("persist model response usage before the next request")
     }
 
-    async fn managed_model_turn(&mut self, origin: &str, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
-        let model = self.model.clone();
-        self.managed_model_turn_for(&model, origin, None, messages, tools, tool_choice).await
-    }
-
-    async fn managed_model_turn_for(&mut self, model: &OpenAiCompatibleAdapter, origin: &str, deployment_catalog_entity_id: Option<&str>, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
-        let request_key = format!("{}:{}", self.config.agent_run_id, uuid::Uuid::new_v4());
-        let mut compacted_messages = messages.to_vec();
-        let (pinned_observations_reused, pinned_observation_chars_saved) =
-            deduplicate_pinned_read_observations(&mut compacted_messages, &self.config.repository_id);
-        let (agreement_contexts_deduplicated, agreement_chars_saved) = deduplicate_agreement_context(&mut compacted_messages);
-        let messages = compacted_messages.as_slice();
-        let admission_body = model.request_body(messages, tools, tool_choice.clone(), None);
-        let admission_measurements = OpenAiCompatibleAdapter::request_measurements(&admission_body)?;
-        let estimated_input_tokens = i64::try_from(admission_measurements["estimated_input_tokens"].as_u64().unwrap_or(0))
-            .context("managed model input estimate exceeds the admission API range")?;
-        // TODO(model-gateway 4.3): enforce must skip worker admission/report; this slice keeps both as in shadow.
+    /// The server's admission of one model request: records it, reserves its tokens and returns the output cap and the probe deadline.
+    async fn admit_model_request(&self, request_key: &str, origin: &str, estimated_input_tokens: i64, deployment_catalog_entity_id: Option<&str>) -> Result<(Option<u64>, Option<u64>)> {
         let url = format!("{}/repos/{}/agent-runs/{}/model-requests/admit", self.config.platform_url, self.config.repository_id, self.config.agent_run_id);
         let mut admission_request = json!({ "request_key": request_key, "origin": origin, "estimated_input_tokens": estimated_input_tokens });
         if let Some(deployment_id) = deployment_catalog_entity_id {
@@ -2376,6 +2399,34 @@ impl Worker {
             bail!("managed model request was already admitted; refusing a duplicate paid call");
         }
         let output_cap = admission.get("max_output_tokens").and_then(Value::as_u64);
+        let probe_deadline = admission.get("probe_deadline_seconds").and_then(Value::as_u64);
+        Ok((output_cap, probe_deadline))
+    }
+
+    async fn managed_model_turn(&mut self, origin: &str, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
+        let model = self.model.clone();
+        self.managed_model_turn_for(&model, origin, None, messages, tools, tool_choice).await
+    }
+
+    async fn managed_model_turn_for(&mut self, model: &OpenAiCompatibleAdapter, origin: &str, deployment_catalog_entity_id: Option<&str>, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
+        let request_key = format!("{}:{}", self.config.agent_run_id, uuid::Uuid::new_v4());
+        let mut compacted_messages = messages.to_vec();
+        let (pinned_observations_reused, pinned_observation_chars_saved) =
+            deduplicate_pinned_read_observations(&mut compacted_messages, &self.config.repository_id);
+        let (agreement_contexts_deduplicated, agreement_chars_saved) = deduplicate_agreement_context(&mut compacted_messages);
+        let messages = compacted_messages.as_slice();
+        let admission_body = model.request_body(messages, tools, tool_choice.clone(), None);
+        let admission_measurements = OpenAiCompatibleAdapter::request_measurements(&admission_body)?;
+        let estimated_input_tokens = i64::try_from(admission_measurements["estimated_input_tokens"].as_u64().unwrap_or(0))
+            .context("managed model input estimate exceeds the admission API range")?;
+        // REQ-MGW-008: in enforce the gateway admits, caps the output and writes the ledger, so the worker sends the request and
+        // nothing else; a second admit or a report here would be the conflicting repeat the ledger refuses.
+        let gateway_admits = self.config.gateway_mode == GatewayMode::Enforce;
+        let (output_cap, probe_deadline) = if gateway_admits {
+            (None, None)
+        } else {
+            self.admit_model_request(&request_key, origin, estimated_input_tokens, deployment_catalog_entity_id).await?
+        };
         let request_body = model.request_body(messages, tools, tool_choice.clone(), output_cap);
         let request_measurements = OpenAiCompatibleAdapter::request_measurements(&request_body)?;
         // Measurements describe the exact serialized body sent below. Token estimates stay distinct from provider-reported usage.
@@ -2394,7 +2445,6 @@ impl Worker {
         let started = std::time::Instant::now();
         // REQ-PLW-017: the request that holds the probe permit of a half-open breaker may run only as long as the permit lives; past that
         // it is given up as a temporary failure, so a stream that never ends cannot hold the breaker.
-        let probe_deadline = admission.get("probe_deadline_seconds").and_then(Value::as_u64);
         let call = model.stream_chat_request(request_body, Some((&request_key, origin)));
         let result = match probe_deadline {
             Some(seconds) => match tokio::time::timeout(std::time::Duration::from_secs(seconds), call).await {
@@ -2416,10 +2466,16 @@ impl Worker {
         }
         match result {
             Ok(mut turn) => {
-                self.record_model_response(origin, &request_key, deployment_catalog_entity_id, turn.usage.as_ref(), "success").await?;
+                if gateway_admits {
+                    // The ledger row is the gateway's; the run's own totals still follow what the stream reported.
+                    self.add_known_usage(turn.usage.as_ref());
+                } else {
+                    self.record_model_response(origin, &request_key, deployment_catalog_entity_id, turn.usage.as_ref(), "success").await?;
+                }
                 turn.request_key = request_key;
                 Ok(turn)
             }
+            Err(error) if gateway_admits => Err(gateway_refusal(error)),
             Err(error) => {
                 let request_outcome = model_request_outcome(&error);
                 self.record_model_response(origin, &request_key, deployment_catalog_entity_id, None, request_outcome).await
@@ -3879,7 +3935,7 @@ mod tests {
     use super::{
         terminal_failure_report, attempt_failure_of, classify_failed_check, tail, terminal_arguments, AttemptFailure, CodingStages, EditSignals, PreviousFailure, NEEDS_DECOMPOSITION,
         bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
-        parse_command, parse_ollama_json_tool_call, test_lock, truncate, worker_mcp_tool_allowed, ModelToolCallMode,
+        parse_command, parse_ollama_json_tool_call, test_lock, truncate, worker_mcp_tool_allowed, GatewayMode, ModelToolCallMode,
         OpenAiCompatibleAdapter, Worker, WorkerConfig, WorkerMode,
     };
     use std::{
@@ -4049,7 +4105,7 @@ mod tests {
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
@@ -4080,7 +4136,7 @@ mod tests {
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
@@ -4162,7 +4218,7 @@ mod tests {
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command,
@@ -6793,7 +6849,7 @@ mod tests {
             model_url: format!("http://{address}"),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
@@ -6832,7 +6888,7 @@ mod tests {
             mode: WorkerMode::Propose,
             repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
-            model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, process: None, advisor: None,
         };
@@ -6874,7 +6930,7 @@ mod tests {
             model_url: format!("http://{address}"),
             model_id: "qwen2.5-coder:1.5b-instruct".into(),
             model_api_key: "secret".into(),
-            model_request_timeout: std::time::Duration::from_secs(180), model_tool_call_mode: ModelToolCallMode::OllamaJsonContent,
+            gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180), model_tool_call_mode: ModelToolCallMode::OllamaJsonContent,
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "read a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
