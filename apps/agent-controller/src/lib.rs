@@ -361,6 +361,7 @@ struct ManagedWorkerConfig {
     /// REQ-ACI-016: the advisor deployment's settings, put into the worker's environment. None: no advisor.
     advisor: Option<AdvisorSettings>,
     deployment_trace: Option<String>,
+    gateway_url: Option<String>,
 }
 
 fn profile_default_max_model_rounds() -> u32 { 32 }
@@ -381,7 +382,7 @@ impl AdvisorSettings {
 }
 
 /// What the worker needs to call the advisor: its model, and where its key comes from. The key is the
-/// advisor deployment's own -- the worker never reuses its executor key or the run's grant for it.
+/// advisor deployment's own on the direct path; through the gateway it uses the run's grant.
 #[derive(Clone, Debug)]
 struct AdvisorSettings {
     deployment_catalog_entity_id: String,
@@ -635,6 +636,7 @@ impl ManagedWorkerConfig {
             process: None,
             advisor: None,
             deployment_trace: None,
+            gateway_url: env("APP_MODEL_GATEWAY_URL"),
         };
         if let Some(deployment) = deployment {
             config.skills = deployment.skills.as_ref().map(serde_json::to_string).transpose()?;
@@ -753,6 +755,10 @@ struct AgentRunStatusResponse {
     outcome: Option<String>,
     #[serde(default)]
     agent_task_id: Option<String>,
+    #[serde(default)]
+    gateway_mode: Option<String>,
+    #[serde(default)]
+    deployment_catalog_entity_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1140,6 +1146,9 @@ impl KubernetesJobClient {
             worker_config.model_secret_name = secret_name.clone();
             worker_config.model_secret_key = MODEL_KEY_IN_RUN_SECRET.into();
         }
+        platform.configure_worker_gateway(
+            &mut worker_config, repo_id, run_id, &secret_name,
+        ).await.map_err(|error| error.context(StartFailure(StartDiagnosticCode::BindingInvalid)))?;
         let mut created_secret = false;
         match self.secrets.get(&secret_name).await {
             Ok(existing) => {
@@ -1380,6 +1389,10 @@ impl KubernetesJobClient {
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(|pins| pins.to_string());
         worker_config.base_ref = recovery.workspace.branch.clone();
+        platform.configure_worker_gateway(
+            &mut worker_config, &recovery.repo_id, &recovery.run_id,
+            &format!("agent-recovery-{}", recovery.run_id),
+        ).await?;
         self.create_recovery_with(spec, recovery, &worker_config, platform).await
     }
 
@@ -2642,6 +2655,37 @@ impl PlatformTaskClient {
             anyhow::bail!("platform reconcile-result report returned HTTP {status}");
         }
         Ok(response.json().await?)
+    }
+
+    /// Read the run's immutable binding, never the current deployment's mode. No setting preserves the direct path.
+    async fn configure_worker_gateway(
+        &self,
+        config: &mut ManagedWorkerConfig,
+        repo_id: &str,
+        run_id: &str,
+        run_secret: &str,
+    ) -> anyhow::Result<()> {
+        let gateway_url = config.gateway_url.clone();
+        let Some(gateway_url) = gateway_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) else { return Ok(()) };
+        let run = self.agent_run_status(repo_id, run_id).await?;
+        if !matches!(run.gateway_mode.as_deref(), Some("shadow" | "enforce")) { return Ok(()) }
+        let deployment_id = run.deployment_catalog_entity_id.as_deref()
+            .filter(|id| !id.is_empty()).ok_or_else(|| anyhow::anyhow!("gateway run has no pinned deployment identity"))?;
+        let url = reqwest::Url::parse(gateway_url).map_err(|error| anyhow::anyhow!("invalid APP_MODEL_GATEWAY_URL: {error}"))?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            anyhow::bail!("APP_MODEL_GATEWAY_URL must be an HTTP URL");
+        }
+        let base = gateway_url.trim_end_matches('/');
+        config.model_url = format!("{base}/v1/deployments/{deployment_id}");
+        // The same run-scoped PAT as AGENT_WORKER_PLATFORM_TOKEN, not the provider key retained for rollback.
+        config.model_secret_name = run_secret.to_owned();
+        config.model_secret_key = "token".into();
+        if let Some(advisor) = &mut config.advisor {
+            advisor.model_url = format!("{base}/v1/deployments/{}", advisor.deployment_catalog_entity_id);
+            advisor.secret_name = run_secret.to_owned();
+            advisor.secret_key = "token".into();
+        }
+        Ok(())
     }
 
     async fn agent_run_status(
@@ -4476,11 +4520,12 @@ impl std::error::Error for ConfigError {}
 
 #[cfg(test)]
 mod tests {
+    include!("controller_gateway_tests.rs");
     /// REQ-ACI-022: the worker reports `verified_noop` as `completed`; the controller must still ask the
     /// server, or an attempt that did nothing would end the chain as a success.
     #[test]
     fn a_completed_verified_noop_goes_to_the_server_for_its_decision() {
-        let run = |status: &str, outcome: Option<&str>| AgentRunStatusResponse { status: status.into(), outcome: outcome.map(str::to_owned), agent_task_id: None };
+        let run = |status: &str, outcome: Option<&str>| AgentRunStatusResponse { status: status.into(), outcome: outcome.map(str::to_owned), agent_task_id: None, gateway_mode: None, deployment_catalog_entity_id: None };
         assert!(continues_after_run(&run("completed", Some("verified_noop"))));
         assert!(continues_after_run(&run("failed", Some("verified_noop"))));
         assert!(continues_after_run(&run("failed", Some("failed"))));
@@ -5268,7 +5313,7 @@ mod tests {
             process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
-            deployment_trace: None,
+            deployment_trace: None, gateway_url: None,
         }
     }
 
@@ -5320,7 +5365,7 @@ mod tests {
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256, worker_mode: "coding".into(), skills: None,
             stage_skillsets: None,
-            history_max_chars: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None,
+            history_max_chars: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None, gateway_url: None,
         }
     }
 
@@ -5737,7 +5782,7 @@ mod tests {
             process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
-            deployment_trace: None,
+            deployment_trace: None, gateway_url: None,
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
             &spec,
@@ -5836,7 +5881,7 @@ mod tests {
             process: None, advisor: None,
             validation_image: Some("registry.internal/validation:1".into()),
             evidence_test_command: Some("cargo test -p {package} {name} -- --exact".into()),
-            deployment_trace: Some("qwen-explorer@1".into()),
+            deployment_trace: Some("qwen-explorer@1".into()), gateway_url: None,
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
             &spec,
