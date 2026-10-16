@@ -5149,16 +5149,45 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "cursor": {
+          "default": null,
+          "description": "Decimal next-line cursor returned by the previous page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "end_line": {
+          "default": null,
+          "description": "1-based inclusive range end.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "path": {
           "type": "string"
         },
         "ref": {
           "default": "",
+          "description": "A branch/tag or immutable commit SHA. Empty means the default branch.",
           "type": "string"
         },
         "repo_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "start_line": {
+          "default": null,
+          "description": "1-based inclusive range. Omit both for the first page.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -5172,14 +5201,25 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "content": {
-          "description": "Present only for valid-UTF-8, non-binary content — same\n\"nothing useful to render otherwise\" reasoning `apps/server::browse::BlobResponse`\nalready uses; an agent gets the same real signal a human browsing\nthe same file over REST would.",
+          "description": "Present only for valid-UTF-8, non-binary content.",
           "type": [
             "string",
             "null"
           ]
         },
+        "end_line": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "is_binary": {
           "type": "boolean"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "path": {
           "type": "string"
@@ -5188,12 +5228,33 @@
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "source_sha": {
+          "type": "string"
+        },
+        "start_line": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_lines": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
         }
       },
       "required": [
         "path",
+        "source_sha",
         "size",
-        "is_binary"
+        "is_binary",
+        "start_line",
+        "end_line",
+        "total_lines",
+        "truncated"
       ],
       "type": "object"
     }
@@ -12601,7 +12662,7 @@
       "properties": {
         "limit": {
           "default": null,
-          "description": "How many files to return (default 8, at most 20).",
+          "description": "How many files to return (default 5, at most 20).",
           "format": "int64",
           "type": [
             "integer",
@@ -12706,6 +12767,10 @@
           },
           "type": "array"
         },
+        "source_sha": {
+          "description": "The resolved commit that was searched.",
+          "type": "string"
+        },
         "truncated": {
           "description": "The search stopped at its byte limit before it read the whole tree.",
           "type": "boolean"
@@ -12719,6 +12784,7 @@
         }
       },
       "required": [
+        "source_sha",
         "words",
         "files_matched",
         "truncated",
@@ -13524,9 +13590,51 @@
     }
   },
   {
-    "description": "Submit the OpenSpec change (intent, proposal, design, tasks, spec deltas) that answers a conversation. The platform validates it (requirement ids from allocate_requirement_ids, scenarios with WHEN/THEN, tasks with requirement, proof, trap and acyclic dependencies); a valid result becomes a branch and a draft merge request, an invalid one is returned once for repair, and a second invalid one ends the run as proposal_invalid",
+    "description": "Submit an OpenSpec change or repair its durable candidate with a bounded compare-and-swap patch. The platform validates the complete candidate and source ledger; a valid result becomes a branch and draft merge request, while a second invalid result ends the run as proposal_invalid",
     "inputSchema": {
       "$defs": {
+        "ProposalRepairParam": {
+          "description": "Compare-and-swap repair request. At most eight small literal replacements are accepted.",
+          "properties": {
+            "expected_candidate_hash": {
+              "type": "string"
+            },
+            "patches": {
+              "items": {
+                "$ref": "#/$defs/ProposalRepairPatchParam"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "expected_candidate_hash",
+            "patches"
+          ],
+          "type": "object"
+        },
+        "ProposalRepairPatchParam": {
+          "description": "A literal, bounded replacement within one file of the stored candidate.",
+          "properties": {
+            "expected_text": {
+              "description": "Exact non-empty text that must occur once in the current candidate file.",
+              "type": "string"
+            },
+            "path": {
+              "description": "`intent`, `proposal`, `design`, `tasks`, or `specs/<capability>/spec.md`.",
+              "type": "string"
+            },
+            "replacement_text": {
+              "description": "Text replacing that unique occurrence.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "expected_text",
+            "replacement_text"
+          ],
+          "type": "object"
+        },
         "ProposalReviewReplyParam": {
           "description": "The answer to one open review issue: what the revision changed for it, or why it did not.",
           "properties": {
@@ -13582,13 +13690,36 @@
           "type": "string"
         },
         "design": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "intent": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "proposal": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repair": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalRepairParam"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A bounded repair of the durable candidate returned by a prior `repair` response."
         },
         "repo_id": {
           "format": "uuid",
@@ -13614,39 +13745,81 @@
           "type": "string"
         },
         "slug": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "specs": {
+          "default": null,
           "items": {
             "$ref": "#/$defs/ProposalSpecFileParam"
           },
-          "type": "array"
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "tasks": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "title": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "repo_id",
         "session_id",
         "agent_run_id",
-        "client_event_id",
-        "slug",
-        "title",
-        "intent",
-        "proposal",
-        "design",
-        "tasks",
-        "specs"
+        "client_event_id"
       ],
       "type": "object"
     },
     "name": "submit_proposal",
     "outputSchema": {
       "$defs": {
+        "ProposalMissingSourceOutput": {
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "range": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reference": {
+              "type": "string"
+            },
+            "source_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "reference"
+          ],
+          "type": "object"
+        },
         "ProposalProblemOutput": {
           "properties": {
             "code": {
@@ -13679,6 +13852,13 @@
             "null"
           ]
         },
+        "candidate_hash": {
+          "description": "Hash of the complete durable candidate that a bounded repair must name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "commit": {
           "type": [
             "string",
@@ -13691,6 +13871,13 @@
             "string",
             "null"
           ]
+        },
+        "missing_sources": {
+          "description": "Missing source references. Pin and range are null when the legacy ledger did not retain them.",
+          "items": {
+            "$ref": "#/$defs/ProposalMissingSourceOutput"
+          },
+          "type": "array"
         },
         "outcome": {
           "description": "`created`, `repair` (one more submission is allowed) or `proposal_invalid` (the run is over).",
@@ -13706,7 +13893,8 @@
       "required": [
         "outcome",
         "attempt",
-        "problems"
+        "problems",
+        "missing_sources"
       ],
       "type": "object"
     }

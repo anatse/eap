@@ -2,6 +2,78 @@
 //! methods in `lib.rs` keep their attributes and signatures and call these.
 
 use crate::*;
+use sqlx::Connection;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredProposalCandidate {
+    slug: String,
+    title: String,
+    intent: String,
+    proposal: String,
+    design: String,
+    tasks: String,
+    specs: Vec<ProposalSpecFileParam>,
+}
+
+impl StoredProposalCandidate {
+    fn hash(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut canonical = self.clone();
+        canonical.specs.sort_by(|left, right| left.capability.cmp(&right.capability));
+        Sha256::digest(serde_json::to_vec(&canonical).expect("proposal candidate serializes")).iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn apply(&mut self, patches: &[ProposalRepairPatchParam]) -> Result<(), String> {
+        if patches.len() > 8 {
+            return Err("a proposal repair may contain at most eight patches".to_string());
+        }
+        let total_bytes: usize = patches.iter().map(|patch| patch.expected_text.len() + patch.replacement_text.len()).sum();
+        if total_bytes > 16 * 1024 {
+            return Err("a proposal repair may replace at most 16 KiB".to_string());
+        }
+        for patch in patches {
+            if patch.expected_text.is_empty() || patch.expected_text.len() > 8192 || patch.replacement_text.len() > 8192 {
+                return Err("each proposal repair patch must contain 1..=8192 bytes of expected text and at most 8192 bytes of replacement text".to_string());
+            }
+            let text = match patch.path.as_str() {
+                "intent" => &mut self.intent,
+                "proposal" => &mut self.proposal,
+                "design" => &mut self.design,
+                "tasks" => &mut self.tasks,
+                path if path.starts_with("specs/") && path.ends_with("/spec.md") => {
+                    let capability = path.strip_prefix("specs/").and_then(|path| path.strip_suffix("/spec.md")).unwrap_or_default();
+                    if !spec::is_valid_slug(capability) || capability.contains('/') {
+                        return Err(format!("invalid proposal repair path {:?}", patch.path));
+                    }
+                    &mut self.specs.iter_mut().find(|file| file.capability == capability).ok_or_else(|| format!("proposal repair path {:?} is not in the candidate", patch.path))?.content
+                }
+                _ => return Err(format!("invalid proposal repair path {:?}", patch.path)),
+            };
+            let matches = text.match_indices(&patch.expected_text).map(|(index, _)| index).collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(format!("proposal repair text must match exactly once in {:?}; matched {} times", patch.path, matches.len()));
+            }
+            let start = matches[0];
+            text.replace_range(start..start + patch.expected_text.len(), &patch.replacement_text);
+        }
+        self.specs.sort_by(|left, right| left.capability.cmp(&right.capability));
+        Ok(())
+    }
+}
+
+fn missing_sources(problems: &[spec::ProposalProblem]) -> Vec<ProposalMissingSourceOutput> {
+    problems.iter().filter(|problem| problem.code == "source_not_seen").filter_map(|problem| {
+        let (kind, rest) = problem.detail.split_once(' ')?;
+        let reference = rest.split(" was not returned").next()?.to_owned();
+        Some(ProposalMissingSourceOutput {
+            kind: kind.to_owned(),
+            path: (kind == "file").then(|| reference.clone()),
+            reference,
+            source_sha: None,
+            range: None,
+        })
+    }).collect()
+}
 
 impl AgentGateway {
     /// The merge request and branch a review-follow-up run revises; `None` for any other run.
@@ -148,13 +220,99 @@ impl AgentGateway {
         if session.subject != claims.subject && !self.run_carries_proposal_request(params.agent_run_id, params.session_id).await? {
             return Err(McpError::invalid_request("conversation session belongs to another subject, and this run carries no proposal request for it", None));
         }
-        if params.client_event_id.trim().is_empty() || params.title.trim().is_empty() {
-            return Err(McpError::invalid_request("client_event_id and title must not be empty", None));
+        if params.client_event_id.trim().is_empty() {
+            return Err(McpError::invalid_request("client_event_id must not be empty", None));
         }
-        if !spec::is_valid_slug(params.slug.trim()) || params.slug.trim().len() > 64 {
-            return Err(McpError::invalid_request("slug must be a safe change name of 1..64 characters", None));
+        // A dedicated connection owns the advisory transaction lock while service queries use
+        // the pool. This costs one database connection per active submit and avoids pool starvation.
+        let connect_options = self.db_pool.connect_options();
+        let mut proposal_guard = sqlx::PgConnection::connect_with(connect_options.as_ref()).await
+            .map_err(|error| McpError::internal_error(format!("failed to connect for proposal serialization: {error}"), None))?;
+        sqlx::query("BEGIN")
+            .execute(&mut proposal_guard)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to begin proposal serialization: {error}"), None))?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(params.session_id.to_string())
+            .fetch_one(&mut proposal_guard)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to lock the proposal candidate: {error}"), None))?;
+        if !locked {
+            sqlx::query("ROLLBACK").execute(&mut proposal_guard).await.ok();
+            return Err(McpError::invalid_request("another proposal submission is in progress; retry with the same client_event_id", None));
         }
-        let slug = params.slug.trim().to_owned();
+        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
+        let events = conversations.list_events(params.session_id, 0, 500).await.map_err(Self::map_conversation_error)?;
+        let run = params.agent_run_id.to_string();
+        let action_of = |event: &metadata::ConversationEvent| event.payload.get("action").and_then(serde_json::Value::as_str).map(str::to_owned);
+        // Resolve a successful retry before checking its now-stale candidate hash.
+        if let Some(existing) = events.iter().find(|event| event.client_event_id == params.client_event_id) {
+            let action = action_of(existing);
+            if matches!(action.as_deref(), Some("proposal_created") | Some("proposal_updated")) {
+                if existing.payload.get("agent_run_id").and_then(serde_json::Value::as_str) != Some(run.as_str()) {
+                    return Err(McpError::invalid_request("client_event_id was already used by another run", None));
+                }
+                let text = |key: &str| existing.payload.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+                return Ok(Json(SubmitProposalOutput {
+                    outcome: if action.as_deref() == Some("proposal_updated") { "updated".into() } else { "created".into() },
+                    attempt: existing.payload.get("attempt").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                    problems: Vec::new(),
+                    candidate_hash: None,
+                    missing_sources: Vec::new(),
+                    branch: text("branch"),
+                    commit: text("commit"),
+                    merge_request_id: text("merge_request_id").and_then(|v| v.parse().ok()),
+                }));
+            }
+            return Err(McpError::invalid_request("client_event_id was already used for another event", None));
+        }
+        let of_this_run = |event: &&metadata::ConversationEvent| event.kind == "provenance" && event.payload.get("agent_run_id").and_then(serde_json::Value::as_str) == Some(run.as_str());
+        if events.iter().filter(of_this_run).any(|event| matches!(action_of(event).as_deref(), Some("proposal_invalid" | "proposal_input_needed"))) {
+            return Err(McpError::invalid_request("this run already ended (proposal_invalid, or it asked for input); a new run must write the proposal", None));
+        }
+        if events.iter().filter(of_this_run).any(|event| matches!(action_of(event).as_deref(), Some("proposal_created" | "proposal_updated"))) {
+            return Err(McpError::invalid_request("this run already published its proposal; a new run is required for another revision", None));
+        }
+        let attempt = events.iter().filter(of_this_run).filter(|event| action_of(event).as_deref() == Some("proposal_attempt")).count() as i64 + 1;
+        let mut candidate = if let Some(repair) = &params.repair {
+            let previous = events.iter().filter(of_this_run).rev().find(|event| action_of(event).as_deref() == Some("proposal_attempt"))
+                .and_then(|event| event.payload.get("candidate"))
+                .cloned()
+                .ok_or_else(|| McpError::invalid_request("there is no durable proposal candidate to repair", None))?;
+            let mut candidate: StoredProposalCandidate = serde_json::from_value(previous)
+                .map_err(|error| McpError::internal_error(format!("the durable proposal candidate is invalid: {error}"), None))?;
+            let actual_hash = candidate.hash();
+            if repair.expected_candidate_hash != actual_hash {
+                return Err(McpError::invalid_request("the proposal candidate changed; reread the latest repair response before patching", None));
+            }
+            candidate.apply(&repair.patches).map_err(|error| McpError::invalid_request(error, None))?;
+            candidate
+        } else {
+            StoredProposalCandidate {
+                slug: params.slug.clone().ok_or_else(|| McpError::invalid_request("slug is required for a new proposal", None))?,
+                title: params.title.clone().ok_or_else(|| McpError::invalid_request("title is required for a new proposal", None))?,
+                intent: params.intent.clone().ok_or_else(|| McpError::invalid_request("intent is required for a new proposal", None))?,
+                proposal: params.proposal.clone().ok_or_else(|| McpError::invalid_request("proposal is required for a new proposal", None))?,
+                design: params.design.clone().ok_or_else(|| McpError::invalid_request("design is required for a new proposal", None))?,
+                tasks: params.tasks.clone().ok_or_else(|| McpError::invalid_request("tasks is required for a new proposal", None))?,
+                specs: params.specs.clone().ok_or_else(|| McpError::invalid_request("specs is required for a new proposal", None))?,
+            }
+        };
+        candidate.specs.sort_by(|left, right| left.capability.cmp(&right.capability));
+        if serde_json::to_vec(&candidate).map_or(true, |bytes| bytes.len() > 256 * 1024) {
+            return Err(McpError::invalid_request("a proposal candidate may not exceed 256 KiB", None));
+        }
+        let candidate_hash = candidate.hash();
+        let slug = candidate.slug.trim().to_owned();
+        let title = candidate.title.trim().to_owned();
+        if title.is_empty() || !spec::is_valid_slug(&slug) || slug.len() > 64 {
+            return Err(McpError::invalid_request("title must not be empty and slug must be a safe change name of 1..64 characters", None));
+        }
+        for file in &candidate.specs {
+            if !spec::is_valid_slug(&file.capability) {
+                return Err(McpError::invalid_request(format!("capability {:?} is not a safe path segment", file.capability), None));
+            }
+        }
         // A review follow-up revises the proposal its merge request already carries, so the slug
         // (hence the branch and the merge request) is fixed by that proposal: a rename asked for
         // in the review changes the content, never the name, or the revision lands as a second,
@@ -169,19 +327,13 @@ impl AgentGateway {
                 None,
             ));
         }
-        for file in &params.specs {
-            if !spec::is_valid_slug(&file.capability) {
-                return Err(McpError::invalid_request(format!("capability {:?} is not a safe path segment", file.capability), None));
-            }
-        }
-        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
         // The version this proposal puts forward: hashes of what the agent wrote. A person approves
         // exactly this pair afterwards; adoption accepts nothing else.
         let (intent_sha, spec_sha) = {
             use sha2::{Digest, Sha256};
             let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-            let intent_sha = hex(&Sha256::digest(params.intent.as_bytes()));
-            let mut specs: Vec<&ProposalSpecFileParam> = params.specs.iter().collect();
+            let intent_sha = hex(&Sha256::digest(candidate.intent.as_bytes()));
+            let mut specs: Vec<&ProposalSpecFileParam> = candidate.specs.iter().collect();
             specs.sort_by(|a, b| a.capability.cmp(&b.capability));
             let mut hasher = Sha256::new();
             for file in specs {
@@ -192,33 +344,9 @@ impl AgentGateway {
             }
             (intent_sha, hex(&hasher.finalize()))
         };
-        let events = conversations.list_events(params.session_id, 0, 500).await.map_err(Self::map_conversation_error)?;
-        let run = params.agent_run_id.to_string();
-        let action_of = |event: &metadata::ConversationEvent| event.payload.get("action").and_then(serde_json::Value::as_str).map(str::to_owned);
-        if let Some(existing) = events.iter().find(|event| event.client_event_id == params.client_event_id) {
-            let action = action_of(existing);
-            if matches!(action.as_deref(), Some("proposal_created") | Some("proposal_updated")) {
-                let text = |key: &str| existing.payload.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
-                return Ok(Json(SubmitProposalOutput {
-                    outcome: if action.as_deref() == Some("proposal_updated") { "updated".into() } else { "created".into() },
-                    attempt: 0,
-                    problems: Vec::new(),
-                    branch: text("branch"),
-                    commit: text("commit"),
-                    merge_request_id: text("merge_request_id").and_then(|v| v.parse().ok()),
-                }));
-            }
-            return Err(McpError::invalid_request("client_event_id was already used for another event", None));
-        }
-        let of_this_run = |event: &&metadata::ConversationEvent| event.kind == "provenance" && event.payload.get("agent_run_id").and_then(serde_json::Value::as_str) == Some(run.as_str());
-        if events.iter().filter(of_this_run).any(|event| matches!(action_of(event).as_deref(), Some("proposal_invalid" | "proposal_input_needed"))) {
-            return Err(McpError::invalid_request("this run already ended (proposal_invalid, or it asked for input); a new run must write the proposal", None));
-        }
-        let attempt = events.iter().filter(of_this_run).filter(|event| action_of(event).as_deref() == Some("proposal_attempt")).count() as i64 + 1;
-
         // Ids the platform stands behind, looked up before the synchronous check.
-        let specs: Vec<(&str, &str)> = params.specs.iter().map(|file| (file.capability.as_str(), file.content.as_str())).collect();
-        let everything = [params.intent.as_str(), params.proposal.as_str(), params.design.as_str(), params.tasks.as_str()].into_iter().chain(specs.iter().map(|(_, content)| *content)).collect::<Vec<_>>().join("\n");
+        let specs: Vec<(&str, &str)> = candidate.specs.iter().map(|file| (file.capability.as_str(), file.content.as_str())).collect();
+        let everything = [candidate.intent.as_str(), candidate.proposal.as_str(), candidate.design.as_str(), candidate.tasks.as_str()].into_iter().chain(specs.iter().map(|(_, content)| *content)).collect::<Vec<_>>().join("\n");
         let system_id = self
             .system_repositories
             .list_for_repo(repo_id)
@@ -246,7 +374,7 @@ impl AgentGateway {
             message_sequences: events.iter().filter(|event| event.kind == "message").map(|event| event.sequence).collect(),
             seen: seen_rows.into_iter().map(|(kind, reference)| format!("{kind}:{reference}")).collect(),
         };
-        let proposal_files = spec::ProposalFiles { intent: &params.intent, proposal: &params.proposal, design: &params.design, tasks: &params.tasks, specs: &specs };
+        let proposal_files = spec::ProposalFiles { intent: &candidate.intent, proposal: &candidate.proposal, design: &candidate.design, tasks: &candidate.tasks, specs: &specs };
         let mut problems = spec::check_proposal(&proposal_files, &|id| issued.contains(id));
         problems.extend(spec::check_sources(&proposal_files, &ledger));
 
@@ -291,15 +419,18 @@ impl AgentGateway {
         };
         if !problems.is_empty() {
             let listed: Vec<serde_json::Value> = problems.iter().map(|p| serde_json::json!({ "code": p.code, "subject": p.subject, "detail": p.detail })).collect();
+            let missing = missing_sources(&problems);
             record(
                 format!("propose:{run}:attempt:{attempt}"),
-                serde_json::json!({ "action": "proposal_attempt", "agent_run_id": run, "attempt": attempt, "problems": listed }),
+                serde_json::json!({ "action": "proposal_attempt", "agent_run_id": run, "attempt": attempt, "candidate_hash": candidate_hash, "candidate": candidate, "problems": listed, "missing_sources": missing }),
             )
             .await?;
             let out = |outcome: &str| SubmitProposalOutput {
                 outcome: outcome.to_owned(),
                 attempt,
                 problems: problems.iter().map(|p| ProposalProblemOutput { code: p.code.to_owned(), subject: p.subject.clone(), detail: p.detail.clone() }).collect(),
+                candidate_hash: Some(candidate_hash.clone()),
+                missing_sources: missing_sources(&problems),
                 branch: None,
                 commit: None,
                 merge_request_id: None,
@@ -326,11 +457,11 @@ impl AgentGateway {
         // revises) the draft MR.
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let trace = format!("\n\n## Трассировка\nsession: {}\nintent_version: {intent_sha}\nspec_version: {spec_sha}\nauthored: agent-authored\nagent_run: {run}\n", params.session_id);
-        files.push((format!("openspec/changes/{slug}/intent.md"), format!("{}{trace}", params.intent.trim_end()).into_bytes()));
-        files.push((format!("openspec/changes/{slug}/proposal.md"), params.proposal.clone().into_bytes()));
-        files.push((format!("openspec/changes/{slug}/design.md"), params.design.clone().into_bytes()));
-        files.push((format!("openspec/changes/{slug}/tasks.md"), params.tasks.clone().into_bytes()));
-        for file in &params.specs {
+        files.push((format!("openspec/changes/{slug}/intent.md"), format!("{}{trace}", candidate.intent.trim_end()).into_bytes()));
+        files.push((format!("openspec/changes/{slug}/proposal.md"), candidate.proposal.clone().into_bytes()));
+        files.push((format!("openspec/changes/{slug}/design.md"), candidate.design.clone().into_bytes()));
+        files.push((format!("openspec/changes/{slug}/tasks.md"), candidate.tasks.clone().into_bytes()));
+        for file in &candidate.specs {
             files.push((format!("openspec/changes/{slug}/specs/{}/spec.md", file.capability), file.content.clone().into_bytes()));
         }
         files.push((format!("openspec/changes/{slug}/scope.yaml"), change_scope_file(repo_id).into_bytes()));
@@ -384,7 +515,7 @@ impl AgentGateway {
         };
         let tree = self.git_backend.write_tree_with_files(repo_id, parent.clone(), &operations).await.map_err(|e| McpError::invalid_request(format!("failed to build the proposal tree: {e}"), None))?;
         let signature = git::Signature { name: claims.subject.clone(), email: format!("{}@platform.invalid", claims.subject) };
-        let message = if existing_merge_request_id.is_some() { format!("proposal revision: {}", params.title.trim()) } else { format!("proposal: {}", params.title.trim()) };
+        let message = if existing_merge_request_id.is_some() { format!("proposal revision: {title}") } else { format!("proposal: {title}") };
         let commit = self.git_backend.create_commit(repo_id, tree, std::slice::from_ref(&parent), signature, &message).await.map_err(|e| McpError::internal_error(format!("failed to create the proposal commit: {e}"), None))?;
         let ref_old = existing_tip.clone().unwrap_or_else(|| common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex"));
         self.git_backend.update_ref(repo_id, &branch_ref, ref_old, commit.clone()).await.map_err(|e| {
@@ -411,7 +542,7 @@ impl AgentGateway {
                         &claims,
                         kind,
                         "submit_proposal",
-                        OpenMergeRequestSpec { repo_id, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: params.title.trim(), description: &description, is_draft: true },
+                        OpenMergeRequestSpec { repo_id, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: &title, description: &description, is_draft: true },
                         meta,
                     )
                     .await?;
@@ -468,6 +599,7 @@ impl AgentGateway {
             params.client_event_id.clone(),
             serde_json::json!({
                 "action": action, "authored": "agent-authored", "agent_run_id": run, "session_id": params.session_id,
+                "attempt": attempt,
                 "branch": branch, "commit": commit.to_string(), "merge_request_id": mr_id, "intent_sha": intent_sha, "spec_sha": spec_sha,
                 "artifact_paths": files.iter().map(|(path, _)| path).collect::<Vec<_>>(),
                 "sources": ledger.seen.iter().collect::<Vec<_>>(),
@@ -475,7 +607,7 @@ impl AgentGateway {
         )
         .await?;
         let outcome = if existing_merge_request_id.is_some() { "updated" } else { "created" };
-        Ok(Json(SubmitProposalOutput { outcome: outcome.into(), attempt, problems: Vec::new(), branch: Some(branch), commit: Some(commit.to_string()), merge_request_id: Some(mr_id) }))
+        Ok(Json(SubmitProposalOutput { outcome: outcome.into(), attempt, problems: Vec::new(), candidate_hash: None, missing_sources: Vec::new(), branch: Some(branch), commit: Some(commit.to_string()), merge_request_id: Some(mr_id) }))
     }
 
     pub(crate) async fn request_proposal_input_impl(&self, params: RequestProposalInputParams, parts: http::request::Parts) -> Result<Json<RequestProposalInputOutput>, McpError> {

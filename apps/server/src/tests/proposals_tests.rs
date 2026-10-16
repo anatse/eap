@@ -30,6 +30,21 @@ use super::*;
         mcp_call_tool(&fixture.app, &session_id, Some(&fixture.grant), tool, arguments).await
     }
 
+    async fn actual_gateway_tools_list(fixture: &ProposalFixture) -> serde_json::Value {
+        let session_id = mcp_initialize(&fixture.app).await;
+        let response = fixture.app.clone().oneshot(Request::post("/mcp")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", session_id)
+            .body(Body::from(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let line = text.lines().filter_map(|line| line.strip_prefix("data: ")).rfind(|line| !line.is_empty()).unwrap();
+        serde_json::from_str(line).unwrap()
+    }
+
     #[tokio::test]
     async fn a_proposal_provider_failure_keeps_its_task_for_one_delayed_retry() {
         let fixture = with_a_run_carrying_the_proposal_request(proposal_fixture(true).await).await;
@@ -352,6 +367,129 @@ use super::*;
         let second = output(&submit(&fixture, "attempt-2", a_real_proposal(&fixture.ids)).await);
         assert_eq!(second["outcome"], "created", "{second}");
         assert_eq!(proposal_merge_requests(&fixture).await, 1);
+    }
+
+    #[tokio::test]
+    async fn proposal_repair_applies_a_bounded_patch_to_the_durable_candidate_and_retries_idempotently() {
+        let fixture = proposal_fixture(true).await;
+        // Five contending requests fill the test pool; a lock waiter must release its slot.
+        the_run_reads_seed_txt(&fixture).await;
+        let mut candidate = a_real_proposal(&fixture.ids);
+        candidate["tasks"] = serde_json::json!(candidate["tasks"].as_str().unwrap().replace(&fixture.ids[0], "REQ-TST-777"));
+        let first = output(&submit(&fixture, "proposal-repair-first", candidate.clone()).await);
+        assert_eq!(first["outcome"], "repair", "{first}");
+        let candidate_hash = first["candidate_hash"].as_str().expect("repair response pins the candidate").to_owned();
+        assert!(first["problems"].as_array().unwrap().iter().any(|problem| problem["code"] == "task_unknown_requirement_ref"), "{first}");
+        let stale = call_as_run(&fixture, "submit_proposal", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "agent_run_id": fixture.run_id,
+            "client_event_id": "proposal-repair-stale",
+            "repair": { "expected_candidate_hash": "stale-candidate-hash", "patches": [] }
+        })).await;
+        assert!(stale["error"].is_object() || stale["result"]["isError"] == serde_json::json!(true), "a stale hash is rejected without consuming the repair attempt: {stale}");
+
+        let repair = serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(),
+            "session_id": fixture.session_id,
+            "agent_run_id": fixture.run_id,
+            "client_event_id": "proposal-repair-second",
+            "repair": {
+                "expected_candidate_hash": candidate_hash,
+                "patches": [{
+                    "path": "tasks",
+                    "expected_text": "REQ-TST-777",
+                    "replacement_text": fixture.ids[0],
+                }]
+            }
+        });
+        let responses = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (first, second, third, fourth, fifth) = tokio::join!(
+                call_as_run(&fixture, "submit_proposal", repair.clone()),
+                call_as_run(&fixture, "submit_proposal", repair.clone()),
+                call_as_run(&fixture, "submit_proposal", repair.clone()),
+                call_as_run(&fixture, "submit_proposal", repair.clone()),
+                call_as_run(&fixture, "submit_proposal", repair.clone()),
+            );
+            [first, second, third, fourth, fifth]
+        }).await.expect("same-session contention must finish without pool starvation");
+        let created = |response: &serde_json::Value| response["result"]["structuredContent"]["outcome"] == "created";
+        let publication = responses.iter().find(|response| created(response)).expect("one same-key repair must publish");
+        let first_publication = output(publication);
+        for response in &responses {
+            if response["error"].is_object() || response["result"]["isError"] == serde_json::json!(true) {
+                assert!(error_text(response).contains("another proposal submission is in progress"), "contenders receive only the retryable busy error: {response}");
+            } else {
+                assert_eq!(output(response)["commit"], first_publication["commit"], "same-key calls resolve to the same publication");
+            }
+        }
+        let second = first_publication;
+        assert_eq!(second["outcome"], "created", "{second}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 1, "repair uses the one publication for this slug");
+        let branch = second["branch"].as_str().unwrap();
+        let tip = fixture.git_backend.list_refs(fixture.repo_id).await.unwrap().into_iter().find(|reference| reference.name == format!("refs/heads/{branch}")).unwrap().target;
+        let design = fixture.git_backend.read_blob_at_path(fixture.repo_id, tip, "openspec/changes/show-model/design.md").await.unwrap().unwrap();
+        assert_eq!(String::from_utf8(design).unwrap(), candidate["design"].as_str().unwrap(), "a tasks patch preserves an unrelated candidate file");
+
+        let retry = output(&call_as_run(&fixture, "submit_proposal", repair.clone()).await);
+        assert_eq!(retry["commit"], second["commit"], "a lost response retry returns the same publication");
+        assert_eq!(retry["merge_request_id"], second["merge_request_id"]);
+        assert_eq!(proposal_merge_requests(&fixture).await, 1);
+
+        let after_publication = call_as_run(&fixture, "submit_proposal", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "agent_run_id": fixture.run_id,
+            "client_event_id": "proposal-repair-after-publication",
+            "repair": { "expected_candidate_hash": candidate_hash, "patches": [] }
+        })).await;
+        assert!(after_publication["error"].is_object() || after_publication["result"]["isError"] == serde_json::json!(true), "a published candidate is consumed: {after_publication}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 1, "a fresh repair identity cannot revise or duplicate a published proposal");
+
+        let session_id = mcp_initialize(&fixture.app).await;
+        let other_run = mcp_call_tool(&fixture.app, &session_id, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test"
+        })).await;
+        let other_run = &other_run["result"]["structuredContent"];
+        let other_run_id = other_run["id"].as_str().unwrap();
+        let other_grant = format!("Bearer {}", other_run["grant_token"].as_str().unwrap());
+        let mut cross_run_replay = repair.clone();
+        cross_run_replay["agent_run_id"] = serde_json::json!(other_run_id);
+        let cross_run_replay = mcp_call_tool(&fixture.app, &session_id, Some(&other_grant), "submit_proposal", cross_run_replay).await;
+        assert!(cross_run_replay["error"].is_object() || cross_run_replay["result"]["isError"] == serde_json::json!(true), "another run cannot adopt an existing idempotency key: {cross_run_replay}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 1);
+    }
+
+    #[tokio::test]
+    async fn proposal_repair_schema_is_present_on_the_actual_gateway_tools_list() {
+        let fixture = proposal_fixture(true).await;
+        let listed = actual_gateway_tools_list(&fixture).await;
+        let tool = listed["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "submit_proposal").unwrap();
+        let schema = &tool["inputSchema"];
+        let repair_schema = &schema["properties"]["repair"];
+        let repair_ref = repair_schema["$ref"].as_str().or_else(|| repair_schema["anyOf"][0]["$ref"].as_str()).expect("the actual gateway lists the repair input").rsplit('/').next().unwrap();
+        let repair = &schema["$defs"][repair_ref];
+        assert!(repair["properties"]["expected_candidate_hash"].is_object() && repair["properties"]["patches"].is_object(), "the actual schema describes compare-and-swap patches: {repair}");
+        let required = schema["required"].as_array().unwrap();
+        for full_candidate_field in ["slug", "title", "intent", "proposal", "design", "tasks", "specs"] {
+            assert!(!required.iter().any(|value| value == full_candidate_field), "repair does not require resending {full_candidate_field}: {required:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proposal_repair_requires_reading_missing_sources_and_reports_unknown_pins() {
+        let fixture = proposal_fixture(true).await;
+        let first = output(&submit(&fixture, "proposal-repair-unread", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(first["outcome"], "repair", "{first}");
+        assert!(first["missing_sources"].as_array().is_some_and(|sources| sources.iter().any(|source|
+            source["kind"] == "file" && source["reference"] == "seed.txt" && source["source_sha"].is_null() && source["range"].is_null()
+        )), "legacy source ledger has no immutable pin or range: {first}");
+
+        let candidate_hash = first["candidate_hash"].as_str().expect("repair response pins the candidate");
+        let still_unread = output(&call_as_run(&fixture, "submit_proposal", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "agent_run_id": fixture.run_id,
+            "client_event_id": "proposal-repair-still-unread",
+            "repair": { "expected_candidate_hash": candidate_hash, "patches": [] }
+        })).await);
+        assert_eq!(still_unread["outcome"], "proposal_invalid", "a patch cannot bypass the source ledger: {still_unread}");
+        assert!(still_unread["problems"].as_array().unwrap().iter().any(|problem| problem["code"] == "source_not_seen"));
+        assert_eq!(proposal_merge_requests(&fixture).await, 0);
     }
 
     #[tokio::test]

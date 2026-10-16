@@ -135,6 +135,8 @@ Coding/explore/propose/advisor MUST учитывать final prompt, tools schem
 - **WHEN** proposal validation возвращает source_not_seen или локальную ошибку для текущего candidate
 - **THEN** ответ локализует проблему и missing source по immutable path/SHA/range, когда он известен; worker читает необходимое и отправляет bounded patch/section update с expected candidate hash
 - **AND** existing service проверяет весь восстановленный candidate и source ledger, сохраняет непричастные разделы и прежний MR/slug, отказывает stale base и находит прежний результат после lost response без новой publication
+<!-- acceptance: required -->
+<!-- verify: context=ci/managed-proposal-repair; command=cargo test --locked -p server tests::proposals_tests::proposal_repair_ -- --nocapture -->
 
 #### Scenario: Экономия сравнивается по принятому результату
 - **WHEN** выбираются defaults tools/masking/summary/cache для managed roles
