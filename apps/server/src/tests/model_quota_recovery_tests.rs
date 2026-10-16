@@ -75,3 +75,68 @@ use super::model_quota_workers_tests::{quota_fixture, seed_deployment, seed_run}
         model.release_first.notify_one();
         Ok(())
     }
+
+    /// R6, decision 5 of the design: the complete receipt of a request left unknown resolves that same record -- same row, same time, same
+    /// outcome, and the breaker is not told a second time. A receipt that contradicts what was already known is refused, and after the
+    /// run has ended no receipt is taken at all.
+    #[tokio::test]
+    async fn a_late_complete_receipt_resolves_the_unknown_request_in_place()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo_root = tempfile::tempdir()?;
+        let quota = quota_fixture(repo_root.path(), "127.0.0.1:0".parse()?).await;
+        let pool = quota.state.db_pool.clone();
+        let deployment = quota.state.model_catalog.create(
+            quota.org_id.as_uuid(), metadata::CatalogKind::Deployment, "quota-late",
+            &serde_json::json!({
+                "provider": quota.provider_slug, "model_id":"test-model", "compatibility_profile":"openai-chat-completions-v1",
+                "capabilities":[], "max_concurrency":4, "enabled":true,
+                "token_limit": 1000, "token_window_seconds":3600, "max_output_tokens":60,
+                "provider_circuit_breaker": {"failure_threshold": 5, "cooldown_seconds": 300}
+            }),
+            "test-admin",
+        ).await?.id;
+        let (run_id, repo_id, token) = seed_run(&quota, deployment, "quota-late", "quota-late-agent", None).await;
+        let runs = quota.state.agent_runs.clone();
+        let admit = |key: &str| metadata::NewDeploymentTokenUsageAdmission {
+            deployment_catalog_entity_id: deployment, repo_id, agent_run_id: run_id, subject: "quota-late-agent".into(),
+            request_key: key.into(), origin: "explore".into(), estimated_input_tokens: 40, max_output_tokens: Some(60),
+        };
+        let receipt = |key: &str, input, output, outcome: &str| metadata::NewDeploymentTokenUsageEvent {
+            deployment_catalog_entity_id: deployment, repo_id, agent_run_id: run_id, subject: "quota-late-agent".into(),
+            request_key: key.into(), origin: "explore".into(), input_tokens: input, output_tokens: output, request_outcome: outcome.into(),
+        };
+        let failures = || async { sqlx::query_scalar::<_, i32>("SELECT consecutive_failures FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1").bind(deployment).fetch_one(&pool).await };
+        runs.admit_deployment_usage_request(admit("late:1"), Some(1000), Some(3600)).await?.expect("admitted");
+        let (unknown, _) = runs.record_deployment_usage(receipt("late:1", Some(40), None, "transient_failure")).await?;
+        assert!(unknown.is_unknown, "an incomplete receipt leaves the request unknown");
+        assert_eq!(failures().await?, 1, "the unknown result counted once in the breaker's series");
+        assert!(runs.admit_deployment_usage_request(admit("late:2"), Some(1000), Some(3600)).await?.is_none(), "an unknown request closes the deployment");
+
+        let contradicting = runs.record_deployment_usage(receipt("late:1", Some(41), Some(25), "success")).await;
+        assert!(matches!(contradicting, Err(common::Error::Conflict(_))), "a receipt that contradicts the known part is refused: {contradicting:?}");
+
+        let (resolved, created) = runs.record_deployment_usage(receipt("late:1", Some(40), Some(25), "success")).await
+            .map_err(|error| format!("the complete receipt of the unknown request must be accepted: {error:?}"))?;
+        assert!(!created && !resolved.is_unknown, "{resolved:?}");
+        assert_eq!((resolved.id, resolved.input_tokens, resolved.output_tokens), (unknown.id, Some(40), Some(25)));
+        assert_eq!(resolved.server_recorded_at, unknown.server_recorded_at, "the original time of the unknown result does not move");
+        assert_eq!(resolved.request_outcome, "transient_failure", "the outcome the unknown result was counted under stays");
+        assert_eq!(failures().await?, 1, "the breaker is not told a second time");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1")
+            .bind(deployment).fetch_one(&pool).await?;
+        assert_eq!(rows, 1, "no second event");
+        let (repeat, created) = runs.record_deployment_usage(receipt("late:1", Some(40), Some(25), "success")).await?;
+        assert!(!created && repeat.id == unknown.id, "a repeated late receipt is idempotent");
+        assert!(runs.admit_deployment_usage_request(admit("late:2"), Some(1000), Some(3600)).await?.is_some(), "the deployment opens again");
+
+        // The run ends: its grant is revoked and no receipt is taken any more.
+        let app = build_app(quota.state.clone());
+        let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let (status, _) = post_json_as(&app, Some(&basic), &format!("/repos/{}/agent-runs/{run_id}/transition", repo_id.as_uuid()),
+            serde_json::json!({"status":"failed","summary":"ended","outcome":"failed"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = post_json_as(&app, Some(&basic), &format!("/repos/{}/agent-runs/{run_id}/usage", repo_id.as_uuid()),
+            serde_json::json!({"request_key":"late:2","origin":"explore","input_tokens":40,"output_tokens":3,"request_outcome":"success"})).await;
+        assert!(status.is_client_error(), "a receipt after the run ended is refused: {status}");
+        Ok(())
+    }

@@ -831,8 +831,23 @@ impl AgentRunRepository for PostgresAgentRunRepository {
                     .bind(updated.0).fetch_one(&mut *tx).await.map_err(|error| Error::Other(error.to_string()))?;
                 apply_breaker_outcome(&mut tx, event.deployment_catalog_entity_id, event.agent_run_id, &event.request_key, admitted_generation, &event.request_outcome).await?;
                 (updated, false)
-            } else if row.6 == event.input_tokens && row.7 == event.output_tokens && row.8 == unknown && row.13 == event.request_outcome {
+            } else if row.6 == event.input_tokens && row.7 == event.output_tokens && row.8 == unknown
+                // A resolved record keeps the outcome its unknown result was counted under, so the repeat of the late receipt that resolved it
+                // (a lost acknowledgement) says `success` over a record that does not.
+                && (row.13 == event.request_outcome || (event.request_outcome == "success" && row.13 != "success"))
+            {
                 (row, false)
+            } else if row.9 == "unknown" && !unknown
+                && row.6.is_none_or(|input| Some(input) == event.input_tokens) && row.7.is_none_or(|output| Some(output) == event.output_tokens)
+            {
+                // R6: the complete receipt of a request that was left unknown resolves that same record. Its time, its outcome and the
+                // breaker are not touched: the unknown result already counted once, in the window and in the series.
+                let resolved: UsageRow = sqlx::query_as(
+                    "UPDATE deployment_token_usage_event SET input_tokens = $2, output_tokens = $3, is_unknown = FALSE, request_state = 'known' \
+                     WHERE id = $1 RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at",
+                ).bind(row.0).bind(event.input_tokens).bind(event.output_tokens)
+                    .fetch_one(&mut *tx).await.map_err(|error| Error::Other(format!("failed to resolve an unknown model request: {error}")))?;
+                (resolved, false)
             } else {
                 return Err(Error::Conflict("request_key was already recorded with a different payload".into()));
             }
