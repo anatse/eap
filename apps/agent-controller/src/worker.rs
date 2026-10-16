@@ -6433,17 +6433,17 @@ mod tests {
 
         assert!(masked > 0 && freed > 0);
         assert_eq!(messages[0], before[0], "current task is preserved");
-        assert_eq!(messages[5], before[5], "latest error stays complete");
-        assert_eq!(messages[7], before[7], "pinned source stays complete");
-        assert_eq!(messages[3], before[3], "write result stays complete");
-        assert_eq!(messages[11], before[11], "working-agreement result stays complete");
+        assert_eq!(messages[6], before[6], "latest error stays complete");
+        assert_eq!(messages[8], before[8], "pinned source stays complete");
+        assert_eq!(messages[4], before[4], "write result stays complete");
+        assert_eq!(messages[22], before[22], "working-agreement result stays complete");
         let pointer: Value = serde_json::from_str(messages[2]["content"].as_str().unwrap()).unwrap();
         assert_eq!(pointer["observation_masked"], true);
         assert_eq!(pointer["tool_call_id"], "c0");
         assert_eq!(pointer["original_source"]["run_id"], "run-1");
         assert_eq!(pointer["original_source"]["journal_kind"], "tool_call");
         assert_eq!(pointer["original_source"]["call_id"], "c0");
-        for n in 6..messages.len() { assert_eq!(messages[n], before[n], "the recent complete turns remain whole"); }
+        for n in 13..messages.len() { assert_eq!(messages[n], before[n], "the recent complete turns remain whole"); }
     }
 
     /// Through the real tool loop: a model that keeps reading a big file never sends a request larger than the
