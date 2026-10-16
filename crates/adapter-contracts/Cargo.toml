@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 async-stream = "0.3"
 async-trait = "0.1"
+bytes = "1"
 common = { workspace = true }
 futures-core = "0.3"
 futures-util = "0.3"
