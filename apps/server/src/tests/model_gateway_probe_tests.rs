@@ -88,6 +88,7 @@ async fn world(repo_root: &std::path::Path) -> World {
         secrets: inner_store.clone(),
         ledger: state.model_ledger.clone(),
         service_token: Some(SERVICE_TOKEN.to_owned()),
+        shadow_reconcile_wait: Duration::from_secs(1),
     });
     let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gateway_url = format!("http://127.0.0.1:{}", gateway_listener.local_addr().unwrap().port());

@@ -7,6 +7,10 @@
 //! admitted by `model-core`, the code the platform server answers from (task 3.2): a durable record of the request and an atomic reservation of
 //! its tokens. When the answer has ended, what it took replaces the reservation (task 3.3).
 //!
+//! A run is pinned to `shadow` or `enforce` when it is created (REQ-MGW-008). In `enforce` the gateway admits and settles every call as above. In
+//! `shadow` the worker still admits and reports on its own and the ledger stays the worker's: the gateway passes the call on, writes what the
+//! stream carried into `model_gateway_usage_observation`, and compares it with the worker's report when that arrives.
+//!
 //! The control plane asks the model through the gateway too (task 3.5, REQ-MGW-009): its model verifications and probes belong to no run, so they
 //! come with the service token of the control plane and name the operation that makes them. They are admitted against the same quota in the
 //! diagnostic ledger of the deployment, and the control plane never holds or reads the provider's key.
@@ -42,6 +46,8 @@ pub struct GatewayState {
     pub ledger: Arc<dyn ModelLedger>,
     /// The secret the control plane presents for its diagnostics (`APP_GATEWAY_SERVICE_TOKEN`). Without it the diagnostic routes refuse everyone.
     pub service_token: Option<String>,
+    /// How long a shadow call waits for the worker's report to compare it with (`APP_GATEWAY_SHADOW_RECONCILE_SECONDS`, 20 s by default).
+    pub shadow_reconcile_wait: std::time::Duration,
 }
 
 /// How long a provider may stay silent before its answer is given up, when the deployment names no time (the worker's default).
@@ -103,8 +109,9 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
-/// `agent_run` columns the gateway decides on: status, owner, repository, the run's deployment and the pinned advisor deployment.
-type RunRow = (String, String, Uuid, Option<Uuid>, Option<Uuid>);
+/// `agent_run` columns the gateway decides on: status, owner, repository, the run's deployment, the pinned advisor deployment and the mode the run
+/// was pinned to.
+type RunRow = (String, String, Uuid, Option<Uuid>, Option<Uuid>, String);
 
 /// The identity of one model request, which the caller names in headers: the key that makes a repeat recognizable and the origin that says
 /// which role of the run is asking (the ledger checks the origin against the deployment of the path).
@@ -119,9 +126,9 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
     let Some(run_id) = grant.scope.agent_run_id else { return refuse_grant() };
 
     let run: Result<Option<RunRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT status, subject, repo_id, deployment_catalog_entity_id, advisor_deployment_catalog_entity_id FROM agent_run WHERE id = $1",
+        "SELECT status, subject, repo_id, deployment_catalog_entity_id, advisor_deployment_catalog_entity_id, gateway_mode FROM agent_run WHERE id = $1",
     ).bind(run_id).fetch_optional(&state.pool).await;
-    let (status, subject, repo_id, own_deployment, advisor_deployment) = match run {
+    let (status, subject, repo_id, own_deployment, advisor_deployment, gateway_mode) = match run {
         Ok(Some(row)) => row,
         Ok(None) => return refuse_grant(),
         Err(error) => {
@@ -144,6 +151,28 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
         Ok(adapter) => adapter,
         Err(response) => return response,
     };
+
+    // REQ-MGW-008: a run pinned to `shadow` is admitted and reported by its worker, as before the gateway. The gateway does not admit it, does
+    // not reserve for it and does not write its ledger (a second admission of the worker's request key would be refused as a repeat); it passes the
+    // call on and watches the stream.
+    if gateway_mode == "shadow" {
+        let body = output_cap::OutputCapParameter::from_body(&deployment.body).apply(body);
+        let call = accounting::ShadowCall {
+            pool: state.pool.clone(),
+            deployment_id,
+            run_id,
+            request_key: headers.get("x-request-key").and_then(|value| value.to_str().ok()).map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned),
+            wait: state.shadow_reconcile_wait,
+        };
+        return match adapter.stream_raw(body, CancellationToken::new()).await {
+            Ok(upstream) => stream_and_settle(state.ledger.clone(), upstream, accounting::Settlement::Shadow(call)),
+            Err(error) => {
+                tracing::warn!(%error, %deployment_id, "the provider could not be reached");
+                accounting::Settlement::Shadow(call).settle(state.ledger.as_ref(), "transient_failure", None, None).await;
+                refuse(StatusCode::BAD_GATEWAY, "provider_unreachable")
+            }
+        };
+    }
 
     // REQ-MGW-004: everything that can refuse without a side effect has been checked, so what is admitted is sent. The request is recorded and
     // its tokens reserved in one decision, the one the server's admit gives; a refusal has the server's status and code and nothing is sent.
@@ -218,9 +247,14 @@ fn stream_and_settle(ledger: Arc<dyn ModelLedger>, upstream: adapter_contracts::
             ending = accounting::Ending::Finished(scanner.usage());
         }
         let (outcome, input, output) = accounting::settlement(status, ending);
-        // The client's stream ends only after this write, so a client that has read the whole answer finds it settled.
-        settlement.settle(ledger.as_ref(), outcome, input, output).await;
-        drop(sender);
+        if settlement.lets_the_client_go_first() {
+            drop(sender);
+            settlement.settle(ledger.as_ref(), outcome, input, output).await;
+        } else {
+            // The client's stream ends only after this write, so a client that has read the whole answer finds it settled.
+            settlement.settle(ledger.as_ref(), outcome, input, output).await;
+            drop(sender);
+        }
     });
     let stream = futures_util::stream::unfold(receiver, |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) });
     match response.body(Body::from_stream(stream)) {

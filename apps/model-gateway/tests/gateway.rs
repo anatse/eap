@@ -138,7 +138,7 @@ async fn stand_with(ledger: Option<Arc<dyn model_core::ModelLedger>>, service_to
         Arc::new(secrets::NoopAuditSink),
     ));
     let catalog: Arc<dyn ModelCatalogRepository> = Arc::new(PostgresModelCatalogRepository::new(pool.clone()));
-    let state = Arc::new(GatewayState { pool: pool.clone(), catalog: catalog.clone(), secrets: store.clone(), ledger: ledger.unwrap_or_else(|| Arc::new(model_core::PostgresModelLedger::new(pool.clone()))), service_token });
+    let state = Arc::new(GatewayState { pool: pool.clone(), catalog: catalog.clone(), secrets: store.clone(), ledger: ledger.unwrap_or_else(|| Arc::new(model_core::PostgresModelLedger::new(pool.clone()))), service_token, shadow_reconcile_wait: Duration::from_secs(2) });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gateway = format!("http://{}", listener.local_addr().unwrap());
     let app = router(state);
@@ -203,13 +203,23 @@ async fn deployment_with(stand: &Stand, org: Uuid, base_url: &str, key: Key, set
 
 struct Run {
     id: Uuid,
+    repo_id: Uuid,
     subject: String,
     grant_id: Uuid,
     token: String,
 }
 
-/// An active run of `deployment` and the grant the controller would give its worker.
+/// An active run of `deployment` that the gateway admits and settles itself (`enforce`), and the grant the controller would give its worker.
 async fn run(stand: &Stand, deployment: &Deployment) -> Run {
+    run_in_mode(stand, deployment, "enforce").await
+}
+
+/// A run pinned to `shadow`: its worker admits and reports on its own, and the gateway only watches.
+async fn shadow_run(stand: &Stand, deployment: &Deployment) -> Run {
+    run_in_mode(stand, deployment, "shadow").await
+}
+
+async fn run_in_mode(stand: &Stand, deployment: &Deployment, mode: &str) -> Run {
     let repo = Uuid::new_v4();
     sqlx::query("INSERT INTO repository (id, path, disk_path, org_id) VALUES ($1, $2, $3, $4)")
         .bind(repo).bind(format!("gateway-{repo}")).bind(format!("/tmp/gateway-{repo}")).bind(deployment.org).execute(&stand.pool).await.unwrap();
@@ -221,8 +231,10 @@ async fn run(stand: &Stand, deployment: &Deployment) -> Run {
         deployment_id: Some("deployment".into()), deployment_catalog_entity_id: Some(deployment.id), deployment_version: Some(1),
         model_secret_store: Some("platform".into()), model_secret_name: Some("key".into()), model_secret_version: Some(1),
     }).await.unwrap();
+    // A run takes its mode from the deployment when it is created; the tests say which mode they mean.
+    sqlx::query("UPDATE agent_run SET gateway_mode = $2 WHERE id = $1").bind(id).bind(mode).execute(&stand.pool).await.unwrap();
     let grant = auth::pat::create_agent_scoped_for_run(&stand.pool, &subject, "gateway test grant", None, auth::pat::AgentScope::default(), id).await.unwrap();
-    Run { id, subject, grant_id: grant.id, token: grant.token }
+    Run { id, repo_id: repo, subject, grant_id: grant.id, token: grant.token }
 }
 
 /// A call with a request key of its own, as the worker will send one, from the origin of the run's own deployment.
@@ -907,7 +919,7 @@ async fn replica(stand: &Stand, pool: PgPool) -> Stand {
     let catalog: Arc<dyn ModelCatalogRepository> = Arc::new(PostgresModelCatalogRepository::new(pool.clone()));
     let state = Arc::new(GatewayState {
         pool: pool.clone(), catalog: catalog.clone(), secrets: stand.store.clone(),
-        ledger: Arc::new(model_core::PostgresModelLedger::new(pool.clone())), service_token: Some(SERVICE_TOKEN.to_owned()),
+        ledger: Arc::new(model_core::PostgresModelLedger::new(pool.clone())), service_token: Some(SERVICE_TOKEN.to_owned()), shadow_reconcile_wait: Duration::from_secs(2),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gateway = format!("http://{}", listener.local_addr().unwrap());
@@ -1085,4 +1097,146 @@ async fn a_key_reference_without_a_pinned_version_means_the_current_version() {
     assert_eq!(stale.status(), 409);
     assert!(stale.text().await.unwrap().contains("key_missing"));
     assert_eq!(provider.hits.load(Ordering::SeqCst), 1, "the stale reference reached no provider");
+}
+
+/// What the gateway wrote down about the call of `key` of a shadow run once it compared it (or gave up): (comparison, observed input, observed
+/// output, worker input, worker output, gateway outcome).
+type Observed = (String, Option<i64>, Option<i64>, Option<i64>, Option<i64>, String);
+
+async fn observation(stand: &Stand, run: &Run, key: &str) -> Observed {
+    for _ in 0..150 {
+        let row: Option<Observed> = sqlx::query_as("SELECT comparison, observed_input_tokens, observed_output_tokens, worker_input_tokens, worker_output_tokens, gateway_outcome FROM model_gateway_usage_observation WHERE agent_run_id = $1 AND request_key = $2")
+            .bind(run.id).bind(key).fetch_optional(&stand.pool).await.unwrap();
+        if let Some(row) = row.filter(|row| row.0 != "pending") {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the shadow call {key} was never compared");
+}
+
+/// What a worker of the old kind does before it calls the model: admit the request to the ledger under its key.
+async fn worker_admits(stand: &Stand, deployment: &Deployment, run: &Run, key: &str) {
+    let ledger = model_core::PostgresModelLedger::new(stand.pool.clone());
+    use model_core::ModelLedger;
+    ledger.admit_deployment_usage_request(model_core::NewDeploymentTokenUsageAdmission {
+        deployment_catalog_entity_id: deployment.id, repo_id: common::RepoId::new(run.repo_id), agent_run_id: run.id, subject: run.subject.clone(),
+        request_key: key.to_owned(), origin: "explore".into(), estimated_input_tokens: 10, max_output_tokens: None,
+    }, None, None).await.unwrap().expect("the worker's request is admitted");
+}
+
+/// ... and after the answer: report what it took.
+async fn worker_reports(stand: &Stand, deployment: &Deployment, run: &Run, key: &str, input: i64, output: i64) {
+    use model_core::ModelLedger;
+    model_core::PostgresModelLedger::new(stand.pool.clone()).record_deployment_usage(model_core::NewDeploymentTokenUsageEvent {
+        deployment_catalog_entity_id: deployment.id, repo_id: common::RepoId::new(run.repo_id), agent_run_id: run.id, subject: run.subject.clone(),
+        request_key: key.to_owned(), origin: "explore".into(), input_tokens: Some(input), output_tokens: Some(output), request_outcome: "success".into(),
+    }).await.unwrap();
+}
+
+/// REQ-MGW-008: a call of a run in shadow mode is passed on and watched, not admitted: no reservation, no refusal for a request the quota could
+/// not take, no 409 for a request key the worker's own admission already holds, no headers needed; the ledger is not written.
+#[tokio::test]
+async fn a_shadow_call_is_passed_on_without_admission_and_the_ledger_is_left_to_the_worker() {
+    let stand = stand().await;
+    let provider = provider_scripted(false, 200, USAGE_TAIL, false).await;
+    let org = org(&stand.pool).await;
+    // A quota that holds no request of this size: an enforced call would be refused with 422.
+    let deployment = quota_deployment(&stand, org, &provider.url, MAX_OUTPUT, serde_json::json!({})).await;
+    let run = shadow_run(&stand, &deployment).await;
+
+    for identity in [None, Some(("same-key", "explore")), Some(("same-key", "explore"))] {
+        let response = call_with(&stand, deployment.id, &run.token, identity, REQUEST_BODY).await;
+        assert_eq!(response.status(), 200);
+        read_to_end(response).await.unwrap();
+    }
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 3, "every call reached the provider");
+    assert!(ledger_rows(&stand, deployment.id).await.is_empty(), "the gateway wrote nothing into the ledger");
+    assert!(diagnostic_rows(&stand, deployment.id).await.is_empty());
+    let observed: i64 = sqlx::query_scalar("SELECT count(*) FROM model_gateway_usage_observation WHERE agent_run_id = $1").bind(run.id).fetch_one(&stand.pool).await.unwrap();
+    assert_eq!(observed, 2, "a call without a key and the first call of the repeated key are written down; the repeat is not a second observation");
+    let uncomparable: String = sqlx::query_scalar("SELECT comparison FROM model_gateway_usage_observation WHERE agent_run_id = $1 AND request_key IS NULL").bind(run.id).fetch_one(&stand.pool).await.unwrap();
+    assert_eq!(uncomparable, "not_comparable");
+}
+
+/// REQ-MGW-008: the worker admits and reports, the gateway writes down what the stream carried and says whether the two agree. The ledger holds
+/// the call exactly once, as the worker wrote it.
+#[tokio::test]
+async fn the_gateway_compares_what_it_saw_with_what_the_worker_reported() {
+    let stand = stand().await;
+    let provider = provider_scripted(false, 200, USAGE_TAIL, false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = shadow_run(&stand, &deployment).await;
+
+    worker_admits(&stand, &deployment, &run, "agrees").await;
+    let response = call_with(&stand, deployment.id, &run.token, Some(("agrees", "explore")), REQUEST_BODY).await;
+    assert_eq!(response.status(), 200);
+    read_to_end(response).await.unwrap();
+    worker_reports(&stand, &deployment, &run, "agrees", 40, 7).await;
+    assert_eq!(observation(&stand, &run, "agrees").await, ("match".to_owned(), Some(40), Some(7), Some(40), Some(7), "success".to_owned()));
+
+    worker_admits(&stand, &deployment, &run, "differs").await;
+    let response = call_with(&stand, deployment.id, &run.token, Some(("differs", "explore")), REQUEST_BODY).await;
+    read_to_end(response).await.unwrap();
+    worker_reports(&stand, &deployment, &run, "differs", 41, 7).await;
+    assert_eq!(observation(&stand, &run, "differs").await, ("mismatch".to_owned(), Some(40), Some(7), Some(41), Some(7), "success".to_owned()), "both counts are kept");
+
+    let rows = ledger_rows(&stand, deployment.id).await;
+    assert_eq!(rows.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(), ["agrees", "differs"], "each call is in the ledger once, the worker's");
+}
+
+/// REQ-MGW-008: a worker that never reports is named, not waited for forever, and the client is not kept waiting for the comparison.
+#[tokio::test]
+async fn a_worker_that_does_not_report_is_named_and_the_client_does_not_wait_for_it() {
+    let stand = stand().await;
+    let provider = provider_scripted(false, 200, USAGE_TAIL, false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = shadow_run(&stand, &deployment).await;
+
+    worker_admits(&stand, &deployment, &run, "silent").await;
+    let response = call_with(&stand, deployment.id, &run.token, Some(("silent", "explore")), REQUEST_BODY).await;
+    read_to_end(response).await.unwrap();
+    // The client has its whole answer while the gateway is still waiting for the worker (it waits two seconds in these tests): the comparison is
+    // not there yet. Ordering, not a stopwatch, so a loaded machine does not turn it red.
+    let at_the_end_of_the_answer: Option<String> = sqlx::query_scalar("SELECT comparison FROM model_gateway_usage_observation WHERE agent_run_id = $1 AND request_key = 'silent'")
+        .bind(run.id).fetch_optional(&stand.pool).await.unwrap();
+    assert!(matches!(at_the_end_of_the_answer.as_deref(), None | Some("pending")), "the client waited for the comparison: {at_the_end_of_the_answer:?}");
+    assert_eq!(observation(&stand, &run, "silent").await, ("worker_not_reported".to_owned(), Some(40), Some(7), None, None, "success".to_owned()));
+}
+
+/// REQ-MGW-008: the mode is the one the run was pinned to, not the deployment's current one: a run started in shadow stays in shadow when the
+/// deployment has since been switched to enforce.
+#[tokio::test]
+async fn a_run_keeps_the_mode_it_was_started_in_when_the_deployment_is_switched() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = deployment_with(&stand, org, &provider.url, Key::Platform(PLATFORM_KEY), serde_json::json!({ "gateway_mode": "enforce" })).await;
+    let started_before = shadow_run(&stand, &deployment).await;
+    let started_after = run(&stand, &deployment).await;
+
+    let old = call_with(&stand, deployment.id, &started_before.token, None, REQUEST_BODY).await;
+    assert_eq!(old.status(), 200, "no headers are needed in the mode the run began in");
+    read_to_end(old).await.unwrap();
+    let new = call_with(&stand, deployment.id, &started_after.token, None, REQUEST_BODY).await;
+    assert_eq!(new.status(), 400, "an enforced call without its request identity is refused");
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 1);
+}
+
+/// A shadow call whose provider cannot be reached is written down with its outcome, and the client is told as in any mode.
+#[tokio::test]
+async fn a_shadow_call_to_an_unreachable_provider_is_a_bad_gateway_and_is_written_down() {
+    let stand = stand().await;
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    let org = org(&stand.pool).await;
+    let deployment = deployment(&stand, org, &dead_url, Key::Platform(PLATFORM_KEY)).await;
+    let run = shadow_run(&stand, &deployment).await;
+
+    let response = call_with(&stand, deployment.id, &run.token, Some(("down", "explore")), REQUEST_BODY).await;
+    assert_eq!(response.status(), 502);
+    assert_eq!(observation(&stand, &run, "down").await.5, "transient_failure");
 }
