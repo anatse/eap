@@ -40,6 +40,20 @@ pub trait DiagnosticRequestBudget: Send + Sync {
     async fn report(&self, request_key: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Result<(), String>;
 }
 
+/// The refusal of the Model Gateway's own admission, told apart from an answer of the provider (REQ-MGW-009): the request was not sent, and
+/// the result says nothing about the model. `None` for anything else.
+pub fn gateway_refusal(status: u16, body: &[u8]) -> Option<(&'static str, String)> {
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    let code = parsed.get("code")?.as_str()?;
+    let message = parsed.get("message").and_then(Value::as_str).unwrap_or_default();
+    match (status, code) {
+        (429, "token_budget") => Some(("token_budget", message.to_owned())),
+        (422, "request_too_large") => Some(("request_too_large", message.to_owned())),
+        (503, "platform_unavailable") => Some(("admission_failed", "diagnostic admission failed: the model gateway could not reach the platform".to_owned())),
+        _ => None,
+    }
+}
+
 fn diagnostic_usage_token(usage: &Option<Value>, names: &[&str]) -> Option<i64> {
     names.iter().find_map(|name| usage.as_ref()?.get(*name)?.as_u64()).and_then(|value| i64::try_from(value).ok())
 }
@@ -229,6 +243,10 @@ pub async fn probe_with_budget(base_url: &str, api_key: Option<&str>, model_id: 
         Ok(response) => {
             let status = response.status().as_u16();
             let text = response.text().await.unwrap_or_default();
+            if let Some((code, detail)) = gateway_refusal(status, text.as_bytes()) {
+                checks.push(check(code, false, detail));
+                return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None };
+            }
             checks.push(check("streaming", false, format!("chat completions answered HTTP {status}: {}", clip(&text))));
             checks.push(check("tool_call", false, "skipped: the request was refused"));
         }
@@ -531,6 +549,7 @@ pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, m
             let generation_id = current.headers().get("x-generation-id").and_then(|value| value.to_str().ok()).map(|value| value.chars().take(160).collect::<String>());
             let retry_after = current.headers().get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
             let error_body = current.bytes().await.unwrap_or_default();
+            if let Some((code, detail)) = gateway_refusal(status.as_u16(), &error_body) { return not_admitted(code, detail); }
             let error_detail = safe_provider_error(&error_body, api_key);
             provider_rounds.push(json!({"round":round,"attempt":attempt + 1,"http_status":status.as_u16(),"generation_id":generation_id,"provider_error":error_detail}));
             if !matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504) {
@@ -758,6 +777,7 @@ pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, mod
             && let Err(error) = budget.report(key, None, None).await { return not_admitted("usage_report", format!("could not record diagnostic usage: {error}")); }
         let status = current.status();
         let error_body = current.bytes().await.unwrap_or_default();
+        if let Some((code, detail)) = gateway_refusal(status.as_u16(), &error_body) { return not_admitted(code, detail); }
         let error_detail = safe_provider_error(&error_body, api_key);
         provider_rounds.push(json!({"attempt":attempt + 1,"http_status":status.as_u16(),"provider_error":error_detail}));
         if !matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504) {
@@ -1123,6 +1143,22 @@ pub(crate) mod tests {
 
     pub(crate) fn native_call(arguments: &Value) -> String {
         sse(&[json!({"tool_calls": [{"index": 0, "id":"call-proposal", "function": {"name": "submit_proposal", "arguments": arguments.to_string()}}]})])
+    }
+
+    /// REQ-MGW-009: only the gateway's own refusals of admission are told apart; the provider's 429 and anything else stay what they were.
+    #[test]
+    fn only_the_gateways_admission_refusals_are_told_apart_from_the_providers_answers() {
+        let body = |code: &str| json!({"code": code, "message": "the request needs 600 tokens"}).to_string().into_bytes();
+        assert_eq!(gateway_refusal(429, &body("token_budget")), Some(("token_budget", "the request needs 600 tokens".to_owned())));
+        assert_eq!(gateway_refusal(422, &body("request_too_large")), Some(("request_too_large", "the request needs 600 tokens".to_owned())));
+        let platform = gateway_refusal(503, &body("platform_unavailable")).expect("the gateway cannot reach the platform");
+        assert_eq!(platform.0, "admission_failed");
+        // A code on the wrong status, a provider's own rate limit and a body that is no JSON are the provider's.
+        assert_eq!(gateway_refusal(500, &body("token_budget")), None);
+        assert_eq!(gateway_refusal(429, &body("rate_limit_exceeded")), None);
+        assert_eq!(gateway_refusal(429, br#"{"error":{"message":"slow down","type":"rate_limit"}}"#), None);
+        assert_eq!(gateway_refusal(429, b"Too Many Requests"), None);
+        assert_eq!(gateway_refusal(503, &body("token_budget")), None);
     }
 
     fn codes(probe: &ProposalProbe) -> Vec<String> {

@@ -325,6 +325,10 @@ pub(crate) async fn build_state(
         agent_tasks,
         agent_runs,
         model_ledger,
+        model_gateway: match (std::env::var("APP_MODEL_GATEWAY_URL"), std::env::var("APP_GATEWAY_SERVICE_TOKEN")) {
+            (Ok(base_url), Ok(service_token)) if !base_url.trim().is_empty() && !service_token.is_empty() => Some(crate::state::ModelGatewayEndpoint { base_url, service_token }),
+            _ => None,
+        },
         conversations,
         model_catalog,
         agent_run_feedback,
