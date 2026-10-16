@@ -6414,6 +6414,21 @@ mod tests {
         assert!(sizes.iter().all(|size| *size <= 120_000 + 4_000), "every request stays within the budget (plus JSON framing): {sizes:?}");
         assert!(sizes.iter().any(|size| *size > 60_000), "the history did grow before it was cut: {sizes:?}");
         assert!(events.lock().unwrap().iter().any(|e| e["event"] == "tool_history_trimmed"), "{:?}", events.lock().unwrap());
+        let requests = requests.lock().unwrap();
+        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let masked = messages.iter().filter(|message| message["role"] == "tool").find_map(|message| {
+            let content = message["content"].as_str()?;
+            let value: Value = serde_json::from_str(content).ok()?;
+            (value["observation_masked"] == true).then_some((message, value))
+        }).expect("older completed read-only output must carry a recoverable pointer in the worker POST");
+        let call_id = masked.0["tool_call_id"].as_str().expect("tool result keeps its protocol call id");
+        assert_eq!(masked.1["original_source"]["run_id"], "run");
+        assert_eq!(masked.1["original_source"]["journal_kind"], "tool_call");
+        assert_eq!(masked.1["original_source"]["call_id"], call_id);
+        let recent: Vec<_> = messages.iter().rev().take(8).collect();
+        assert!(recent.chunks_exact(2).all(|pair| pair[0]["role"] == "tool" && pair[1]["role"] == "assistant"), "the recent complete rounds remain whole: {recent:?}");
+        assert!(recent.chunks_exact(2).all(|pair| pair[1]["tool_calls"][0]["id"] == pair[0]["tool_call_id"]), "tool call/result IDs remain paired");
+        drop(requests);
         fs::remove_dir_all(workspace).unwrap();
     }
 
