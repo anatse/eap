@@ -3,7 +3,7 @@ import { test, expect } from "@playwright/test";
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 const API_BASE = "https://127.0.0.1:8080";
 
-test("deployment editor exposes token budget settings", async ({ page }) => {
+test("deployment editor saves and rereads gateway mode alongside token budget settings", async ({ page }) => {
   const orgId = "00000000-0000-4000-8000-000000000001";
   const deploymentId = "00000000-0000-4000-8000-000000000002";
   let deployment = {
@@ -35,7 +35,7 @@ test("deployment editor exposes token budget settings", async ({ page }) => {
     sessionStorage.setItem("access_token", "fixture-token");
     sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
   });
-  await page.route("**/api/**", async (route) => {
+  await page.route(`${API_BASE}/**`, async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname.replace(/^\/api/, "");
     let body: unknown = {};
@@ -123,6 +123,7 @@ test("deployment editor exposes token budget settings", async ({ page }) => {
 
   await page.goto(`/orgs/${orgId}/models`);
   await expect(page.getByText("budgeted-model", { exact: true })).toBeVisible();
+  await expect(page.getByText("Mode: shadow")).toBeVisible();
   await expect(page.getByTestId("deployment-budget-status")).toContainText("unknown usage");
   await expect(page.getByTestId("deployment-budget-status")).toContainText("Used: unknown tokens");
   await expect(page.getByTestId("deployment-budget-status")).not.toContainText("Used: 0 tokens");
@@ -130,6 +131,16 @@ test("deployment editor exposes token budget settings", async ({ page }) => {
   budgetWindowExpired = true;
   await page.clock.fastForward(61_200);
   await expect(page.getByTestId("deployment-budget-status")).toContainText("available");
+
+  await page.getByRole("button", { name: "Edit" }).click();
+  await expect(page.getByLabel("Gateway mode")).toHaveValue("shadow");
+  await page.getByLabel("Gateway mode").selectOption("enforce");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => deployment.version).toBe(2);
+  expect(deployment.body.gateway_mode).toBe("enforce");
+  await page.getByRole("button", { name: "Edit" }).click();
+  await expect(page.getByLabel("Gateway mode")).toHaveValue("enforce");
+  await page.getByRole("button", { name: "Cancel" }).click();
 
   await page.getByRole("button", { name: "Edit" }).click();
   await expect(page.getByLabel("Token limit per window")).toBeVisible();

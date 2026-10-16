@@ -62,6 +62,7 @@ pub struct AgentRunOutput {
     pub profile_id: Option<String>,
     pub profile_version: Option<i32>,
     pub deployment_catalog_entity_id: Option<Uuid>,
+    pub gateway_mode: String,
     pub status: String,
     pub context_pack_id: Option<Uuid>,
     /// Hash of the immutable Context Pack manifest attached to this run.
