@@ -1169,17 +1169,18 @@ impl OpenAiCompatibleAdapter {
         model_core::request_measurements(request).context("measure the final model request")
     }
 
+    #[cfg(test)]
     async fn stream_chat_with_output_cap(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>, output_cap: Option<u64>) -> Result<AssistantTurn> {
         let request = self.request_body(messages, tools, tool_choice, output_cap);
-        self.stream_chat_request(request).await
+        self.stream_chat_request(request, None).await
     }
 
-    async fn stream_chat_request(&self, request: Value) -> Result<AssistantTurn> {
-        let response = self
-            .client
-            .post(&self.url)
-            .bearer_auth(&self.api_key)
-            .json(&request)
+    async fn stream_chat_request(&self, request: Value, identity: Option<(&str, &str)>) -> Result<AssistantTurn> {
+        let mut outbound = self.client.post(&self.url).bearer_auth(&self.api_key).json(&request);
+        if let Some((request_key, origin)) = identity {
+            outbound = outbound.header("X-Request-Key", request_key).header("X-Request-Origin", origin);
+        }
+        let response = outbound
             .send()
             .await
             .map_err(|error| if error.is_connect() {
@@ -2351,6 +2352,7 @@ impl Worker {
         let admission_measurements = OpenAiCompatibleAdapter::request_measurements(&admission_body)?;
         let estimated_input_tokens = i64::try_from(admission_measurements["estimated_input_tokens"].as_u64().unwrap_or(0))
             .context("managed model input estimate exceeds the admission API range")?;
+        // TODO(model-gateway 4.3): enforce must skip worker admission/report; this slice keeps both as in shadow.
         let url = format!("{}/repos/{}/agent-runs/{}/model-requests/admit", self.config.platform_url, self.config.repository_id, self.config.agent_run_id);
         let mut admission_request = json!({ "request_key": request_key, "origin": origin, "estimated_input_tokens": estimated_input_tokens });
         if let Some(deployment_id) = deployment_catalog_entity_id {
@@ -2393,7 +2395,7 @@ impl Worker {
         // REQ-PLW-017: the request that holds the probe permit of a half-open breaker may run only as long as the permit lives; past that
         // it is given up as a temporary failure, so a stream that never ends cannot hold the breaker.
         let probe_deadline = admission.get("probe_deadline_seconds").and_then(Value::as_u64);
-        let call = model.stream_chat_request(request_body);
+        let call = model.stream_chat_request(request_body, Some((&request_key, origin)));
         let result = match probe_deadline {
             Some(seconds) => match tokio::time::timeout(std::time::Duration::from_secs(seconds), call).await {
                 Ok(result) => result,
@@ -3872,6 +3874,7 @@ impl CodingStages<'_> {
 
 #[cfg(test)]
 mod tests {
+    include!("worker_gateway_tests.rs");
     use super::{
         terminal_failure_report, attempt_failure_of, classify_failed_check, tail, terminal_arguments, AttemptFailure, CodingStages, EditSignals, PreviousFailure, NEEDS_DECOMPOSITION,
         bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
@@ -4544,6 +4547,10 @@ mod tests {
                         let head = String::from_utf8_lossy(&request[..start]).to_string();
                         let key = head.lines().find_map(|l| l.to_lowercase().starts_with("authorization:").then(|| l["authorization:".len()..].trim().to_owned()));
                         body["_authorization"] = json!(key);
+                        body["_path"] = json!(head.lines().next().unwrap_or_default().split_whitespace().nth(1));
+                        for (field, header) in [("_request_key", "x-request-key:"), ("_request_origin", "x-request-origin:")] {
+                            body[field] = json!(head.lines().find_map(|line| line.to_lowercase().starts_with(header).then(|| line[header.len()..].trim().to_owned())));
+                        }
                         recorded.lock().unwrap().push(body);
                     }
                 // A reply that is a JSON object with `tool_calls` is streamed as that delta, any other as text.
@@ -6479,8 +6486,8 @@ mod tests {
             .expect("the pointer's exact original tool result is retained in the journal");
         assert_eq!(serde_json::to_string(&original.body["result"]).unwrap(), serde_json::to_string(&json!({"path": format!("big-{}.txt", call_id.trim_start_matches('r')), "content": serde_json::to_value(format!("{}\n", "y".repeat(99)).repeat(300)).unwrap()})).unwrap());
         let recent: Vec<_> = messages.iter().rev().take(8).collect();
-        assert!(recent.chunks_exact(2).all(|pair| pair[0]["role"] == "tool" && pair[1]["role"] == "assistant"), "the recent complete rounds remain whole: {recent:?}");
-        assert!(recent.chunks_exact(2).all(|pair| pair[1]["tool_calls"][0]["id"] == pair[0]["tool_call_id"]), "tool call/result IDs remain paired");
+        assert!(recent.as_chunks::<2>().0.iter().all(|pair| pair[0]["role"] == "tool" && pair[1]["role"] == "assistant"), "the recent complete rounds remain whole: {recent:?}");
+        assert!(recent.as_chunks::<2>().0.iter().all(|pair| pair[1]["tool_calls"][0]["id"] == pair[0]["tool_call_id"]), "tool call/result IDs remain paired");
         drop(requests);
         drop(journal_entries);
         fs::remove_dir_all(workspace).unwrap();
