@@ -73,6 +73,7 @@ mod capability_matrix;
 mod clippy_report;
 mod lint_deps;
 mod lint_spi;
+mod lint_truncated;
 mod load_test;
 mod nf11_backfill_report;
 mod report;
@@ -96,9 +97,10 @@ fn main() -> ExitCode {
         Some("capability-matrix") => capability_matrix::run(&args[1..]),
         Some("lint-deps") | None => lint_deps::run(),
         Some("lint-spi") => lint_spi::run(),
+        Some("lint-truncated") => lint_truncated::run(),
         Some(other) => {
             eprintln!(
-                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `lint-spi`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, `build-report`, `nf11-backfill-report`, or `capability-matrix`)"
+                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `lint-spi`, `lint-truncated`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, `build-report`, `nf11-backfill-report`, or `capability-matrix`)"
             );
             ExitCode::FAILURE
         }

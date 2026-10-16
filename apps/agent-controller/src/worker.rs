@@ -3875,6 +3875,7 @@ impl CodingStages<'_> {
 #[cfg(test)]
 mod tests {
     include!("worker_gateway_tests.rs");
+    include!("worker_shadow_driver.rs");
     use super::{
         terminal_failure_report, attempt_failure_of, classify_failed_check, tail, terminal_arguments, AttemptFailure, CodingStages, EditSignals, PreviousFailure, NEEDS_DECOMPOSITION,
         bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
