@@ -148,11 +148,11 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("crate-deps.yaml")
     }
 
-    /// A throwaway workspace with the six crates the real table names. `extra` adds lines to a
+    /// A throwaway workspace with the crates the real table names. `extra` adds lines to a
     /// crate's `Cargo.toml` (a dependency section), the way a real edit would.
     fn workspace(extra: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let crates = ["common", "git", "auth", "metadata", "storage", "secrets"];
+        let crates = ["common", "git", "auth", "metadata", "storage", "secrets", "server", "agent-controller", "agentgw", "model-gateway"];
         let members = crates.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
         fs::write(dir.path().join("Cargo.toml"), format!("[workspace]\nmembers = [{members}]\nresolver = \"2\"\n")).unwrap();
         for name in crates {
@@ -192,6 +192,15 @@ mod tests {
         let dir = workspace(&[("git", "[dependencies]\nauth = { path = \"../auth\" }")]);
         let err = check_in(&dir, &real_table()).unwrap_err();
         assert_eq!(err, vec!["git -> auth".to_owned()]);
+    }
+
+    #[test]
+    fn the_gateway_may_not_depend_on_the_server_the_controller_or_the_agent_gateway() {
+        for forbidden in ["server", "agent-controller", "agentgw"] {
+            let dir = workspace(&[("model-gateway", &format!("[dependencies]\n{forbidden} = {{ path = \"../{forbidden}\" }}"))]);
+            let err = check_in(&dir, &real_table()).unwrap_err();
+            assert_eq!(err, vec![format!("model-gateway -> {forbidden}")]);
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "apps/server",
     "apps/agent-controller",
+    "apps/model-gateway",
     "apps/xtask",
     "crates/adapter-contracts",
     "crates/agent-controller",

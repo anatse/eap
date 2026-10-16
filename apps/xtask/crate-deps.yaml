@@ -15,3 +15,6 @@ crates:
     only: [common]
   secrets:
     only: [common]
+  # The Model Gateway is its own process (model-gateway REQ-MGW-001): it shares the platform's crates, never the server's or the controller's code.
+  model-gateway:
+    forbid: [server, agent-controller, agentgw]

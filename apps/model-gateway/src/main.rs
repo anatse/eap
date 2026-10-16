@@ -1,0 +1,35 @@
+//! The Model Gateway process: reads its settings from the environment, with the names the server uses for the shared ones.
+
+use std::sync::Arc;
+
+use anyhow::Context;
+use model_gateway::{GatewayState, provider_client, router};
+
+fn setting(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_owned())
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&setting("APP_DATABASE_URL", "postgres://platform:platform@127.0.0.1:5432/platform"))
+        .await
+        .context("connect to the platform database")?;
+    let vault = secrets::VaultTransitConfig {
+        addr: setting("APP_VAULT_ADDR", "http://127.0.0.1:8200"),
+        token: setting("APP_VAULT_TOKEN", "platform-dev-root-token"),
+        key_name: setting("APP_VAULT_KEY_NAME", "platform-secrets-kek"),
+    };
+    let state = Arc::new(GatewayState {
+        catalog: Arc::new(metadata::PostgresModelCatalogRepository::new(pool.clone())),
+        // The decryption of a key is not audited from here yet; that is named in the review of task 2.1.
+        secrets: Arc::new(secrets::KmsEnvelopeSecretStore::new(pool.clone(), vault, Arc::new(secrets::NoopAuditSink))),
+        client: provider_client().context("build the provider client")?,
+        pool,
+    });
+    let listener = tokio::net::TcpListener::bind(setting("APP_GATEWAY_BIND_ADDR", "0.0.0.0:8081")).await.context("bind the gateway address")?;
+    axum::serve(listener, router(state)).await.context("serve")
+}
