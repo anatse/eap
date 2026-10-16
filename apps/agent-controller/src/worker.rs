@@ -75,8 +75,9 @@ fn clip_strings(value: &mut Value, max_chars: usize) {
     }
 }
 
-/// The newest messages that are never cut: the model's last rounds are what it is working on.
-const KEPT_RECENT_MESSAGES: usize = 8;
+/// The newest complete tool-call rounds are kept together in every request.
+const KEPT_RECENT_TOOL_TURNS: usize = 4;
+const MASKED_OBSERVATION_FORMAT_VERSION: u64 = 1;
 
 fn message_chars(message: &Value) -> usize {
     let content = message["content"].as_str().map_or(0, |text| text.chars().count());
@@ -84,33 +85,89 @@ fn message_chars(message: &Value) -> usize {
     content + calls
 }
 
-/// Cuts the oldest tool results out of `messages` until they fit `budget` characters: each is replaced by a
-/// short note, so every assistant tool call keeps its answer and the order is unchanged. Only tool results are
-/// cut -- the context and the task, the model's own words and its calls stay -- and not the newest
-/// [`KEPT_RECENT_MESSAGES`]. Returns how many results were cut and how many characters that freed.
-fn fit_tool_history(messages: &mut [Value], budget: usize) -> (usize, usize) {
+fn is_maskable_read_only_tool(name: &str) -> bool {
+    matches!(name,
+        "workspace__read_file" | "workspace__list_files" | "workspace__search_code" |
+        "workspace__search_files" | "mcp__get_file_content" | "mcp__search_code" |
+        "mcp__get_repo_tree" | "mcp__search_commits" | "mcp__semantic_search_files" |
+        "mcp__semantic_search_code" | "mcp__semantic_search_specifications" |
+        "mcp__get_requirement" | "mcp__list_capabilities")
+}
+
+fn is_error_observation(value: &Value) -> bool {
+    value["isError"].as_bool() == Some(true) || value.get("error").is_some()
+}
+
+fn has_pinned_source(value: &Value) -> bool {
+    let observation = value.get("structuredContent").filter(|item| item.is_object()).unwrap_or(value);
+    observation.get("source_sha").is_some() || observation.get("source_ref").is_some()
+}
+
+/// Mask only old, successful read-only results whose raw response is retained in the run journal. The
+/// pointer resolves by run and tool-call ID; it never re-reads a mutable branch to replace missing evidence.
+fn mask_completed_read_only_outputs(messages: &mut [Value], budget: usize, run_id: &str) -> (usize, usize) {
+    let mut call_names = std::collections::HashMap::<String, String>::new();
+    for message in messages.iter() {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) {
+                call_names.insert(id.to_owned(), name.to_owned());
+            }
+        }
+    }
+
+    let mut recent_call_ids = std::collections::HashSet::<String>::new();
+    let mut recent_turns = 0usize;
+    for message in messages.iter().rev() {
+        let calls = message["tool_calls"].as_array().filter(|calls| message["role"] == "assistant" && !calls.is_empty());
+        let Some(calls) = calls else { continue };
+        recent_turns += 1;
+        if recent_turns > KEPT_RECENT_TOOL_TURNS {
+            break;
+        }
+        recent_call_ids.extend(calls.iter().filter_map(|call| call["id"].as_str().map(str::to_owned)));
+    }
+
     let mut total: usize = messages.iter().map(message_chars).sum();
-    let newest_kept = messages.len().saturating_sub(KEPT_RECENT_MESSAGES);
-    let (mut cut, mut freed) = (0, 0);
-    for message in messages.iter_mut().take(newest_kept) {
+    let (mut masked, mut freed) = (0, 0);
+    for message in messages.iter_mut() {
         if total <= budget {
             break;
         }
         if message["role"] != "tool" {
             continue;
         }
-        let was = message_chars(message);
-        let note = format!("[tool output removed to fit the model's context: {was} characters]");
-        if was <= note.chars().count() {
+        let Some(call_id) = message["tool_call_id"].as_str().map(str::to_owned) else { continue };
+        let Some(tool) = call_names.get(&call_id) else { continue };
+        if !is_maskable_read_only_tool(tool) || recent_call_ids.contains(&call_id) {
             continue;
         }
-        message["content"] = Value::String(note.clone());
-        let saved = was - note.chars().count();
+        let Some(content) = message["content"].as_str() else { continue };
+        let Ok(result) = serde_json::from_str::<Value>(content) else { continue };
+        if is_error_observation(&result) || has_pinned_source(&result) || result["observation_masked"] == true {
+            continue;
+        }
+        let pointer = json!({
+            "observation_masked": true,
+            "formatter_version": MASKED_OBSERVATION_FORMAT_VERSION,
+            "tool_call_id": call_id,
+            "original_source": { "run_id": run_id, "journal_kind": "tool_call", "call_id": call_id },
+            "note": "Restore the exact result from this run's journal entry; do not refetch from the current branch."
+        }).to_string();
+        let was = message_chars(message);
+        let now = pointer.chars().count();
+        if now >= was {
+            continue;
+        }
+        message["content"] = Value::String(pointer);
+        let saved = was - now;
         total -= saved;
         freed += saved;
-        cut += 1;
+        masked += 1;
     }
-    (cut, freed)
+    (masked, freed)
 }
 /// Remove only byte-for-byte repeated repository context from working-agreement results.
 /// Keep every scoped rule and the newest full context available to the model.
@@ -3642,7 +3699,11 @@ impl CodingStages<'_> {
             self.record_stage_round();
             self.checkpoint_before_model_request("before coding model request").await?;
             let budget = self.worker.config.history_max_chars.unwrap_or(DEFAULT_TOOL_HISTORY_CHARS);
-            let (cut, freed) = fit_tool_history(&mut self.messages, budget);
+            let (cut, freed) = if self.worker.journal.enabled() {
+                mask_completed_read_only_outputs(&mut self.messages, budget, &self.worker.config.agent_run_id)
+            } else {
+                (0, 0)
+            };
             if cut > 0 {
                 self.worker.emit(HarnessEvent::ToolHistoryTrimmed { results: cut, chars: freed });
                 self.worker.journal.record("note", Some(self.worker.journal.current_round() + 1), json!({ "note": "tool_history_trimmed", "results": cut, "chars": freed }));
@@ -6336,40 +6397,39 @@ mod tests {
         assert_eq!(latest["structuredContent"]["rule"]["text"], "task rule");
     }
 
-    /// The history cut keeps what the model works on and pairs every call with an answer: the first prompt and
-    /// the newest messages stay whole, only old tool results shrink to a note, and the order is unchanged.
+    /// Old successful reads point to their exact journal source while recent turns, pins, errors, rules and writes stay intact.
     #[test]
-    fn old_tool_results_are_cut_to_a_note_and_the_prompt_and_recent_rounds_stay() {
-        let mut messages = vec![json!({"role": "user", "content": "PROMPT".repeat(100)})];
-        for n in 0..30 {
-            messages.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": "workspace__read_file", "arguments": "{}"}}]}));
-            messages.push(json!({"role": "tool", "tool_call_id": format!("c{n}"), "content": "x".repeat(20_000)}));
+    fn old_read_only_outputs_are_masked_with_recoverable_pointers() {
+        let mut messages = vec![json!({"role": "user", "content": "current task"})];
+        for n in 0..10 {
+            let id = format!("c{n}");
+            let name = if n == 1 { "workspace__write_file" } else { "workspace__read_file" };
+            messages.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}}]}));
+            let result = if n == 2 { json!({"error":"latest read failed"}).to_string() }
+                else if n == 3 { json!({"structuredContent":{"source_sha":"a".repeat(40),"content":"pinned"}}).to_string() }
+                else { json!({"content":"x".repeat(20_000)}).to_string() };
+            messages.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
         }
+        let rules = json!({"role":"assistant","tool_calls":[{"id":"rules","function":{"name":"mcp__get_working_agreement","arguments":"{}"}}]});
+        messages.push(rules);
+        messages.push(json!({"role":"tool","tool_call_id":"rules","content":json!({"context":"rules"}).to_string()}));
         let before = messages.clone();
 
-        let (cut, freed) = super::fit_tool_history(&mut messages, 100_000);
+        let (masked, freed) = super::mask_completed_read_only_outputs(&mut messages, 1_000, "run-1");
 
-        let total: usize = messages.iter().map(super::message_chars).sum();
-        assert!(total <= 100_000, "{total}");
-        assert!(cut > 0 && freed > 0);
-        assert_eq!(messages.len(), before.len(), "nothing is dropped, only shrunk");
-        assert_eq!(messages[0], before[0], "the prompt stays whole");
-        let newest = messages.len() - 8; // the number the doc promises, not the constant under test
-        assert_eq!(messages[newest..], before[newest..], "the newest rounds stay whole");
-        for (now, was) in messages.iter().zip(&before) {
-            assert_eq!((&now["role"], &now["tool_call_id"]), (&was["role"], &was["tool_call_id"]), "order and pairing are kept");
-        }
-        assert!(messages[2]["content"].as_str().unwrap().starts_with("[tool output removed"), "the oldest result is the first cut");
-        // A budget nothing can meet: everything cuttable is cut, and still the newest rounds stay whole.
-        let mut squeezed = before.clone();
-        super::fit_tool_history(&mut squeezed, 1_000);
-        let newest = squeezed.len() - 8;
-        assert_eq!(squeezed[newest..], before[newest..], "the newest rounds stay whole even when the budget cannot be met");
-        assert!(squeezed[1..newest].iter().filter(|m| m["role"] == "tool").all(|m| m["content"].as_str().unwrap().starts_with("[tool output removed")));
-        // Under budget: untouched.
-        let mut small = before[..3].to_vec();
-        assert_eq!(super::fit_tool_history(&mut small, 1_000_000), (0, 0));
-        assert_eq!(small, before[..3]);
+        assert!(masked > 0 && freed > 0);
+        assert_eq!(messages[0], before[0], "current task is preserved");
+        assert_eq!(messages[6], before[6], "latest error stays complete");
+        assert_eq!(messages[8], before[8], "pinned source stays complete");
+        assert_eq!(messages[4], before[4], "write result stays complete");
+        assert_eq!(messages[22], before[22], "working-agreement result stays complete");
+        let pointer: Value = serde_json::from_str(messages[2]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(pointer["observation_masked"], true);
+        assert_eq!(pointer["tool_call_id"], "c0");
+        assert_eq!(pointer["original_source"]["run_id"], "run-1");
+        assert_eq!(pointer["original_source"]["journal_kind"], "tool_call");
+        assert_eq!(pointer["original_source"]["call_id"], "c0");
+        for n in 13..messages.len() { assert_eq!(messages[n], before[n], "the recent complete turns remain whole"); }
     }
 
     /// Through the real tool loop: a model that keeps reading a big file never sends a request larger than the
@@ -6388,6 +6448,8 @@ mod tests {
         let (url, _hits, requests) = mock_model_recording(replies).await;
         let mut worker = worker_talking_to(workspace.clone(), &url);
         worker.config.history_max_chars = Some(120_000);
+        let (journal, journal_entries) = super::journal::Journal::capture_for_test();
+        worker.journal = journal;
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         worker.sink = Some(events.clone());
         let mut host = CodingStages::new(&mut worker, vec![json!({"role": "user", "content": "task"})], Vec::new());
@@ -6400,6 +6462,27 @@ mod tests {
         assert!(sizes.iter().all(|size| *size <= 120_000 + 4_000), "every request stays within the budget (plus JSON framing): {sizes:?}");
         assert!(sizes.iter().any(|size| *size > 60_000), "the history did grow before it was cut: {sizes:?}");
         assert!(events.lock().unwrap().iter().any(|e| e["event"] == "tool_history_trimmed"), "{:?}", events.lock().unwrap());
+        worker.journal.finish().await;
+        let journal_entries = journal_entries.lock().unwrap();
+        let requests = requests.lock().unwrap();
+        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let masked = messages.iter().filter(|message| message["role"] == "tool").find_map(|message| {
+            let content = message["content"].as_str()?;
+            let value: Value = serde_json::from_str(content).ok()?;
+            (value["observation_masked"] == true).then_some((message, value))
+        }).expect("older completed read-only output must carry a recoverable pointer in the worker POST");
+        let call_id = masked.0["tool_call_id"].as_str().expect("tool result keeps its protocol call id");
+        assert_eq!(masked.1["original_source"]["run_id"], "run");
+        assert_eq!(masked.1["original_source"]["journal_kind"], "tool_call");
+        assert_eq!(masked.1["original_source"]["call_id"], call_id);
+        let original = journal_entries.iter().find(|entry| entry.kind == "tool_call" && entry.body["call_id"] == call_id)
+            .expect("the pointer's exact original tool result is retained in the journal");
+        assert_eq!(serde_json::to_string(&original.body["result"]).unwrap(), serde_json::to_string(&json!({"path": format!("big-{}.txt", call_id.trim_start_matches('r')), "content": serde_json::to_value(format!("{}\n", "y".repeat(99)).repeat(300)).unwrap()})).unwrap());
+        let recent: Vec<_> = messages.iter().rev().take(8).collect();
+        assert!(recent.chunks_exact(2).all(|pair| pair[0]["role"] == "tool" && pair[1]["role"] == "assistant"), "the recent complete rounds remain whole: {recent:?}");
+        assert!(recent.chunks_exact(2).all(|pair| pair[1]["tool_calls"][0]["id"] == pair[0]["tool_call_id"]), "tool call/result IDs remain paired");
+        drop(requests);
+        drop(journal_entries);
         fs::remove_dir_all(workspace).unwrap();
     }
 
