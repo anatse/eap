@@ -1083,6 +1083,11 @@ impl KubernetesJobClient {
     /// the Agent Run and claimed the task. The token is delivered only through
     /// an immutable namespaced Secret; it is never placed in a Job label or log.
     pub(crate) async fn create_managed(&self, request: ManagedCreateRequest<'_>) -> anyhow::Result<()> {
+        self.create_managed_with_env(request, &|name| std::env::var(name).ok()).await
+    }
+
+    /// `create_managed` with the controller's settings read from `env`, so a test states them instead of mutating the process.
+    async fn create_managed_with_env(&self, request: ManagedCreateRequest<'_>, env: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<()> {
         let ManagedCreateRequest {
             spec,
             deployment,
@@ -1110,10 +1115,11 @@ impl KubernetesJobClient {
         if worker_platform_base_url.trim().is_empty() {
             anyhow::bail!("worker-visible platform base URL is empty");
         }
-        let mut worker_config = ManagedWorkerConfig::from_env_for_deployment(
+        let mut worker_config = ManagedWorkerConfig::for_deployment_with(
             worker_platform_base_url,
             task_prompt,
             deployment,
+            env,
         ).map_err(|error| error.context(StartFailure(StartDiagnosticCode::BindingInvalid)))?;
         worker_config.stage_skillsets = resolved_skillsets
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
@@ -1146,9 +1152,13 @@ impl KubernetesJobClient {
             worker_config.model_secret_name = secret_name.clone();
             worker_config.model_secret_key = MODEL_KEY_IN_RUN_SECRET.into();
         }
-        platform.configure_worker_gateway(
+        let through_gateway = platform.configure_worker_gateway(
             &mut worker_config, repo_id, run_id, &secret_name,
         ).await.map_err(|error| error.context(StartFailure(StartDiagnosticCode::BindingInvalid)))?;
+        // REQ-MGW-001: a run routed through the gateway never holds a provider key, neither in a new Secret nor after a
+        // restart recreates it. Only the direct path (no gateway configured, or a run without a gateway mode) keeps it.
+        let key_in_platform = key_in_platform && !through_gateway;
+        let advisor_in_platform = advisor_in_platform && !through_gateway;
         let mut created_secret = false;
         match self.secrets.get(&secret_name).await {
             Ok(existing) => {
@@ -1177,7 +1187,7 @@ impl KubernetesJobClient {
                 } else {
                     None
                 };
-                let advisor_key = match advisor.as_ref().filter(|advisor| advisor.credential_ref.store == "platform") {
+                let advisor_key = match advisor.as_ref().filter(|_| advisor_in_platform) {
                     Some(advisor) => {
                         let version = i32::try_from(advisor.version)
                             .map_err(|_| anyhow::anyhow!("advisor deployment version exceeds the platform API range"))?;
@@ -1389,7 +1399,8 @@ impl KubernetesJobClient {
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(|pins| pins.to_string());
         worker_config.base_ref = recovery.workspace.branch.clone();
-        platform.configure_worker_gateway(
+        // The recovery Secret carries only the grant, so whether the run is routed changes nothing here.
+        let _ = platform.configure_worker_gateway(
             &mut worker_config, &recovery.repo_id, &recovery.run_id,
             &format!("agent-recovery-{}", recovery.run_id),
         ).await?;
@@ -2664,11 +2675,11 @@ impl PlatformTaskClient {
         repo_id: &str,
         run_id: &str,
         run_secret: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let gateway_url = config.gateway_url.clone();
-        let Some(gateway_url) = gateway_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) else { return Ok(()) };
+        let Some(gateway_url) = gateway_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) else { return Ok(false) };
         let run = self.agent_run_status(repo_id, run_id).await?;
-        if !matches!(run.gateway_mode.as_deref(), Some("shadow" | "enforce")) { return Ok(()) }
+        if !matches!(run.gateway_mode.as_deref(), Some("shadow" | "enforce")) { return Ok(false) }
         let deployment_id = run.deployment_catalog_entity_id.as_deref()
             .filter(|id| !id.is_empty()).ok_or_else(|| anyhow::anyhow!("gateway run has no pinned deployment identity"))?;
         let url = reqwest::Url::parse(gateway_url).map_err(|error| anyhow::anyhow!("invalid APP_MODEL_GATEWAY_URL: {error}"))?;
@@ -2685,7 +2696,7 @@ impl PlatformTaskClient {
             advisor.secret_name = run_secret.to_owned();
             advisor.secret_key = "token".into();
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn agent_run_status(
