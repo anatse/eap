@@ -323,7 +323,7 @@ export function OrgModelsPage() {
             {of("deployment").map((e) => (
               <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
-                extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
+                extra={[t("org_models.gateway_mode_value", { mode: text(e.body, "gateway_mode") || "shadow" }), e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
                 budget={<DeploymentBudgetStatus state={deploymentBudgets[e.id]} />}
                 verification={<><VerificationBadge verification={verifications[e.id] ?? null} /><AdmissionBadge role="propose" admission={admissions[e.id] ?? null} /><AdmissionBadge role="coding" admission={codingAdmissions[e.id] ?? null} /></>}
                 onVerify={() => void runVerify(e)} verifying={verifying === e.id}
@@ -818,6 +818,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const breaker = body.provider_circuit_breaker as { failure_threshold?: number; cooldown_seconds?: number } | null | undefined;
   const [breakerThreshold, setBreakerThreshold] = useState(breaker?.failure_threshold == null ? "" : String(breaker.failure_threshold));
   const [breakerCooldown, setBreakerCooldown] = useState(breaker?.cooldown_seconds == null ? "" : String(breaker.cooldown_seconds));
+  const [gatewayMode, setGatewayMode] = useState(text(body, "gateway_mode") || "shadow");
   const skills = body.skills as { max_chars?: number; form?: string; notes?: string | null; tools?: string[] | null; set?: string | null } | null | undefined;
   const [skillForm, setSkillForm] = useState<string>(skills?.form ?? "json-call");
   const [skillChars, setSkillChars] = useState(String(skills?.max_chars ?? 4000));
@@ -909,6 +910,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           max_output_tokens: maxOutputTokens.trim() === "" ? null : Number(maxOutputTokens),
           ...(requestTimeout.trim() === "" ? {} : { request_timeout_seconds: Number(requestTimeout) }),
           ...(breakerThreshold.trim() === "" ? {} : { provider_circuit_breaker: { failure_threshold: Number(breakerThreshold), cooldown_seconds: Number(breakerCooldown) } }),
+          gateway_mode: gatewayMode,
           enabled,
         };
       } else if (kind === "skillset") {
@@ -1070,6 +1072,12 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <Input aria-label={t("org_models.breaker_cooldown_label")} type="number" min={1} max={3600} step={1} value={breakerCooldown} onChange={(e) => setBreakerCooldown(e.target.value)} />
               </Field>
               {!validBreaker && <p className="text-xs text-destructive" role="alert">{t("org_models.breaker_invalid")}</p>}
+              <Field label={t("org_models.gateway_mode_label")} hint={t("org_models.gateway_mode_hint")}>
+                <select aria-label={t("org_models.gateway_mode_label")} className={SELECT_CLASS} value={gatewayMode} onChange={(e) => setGatewayMode(e.target.value)}>
+                  <option value="shadow">{t("org_models.gateway_mode_shadow")}</option>
+                  <option value="enforce">{t("org_models.gateway_mode_enforce")}</option>
+                </select>
+              </Field>
               <Field label={t("org_models.compatibility")} hint={t("org_models.compatibility_hint")}>
                 <select className={SELECT_CLASS} value={compat} onChange={(e) => setCompat(e.target.value)}>
                   {COMPATIBILITY.map((c) => <option key={c} value={c}>{c}</option>)}

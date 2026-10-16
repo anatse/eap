@@ -2305,7 +2305,7 @@ impl From<AgentRun> for AgentRunOutput {
             repository_change_id: run.repository_change_id, parent_run_id: run.parent_run_id,
             subject: run.subject, token_kind: run.token_kind, harness: run.harness,
             provider: run.provider, model_id: run.model_id, profile_id: run.profile_id,
-            profile_version: run.profile_version, deployment_catalog_entity_id: run.deployment_catalog_entity_id, status: run.status.as_str().to_string(),
+            profile_version: run.profile_version, deployment_catalog_entity_id: run.deployment_catalog_entity_id, gateway_mode: run.gateway_mode, status: run.status.as_str().to_string(),
             context_pack_id: run.context_pack_id,
             context_pack_manifest_hash: None,
             grant_id: run.grant_id,

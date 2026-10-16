@@ -173,6 +173,8 @@ struct DeploymentBody {
     /// Absent or null: no breaker. The settings belong to the deployment entity and are read from its current version.
     #[serde(default)]
     provider_circuit_breaker: Option<CircuitBreakerBody>,
+    #[serde(default)]
+    gateway_mode: Option<String>,
 }
 
 /// The settings of a deployment's circuit breaker: both numbers or no breaker at all.
@@ -624,6 +626,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             Ok(Vec::new())
         }
         CatalogKind::Deployment => {
+            if body.get("gateway_mode").is_some_and(|mode| !matches!(mode.as_str(), Some("shadow" | "enforce"))) {
+                return Err(invalid("gateway_mode must be either shadow or enforce"));
+            }
             let body: DeploymentBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid deployment: {e}")))?;
             non_empty("model_id", &body.model_id)?;
             match (body.token_limit, body.token_window_seconds) {
@@ -652,6 +657,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.request_timeout_seconds.is_some_and(|seconds| !MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.contains(&seconds)) {
                 return Err(invalid(format!("request_timeout_seconds must be between {} and {} seconds", MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.start(), MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.end())));
+            }
+            if body.gateway_mode.as_deref().is_some_and(|mode| !matches!(mode, "shadow" | "enforce")) {
+                return Err(invalid("gateway_mode must be either shadow or enforce"));
             }
             if let Some(breaker) = &body.provider_circuit_breaker {
                 if !CIRCUIT_BREAKER_THRESHOLD_RANGE.contains(&breaker.failure_threshold) {
@@ -1401,6 +1409,30 @@ mod tests {
 
     fn deployment(provider: &str, model: &str) -> Value {
         json!({"provider": provider, "model_id": model, "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})
+    }
+
+    #[tokio::test]
+    async fn deployment_gateway_mode_defaults_to_shadow_and_rejects_unknown_modes() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+        let body = deployment("ollama", "qwen");
+        assert!(validate_body(CatalogKind::Deployment, &body).is_ok());
+        let created = repo.create(org, CatalogKind::Deployment, "shadow", &body, "alice").await?;
+        assert_eq!(created.body.get("gateway_mode"), None);
+        for mode in [json!("observe"), Value::Null] {
+            let mut invalid = body.clone();
+            invalid["gateway_mode"] = mode;
+            let error = validate_body(CatalogKind::Deployment, &invalid).unwrap_err().to_string();
+            assert!(error.contains("gateway_mode") && error.contains("shadow") && error.contains("enforce"), "{error}");
+        }
+        let mut enforce = body;
+        enforce["gateway_mode"] = json!("enforce");
+        assert!(validate_body(CatalogKind::Deployment, &enforce).is_ok());
+        Ok(())
     }
 
     /// A deployment carries the worker's silence limit for its model: a whole number of seconds from ten to an hour, kept as typed
