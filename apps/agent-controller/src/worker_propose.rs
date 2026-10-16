@@ -238,8 +238,7 @@ impl Worker {
                 propose_user_prompt(&context),
             )?,
         };
-        if checkpoint.published_proposal.is_some() {
-            let published = checkpoint.published_proposal.as_ref().expect("checked above");
+        if let Some(published) = &checkpoint.published_proposal {
             let outcome = published_proposal_outcome(published);
             let summary = if outcome == "proposal_updated" {
                 "the proposal revision was published on its existing merge request"
@@ -499,7 +498,7 @@ mod tests {
                 "tools/list" => json!({"tools": [
                     tool("get_file_content", json!({"repo_id": {"type": "string"}, "path": {"type": "string"}}), &["repo_id", "path"]),
                     tool("allocate_requirement_ids", json!({"repo_id": {"type": "string"}, "system_id": {"type": "string"}, "prefix": {"type": "string"}, "count": {"type": "integer"}}), &["prefix"]),
-                    tool("submit_proposal", json!({"repo_id": {"type": "string"}, "session_id": {"type": "string"}, "agent_run_id": {"type": "string"}, "client_event_id": {"type": "string"}, "repository_change_id": {"type": "string"}, "agent_task_id": {"type": "string"}, "slug": {"type": "string"}, "title": {"type": "string"}, "intent": {"type": "string"}, "proposal": {"type": "string"}, "design": {"type": "string"}, "tasks": {"type": "string"}, "specs": {"type": "array"}}), &["repo_id", "session_id", "agent_run_id", "client_event_id", "slug", "title", "intent", "proposal", "design", "tasks", "specs"]),
+                    tool("submit_proposal", json!({"repo_id": {"type": "string"}, "session_id": {"type": "string"}, "agent_run_id": {"type": "string"}, "client_event_id": {"type": "string"}, "repository_change_id": {"type": "string"}, "agent_task_id": {"type": "string"}, "slug": {"type": "string"}, "title": {"type": "string"}, "intent": {"type": "string"}, "proposal": {"type": "string"}, "design": {"type": "string"}, "tasks": {"type": "string"}, "specs": {"type": "array"}, "repair": {"type": "object"}}), &["repo_id", "session_id", "agent_run_id", "client_event_id"]),
                     tool("request_proposal_input", json!({"repo_id": {"type": "string"}, "session_id": {"type": "string"}, "agent_run_id": {"type": "string"}, "client_event_id": {"type": "string"}, "questions": {"type": "array"}}), &["repo_id", "session_id", "agent_run_id", "client_event_id", "questions"]),
                     tool("get_proposal_context", json!({"repo_id": {"type": "string"}, "agent_run_id": {"type": "string"}}), &["repo_id", "agent_run_id"]),
                     tool("create_checkpoint", json!({"repo_id": {"type": "string"}, "run_id": {"type": "string"}, "task_id": {"type": "string"}, "schema_version": {"type": "integer"}, "manifest": {"type": "object"}, "artifacts": {"type": "array"}}), &["repo_id", "run_id", "task_id", "schema_version", "manifest"]),
@@ -971,7 +970,7 @@ mod tests {
         // Identifiers the worker owns are not even shown to the model.
         let submit = requests.lock().unwrap()[0]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "mcp__submit_proposal").cloned().unwrap();
         let shown: Vec<&str> = submit["function"]["parameters"]["properties"].as_object().unwrap().keys().map(String::as_str).collect();
-        assert!(shown.contains(&"tasks") && shown.contains(&"specs") && !shown.contains(&"session_id") && !shown.contains(&"agent_run_id") && !shown.contains(&"client_event_id"), "{shown:?}");
+        assert!(shown.contains(&"tasks") && shown.contains(&"specs") && shown.contains(&"repair") && !shown.contains(&"session_id") && !shown.contains(&"agent_run_id") && !shown.contains(&"client_event_id"), "{shown:?}");
         let alloc = requests.lock().unwrap()[0]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "mcp__allocate_requirement_ids").cloned().unwrap();
         assert!(alloc["function"]["parameters"]["properties"].get("system_id").is_none(), "the model never picks a System");
         assert!(!names(&calls).iter().any(|n| n == "propose_file_change" || n == "open_merge_request"), "{:?}", names(&calls));
@@ -980,14 +979,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_result_the_platform_sends_back_for_repair_reaches_the_model_and_the_repaired_one_ends_the_run() {
-        let problems = json!([{"code": "requirement_id_not_issued", "subject": "REQ-X-9", "detail": "the platform never issued this id"}]);
-        let (mcp, calls) = platform(vec![json!({"outcome": "repair", "attempt": 1, "problems": problems}), json!({"outcome": "created", "attempt": 2, "problems": []})]).await;
-        let (model, requests) = scripted_model(vec![Err(("mcp__submit_proposal", a_submission())), Err(("mcp__submit_proposal", a_submission()))], None).await;
+        let problems = json!([{"code": "source_not_seen", "subject": "Модель видна", "detail": "file seed.txt was not returned by any read tool of this run: read it first"}]);
+        let missing_sources = json!([{"kind": "file", "reference": "seed.txt", "path": "seed.txt", "source_sha": null, "range": null}]);
+        let (mcp, calls) = platform(vec![json!({"outcome": "repair", "attempt": 1, "candidate_hash": "candidate-1", "problems": problems, "missing_sources": missing_sources}), json!({"outcome": "created", "attempt": 2, "problems": []})]).await;
+        let (model, requests) = scripted_model(vec![
+            Err(("mcp__submit_proposal", a_submission())),
+            Err(("mcp__get_file_content", json!({"path": "seed.txt"}))),
+            Err(("mcp__submit_proposal", json!({"repair": {"expected_candidate_hash": "candidate-1", "patches": []}}))),
+        ], None).await;
         let (result, _) = run(config(model, mcp)).await;
         result.unwrap();
-        let second = requests.lock().unwrap()[1]["messages"].to_string();
-        assert!(second.contains("requirement_id_not_issued") && second.contains("REQ-X-9"), "the model is told exactly what to fix: {second}");
+        let messages = requests.lock().unwrap();
+        let second = messages[1]["messages"].to_string();
+        assert!(second.contains("source_not_seen") && second.contains("seed.txt") && second.contains("candidate-1"), "the model is told what to read and which candidate to repair: {second}");
         assert_eq!(arguments_of(&calls, "submit_proposal").len(), 2);
+        assert_eq!(arguments_of(&calls, "get_file_content").len(), 1, "the worker reads a missing source before repair");
+        let repair = &arguments_of(&calls, "submit_proposal")[1];
+        assert_eq!(repair["repair"]["expected_candidate_hash"], "candidate-1");
+        assert!(["slug", "title", "intent", "proposal", "design", "tasks", "specs"].iter().all(|field| repair.get(field).is_none()), "the worker does not rewrite the full candidate: {repair}");
         assert_eq!(terminal(&calls).unwrap()["outcome"], "proposal_created");
     }
 

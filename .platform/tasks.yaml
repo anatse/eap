@@ -33,6 +33,16 @@ tasks:
     contexts: [ci/managed-retry-active-time]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "managed_retry_tests::active_time_", "--"]
+  - id: managed-proposal-repair-worker
+    type: test
+    contexts: [ci/managed-proposal-repair-worker]
+    command: ["cargo", "test", "--locked", "-p", "agent-controller", "a_result_the_platform_sends_back_for_repair_reaches_the_model_and_the_repaired_one_ends_the_run", "--", "--nocapture"]
+  - id: managed-proposal-repair
+    type: test
+    contexts: [ci/managed-proposal-repair]
+    services: [postgres-vector]
+    depends_on: [managed-proposal-repair-worker]
+    command: ["cargo", "test", "--locked", "-p", "server", "tests::proposals_tests::proposal_repair_", "--", "--nocapture"]
   - id: managed-agent-controller-active-time-build
     type: test
     contexts: [build-task/managed-agent-controller-active-time]

@@ -2990,7 +2990,7 @@ impl AgentGateway {
     /// The template is never substituted, and the agent writes no git itself.
     #[tool(
         name = "submit_proposal",
-        description = "Submit the OpenSpec change (intent, proposal, design, tasks, spec deltas) that answers a conversation. The platform validates it (requirement ids from allocate_requirement_ids, scenarios with WHEN/THEN, tasks with requirement, proof, trap and acyclic dependencies); a valid result becomes a branch and a draft merge request, an invalid one is returned once for repair, and a second invalid one ends the run as proposal_invalid"
+        description = "Submit an OpenSpec change or repair its durable candidate with a bounded compare-and-swap patch. The platform validates the complete candidate and source ledger; a valid result becomes a branch and draft merge request, while a second invalid result ends the run as proposal_invalid"
     )]
     async fn submit_proposal(&self, Parameters(params): Parameters<SubmitProposalParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<SubmitProposalOutput>, McpError> {
         self.submit_proposal_impl(params, parts).await
