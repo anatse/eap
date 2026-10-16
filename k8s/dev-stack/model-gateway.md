@@ -1,5 +1,21 @@
 # Model Gateway в dev-stack
 
+## Развернуть скриптом
+
+`scripts/run-model-gateway-k8s.sh up` делает всё подряд так же, как
+`scripts/run-agent-controller-k8s.sh` делает для контроллера: применяет миграции
+(`scripts/migrate.sh`), собирает образ `localhost/enterprise-git-platform/model-gateway:dev`,
+импортирует его в containerd узла (`ctr`), создаёт оба Secret (адреса БД и Vault берутся
+с адреса узла, служебный токен создаётся один раз и при повторном запуске не меняется),
+применяет манифест с локальным образом (`imagePullPolicy: Never`), перезапускает pod'ы и
+ждёт готовности. Готовность означает, что `/readyz` отвечает, то есть БД достижима из pod'а.
+Команды `down` и `status` убирают и показывают развёрнутое. Настройки и умолчания описаны
+в начале скрипта. Тест скрипта на подставных командах: `scripts/test-run-model-gateway-k8s.sh`.
+
+Контроллеру адрес передаётся переменной `APP_MODEL_GATEWAY_URL` при запуске
+`scripts/run-agent-controller-k8s.sh` (она попадает в ConfigMap `agent-controller-config`,
+ключ `model-gateway-url`); без неё Job'ы ходят к провайдеру напрямую, как раньше.
+
 `model-gateway.yaml` задаёт две реплики, ClusterIP `model-gateway:8081`,
 ServiceAccount без RBAC и без монтирования токена, ресурсы и HTTP-пробы.
 `/readyz` выполняет `SELECT 1` с общим таймаутом 1 с, `/healthz` не зависит

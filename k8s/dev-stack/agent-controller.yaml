@@ -141,6 +141,14 @@ spec:
                   name: agent-controller-config
                   key: worker-model-tool-call-mode
                   optional: true
+            # Empty or absent: the Jobs call the model provider directly. Set (scripts/run-model-gateway-k8s.sh prints the address): they call the
+            # Model Gateway at {url}/v1/deployments/{id} with the run's grant.
+            - name: APP_MODEL_GATEWAY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: model-gateway-url
+                  optional: true
             - name: APP_WORKER_MODEL_SECRET_NAME
               valueFrom:
                 configMapKeyRef:
