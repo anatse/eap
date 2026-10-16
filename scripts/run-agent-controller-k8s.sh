@@ -156,6 +156,7 @@ up() {
         --from-literal=worker-model-id="$worker_model_id" \
         --from-literal=worker-model-tool-call-mode="${APP_WORKER_MODEL_TOOL_CALL_MODE:-standard}" \
         --from-literal=worker-model-secret-name=agent-worker-model-credentials \
+        --from-literal=model-gateway-url="${APP_MODEL_GATEWAY_URL:-}" \
         --from-literal=worker-model-secret-key=api_key \
         --from-literal=worker-task-prompt="${APP_WORKER_TASK_PROMPT:-}" \
         --from-literal=worker-check-command="$APP_WORKER_CHECK_COMMAND" \
