@@ -28,6 +28,7 @@ mod mcp_tools_tests;
 mod model_admission_tests;
 mod model_quota_workers_tests;
 mod model_quota_recovery_tests;
+mod model_quota_ack_tests;
 mod models_deployments_tests;
 mod product_process_tests;
 mod proposals_tests;
