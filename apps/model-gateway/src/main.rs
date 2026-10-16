@@ -28,6 +28,7 @@ async fn main() -> anyhow::Result<()> {
         // The decryption of a key is not audited from here yet; that is named in the review of task 2.1.
         secrets: Arc::new(secrets::KmsEnvelopeSecretStore::new(pool.clone(), vault, Arc::new(secrets::NoopAuditSink))),
         ledger: Arc::new(model_core::PostgresModelLedger::new(pool.clone())),
+        service_token: std::env::var("APP_GATEWAY_SERVICE_TOKEN").ok().filter(|token| !token.is_empty()),
         pool,
     });
     let listener = tokio::net::TcpListener::bind(setting("APP_GATEWAY_BIND_ADDR", "0.0.0.0:8081")).await.context("bind the gateway address")?;

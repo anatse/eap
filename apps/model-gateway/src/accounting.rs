@@ -99,6 +99,34 @@ pub struct AdmittedRequest {
     pub origin: String,
 }
 
+/// What the ledger is told when a call is done: a run's request or a diagnostic of the control plane.
+#[derive(Debug, Clone)]
+pub enum Settlement {
+    Run(AdmittedRequest),
+    Diagnostic { deployment_id: Uuid, request_key: String },
+}
+
+impl Settlement {
+    pub async fn settle(&self, ledger: &dyn ModelLedger, outcome: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) {
+        match self {
+            Self::Run(request) => settle(ledger, request, outcome, input_tokens, output_tokens).await,
+            Self::Diagnostic { deployment_id, request_key } => {
+                // A diagnostic has no breaker and no outcome: only its tokens are recorded. A failed write is tried once more, as the server did.
+                let mut last_error = None;
+                for _ in 0..2 {
+                    match ledger.record_diagnostic_usage(*deployment_id, request_key, input_tokens, output_tokens).await {
+                        Ok(_) => return,
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                if let Some(error) = last_error {
+                    tracing::error!(%error, %deployment_id, "gateway could not write the usage of a diagnostic request");
+                }
+            }
+        }
+    }
+}
+
 /// Writes what the request took. The ledger takes the first final record of a request and repeats the same one, so this is safe to call again.
 pub async fn settle(ledger: &dyn ModelLedger, request: &AdmittedRequest, outcome: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) {
     let event = NewDeploymentTokenUsageEvent {
