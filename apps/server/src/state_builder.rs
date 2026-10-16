@@ -133,6 +133,7 @@ pub(crate) async fn build_state(
     let releases: Arc<dyn ReleaseRepository> = Arc::new(PostgresReleaseRepository::new(db_pool.clone()));
     let agent_tasks: Arc<dyn AgentTaskRepository> = Arc::new(PostgresAgentTaskRepository::new(db_pool.clone()));
     let agent_runs: Arc<dyn AgentRunRepository> = Arc::new(PostgresAgentRunRepository::new(db_pool.clone()));
+    let model_ledger: Arc<dyn model_core::ModelLedger> = Arc::new(model_core::PostgresModelLedger::new(db_pool.clone()));
     let conversations: Arc<dyn ConversationRepository> = Arc::new(PostgresConversationRepository::new(db_pool.clone()));
     let model_catalog: Arc<dyn metadata::ModelCatalogRepository> = Arc::new(metadata::PostgresModelCatalogRepository::new(db_pool.clone()));
     let agent_run_feedback: Arc<dyn AgentRunFeedbackRepository> = Arc::new(PostgresAgentRunFeedbackRepository::new(db_pool.clone()));
@@ -323,6 +324,7 @@ pub(crate) async fn build_state(
         releases,
         agent_tasks,
         agent_runs,
+        model_ledger,
         conversations,
         model_catalog,
         agent_run_feedback,

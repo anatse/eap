@@ -527,10 +527,15 @@ impl AgentGateway {
             usage_source: params.usage_source.clone(),
         };
         let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref(), &usage).await.map_err(Self::map_agent_run_error)?;
-        if run.status.is_terminal()
-            && let Err(error) = self.agent_runs.mark_unreported_model_requests_unknown(run.id).await
-        {
-            tracing::warn!(%error, run_id = %run.id, "terminal run retained unresolved model request reservations conservatively");
+        if run.status.is_terminal() {
+            match &self.model_ledger {
+                Some(ledger) => {
+                    if let Err(error) = ledger.mark_unreported_model_requests_unknown(run.id).await {
+                        tracing::warn!(%error, run_id = %run.id, "terminal run retained unresolved model request reservations conservatively");
+                    }
+                }
+                None => tracing::error!(run_id = %run.id, "no model ledger is configured, so the unreported model requests of an ended run stay reserved"),
+            }
         }
         if let Some(failure) = &params.failure {
             self.agent_runs.record_failure(run.id, &claims.subject, &failure.class, &failure.data).await.map_err(Self::map_agent_run_error)?;
@@ -639,7 +644,8 @@ impl AgentGateway {
         }
         let deployment_catalog_entity_id = params.deployment_catalog_entity_id.or(run.deployment_catalog_entity_id).ok_or_else(||
             McpError::invalid_request("agent run has no managed model deployment", None))?;
-        let (event, created) = self.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
+        let ledger = self.model_ledger.as_ref().ok_or_else(|| McpError::internal_error("the model ledger is not configured on this gateway", None))?;
+        let (event, created) = ledger.record_deployment_usage(model_core::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id, repo_id, agent_run_id: run.id, subject: claims.subject,
             request_key: params.request_key, origin: params.origin,
             input_tokens: params.input_tokens, output_tokens: params.output_tokens,

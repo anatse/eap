@@ -6,7 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use common::{RepoId, Result};
-use metadata::{AgentRunRepository, BreakerGate, DeploymentTokenUsageEvent, NewDeploymentTokenUsageAdmission};
+use crate::ledger::{BreakerGate, DeploymentTokenUsageEvent, ModelLedger, NewDeploymentTokenUsageAdmission};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -111,7 +111,7 @@ impl AdmissionOutcome {
 ///
 /// An open breaker refuses before anything is reserved, with its own code; after the cooldown exactly one request is let through as the probe.
 /// A refusal is not a call to the model and leaves no ledger row. The probe permit goes back when the budget refuses or admission fails.
-pub async fn admit(runs: &dyn AgentRunRepository, settings: &DeploymentSettings, request: AdmissionRequest) -> Result<AdmissionOutcome> {
+pub async fn admit(ledger: &dyn ModelLedger, settings: &DeploymentSettings, request: AdmissionRequest) -> Result<AdmissionOutcome> {
     let DeploymentSettings { token_limit, window_seconds, max_output_tokens } = *settings;
     // A request whose reservation exceeds the whole limit can never be admitted: refuse it now, without a retry time.
     let needed_tokens = u128::try_from(request.estimated_input_tokens.max(0).saturating_add(max_output_tokens.unwrap_or_default().max(0))).unwrap_or_default();
@@ -121,7 +121,7 @@ pub async fn admit(runs: &dyn AgentRunRepository, settings: &DeploymentSettings,
         return Ok(AdmissionOutcome::RequestTooLarge { needed_tokens, token_limit: limit, estimated_input_tokens: request.estimated_input_tokens, max_output_tokens });
     }
     let (deployment_id, run_id, request_key) = (request.deployment_id, request.run_id, request.request_key.clone());
-    let probe_deadline_seconds = match runs.breaker_gate(deployment_id, &request_key, run_id).await? {
+    let probe_deadline_seconds = match ledger.breaker_gate(deployment_id, &request_key, run_id).await? {
         BreakerGate::Closed => None,
         BreakerGate::Probe { deadline_seconds } => Some(deadline_seconds),
         BreakerGate::Refused { retry_at } => return Ok(AdmissionOutcome::CircuitOpen { retry_at }),
@@ -129,7 +129,7 @@ pub async fn admit(runs: &dyn AgentRunRepository, settings: &DeploymentSettings,
     // The probe permit is held by a request that never reached the model when the budget refuses it or admission fails: give it back.
     let give_back_probe = || async {
         if probe_deadline_seconds.is_some()
-            && let Err(error) = runs.release_breaker_probe(deployment_id, &request_key).await
+            && let Err(error) = ledger.release_breaker_probe(deployment_id, &request_key).await
         {
             tracing::warn!(%error, %deployment_id, "failed to give the breaker probe permit back");
         }
@@ -144,13 +144,13 @@ pub async fn admit(runs: &dyn AgentRunRepository, settings: &DeploymentSettings,
         estimated_input_tokens: request.estimated_input_tokens,
         max_output_tokens,
     };
-    match runs.admit_deployment_usage_request(admission, token_limit, window_seconds).await {
+    match ledger.admit_deployment_usage_request(admission, token_limit, window_seconds).await {
         Ok(Some((event, created))) => Ok(AdmissionOutcome::Admitted { event: Box::new(event), created, max_output_tokens, probe_deadline_seconds }),
         Ok(None) => {
             give_back_probe().await;
             // The refusal says when the budget may admit again, so the worker waits for that instead of guessing.
             let retry_at = match (token_limit, window_seconds, max_output_tokens) {
-                (Some(limit), Some(window), Some(output)) => admission_retry_at(runs, deployment_id, limit, window, output, needed_tokens).await?,
+                (Some(limit), Some(window), Some(output)) => admission_retry_at(ledger, deployment_id, limit, window, output, needed_tokens).await?,
                 _ => None,
             };
             Ok(AdmissionOutcome::BudgetRefused { retry_at })

@@ -746,6 +746,9 @@ pub struct AgentGateway {
     agent_tasks: Arc<dyn AgentTaskRepository>,
     /// Pilot Track PT-1: durable lifecycle for one agent execution.
     agent_runs: Arc<dyn AgentRunRepository>,
+    /// The ledger of model requests (`model-core`), for the receipt of a model request and for the requests a run leaves unreported when it ends.
+    /// Set by the composition root with [`AgentGateway::with_model_ledger`]; a gateway without one refuses a receipt.
+    model_ledger: Option<Arc<dyn model_core::ModelLedger>>,
     context_packs: Arc<dyn ContextPackRepository>,
     checkpoints: Arc<dyn metadata::CheckpointRepository>,
     blob_store: Arc<dyn storage::BlobStore>,

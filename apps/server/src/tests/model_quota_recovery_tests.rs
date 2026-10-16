@@ -16,7 +16,7 @@ use super::model_quota_workers_tests::{quota_fixture, seed_deployment, seed_run}
         let app = build_app(quota.state.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let pool = quota.state.db_pool.clone();
-        let runs = quota.state.agent_runs.clone();
+        let runs = quota.state.model_ledger.clone();
         let limit = 100_000;
         let deployment = seed_deployment(&quota, "quota-crash", limit).await;
         let (run_id, repo_id, token) = seed_run(&quota, deployment, "quota-crash", "quota-crash-agent", None).await;
@@ -37,7 +37,7 @@ use super::model_quota_workers_tests::{quota_fixture, seed_deployment, seed_run}
         let reserved = rows[0].1;
         assert_eq!((rows[0].0.as_str(), rows[0].2), ("reserved", true), "{rows:?}");
         assert!(reserved > 60, "the reservation is held: {rows:?}");
-        let request = |key: &str, estimated: i64| metadata::NewDeploymentTokenUsageAdmission {
+        let request = |key: &str, estimated: i64| model_core::NewDeploymentTokenUsageAdmission {
             deployment_catalog_entity_id: deployment, repo_id, agent_run_id: run_id, subject: "quota-crash-agent".into(),
             request_key: key.into(), origin: "explore".into(), estimated_input_tokens: estimated, max_output_tokens: Some(60),
         };
@@ -54,7 +54,7 @@ use super::model_quota_workers_tests::{quota_fixture, seed_deployment, seed_run}
         let after = state_of(pool.clone()).await?;
         assert_eq!((after[0].0.as_str(), after[0].1, after[0].2), ("unknown", 0, true), "{after:?}");
         let (second_run, second_repo, _) = seed_run(&quota, deployment, "quota-crash", "quota-crash-agent-two", None).await;
-        let tiny = metadata::NewDeploymentTokenUsageAdmission {
+        let tiny = model_core::NewDeploymentTokenUsageAdmission {
             deployment_catalog_entity_id: deployment, repo_id: second_repo, agent_run_id: second_run, subject: "quota-crash-agent-two".into(),
             request_key: "crash:tiny".into(), origin: "explore".into(), estimated_input_tokens: 1, max_output_tokens: Some(60),
         };
@@ -96,12 +96,12 @@ use super::model_quota_workers_tests::{quota_fixture, seed_deployment, seed_run}
             "test-admin",
         ).await?.id;
         let (run_id, repo_id, token) = seed_run(&quota, deployment, "quota-late", "quota-late-agent", None).await;
-        let runs = quota.state.agent_runs.clone();
-        let admit = |key: &str| metadata::NewDeploymentTokenUsageAdmission {
+        let runs = quota.state.model_ledger.clone();
+        let admit = |key: &str| model_core::NewDeploymentTokenUsageAdmission {
             deployment_catalog_entity_id: deployment, repo_id, agent_run_id: run_id, subject: "quota-late-agent".into(),
             request_key: key.into(), origin: "explore".into(), estimated_input_tokens: 40, max_output_tokens: Some(60),
         };
-        let receipt = |key: &str, input, output, outcome: &str| metadata::NewDeploymentTokenUsageEvent {
+        let receipt = |key: &str, input, output, outcome: &str| model_core::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment, repo_id, agent_run_id: run_id, subject: "quota-late-agent".into(),
             request_key: key.into(), origin: "explore".into(), input_tokens: input, output_tokens: output, request_outcome: outcome.into(),
         };

@@ -12,7 +12,7 @@ pub struct DeploymentBudgetUsage {
 #[allow(clippy::indexing_slicing)]
 /// When a request needing `needed_tokens` can next be admitted, from the same window the budget endpoint reads (`None`: never, or no event frees room).
 pub fn deployment_budget_retry_at(
-    snapshot: &metadata::DeploymentTokenBudgetSnapshot,
+    snapshot: &crate::ledger::DeploymentTokenBudgetSnapshot,
     usage: &DeploymentBudgetUsage,
     token_limit: i64,
     window_seconds: i64,
@@ -28,14 +28,14 @@ pub fn deployment_budget_retry_at(
     if fits(usage.used, usage.unknown) {
         return Some(snapshot.now);
     }
-    let is_unknown = |event: &metadata::DeploymentTokenUsageEvent| {
+    let is_unknown = |event: &crate::ledger::DeploymentTokenUsageEvent| {
         event.request_state == "unknown" || event.is_unknown || event.input_tokens.is_none_or(|tokens| tokens < 0) || event.output_tokens.is_none_or(|tokens| tokens < 0)
     };
-    let event_tokens = |event: &metadata::DeploymentTokenUsageEvent| {
+    let event_tokens = |event: &crate::ledger::DeploymentTokenUsageEvent| {
         u128::try_from(event.input_tokens.unwrap_or_default()).unwrap_or_default()
             .saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())
     };
-    let expiry = |event: &metadata::DeploymentTokenUsageEvent| {
+    let expiry = |event: &crate::ledger::DeploymentTokenUsageEvent| {
         chrono::Duration::try_seconds(window_seconds).and_then(|window| event.server_recorded_at.checked_add_signed(window))
     };
     let mut expiries = snapshot.events.iter().filter(|event| event.request_state != "reserved").filter_map(|event| expiry(event).map(|at| (at, Some(event), None)))
@@ -64,20 +64,20 @@ pub fn deployment_budget_retry_at(
 
 /// The usage of the window, read the same way for the budget endpoint and for enforcement.
 pub fn deployment_budget_usage(
-    snapshot: &metadata::DeploymentTokenBudgetSnapshot,
+    snapshot: &crate::ledger::DeploymentTokenBudgetSnapshot,
     max_output_tokens: i64,
 ) -> DeploymentBudgetUsage {
     let tokens_or_zero = |tokens: Option<i64>| match tokens {
         Some(tokens) if tokens >= 0 => tokens as u128,
         _ => 0,
     };
-    let is_unknown = |event: &metadata::DeploymentTokenUsageEvent| {
+    let is_unknown = |event: &crate::ledger::DeploymentTokenUsageEvent| {
         event.request_state == "unknown"
             || event.is_unknown
             || event.input_tokens.is_none_or(|tokens| tokens < 0)
             || event.output_tokens.is_none_or(|tokens| tokens < 0)
     };
-    let event_tokens = |event: &metadata::DeploymentTokenUsageEvent| {
+    let event_tokens = |event: &crate::ledger::DeploymentTokenUsageEvent| {
         tokens_or_zero(event.input_tokens).saturating_add(tokens_or_zero(event.output_tokens))
     };
     let used = snapshot
@@ -149,14 +149,14 @@ pub fn deployment_budget_usage(
 /// REQ-ACI-026 (ACI 5.1): when a refused admission may next be re-estimated, from the same window the budget endpoint
 /// reads. `None` when the window has no event that frees room.
 pub async fn admission_retry_at(
-    runs: &dyn metadata::AgentRunRepository,
+    ledger: &dyn crate::ledger::ModelLedger,
     deployment_id: uuid::Uuid,
     token_limit: i64,
     window_seconds: i64,
     max_output_tokens: i64,
     needed_tokens: u128,
 ) -> common::Result<Option<chrono::DateTime<chrono::Utc>>> {
-    let snapshot = runs.deployment_usage_window(deployment_id, window_seconds).await?;
+    let snapshot = ledger.deployment_usage_window(deployment_id, window_seconds).await?;
     let usage = deployment_budget_usage(&snapshot, max_output_tokens);
     Ok(deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds, needed_tokens))
 }
@@ -170,8 +170,8 @@ mod deployment_budget_retry_tests {
     use common::RepoId;
     use uuid::Uuid;
 
-    fn known_event(recorded_at: DateTime<chrono::Utc>, input: i64, output: i64) -> metadata::DeploymentTokenUsageEvent {
-        metadata::DeploymentTokenUsageEvent {
+    fn known_event(recorded_at: DateTime<chrono::Utc>, input: i64, output: i64) -> crate::ledger::DeploymentTokenUsageEvent {
+        crate::ledger::DeploymentTokenUsageEvent {
             id: Uuid::new_v4(),
             deployment_catalog_entity_id: Uuid::new_v4(),
             repo_id: RepoId::new(Uuid::new_v4()),
@@ -190,8 +190,8 @@ mod deployment_budget_retry_tests {
     }
 
     // Window 3600 s, limit 1000. One known response of 500 tokens recorded 600 s ago.
-    fn one_response_snapshot(now: DateTime<chrono::Utc>) -> metadata::DeploymentTokenBudgetSnapshot {
-        metadata::DeploymentTokenBudgetSnapshot {
+    fn one_response_snapshot(now: DateTime<chrono::Utc>) -> crate::ledger::DeploymentTokenBudgetSnapshot {
+        crate::ledger::DeploymentTokenBudgetSnapshot {
             now,
             history_started_at: None,
             events: vec![known_event(now - chrono::Duration::seconds(600), 300, 200)],

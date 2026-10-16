@@ -5,8 +5,8 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use common::{Error, RepoId, Result};
-use metadata::{AgentRunRepository, CatalogEntity};
-use model_core::{admit, estimated_input_tokens_of_body, AdmissionOutcome, AdmissionRequest, DeploymentSettings};
+use metadata::CatalogEntity;
+use model_core::{admit, estimated_input_tokens_of_body, AdmissionOutcome, AdmissionRequest, DeploymentSettings, ModelLedger};
 use uuid::Uuid;
 
 /// The run a call belongs to, as its grant and the platform's record of the run establish it.
@@ -20,7 +20,7 @@ pub struct CallingRun {
 /// Decides whether the call with `body` may go to the provider of `deployment`, and reserves what it will take. The estimate of the input is
 /// read from the bytes of the call with the function the worker uses.
 pub async fn admit_call(
-    runs: &dyn AgentRunRepository,
+    ledger: &dyn ModelLedger,
     deployment: &CatalogEntity,
     run: &CallingRun,
     request_key: &str,
@@ -29,7 +29,7 @@ pub async fn admit_call(
 ) -> Result<AdmissionOutcome> {
     let estimate = estimated_input_tokens_of_body(body).map_err(|error| Error::InvalidInput(format!("the request body is not JSON: {error}")))?;
     admit(
-        runs,
+        ledger,
         &DeploymentSettings::from_body(&deployment.body),
         AdmissionRequest {
             deployment_id: deployment.id,

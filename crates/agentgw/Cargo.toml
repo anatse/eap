@@ -40,6 +40,7 @@ intelligence = { workspace = true }
 kube = { version = "4", default-features = false, features = ["client", "rustls-tls"] }
 k8s-openapi = { version = "0.28", features = ["latest"] }
 metadata = { workspace = true }
+model-core = { workspace = true, features = ["admission"] }
 futures = "0.3"
 # repository-native-build-tasks 2.2: the Jenkins external runner talks
 # plain HTTP to Jenkins' own REST API -- the same minimal feature set

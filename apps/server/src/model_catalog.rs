@@ -16,7 +16,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use common::{Error, OrgId, SecretId};
-use metadata::{CatalogEntity, CatalogKind, NewDeploymentDiagnosticUsageReservation};
+use metadata::{CatalogEntity, CatalogKind};
+use model_core::NewDeploymentDiagnosticUsageReservation;
 use model_core::{deployment_budget_retry_at, deployment_budget_usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,7 +65,7 @@ pub(crate) async fn managed_deployment_budget_available(
     };
     let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_i64).unwrap_or_default();
     let snapshot = state
-        .agent_runs
+        .model_ledger
         .deployment_usage_window(id, window_seconds)
         .await?;
     let usage = deployment_budget_usage(&snapshot, max_output_tokens);
@@ -78,7 +79,7 @@ pub(crate) async fn managed_deployment_budget_available(
 }
 
 struct CatalogDiagnosticBudget {
-    repository: std::sync::Arc<dyn metadata::AgentRunRepository>,
+    repository: std::sync::Arc<dyn model_core::ModelLedger>,
     deployment_id: Uuid,
     operation_id: Uuid,
     token_limit: Option<i64>,
@@ -341,7 +342,7 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let window_seconds = entity.body.get("token_window_seconds").and_then(Value::as_i64);
     let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_i64).unwrap_or_default();
     let Some((token_limit, window_seconds)) = token_limit.zip(window_seconds) else {
-        let history_started_at = state.agent_runs.deployment_usage_history_started_at(id).await.map_err(error_response)?;
+        let history_started_at = state.model_ledger.deployment_usage_history_started_at(id).await.map_err(error_response)?;
         return Ok(Json(serde_json::json!({
             "status":"disabled", "deployment_catalog_entity_id":id, "token_limit":null,
             "token_window_seconds":null, "used_tokens":null, "remaining_tokens":null,
@@ -349,7 +350,7 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
             "history_started_at":history_started_at, "history_complete":false, "approximate_mode":false
         })));
     };
-    let snapshot = state.agent_runs.deployment_usage_window(id, window_seconds).await.map_err(error_response)?;
+    let snapshot = state.model_ledger.deployment_usage_window(id, window_seconds).await.map_err(error_response)?;
     let usage = deployment_budget_usage(&snapshot, max_output_tokens);
     let used = usage.used;
     let reserved = usage.reserved;
@@ -357,7 +358,7 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let conflict = budget_config_conflict(&entity.body);
     let status = if conflict.is_some() { "incompatible" } else if unknown > 0 { "unknown" } else if used.saturating_add(reserved) >= token_limit as u128 { "exhausted" } else { "available" };
     let remaining = if status == "unknown" { 0 } else { (token_limit as u128).saturating_sub(used).saturating_sub(reserved).min(i64::MAX as u128) as i64 };
-    let expiry = |event: &metadata::DeploymentTokenUsageEvent| {
+    let expiry = |event: &model_core::DeploymentTokenUsageEvent| {
         chrono::Duration::try_seconds(window_seconds).and_then(|window| event.server_recorded_at.checked_add_signed(window))
     };
     let diagnostic_expiries = snapshot.diagnostic_events.iter().filter(|e| e.request_state != "reserved")
@@ -1169,7 +1170,7 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
 
     let max_output_tokens = deployment_response_limit(&entity.body);
     let budget = CatalogDiagnosticBudget {
-        repository: state.agent_runs.clone(),
+        repository: state.model_ledger.clone(),
         deployment_id: entity.id,
         operation_id: Uuid::new_v4(),
         token_limit: entity.body.get("token_limit").and_then(Value::as_i64),
@@ -1307,7 +1308,7 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     let notes = deployment_notes(&state, &entity).await?;
     let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
     let max_output_tokens = deployment_response_limit(&entity.body);
-    let budget = CatalogDiagnosticBudget { repository: state.agent_runs.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
+    let budget = CatalogDiagnosticBudget { repository: state.model_ledger.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
     let result = crate::model_verify::probe_proposal_repeated_with_budget(
         provider["base_url"].as_str().unwrap_or_default(),
         api_key.as_deref(),
@@ -1411,7 +1412,7 @@ pub async fn verify_coding(State(state): State<AppState>, headers: HeaderMap, Pa
     let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
     let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
     let max_output_tokens = deployment_response_limit(&entity.body);
-    let budget = CatalogDiagnosticBudget { repository: state.agent_runs.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
+    let budget = CatalogDiagnosticBudget { repository: state.model_ledger.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
     let result = crate::model_verify::probe_coding_repeated_with_budget(
         provider["base_url"].as_str().unwrap_or_default(),
         api_key.as_deref(),

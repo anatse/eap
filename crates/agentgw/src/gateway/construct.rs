@@ -66,6 +66,7 @@ impl AgentGateway {
             check_runs,
             agent_tasks,
             agent_runs,
+            model_ledger: None,
             context_packs,
             checkpoints,
             blob_store,
@@ -78,6 +79,12 @@ impl AgentGateway {
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
             validation_job_runner: None,
         }
+    }
+    /// Gives the gateway the ledger of model requests. Without it the tool `record_agent_run_usage` refuses, and a run that ends leaves its
+    /// unreported requests as they are.
+    pub fn with_model_ledger(mut self, ledger: Arc<dyn model_core::ModelLedger>) -> Self {
+        self.model_ledger = Some(ledger);
+        self
     }
     /// Replaces the Kubernetes validation Job, for a composition root that has no cluster; `None`
     /// keeps the Job.

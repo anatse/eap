@@ -194,3 +194,11 @@ CNI, применяющим политики; на стенде оно чест�
 - **F2 = A.** Оценка input (`request_measurements`) живёт в `model-core`; `worker.rs` вызывает её вместо собственной копии (правка одной функции в горячей зоне). Оценка не требует БД, поэтому она доступна без feature `admission`, и `agent-worker` не тянет `metadata`.
 - **F3.** Серверный хендлер admit — тонкая обёртка над `model_core::admit`; в `model-gateway` есть модуль `admission` с тем же вызовом, но к хендлеру вызова он подключается только в 3.2. Паритет доказывается тестом сервера: те же входные данные на одной БД через REST сервера и через функцию gateway.
 - **F4.** Имя `model-core`; правило `lint-deps`: не зависит от `server`, `agent-controller`, `agentgw`, `model-gateway`.
+
+## Решения по 3.6 (приняты пользователем 2026-10-16)
+
+- **G1.** Ledger и breaker выносятся в `crates/model-core` как трейт `ModelLedger` с реализацией `PostgresModelLedger`; методы уходят из `AgentRunRepository`. Вызывающие получают ledger отдельным объектом: `AppState.model_ledger` у сервера и `AgentGateway::with_model_ledger` у шлюза агентов (builder, а не новый позиционный аргумент `AgentGateway::new`, чтобы не конфликтовать с чужими правками конструктора). Шлюз без ledger отказывает в `record_agent_run_usage`; ledger получает только шлюз `/mcp`, шлюз консьюмера `verify-trigger` его не использует и не получает.
+- **G2.** `model-core` зависит от платформенных crate'ов только от `common` (`lint-deps`, `only: [common]`). Проверку «run, его владелец и deployment принадлежат друг другу» он делает собственным чтением таблицы `agent_run` (колонки `id`, `repo_id`, `subject`, `status`, оба deployment id) — это явная связь с чужой таблицей. Паузу breaker он пишет в `model_deployment_pause` собственным SQL. Тесты создают run через `metadata` как dev-зависимость (dev-рёбра `lint-deps` не считает).
+- **G3.** Перенос выполнен одним MR: половинчатого состояния без дублирования нет. Методы в старом трейте не оставлены.
+- **G4.** Вне 3.6: сырой SQL по таблицам ledger в `apps/server` (`managed_job_intents.rs`, `model_catalog.rs`) — запросы диспетчера и страницы Models, не API ledger; дубль upsert паузы в `managed_job_intents.rs`.
+
