@@ -43,6 +43,7 @@ pub struct AgentRunResponse {
     pub profile_version: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_catalog_entity_id: Option<Uuid>,
+    pub gateway_mode: String,
     pub status: &'static str,
     pub context_pack_id: Option<Uuid>,
     /// Hash of the immutable Context Pack manifest attached to this run.
@@ -159,6 +160,7 @@ impl From<AgentRun> for AgentRunResponse {
             profile_id: run.profile_id,
             profile_version: run.profile_version,
             deployment_catalog_entity_id: run.deployment_catalog_entity_id,
+            gateway_mode: run.gateway_mode,
             status: run.status.as_str(),
             context_pack_id: run.context_pack_id,
             context_pack_manifest_hash: None,
