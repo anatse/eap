@@ -323,7 +323,7 @@ export function OrgModelsPage() {
             {of("deployment").map((e) => (
               <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
-                extra={[t("org_models.gateway_mode_value", { mode: text(e.body, "gateway_mode") || "shadow" }), e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
+                extra={[t("org_models.gateway_mode_value", { mode: text(e.body, "gateway_mode") || "shadow" }), t("org_models.output_cap_value", { name: text(e.body, "output_cap_parameter") || "max_tokens" }), e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
                 budget={<DeploymentBudgetStatus state={deploymentBudgets[e.id]} />}
                 verification={<><VerificationBadge verification={verifications[e.id] ?? null} /><AdmissionBadge role="propose" admission={admissions[e.id] ?? null} /><AdmissionBadge role="coding" admission={codingAdmissions[e.id] ?? null} /></>}
                 onVerify={() => void runVerify(e)} verifying={verifying === e.id}
@@ -819,6 +819,8 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [breakerThreshold, setBreakerThreshold] = useState(breaker?.failure_threshold == null ? "" : String(breaker.failure_threshold));
   const [breakerCooldown, setBreakerCooldown] = useState(breaker?.cooldown_seconds == null ? "" : String(breaker.cooldown_seconds));
   const [gatewayMode, setGatewayMode] = useState(text(body, "gateway_mode") || "shadow");
+  // REQ-MGW-006: the name under which the gateway sends the response limit. A deployment saved before the setting existed sends max_tokens.
+  const [outputCap, setOutputCap] = useState(text(body, "output_cap_parameter") || "max_tokens");
   const skills = body.skills as { max_chars?: number; form?: string; notes?: string | null; tools?: string[] | null; set?: string | null } | null | undefined;
   const [skillForm, setSkillForm] = useState<string>(skills?.form ?? "json-call");
   const [skillChars, setSkillChars] = useState(String(skills?.max_chars ?? 4000));
@@ -911,6 +913,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           ...(requestTimeout.trim() === "" ? {} : { request_timeout_seconds: Number(requestTimeout) }),
           ...(breakerThreshold.trim() === "" ? {} : { provider_circuit_breaker: { failure_threshold: Number(breakerThreshold), cooldown_seconds: Number(breakerCooldown) } }),
           gateway_mode: gatewayMode,
+          output_cap_parameter: outputCap,
           enabled,
         };
       } else if (kind === "skillset") {
@@ -1076,6 +1079,13 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <select aria-label={t("org_models.gateway_mode_label")} className={SELECT_CLASS} value={gatewayMode} onChange={(e) => setGatewayMode(e.target.value)}>
                   <option value="shadow">{t("org_models.gateway_mode_shadow")}</option>
                   <option value="enforce">{t("org_models.gateway_mode_enforce")}</option>
+                </select>
+              </Field>
+              <Field label={t("org_models.output_cap_label")} hint={t("org_models.output_cap_hint")}>
+                <select aria-label={t("org_models.output_cap_label")} className={SELECT_CLASS} value={outputCap} onChange={(e) => setOutputCap(e.target.value)}>
+                  <option value="max_tokens">{t("org_models.output_cap_max_tokens")}</option>
+                  <option value="max_completion_tokens">{t("org_models.output_cap_max_completion_tokens")}</option>
+                  <option value="none">{t("org_models.output_cap_none")}</option>
                 </select>
               </Field>
               <Field label={t("org_models.compatibility")} hint={t("org_models.compatibility_hint")}>

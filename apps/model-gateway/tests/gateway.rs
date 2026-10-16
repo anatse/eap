@@ -915,3 +915,87 @@ async fn a_diagnostic_to_a_key_held_outside_the_platform_is_sent_without_a_key()
     read_to_end(response).await.unwrap();
     assert_eq!(provider.authorizations.lock().unwrap().as_slice(), [None], "no key was sent");
 }
+
+/// A request as the worker writes it: the response limit as `max_tokens`, and a field the gateway has no place for, with a number whose text
+/// must not change on the way.
+const CAPPED_BODY: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}],"max_tokens":77,"field_the_gateway_does_not_know":1.50}"#;
+
+/// What the provider got for one call to a deployment with `setting` as its `output_cap_parameter` (none: the deployment has no such setting).
+async fn body_the_provider_got(stand: &Stand, setting: Option<&str>) -> String {
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let settings = setting.map_or(serde_json::json!({}), |name| serde_json::json!({ "output_cap_parameter": name }));
+    let deployment = deployment_with(stand, org, &provider.url, Key::Platform(PLATFORM_KEY), settings).await;
+    let run = run(stand, &deployment).await;
+    let response = call_with(stand, deployment.id, &run.token, Some((&Uuid::new_v4().to_string(), "explore")), CAPPED_BODY).await;
+    assert_eq!(response.status(), 200);
+    read_to_end(response).await.unwrap();
+    let bodies = provider.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    String::from_utf8(bodies[0].clone()).unwrap()
+}
+
+/// REQ-MGW-006: the provider gets the response limit under the name its deployment says, or none; a deployment without the setting sends
+/// `max_tokens`, byte for byte as before. Every other field keeps its place and the text of its value.
+#[tokio::test]
+async fn the_response_limit_reaches_the_provider_under_the_name_the_deployment_says() {
+    let stand = stand().await;
+    assert_eq!(body_the_provider_got(&stand, None).await, CAPPED_BODY, "no setting: the body as it came");
+    assert_eq!(body_the_provider_got(&stand, Some("max_tokens")).await, CAPPED_BODY, "max_tokens: the body as it came");
+    assert_eq!(
+        body_the_provider_got(&stand, Some("max_completion_tokens")).await,
+        r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}],"field_the_gateway_does_not_know":1.50,"max_completion_tokens":77}"#
+    );
+    assert_eq!(
+        body_the_provider_got(&stand, Some("none")).await,
+        r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}],"field_the_gateway_does_not_know":1.50}"#
+    );
+}
+
+/// REQ-MGW-006: a deployment that sends no limit still reserves it, and a request that carries the limit as `max_completion_tokens` is
+/// estimated without it, as one that carries `max_tokens` is.
+#[tokio::test]
+async fn a_limit_that_is_not_sent_is_still_reserved_and_never_counted_as_input() {
+    let stand = stand().await;
+    // The answer reports its usage, so the first call is known and the deployment stays open for the second.
+    let provider = provider_scripted(false, 200, USAGE_TAIL, false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, 10_000, serde_json::json!({ "output_cap_parameter": "none" })).await;
+    let run = run(&stand, &deployment).await;
+    let estimate = i64::try_from(model_core::estimated_input_tokens_of_body(CAPPED_BODY.as_bytes()).unwrap()).unwrap();
+
+    let response = call_with(&stand, deployment.id, &run.token, Some(("none-reserved", "explore")), CAPPED_BODY).await;
+    assert_eq!(response.status(), 200);
+    read_to_end(response).await.unwrap();
+    assert_eq!(settled(&stand, deployment.id, "none-reserved").await.4, 0, "settled");
+    let reserved: i64 = sqlx::query_scalar("SELECT estimated_input_tokens + COALESCE(max_output_tokens, 0) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = 'none-reserved'")
+        .bind(deployment.id).fetch_one(&stand.pool).await.unwrap();
+    assert_eq!(reserved, estimate + MAX_OUTPUT, "the response limit of the deployment is reserved though the provider was sent none");
+    let sent = String::from_utf8(provider.bodies.lock().unwrap()[0].clone()).unwrap();
+    assert!(!sent.contains("max_tokens") && !sent.contains("max_completion_tokens"), "{sent}");
+
+    const RENAMED_BODY: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":77,"field_the_gateway_does_not_know":1.50}"#;
+    let again = call_with(&stand, deployment.id, &run.token, Some(("renamed-estimate", "explore")), RENAMED_BODY).await;
+    assert_eq!(again.status(), 200);
+    read_to_end(again).await.unwrap();
+    let estimated: i64 = sqlx::query_scalar("SELECT estimated_input_tokens FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = 'renamed-estimate'")
+        .bind(deployment.id).fetch_one(&stand.pool).await.unwrap();
+    assert_eq!(estimated, estimate, "the limit is not input under either name");
+}
+
+/// The control plane's verification goes out under the same name: a provider that only takes `max_completion_tokens` is verified with it.
+#[tokio::test]
+async fn a_diagnostic_request_carries_the_response_limit_under_the_same_name() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = deployment_with(&stand, org, &provider.url, Key::Platform(PLATFORM_KEY), serde_json::json!({ "output_cap_parameter": "max_completion_tokens" })).await;
+
+    let response = diagnostic_call(&stand, deployment.id, Uuid::new_v4(), "model_verification", Some(SERVICE_TOKEN), CAPPED_BODY).await;
+    assert_eq!(response.status(), 200);
+    read_to_end(response).await.unwrap();
+    assert_eq!(
+        String::from_utf8(provider.bodies.lock().unwrap()[0].clone()).unwrap(),
+        r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}],"field_the_gateway_does_not_know":1.50,"max_completion_tokens":77}"#
+    );
+}
