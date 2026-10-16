@@ -1193,20 +1193,6 @@ pub struct AdmitDeploymentModelRequest {
     #[serde(default)] pub deployment_catalog_entity_id: Option<Uuid>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct DeploymentModelAdmissionResponse {
-    pub request_id: Uuid,
-    pub request_key: String,
-    pub send_to_model: bool,
-    pub request_state: String,
-    pub reserved_tokens: i64,
-    pub max_output_tokens: Option<i64>,
-    /// Set when this request holds the probe permit of a half-open breaker: the longest, in seconds, the worker lets the request
-    /// run before it gives it up as a temporary failure (REQ-PLW-017).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub probe_deadline_seconds: Option<u64>,
-}
-
 pub async fn admit_deployment_model_request(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1246,104 +1232,24 @@ pub async fn admit_deployment_model_request(
         }
         Err(error) => return error_response(error),
     };
-    let token_limit = deployment
-        .body
-        .get("token_limit")
-        .and_then(serde_json::Value::as_i64);
-    let window_seconds = deployment
-        .body
-        .get("token_window_seconds")
-        .and_then(serde_json::Value::as_i64);
-    let max_output_tokens = deployment
-        .body
-        .get("max_output_tokens")
-        .and_then(serde_json::Value::as_i64);
-    let admission = metadata::NewDeploymentTokenUsageAdmission {
-        deployment_catalog_entity_id: deployment_id,
-        repo_id,
-        agent_run_id: run_id,
-        subject: claims.subject,
-        request_key: request.request_key,
-        origin: request.origin,
-        estimated_input_tokens: request.estimated_input_tokens,
-        max_output_tokens,
-    };
-    // A request whose reservation exceeds the whole limit can never be admitted: refuse it now, without a retry time.
-    let needed_tokens = request.estimated_input_tokens.max(0).saturating_add(max_output_tokens.unwrap_or_default().max(0)) as u128;
-    if token_limit.is_some_and(|limit| needed_tokens > limit.max(0) as u128) {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "code":"token_request_exceeds_budget",
-                "message":format!("model request reservation ({needed_tokens} tokens: estimated input {} plus response limit {}) is larger than the whole deployment token limit ({}); an empty window does not help, so no retry time is given", request.estimated_input_tokens.max(0), max_output_tokens.unwrap_or_default().max(0), token_limit.unwrap_or_default()),
-                "retry_at":null,
-                "needed_tokens":needed_tokens,
-                "token_limit":token_limit,
-                "estimated_input_tokens":request.estimated_input_tokens.max(0),
-                "max_output_tokens":max_output_tokens,
-            })),
-        ).into_response();
-    }
-    // REQ-PLW-017: an open breaker refuses before anything is reserved, with its own code and the time it may admit again; after the
-    // cooldown exactly one request is let through as the probe. A refusal is not a call to the model and not a budget refusal, so it
-    // leaves no ledger row and no series.
-    let request_key = admission.request_key.clone();
-    let probe_deadline_seconds = match state.agent_runs.breaker_gate(deployment_id, &request_key, run_id).await {
-        Ok(metadata::BreakerGate::Closed) => None,
-        Ok(metadata::BreakerGate::Probe { deadline_seconds }) => Some(deadline_seconds),
-        Ok(metadata::BreakerGate::Refused { retry_at }) => {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({
-                    "code":"deployment_circuit_open",
-                    "message":"the deployment circuit breaker is open after repeated temporary provider failures; new model requests wait for the cooldown or for the probe request to answer",
-                    "retry_at":retry_at,
-                })),
-            ).into_response();
-        }
+    let outcome = match model_core::admit(
+        state.agent_runs.as_ref(),
+        &model_core::DeploymentSettings::from_body(&deployment.body),
+        model_core::AdmissionRequest {
+            deployment_id,
+            repo_id,
+            run_id,
+            subject: claims.subject,
+            request_key: request.request_key,
+            origin: request.origin,
+            estimated_input_tokens: request.estimated_input_tokens,
+        },
+    ).await {
+        Ok(outcome) => outcome,
         Err(error) => return error_response(error),
     };
-    // The probe permit is held by a request that never reached the model when the budget refuses it or admission fails: give it back.
-    let release_probe = || async {
-        if probe_deadline_seconds.is_some()
-            && let Err(error) = state.agent_runs.release_breaker_probe(deployment_id, &request_key).await
-        {
-            tracing::warn!(%error, %deployment_id, "failed to give the breaker probe permit back");
-        }
-    };
-    match state.agent_runs.admit_deployment_usage_request(admission, token_limit, window_seconds).await {
-        Ok(Some((event, created))) => (
-            if created { StatusCode::CREATED } else { StatusCode::OK },
-            Json(DeploymentModelAdmissionResponse {
-                request_id: event.id,
-                request_key: event.request_key,
-                send_to_model: created,
-                request_state: event.request_state,
-                reserved_tokens: event.reserved_tokens,
-                max_output_tokens,
-                probe_deadline_seconds,
-            }),
-        ).into_response(),
-        Ok(None) => {
-            release_probe().await;
-            // The refusal says when the budget may admit again, so the worker waits for that instead of guessing.
-            let retry_at = match (token_limit, window_seconds, max_output_tokens) {
-                (Some(limit), Some(window), Some(output)) => match crate::model_catalog::admission_retry_at(&state, deployment_id, limit, window, output, needed_tokens).await {
-                    Ok(at) => at,
-                    Err(error) => return error_response(error),
-                },
-                _ => None,
-            };
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({"code":"token_budget","message":"deployment token budget cannot admit this model request","retry_at":retry_at})),
-            ).into_response()
-        }
-        Err(error) => {
-            release_probe().await;
-            error_response(error)
-        }
-    }
+    // The status, the code and the body of every outcome are the core's: the Model Gateway answers from the same place.
+    (StatusCode::from_u16(outcome.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(outcome.body())).into_response()
 }
 
 #[derive(Debug, Serialize)]

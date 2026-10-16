@@ -42,6 +42,7 @@ intelligence = { workspace = true }
 # crates, same shape as a GitHub/GitLab webhook").
 hmac = "0.13"
 metadata = { workspace = true }
+model-core = { workspace = true, features = ["admission"] }
 # P4-2: the WASM plugin host (`crates/plugin`) -- the composition root wires
 # one shared `WasmHost` into `AppState`, the same "handlers depend on a
 # trait/host object, never construct their own" shape every other
@@ -131,6 +132,8 @@ uuid = { version = "1", features = ["serde", "v4"] }
 serde_yaml = "0.9"
 
 [dev-dependencies]
+# The parity test of the server and the Model Gateway (model-gateway REQ-MGW-004) calls the gateway's admission. A dev edge, not a dependency.
+model-gateway = { path = "../model-gateway" }
 figment = { version = "0.10", features = ["test"] }
 gix = "0.87"
 # Phase 8, 8d-3: real SCIP fixture bytes for the code-index upload

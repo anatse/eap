@@ -18,3 +18,6 @@ crates:
   # The Model Gateway is its own process (model-gateway REQ-MGW-001): it shares the platform's crates, never the server's or the controller's code.
   model-gateway:
     forbid: [server, agent-controller, agentgw]
+  # The core of the Model context (model-gateway REQ-MGW-004) is shared by the server, the controller's worker and the gateway, so it knows none of them.
+  model-core:
+    forbid: [server, agent-controller, agentgw, model-gateway]

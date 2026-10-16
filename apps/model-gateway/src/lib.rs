@@ -6,6 +6,8 @@
 //! only (`stream_raw`, task 2.2): the state holds no HTTP client of its own, so there is no other way out. Admission, the ledger and the usage
 //! of the answer are later tasks (3.x).
 
+pub mod admission;
+
 use std::sync::Arc;
 
 use adapter_contracts::{ModelAdapter, OpenAiCompatibleModelAdapter, OpenAiModelConfig};

@@ -1106,24 +1106,10 @@ impl OpenAiCompatibleAdapter {
         request
     }
 
+    /// The sizes of a request and the estimate of its input. The estimate is `model-core`'s: the Model Gateway reads the same function, so the worker and
+    /// the gateway cannot estimate one request differently.
     fn request_measurements(request: &Value) -> Result<Value> {
-        let request_bytes_utf8 = serde_json::to_vec(request).context("serialize final model request")?.len();
-        let messages_bytes_utf8 = serde_json::to_vec(&request["messages"]).context("serialize model messages")?.len();
-        let tools_bytes_utf8 = serde_json::to_vec(&request["tools"]).context("serialize model tools")?.len();
-        let mut input_request = request.clone();
-        if let Some(fields) = input_request.as_object_mut() {
-            fields.remove("max_tokens");
-        }
-        let input_request_bytes_utf8 = serde_json::to_vec(&input_request).context("serialize model input estimate")?.len();
-        Ok(json!({
-            "request_bytes_utf8": request_bytes_utf8,
-            "input_request_bytes_utf8": input_request_bytes_utf8,
-            "messages_bytes_utf8": messages_bytes_utf8,
-            "tools_bytes_utf8": tools_bytes_utf8,
-            "estimated_input_tokens": input_request_bytes_utf8.saturating_add(3) / 4,
-            "estimate_method": "serialized_json_utf8_bytes_divided_by_4",
-            "output_reserve_tokens": request.get("max_tokens").and_then(Value::as_u64)
-        }))
+        model_core::request_measurements(request).context("measure the final model request")
     }
 
     async fn stream_chat_with_output_cap(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>, output_cap: Option<u64>) -> Result<AssistantTurn> {

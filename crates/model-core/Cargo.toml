@@ -1,0 +1,26 @@
+[package]
+name = "model-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# The estimate of a request's input needs nothing but `serde_json`, so the agent worker takes it without the database stack. The admission
+# decision and the budget read the ledger through `metadata` and are behind `admission`.
+[features]
+default = []
+admission = ["dep:metadata", "dep:common", "dep:chrono", "dep:uuid", "dep:tracing"]
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"], optional = true }
+common = { workspace = true, optional = true }
+metadata = { workspace = true, optional = true }
+serde_json = "1"
+tracing = { version = "0.1", optional = true }
+uuid = { version = "1", optional = true }
+
+[dev-dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+common = { workspace = true }
+metadata = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
