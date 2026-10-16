@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 79063)
-Total output lines: 9174
-
 openapi: 3.0.3
 info:
   title: Enterprise Git Platform — Phase 0/1 API
@@ -2969,7 +2966,3308 @@ paths:
             format: uuid
       responses:
         "204":
-          …29063 tokens truncated…s:
+          description: Revoked.
+        "401":
+          description: Missing or invalid credentials.
+        "404":
+          description: No such key owned by this caller.
+  /orgs:
+    get:
+      operationId: listOrgs
+      summary: List orgs the caller may act on (UI-3a; NF-8).
+      description: >
+        The org tree's own discovery entry point — casbin-re-checked per
+        org (Action::Read by default), the same "ACL-filter at the query
+        boundary" shape GET /repos already established. Defaults to root
+        nodes only (parent_id null); a caller wanting a root's subtree
+        calls GET /orgs/{id}/descendants next, or passes flat=true here
+        to get every org at any depth in one call — needed by a caller
+        who is only admin on a sub-org, never a root, since a
+        roots-only listing would never surface it. `action` filters by a
+        different Action than the default Read — e.g. action=admin for
+        a "pick an org to create a repo in" picker, since POST /repos
+        requires admin on the chosen org, not merely read.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: action
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [read, write, admin, grant]
+            default: read
+        - name: flat
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: The orgs this caller may perform `action` on.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OrgResponse"
+        "400":
+          description: An unrecognized `action` value.
+        "401":
+          description: Missing or invalid credentials.
+    post:
+      operationId: createOrg
+      summary: Create an org node — a root (`parent_id` null) or a sub-org.
+      description: >
+        A sub-org requires `admin` on `parent_id`. A root org needs only
+        authentication — see the module doc on why that is open — and
+        auto-grants the creator `Owner` on it, so a fresh root is never
+        ungoverned.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrgRequest"
+      responses:
+        "201":
+          description: Org created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgResponse"
+        "400":
+          description: Invalid slug.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but not permitted to create a sub-org under the requested parent.
+        "404":
+          description: The requested parent org does not exist.
+  /orgs/{id}:
+    get:
+      operationId: getOrg
+      summary: Fetch a single org node.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The org.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this org.
+        "404":
+          description: No such org.
+    patch:
+      operationId: patchOrg
+      summary: Rename an org node's name/slug and/or set its "Project" fields (all fields optional, applied independently).
+      description: >
+        name sets the org's real display name (non-empty after trimming,
+        at most 255 characters, or 400). slug renames the node's path
+        segment (and so its path) — a separate operation from name, not
+        an alias for it. kind marks this node's type (ORGANIZATION,
+        GROUP, or SYSTEM), a pure UI/navigation marker never consulted
+        by authorization; an unknown kind is a 400. architecture_doc
+        sets the project architecture doc; an empty string clears it
+        back to null; omitting it entirely leaves whatever is already
+        stored untouched. Any subset of these fields may be sent in one
+        request. A slug that collides with a sibling's own slug is a
+        409, not a 500.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchOrgRequest"
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgResponse"
+        "400":
+          description: Invalid name, slug, or kind.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+        "404":
+          description: No such org.
+        "409":
+          description: The new slug collides with a sibling's own slug.
+    delete:
+      operationId: deleteOrg
+      summary: Delete an org node.
+      description: >
+        Refused with 409 (not a silent cascade) if the org has any child
+        organization, if any repository still has org_id pointing at it,
+        or if the node is itself a synthetic per-repo node
+        (organization.repo_id IS NOT NULL). Everything else attached to
+        the org (role bindings, branch protection defaults, task
+        reference patterns, ...) cascades away by foreign key.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Deleted.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+        "404":
+          description: No such org.
+        "409":
+          description: Refused — has a child org, still has a repository, or is a synthetic per-repo node.
+  /orgs/{id}/descendants:
+    get:
+      operationId: listOrgDescendants
+      summary: List every descendant of an org node.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The descendants, in no particular order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OrgResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this org.
+        "404":
+          description: No such org.
+  /orgs/{id}/ancestors:
+    get:
+      operationId: listOrgAncestors
+      summary: List every ancestor of an org node, root-first.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The ancestors.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OrgResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this org.
+        "404":
+          description: No such org.
+  /orgs/{id}/move:
+    post:
+      operationId: moveOrg
+      summary: Re-parent an org subtree onto a new parent.
+      description: >
+        Requires `admin` on both the moved node and the new parent (P1-5).
+        `parent_id: null` (move to the root) is rejected outright —
+        cross-architecture review Finding 8, resolved 2026-07-29: a root org
+        can only ever be minted by POST /orgs' own bootstrap path, which is
+        what keeps a fresh root governable.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MoveOrgRequest"
+      responses:
+        "200":
+          description: Moved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgResponse"
+        "400":
+          description: "`parent_id` was null — moving to the root is not supported."
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on the moved node or the new parent.
+        "404":
+          description: The org or the requested new parent does not exist.
+  /orgs/{id}/role-bindings:
+    get:
+      operationId: listRoleBindings
+      summary: List every role binding attached directly to an org node.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The bindings.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RoleBindingResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+    post:
+      operationId: createRoleBinding
+      summary: Grant (or deny) a role to a subject on an org node.
+      description: >
+        Requires `grant` — the narrowest action, `Owner`-only, deliberately
+        distinct from `admin` so a Maintainer can run an org without being
+        able to change who else can.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRoleBindingRequest"
+      responses:
+        "201":
+          description: Binding created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RoleBindingResponse"
+        "400":
+          description: Invalid role or effect.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `grant` on this org.
+  /orgs/{id}/role-bindings/{binding_id}:
+    delete:
+      operationId: deleteRoleBinding
+      summary: Revoke a role binding.
+      description: >
+        Requires `grant` on the org named by `{id}` — and the binding must
+        actually live in that org, so an Owner elsewhere cannot revoke a
+        binding by id alone.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: binding_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Revoked.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `grant` on this org.
+        "404":
+          description: No such binding in this org.
+  /orgs/{id}/system-repositories:
+    get:
+      operationId: listSystemRepositories
+      summary: >
+        List a System's engineering composition (Phase 9, 9a-1) — which
+        repositories implement it, and in what role.
+      description: >
+        Deliberately not `GET /repos?org_id=` — this is *composition*
+        (`system_repository`), not *ownership* (`repository.org_id`); a
+        listed repository may be owned anywhere else in the org tree.
+        Each row is independently ACL-filtered by `read` on that specific
+        repository (D18) — a member repository the caller cannot read is
+        silently absent from the response, not a 403 for the whole call.
+        400s if `{id}` does not name a `kind = SYSTEM` org node.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The System's visible composition.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SystemRepositoryResponse"
+        "400":
+          description: "`{id}` is not a SYSTEM org node."
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this System.
+    post:
+      operationId: addSystemRepository
+      summary: Add a repository to a System's composition (Phase 9, 9a-1).
+      description: >
+        Requires `admin` on the System **and** `admin` on the repository
+        being added (D18) — otherwise a System becomes a way to pull
+        someone else's private repository into view. Both checks, not
+        either. At most one `SPEC`-role repository per System; a second
+        one is rejected.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddSystemRepositoryRequest"
+      responses:
+        "201":
+          description: Repository added to the System's composition.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SystemRepositoryResponse"
+        "400":
+          description: Invalid role, `{id}` is not a SYSTEM org node, or a second SPEC repository was attempted.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on the System, on the repository, or both.
+  /orgs/{id}/system-repositories/{repo_id}:
+    delete:
+      operationId: removeSystemRepository
+      summary: Remove a repository from a System's composition (Phase 9, 9a-1).
+      description: >
+        Requires `admin` on the System only — removing a repository from
+        a System's composition takes nothing away from whoever actually
+        owns/administers that repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: repo_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removed.
+        "400":
+          description: "`{id}` is not a SYSTEM org node."
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this System.
+        "404":
+          description: No such membership row.
+  /repos/{id}/role-bindings:
+    get:
+      operationId: listRepoRoleBindings
+      summary: List every role binding attached directly to a repository (NF-25).
+      description: >
+        Repo-scoped bindings are stored on the repository's own synthetic
+        org-tree node (created on first use), never surfaced as a real
+        organization elsewhere — an empty array here just means no
+        repo-scoped binding has ever been created for this repository yet,
+        not an error.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The bindings.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RoleBindingResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+    post:
+      operationId: createRepoRoleBinding
+      summary: Grant (or deny) a role to a subject on a repository (NF-25).
+      description: >
+        Requires `grant` on the repository — same narrowest-action
+        reasoning as the org-level route. 400s if the repository is
+        org-less: a repo-scoped binding needs the org tree to attach its
+        synthetic node under.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRoleBindingRequest"
+      responses:
+        "201":
+          description: Binding created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RoleBindingResponse"
+        "400":
+          description: Invalid role/effect, or this repository is org-less.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `grant` on this repository.
+  /repos/{id}/role-bindings/{binding_id}:
+    delete:
+      operationId: deleteRepoRoleBinding
+      summary: Revoke a repo-scoped role binding (NF-25).
+      description: >
+        Requires `grant` on the repository named by `{id}` — and the
+        binding must actually live on that repository's own node, so an
+        Owner elsewhere cannot revoke a binding by id alone.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: binding_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Revoked.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `grant` on this repository.
+        "404":
+          description: No such binding on this repository.
+  /repos/{id}/permissions:
+    get:
+      operationId: listRepoPermissions
+      summary: "Who can reach this repo, and why (UI-18) — the resolved picture."
+      description: >
+        Every binding that actually applies to this repository, most-
+        specific-first: its own repo-scoped bindings (NF-25), its
+        containing org's direct bindings, and every ancestor org's
+        inherited bindings. Different from `GET .../role-bindings`, which
+        only lists bindings stored directly on the repo's own node —
+        this is the effective, walked-the-whole-tree answer. Requires
+        `admin` on the repository, same as `GET .../role-bindings`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Every applicable permission, most-specific-first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PermissionResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+  /repos/{id}/architecture:
+    get:
+      operationId: getArchitecture
+      summary: The stored architecture.yaml projection for this repository (Phase 8, 8a-7).
+      description: >
+        Reads the projection built on push (8a-5), never a fresh git
+        parse. Two-tier visibility (plan §2.2): the model's own shape
+        (element names, the relation graph) requires `read` on the
+        model's project node, or on this repository itself if it has no
+        org — the whole request 403s otherwise. Each binding's own
+        `repo`/`path_glob` additionally requires `read` on that specific
+        bound repository; a binding the caller can't see comes back with
+        `visible: false` and both fields `null` — the element itself, and
+        the fact that it has a binding at all, still appear (plan §8.10:
+        a leaky diagram is worse than a whole one).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The projection, with per-binding visibility already applied.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArchitectureResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this model's project (or, for an org-less model, on the repository itself).
+        "404":
+          description: This repository has never declared an architecture.yaml.
+  /repos/{id}/impact:
+    get:
+      operationId: getRepositoryImpact
+      summary: Explain which architecture elements and repositories depend on this repository (Phase 9g).
+      description: >
+        Uses only factual evidence: explicit architecture.yaml bindings and
+        reverse submodule edges declared in .gitmodules. A source repository
+        the caller cannot read is omitted. Legacy architecture elements without
+        a stable_id are not guessed by display name.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: path
+          in: query
+          required: false
+          description: Optional changed path; may be repeated to narrow binding matches.
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
+      responses:
+        "200":
+          description: ACL-filtered impact evidence.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImpactResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read access to the target repository.
+  /repos/{id}/architecture/edits:
+    post:
+      operationId: proposeArchitectureEdit
+      summary: Propose a new architecture.yaml through a real MR (Phase 8, 8b).
+      description: >
+        The web editor's own write path — reuses the exact git
+        primitives `propose_file_change`/`open_merge_request` (the MCP
+        gateway) already use for an agent, so a human's "Save" produces
+        the identical shape of MR an agent's own two-tool-call proposal
+        would (plan §8.6). Never commits directly to the default branch.
+
+
+        `source_sha` is a compare-and-swap anchor (plan §2.1): must equal
+        `GET .../architecture`'s own `source_sha` field as it stood when
+        this edit was loaded. A mismatch — the model changed underneath
+        the editor — is a `409`, not a silent overwrite of someone else's
+        change.
+
+
+        `branch` is validated (plan §10.11): control characters, `..`,
+        and the other real `git check-ref-format` violations are
+        rejected outright, never silently sanitized. Two saves proposing
+        the identical branch name concurrently resolve to exactly one
+        winner via git's own ref-creation compare-and-swap, not a lock
+        this route holds itself — the loser gets a `409`.
+
+
+        Subject to the target branch's own real branch protection at
+        merge time, exactly like any other MR (plan §8.6) — this route
+        only ever creates the branch and opens the MR; the merge itself
+        goes through the ordinary merge route and gate, unchanged.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProposeArchitectureEditRequest"
+      responses:
+        "201":
+          description: The proposed edit's own new commit, branch, and the real MR opened from it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposeArchitectureEditResponse"
+        "400":
+          description: Empty title, or `branch` fails validation (control characters, `..`, or another real git ref-name violation).
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository, or the branch-creation step matches a protected pattern requiring `admin`.
+        "409":
+          description: >
+            Either `source_sha` no longer matches the default branch's
+            current tip (reload and retry), or `branch` already exists
+            (a concurrent save, or a genuine name collision) — retry
+            with a different branch name.
+  /repos/{id}/architecture/sources/edit:
+    post:
+      operationId: proposeSourceEdit
+      summary: Propose an edit to one of this repo's own declared environment sources through a real MR.
+      description: >
+        `propose_architecture_edit`'s own git plumbing, generalized to
+        any `path` — but only one this repository's own currently-
+        declared, same-repo `environments[].sources[]` actually names
+        (checked fresh against the real, stored `environment_source`
+        rows, never trusted from the caller). A cross-repo source is
+        visible on `GET .../architecture` but never editable from this
+        route — a real, named scope boundary, not an oversight.
+
+
+        Same CAS/branch-validation/branch-protection/MR-creation
+        contract as `POST .../architecture/edits` — see that route's
+        own description for the details, all identical here.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProposeSourceEditRequest"
+      responses:
+        "201":
+          description: The proposed edit's own new commit, branch, and the real MR opened from it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposeArchitectureEditResponse"
+        "400":
+          description: >
+            Empty title, `branch` fails validation, or `path` doesn't
+            name one of this repository's own currently-declared,
+            same-repo environment sources.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository, or the branch-creation step matches a protected pattern requiring `admin`.
+        "409":
+          description: >
+            Either `source_sha` no longer matches the default branch's
+            current tip (reload and retry), or `branch` already exists.
+  /repos/{id}/spec/status:
+    get:
+      operationId: getSpecStatus
+      summary: OpenSpec projection processing status for this repository.
+      description: >
+        Reports whether the stored OpenSpec projection is empty, pending,
+        ready, or in an error state. This endpoint exists because the
+        projection is built asynchronously after a push: a 404 from
+        `GET /repos/{id}/spec` alone cannot distinguish a repository without
+        specs from a commit still waiting for import.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Current branch and projection processing state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecStatusResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read access to the repository (or its System-scoped projection).
+  /repos/{id}/spec:
+    get:
+      operationId: getSpec
+      summary: The stored OpenSpec projection for this repository (Phase 9, 9a-5).
+      description: >
+        Reads the projection built on push (9a-5's own reimport trigger,
+        reusing `architecture_import`'s trigger shape), never a fresh git
+        parse. Single-tier visibility, unlike `GET .../architecture`'s
+        two tiers: a spec projection has no equivalent of a binding
+        naming a second, possibly-invisible repository. `read` is
+        checked against the System's own org node when `scope` is
+        `SYSTEM`, or against this repository itself when `scope` is
+        `REPOSITORY` (D14) — the whole request 403s otherwise.
+
+
+        `parse_error` is always present here when the most recent import
+        attempt failed to parse — "degrade but stay visible" (9a-3) is
+        only real if a broken spec is diagnosable over HTTP; `capabilities`/
+        `findings` then still reflect the last *successful* import, if
+        any.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The projection's own health plus its capability and finding lists.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on the System (SYSTEM scope) or the repository itself (REPOSITORY scope).
+        "404":
+          description: This repository has never declared an openspec/specs/ tree.
+  /repos/{id}/working-agreement:
+    get:
+      operationId: getWorkingAgreement
+      summary: This repository's own working agreement (add-working-agreement-tool 1.5).
+      description: >
+        The human-facing half of the `get_working_agreement` MCP tool: the
+        same source and the same assembly, so the MCP setup page and an
+        agent read the same words. Resolved across `openspec/config.yaml`
+        (the file channel) and the platform-side declarations at
+        repository / organization / deployment level, most-specific-first,
+        rule by rule — every effective slot's `source` names the level and
+        channel it came from (REQ-AGENT-SDD-033/034). `has_agreement: false`
+        (with `incomplete_reason`) when nothing is declared anywhere — never
+        a silent default. Requires `read` on the repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: artifact_type
+          in: query
+          required: false
+          description: >
+            One of the keys this repository's `rules:` map uses (`proposal`,
+            `specs`, `tasks`, ...). Given: only that type's rule is
+            returned. Omitted: `available_artifact_types` lists every
+            declared type by name instead.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The resolved working agreement, or an explicit "nothing declared" answer.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkingAgreementResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "422":
+          description: openspec/config.yaml exists but is malformed or not valid UTF-8.
+  /repos/{id}/working-agreement/declaration:
+    put:
+      operationId: putRepoWorkingAgreementDeclaration
+      summary: Replace this repository's platform-side working-agreement declaration (add-working-agreement-tool 1.11).
+      description: >
+        The second of REQ-AGENT-SDD-034's two channels, for a repository
+        that has not adopted `openspec/config.yaml`. PUT replaces the whole
+        repository-level declaration: afterwards this repository's own
+        platform-side slots are exactly the `context` and `rules` sent.
+        When `openspec/config.yaml` also declares a slot, the file wins.
+        Requires `admin` on the repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutWorkingAgreementDeclarationRequest"
+      responses:
+        "204":
+          description: Declaration replaced.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+  /orgs/{id}/working-agreement/declaration:
+    put:
+      operationId: putOrgWorkingAgreementDeclaration
+      summary: Replace an organization's default working-agreement declaration (add-working-agreement-tool 1.10).
+      description: >
+        The organization-level default every repository under this org node
+        inherits unless a more specific level declares the same slot,
+        resolved with the same nearest-ancestor-wins idiom
+        `org_branch_protection_default` uses. Requires `admin` on the
+        organization.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutWorkingAgreementDeclarationRequest"
+      responses:
+        "204":
+          description: Declaration replaced.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this organization.
+  /repos/{id}/spec/capabilities/{key}:
+    get:
+      operationId: getSpecCapability
+      summary: One capability, with its requirements and their scenarios, in position order (Phase 9, 9a-5).
+      description: >
+        Same projection, same authorization as `GET .../spec` — this
+        route only narrows the response to one capability's own
+        requirements/scenarios, each in the order they appear in the
+        source `spec.md`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: key
+          in: path
+          required: true
+          description: The capability's directory name under openspec/specs/ — its stable identity.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The capability, with its requirements in position order.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecCapabilityResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on the System (SYSTEM scope) or the repository itself (REPOSITORY scope).
+        "404":
+          description: This repository has never declared an openspec/specs/ tree, or no capability with this key exists in the current projection.
+  /repos/{id}/spec/requirements/{requirement_key}:
+    get:
+      operationId: getSpecRequirement
+      summary: One requirement by its stable or provisional id, with its owning capability (Phase 9, 9a-5).
+      description: >
+        Same projection, same authorization as `GET .../spec` — looks up
+        one requirement across every capability in this repository's
+        projection by its `requirement_key` (a stable `REQ-...` id, or a
+        deterministic `PROV-...` provisional key for a requirement that
+        has none yet — 9a-3's own D4/D5).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: requirement_key
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The requirement, its scenarios, and the key of the capability it belongs to.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecRequirementWithCapabilityResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on the System (SYSTEM scope) or the repository itself (REPOSITORY scope).
+        "404":
+          description: This repository has never declared an openspec/specs/ tree, or no requirement with this key exists in the current projection.
+  /systems/{id}/spec/changes:
+    get:
+      operationId: getSpecChanges
+      summary: List the current OpenSpec changes for a System (Phase 9, 9b-1b).
+      description: >
+        Reads the System-level change projection imported from the SPEC
+        repository's `openspec/changes/` tree. The list is ordered by the
+        stable change slug. Archived changes remain addressable by their
+        original slug; their archive date is returned separately as
+        `archived_at`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The projected OpenSpec changes, possibly an empty list.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SpecChangeSummary"
+        "400":
+          description: The path parameter does not name a SYSTEM node.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read access to the System.
+  /systems/{id}/spec/changes/{slug}:
+    get:
+      operationId: getSpecChange
+      summary: Read one OpenSpec change by its stable slug (Phase 9, 9b-4).
+      description: >
+        Returns the raw proposal, parsed requirement deltas and parsed
+        checklist tasks, plus the repositories in scope, their execution
+        lifecycle, immutable baseline snapshots, and every coordinated
+        agent workspace opened against this change with its per-repository
+        branch and merge-request state (task 1.5). Carries no aggregate
+        "ready" field -- readiness is computed live from real
+        merge-request/check state (task 1.3), never stored. For an
+        archived change, `slug` is the original active slug rather than
+        the date-prefixed archive directory name.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: slug
+          in: path
+          required: true
+          description: The stable change slug under openspec/changes/.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The complete projected change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecChange"
+        "400":
+          description: The path parameter does not name a SYSTEM node.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read access to the System.
+        "404":
+          description: No change with this slug exists in the current projection.
+  /systems/{id}/spec/changes/{slug}/tasks:
+    get:
+      operationId: getSpecChangeTasks
+      summary: The real, per-repository adopted-task queue for one OpenSpec change (Phase 9).
+      description: >
+        For each in-scope repository the caller may read, every real
+        `agent_task` row adopted from this change's own `tasks.md`
+        checklist -- status, who claimed it, when it completed, and the
+        `spec_change_task_id` joining it back to `SpecChangeTask.id` on
+        `GET /systems/{id}/spec/changes/{slug}`. A repository the caller
+        cannot read is simply absent, the same ACL-filter-at-the-query-
+        boundary shape `GET /repos` already established.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: slug
+          in: path
+          required: true
+          description: The stable change slug under openspec/changes/.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: >
+            The real adopted-task queue, by repository. An unknown slug
+            is not a 404 -- it reads the same as a real change with no
+            repository changes yet: `repositories: []`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecChangeTasksResponse"
+        "400":
+          description: The path parameter does not name a SYSTEM node.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read access to the System.
+  /systems/{id}/spec/changes/{slug}/snapshot:
+    post:
+      operationId: createSpecChangeSnapshot
+      summary: Pin the current baseline for a multi-repository OpenSpec change (Phase 9, 9b-5).
+      description: >
+        Resolves the real default-branch tip of the SPEC repository and every
+        repository declared by scope.yaml, then stores one immutable baseline
+        per repository. The request body is {} and caller-supplied SHAs are
+        not accepted. Authorization is write access to the SPEC repository.
+        Repeating the same request is idempotent; a changed live tip never
+        rewrites an existing snapshot.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: slug
+          in: path
+          required: true
+          description: The stable change slug under openspec/changes/.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: Immutable baselines for the SPEC repository and all scoped repositories.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SpecChangeSnapshot"
+        "400":
+          description: The path does not name a SYSTEM node or the change data is invalid.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write access to the SPEC repository.
+        "404":
+          description: No change with this slug exists.
+        "409":
+          description: A target repository has no committed default branch.
+  /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt:
+    post:
+      operationId: adoptSpecChange
+      summary: Adopt one OpenSpec change into a repository's agent queue (Phase 9, 9c-2).
+      description: >
+        Materializes every task from the System change into the selected
+        implementation repository's agent_task queue. The operation is
+        idempotent, preserves links to the source spec_change_task and
+        repository_change rows, and advances that repository change to
+        IN_PROGRESS. It requires write access to the System and read access
+        to the implementation repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: repo_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Adopted queue tasks and the repository change's active status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecChangeAdoptionResponse"
+        "400":
+          description: The change has no tasks or cannot be started from its current lifecycle state.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write access to the System or read access to the repository.
+        "404":
+          description: The change or repository is not in the declared scope.
+  /systems/{id}/spec/requirement-ids:
+    post:
+      operationId: allocateRequirementIds
+      summary: Allocate stable requirement ids for a System (Phase 9, 9a-6, D4/D5).
+      description: >
+        Hands out `count` (default 1, max 50) consecutive, previously-
+        unused `REQ-<prefix>-NNN` ids for `{id}`'s System — a reservation,
+        not a fact: an allocated id may never appear in any file (an
+        agent abandons a draft), and gaps in the sequence are expected,
+        never an error. Ids are never reclaimed or compacted.
+
+
+        Backed by a dedicated counter (`spec_requirement_id_allocation`),
+        not `MAX(...)` over the projection — two concurrent callers on
+        the same `(system_id, prefix)` never collide, verified against a
+        real concurrent load on real Postgres, not reasoned about. The
+        first allocation for a given prefix seeds above any id already
+        present in the System's projection, so a System with hand-
+        written specs that predate this endpoint is still safe on its
+        very first call.
+
+
+        `prefix` must match `^[A-Z][A-Z0-9]*$` (at most 32 characters).
+        `count` must be between 1 and 50.
+
+
+        Authorization is deliberately **not** `read`/`admin` on the
+        System, unlike every other route under `/systems/{id}` or
+        `/orgs/{id}/system-repositories` — an allocated id is destined
+        for one specific repository (the System's `role = SPEC` member,
+        9a-1), so the real permission question is `write` on *that*
+        repository. A System with no bound `SPEC` repository has nowhere
+        for an id to land.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: prefix
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: "^[A-Z][A-Z0-9]*$"
+        - name: count
+          in: query
+          required: false
+          description: Defaults to 1. Must be between 1 and 50.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+            maximum: 50
+      responses:
+        "200":
+          description: The allocated ids, in order.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AllocateRequirementIdsResponse"
+        "400":
+          description: "`{id}` is not a SYSTEM org node, `prefix` fails its pattern/length check, or `count` is 0 or over 50."
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on the System's SPEC repository.
+        "409":
+          description: This System has no `role = SPEC` repository bound (task 9a-1) — there is nowhere for an allocated id to land.
+  /audit-events:
+    get:
+      operationId: listAuditEvents
+      summary: Paginated audit trail — every domain event, newest first (P1-13).
+      description: >
+        Requires authentication only — there is no platform-wide admin
+        concept in this system yet (ARCHITECTURE.md §4.4a deliberately
+        defers "a platform-superuser authority parallel to the org tree"),
+        and audit events aren't scoped to a single repo or org. Keyset
+        paginated on `occurred_at`: pass the last row's `occurred_at` back
+        as `before` for the next page.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+          description: Return only rows strictly older than this timestamp.
+        - name: event_type
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Filter to one event type (a domain-event topic name, e.g. `repository-updated`).
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 50
+            maximum: 200
+      responses:
+        "200":
+          description: The events, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AuditEventResponse"
+        "401":
+          description: Missing or invalid credentials.
+  /agent-tools:
+    get:
+      operationId: listAgentTools
+      summary: Enumerate every registered MCP tool (NF-20).
+      description: >
+        A real, macro-maintained enumeration read off the same
+        `ToolRouter` `rmcp`'s own `tools/list` (behind `/mcp`) answers
+        from — not a hand-maintained list. Requires authentication only,
+        same posture as `GET /audit-events`: tool names aren't a
+        resource with an ACL of their own.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: Every registered tool, name-sorted.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AgentToolResponse"
+        "401":
+          description: Missing or invalid credentials.
+  /users:
+    get:
+      operationId: listUsers
+      summary: Search real Keycloak users (NF-26, paged per backlog item 8) — the real user picker's own data source.
+      description: >
+        Requires authentication only, same posture as `GET /agent-tools`:
+        a user's own `sub`/username/email is identity metadata, not a
+        resource with an ACL of its own, and gating this would make the
+        picker unusable for anyone who isn't already an org admin
+        somewhere. `search` is Keycloak's own fuzzy match across
+        username/email/first/last name; omitted lists every user.
+        `offset`/`limit` are real server-side paging against Keycloak
+        itself (`limit` defaults to 20, capped at 100 — a request above
+        the cap is a 400, never silently clamped); `has_more` in the
+        response says whether a further page exists.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Matching users, one page.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListUsersResponse"
+        "400":
+          description: limit above 100.
+        "401":
+          description: Missing or invalid credentials.
+  /pat-identities:
+    get:
+      operationId: listPatIdentities
+      summary: Best-effort display names for subjects Keycloak no longer knows (backlog item 1 follow-up).
+      description: >
+        Every `personal_access_token.subject` was minted from a real
+        Keycloak `sub` at the time, but that Keycloak account can be
+        deleted later (no FK enforces otherwise), orphaning the PAT with
+        a subject `GET /users` will never resolve again. Returns one
+        `(subject, name)` pair per distinct subject that has ever minted
+        a PAT — its newest PAT's own self-chosen name — as a fallback
+        source for exactly that case; a real Keycloak name from `GET
+        /users` should always be preferred when one exists. Same posture
+        as `GET /users`: authentication only, no further authorization —
+        a self-chosen PAT label is identity metadata, not a resource
+        with an ACL of its own.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: One entry per distinct PAT subject.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PatIdentityResponse"
+        "401":
+          description: Missing or invalid credentials.
+  /me:
+    get:
+      operationId: getMe
+      summary: The caller's own identity (backlog item 7), read from the server-verified token.
+      description: >
+        Authentication only — any valid token may read its own identity,
+        no authorization check beyond that. client_id lets the frontend
+        visibly distinguish a token issued to an agent grant from a
+        human login.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: The caller's identity.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeResponse"
+        "401":
+          description: Missing or invalid credentials.
+  /repos/{id}/webhooks:
+    get:
+      operationId: listWebhooks
+      summary: List a repository's registered webhooks (P1-14).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The webhooks (never the signing secret).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/WebhookConfigResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+    post:
+      operationId: createWebhook
+      summary: Register a webhook.
+      description: >
+        Requires `admin` on the repository. `secret` is the raw HMAC
+        signing key, accepted exactly once and stored only as a
+        SecretStore ciphertext handle (P1-11) from that point on — every
+        outbound delivery signs its body with it
+        (`X-Hub-Signature-256: sha256=<hex>`, GitHub/GitLab's own shape).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWebhookRequest"
+      responses:
+        "201":
+          description: Webhook registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookConfigResponse"
+        "400":
+          description: Empty url or secret.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+  /repos/{id}/webhooks/{webhook_id}:
+    delete:
+      operationId: deleteWebhook
+      summary: Remove a webhook.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: webhook_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removed.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such webhook on this repository.
+    patch:
+      operationId: patchWebhook
+      summary: Edit a webhook's URL (NF-13).
+      description: >
+        URL-only: fixing a typo'd endpoint no longer requires
+        delete-and-recreate, which would `CASCADE`-destroy the delivery
+        log. Secret rotation has its own dedicated endpoint below.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: webhook_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchWebhookRequest"
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookConfigResponse"
+        "400":
+          description: Empty url.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such webhook on this repository.
+  /repos/{id}/webhooks/{webhook_id}/rotate-secret:
+    post:
+      operationId: rotateWebhookSecret
+      summary: Rotate a webhook's HMAC signing secret in place (NF-13).
+      description: >
+        Mints a new SecretStore handle for `secret` and repoints the
+        existing `webhook_config` row at it — the delivery log
+        (`webhook_delivery`) is never touched. Delete-and-recreate would
+        `CASCADE`-destroy it (`0014-webhook.sql`'s own FK), which is
+        exactly what this endpoint exists to avoid.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: webhook_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RotateWebhookSecretRequest"
+      responses:
+        "200":
+          description: Rotated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookConfigResponse"
+        "400":
+          description: Empty secret.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such webhook on this repository.
+  /repos/{id}/webhooks/{webhook_id}/deliveries:
+    get:
+      operationId: listWebhookDeliveries
+      summary: A webhook's admin-visible delivery log, newest first.
+      description: >
+        Keyset paginated on `created_at`, same shape as `GET
+        /audit-events`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: webhook_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 50
+            maximum: 200
+      responses:
+        "200":
+          description: The delivery attempts, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/WebhookDeliveryResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such webhook on this repository.
+  /repos/{id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver:
+    post:
+      operationId: redeliverWebhookDelivery
+      summary: Re-send a past delivery on demand (NF-13).
+      description: >
+        Reconstructs the original `RepositoryUpdated` event from the
+        stored delivery row and re-sends it over the exact same
+        signing/transform path the automatic pipeline uses, updating the
+        *same* row in place (never a new one) — `delivered` on success,
+        `dead_lettered` on failure. There is no automatic follow-up retry
+        after a manual redelivery.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: webhook_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: delivery_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The updated delivery row.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookDeliveryResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such delivery on this webhook.
+  /repos/{id}/merge-requests:
+    get:
+      operationId: listMergeRequests
+      summary: List merge requests targeting this repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [open, merged, closed]
+      responses:
+        "200":
+          description: The merge requests, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MergeRequestResponse"
+        "400":
+          description: Unknown `status` value.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+    post:
+      operationId: createMergeRequest
+      summary: Open a merge request against this repository (the target).
+      description: >
+        Requires `read` on both the target repository (path `id`) and the
+        source repository (`source_repo_id` in the body) — `source_repo_id`
+        may equal the target's own id, or be a different (e.g. fork)
+        repository (P2-4, `ARCHITECTURE.md` §4.6). Both branches must
+        already exist.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMergeRequestRequest"
+      responses:
+        "201":
+          description: Merge request opened.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "400":
+          description: Empty title/branch name, or a named branch does not exist.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Lacks `read` on the target or source repository.
+  /repos/{id}/merge-requests/{mr_id}:
+    get:
+      operationId: getMergeRequest
+      summary: Fetch one merge request.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The merge request, plus its stacking lineage (parent summary, direct children).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestDetailResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+    patch:
+      operationId: updateMergeRequest
+      summary: Edit a merge request's title/description.
+      description: Requires `write` on the target repository, and `status = open`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMergeRequestRequest"
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "400":
+          description: Empty title.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: Not open (already merged or closed).
+  /repos/{id}/merge-requests/{mr_id}/close:
+    post:
+      operationId: closeMergeRequest
+      summary: Close a merge request without merging it.
+      description: >
+        Requires `write` on the target repository, and `status = open`.
+        Not terminal — `POST .../reopen` moves it back to `open`. A
+        `merged` merge request is the one genuinely terminal state (a
+        real merge commit already exists in git by then).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Closed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: Not open (already merged or closed).
+  /repos/{id}/merge-requests/{mr_id}/reopen:
+    post:
+      operationId: reopenMergeRequest
+      summary: Move a closed merge request back to open.
+      description: >
+        Requires `write` on the target repository, and `status = closed`.
+        `is_draft` is left exactly as it was when the merge request was
+        closed (a draft can be closed too, so reopening does not silently
+        promote it to ready). Refused for a `merged` merge request — that
+        state has a real merge commit behind it, so undoing it is a
+        revert, not a status flip.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Reopened.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: Not closed (already open or merged).
+  /repos/{id}/merge-requests/{mr_id}/mark-ready:
+    post:
+      operationId: markMergeRequestReady
+      summary: Clear a merge request's draft flag.
+      description: Requires `write` on the target repository, `status = open`, and currently a draft.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: No longer a draft.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: Not open, or already not a draft.
+  /repos/{id}/merge-requests/{mr_id}/merge:
+    post:
+      operationId: mergeMergeRequest
+      summary: Merge a merge request's source branch into its target branch.
+      description: >
+        Requires `write` on the target repository (P2-4's own doc: this is
+        the sanctioned alternative to a raw admin-gated push, not yet
+        gated by approvals/checks — that's P2-9's Merge Gate). Real git
+        work: resolves both branch tips (importing the source's tip into
+        the target's own object store first for a cross-fork MR),
+        `merge_base`, `merge_trees`, `create_commit`, `update_ref` — the
+        same primitives `GitBackend` uses everywhere else, no stub.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Merged.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: Not open, still a draft, no common ancestor, a real merge conflict, or the target branch moved concurrently.
+  /repos/{id}/merge-requests/{mr_id}/reviews:
+    get:
+      operationId: listMergeRequestReviews
+      summary: List a merge request's reviews (one per reviewer — see `submit_review`'s own doc).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The reviews.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MrReviewResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+    post:
+      operationId: submitMergeRequestReview
+      summary: Approve or request changes on a merge request.
+      description: >
+        Requires `read` on the target repository (P2-5's own doc: reviewing
+        is participation, not a structural change — a lower bar than
+        `write`, which merging needs). Upserts on `(mr_id,
+        reviewer_subject)` — a caller's later review supersedes their own
+        earlier one, not a growing history.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubmitReviewRequest"
+      responses:
+        "200":
+          description: Review recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MrReviewResponse"
+        "400":
+          description: Unknown review state.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: The merge request is not open (already merged or closed) — there's nothing left for a review to gate.
+  /repos/{id}/merge-requests/{mr_id}/codeowners:
+    get:
+      operationId: getCodeownersForMergeRequest
+      summary: The CODEOWNERS-routed required reviewers for this merge request's current diff.
+      description: >
+        Computed live (not a stored snapshot): reads `CODEOWNERS` at the
+        target branch's tip (repo root, then `.github/`, then `docs/` —
+        GitHub's own documented lookup order), diffs the two branch tips
+        (P2-3's `diff_tree`), and routes the changed paths through
+        `CODEOWNERS`'s own gitignore-style pattern rules (last matching
+        line wins). Does not itself gate merging — see P2-5's own
+        module doc.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The routed reviewers.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CodeownersForMrResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/requested-reviewers:
+    get:
+      operationId: listRequestedReviewers
+      summary: List a merge request's requested reviewers (backlog item 4) -- who is expected to review, distinct from GET .../reviews (who has).
+      description: >
+        Seeded from the target repository's own default-reviewer list
+        (backlog item 3) when the merge request is opened, and
+        separately addable. Requires `read` on the target repository —
+        the same bar `GET .../reviews`/`POST .../reviews` already set
+        (requesting a review is the same class of participation).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: This merge request's requested-reviewer subjects, oldest-requested first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RequestedReviewersResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+    post:
+      operationId: addRequestedReviewer
+      summary: Request a specific reviewer on a merge request.
+      description: Requires `read` on the target repository. Idempotent -- requesting an already-requested subject is still a 201 with the unchanged list.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddRequestedReviewerRequest"
+      responses:
+        "201":
+          description: The full, updated list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RequestedReviewersResponse"
+        "400":
+          description: Empty subject.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/requested-reviewers/{subject}:
+    delete:
+      operationId: removeRequestedReviewer
+      summary: Un-request a reviewer from a merge request.
+      description: Requires `read` on the target repository. Idempotent -- removing a subject not on the list is still a 204.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: subject
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Removed (or was never on the list).
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/diff:
+    get:
+      operationId: getMergeRequestDiff
+      summary: The real diff content between this merge request's target and source tips (UI-4a).
+      description: >
+        Computed live via GitBackend::diff_tree, the same tip-resolution
+        `GET .../codeowners` already uses (a cross-fork MR's source tip
+        is imported into the target repo's own store first, since
+        diff_tree is scoped to one repository). One FileChangeResponse
+        per changed path, each carrying real unified-diff-shaped hunks —
+        no translation layer needed by a diff-viewer UI.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The diff.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MrDiffResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/commits:
+    get:
+      operationId: getMergeRequestCommits
+      summary: The real target..source commit range this merge request would add (UI-4d).
+      description: >
+        GitBackend::commit_log(exclude=target_tip, include=source_tip) —
+        the same primitive the indexer/search pipelines already use
+        internally, newest first. Shares tip resolution with `.../diff`
+        so the two can never disagree about which two commits a merge
+        request spans. For an already-`merged` merge request, resolves
+        against its own merge commit's real parents instead of the
+        target branch's live tip, so the range never drifts once
+        `target_branch` moves on with later, unrelated commits (UI-4h).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The commits.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CommitInfoResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/comments:
+    get:
+      operationId: getMergeRequestComments
+      summary: Every comment across this merge request's own commit range, not just the current source tip (UI-4f).
+      description: >
+        A comment anchors at whatever source_oid was current when it was
+        posted; a later push moves the merge request's own source tip
+        forward, so fetching comments for only today's tip silently
+        drops every comment from an earlier revision. This walks the
+        same target..source commit range `.../commits` (UI-4d) exposes
+        and unions commit_comments.list_comments across every commit in
+        it — every prior tip is a real ancestor of the current one (a
+        linear push history, never a rebase), so this always finds it —
+        plus every comment posted directly on the merge request itself
+        (see `POST` on this same path), merged into one chronological
+        list.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The comments, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CommitCommentResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+    post:
+      operationId: createMergeRequestComment
+      summary: Add a comment on the merge request itself, not anchored to any commit.
+      description: >
+        Requires `write` on the repository, the same authority a push
+        needs — matching `createCommitComment`'s own reasoning.
+        `file_path`/`line` are refused here: they anchor a comment to a
+        line in a specific commit's diff, which a merge-request-level
+        comment has no counterpart for.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateCommitCommentRequest"
+      responses:
+        "201":
+          description: Comment created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitCommentResponse"
+        "400":
+          description: Empty body, file_path/line set, or an invalid category/severity pairing.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: No such merge request on this repository.
+  /repos/{id}/commits/{sha}/check-runs:
+    get:
+      operationId: listCheckRuns
+      summary: Every check run reported against a commit, most recently updated first.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The check runs.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CheckRunResponse"
+        "400":
+          description: Malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+    post:
+      operationId: reportCheckRun
+      summary: Report (create or update) a check run for a commit.
+      description: >
+        Requires `write` on the repository — `ARCHITECTURE.md` §4.2a's own
+        "access for CI/CD is just another identity-path credential," the
+        same authority a push needs. `POST` and `PATCH` behave
+        identically: both upsert on `(repo_id, sha, context)`, the real
+        business key a check's whole lifecycle (`queued` → `in_progress`
+        → `completed`) shares — see the module's own doc for why. Each
+        report replaces its own `annotations` wholesale, not appends.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReportCheckRunRequest"
+      responses:
+        "200":
+          description: Recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckRunResponse"
+        "400":
+          description: Empty context, unknown status/conclusion, missing conclusion for a completed check, or a malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+    patch:
+      operationId: reportCheckRunPatch
+      summary: Same as `POST` — see `reportCheckRun`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReportCheckRunRequest"
+      responses:
+        "200":
+          description: Recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckRunResponse"
+        "400":
+          description: Empty context, unknown status/conclusion, missing conclusion for a completed check, or a malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+  /repos/{id}/commits/{sha}/code-index:
+    post:
+      operationId: uploadCodeIndex
+      summary: Upload a gzip-compressed SCIP index for a commit (Phase 8, 8d-3).
+      description: >
+        One step — body → gzip decompress → stored, queryable occurrences
+        (plan §8.16: no presigned-URL multi-step upload, added only if
+        someone genuinely hits the limit). The compressed body itself is
+        capped well below the git route's own 512 MiB (this route's own
+        `DefaultBodyLimit`); independently, the *uncompressed* stream is
+        capped and checked mid-decompression, not after — a gzip bomb
+        never fully materializes (plan §10.2). `sha` must already exist
+        in this repository. The uploader's own subject and PAT
+        `token_kind` are recorded (plan §10.6), the same shape
+        `crates/agentgw`'s own MCP tool provenance already uses.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/gzip:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Indexed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [occurrences_indexed]
+                properties:
+                  occurrences_indexed:
+                    type: integer
+        "400":
+          description: Not a valid gzip stream, or a corrupt/rejected SCIP payload (a bad protobuf, or a document path that's absolute or contains `..`, plan §10.14).
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: This commit sha does not exist in the repository.
+        "413":
+          description: The compressed body, or the index's own uncompressed size or compression ratio, exceeds this route's own limit.
+  /repos/{id}/commits/{sha}/comments:
+    get:
+      operationId: listCommitComments
+      summary: General or inline comments on a commit, oldest first.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The comments.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CommitCommentResponse"
+        "400":
+          description: Malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+    post:
+      operationId: createCommitComment
+      summary: Add a comment on a commit, independent of any merge request.
+      description: >
+        `file_path`/`line` must both be set (an inline comment) or both
+        omitted (a general one) — requires `write` on the repository, the
+        same authority a push needs.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateCommitCommentRequest"
+      responses:
+        "201":
+          description: Comment created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitCommentResponse"
+        "400":
+          description: Empty body, a half-specified inline location, or a malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+  /repos/{id}/commits/{sha}/task-references:
+    get:
+      operationId: listTaskReferences
+      summary: Task-tracker references extracted from a commit's message, and their resolved titles.
+      description: >
+        Written by the commit indexer's own extraction step
+        (`apps/server::indexer`, P2-7) as it walks a push's new commits —
+        no route writes these rows directly.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The extracted references.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TaskReferenceResponse"
+        "400":
+          description: Malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+  /repos/{id}/task-references:
+    get:
+      operationId: searchTaskReferences
+      summary: Every commit in this repo whose extracted reference text exactly matches reference_text ("Наброски" idea #4).
+      description: >
+        The reverse of GET .../commits/{sha}/task-references (which answers
+        "what does *this* commit reference") — answers "which commits
+        reference task X," so another agent (or a human) can tell whether a
+        task is already done from repository history, without already
+        knowing a candidate sha.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: reference_text
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The matching references, oldest commit first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TaskReferenceResponse"
+        "400":
+          description: reference_text is empty.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+  /repos/{id}/commits/{sha}/rationale:
+    get:
+      operationId: getCommitRationale
+      summary: The full rationale bundle for one commit ("Наброски" idea #3) -- decision records, the MR it merged through, and task references.
+      description: >
+        REST mirror of the explain_commit MCP tool
+        (intelligence::RationaleGraph::rationale_for_commit) -- the same
+        bundle an AI agent already sees over MCP, now reachable from the
+        web UI too. No new data: every field already existed for
+        explain_commit's sake.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The rationale bundle.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RationaleResponse"
+        "400":
+          description: Malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+  /orgs/{id}/task-reference-patterns:
+    get:
+      operationId: listTaskReferencePatterns
+      summary: An org's configured task-reference extraction patterns.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The patterns.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TaskReferencePatternResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+    post:
+      operationId: createTaskReferencePattern
+      summary: Add a task-reference extraction pattern.
+      description: >
+        Requires `admin` on the org (P2-7) — a structural, org-wide policy
+        choice, the same reasoning `branch_protection`'s own routes use.
+        `pattern` must be a valid regex; rejected at creation time if not.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTaskReferencePatternRequest"
+      responses:
+        "201":
+          description: Pattern created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskReferencePatternResponse"
+        "400":
+          description: Empty tracker_name, or pattern is not a valid regex.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+  /orgs/{id}/task-reference-patterns/{pattern_id}:
+    delete:
+      operationId: deleteTaskReferencePattern
+      summary: Remove a task-reference extraction pattern.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: pattern_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removed.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+        "404":
+          description: No such pattern on this org.
+  /cluster/nodes:
+    get:
+      operationId: listClusterNodes
+      summary: Real cluster membership, on demand (P3-4).
+      description: >
+        Every node whose heartbeat is still within STALE_AFTER (15s) of
+        now — not resource/org-scoped, just needs a real identity, the
+        same gate GET /audit-events already uses.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: The live nodes.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ClusterNodeResponse"
+        "401":
+          description: Missing or invalid credentials.
+  /cluster/backfills:
+    get:
+      operationId: getBackfillStatus
+      summary: Aggregate startup index-backfill state for the answering node (REQ-OPS-007).
+      description: >
+        The six startup index backfills (code-search, semantic-file,
+        semantic-merge-request, semantic-specification,
+        semantic-architecture, semantic-decision) share one semaphore, so
+        one runs while the rest queue. This reports which holds a permit,
+        which are still waiting, and how many repositories each has left —
+        so "is this node still doing startup work?" is answerable without
+        SQL against semantic_projection_coverage or any other
+        indexer-private table.
+
+
+        Unlike GET /cluster/nodes this is per-process, in-memory state: it
+        describes the node that served the request (see node_id), not the
+        cluster. With no sticky routing (ARCHITECTURE.md §4.3), a caller
+        behind a load balancer must assume an arbitrary node answered.
+
+
+        Read repositories_remaining only alongside
+        repositories_remaining_dominant: the sweeps differ by orders of
+        magnitude in cost, so the plain sum mixes real per-file embedding
+        work with index lookups that clear in milliseconds.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: This node's backfill state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackfillStatusResponse"
+        "401":
+          description: Missing or invalid credentials.
+  /search/commits:
+    get:
+      operationId: searchCommits
+      summary: Full-text commit search (P3-5).
+      description: >
+        tantivy-backed, over message/author_name, optionally scoped to one
+        repository. Every candidate hit is re-checked against casbin
+        (Action::Read) before being returned — a repo the caller cannot
+        read never surfaces in results, even if its commits matched.
+        `offset` pages through results *after* that ACL filter (a "Load
+        more" boundary, not a raw relevance-rank position) — `has_more`
+        tells the caller whether a further page exists.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: repo_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            maximum: 2000
+      responses:
+        "200":
+          description: One page of matching commits, highest relevance first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results, has_more]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CommitHitResponse"
+                  has_more:
+                    type: boolean
+        "400":
+          description: q is empty, or an invalid tantivy query.
+        "401":
+          description: Missing or invalid credentials.
+  /search/code:
+    get:
+      operationId: searchCode
+      summary: Full-text file-content search (NF-35).
+      description: >
+        tantivy-backed, over each indexed file's own content, optionally
+        scoped to one repository. Indexed incrementally off each push's
+        own diff (added/modified files only, current content at the
+        push's new tip — not a full-tree walk), plus a background
+        cold-start backfill that does not block server startup. Excludes
+        binaries (by extension), vendored/generated subtrees, and files
+        over a size ceiling — `code_search_indexer::excluded_from_code_search`.
+        Every candidate hit is re-checked against casbin (Action::Read)
+        before being returned, identical to /search/commits. `offset`/
+        `has_more` page the same way GET /search/commits does.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: repo_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            maximum: 2000
+      responses:
+        "200":
+          description: One page of matching files, highest relevance first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results, has_more]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/FileHitResponse"
+                  has_more:
+                    type: boolean
+        "400":
+          description: q is empty, or an invalid tantivy query.
+        "401":
+          description: Missing or invalid credentials.
+  /mcp:
+    post:
+      operationId: agentGatewayMcp
+      summary: Agent Gateway — MCP server (Phase 7, 7A).
+      description: >
+        Model Context Protocol, Streamable HTTP transport
+        (`crates/agentgw`, `rmcp`). Not a typed JSON REST endpoint — the
+        request/response bodies are JSON-RPC 2.0 messages (optionally
+        SSE-framed), per the MCP spec, so this entry documents the
+        transport's own shape rather than a per-field schema the way
+        every other route here does. Authenticates each tool call via an
+        `Authorization: Bearer <PAT>` header read from the raw HTTP
+        request inside the tool handler itself — a missing or invalid
+        token is rejected as a JSON-RPC-level error, not a raw HTTP 401,
+        which is why this route is intentionally absent from
+        `GATED_ROUTES`'s own "expect a 401" sweep (see that constant's
+        doc in `main.rs`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: A JSON-RPC 2.0 request (e.g. `initialize`, `tools/call`).
+      responses:
+        "200":
+          description: >
+            A JSON-RPC 2.0 response, `text/event-stream`-framed. Tool-level
+            errors (including authentication failures) are carried inside
+            this body (`result.isError` or a JSON-RPC `error` object), not
+            as a different HTTP status.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          description: Malformed JSON-RPC request, or a missing required MCP transport header (e.g. Host).
+  /{path}:
+    get:
+      operationId: gitSmartHttpDownload
+      summary: >
+        Git Smart HTTP download surface — `{path}.git/info/refs`,
+        `{path}.git/git-upload-pack`. Opaque binary passthrough to `git
+        http-backend` (crates/git::smart_http); not modeled field-by-field
+        here, git's own protocol is the actual contract. NF-36: no
+        Authorization header at all is tolerated for a real `clone`/`fetch`
+        (never receive-pack) against a `public` repository
+        (`authn::authenticate_or_anonymous`/`Authorizer::enforce_anonymous`)
+        — a presented-but-invalid credential still 401s exactly as before,
+        and Git LFS (`.../info/lfs/objects/{batch,verify}`) stays
+        authenticated-only regardless of visibility, a deliberate,
+        named scope cut.
+      parameters:
+        - name: path
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+        - {}
+      responses:
+        "200":
+          description: Git protocol response (pkt-line / packfile), passed through as-is.
+          content:
+            application/octet-stream: {}
+        "401":
+          description: >
+            Missing/invalid credentials against a non-public repository or
+            a write operation, or an anonymous request the repository's
+            visibility does not allow (NF-36) — deliberately not 404, so
+            an anonymous caller can never distinguish "private"/write-only
+            from "doesn't exist" (a malformed path or a genuinely
+            nonexistent repository both 401 here too, for the same reason).
+        "403":
+          description: >
+            Authenticated, but not permitted to perform this operation on
+            this repository (P1-5) — `read` for clone/fetch and ref
+            advertisement, `write` for receive-pack.
+        "404":
+          description: No repository is registered at this path (authenticated caller only).
+    post:
+      operationId: gitSmartHttpUpload
+      summary: >
+        Git Smart HTTP upload surface — `{path}.git/git-upload-pack`
+        (a real *read*, the pack-negotiation POST that follows the GET
+        `info/refs` advertisement — not a write despite the method),
+        `{path}.git/git-receive-pack` (the real push, the only write this
+        whole route ever performs). Same opaque-passthrough contract as
+        the GET form.
+      parameters:
         - name: path
           in: path
           required: true
@@ -2998,21 +6296,6 @@ paths:
         "404":
           description: No repository is registered at this path (authenticated caller only).
 components:
-  schemas:
-    DeploymentSecretRef:
-      type: object
-      required: [name, version, created_at, updated_at]
-      properties:
-        name: { type: string }
-        version: { type: integer, format: int64 }
-        created_at: { type: string, format: date-time }
-        updated_at: { type: string, format: date-time }
-    DeploymentSecretRefUpsert:
-      type: object
-      required: [name, value]
-      properties:
-        name: { type: string }
-        value: { type: string, writeOnly: true }
   securitySchemes:
     bearerAuth:
       type: http
@@ -3029,6 +6312,20 @@ components:
         mint, enumerate, or revoke other PATs, or add an SSH key that would
         authenticate as its owner over a second transport.
   schemas:
+    DeploymentSecretRef:
+      type: object
+      required: [name, version, created_at, updated_at]
+      properties:
+        name: { type: string }
+        version: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    DeploymentSecretRefUpsert:
+      type: object
+      required: [name, value]
+      properties:
+        name: { type: string }
+        value: { type: string, writeOnly: true }
     CreateRepoRequest:
       type: object
       required: [path]
