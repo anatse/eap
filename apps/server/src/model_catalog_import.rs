@@ -41,6 +41,33 @@ pub struct ImportSummary {
 /// One entity to write: kind, slug, body.
 pub type Planned = (CatalogKind, String, Value);
 
+/// Parse the controller catalog while preserving platform-only deployment settings.
+fn plan_import_payload(payload: &[u8]) -> Result<(DispatchCatalog, Vec<Planned>), String> {
+    let mut document: Value = serde_json::from_slice(payload).map_err(|error| error.to_string())?;
+    let mut gateway_modes = BTreeMap::new();
+    if let Some(deployments) = document.get_mut("deployments").and_then(Value::as_array_mut) {
+        for deployment in deployments {
+            if let Some(object) = deployment.as_object_mut() {
+                if let Some(mode) = object.remove("gateway_mode") {
+                    let id = object.get("id").and_then(Value::as_str).ok_or("deployment with gateway_mode must have a string id")?;
+                    gateway_modes.insert(id.to_owned(), mode);
+                }
+            }
+        }
+    }
+    let catalog = DispatchCatalog::from_json(&serde_json::to_vec(&document).map_err(|error| error.to_string())?)
+        .map_err(|error| format!("not a controller catalog: {error}"))?;
+    let mut planned = plan(&catalog)?;
+    for (kind, slug, body) in &mut planned {
+        if *kind == CatalogKind::Deployment {
+            if let Some(mode) = gateway_modes.remove(slug) {
+                body["gateway_mode"] = mode;
+            }
+        }
+    }
+    Ok((catalog, planned))
+}
+
 fn slugify(text: &str) -> String {
     let mut out = String::new();
     for c in text.to_lowercase().chars() {
@@ -162,9 +189,7 @@ pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
 pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMap, Path(org_id): Path<Uuid>, body: axum::body::Bytes) -> Result<Json<ImportSummary>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
-    // The controller's own parser: what it would refuse, this refuses.
-    let catalog = DispatchCatalog::from_json(&body).map_err(|e| (StatusCode::BAD_REQUEST, format!("not a controller catalog: {e}")).into_response())?;
-    let planned = plan(&catalog).map_err(|e| (StatusCode::BAD_REQUEST, e).into_response())?;
+    let (catalog, planned) = plan_import_payload(&body).map_err(|e| (StatusCode::BAD_REQUEST, e).into_response())?;
     let existing = state.model_catalog.list(None, None).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
     let mut summary = ImportSummary { skipped: skipped_profiles(&catalog), ..ImportSummary::default() };
     for (kind, slug, body) in planned {
@@ -209,4 +234,17 @@ async fn accept_bootstrap(state: &AppState, entity: &metadata::CatalogEntity, ac
     let Ok(provider) = crate::model_catalog::provider_body_for_import(state, entity).await else { return };
     let hash = crate::model_catalog::hash_for(&entity.body, &provider);
     crate::model_catalog::accept_unverified(state, entity, &hash, actor, "loaded from the controller catalog (already running); not verified").await;
+}
+
+#[cfg(test)]
+mod gateway_mode_import_tests {
+    use super::*;
+
+    #[test]
+    fn import_preserves_deployment_gateway_mode_for_catalog_validation() {
+        let payload = br#"{"profiles":[],"deployments":[{"id":"qwen-local","version":1,"provider":"openai-compatible","model_id":"qwen","base_url":"http://ollama:11434/v1","compatibility_profile":"ollama-json-content-v1","credential_ref":{"store":"kubernetes","name":"model-credentials"},"skills":null,"history":null,"capabilities":[],"ready":true,"max_concurrency":1,"gateway_mode":"enforce"}]}"#;
+        let (_, planned) = plan_import_payload(payload).expect("valid controller catalog with platform setting");
+        let deployment = planned.iter().find(|(kind, slug, _)| *kind == CatalogKind::Deployment && slug == "qwen-local").unwrap();
+        assert_eq!(deployment.2["gateway_mode"], "enforce");
+    }
 }
