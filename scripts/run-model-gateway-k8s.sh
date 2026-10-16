@@ -7,6 +7,8 @@
 #   up      migrate (db/changelogs), build, load, create Secrets, apply, restart, wait. Safe to repeat.
 #   down    delete the Deployment, Service, ServiceAccount and ConfigMap. The Secrets stay unless PURGE_SECRETS=1.
 #   status  what is deployed and what the controller was told.
+#   report [RUN_ID]  what the gateway saw of a shadow run against what the worker reported (the latest shadow run if no id is given). Reads
+#           the database through the postgres pod; POSTGRES_USER / POSTGRES_DB default to the dev stack's (platform / platform).
 #
 # Settings (all optional; the defaults are the dev stack's):
 #   MODEL_GATEWAY_NAMESPACE      platform-dev
@@ -139,9 +141,28 @@ status() {
     if [ -n "$url" ]; then echo "$url"; else echo "(nothing: its Jobs call the provider directly)"; fi
 }
 
+# REQ-MGW-008: for a run in shadow mode, each call the gateway watched against the worker's own report of it, and the ledger count beside it.
+report() {
+    require_command kubectl
+    run=${1:-}
+    case "$run" in
+        "") run_filter="(SELECT agent_run_id FROM model_gateway_usage_observation ORDER BY observed_at DESC LIMIT 1)" ;;
+        *[!0-9a-fA-F-]*) echo "not a run id: $run" >&2; exit 2 ;;
+        *) [ "${#run}" -eq 36 ] || { echo "not a run id: $run" >&2; exit 2; }; run_filter="'$run'" ;;
+    esac
+    psql_run() { kc exec deploy/postgres -- psql -U "${POSTGRES_USER:-platform}" -d "${POSTGRES_DB:-platform}" -v ON_ERROR_STOP=1 -P pager=off "$@"; }
+    echo "== each call the gateway watched: what it saw against what the worker reported"
+    psql_run -c "SELECT o.request_key, o.comparison, o.observed_input_tokens AS gateway_in, o.worker_input_tokens AS worker_in, o.observed_output_tokens AS gateway_out, o.worker_output_tokens AS worker_out, o.gateway_outcome FROM model_gateway_usage_observation o WHERE o.agent_run_id = $run_filter ORDER BY o.observed_at"
+    echo "== the ledger holds each call once: its rows against the calls observed"
+    psql_run -c "SELECT (SELECT count(*) FROM deployment_token_usage_event WHERE agent_run_id = $run_filter) AS ledger_rows, (SELECT count(DISTINCT request_key) FROM deployment_token_usage_event WHERE agent_run_id = $run_filter) AS distinct_keys, (SELECT count(*) FROM model_gateway_usage_observation WHERE agent_run_id = $run_filter) AS observed_calls"
+    echo "== all observations by result"
+    psql_run -c "SELECT comparison, count(*) FROM model_gateway_usage_observation GROUP BY 1 ORDER BY 1"
+}
+
 case "${1:-up}" in
     up) up ;;
     down) down ;;
     status) status ;;
-    *) echo "usage: $0 [up|down|status]" >&2; exit 2 ;;
+    report) report "${2:-}" ;;
+    *) echo "usage: $0 [up|down|status|report [run-id]]" >&2; exit 2 ;;
 esac

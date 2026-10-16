@@ -139,4 +139,21 @@ env $controller_env sh "$HERE/run-agent-controller-k8s.sh" up > "$WORK/out" 2>&1
 grep -q 'create configmap agent-controller-config .*--from-literal=model-gateway-url= ' "$CALLS" || fail "without a gateway the address is not empty"
 awk '/- name: APP_MODEL_GATEWAY_URL/{f=1; next} f&&/- name:/{f=0} f&&/key: model-gateway-url/{k=1} f&&/optional: true/{o=1} END{exit !(k&&o)}' "$ROOT/k8s/dev-stack/agent-controller.yaml" || fail "the controller's manifest does not read model-gateway-url as an optional key"
 
+echo "8. the report reads the database of a given run, the latest shadow run without an id, and refuses what is not a run id"
+reset_cluster
+RUN=58c62e90-3ffa-4a49-8f29-ce9093ca7267
+sh "$SCRIPT" report "$RUN" > "$WORK/out" 2>&1 || { cat "$WORK/out" >&2; fail "report failed"; }
+[ "$(grep -c 'exec deploy/postgres -- psql -U platform -d platform' "$CALLS")" -eq 3 ] || fail "report does not ask the database three things"
+grep -q "model_gateway_usage_observation o WHERE o.agent_run_id = '$RUN'" "$CALLS" || fail "report does not ask about the given run"
+grep -q "count(\*) FROM deployment_token_usage_event WHERE agent_run_id = '$RUN') AS ledger_rows" "$CALLS" || fail "report does not count the run's ledger rows"
+: > "$CALLS"
+sh "$SCRIPT" report > "$WORK/out" 2>&1 || fail "report without a run failed"
+grep -q "ORDER BY observed_at DESC LIMIT 1" "$CALLS" || fail "report without an id does not take the latest shadow run"
+: > "$CALLS"
+if sh "$SCRIPT" report "1; DROP TABLE agent_run" > "$WORK/out" 2>&1; then fail "report accepted a value that is not a run id"; fi
+if sh "$SCRIPT" report "1234" > "$WORK/out" 2>&1; then fail "report accepted a short value"; fi
+# As long as a run id, with a quote in it.
+if sh "$SCRIPT" report "58c62e90-3ffa-4a49-8f29-ce9093ca726'" > "$WORK/out" 2>&1; then fail "report accepted a run id with a quote in it"; fi
+grep -q 'psql' "$CALLS" && fail "report reached the database with a value that is not a run id"
+
 echo "ok"
