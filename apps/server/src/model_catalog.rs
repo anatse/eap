@@ -394,6 +394,42 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
     })))
 }
 
+/// REQ-MGW-007: whether the Model Gateway admits calls to this deployment, and if not, why. The rule is `model_core::KeySource`, the one the gateway
+/// applies to every call, so this answer cannot say "ready" for a deployment the gateway turns away. The answer carries codes and names, never a
+/// key and never a secret id; the page words them.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn gateway_key(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Value>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let entity = state.model_catalog.get(id).await.map_err(error_response)?;
+    if entity.kind != CatalogKind::Deployment {
+        return Err(error_response(Error::NotFound("deployment not found".into())));
+    }
+    state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(entity.org_id)), Action::Read)
+        .await.map_err(authn::forbidden)?;
+
+    let slug = entity.body.get("provider").and_then(Value::as_str).unwrap_or_default();
+    let providers = state.model_catalog.list(Some(entity.org_id), Some(CatalogKind::Provider)).await.map_err(error_response)?;
+    // The gateway turns a call away when the provider is missing or switched off, whatever its key.
+    let Some(provider) = providers.iter().find(|provider| provider.slug == slug && provider.body.get("enabled") == Some(&Value::Bool(true))) else {
+        return Ok(Json(serde_json::json!({ "status": "provider_unavailable", "blocks_calls": true, "key": null, "store": null, "name": null, "version": null })));
+    };
+    let answer = |status: &str, key: &str, store: Option<&str>, name: Option<&str>, version: Option<i64>| {
+        Json(serde_json::json!({ "status": status, "blocks_calls": status != "ready", "key": key, "store": store, "name": name, "version": version }))
+    };
+    Ok(match model_core::KeySource::of_provider(&provider.body) {
+        model_core::KeySource::NoKey => answer("ready", "none", None, None, None),
+        model_core::KeySource::Outside { store, name } => answer("outside_platform", "outside", Some(&store), Some(&name), None),
+        model_core::KeySource::Platform { name, version } => {
+            // One row per name holds the current version; a reference that pins another version finds nothing, as it does at the gateway.
+            let current: Option<i32> = sqlx::query_scalar("SELECT version FROM catalog_secret WHERE org_id = $1 AND name = $2")
+                .bind(entity.org_id).bind(&name).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
+            let found = current.is_some_and(|current| version.is_none_or(|pinned| pinned == i64::from(current)));
+            answer(if found { "ready" } else { "missing" }, "platform", Some("platform"), Some(&name), version)
+        }
+    })
+}
+
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
 #[allow(clippy::result_large_err)]
 pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Json(request): Json<NewVersionRequest>) -> Result<Json<EntityResponse>, Response> {

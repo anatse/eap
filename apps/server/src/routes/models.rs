@@ -16,6 +16,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/orgs/{id}/model-catalog-secrets/{name}", put(model_catalog::put_secret).delete(model_catalog::delete_secret))
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version).delete(model_catalog::delete))
         .route("/model-catalog/{id}/budget", get(model_catalog::budget))
+        .route("/model-catalog/{id}/gateway-key", get(model_catalog::gateway_key))
         .route("/model-catalog/{id}/history", get(model_catalog::history))
         .route("/model-catalog/{id}/verify", post(model_catalog::verify))
         .route("/model-catalog/{id}/verify-image", post(model_catalog::verify_image_route))

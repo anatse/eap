@@ -256,33 +256,35 @@ async fn adapter_for(state: &GatewayState, deployment: &CatalogEntity, outside: 
     let Some(base_url) = provider.body["base_url"].as_str() else { return Err(refuse(StatusCode::CONFLICT, "provider_unavailable")) };
 
     // REQ-MGW-007: the key is read from the platform's store only. A provider without a key is allowed; one whose key lives elsewhere is not.
-    let secret_ref = &provider.body["secret_ref"];
-    let key = if secret_ref.is_null() {
-        None
-    } else if secret_ref["store"].as_str() != Some("platform") {
-        if outside == OutsideKey::Refuse {
-            return Err(refuse(StatusCode::CONFLICT, "key_outside_platform"));
-        }
-        None
-    } else {
-        let name = secret_ref["name"].as_str().unwrap_or_default();
-        let version = secret_ref["version"].as_i64().and_then(|version| i32::try_from(version).ok());
-        let row: Result<Option<(Uuid,)>, sqlx::Error> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2 AND version = $3")
-            .bind(deployment.org_id).bind(name).bind(version).fetch_optional(&state.pool).await;
-        let secret_id = match row {
-            Ok(Some((secret_id,))) => secret_id,
-            Ok(None) => return Err(refuse(StatusCode::CONFLICT, "key_missing")),
-            Err(error) => {
-                tracing::error!(%error, "gateway could not look up a provider key");
-                return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "platform_unavailable"));
+    // The rule is `model_core::KeySource`, the one the Models page asks too, so the page cannot call a deployment ready that the gateway refuses.
+    let key = match model_core::KeySource::of_provider(&provider.body) {
+        model_core::KeySource::NoKey => None,
+        model_core::KeySource::Outside { .. } => {
+            if outside == OutsideKey::Refuse {
+                return Err(refuse(StatusCode::CONFLICT, "key_outside_platform"));
             }
-        };
-        match state.secrets.resolve(SecretId::new(secret_id)).await {
-            Ok(value) => match String::from_utf8(value.as_bytes().to_vec()) {
-                Ok(key) => Some(key),
-                Err(_) => return Err(refuse(StatusCode::CONFLICT, "key_unreadable")),
-            },
-            Err(_) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "secret_store_unavailable")),
+            None
+        }
+        model_core::KeySource::Platform { name, version } => {
+            let name = name.as_str();
+            let version = version.and_then(|version| i32::try_from(version).ok());
+            let row: Result<Option<(Uuid,)>, sqlx::Error> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2 AND ($3::int IS NULL OR version = $3)")
+                .bind(deployment.org_id).bind(name).bind(version).fetch_optional(&state.pool).await;
+            let secret_id = match row {
+                Ok(Some((secret_id,))) => secret_id,
+                Ok(None) => return Err(refuse(StatusCode::CONFLICT, "key_missing")),
+                Err(error) => {
+                    tracing::error!(%error, "gateway could not look up a provider key");
+                    return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "platform_unavailable"));
+                }
+            };
+            match state.secrets.resolve(SecretId::new(secret_id)).await {
+                Ok(value) => match String::from_utf8(value.as_bytes().to_vec()) {
+                    Ok(key) => Some(key),
+                    Err(_) => return Err(refuse(StatusCode::CONFLICT, "key_unreadable")),
+                },
+                Err(_) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "secret_store_unavailable")),
+            }
         }
     };
 
