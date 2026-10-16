@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use model_gateway::{GatewayState, provider_client, router};
+use model_gateway::{GatewayState, router};
 
 fn setting(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
@@ -27,7 +27,6 @@ async fn main() -> anyhow::Result<()> {
         catalog: Arc::new(metadata::PostgresModelCatalogRepository::new(pool.clone())),
         // The decryption of a key is not audited from here yet; that is named in the review of task 2.1.
         secrets: Arc::new(secrets::KmsEnvelopeSecretStore::new(pool.clone(), vault, Arc::new(secrets::NoopAuditSink))),
-        client: provider_client().context("build the provider client")?,
         pool,
     });
     let listener = tokio::net::TcpListener::bind(setting("APP_GATEWAY_BIND_ADDR", "0.0.0.0:8081")).await.context("bind the gateway address")?;

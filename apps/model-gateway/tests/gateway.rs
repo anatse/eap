@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use metadata::{AgentRunRepository, AgentRunStatus, AgentRunUsageReport, CatalogKind, ModelCatalogRepository, NewAgentRun, PostgresAgentRunRepository, PostgresModelCatalogRepository};
-use model_gateway::{GatewayState, provider_client, router};
+use model_gateway::{GatewayState, router};
 use secrets::SecretStore;
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,23 +17,37 @@ use uuid::Uuid;
 const FIRST_EVENT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n";
 const LAST_EVENT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"last\"}}]}\n\ndata: [DONE]\n\n";
 const PLATFORM_KEY: &str = "sk-platform-key-4711";
+/// The request every test sends: `field_the_gateway_does_not_know` is a field the typed `ModelRequest` has no place for.
+const REQUEST_BODY: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}],"field_the_gateway_does_not_know":7}"#;
+const REFUSAL_BODY: &str = r#"{"error":{"message":"slow down","type":"rate_limit"}}"#;
 
 /// A provider that answers with a stream: the first event at once, the rest only when the test lets it (`hold`), or at once.
 struct Provider {
     url: String,
     hits: Arc<AtomicUsize>,
     authorizations: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    bodies: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     finish: Arc<Notify>,
 }
 
 async fn provider(hold: bool) -> Provider {
+    provider_answering(hold, 200).await
+}
+
+/// A provider that refuses every call with `status` and a JSON body, in one piece.
+async fn refusing_provider(status: u16) -> Provider {
+    provider_answering(false, status).await
+}
+
+async fn provider_answering(hold: bool, status: u16) -> Provider {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (hits, authorizations, finish) = (Arc::new(AtomicUsize::new(0)), Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(Notify::new()));
-    let (counted, seen, release) = (hits.clone(), authorizations.clone(), finish.clone());
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (counted, seen, release, recorded) = (hits.clone(), authorizations.clone(), finish.clone(), bodies.clone());
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
-            let (counted, seen, release) = (counted.clone(), seen.clone(), release.clone());
+            let (counted, seen, release, recorded) = (counted.clone(), seen.clone(), release.clone(), recorded.clone());
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -49,11 +63,17 @@ async fn provider(hold: bool) -> Provider {
                         if request.len() >= end + 4 + length {
                             let authorization = head.lines().find_map(|l| l.strip_prefix("authorization:")).map(|v| v.trim().to_owned());
                             seen.lock().unwrap().push(authorization);
+                            recorded.lock().unwrap().push(request[end + 4..end + 4 + length].to_vec());
                             break;
                         }
                     }
                 }
                 counted.fetch_add(1, Ordering::SeqCst);
+                if status != 200 {
+                    let response = format!("HTTP/1.1 {status} Refused\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REFUSAL_BODY}", REFUSAL_BODY.len());
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    return;
+                }
                 let chunked = |data: &str| format!("{:x}\r\n{}\r\n", data.len(), data);
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
                 let _ = socket.write_all(format!("{head}{}", chunked(FIRST_EVENT)).as_bytes()).await;
@@ -65,7 +85,7 @@ async fn provider(hold: bool) -> Provider {
             });
         }
     });
-    Provider { url, hits, authorizations, finish }
+    Provider { url, hits, authorizations, bodies, finish }
 }
 
 struct Stand {
@@ -83,7 +103,7 @@ async fn stand() -> Stand {
         Arc::new(secrets::NoopAuditSink),
     ));
     let catalog: Arc<dyn ModelCatalogRepository> = Arc::new(PostgresModelCatalogRepository::new(pool.clone()));
-    let state = Arc::new(GatewayState { pool: pool.clone(), catalog: catalog.clone(), secrets: store.clone(), client: provider_client().unwrap() });
+    let state = Arc::new(GatewayState { pool: pool.clone(), catalog: catalog.clone(), secrets: store.clone() });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gateway = format!("http://{}", listener.local_addr().unwrap());
     let app = router(state);
@@ -111,6 +131,11 @@ async fn org(pool: &PgPool) -> Uuid {
 }
 
 async fn deployment(stand: &Stand, org: Uuid, base_url: &str, key: Key) -> Deployment {
+    deployment_with(stand, org, base_url, key, serde_json::json!({})).await
+}
+
+/// `settings` are added to the body of the deployment (for example `request_timeout_seconds`).
+async fn deployment_with(stand: &Stand, org: Uuid, base_url: &str, key: Key, settings: serde_json::Value) -> Deployment {
     let tag = Uuid::new_v4().simple().to_string();
     let mut provider = serde_json::json!({ "display_name": "Gateway test", "kind": "openai-compatible", "base_url": base_url, "external": false, "enabled": true });
     match key {
@@ -128,10 +153,16 @@ async fn deployment(stand: &Stand, org: Uuid, base_url: &str, key: Key) -> Deplo
         sqlx::query("UPDATE catalog_entity_version v SET body = v.body - 'secret_ref' FROM catalog_entity e WHERE v.entity_id = e.id AND e.id = $1 AND v.version = e.current_version")
             .bind(provider_entity.id).execute(&stand.pool).await.unwrap();
     }
-    let deployment = stand.catalog.create(org, CatalogKind::Deployment, &format!("deployment-{tag}"), &serde_json::json!({
+    let mut body = serde_json::json!({
         "provider": format!("provider-{tag}"), "model_id": "test-model", "compatibility_profile": "openai-chat-completions-v1",
         "capabilities": [], "max_concurrency": 4, "enabled": true
-    }), "test").await.unwrap();
+    });
+    if let Some(extra) = settings.as_object() {
+        for (name, value) in extra {
+            body[name] = value.clone();
+        }
+    }
+    let deployment = stand.catalog.create(org, CatalogKind::Deployment, &format!("deployment-{tag}"), &body, "test").await.unwrap();
     Deployment { org, id: deployment.id }
 }
 
@@ -164,7 +195,7 @@ async fn call(stand: &Stand, deployment: Uuid, token: &str) -> reqwest::Response
         .post(format!("{}/v1/deployments/{deployment}/chat/completions", stand.gateway))
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
-        .body(r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}],"field_the_gateway_does_not_know":7}"#)
+        .body(REQUEST_BODY)
         .send();
     // A gateway that waits for the whole answer before it says anything must fail the test, not hang it.
     tokio::time::timeout(Duration::from_secs(10), send).await.expect("the gateway answers while the provider's stream is still open").unwrap()
@@ -313,4 +344,62 @@ async fn a_grant_of_another_subject_bound_to_the_run_is_refused() {
     let response = call(&stand, deployment.id, &intruder.token).await;
     assert_eq!(response.status(), 401);
     assert_eq!(provider.hits.load(Ordering::SeqCst), 0, "no request reached the provider");
+}
+
+/// REQ-MGW-003 and ADR-V2-004: the provider is called through `ModelAdapter::stream_raw`, which passes the body on as it is. A field the typed
+/// request has no place for -- here `field_the_gateway_does_not_know` -- reaches the provider, and so does the order and spacing of the bytes.
+#[tokio::test]
+async fn a_body_field_the_typed_request_does_not_know_reaches_the_provider_byte_for_byte() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = deployment(&stand, org, &provider.url, Key::Platform(PLATFORM_KEY)).await;
+    let run = run(&stand, &deployment).await;
+
+    let response = call(&stand, deployment.id, &run.token).await;
+    assert_eq!(response.status(), 200);
+    let _ = response.bytes().await;
+    assert_eq!(provider.bodies.lock().unwrap().as_slice(), [REQUEST_BODY.as_bytes().to_vec()], "the provider got the body it was sent");
+}
+
+/// The silence a deployment allows (`request_timeout_seconds`, here the validator's smallest, ten seconds) ends an answer that stopped coming:
+/// the client sees the connection break, not a hang, and not before the deployment's own time.
+#[tokio::test]
+async fn a_provider_that_goes_silent_is_given_up_after_the_deployments_read_timeout() {
+    let stand = stand().await;
+    let provider = provider(true).await;
+    let org = org(&stand.pool).await;
+    let deployment = deployment_with(&stand, org, &provider.url, Key::Platform(PLATFORM_KEY), serde_json::json!({ "request_timeout_seconds": 10 })).await;
+    let run = run(&stand, &deployment).await;
+
+    let mut response = call(&stand, deployment.id, &run.token).await;
+    let first = tokio::time::timeout(Duration::from_secs(5), response.chunk()).await.expect("the first event arrives").unwrap().unwrap();
+    assert_eq!(first, FIRST_EVENT.as_bytes());
+    let silent_since = std::time::Instant::now();
+    let ended = tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            match response.chunk().await {
+                Ok(Some(_)) => continue,
+                other => break other,
+            }
+        }
+    }).await.expect("the gateway gives a silent provider up instead of waiting for it forever");
+    assert!(ended.is_err(), "a broken answer is a broken connection, not a complete answer: {ended:?}");
+    let waited = silent_since.elapsed();
+    assert!(waited >= Duration::from_secs(9) && waited < Duration::from_secs(20), "the deployment's ten seconds were waited, not a fixed other time: {waited:?}");
+    provider.finish.notify_one();
+}
+
+/// A refusal of the provider is its answer: the status and the body reach the client as they are.
+#[tokio::test]
+async fn a_refusal_of_the_provider_reaches_the_client_with_its_status_and_body() {
+    let stand = stand().await;
+    let provider = refusing_provider(429).await;
+    let org = org(&stand.pool).await;
+    let deployment = deployment(&stand, org, &provider.url, Key::Platform(PLATFORM_KEY)).await;
+    let run = run(&stand, &deployment).await;
+
+    let response = call(&stand, deployment.id, &run.token).await;
+    assert_eq!(response.status(), 429);
+    assert_eq!(response.text().await.unwrap(), REFUSAL_BODY);
 }

@@ -9,6 +9,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "bytes",
  "common",
  "futures-core",
  "futures-util",
@@ -5103,6 +5104,7 @@ dependencies = [
 name = "model-gateway"
 version = "0.0.0"
 dependencies = [
+ "adapter-contracts",
  "anyhow",
  "auth",
  "axum",
@@ -5116,6 +5118,7 @@ dependencies = [
  "sqlx",
  "test-support",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",

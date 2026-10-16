@@ -2,11 +2,13 @@
 //!
 //! One route, `POST /v1/deployments/{id}/chat/completions`. A call is taken only with the live run grant of an active run and only for the
 //! deployment of that run (or the advisor deployment pinned to it); the provider's key comes from the platform's `SecretStore`; the body goes
-//! to the provider as the bytes it came in, and the provider's answer goes back as it arrives. Admission, the ledger and the usage of the
-//! answer are later tasks (3.x); so is calling the provider through `ModelAdapter` (2.2).
+//! to the provider as the bytes it came in, and the provider's answer goes back as it arrives. The provider is called through `ModelAdapter`
+//! only (`stream_raw`, task 2.2): the state holds no HTTP client of its own, so there is no other way out. Admission, the ledger and the usage
+//! of the answer are later tasks (3.x).
 
 use std::sync::Arc;
 
+use adapter_contracts::{ModelAdapter, OpenAiCompatibleModelAdapter, OpenAiModelConfig};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -14,9 +16,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use common::SecretId;
+use futures_util::StreamExt;
 use metadata::{CatalogKind, ModelCatalogRepository};
 use secrets::SecretStore;
 use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// What the gateway shares between requests. It holds no per-run state: any replica serves any call.
@@ -24,16 +28,14 @@ pub struct GatewayState {
     pub pool: PgPool,
     pub catalog: Arc<dyn ModelCatalogRepository>,
     pub secrets: Arc<dyn SecretStore>,
-    pub client: reqwest::Client,
 }
+
+/// How long a provider may stay silent before its answer is given up, when the deployment names no time (the worker's default).
+const DEFAULT_READ_TIMEOUT_SECONDS: u64 = 180;
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new().route("/v1/deployments/{id}/chat/completions", post(chat_completions)).with_state(state)
-}
-
-/// The client every gateway call goes through. No total timeout: an answer is a stream that may run long.
-pub fn provider_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()
 }
 
 /// Any problem with the grant looks the same: the caller learns nothing about runs it does not hold.
@@ -125,26 +127,37 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
         }
     };
 
-    let mut request = state.client.post(format!("{}/chat/completions", base_url.trim_end_matches('/')))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body);
-    if let Some(key) = key {
-        request = request.bearer_auth(key);
+    // The silence the deployment allows (`request_timeout_seconds`) is read from its current version, like every other setting of it.
+    let read_timeout = std::time::Duration::from_secs(deployment.body["request_timeout_seconds"].as_u64().unwrap_or(DEFAULT_READ_TIMEOUT_SECONDS));
+    let mut config = OpenAiModelConfig::new(base_url, deployment.body["model_id"].as_str().unwrap_or_default(), key)
+        .with_connect_timeout(CONNECT_TIMEOUT)
+        .with_read_timeout(read_timeout);
+    if let Some(pem) = provider.body["ca_pem"].as_str() {
+        config = config.with_private_ca_pem(pem.as_bytes().to_vec());
     }
-    let upstream = match request.send().await {
+    let adapter = match OpenAiCompatibleModelAdapter::new(config) {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            tracing::warn!(%error, %deployment_id, "the provider of a deployment cannot be called as configured");
+            return refuse(StatusCode::CONFLICT, "provider_unavailable");
+        }
+    };
+    let upstream = match adapter.stream_raw(body, CancellationToken::new()).await {
         Ok(upstream) => upstream,
         Err(error) => {
-            // The error text of the HTTP client names the address, never the key.
+            // The error text names the address of the provider, never the key.
             tracing::warn!(%error, %deployment_id, "the provider could not be reached");
             return refuse(StatusCode::BAD_GATEWAY, "provider_unreachable");
         }
     };
-    let mut response = Response::builder().status(upstream.status().as_u16());
-    if let Some(content_type) = upstream.headers().get(header::CONTENT_TYPE) {
-        response = response.header(header::CONTENT_TYPE, content_type.as_bytes());
+    let mut response = Response::builder().status(upstream.status);
+    if let Some(content_type) = &upstream.content_type {
+        response = response.header(header::CONTENT_TYPE, content_type.as_str());
     }
-    // The answer is passed on as it comes, chunk by chunk, and never collected whole (REQ-MGW-003).
-    match response.body(Body::from_stream(upstream.bytes_stream())) {
+    // The answer is passed on as it comes, chunk by chunk, and never collected whole (REQ-MGW-003). A stream that breaks breaks the
+    // connection to the client: the client must not take half an answer for a whole one.
+    let stream = upstream.body.map(|chunk| chunk.map_err(|error| std::io::Error::other(error.to_string())));
+    match response.body(Body::from_stream(stream)) {
         Ok(response) => response,
         Err(_) => refuse(StatusCode::BAD_GATEWAY, "provider_unreachable"),
     }
