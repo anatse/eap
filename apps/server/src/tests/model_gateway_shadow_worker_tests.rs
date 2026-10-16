@@ -7,7 +7,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 
 #[derive(Clone, Copy, Debug)]
-enum Case { Match, Mismatch, Legacy, Enforce }
+enum Case { Match, Mismatch, Legacy, PreviousWorker, Enforce }
 
 #[derive(Default)]
 struct Wire {
@@ -59,7 +59,8 @@ async fn run_worker(platform: &str, gateway: &str, repo: RepoId, run: Uuid, toke
         .arg(target).args(["worker::tests::shadow_gateway_worker_driver", "--", "--ignored", "--exact", "--nocapture"])
         .env("SHADOW_PROOF_PLATFORM_URL", platform).env("SHADOW_PROOF_MODEL_URL", gateway)
         .env("SHADOW_PROOF_REPO", repo.as_uuid().to_string()).env("SHADOW_PROOF_RUN", run.to_string())
-        .env("SHADOW_PROOF_TOKEN", token).env("SHADOW_PROOF_STATUS", if matches!(case, Case::Enforce) { "409" } else { "200" })
+        .env("SHADOW_PROOF_TOKEN", token).env("SHADOW_PROOF_STATUS", if matches!(case, Case::PreviousWorker) { "409" } else { "200" })
+        .env("SHADOW_PROOF_GATEWAY_MODE", match case { Case::Enforce => "enforce", _ => "shadow" })
         .kill_on_drop(true);
     // A distinct target prevents a nested cargo build from waiting on the outer test runner's build-directory lock.
     let logs = tempfile::tempdir().unwrap();
@@ -78,7 +79,8 @@ async fn run_worker(platform: &str, gateway: &str, repo: RepoId, run: Uuid, toke
 
 type Observation = (Option<String>, String, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
 
-/// Until 4.3 the same worker is intentionally refused in enforce: it already admitted this key itself.
+/// REQ-MGW-008: in enforce the worker sends the request and the gateway writes the one ledger row; a worker of the previous version, which
+/// still admits and reports itself, is refused by the enforce gateway without a second paid call or a second row.
 #[tokio::test]
 async fn real_worker_gateway_shadow_ledger_match_mismatch_legacy_and_enforce_boundary() {
     let repo_root = tempfile::tempdir().unwrap();
@@ -90,12 +92,12 @@ async fn real_worker_gateway_shadow_ledger_match_mismatch_legacy_and_enforce_bou
     let changed = sqlx::query("UPDATE catalog_entity_version v SET body = jsonb_set(v.body - 'secret_ref', '{base_url}', to_jsonb($1::text)) FROM catalog_entity e WHERE e.id = v.entity_id AND e.current_version = v.version AND e.org_id = $2 AND e.slug = $3")
         .bind(&provider.url).bind(quota.org_id.as_uuid()).bind(&quota.provider_slug).execute(&pool).await.unwrap();
     assert_eq!(changed.rows_affected(), 1);
-    for (index, case) in [Case::Match, Case::Mismatch, Case::Legacy, Case::Enforce].into_iter().enumerate() {
+    for (index, case) in [Case::Match, Case::Mismatch, Case::Legacy, Case::PreviousWorker, Case::Enforce].into_iter().enumerate() {
         let slug = format!("shadow-proof-{}", Uuid::new_v4().simple());
         let deployment = seed_deployment(&quota, &slug, 10_000_000).await;
         let (run, repo, token) = seed_run(&quota, deployment, &slug, &format!("shadow-worker-{index}"), None).await;
         sqlx::query("UPDATE agent_run SET gateway_mode = $2 WHERE id = $1").bind(run)
-            .bind(if matches!(case, Case::Enforce) { "enforce" } else { "shadow" }).execute(&pool).await.unwrap();
+            .bind(if matches!(case, Case::PreviousWorker | Case::Enforce) { "enforce" } else { "shadow" }).execute(&pool).await.unwrap();
         let wire = Arc::new(Mutex::new(Wire::default()));
         let platform_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let platform_url = format!("http://{}", platform_listener.local_addr().unwrap());
@@ -113,22 +115,31 @@ async fn real_worker_gateway_shadow_ledger_match_mismatch_legacy_and_enforce_bou
         run_worker(&platform_url, &gateway_url, repo, run, &token, case).await;
         let rows: Vec<(String, String, String, Option<i64>, Option<i64>)> = sqlx::query_as("SELECT request_key, origin, request_state, input_tokens, output_tokens FROM deployment_token_usage_event WHERE agent_run_id = $1")
             .bind(run).fetch_all(&pool).await.unwrap();
-        assert_eq!(rows.len(), 1, "{case:?}: exactly the worker's admission/report row, never a second gateway row");
+        assert_eq!(rows.len(), 1, "{case:?}: exactly one ledger row, never a second one");
         assert_eq!(rows[0].1, "explore");
         {
             let captured = wire.lock().unwrap();
-            assert_eq!((captured.admitted.len(), captured.reports.len(), captured.received_identity.len()), (1, 1, 1));
-            assert_eq!(captured.admitted[0]["request_key"], rows[0].0);
-            assert_eq!(captured.reports[0]["request_key"], rows[0].0);
-            assert_eq!(captured.admitted[0]["origin"], rows[0].1);
-            assert_eq!(captured.reports[0]["origin"], rows[0].1);
+            // In enforce the worker neither admits nor reports: the single row is the gateway's.
+            let worker_calls = if matches!(case, Case::Enforce) { 0 } else { 1 };
+            assert_eq!((captured.admitted.len(), captured.reports.len(), captured.received_identity.len()), (worker_calls, worker_calls, 1), "{case:?}");
+            if worker_calls == 1 {
+                assert_eq!(captured.admitted[0]["request_key"], rows[0].0);
+                assert_eq!(captured.reports[0]["request_key"], rows[0].0);
+                assert_eq!(captured.admitted[0]["origin"], rows[0].1);
+                assert_eq!(captured.reports[0]["origin"], rows[0].1);
+            }
             assert_eq!(captured.received_identity[0], (Some(rows[0].0.clone()), Some("explore".into())));
-            if !matches!(case, Case::Enforce) {
+            if !matches!(case, Case::PreviousWorker | Case::Enforce) {
                 assert_eq!(captured.reports[0]["input_tokens"], 31);
                 assert_eq!(captured.reports[0]["output_tokens"], 5, "the fault changes the transported report, not what the worker counted");
             }
         }
         if matches!(case, Case::Enforce) {
+            assert_eq!((rows[0].2.as_str(), rows[0].3, rows[0].4), ("known", Some(31), Some(5)), "the gateway settled the worker's one call");
+            assert_eq!(provider.hits.load(Ordering::SeqCst), 4, "the provider got the one enforce request");
+            let observations: i64 = sqlx::query_scalar("SELECT count(*) FROM model_gateway_usage_observation WHERE agent_run_id = $1").bind(run).fetch_one(&pool).await.unwrap();
+            assert_eq!(observations, 0, "enforce compares nothing");
+        } else if matches!(case, Case::PreviousWorker) {
             assert_eq!(provider.hits.load(Ordering::SeqCst), 3, "the repeated enforce admission reached no provider");
             let observations: i64 = sqlx::query_scalar("SELECT count(*) FROM model_gateway_usage_observation WHERE agent_run_id = $1").bind(run).fetch_one(&pool).await.unwrap();
             assert_eq!(observations, 0);
@@ -143,7 +154,7 @@ async fn real_worker_gateway_shadow_ledger_match_mismatch_legacy_and_enforce_bou
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }).await.expect("the gateway must compare the actual worker report");
-            let expected = match case { Case::Match => "match", Case::Mismatch => "mismatch", Case::Legacy => "not_comparable", Case::Enforce => "enforce" };
+            let expected = match case { Case::Match => "match", Case::Mismatch => "mismatch", Case::Legacy => "not_comparable", Case::PreviousWorker | Case::Enforce => unreachable!() };
             assert_eq!(observed.1, expected, "{case:?}");
             assert_eq!((observed.2, observed.3), (Some(31), Some(5)));
             if matches!(case, Case::Legacy) {
