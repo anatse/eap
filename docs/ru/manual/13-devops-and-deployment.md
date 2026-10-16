@@ -985,6 +985,46 @@ kubectl get pods -n platform-dev
 APP_RUNTIME_DIR=/home/tolik/enterprise-git-platform-runtime sh ./run-platform.sh up
 ```
 
+#### Gateway для проверок модели на сервере
+
+На этом стенде сервер — локальный бинарь, а не Deployment в `k8s/`.
+`run-platform.sh` вызывает `demo/run-demo.sh`; тот запускает сервер через
+`scripts/with-model-gateway.sh`. Адрес gateway задаётся явно переменной
+`APP_MODEL_GATEWAY_URL`. Без адреса прежний запуск сохраняется и Kubernetes
+Secret не читается.
+
+Если адрес задан, launcher передаёт серверу `APP_MODEL_GATEWAY_URL` и
+`APP_GATEWAY_SERVICE_TOKEN`. Явно переданный токен сохраняется; если токена
+нет, он читается из ключа `token` Secret `model-gateway-control-plane`,
+который создаёт `sh scripts/run-model-gateway-k8s.sh up`. Это один токен
+для gateway и control plane, не ключ провайдера. Используются
+`MODEL_GATEWAY_NAMESPACE` (по умолчанию `platform-dev`) и `KUBE_CONTEXT`
+(по умолчанию текущий контекст). Недоступный, пустой или повреждённый Secret
+останавливает запуск дочернего процесса; токен в вывод не печатается.
+
+Адрес Service внутри кластера может быть недоступен локальному бинарю.
+Например, пользователь может держать port-forward в отдельном терминале:
+
+```sh
+kubectl -n platform-dev port-forward service/model-gateway 18081:8081
+```
+
+И при следующем обычном запуске сервера задать доступный ему адрес:
+
+```sh
+APP_RUNTIME_DIR=/home/tolik/enterprise-git-platform-runtime \
+APP_MODEL_GATEWAY_URL=http://127.0.0.1:18081 sh ./run-platform.sh up
+```
+
+При запуске бинаря напрямую используйте тот же launcher:
+`APP_MODEL_GATEWAY_URL=http://127.0.0.1:18081 sh scripts/with-model-gateway.sh /path/to/server`.
+Для runtime-копии сначала обновите эти скрипты из слитого изменения.
+Уже работающий сервер окружение не перечитывает; его перезапуск выполняет
+пользователь. После `ROTATE_SERVICE_TOKEN=1` нужен новый запуск сервера
+с новым токеном; старый явно экспортированный токен следует убрать или обновить.
+Port-forward тоже должен оставаться запущенным. Доступ сервера к gateway
+и проверка модели на живом стенде этим описанием не доказываются.
+
 Затем запустите dev web-клиент из каталога `web/` (для HTTPS backend):
 
 ```sh

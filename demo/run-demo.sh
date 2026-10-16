@@ -278,7 +278,7 @@ cmd_up() {
       MALLOC_CONF="${MALLOC_CONF:-background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:16}" \
       APP_TLS_ENABLED="$TLS_ENABLED" \
       APP_GIT_CLONE_BASE_URL="${APP_GIT_CLONE_BASE_URL:-$SERVER_SCHEME://$LAN_ADDR:8080}" \
-      "$ROOT_DIR/target/release/server" >"$RUNTIME_DIR/server.log" 2>&1 &
+      sh "$ROOT_DIR/scripts/with-model-gateway.sh" "$ROOT_DIR/target/release/server" >"$RUNTIME_DIR/server.log" 2>&1 &
     echo $! >"$RUNTIME_DIR/server.pid"
     echo "server pid $(cat "$RUNTIME_DIR/server.pid"), logging to $RUNTIME_DIR/server.log"
   fi
