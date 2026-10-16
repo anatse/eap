@@ -72,6 +72,9 @@ async fn a_gateway_run_never_gets_a_provider_key_in_its_secret_or_job() {
         let secret = || cluster.secrets.lock().unwrap().get("agent-managed-run-run").cloned().expect("the run Secret exists");
 
         create().await.unwrap();
+        // REQ-MGW-001: the worker of a gateway run is not given the provider's address, so it has nothing to fall back to.
+        let cluster_text = cluster.requests.lock().unwrap().iter().map(|(_, _, body)| body.to_string()).collect::<String>();
+        assert_eq!(cluster_text.contains(&deployment.base_url), !routed, "gateway={gateway}: the provider address reaches the Job only on the direct path");
         if routed {
             assert_eq!(secret()["stringData"], serde_json::json!({"token": "RUN-GRANT"}), "the grant only");
             assert_eq!(credential_asks(), 0, "the platform is not asked for a provider key");
