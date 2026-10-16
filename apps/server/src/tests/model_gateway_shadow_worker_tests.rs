@@ -155,7 +155,7 @@ async fn real_worker_gateway_shadow_ledger_match_mismatch_legacy_and_enforce_bou
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }).await.expect("the gateway must compare the actual worker report");
-            let expected = match case { Case::Match => "match", Case::Mismatch => "mismatch", Case::Legacy => "not_comparable", Case::PreviousWorker | Case::Enforce => unreachable!() };
+            let expected = match case { Case::Match => "match", Case::Mismatch => "mismatch", Case::Legacy => "not_comparable", Case::PreviousWorker | Case::Enforce => "not_observed" };
             assert_eq!(observed.1, expected, "{case:?}");
             assert_eq!((observed.2, observed.3), (Some(31), Some(5)));
             if matches!(case, Case::Legacy) {

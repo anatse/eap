@@ -340,30 +340,14 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
             worker_config.base_ref = base_ref;
         }
 
-        let model_key = if deployment.credential_ref.store == "platform" {
-            let deployment_version = i32::try_from(deployment.version)
-                .map_err(|_| anyhow::anyhow!("deployment version exceeds the platform API range"))?;
-            Some(platform.model_credential(repo_id, run_id, &deployment.id, deployment_version).await?)
-        } else {
-            None
-        };
-        let advisor_key = match advisor.as_ref().filter(|advisor| advisor.credential_ref.store == "platform") {
-            Some(advisor) => {
-                let version = i32::try_from(advisor.version)
-                    .map_err(|_| anyhow::anyhow!("advisor deployment version exceeds the platform API range"))?;
-                Some(platform.advisor_credential(repo_id, run_id, &advisor.id, version).await?)
-            }
-            None => None,
-        };
+        // REQ-MGW-001: the platform issues no provider key, and this adapter does not route a run through the gateway, so a key
+        // held in the platform SecretStore cannot reach its model.
+        if deployment.credential_ref.store == "platform" || advisor.as_ref().is_some_and(|advisor| advisor.credential_ref.store == "platform") {
+            anyhow::bail!("the deployment's key is in the platform SecretStore and the platform issues no provider key; the Jenkins adapter does not route runs through the model gateway");
+        }
 
         let credential_id = Self::credential_id(&spec.operation_key);
-        let mut secret = serde_json::json!({"platform_token": grant_token});
-        if let Some(key) = &model_key {
-            secret["model_api_key"] = (*key).clone().into();
-        }
-        if let Some(key) = &advisor_key {
-            secret["advisor_api_key"] = (*key).clone().into();
-        }
+        let secret = serde_json::json!({"platform_token": grant_token});
         self.create_credential(&credential_id, &secret.to_string()).await?;
 
         let params = self.build_params(

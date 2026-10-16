@@ -376,7 +376,7 @@ impl AdvisorSettings {
     /// otherwise. Either way it is never the executor's entry.
     fn for_deployment(advisor: &agent_controller_core::ModelDeployment, run_secret: &str, kubernetes_key: &str) -> anyhow::Result<Self> {
         let (secret_name, secret_key) = match advisor.credential_ref.store.as_str() {
-            "platform" => (run_secret.to_owned(), ADVISOR_KEY_IN_RUN_SECRET.to_owned()),
+            "platform" => (run_secret.to_owned(), "token".to_owned()),
             "kubernetes" => (advisor.credential_ref.name.clone(), kubernetes_key.to_owned()),
             other => anyhow::bail!("advisor deployment {} uses unsupported credential store {other}", advisor.id),
         };
@@ -521,21 +521,9 @@ fn with_image_pull_secret(mut body: DynamicObject, pull_secret: Option<&str>) ->
     body
 }
 
-/// Key of the model API key inside the per-run Secret (the grant is under `token`).
-const MODEL_KEY_IN_RUN_SECRET: &str = "model_api_key";
-/// Key of the advisor's API key inside the per-run Secret, beside the executor's.
-const ADVISOR_KEY_IN_RUN_SECRET: &str = "advisor_api_key";
-
-/// The immutable per-run Secret: the run's grant and, when the deployment's key
-/// lives in the platform SecretStore, that key. Both go away with the run.
-fn managed_run_secret(name: &str, run_id: &str, grant_token: &str, model_api_key: Option<&str>, advisor_api_key: Option<&str>) -> serde_json::Value {
-    let mut data = serde_json::json!({"token": grant_token});
-    if let Some(key) = model_api_key {
-        data[MODEL_KEY_IN_RUN_SECRET] = key.into();
-    }
-    if let Some(key) = advisor_api_key {
-        data[ADVISOR_KEY_IN_RUN_SECRET] = key.into();
-    }
+/// The immutable per-run Secret: the run's grant and nothing else. The platform issues no provider key (REQ-MGW-001); the gateway holds
+/// it. The Secret goes away with the run.
+fn managed_run_secret(name: &str, run_id: &str, grant_token: &str) -> serde_json::Value {
     serde_json::json!({
         "apiVersion": "v1",
         "kind": "Secret",
@@ -545,7 +533,7 @@ fn managed_run_secret(name: &str, run_id: &str, grant_token: &str, model_api_key
         }},
         "type": "Opaque",
         "immutable": true,
-        "stringData": data,
+        "stringData": {"token": grant_token},
     })
 }
 
@@ -1152,54 +1140,24 @@ impl KubernetesJobClient {
         if observed.len() == 1 {
             return Ok(());
         }
-        if key_in_platform {
-            worker_config.model_secret_name = secret_name.clone();
-            worker_config.model_secret_key = MODEL_KEY_IN_RUN_SECRET.into();
-        }
         let through_gateway = platform.configure_worker_gateway(
             &mut worker_config, repo_id, run_id, &secret_name,
         ).await.map_err(|error| error.context(StartFailure(StartDiagnosticCode::BindingInvalid)))?;
-        // REQ-MGW-001: a run routed through the gateway never holds a provider key, neither in a new Secret nor after a
-        // restart recreates it. Only the direct path (no gateway configured, or a run without a gateway mode) keeps it.
-        let key_in_platform = key_in_platform && !through_gateway;
-        let advisor_in_platform = advisor_in_platform && !through_gateway;
+        // REQ-MGW-001: the platform issues no provider key. A key in the platform SecretStore reaches the model only through the gateway,
+        // so a run that is not routed through it cannot be started; this says why instead of starting a Job that fails at the model.
+        if (key_in_platform || advisor_in_platform) && !through_gateway {
+            return Err(anyhow::anyhow!("the deployment's key is in the platform SecretStore and the platform issues no provider key: route the run through the model gateway (APP_MODEL_GATEWAY_URL)")
+                .context(StartFailure(StartDiagnosticCode::ModelSecretFailed)));
+        }
         let mut created_secret = false;
         match self.secrets.get(&secret_name).await {
-            Ok(existing) => {
-                // An immutable Secret cannot be topped up: one made without the
-                // key would start a Job that fails at the model, far from the cause.
-                if key_in_platform && existing.data.get("data").and_then(|d| d.get(MODEL_KEY_IN_RUN_SECRET)).is_none() {
-                    return Err(anyhow::anyhow!("run Secret exists without the model key").context(StartFailure(StartDiagnosticCode::ModelSecretFailed)));
-                }
-                if advisor_in_platform && existing.data.get("data").and_then(|d| d.get(ADVISOR_KEY_IN_RUN_SECRET)).is_none() {
-                    return Err(anyhow::anyhow!("run Secret exists without the advisor key").context(StartFailure(StartDiagnosticCode::ModelSecretFailed)));
-                }
-            }
+            Ok(_) => {}
             Err(error) if is_not_found(&error) => {
                 let grant_token = grant_token.ok_or_else(|| anyhow::Error::new(GrantLostAfterRestart))?;
                 if grant_token.trim().is_empty() {
                     return Err(anyhow::anyhow!("managed Agent Run did not return a grant token").context(StartFailure(StartDiagnosticCode::GrantLost)));
                 }
-                let model_key = if key_in_platform {
-                    let deployment_version = i32::try_from(deployment.version)
-                        .map_err(|_| anyhow::anyhow!("deployment version exceeds the platform API range"))?;
-                    Some(
-                        platform
-                            .model_credential(repo_id, run_id, &deployment.id, deployment_version)
-                            .await.map_err(|error| error.context(StartFailure(StartDiagnosticCode::ModelSecretFailed)))?,
-                    )
-                } else {
-                    None
-                };
-                let advisor_key = match advisor.as_ref().filter(|_| advisor_in_platform) {
-                    Some(advisor) => {
-                        let version = i32::try_from(advisor.version)
-                            .map_err(|_| anyhow::anyhow!("advisor deployment version exceeds the platform API range"))?;
-                        Some(platform.advisor_credential(repo_id, run_id, &advisor.id, version).await.map_err(|error| error.context(StartFailure(StartDiagnosticCode::ModelSecretFailed)))?)
-                    }
-                    None => None,
-                };
-                let secret = managed_run_secret(&secret_name, run_id, grant_token, model_key.as_deref(), advisor_key.as_deref());
+                let secret = managed_run_secret(&secret_name, run_id, grant_token);
                 self.secrets
                     .create(&PostParams::default(), &serde_json::from_value(secret)?)
                     .await.map_err(|error| anyhow::Error::new(error).context(StartFailure(StartDiagnosticCode::ModelSecretFailed)))?;
@@ -2137,38 +2095,6 @@ impl PlatformTaskClient {
         }
         let body: serde_json::Value = response.json().await?;
         Ok(body.get("org_id").and_then(serde_json::Value::as_str).map(str::to_owned))
-    }
-
-    /// The plaintext of the deployment's key, for one live run. The platform
-    /// records each issue with the run; the value is not logged here, and an
-    /// error carries the status only.
-    pub async fn model_credential(&self, repo_id: &str, run_id: &str, deployment_id: &str, deployment_version: i32) -> anyhow::Result<String> {
-        self.credential(repo_id, run_id, deployment_id, deployment_version, None).await
-    }
-
-    /// REQ-ACI-016: the key of the advisor deployment the run's profile names, issued like the run's own.
-    pub async fn advisor_credential(&self, repo_id: &str, run_id: &str, deployment_id: &str, deployment_version: i32) -> anyhow::Result<String> {
-        self.credential(repo_id, run_id, deployment_id, deployment_version, Some("advisor")).await
-    }
-
-    async fn credential(&self, repo_id: &str, run_id: &str, deployment_id: &str, deployment_version: i32, role: Option<&str>) -> anyhow::Result<String> {
-        let mut body = serde_json::json!({"deployment_id": deployment_id, "deployment_version": deployment_version});
-        if let Some(role) = role {
-            body["role"] = role.into();
-        }
-        let response = self
-            .http
-            .post(format!("{}/repos/{repo_id}/agent-runs/{run_id}/model-credential", self.base_url))
-            .basic_auth("git", Some(&self.bearer_token))
-            .json(&body)
-            .send()
-            .await?;
-        let status = response.status();
-        if !status.is_success() {
-            anyhow::bail!("platform refused the model credential for deployment {deployment_id}: HTTP {status}");
-        }
-        let body: serde_json::Value = response.json().await?;
-        body.get("value").and_then(serde_json::Value::as_str).map(str::to_owned).ok_or_else(|| anyhow::anyhow!("platform model credential response has no value"))
     }
 
     /// REQ-ARI-008: the credentials of the registry of the image the run's profile runs, for one live run. `None` when that registry holds none
@@ -4631,10 +4557,6 @@ mod tests {
                 return json(StatusCode::OK, serde_json::json!([{"id": "i", "repo_id": "r", "task_id": "t", "dedup_key": "managed:r:t", "operation_key": "managed:r:t", "profile_id": "weak", "profile_version": 1, "attempt": 1, "run_id": run, "state": "pending", "last_error": null, "lease_owner": "11111111-1111-4111-8111-111111111111"}]));
             }
             if path == "/repos/r/agent-runs/run-1" { return json(StatusCode::OK, serde_json::json!({"status": "created"})); }
-            if path.ends_with("/model-credential") {
-                return if state.mode == "secret" { json(StatusCode::FORBIDDEN, serde_json::json!({"error": "secret=do-not-persist"})) }
-                    else { json(StatusCode::OK, serde_json::json!({"value": "do-not-persist"})) };
-            }
             if path.ends_with("/registry-pull-credential") { return json(StatusCode::NO_CONTENT, serde_json::Value::Null); }
             if path == "/product-process-executions/cancelling-work" || path.ends_with("/product-process-executions/pausing") {
                 return json(StatusCode::OK, serde_json::json!([]));
@@ -4654,7 +4576,11 @@ mod tests {
             profile.capabilities = vec!["explore".into()];
             let catalog = agent_controller_core::DispatchCatalog {
                 profiles: if mode == "no_profile" { vec![] } else { vec![profile] },
-                deployments: vec![test_deployment()],
+                // A key in the platform SecretStore reaches the model only through the gateway, which this platform stand-in has none of: that
+                // run stops with `model_secret_failed` (mode "secret"). The Job the cluster refuses is one with a key the cluster holds.
+                deployments: vec![if mode == "reject" {
+                    agent_controller_core::ModelDeployment { credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "model-key".into(), version: Some(1) }, ..test_deployment() }
+                } else { test_deployment() }],
                 runtimes: vec![agent_controller_core::ProfileRuntime { profile_id: "weak".into(), profile_version: 1,
                     role: agent_controller_core::ProfileRole::Explore, deployment_id: "dep".into(), deployment_version: 1,
                     priority: 0, max_concurrency: 1, allowed_networks: vec![] }],
@@ -5091,41 +5017,6 @@ mod tests {
         assert!(client.repository_org_id("nope").await.is_err(), "an unknown repository is an error, not a silent None");
     }
 
-    #[tokio::test]
-    async fn the_model_key_is_fetched_for_the_run_and_a_refusal_carries_no_value() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let log = seen.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else { return };
-                let log = log.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
-                    log.lock().unwrap().push(head.clone());
-                    let (status, body) = if head.starts_with("POST /repos/r1/agent-runs/live/model-credential ") {
-                        ("200 OK", r#"{"name":"k","version":1,"value":"sk-fetched"}"#)
-                    } else {
-                        ("409 Conflict", r#"{"error":"the run is not live"}"#)
-                    };
-                    let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
-                    let _ = socket.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        let client = PlatformTaskClient::new(&base, "pat").unwrap();
-        assert_eq!(client.model_credential("r1", "live", "dep-a", 3).await.unwrap(), "sk-fetched");
-        let request = seen.lock().unwrap()[0].clone();
-        let lowered = request.to_lowercase();
-        assert!(lowered.contains("authorization: basic") && request.contains(r#"{"deployment_id":"dep-a","deployment_version":3}"#), "{request}");
-        let error = client.model_credential("r1", "ended", "dep-a", 3).await.unwrap_err().to_string();
-        assert!(error.contains("409") && error.contains("dep-a"), "{error}");
-    }
-
     /// REQ-ARI-008: the credentials of the registry of the run's image are asked of the platform for this run; `204` is an anonymous registry
     /// (`None`), a refusal is an error that names the run and the status and holds nothing the platform said, and the password is not in what
     /// a log line can print.
@@ -5238,14 +5129,12 @@ mod tests {
     }
 
     #[test]
-    fn the_run_secret_carries_the_model_key_only_for_a_platform_held_key() {
-        let plain = managed_run_secret("agent-managed-run-r", "r", "grant", None, None);
-        assert_eq!(plain["stringData"], serde_json::json!({"token": "grant"}), "a cluster-held key adds nothing");
-        let held = managed_run_secret("agent-managed-run-r", "r", "grant", Some("sk-1"), None);
-        assert_eq!(held["stringData"], serde_json::json!({"token": "grant", "model_api_key": "sk-1"}));
-        assert_eq!(held["immutable"], true);
-        // The cleanup selects the Secret by this label; the key must go with it.
-        assert_eq!(held["metadata"]["labels"]["platform.example/managed-run"], "r");
+    fn the_run_secret_carries_the_grant_and_no_provider_key() {
+        let secret = managed_run_secret("agent-managed-run-r", "r", "grant");
+        assert_eq!(secret["stringData"], serde_json::json!({"token": "grant"}));
+        assert_eq!(secret["immutable"], true);
+        // The cleanup selects the Secret by this label; the grant must go with it.
+        assert_eq!(secret["metadata"]["labels"]["platform.example/managed-run"], "r");
     }
 
     #[test]
@@ -5506,11 +5395,11 @@ mod tests {
     }
 
     /// REQ-ACI-016: the Job carries the advisor under the advisor's own key. Its secret reference is not
-    /// the executor's, and the run Secret holds both keys side by side, so no one key stands for two models.
+    /// the executor's, so no one key stands for two models.
     #[test]
     fn the_job_gets_the_advisors_own_key_beside_the_executors() {
         let mut config = test_worker_config();
-        config.advisor = Some(AdvisorSettings { deployment_catalog_entity_id: "advisor-deployment-id".into(), model_url: "https://strong.internal/v1".into(), model_id: "strong-model".into(), secret_name: "agent-managed-run-1".into(), secret_key: ADVISOR_KEY_IN_RUN_SECRET.into(), request_timeout_seconds: 180 });
+        config.advisor = Some(AdvisorSettings { deployment_catalog_entity_id: "advisor-deployment-id".into(), model_url: "https://strong.internal/v1".into(), model_id: "strong-model".into(), secret_name: "agent-managed-run-1".into(), secret_key: "api_key".into(), request_timeout_seconds: 180 });
         let spec = test_job_spec();
         let manifest = serde_json::to_value(job_manifest_for_run(&spec, "agent-managed-run-1", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
         let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
@@ -5520,12 +5409,12 @@ mod tests {
         assert_eq!(named("AGENT_WORKER_ADVISOR_MODEL_ID").unwrap()["value"], "strong-model");
         let advisor_key = named("AGENT_WORKER_ADVISOR_API_KEY").unwrap()["valueFrom"]["secretKeyRef"].clone();
         let executor_key = named("AGENT_WORKER_MODEL_API_KEY").unwrap()["valueFrom"]["secretKeyRef"].clone();
-        assert_eq!(advisor_key["key"], "advisor_api_key");
+        assert_eq!(advisor_key["key"], "api_key");
         assert_ne!(advisor_key, executor_key, "the advisor never reads the executor's key");
         assert!(!serde_json::to_string(&manifest).unwrap().contains("grant"), "no grant value in the manifest");
 
-        let secret = managed_run_secret("agent-managed-run-1", "run-1", "GRANT", Some("sk-exec"), Some("sk-advisor"));
-        assert_eq!(secret["stringData"], serde_json::json!({"token": "GRANT", "model_api_key": "sk-exec", "advisor_api_key": "sk-advisor"}));
+        let secret = managed_run_secret("agent-managed-run-1", "run-1", "GRANT");
+        assert_eq!(secret["stringData"], serde_json::json!({"token": "GRANT"}), "the run Secret holds the grant only");
 
         // No advisor: the worker gets none of the variables, so it cannot half-have one.
         config.advisor = None;
@@ -5570,7 +5459,7 @@ mod tests {
         let mut advisor = test_deployment();
         advisor.id = "strong".into();
         let platform = AdvisorSettings::for_deployment(&advisor, "agent-managed-run-1", "api_key").unwrap();
-        assert_eq!((platform.secret_name.as_str(), platform.secret_key.as_str()), ("agent-managed-run-1", "advisor_api_key"));
+        assert_eq!((platform.secret_name.as_str(), platform.secret_key.as_str()), ("agent-managed-run-1", "token"));
         advisor.credential_ref.store = "kubernetes".into();
         advisor.credential_ref.name = "strong-credentials".into();
         let kube = AdvisorSettings::for_deployment(&advisor, "agent-managed-run-1", "api_key").unwrap();
@@ -5635,32 +5524,6 @@ mod tests {
         assert_eq!(sent["provider_retry_delay_seconds"], 900, "{sent}");
         assert_eq!(sent["max_attempts"], 3);
         assert_eq!(sent["max_active_time_seconds"], 3_600);
-    }
-
-    /// REQ-ACI-016: the advisor's key is asked of the platform as the advisor's, not as the run's own.
-    #[tokio::test]
-    async fn the_advisors_key_is_asked_for_by_role() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let kept = bodies.clone();
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                kept.lock().unwrap().push(text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned());
-                let body = r#"{"name":"k","version":1,"value":"sk-advisor"}"#;
-                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
-            }
-        });
-        let client = PlatformTaskClient::new(&base, "pat").unwrap();
-        assert_eq!(client.advisor_credential("r", "run", "strong", 2).await.unwrap(), "sk-advisor");
-        client.model_credential("r", "run", "dep", 1).await.unwrap();
-        let sent: Vec<serde_json::Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
-        assert_eq!(sent[0], serde_json::json!({"deployment_id": "strong", "deployment_version": 2, "role": "advisor"}));
-        assert!(sent[1].get("role").is_none(), "the run's own key is asked for without a role: {}", sent[1]);
     }
 
     use agent_controller_core::{DispatchDecision, DispatchMode};
