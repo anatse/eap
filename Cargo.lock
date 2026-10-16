@@ -5100,6 +5100,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "model-gateway"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "auth",
+ "axum",
+ "chrono",
+ "common",
+ "futures-util",
+ "metadata",
+ "reqwest 0.13.4",
+ "secrets",
+ "serde_json",
+ "sqlx",
+ "test-support",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "module-lattice"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
